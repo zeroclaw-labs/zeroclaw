@@ -1365,7 +1365,6 @@ impl Channel for MattermostChannel {
 }
 
 /// Wall-clock milliseconds since the Unix epoch, the unit of Mattermost's `since`.
-#[allow(clippy::cast_possible_truncation)]
 fn unix_now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1759,7 +1758,6 @@ impl MattermostChannel {
 }
 
 impl MattermostChannel {
-    #[allow(clippy::too_many_arguments)]
     async fn process_inbound_post(
         &self,
         post: &serde_json::Value,
@@ -2190,7 +2188,6 @@ impl MattermostChannel {
         outcome
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn poll_channel(
         &self,
         target: &TargetChannel,
@@ -2372,7 +2369,6 @@ impl MattermostChannel {
             content,
             channel: "mattermost".to_string(),
             channel_alias: Some(self.alias.clone()),
-            #[allow(clippy::cast_sign_loss)]
             timestamp: (create_at / 1000) as u64,
             thread_ts: None,
             interruption_scope_id: None,

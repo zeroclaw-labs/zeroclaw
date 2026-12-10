@@ -13,6 +13,7 @@ use zeroclaw_api::channel::{
 };
 use zeroclaw_config::schema::{
     Config, DEFAULT_MULTI_MESSAGE_DELAY_MS, StreamMode, TELEGRAM_OFFICIAL_API_BASE_URL,
+    TrustedGroupScope,
 };
 use zeroclaw_runtime::i18n;
 use zeroclaw_runtime::security::pairing::PairingGuard;
@@ -1795,7 +1796,6 @@ fn pick_uniform_index(len: usize) -> usize {
     loop {
         let value = rand::random::<u64>();
         if value < reject_threshold {
-            #[allow(clippy::cast_possible_truncation)]
             return (value % upper) as usize;
         }
     }
@@ -3119,6 +3119,19 @@ impl TelegramChannel {
         {
             return false;
         }
+        // A topic-scoped grant applies only when the callback's message carries
+        // the same `message_thread_id` and Telegram marks it as a topic
+        // message. A callback without either must not inherit the topic entry.
+        // Owner/chat/thread/message/alias checks live in
+        // `model_picker_state_matches_callback`.
+        let message = callback.get("message");
+        let chat_id = message
+            .and_then(|message| message.pointer("/chat/id"))
+            .and_then(serde_json::Value::as_i64);
+        let thread_id = message.and_then(Self::message_topic_thread_id);
+        if chat_id.is_some_and(|chat_id| self.is_topic_only_excluded(chat_id, thread_id)) {
+            return false;
+        }
         if crate::allowlist::is_identity_allowed(
             &peers,
             &identities,
@@ -3126,10 +3139,7 @@ impl TelegramChannel {
         ) {
             return true;
         }
-        callback
-            .pointer("/message/chat/id")
-            .and_then(serde_json::Value::as_i64)
-            .is_some_and(|chat_id| self.is_trusted_group_chat_id(chat_id))
+        chat_id.is_some_and(|chat_id| self.is_trusted_group_scope(chat_id, thread_id))
     }
 
     async fn prevalidate_model_picker_callback(&self, callback: &serde_json::Value) -> bool {
@@ -5884,15 +5894,61 @@ impl TelegramChannel {
         )
     }
 
-    fn is_trusted_group_chat_id(&self, chat_id: i64) -> bool {
+    fn is_trusted_group_scope(&self, chat_id: i64, thread_id: Option<i64>) -> bool {
         (self.trusted_group_resolver)()
             .iter()
-            .filter_map(|entry| entry.trim().parse::<i64>().ok())
-            .any(|trusted_id| trusted_id < 0 && trusted_id == chat_id)
+            .filter_map(|entry| TrustedGroupScope::parse(entry))
+            .any(|scope| scope.matches(chat_id, thread_id))
     }
 
-    /// Whether `message` originates from a group or supergroup listed in
-    /// `channels.telegram.<alias>.trusted_groups`.
+    /// Whether `chat_id` is in topic-only mode and `thread_id` is outside its
+    /// allowed topics.
+    ///
+    /// A whole-group entry keeps the group in whole-group mode even when topic
+    /// entries are also present. Without one, topic entries are the complete
+    /// topic allowlist for that group: every other topic and the general chat
+    /// are ignored silently, including messages from peer-authorized senders.
+    fn is_topic_only_excluded(&self, chat_id: i64, thread_id: Option<i64>) -> bool {
+        let mut has_topic_scope = false;
+        for entry in (self.trusted_group_resolver)() {
+            let Some(scope) = TrustedGroupScope::parse(&entry) else {
+                continue;
+            };
+            match scope {
+                TrustedGroupScope::Group {
+                    chat_id: scoped_chat,
+                } if scoped_chat == chat_id => return false,
+                TrustedGroupScope::Topic {
+                    chat_id: scoped_chat,
+                    thread_id: scoped_thread,
+                } if scoped_chat == chat_id => {
+                    has_topic_scope = true;
+                    if thread_id == Some(scoped_thread) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        has_topic_scope
+    }
+
+    fn is_message_topic_only_excluded(&self, message: &serde_json::Value) -> bool {
+        if !Self::is_group_message(message) {
+            return false;
+        }
+        let Some(chat_id) = message
+            .get("chat")
+            .and_then(|chat| chat.get("id"))
+            .and_then(serde_json::Value::as_i64)
+        else {
+            return false;
+        };
+        self.is_topic_only_excluded(chat_id, Self::message_topic_thread_id(message))
+    }
+
+    /// Whether `message` originates from a group, supergroup, or forum topic
+    /// listed in `channels.telegram.<alias>.trusted_groups`.
     fn is_trusted_group_message(&self, message: &serde_json::Value) -> bool {
         if !Self::is_group_message(message) {
             return false;
@@ -5904,15 +5960,17 @@ impl TelegramChannel {
         else {
             return false;
         };
-        self.is_trusted_group_chat_id(chat_id)
+        self.is_trusted_group_scope(chat_id, Self::message_topic_thread_id(message))
     }
 
     /// Inbound admission for the message parsers: the sender allowlist admits
     /// the identity set, or the message comes from a configured trusted group.
     ///
-    /// `ignore` deny entries are evaluated first and win over both grants. The
-    /// approval path deliberately keeps using [`Self::is_any_user_allowed`], so
-    /// a trusted-group member can talk to the agent without gaining approval
+    /// `ignore` deny entries are evaluated first and win over both grants.
+    /// Topic-only groups then reject every message outside their listed topics,
+    /// including messages from peer-authorized senders. The approval path
+    /// deliberately keeps using [`Self::is_any_user_allowed`], so a
+    /// trusted-group member can talk to the agent without gaining approval
     /// authority.
     fn is_inbound_sender_authorized(&self, message: &serde_json::Value) -> bool {
         let owned: Vec<String> = Self::authorization_identities(message)
@@ -5924,6 +5982,9 @@ impl TelegramChannel {
         let peers = self.normalized_peer_set();
         if crate::allowlist::is_identity_denied_by(&peers, &identities, |entry, user| entry == user)
         {
+            return false;
+        }
+        if self.is_message_topic_only_excluded(message) {
             return false;
         }
         if crate::allowlist::is_identity_allowed(
@@ -6057,6 +6118,13 @@ impl TelegramChannel {
         // chats on every join, or promise processing that can never
         // happen.
         if !self.message_has_processable_content(message) {
+            return;
+        }
+
+        // Topic-only groups ignore everything outside their listed topics.
+        // That includes the unauthorized notice: answering in the general chat
+        // (or any other topic) would violate the same scope the grant defines.
+        if self.is_message_topic_only_excluded(message) {
             return;
         }
 
@@ -7307,13 +7375,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         Some(format!("> @{reply_sender}:\n{quoted_lines}"))
     }
 
-    /// Forum-topic thread id for history keying and reply routing, if this
-    /// message belongs to a genuine forum topic. Telegram also sets
-    /// `message_thread_id` for ordinary reply-threads in supergroups, which are
-    /// NOT topic boundaries and must continue the main chat's conversation
-    /// history — so gate on `is_topic_message` and treat a non-topic thread as
-    /// the main chat (no `thread_ts`, no `:tid` on `reply_target`).
-    fn topic_thread_id(message: &serde_json::Value) -> Option<String> {
+    /// Forum-topic thread id, if this message belongs to a genuine forum
+    /// topic. Telegram also sets `message_thread_id` for ordinary reply-threads
+    /// in supergroups, which are NOT topic boundaries and must continue the main
+    /// chat's conversation history — so gate on `is_topic_message`.
+    fn message_topic_thread_id(message: &serde_json::Value) -> Option<i64> {
         if message
             .get("is_topic_message")
             .and_then(serde_json::Value::as_bool)
@@ -7324,7 +7390,13 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         message
             .get("message_thread_id")
             .and_then(serde_json::Value::as_i64)
-            .map(|id| id.to_string())
+    }
+
+    /// Forum-topic thread id for history keying and reply routing. A non-topic
+    /// thread resolves to the main chat (no `thread_ts`, no `:tid` on
+    /// `reply_target`).
+    fn topic_thread_id(message: &serde_json::Value) -> Option<String> {
+        Self::message_topic_thread_id(message).map(|id| id.to_string())
     }
 
     fn parse_update_message(&self, update: &serde_json::Value) -> Option<ChannelMessage> {
@@ -8189,7 +8261,6 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_media_bytes(
         &self,
         chat_id: &str,
@@ -9747,7 +9818,14 @@ impl Channel for TelegramChannel {
                 } else {
                     let status = resp.status();
                     let err = resp.text().await.unwrap_or_default();
-                    ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"error": format!("{}", err), "status": status.to_string()})), "editMessageText failed");
+                    ::zeroclaw_log::record!(
+                        DEBUG,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_attrs(
+                                ::serde_json::json!({"error": err, "status": status.to_string()})
+                            ),
+                        "editMessageText failed"
+                    );
                 }
 
                 Ok(())
@@ -10948,6 +11026,29 @@ mod tests {
         .with_trusted_group_resolver(Arc::new(move || groups.clone()))
     }
 
+    fn telegram_group_text_update(
+        chat_id: i64,
+        thread_id: Option<i64>,
+        is_topic: bool,
+        sender: &str,
+        sender_id: i64,
+        text: &str,
+    ) -> serde_json::Value {
+        let mut message = serde_json::json!({
+            "message_id": 1000,
+            "text": text,
+            "from": { "id": sender_id, "username": sender },
+            "chat": { "id": chat_id, "type": "supergroup" }
+        });
+        if let Some(thread_id) = thread_id {
+            message["message_thread_id"] = serde_json::json!(thread_id);
+        }
+        if is_topic {
+            message["is_topic_message"] = serde_json::json!(true);
+        }
+        serde_json::json!({ "update_id": 1, "message": message })
+    }
+
     #[test]
     fn multi_message_delay_resolves_live_from_canonical_config() {
         let alias = "telegram_test_alias";
@@ -10971,6 +11072,71 @@ mod tests {
             .multi_message_delay_ms = 0;
         config.publish_for_test(updated);
         assert_eq!(ch.multi_message_delay_ms(), 0);
+    }
+
+    #[test]
+    fn trusted_topic_resolves_live_from_canonical_config() {
+        let alias = "telegram_test_alias";
+        let authority = telegram_alias_config(alias, 0);
+        let mut config = authority.snapshot_config();
+        config
+            .channels
+            .telegram
+            .get_mut(alias)
+            .expect("telegram alias")
+            .trusted_groups = vec!["-100200300".into()];
+        authority.publish_for_test(config);
+
+        let live = authority.live_handle();
+        let resolver_alias = alias.to_string();
+        let ch = TelegramChannel::new("fake-token".into(), alias, Arc::new(Vec::new), false)
+            .with_trusted_group_resolver(Arc::new(move || {
+                live.read()
+                    .channels
+                    .telegram
+                    .get(&resolver_alias)
+                    .map(|tg| tg.trusted_groups.clone())
+                    .unwrap_or_default()
+            }));
+
+        let message = |thread_id: Option<i64>, is_topic: bool| {
+            let mut message = serde_json::json!({
+                "message_id": 94,
+                "text": "hello",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            });
+            if let Some(thread_id) = thread_id {
+                message["message_thread_id"] = serde_json::json!(thread_id);
+            }
+            if is_topic {
+                message["is_topic_message"] = serde_json::json!(true);
+            }
+            serde_json::json!({ "message": message })
+        };
+
+        assert!(
+            ch.parse_update_message(&message(Some(42), true)).is_some(),
+            "a whole-group entry must admit a topic"
+        );
+
+        let mut config = authority.snapshot_config();
+        config
+            .channels
+            .telegram
+            .get_mut(alias)
+            .expect("telegram alias")
+            .trusted_groups = vec!["-100200300:42".into()];
+        authority.publish_for_test(config);
+
+        assert!(
+            ch.parse_update_message(&message(Some(42), true)).is_some(),
+            "the running channel must resolve the updated topic entry from live config"
+        );
+        assert!(
+            ch.parse_update_message(&message(Some(43), true)).is_none(),
+            "the updated topic entry must not admit another topic"
+        );
     }
 
     impl TelegramChannel {
@@ -17562,6 +17728,7 @@ mod tests {
             "message": {
                 "message_id": message,
                 "message_thread_id": thread,
+                "is_topic_message": true,
                 "chat": { "id": chat_id }
             },
             "data": TelegramChannel::model_picker_callback_data(token).unwrap(),
@@ -17947,7 +18114,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn model_picker_full_control_queue_does_not_consume_selection_token() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -18283,7 +18453,10 @@ mod tests {
     /// the one-shot selection token must survive and the callback answers
     /// with the "unavailable" string instead of confirming the switch.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn model_picker_closed_control_queue_does_not_consume_selection_token() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -18362,7 +18535,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn model_picker_selection_queues_existing_model_command_and_consumes_keyboard() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -18477,7 +18653,10 @@ mod tests {
     /// be restored, and the callback must answer `unavailable` — never
     /// `queued` for a selection that was silently discarded.
     #[tokio::test(start_paused = true)]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn model_picker_post_enqueue_shutdown_restores_picker_and_reports_unavailable() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -18584,7 +18763,10 @@ mod tests {
     /// the late dispatch observes `take_revoked` and leaves it inert
     /// instead of applying the route change after the UI reported failure.
     #[tokio::test(start_paused = true)]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn model_picker_ack_timeout_revokes_selection_and_restores_picker() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -18691,7 +18873,10 @@ mod tests {
     /// registration as `AlreadyApplied`, and the closed queue downgrades
     /// the answer to `unavailable` with the picker cohort restored.
     #[tokio::test(start_paused = true)]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn model_picker_teardown_clears_inflight_ack_and_reports_unavailable() {
         use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -20148,6 +20333,497 @@ mod tests {
     }
 
     #[test]
+    fn trusted_topic_admits_unlisted_sender_only_for_that_topic() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()]);
+
+        let topic = serde_json::json!({
+            "update_id": 30,
+            "message": {
+                "message_id": 80,
+                "text": "hello from the trusted topic",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42,
+                "is_topic_message": true
+            }
+        });
+        let msg = ch
+            .parse_update_message(&topic)
+            .expect("an exact trusted-topic match must admit an unlisted sender");
+        assert_eq!(msg.reply_target, "-100200300:42");
+        assert_eq!(msg.thread_ts.as_deref(), Some("42"));
+
+        let other_topic = serde_json::json!({
+            "update_id": 31,
+            "message": {
+                "message_id": 81,
+                "text": "hello from another topic",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 43,
+                "is_topic_message": true
+            }
+        });
+        assert!(
+            ch.parse_update_message(&other_topic).is_none(),
+            "a topic entry must not admit another topic in the same group"
+        );
+
+        let general_chat = serde_json::json!({
+            "update_id": 32,
+            "message": {
+                "message_id": 82,
+                "text": "hello from the general chat",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            }
+        });
+        assert!(
+            ch.parse_update_message(&general_chat).is_none(),
+            "a topic entry must not admit the group's general chat"
+        );
+
+        let ordinary_reply_thread = serde_json::json!({
+            "update_id": 33,
+            "message": {
+                "message_id": 83,
+                "text": "hello from a reply thread",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42
+            }
+        });
+        assert!(
+            ch.parse_update_message(&ordinary_reply_thread).is_none(),
+            "a non-topic reply thread must not inherit a topic grant"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_topic_mode_excludes_peer_authorized_sender_and_suppresses_notice() {
+        use wiremock::MockServer;
+
+        let mock_server = MockServer::start().await;
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["stranger".into()]),
+            false,
+        )
+        .with_trusted_group_resolver(Arc::new(|| vec!["-100200300:42".into()]))
+        .with_api_base(mock_server.uri());
+
+        let allowed = telegram_group_text_update(
+            -100_200_300,
+            Some(42),
+            true,
+            "stranger",
+            777,
+            "allowed topic",
+        );
+        assert!(ch.parse_update_message(&allowed).is_some());
+
+        let excluded = telegram_group_text_update(
+            -100_200_300,
+            Some(43),
+            true,
+            "stranger",
+            777,
+            "other topic",
+        );
+        assert!(
+            ch.parse_update_message(&excluded).is_none(),
+            "topic-only mode must exclude a peer-authorized sender in another topic"
+        );
+
+        let general =
+            telegram_group_text_update(-100_200_300, None, false, "stranger", 777, "general chat");
+        assert!(
+            ch.parse_update_message(&general).is_none(),
+            "topic-only mode must exclude the general chat for peer-authorized senders"
+        );
+
+        ch.handle_unauthorized_message(&general).await;
+        ch.handle_unauthorized_message(&excluded).await;
+        assert!(
+            mock_server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "an excluded topic must not receive an unauthorized notice"
+        );
+    }
+
+    #[test]
+    fn whole_group_entry_overrides_topic_only_mode() {
+        let ch = telegram_channel_with_trusted_groups(
+            false,
+            vec!["-100200300".into(), "-100200300:42".into()],
+        );
+        let other_topic =
+            telegram_group_text_update(-100_200_300, Some(43), true, "stranger", 777, "hello");
+
+        assert!(
+            ch.parse_update_message(&other_topic).is_some(),
+            "a whole-group entry must disable topic-only mode for the same chat"
+        );
+    }
+
+    #[test]
+    fn multiple_topic_entries_are_the_complete_allowlist() {
+        let ch = telegram_channel_with_trusted_groups(
+            false,
+            vec!["-100200300:42".into(), "-100200300:43".into()],
+        );
+
+        for thread_id in [42, 43] {
+            let update = telegram_group_text_update(
+                -100_200_300,
+                Some(thread_id),
+                true,
+                "stranger",
+                777,
+                "allowed",
+            );
+            assert!(ch.parse_update_message(&update).is_some());
+        }
+
+        let excluded =
+            telegram_group_text_update(-100_200_300, Some(44), true, "stranger", 777, "excluded");
+        assert!(ch.parse_update_message(&excluded).is_none());
+    }
+
+    #[test]
+    fn trusted_topic_mode_excludes_peer_authorized_attachment() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["stranger".into()]),
+            false,
+        )
+        .with_trusted_group_resolver(Arc::new(|| vec!["-100200300:42".into()]));
+
+        let allowed = serde_json::json!({
+            "message_id": 1001,
+            "chat": { "id": -100_200_300, "type": "supergroup" },
+            "from": { "id": 777, "username": "stranger" },
+            "message_thread_id": 42,
+            "is_topic_message": true,
+            "photo": [ { "file_id": "best", "file_size": 20 } ]
+        });
+        assert_eq!(
+            ch.allowed_attachment_sender(&allowed).as_deref(),
+            Some("stranger")
+        );
+
+        let excluded = serde_json::json!({
+            "message_id": 1002,
+            "chat": { "id": -100_200_300, "type": "supergroup" },
+            "from": { "id": 777, "username": "stranger" },
+            "message_thread_id": 43,
+            "is_topic_message": true,
+            "photo": [ { "file_id": "best", "file_size": 20 } ]
+        });
+        assert!(
+            ch.allowed_attachment_sender(&excluded).is_none(),
+            "topic-only mode must also exclude attachment updates"
+        );
+    }
+
+    #[test]
+    fn trusted_topic_mode_applies_to_model_picker_for_peer_senders() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["stranger".into()]),
+            false,
+        )
+        .with_trusted_group_resolver(Arc::new(|| vec!["-100200300:42".into()]));
+        let callback = |thread_id: Option<i64>, is_topic: bool| {
+            let mut message = serde_json::json!({
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            });
+            if let Some(thread_id) = thread_id {
+                message["message_thread_id"] = serde_json::json!(thread_id);
+            }
+            if is_topic {
+                message["is_topic_message"] = serde_json::json!(true);
+            }
+            serde_json::json!({
+                "from": { "id": 777, "username": "stranger" },
+                "message": message
+            })
+        };
+
+        assert!(ch.model_picker_callback_user_is_allowed(&callback(Some(42), true)));
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback(Some(43), true)),
+            "topic-only mode must reject a peer-authorized picker callback in another topic"
+        );
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback(Some(42), false)),
+            "a callback thread without is_topic_message must not inherit the topic grant"
+        );
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback(None, false)),
+            "topic-only mode must reject a picker callback without a thread"
+        );
+    }
+
+    #[test]
+    fn trusted_whole_group_entry_admits_every_topic() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300".into()]);
+        let topic = serde_json::json!({
+            "update_id": 34,
+            "message": {
+                "message_id": 84,
+                "text": "hello from a topic",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42,
+                "is_topic_message": true
+            }
+        });
+
+        let msg = ch
+            .parse_update_message(&topic)
+            .expect("a whole-group entry must admit every topic");
+        assert_eq!(msg.reply_target, "-100200300:42");
+    }
+
+    #[test]
+    fn trusted_topic_still_requires_mention_when_mention_only() {
+        let ch = telegram_channel_with_trusted_groups(true, vec!["-100200300:42".into()]);
+        *ch.bot_username.lock() = Some("testbot".to_string());
+
+        let unaddressed = serde_json::json!({
+            "update_id": 35,
+            "message": {
+                "message_id": 85,
+                "text": "just talking in the topic",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42,
+                "is_topic_message": true
+            }
+        });
+        assert!(ch.parse_update_message(&unaddressed).is_none());
+
+        let addressed = serde_json::json!({
+            "update_id": 36,
+            "message": {
+                "message_id": 86,
+                "text": "@testbot hello",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42,
+                "is_topic_message": true
+            }
+        });
+        assert!(ch.parse_update_message(&addressed).is_some());
+    }
+
+    #[test]
+    fn trusted_topic_respects_ignore_deny_entries() {
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["!stranger".into()]),
+            false,
+        )
+        .with_trusted_group_resolver(Arc::new(|| vec!["-100200300:42".into()]));
+        let update = serde_json::json!({
+            "update_id": 37,
+            "message": {
+                "message_id": 87,
+                "text": "denied sender in a trusted topic",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42,
+                "is_topic_message": true
+            }
+        });
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "an ignore entry must win over the trusted-topic grant"
+        );
+    }
+
+    #[test]
+    fn trusted_topic_bind_command_does_not_reach_the_agent() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()]);
+        let update = serde_json::json!({
+            "update_id": 38,
+            "message": {
+                "message_id": 88,
+                "text": "/bind 123456",
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42,
+                "is_topic_message": true
+            }
+        });
+
+        assert!(
+            ch.parse_update_message(&update).is_none(),
+            "a trusted-topic bind command must fall through to the pairing handler"
+        );
+    }
+
+    #[test]
+    fn trusted_topic_authorizes_attachment_sender() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()]);
+        let message = serde_json::json!({
+            "message_id": 89,
+            "chat": { "id": -100_200_300, "type": "supergroup" },
+            "from": { "id": 777, "username": "stranger" },
+            "message_thread_id": 42,
+            "is_topic_message": true,
+            "photo": [ { "file_id": "best", "file_size": 20 } ]
+        });
+
+        assert_eq!(
+            ch.allowed_attachment_sender(&message).as_deref(),
+            Some("stranger"),
+            "the attachment gate must use the trusted-topic grant"
+        );
+    }
+
+    #[test]
+    fn trusted_topic_model_picker_callback_is_allowed_only_in_that_topic() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()]);
+        let callback = |thread_id: Option<i64>, is_topic: bool| {
+            let mut message = serde_json::json!({
+                "chat": { "id": -100_200_300, "type": "supergroup" }
+            });
+            if let Some(thread_id) = thread_id {
+                message["message_thread_id"] = serde_json::json!(thread_id);
+            }
+            if is_topic {
+                message["is_topic_message"] = serde_json::json!(true);
+            }
+            serde_json::json!({
+                "from": { "id": 777, "username": "stranger" },
+                "message": message
+            })
+        };
+
+        assert!(
+            ch.model_picker_callback_user_is_allowed(&callback(Some(42), true)),
+            "the model picker must follow the trusted-topic grant"
+        );
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback(Some(43), true)),
+            "the model picker must not follow another topic"
+        );
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback(Some(42), false)),
+            "a callback thread without is_topic_message must not inherit the topic grant"
+        );
+        assert!(
+            !ch.model_picker_callback_user_is_allowed(&callback(None, false)),
+            "a callback without a thread must not inherit the topic grant"
+        );
+
+        let denied = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["!stranger".into()]),
+            false,
+        )
+        .with_trusted_group_resolver(Arc::new(|| vec!["-100200300:42".into()]));
+        assert!(
+            !denied.model_picker_callback_user_is_allowed(&callback(Some(42), true)),
+            "an ignore entry must win over the trusted-topic picker fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_topic_media_group_rejects_mixed_topics() {
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()]);
+        let updates = [
+            serde_json::json!({
+                "message": {
+                    "message_id": 90,
+                    "media_group_id": "mixed-topic-album",
+                    "chat": { "id": -100_200_300, "type": "supergroup" },
+                    "from": { "id": 777, "username": "stranger" },
+                    "message_thread_id": 42,
+                    "is_topic_message": true,
+                    "photo": [ { "file_id": "first", "file_size": 20 } ]
+                }
+            }),
+            serde_json::json!({
+                "message": {
+                    "message_id": 91,
+                    "media_group_id": "mixed-topic-album",
+                    "chat": { "id": -100_200_300, "type": "supergroup" },
+                    "from": { "id": 777, "username": "stranger" },
+                    "message_thread_id": 43,
+                    "is_topic_message": true,
+                    "photo": [ { "file_id": "second", "file_size": 20 } ]
+                }
+            }),
+        ];
+
+        assert!(
+            matches!(
+                ch.try_parse_media_group_with_unsupported(&updates, &[])
+                    .await,
+                UpdateDisposition::SkipPermanent
+            ),
+            "a media group that mixes topics must be rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_topic_authorizes_media_group_anchor_sender() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let mock_server = MockServer::start().await;
+        let photo_bytes = tiny_jpeg();
+        Mock::given(method("GET"))
+            .and(path_regex(r"/bot[^/]+/getFile$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "file_path": "photos/file_1.jpg" }
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/file/bot[^/]+/photos/file_1\.jpg$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(photo_bytes))
+            .mount(&mock_server)
+            .await;
+
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()])
+            .with_mock_api_base(mock_server.uri())
+            .with_workspace_dir(workspace.path().to_path_buf());
+        let update = serde_json::json!({
+            "message": {
+                "message_id": 92,
+                "media_group_id": "trusted-topic-album",
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "from": { "id": 777, "username": "stranger" },
+                "message_thread_id": 42,
+                "is_topic_message": true,
+                "photo": [ { "file_id": "best", "file_size": 20 } ],
+                "caption": "album from the trusted topic"
+            }
+        });
+
+        let msg = ch
+            .try_parse_media_group_with_unsupported(&[update], &[])
+            .await
+            .expect_parsed("a trusted-topic album must pass the anchor-sender gate");
+        assert_eq!(msg.reply_target, "-100200300:42");
+    }
+
+    #[test]
     fn trusted_group_does_not_admit_other_groups_or_dms() {
         let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300".into()]);
 
@@ -20368,6 +21044,37 @@ mod tests {
             resolution,
             crate::util::PendingApprovalResolution::Rejected,
             "trusted-group admission must not grant approval authority"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_topic_member_cannot_resolve_approval() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()]);
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        ch.pending_approvals.lock().await.insert(
+            "trusted-topic-approval".to_string(),
+            crate::util::PendingApproval {
+                sender: tx,
+                destination: "-100200300:42".to_string(),
+                tool_name: "shell".to_string(),
+            },
+        );
+
+        let resolution = crate::util::resolve_pending_approval(
+            &ch.pending_approvals,
+            "trusted-topic-approval",
+            ChannelApprovalResponse::Approve,
+            ch.is_any_user_allowed(["stranger", "777"]),
+            "-100200300:42",
+        )
+        .await;
+
+        assert_eq!(
+            resolution,
+            crate::util::PendingApprovalResolution::Rejected,
+            "trusted-topic admission must not grant approval authority"
         );
     }
 
@@ -22795,6 +23502,62 @@ mod tests {
             .await
             .expect_parsed("a trusted-group voice note must be transcribed");
         assert!(msg.content.contains("hello from the trusted group"));
+    }
+
+    #[tokio::test]
+    async fn trusted_topic_authorizes_voice_sender() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/bot[^/]+/getFile$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {"file_path": "voice/file.ogg"}
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/file/bot[^/]+/voice/file\.ogg$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0u8; 100]))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/transcribe$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "text": "hello from the trusted topic"
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let tc = zeroclaw_config::schema::TranscriptionConfig {
+            enabled: true,
+            api_key: Some("test_key".to_string()),
+            api_url: format!("{}/transcribe", mock_server.uri()),
+            max_duration_secs: 120,
+            ..Default::default()
+        };
+        let ch = telegram_channel_with_trusted_groups(false, vec!["-100200300:42".into()])
+            .with_mock_api_base(mock_server.uri())
+            .with_transcription(tc);
+        let update = serde_json::json!({
+            "message": {
+                "message_id": 93,
+                "voice": { "file_id": "voice_file", "duration": 4 },
+                "from": { "id": 777, "username": "stranger" },
+                "chat": { "id": -100_200_300, "type": "supergroup" },
+                "message_thread_id": 42,
+                "is_topic_message": true
+            }
+        });
+
+        let msg = ch
+            .try_parse_voice_message(&update)
+            .await
+            .expect_parsed("a trusted-topic voice note must be transcribed");
+        assert!(msg.content.contains("hello from the trusted topic"));
+        assert_eq!(msg.reply_target, "-100200300:42");
     }
 
     #[tokio::test]

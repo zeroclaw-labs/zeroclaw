@@ -598,10 +598,10 @@ mod tests {
     /// - The tool returns a successful result with the exact mocked
     ///   response content — a provider construction failure cannot
     ///   satisfy this assertion.
-    // Holding `std::sync::Mutex` across `.await` is intentional here:
-    // the lock serialises access to the process-global endpoint override
-    // and is never contended from within the same task.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "only two serial(qwen_oauth_endpoint) tests take this lock, so it is uncontended"
+    )]
     #[tokio::test]
     #[serial_test::serial(qwen_oauth_endpoint)]
     async fn llm_task_oauth_refresh_token_construction_is_async_safe() {
@@ -738,10 +738,10 @@ mod tests {
     /// Controlled failure: the external token exchange returns an HTTP
     /// error.  The provider-construction error must surface the OAuth
     /// failure provenance — no panic, no swallowed provenance.
-    // Holding `std::sync::Mutex` across `.await` is intentional here:
-    // the lock serialises access to the process-global endpoint override
-    // and is never contended from within the same task.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "only two serial(qwen_oauth_endpoint) tests take this lock, so it is uncontended"
+    )]
     #[tokio::test]
     #[serial_test::serial(qwen_oauth_endpoint)]
     async fn llm_task_oauth_refresh_token_failure_surfaced_normally() {

@@ -1,9 +1,3 @@
-#![allow(
-    clippy::to_string_in_format_args,
-    clippy::useless_format,
-    clippy::collapsible_if
-)]
-
 #[cfg(feature = "a2a")]
 pub mod a2a;
 pub mod acp;
@@ -40,6 +34,8 @@ pub mod dashboard_core;
 pub mod dashboard_session;
 pub mod node_tool;
 pub mod nodes;
+#[cfg(test)]
+mod oidc_refresh_handoff;
 pub mod openapi;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_webhook;
@@ -675,10 +671,10 @@ pub(crate) fn client_key_from_request(
         // Do not inherit a loopback peer exemption from a proxied path — that
         // would let a remote caller behind a same-host proxy skip per-client
         // limits. Prefer a non-loopback peer; otherwise a non-exempt sentinel.
-        if let Some(addr) = peer_addr {
-            if !addr.ip().is_loopback() {
-                return addr.ip().to_string();
-            }
+        if let Some(addr) = peer_addr
+            && !addr.ip().is_loopback()
+        {
+            return addr.ip().to_string();
         }
         return "unknown".to_string();
     }
@@ -1329,10 +1325,10 @@ async fn gateway_stop_requested(stopping: &mut tokio::sync::watch::Receiver<bool
 }
 
 /// Run the HTTP gateway using axum with proper HTTP/1.1 compliance.
-#[allow(clippy::too_many_lines)]
-// One parameter per daemon-owned dependency; a bundling struct would only
-// move the list. Matches the existing allowance on the runtime spawn paths.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one parameter per daemon-owned dependency; a bundling struct would only move the list"
+)]
 pub async fn run_gateway(
     host: &str,
     port: u16,
@@ -1382,7 +1378,10 @@ pub async fn run_gateway(
 
 /// Run the gateway with the live config authority owned by its daemon
 /// generation.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "supervised-run wiring: run_gateway's parameters plus the live config authority"
+)]
 pub async fn run_gateway_with_authority(
     host: &str,
     port: u16,
@@ -1421,8 +1420,10 @@ pub async fn run_gateway_with_authority(
 
 /// Run the supervised gateway with the daemon generation's channel-plugin
 /// webhook registry and live-config authority.
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::too_many_arguments)] // supervised-run wiring; params mirror run_gateway plus the plugin webhook registry
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run_gateway's bind settings and services plus supervision state"
+)]
 pub async fn run_gateway_with_plugin_webhooks(
     host: &str,
     port: u16,
@@ -2243,7 +2244,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         .filter(|p| !p.is_empty());
 
     // ── Tunnel ────────────────────────────────────────────────
-    let tunnel = match zeroclaw_runtime::tunnel::create_tunnel(&config.tunnel) {
+    let tunnel = match zeroclaw_tunnel::create_tunnel(&config.tunnel) {
         Ok(t) => t,
         Err(e) => {
             ::zeroclaw_log::record!(
@@ -2272,7 +2273,7 @@ pub async fn run_gateway_with_plugin_webhooks(
                 // own TLS; publish them as raw TCP passthrough where the
                 // provider supports it. Resolved from this run's config, the
                 // same source the daemon starts those listeners from.
-                let services = zeroclaw_runtime::tunnel::daemon_tcp_services(&config);
+                let services = zeroclaw_tunnel::daemon_tcp_services(&config);
                 match tun.publish_tcp_services(&services).await {
                     Ok(published) => {
                         for p in &published {
@@ -2673,7 +2674,10 @@ pub async fn run_gateway_with_plugin_webhooks(
         // ── Web Dashboard API routes ──
         .route("/api/status", get(dashboard_core::status))
         .route("/api/version/check", get(version::handle_version_check))
-        .route("/api/version/upgrade", post(version::handle_version_upgrade))
+        .route(
+            "/api/version/upgrade",
+            post(version::handle_version_upgrade),
+        )
         .route(
             "/api/version/upgrade/status",
             get(version::handle_version_upgrade_status),
@@ -2691,10 +2695,7 @@ pub async fn run_gateway_with_plugin_webhooks(
             "/api/sops/{name}/graph",
             get(api_sop_author::handle_sop_graph),
         )
-        .route(
-            "/api/sops/{name}/run",
-            post(api_sop_author::handle_sop_run),
-        )
+        .route("/api/sops/{name}/run", post(api_sop_author::handle_sop_run))
         .route(
             "/api/sops/{name}/rename",
             post(api_sop_author::handle_sop_rename),
@@ -3471,8 +3472,8 @@ async fn handle_pair(
                 "new client paired successfully"
             );
             let token_hash = PairingGuard::token_hash(&token);
-            if let Some(ref registry) = state.device_registry {
-                if let Err(e) = registry.register(
+            if let Some(ref registry) = state.device_registry
+                && let Err(e) = registry.register(
                     token_hash.clone(),
                     api_pairing::DeviceInfo {
                         id: uuid::Uuid::new_v4().to_string(),
@@ -3483,23 +3484,23 @@ async fn handle_pair(
                         ip_address: Some(rate_key.clone()),
                         capabilities: None,
                     },
-                ) {
-                    ::zeroclaw_log::record!(
-                        ERROR,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{e}")})),
-                        "device registry insert failed after successful legacy /pair; rolling back in-process token"
-                    );
-                    state.pairing.revoke_token_hash(&token_hash);
-                    let body = serde_json::json!({
-                        "paired": false,
-                        "persisted": false,
-                        "error": format!("Device registry error: {e}"),
-                        "message": "Pairing failed; the in-process token was not retained.",
-                    });
-                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(body));
-                }
+                )
+            {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"error": format!("{e}")})),
+                    "device registry insert failed after successful legacy /pair; rolling back in-process token"
+                );
+                state.pairing.revoke_token_hash(&token_hash);
+                let body = serde_json::json!({
+                    "paired": false,
+                    "persisted": false,
+                    "error": format!("Device registry error: {e}"),
+                    "message": "Pairing failed; the in-process token was not retained.",
+                });
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(body));
             }
             if let Err(err) = Box::pin(persist_pairing_tokens(&state)).await {
                 ::zeroclaw_log::record!(
@@ -4643,14 +4644,14 @@ async fn run_gateway_chat_streaming_response(
     continue_on_disconnect: bool,
     started_at: Instant,
 ) -> Response {
-    if let Some(err) = needs_quickstart_for(&state.model) {
-        if is_needs_quickstart_err(&err) {
-            let body = serde_json::json!({
-                "error": "needs_quickstart",
-                "url": "/quickstart"
-            });
-            return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
-        }
+    if let Some(err) = needs_quickstart_for(&state.model)
+        && is_needs_quickstart_err(&err)
+    {
+        let body = serde_json::json!({
+            "error": "needs_quickstart",
+            "url": "/quickstart"
+        });
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
     }
 
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<zeroclaw_api::agent::TurnEvent>(64);
