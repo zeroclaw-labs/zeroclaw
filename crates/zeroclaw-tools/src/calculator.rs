@@ -215,7 +215,6 @@ fn extract_values(args: &serde_json::Value, min_len: usize) -> Result<Vec<f64>, 
 
 fn format_num(n: f64) -> String {
     if n == n.floor() && n.abs() < 1e15 {
-        #[allow(clippy::cast_possible_truncation)]
         let rounded = n.round() as i128;
         format!("{rounded}")
     } else {
@@ -337,7 +336,6 @@ fn calc_factorial(args: &serde_json::Value) -> Result<String, String> {
     if x < 0.0 || x != x.floor() {
         return Err("Factorial requires a non-negative integer".to_string());
     }
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     let n = x.round() as u128;
     if n > 34 {
         return Err("Factorial input too large (max input: 34); 34! is the largest factorial that fits in a 128-bit integer".to_string());
@@ -468,7 +466,6 @@ fn calc_percentile(args: &serde_json::Value) -> Result<String, String> {
     values.sort_by(f64::total_cmp);
 
     let idx_f = p as f64 / 100.0 * (values.len() - 1) as f64;
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     let index = idx_f.round().clamp(0.0, (values.len() - 1) as f64) as usize;
     Ok(format_num(values[index]))
 }
