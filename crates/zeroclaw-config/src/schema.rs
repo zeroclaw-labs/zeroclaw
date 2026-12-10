@@ -1329,6 +1329,27 @@ impl ModelEndpoint for AzureEndpoint {
     }
 }
 
+/// Authentication selected independently for each Azure OpenAI alias.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AzureOpenAiAuthMethod {
+    #[default]
+    ApiKey,
+    ManagedIdentity,
+    WorkloadIdentity,
+    AzureCli,
+}
+
+impl AzureOpenAiAuthMethod {
+    #[must_use]
+    pub fn is_api_key(&self) -> bool {
+        *self == Self::ApiKey
+    }
+}
+
 /// Azure OpenAI model model_provider config. Carries the Azure-specific connection
 /// fields (`resource`, `deployment`, `api_version`) — the URI template
 /// substitutes `{resource}` and `{deployment}` at runtime. Operators can
@@ -1361,6 +1382,50 @@ pub struct AzureModelProviderConfig {
         alias = "azure_openai_api_version"
     )]
     pub api_version: Option<String>,
+    /// Credential source for this Azure OpenAI alias.
+    #[serde(default, skip_serializing_if = "AzureOpenAiAuthMethod::is_api_key")]
+    pub auth_method: AzureOpenAiAuthMethod,
+    /// Client ID of a user-assigned managed identity. Omit for system-assigned identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_identity_client_id: Option<String>,
+}
+
+impl AzureModelProviderConfig {
+    pub fn validate_auth(&self, alias: &str) -> Result<()> {
+        let prefix = format!("providers.models.azure.{alias}");
+        if let Some(client_id) = &self.managed_identity_client_id {
+            anyhow::ensure!(
+                self.auth_method == AzureOpenAiAuthMethod::ManagedIdentity
+                    && !client_id.trim().is_empty(),
+                "{prefix}.managed_identity_client_id requires managed_identity and a nonblank client ID"
+            );
+        }
+        if !self.auth_method.is_api_key() {
+            anyhow::ensure!(
+                self.base
+                    .api_key
+                    .as_deref()
+                    .is_none_or(|key| key.trim().is_empty()),
+                "{prefix}.api_key cannot be combined with Azure identity authentication"
+            );
+            anyhow::ensure!(
+                self.resource.as_deref().is_some_and(|resource| {
+                    !resource.is_empty()
+                        && resource
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }),
+                "{prefix}.resource must be an Azure resource name"
+            );
+            anyhow::ensure!(
+                self.deployment
+                    .as_deref()
+                    .is_some_and(|deployment| !deployment.trim().is_empty()),
+                "{prefix}.deployment must name an Azure deployment"
+            );
+        }
+        Ok(())
+    }
 }
 
 // ── Anthropic ──
@@ -26546,6 +26611,9 @@ impl Config {
             );
         }
 
+        for (alias, cfg) in &self.providers.models.azure {
+            cfg.validate_auth(alias)?;
+        }
         // Ollama cloud-routing safety checks
         for (alias, cfg) in &self.providers.models.ollama {
             let entry = &cfg.base;
@@ -41017,6 +41085,65 @@ model = "primary-model"
                 .contains("refusing to overwrite existing config"),
         );
         assert_eq!(written, original);
+    }
+
+    #[test]
+    fn azure_identity_aliases_validate_without_persisted_credentials() {
+        let raw = r#"
+schema_version = 4
+[providers.models.azure.work]
+model = "gpt-4o"
+resource = "example-resource"
+deployment = "example-deployment"
+auth_method = "managed_identity"
+managed_identity_client_id = "example-client"
+
+[providers.models.azure.legacy]
+api_key = "synthetic-key"
+resource = "example-resource"
+deployment = "example-deployment"
+"#;
+        let mut config = crate::migration::migrate_to_current(raw).unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config.providers.models.azure["legacy"].auth_method,
+            AzureOpenAiAuthMethod::ApiKey
+        );
+        let serialized = toml::to_string(&config.providers.models.azure["work"]).unwrap();
+        assert!(serialized.contains("managed_identity"));
+        assert!(!serialized.contains("api_key"));
+
+        let old = crate::migration::migrate_to_current(
+            r#"
+schema_version = 2
+[providers.models.azure]
+api_key = "synthetic-legacy-key"
+azure_openai_resource = "example-resource"
+azure_openai_deployment = "example-deployment"
+"#,
+        )
+        .unwrap();
+        let legacy = &old.providers.models.azure["default"];
+        assert!(legacy.auth_method.is_api_key());
+        assert_eq!(legacy.base.api_key.as_deref(), Some("synthetic-legacy-key"));
+
+        let work = config.providers.models.azure.get_mut("work").unwrap();
+        work.base.api_key = Some("synthetic-identity-conflict".into());
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("providers.models.azure.work.api_key"));
+        assert!(!error.contains("synthetic-identity-conflict"));
+
+        let work = config.providers.models.azure.get_mut("work").unwrap();
+        work.base.api_key = None;
+        work.auth_method = AzureOpenAiAuthMethod::WorkloadIdentity;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("providers.models.azure.work.managed_identity_client_id"));
+
+        let work = config.providers.models.azure.get_mut("work").unwrap();
+        work.managed_identity_client_id = None;
+        work.resource = Some("example.invalid/".into());
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("providers.models.azure.work.resource"));
     }
 
     #[test]
