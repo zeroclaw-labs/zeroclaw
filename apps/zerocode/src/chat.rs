@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::{
     Arc,
@@ -42,6 +42,8 @@ use crate::theme;
 use crate::turn_status::TurnStatus;
 
 mod context_menu;
+#[cfg(all(test, not(windows)))]
+use context_menu::PATH_CONTEXT_ACTIONS;
 #[cfg(test)]
 use context_menu::{
     CHARACTER_SELECTION_CONTEXT_ACTIONS, QUEUE_CONTEXT_ACTIONS, TRANSCRIPT_CONTEXT_ACTIONS,
@@ -52,6 +54,7 @@ use context_menu::{
 };
 
 mod message_queue;
+mod session_lookup;
 mod transcript_layout;
 use message_queue::{AdmissionError, MessageQueue, QueuePauseReason};
 pub(crate) use message_queue::{QueueItemStatus, QueuedMessage};
@@ -456,6 +459,9 @@ pub(crate) struct ResumeEntry {
     /// red sidebar dot is carried here. `SessionLost` is not carried: the
     /// rebuild re-attaches the session, which is what clears it.
     turn_failed: bool,
+    /// Bounded cleanup notice captured while the old pane was disconnected.
+    /// It is restored only after the replacement pane successfully adopts.
+    cleanup_notice: Option<String>,
 }
 
 /// Client-owned queue and composer state that cannot be reconstructed from the
@@ -479,6 +485,19 @@ enum SessionError {
     /// Notification recovery exhausted its bounded retries. Queued input is
     /// retained and an explicit focus/enqueue action retries reconciliation.
     ResyncFailed,
+}
+
+/// The fallback outcome line, naming the question it settles. A blank
+/// question leaves the outcome alone.
+fn elicitation_outcome_note(question: &str, outcome: &str) -> String {
+    let question = question.trim();
+    if question.is_empty() {
+        return outcome.to_string();
+    }
+    crate::i18n::t_args(
+        "zc-chat-elicitation-outcome-note",
+        &[("outcome", outcome), ("question", question)],
+    )
 }
 
 /// Classify a failed turn's daemon error text for `SessionError`. Single
@@ -508,6 +527,14 @@ pub(crate) struct Chat {
     git_branch_rx: mpsc::Receiver<GitStatusUpdate>,
     /// In-flight git_branch refresh; gates repeat fetches until result arrives.
     git_branch_inflight: bool,
+    /// Last `path_open::path_links_generation` seen; a change means a path's
+    /// link status resolved in the background and the transcript must restyle.
+    path_links_generation: u64,
+    /// Outcomes of path opens/reveals. Their filesystem checks run off the
+    /// event loop (a slow mount must not freeze input), so any notice they
+    /// raise comes back here for the session that asked.
+    path_open_tx: mpsc::Sender<PathOpenNotice>,
+    path_open_rx: mpsc::Receiver<PathOpenNotice>,
     /// Background model-catalog fetch result, routed back so the Loading
     /// picker can swap to the populated list without blocking the draw loop.
     model_fetch_tx: mpsc::Sender<ModelFetchResult>,
@@ -524,6 +551,10 @@ pub(crate) struct Chat {
     session_resync_tx: mpsc::Sender<SessionResyncResult>,
     session_resync_rx: mpsc::Receiver<SessionResyncResult>,
     session_resync_in_flight: HashMap<String, ResyncInFlight>,
+    /// One explicit read, independent of recovery and its dispatch gate.
+    session_refresh_tx: mpsc::Sender<Result<SessionResyncSnapshot, SessionRefreshError>>,
+    session_refresh_rx: mpsc::Receiver<Result<SessionResyncSnapshot, SessionRefreshError>>,
+    session_refresh: Option<SessionRefreshAttempt>,
     /// Request-form `session/prompt` completions. Terminal notifications remain
     /// transcript authority; this channel only prevents a lost terminal frame
     /// from leaving the matching local turn stuck in flight.
@@ -551,6 +582,9 @@ pub(crate) struct Chat {
     /// stay here so a later explicit retry or transport reconnect can recover
     /// them without losing their client-owned queues.
     resume_backgrounds: Vec<ResumeEntry>,
+    /// A cleanup failure belongs to the transport handoff, not to the old
+    /// pane. Keep its sanitized message until a rebuilt pane can surface it.
+    reconnect_cleanup_notice: Option<String>,
     /// List rect of the agent picker, recorded each draw so mouse clicks in the
     /// PickAgent phase can map a row to a selection. Default until first draw.
     pick_agent_list_area: Rect,
@@ -559,7 +593,7 @@ pub(crate) struct Chat {
     pick_agent_double_click: crate::mouse::DoubleClickTracker,
     /// Double-click tracker for the session picker: a second click on the same row
     /// resumes that saved session, matching the keyboard Enter.
-    session_list_double_click: crate::mouse::DoubleClickTracker,
+    session_list_double_click: crate::mouse::DoubleClickTracker<String>,
     /// Double-click tracker for normal-mode transcript word selection.
     transcript_double_click: crate::mouse::DoubleClickTracker,
     /// One-shot app-level Help request, set by the `/help` slash command and
@@ -623,6 +657,17 @@ struct SessionResyncResult {
     result: Result<SessionResyncSnapshot, String>,
 }
 
+struct SessionRefreshAttempt {
+    session_id: String,
+    turn_generation: u64,
+    invalidated: bool,
+}
+
+enum SessionRefreshError {
+    Busy,
+    Failed(String),
+}
+
 /// How a resync reconciles with the daemon before reloading the transcript.
 ///
 /// Single source of truth for the two recovery behaviours:
@@ -677,6 +722,10 @@ struct LagReattach {
     /// `zc-queue-dispatch-failed` notice after the reload that consumes this
     /// carrier clears the info bar. `None` when the response was `Ok`.
     prompt_error: Option<String>,
+    /// The turn took an accepted steer and its terminal frame said it ended
+    /// early, so the `zc-steer-ended-early` warning that frame set must be
+    /// re-applied after the terminal reload clears the info bar.
+    steer_ended_early: bool,
 }
 
 /// Which resync notice a reloaded transcript opens with. Decided in
@@ -873,13 +922,57 @@ fn should_retry_on_entry(phase: &ChatPhase) -> bool {
     matches!(phase, ChatPhase::Error(_) | ChatPhase::PickAgent { .. })
 }
 
+/// What a `session/steer` call tells the client about delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SteerOutcome {
+    /// The daemon took the message into the running turn.
+    Accepted,
+    /// The daemon answered and did not take it (refusal or an error reply,
+    /// including an older daemon without the method). Safe to queue.
+    Refused,
+    /// No daemon answer: a timeout, or the connection dropped while the
+    /// request was out. The daemon may still have taken it.
+    Unknown,
+}
+
+impl SteerOutcome {
+    /// `transport_down` is whether the connection was lost by the time the
+    /// reply resolved. Only an error reply the daemon itself sent counts as a
+    /// refusal; client-side failures (closed transport, dropped request,
+    /// undecodable reply) leave delivery unknown so the text is never queued
+    /// for a second run.
+    fn from_reply(
+        reply: anyhow::Result<crate::client::SessionSteerResult>,
+        transport_down: bool,
+    ) -> Self {
+        match reply {
+            Ok(result) if result.accepted => Self::Accepted,
+            Ok(_) => Self::Refused,
+            Err(_) if transport_down => Self::Unknown,
+            Err(error) => match error.downcast_ref::<crate::jsonrpc::JsonRpcError>() {
+                // The client synthesizes INTERNAL_ERROR for a closed or
+                // dropped transport; the daemon's steer refusals use
+                // specific codes.
+                Some(rpc_error)
+                    if rpc_error.code != crate::jsonrpc::error_codes::INTERNAL_ERROR =>
+                {
+                    Self::Refused
+                }
+                _ => Self::Unknown,
+            },
+        }
+    }
+}
+
 impl Chat {
     pub(crate) fn new(rpc: Arc<RpcClient>, pane_kind: PaneKind) -> Self {
         let (git_branch_tx, git_branch_rx) = mpsc::channel(4);
         let (model_fetch_tx, model_fetch_rx) = mpsc::channel(4);
+        let (path_open_tx, path_open_rx) = mpsc::channel(4);
         let (session_reattach_tx, session_reattach_rx) =
             mpsc::channel(MAX_TRACKED_SESSIONS_PER_PANE);
         let (session_resync_tx, session_resync_rx) = mpsc::channel(MAX_TRACKED_SESSIONS_PER_PANE);
+        let (session_refresh_tx, session_refresh_rx) = mpsc::channel(1);
         let (prompt_completion_tx, prompt_completion_rx) =
             mpsc::channel(MAX_TRACKED_SESSIONS_PER_PANE);
         Self {
@@ -889,6 +982,9 @@ impl Chat {
             git_branch_tx,
             git_branch_rx,
             git_branch_inflight: false,
+            path_links_generation: crate::path_open::path_links_generation(),
+            path_open_tx,
+            path_open_rx,
             model_fetch_tx,
             model_fetch_rx,
             session_reattach_tx,
@@ -897,6 +993,9 @@ impl Chat {
             session_resync_tx,
             session_resync_rx,
             session_resync_in_flight: HashMap::new(),
+            session_refresh_tx,
+            session_refresh_rx,
+            session_refresh: None,
             prompt_completion_tx,
             prompt_completion_rx,
             phase: ChatPhase::PickAgent {
@@ -911,6 +1010,7 @@ impl Chat {
             last_focused_sid: None,
             resume_focused: None,
             resume_backgrounds: Vec::new(),
+            reconnect_cleanup_notice: None,
             pick_agent_list_area: Rect::default(),
             pick_agent_double_click: crate::mouse::DoubleClickTracker::new(),
             session_list_double_click: crate::mouse::DoubleClickTracker::new(),
@@ -988,6 +1088,12 @@ impl Chat {
                         .session_resync_in_flight
                         .contains_key(&state.session_id),
                 turn_failed: state.last_error == Some(SessionError::TurnFailed),
+                // Only the focused pane can display this notice. Cloning keeps
+                // it available when a transactional rebuild fails mid-flight.
+                cleanup_notice: summary
+                    .focused
+                    .then(|| self.reconnect_cleanup_notice.clone())
+                    .flatten(),
             });
         }
 
@@ -1013,6 +1119,39 @@ impl Chat {
             entries.push(entry);
         }
         entries
+    }
+
+    /// On transport loss, release dispatched clipboard temporaries in every
+    /// tracked session while preserving draft and queued attachments.
+    pub(crate) fn cleanup_active_turn_on_disconnect(&mut self) {
+        if let Some(notice) = self.cleanup_active_turn_temporaries().notice() {
+            if let ChatPhase::Active(state) = &mut self.phase {
+                // The current pane may be replaced after a successful
+                // reconnect, so retain the sanitized message for handoff.
+                self.reconnect_cleanup_notice = Some(notice.clone());
+                state.set_info_notice(notice);
+            } else {
+                eprintln!("zerocode: {notice}");
+            }
+        }
+    }
+
+    /// Reclaim dispatched clipboard temporaries when the TUI exits normally.
+    /// This deliberately leaves composer and queued attachments untouched:
+    /// those inputs are not active turns and may be user-selected files.
+    pub(crate) fn cleanup_active_turn_on_shutdown(&mut self) {
+        let _ = self.cleanup_active_turn_temporaries();
+    }
+
+    fn cleanup_active_turn_temporaries(&mut self) -> CleanupReport {
+        let mut report = CleanupReport::default();
+        if let ChatPhase::Active(state) = &mut self.phase {
+            report.merge(state.cleanup_active_turn_attachments());
+        }
+        for state in &mut self.background {
+            report.merge(state.cleanup_active_turn_attachments());
+        }
+        report
     }
 
     /// Finalize the old pane only after every replacement pane has built.
@@ -1212,6 +1351,9 @@ impl Chat {
             return false;
         };
         let incoming = self.background.remove(idx);
+        if let Some(attempt) = self.session_refresh.as_mut() {
+            attempt.invalidated = true;
+        }
         // Swap with the focused session; a non-Active phase (picker, error)
         // is simply replaced — clicking a session row leaves those flows.
         match std::mem::replace(&mut self.phase, ChatPhase::Active(Box::new(incoming))) {
@@ -1751,6 +1893,7 @@ impl Chat {
             interrupted: false,
             recovery_required: false,
             turn_failed: false,
+            cleanup_notice: None,
         });
         self.pick_or_start_session(&agent_alias).await;
     }
@@ -2351,6 +2494,7 @@ impl Chat {
                         entry.interrupted,
                         entry.recovery_required,
                         entry.turn_failed,
+                        entry.cleanup_notice,
                     );
                 }
                 if !self.session_order.contains(&state.session_id) {
@@ -2558,6 +2702,7 @@ impl Chat {
             entry.interrupted,
             entry.recovery_required,
             entry.turn_failed,
+            entry.cleanup_notice.clone(),
         );
         Ok(state)
     }
@@ -2702,6 +2847,11 @@ impl Chat {
                         // their stream too, so transcripts and status dots
                         // stay current while unfocused.
                         let sid = update.session_id().to_string();
+                        if let Some(attempt) = self.session_refresh.as_mut()
+                            && attempt.session_id == sid
+                        {
+                            attempt.invalidated = true;
+                        }
                         let mut terminal_reconcile = false;
                         if !self.session_resync_in_flight.contains_key(&sid)
                             && let Some(state) = self.state_for_session_mut(&sid)
@@ -2886,6 +3036,7 @@ impl Chat {
                     generation,
                     carried: None,
                     prompt_error,
+                    steer_ended_early: false,
                 });
             }
             settled = true;
@@ -2899,6 +3050,11 @@ impl Chat {
     }
 
     fn begin_session_resync(&mut self, session_id: String, mode: SessionResyncMode) {
+        if let Some(attempt) = self.session_refresh.as_mut()
+            && attempt.session_id == session_id
+        {
+            attempt.invalidated = true;
+        }
         // Ownership evidence exists only for `Reattach`, and only while the
         // pane's own prompt is still outstanding: read it before the prepare
         // below mutates the state.
@@ -2926,7 +3082,6 @@ impl Chat {
         let tx = self.session_resync_tx.clone();
         if let Some(state) = self.state_for_session_mut(&session_id) {
             let approval = state.pending_approval.take();
-            let elicitation = state.pending_elicitation.take();
             match mode {
                 // Cancel is on its way to the daemon: the visible turn is
                 // abandoned now, before the terminal confirmation.
@@ -2944,10 +3099,8 @@ impl Chat {
             if let Some(approval) = approval {
                 Self::reject_stale_approval(&rpc, session_id.clone(), approval.request_id);
             }
-            if let Some(elicitation) = elicitation {
-                Self::answer_cancel(&rpc, elicitation.request_id);
-            }
         }
+        self.answer_withdrawn_elicitations();
 
         tokio::spawn(async move {
             let result = Self::confirm_and_reload_with_retry(&rpc, &session_id, mode).await;
@@ -3151,6 +3304,8 @@ impl Chat {
                         } else {
                             None
                         };
+                        let steer_ended_early =
+                            terminal_followup && lag.as_ref().is_some_and(|l| l.steer_ended_early);
                         let prompt_error = lag.and_then(|l| l.prompt_error);
                         let notice = if terminal_followup {
                             ResyncNotice::TurnFinished
@@ -3167,6 +3322,7 @@ impl Chat {
                             notice,
                             carried,
                             prompt_error,
+                            steer_ended_early,
                         );
                         state.message_count = snapshot.message_count;
                         if let Some(plan) = snapshot.plan {
@@ -3229,6 +3385,128 @@ impl Chat {
     fn drain_session_resync_results(&mut self) {
         while let Ok(update) = self.session_resync_rx.try_recv() {
             self.apply_session_resync_result(update);
+        }
+    }
+
+    fn begin_session_refresh(&mut self) {
+        if self.session_refresh.is_some() {
+            return;
+        }
+        let ChatPhase::Active(state) = &mut self.phase else {
+            return;
+        };
+        if state.last_error == Some(SessionError::ResyncFailed) {
+            state.set_info_notice(crate::i18n::t("zc-chat-refresh-recovery-required"));
+            return;
+        }
+        if state.refresh_is_busy()
+            || self
+                .session_resync_in_flight
+                .contains_key(&state.session_id)
+            || self.session_reattach_in_flight.contains(&state.session_id)
+        {
+            state.set_info_notice(crate::i18n::t("zc-chat-refresh-busy"));
+            return;
+        }
+        let session_id = state.session_id.clone();
+        self.session_refresh = Some(SessionRefreshAttempt {
+            session_id: session_id.clone(),
+            turn_generation: state.turn_generation,
+            invalidated: false,
+        });
+        state.set_info_notice(crate::i18n::t("zc-chat-refresh-started"));
+        let rpc = self.rpc.clone();
+        let tx = self.session_refresh_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::time::timeout(Duration::from_secs(20), async {
+                let before = rpc
+                    .session_state(&session_id)
+                    .await
+                    .map_err(|e| SessionRefreshError::Failed(e.to_string()))?;
+                if before.state != "idle" {
+                    return Err(SessionRefreshError::Busy);
+                }
+                let messages = rpc
+                    .session_messages(&session_id)
+                    .await
+                    .map_err(|e| SessionRefreshError::Failed(e.to_string()))?;
+                if messages.start != 0 || messages.total != messages.messages.len() {
+                    return Err(SessionRefreshError::Failed(crate::i18n::t(
+                        "zc-chat-refresh-incomplete",
+                    )));
+                }
+                let after = rpc
+                    .session_state(&session_id)
+                    .await
+                    .map_err(|e| SessionRefreshError::Failed(e.to_string()))?;
+                if after.state != "idle" {
+                    return Err(SessionRefreshError::Busy);
+                }
+                Ok(SessionResyncSnapshot {
+                    messages: messages.messages,
+                    message_count: messages.total,
+                    plan: after.plan,
+                    turn_running: false,
+                })
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(SessionRefreshError::Failed(crate::i18n::t(
+                    "zc-chat-refresh-timeout",
+                )))
+            });
+            let _ = tx.send(result).await;
+        });
+    }
+
+    fn drain_session_refresh_results(&mut self) {
+        while let Ok(result) = self.session_refresh_rx.try_recv() {
+            let Some(attempt) = self.session_refresh.take() else {
+                continue;
+            };
+            let ChatPhase::Active(state) = &mut self.phase else {
+                continue;
+            };
+            if state.session_id != attempt.session_id {
+                continue;
+            }
+            if attempt.invalidated
+                || state.turn_generation != attempt.turn_generation
+                || state.refresh_is_busy()
+            {
+                state.set_info_notice(crate::i18n::t("zc-chat-refresh-stale"));
+                continue;
+            }
+            let notice = match result {
+                Ok(snapshot) => match state
+                    .refresh_history(snapshot.messages, self.pane_kind == PaneKind::Acp)
+                {
+                    Ok(()) => {
+                        state.message_count = snapshot.message_count;
+                        if let Some(plan) = snapshot.plan {
+                            let visible = state.todo_tracker.is_visible();
+                            state.todo_tracker.set_plan(plan);
+                            // Refresh updates the plan without changing the reading layout.
+                            // Installing it consumes the one-time auto-pop as usual.
+                            if state.todo_tracker.is_visible() != visible {
+                                state.todo_tracker.toggle();
+                            }
+                        }
+                        crate::widgets::InfoMessage::note(crate::i18n::t("zc-chat-refreshed"))
+                    }
+                    Err(error) => crate::widgets::InfoMessage::error(crate::i18n::t_args(
+                        "zc-chat-refresh-failed",
+                        &[("error", &error)],
+                    )),
+                },
+                Err(SessionRefreshError::Busy) => {
+                    crate::widgets::InfoMessage::note(crate::i18n::t("zc-chat-refresh-busy"))
+                }
+                Err(SessionRefreshError::Failed(error)) => crate::widgets::InfoMessage::error(
+                    crate::i18n::t_args("zc-chat-refresh-failed", &[("error", &error)]),
+                ),
+            };
+            state.info_message = Some(notice);
         }
     }
 
@@ -3326,10 +3604,30 @@ impl Chat {
     }
 
     fn settle_stuck_cancel(&mut self) {
+        let rpc = self.rpc.clone();
+        // Frames are held back while a resync owns the session, so silence
+        // there says nothing about the daemon; the resync result decides.
+        let resyncs = &self.session_resync_in_flight;
         let mut settled = false;
         let mut settle = |state: &mut ChatState| {
-            if !state.cancel_watchdog_expired() {
+            if !state.cancel_watchdog_expired() || resyncs.contains_key(&state.session_id) {
                 return;
+            }
+            // The turn is abandoned locally, so an approval or question it asked
+            // for after the cancel must not keep owning the composer. The
+            // question's outcome is recorded against this turn before the
+            // queue can start the next one; its `cancel` reply is scheduled
+            // later in this tick.
+            if let Some(approval) = state.pending_approval.take() {
+                Self::reject_stale_approval(&rpc, state.session_id.clone(), approval.request_id);
+            }
+            if let Some(question) = state.pending_elicitation.take() {
+                state.record_elicitation_outcome(
+                    &question.message,
+                    crate::i18n::t("zc-chat-elicitation-expired"),
+                );
+                state.pending_elicitation = Some(question);
+                state.withdraw_pending_elicitation(false);
             }
             state
                 .entries
@@ -3391,6 +3689,19 @@ impl Chat {
     }
 
     async fn execute_context_menu_request(&mut self, request: ChatContextMenuRequest) {
+        if self.rpc.transport() != crate::client::Transport::Local
+            && match &request {
+                ChatContextMenuRequest::OpenUrl(target)
+                | ChatContextMenuRequest::CopyUrl(target) => {
+                    crate::path_open::is_path_target(target)
+                }
+                ChatContextMenuRequest::RevealPath(_)
+                | ChatContextMenuRequest::AddPathToChat(_) => true,
+                _ => false,
+            }
+        {
+            return;
+        }
         match request {
             ChatContextMenuRequest::AddToChat(target) => {
                 let ChatPhase::Active(ref mut state) = self.phase else {
@@ -3410,33 +3721,54 @@ impl Chat {
                 let ChatPhase::Active(ref mut state) = self.phase else {
                     return;
                 };
-                if !state.copy_text_and_clear_selection(&target.text) {
+                let Some(outcome) = state.copy_text_and_clear_selection(&target.text) else {
                     return;
-                }
+                };
                 match target.kind {
                     CopyHitKind::Code => {
-                        state.set_copy_feedback(CopyFeedbackTarget::Code(target.group));
+                        state.set_copy_feedback(CopyFeedbackTarget::Code(target.group), outcome);
                     }
                     CopyHitKind::Message | CopyHitKind::Transcript => {
-                        state.set_overlay_copy_feedback(target.rect);
+                        state.set_overlay_copy_feedback(target.rect, outcome);
                     }
                 }
             }
             ChatContextMenuRequest::OpenUrl(url) => {
-                let result = crate::url_open::open(&url).await;
+                let session_id = self.active_session_id_for_notice();
+                let notice = open_link_target(
+                    &url,
+                    self.rpc.transport() == crate::client::Transport::Local,
+                    &session_id,
+                    &self.path_open_tx,
+                )
+                .await;
                 if let ChatPhase::Active(ref mut state) = self.phase
-                    && let Err(error) = result
+                    && let Some(notice) = notice
                 {
-                    state.set_info_notice(crate::i18n::t_args(
-                        "zc-chat-open-link-failed",
-                        &[("error", &error.to_string())],
-                    ));
+                    state.set_info_notice(notice);
+                }
+            }
+            ChatContextMenuRequest::RevealPath(path) => {
+                let session_id = self.active_session_id_for_notice();
+                spawn_path_action(
+                    PathAction::Reveal,
+                    path,
+                    session_id,
+                    self.path_open_tx.clone(),
+                );
+            }
+            ChatContextMenuRequest::AddPathToChat(path) => {
+                let ChatPhase::Active(ref mut state) = self.phase else {
+                    return;
+                };
+                let span = crate::path_open::markdown_code_span(&path);
+                if state.input_bar.append_text_at_end(&span) {
+                    state.mark_dirty_full();
                 }
             }
             ChatContextMenuRequest::CopyUrl(url) => {
-                crate::mouse::copy_osc52(&url);
                 if let ChatPhase::Active(ref mut state) = self.phase {
-                    state.set_info_notice(crate::i18n::t("zc-chat-copied-clipboard"));
+                    let _ = state.copy_text(&url);
                 }
             }
             ChatContextMenuRequest::Queue { id, action } => match action {
@@ -3458,8 +3790,7 @@ impl Chat {
                     let Some(text) = state.queued_text(id).filter(|text| !text.is_empty()) else {
                         return;
                     };
-                    crate::mouse::copy_osc52(&text);
-                    state.set_info_notice(crate::i18n::t("zc-chat-copied-clipboard"));
+                    let _ = state.copy_text(&text);
                 }
                 ChatContextMenuAction::AddToChat => {}
                 ChatContextMenuAction::Edit => {
@@ -3484,7 +3815,12 @@ impl Chat {
                         state.delete_queued_by_id(id);
                     }
                 }
-                ChatContextMenuAction::OpenLink | ChatContextMenuAction::CopyLink => {}
+                ChatContextMenuAction::OpenLink
+                | ChatContextMenuAction::CopyLink
+                | ChatContextMenuAction::OpenPath
+                | ChatContextMenuAction::RevealPath
+                | ChatContextMenuAction::CopyPath
+                | ChatContextMenuAction::AddPathToChat => {}
             },
         }
     }
@@ -3795,11 +4131,83 @@ impl Chat {
         self.drain_notifications();
         self.drain_session_resync_results();
         self.drain_prompt_completions();
+        self.drain_session_refresh_results();
         self.settle_stuck_cancel();
         self.drain_git_branch_results();
         self.drain_model_fetch_results();
         self.drain_session_reattach_results();
+        self.answer_withdrawn_elicitations();
         self.maybe_refresh_git_branch();
+        self.refresh_resolved_path_links();
+        self.drain_path_open_notices();
+    }
+
+    fn refresh_resolved_path_links(&mut self) {
+        let generation = crate::path_open::path_links_generation();
+        if generation == self.path_links_generation {
+            return;
+        }
+        self.path_links_generation = generation;
+        if let ChatPhase::Active(ref mut state) = self.phase {
+            // Only link styling and hit regions change; the text does not,
+            // so a selection, open menu or half-finished click survives.
+            state.mark_path_links_restyle();
+        }
+        // Mark parked sessions too: a path check finishing while another
+        // session is active leaves them with stale cached lines, and
+        // switching back restores that cache without marking dirty.
+        for state in &mut self.background {
+            state.mark_path_links_restyle();
+        }
+    }
+
+    fn drain_path_open_notices(&mut self) {
+        while let Ok(result) = self.path_open_rx.try_recv() {
+            if let Some(state) = self.state_for_session_mut(&result.session_id) {
+                state.set_info_notice(result.notice);
+            }
+        }
+    }
+
+    fn active_session_id_for_notice(&self) -> String {
+        match &self.phase {
+            ChatPhase::Active(state) => state.session_id.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// Send the `cancel` every withdrawn elicitation still owes the daemon,
+    /// and note each one in its transcript. Runs after the resync drain, so
+    /// a note for a prompt dropped by a reload lands after the reloaded
+    /// history rather than being wiped by it.
+    fn answer_withdrawn_elicitations(&mut self) {
+        let rpc = self.rpc.clone();
+        let resyncs = &self.session_resync_in_flight;
+        let answer = |state: &mut ChatState| {
+            for mut withdrawn in state.take_withdrawn_elicitations() {
+                if let Some(request_id) = withdrawn.request_id.take() {
+                    Self::answer_cancel(&rpc, request_id);
+                }
+                if withdrawn.note {
+                    if resyncs.contains_key(&state.session_id) {
+                        // Reply immediately, but retain the note until the reload
+                        // can no longer replace the transcript containing it.
+                        state.withdrawn_elicitations.push(withdrawn);
+                        continue;
+                    }
+                    state.record_elicitation_outcome(
+                        &withdrawn.question,
+                        crate::i18n::t("zc-chat-elicitation-withdrawn"),
+                    );
+                }
+            }
+        };
+        if let ChatPhase::Active(state) = &mut self.phase {
+            answer(state);
+        }
+        for state in self.background.iter_mut() {
+            answer(state);
+        }
     }
 
     /// Whether live transport state is waiting for `tick_transport_events`.
@@ -3813,6 +4221,8 @@ impl Chat {
             || !self.prompt_completion_rx.is_empty()
             || !self.session_resync_rx.is_empty()
             || !self.session_reattach_rx.is_empty()
+            || !self.path_open_rx.is_empty()
+            || !self.session_refresh_rx.is_empty()
     }
 
     #[cfg(test)]
@@ -3903,7 +4313,14 @@ impl Chat {
                 explorer.render(frame, area);
             }
             ChatPhase::Active(state) => {
-                render_with_plan_placement(frame, state, area, self.pane_kind, plan_placement);
+                render_with_plan_placement(
+                    frame,
+                    state,
+                    area,
+                    self.pane_kind,
+                    plan_placement,
+                    self.rpc.transport() == crate::client::Transport::Local,
+                );
             }
             ChatPhase::Error(msg) => {
                 draw_error(frame, area, msg, &self.pane_kind.name());
@@ -4202,12 +4619,20 @@ impl Chat {
                     // Build the response without holding the modal borrow,
                     // then answer the daemon. For an invalid multi-select
                     // (bounds unmet) keep the modal open.
-                    let payload = state
-                        .pending_elicitation
-                        .as_ref()
-                        .and_then(|e| e.accept_content().map(|c| (e.request_id.clone(), c)));
-                    if let Some((id, content)) = payload {
-                        state.pending_elicitation = None;
+                    let payload = state.pending_elicitation.as_ref().and_then(|e| {
+                        e.accept_content()
+                            .map(|c| (e.request_id.clone(), c, e.answer_summary()))
+                    });
+                    if let Some((id, content, answer)) = payload
+                        && let Some(e) = state.pending_elicitation.take()
+                    {
+                        state.record_elicitation_outcome(
+                            &e.message,
+                            crate::i18n::t_args(
+                                "zc-chat-elicitation-answered",
+                                &[("answer", &answer)],
+                            ),
+                        );
                         state.mark_dirty_full();
                         self.rpc.respond_to_inbound_request(
                             id,
@@ -4222,6 +4647,10 @@ impl Chat {
                 }
                 Some(ModalAction::Cancel) => {
                     if let Some(e) = state.pending_elicitation.take() {
+                        state.record_elicitation_outcome(
+                            &e.message,
+                            crate::i18n::t("zc-chat-elicitation-cancelled"),
+                        );
                         state.mark_dirty_full();
                         let id = e.request_id;
                         self.rpc.respond_to_inbound_request(
@@ -4296,10 +4725,29 @@ impl Chat {
             return false;
         }
 
+        // Refresh preserves transcript selection, but yields to modal overlays,
+        // ordinary typing, and the focused composer's live input bindings.
+        let refresh_yields_to_composer = state.composer_owns_text_input()
+            && (crate::keymap::InputBarAction::from_chord(&key).is_some()
+                || !crate::keymap::action_bypasses_text_input(
+                    crate::keymap::ChatTabAction::RefreshSession,
+                    &key,
+                ));
+        if crate::keymap::ChatTabAction::from_chord(&key)
+            == Some(crate::keymap::ChatTabAction::RefreshSession)
+            && !refresh_yields_to_composer
+        {
+            self.begin_session_refresh();
+            return false;
+        }
+
         // The focused composer owns its editing chords before queue shortcuts
         // or transcript copy. Modals and browse mode retain first refusal.
         if state.composer_owns_text_input() && state.input_bar.claims_edit_key(&key) {
-            state.input_bar.handle_key(key);
+            if let InputBarAction::StatusMessage(message) = state.input_bar.handle_key(key) {
+                let cleanup_notice = state.input_bar.take_cleanup_report().notice();
+                state.set_info_notice(append_cleanup_notice(message, cleanup_notice));
+            }
             return false;
         }
 
@@ -4407,18 +4855,66 @@ impl Chat {
         let chat_action = ChatTabAction::from_chord(&key);
         let chat_action_bypasses_text_input = chat_action.is_some_and(|action| {
             !matches!(action, ChatTabAction::ApprovalApprove)
+                && !(action == ChatTabAction::RefreshSession && refresh_yields_to_composer)
                 && crate::keymap::action_bypasses_text_input(action, &key)
         });
 
         // Enter (slash commands + submit), text input, cursor, backspace.
         // It does NOT handle approval, selection, session management, etc.
         if state.composer_owns_text_input() && !chat_action_bypasses_text_input {
-            let action = state.input_bar.handle_key(key);
+            let action = state
+                .input_bar
+                .handle_key_with_message_capacity(key, !state.message_queue.is_full());
             match action {
+                InputBarAction::QueueFull => {
+                    self.after_enqueue(Err(queue_full_notice()));
+                    return false;
+                }
                 InputBarAction::Submit { text, attachments } => {
                     state.clear_info_notice();
                     state.resume_queue();
                     let prompt = text.unwrap_or_default();
+                    // While a turn runs, a text-only message with nothing
+                    // queued ahead of it goes into that turn instead of
+                    // waiting for it to end. Anything the daemon does not
+                    // take (turn just ended, steering full, older daemon)
+                    // falls back to the queue unchanged.
+                    if state.can_steer_running_turn(&prompt, &attachments) {
+                        let session_id = state.session_id.clone();
+                        let reply = self.rpc.session_steer(&session_id, &prompt).await;
+                        let transport_down = matches!(
+                            self.rpc.connection_state(),
+                            crate::client::ConnectionState::Disconnected { .. }
+                        );
+                        let outcome = SteerOutcome::from_reply(reply, transport_down);
+                        let steered = outcome == SteerOutcome::Accepted;
+                        if let ChatPhase::Active(ref mut state) = self.phase
+                            && state.session_id == session_id
+                        {
+                            if steered {
+                                state.push_steered_user_message(prompt);
+                                return false;
+                            }
+                            if outcome == SteerOutcome::Unknown {
+                                // The daemon may have taken it; queueing would
+                                // risk sending it twice. Hand it back instead.
+                                state.input_bar.insert_text(&prompt);
+                                state.set_info_notice(crate::i18n::t("zc-steer-unconfirmed"));
+                                return false;
+                            }
+                            let enq = state.enqueue_message(prompt, attachments);
+                            self.after_enqueue(enq);
+                            return false;
+                        }
+                        // Unreachable while the blocking await holds `&mut self`.
+                        // The async key-action follow-up must restore or flag
+                        // non-accepted text here without sending it to a different
+                        // session's queue.
+                        if !steered {
+                            let _ = cleanup_attachment_temps(&attachments);
+                        }
+                        return false;
+                    }
                     let enq = state.enqueue_message(prompt, attachments);
                     self.after_enqueue(enq);
                     return false;
@@ -4483,6 +4979,15 @@ impl Chat {
                 }
                 InputBarAction::ChangeDirectory => {
                     self.begin_change_directory();
+                    return false;
+                }
+                InputBarAction::OpenSessionPicker => {
+                    // Same picker and listing as `Ctrl+S`.
+                    Self::open_pane_session_picker(&self.rpc, self.pane_kind, state).await;
+                    return false;
+                }
+                InputBarAction::LoadSession(query) => {
+                    self.load_session_by_query(&query).await;
                     return false;
                 }
                 InputBarAction::ResumeQueue => {
@@ -4642,35 +5147,7 @@ impl Chat {
                 self.add_session_requested = true;
             }
             Some(ChatTabAction::SwitchSession) => {
-                // ACP and Chat live in separate stores and must not cross-pick:
-                //  • Chat → unified session_backend (filter out channel-backed
-                //    sessions; those are owned by the channels pane).
-                //  • ACP  → dedicated acp-sessions.db, listed by a separate RPC.
-                let picker_sessions = if self.pane_kind == PaneKind::Acp {
-                    self.rpc
-                        .acp_session_list()
-                        .await
-                        .map(|list| list.sessions)
-                        .unwrap_or_default()
-                } else {
-                    match self.rpc.session_list(None).await {
-                        Ok(list) => list
-                            .sessions
-                            .into_iter()
-                            .filter(|s| s.channel_id.is_none())
-                            .collect(),
-                        Err(_) => Vec::new(),
-                    }
-                };
-
-                let mut ls = ListState::default();
-                if !picker_sessions.is_empty() {
-                    ls.select(Some(0));
-                }
-                state.session_overlay = SessionOverlay::List {
-                    sessions: picker_sessions,
-                    list_state: ls,
-                };
+                Self::open_pane_session_picker(&self.rpc, self.pane_kind, state).await;
             }
             Some(ChatTabAction::ToggleThoughts)
                 if state.input_bar.input().is_empty()
@@ -4805,6 +5282,75 @@ impl Chat {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The persisted sessions this pane may load, from the pane's own store.
+    ///
+    /// ACP and Chat live in separate stores and must not cross-pick:
+    ///  • Chat → unified session_backend (filter out channel-backed
+    ///    sessions; those are owned by the channels pane).
+    ///  • ACP  → dedicated acp-sessions.db, listed by a separate RPC.
+    async fn list_pane_sessions(
+        rpc: &RpcClient,
+        pane_kind: PaneKind,
+    ) -> Result<Vec<SessionEntry>, String> {
+        let sessions = if pane_kind == PaneKind::Acp {
+            rpc.acp_session_list().await.map(|list| list.sessions)
+        } else {
+            rpc.session_list(None).await.map(|list| {
+                list.sessions
+                    .into_iter()
+                    .filter(|s| s.channel_id.is_none())
+                    .collect()
+            })
+        };
+        sessions.map_err(|error| {
+            crate::i18n::t_args(
+                "zc-chat-load-session-list-error",
+                &[("error", &error.to_string())],
+            )
+        })
+    }
+
+    /// Open the session picker over this pane's saved sessions (Ctrl+S and
+    /// bare `/load-session`).
+    async fn open_pane_session_picker(rpc: &RpcClient, pane_kind: PaneKind, state: &mut ChatState) {
+        match Self::list_pane_sessions(rpc, pane_kind).await {
+            Ok(sessions) => state.open_session_list(sessions),
+            Err(error) => state.set_info_notice(error),
+        }
+    }
+
+    /// `/load-session <query>`: resolve `query` against this pane's store and
+    /// resume the match. Never starts a new session; never closes the
+    /// previously focused one (it stays live in `background`).
+    async fn load_session_by_query(&mut self, query: &str) {
+        use session_lookup::{SessionMatch, resolve_session};
+
+        let rpc = Arc::clone(&self.rpc);
+        let listed = Self::list_pane_sessions(&rpc, self.pane_kind).await;
+        let ChatPhase::Active(state) = &mut self.phase else {
+            return;
+        };
+        let sessions = match listed {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                state.set_info_notice(error);
+                return;
+            }
+        };
+        let active_sid = state.session_id.clone();
+        match resolve_session(&sessions, query) {
+            SessionMatch::One(entry) if entry.session_id == active_sid => {
+                state.set_info_notice(crate::i18n::t("zc-chat-load-session-already-active"));
+            }
+            SessionMatch::One(entry) => self.switch_to_session_entry(entry).await,
+            SessionMatch::Many(entries) => state.open_session_list(entries),
+            SessionMatch::NoMatch => state.set_info_notice(crate::i18n::t_args(
+                "zc-chat-load-session-not-found",
+                &[("query", query)],
+            )),
         }
     }
 
@@ -5264,11 +5810,14 @@ impl Chat {
                             sessions.len(),
                         ) {
                             list_state.select(Some(idx));
-                            if self
-                                .session_list_double_click
-                                .click(mouse.column, mouse.row)
+                            if let Some(session) = sessions.get(idx)
+                                && self.session_list_double_click.click_target(
+                                    mouse.column,
+                                    mouse.row,
+                                    session.session_id.clone(),
+                                )
                             {
-                                confirm_session = sessions.get(idx).cloned();
+                                confirm_session = Some(session.clone());
                             }
                         }
                     }
@@ -5393,8 +5942,14 @@ impl Chat {
                                 count,
                             ) {
                                 list_state.select(Some(idx));
-                                if self.session_list_double_click.click(col, row) {
-                                    confirm_session = sessions.get(idx).cloned();
+                                if let Some(session) = sessions.get(idx)
+                                    && self.session_list_double_click.click_target(
+                                        col,
+                                        row,
+                                        session.session_id.clone(),
+                                    )
+                                {
+                                    confirm_session = Some(session.clone());
                                 }
                             }
                         }
@@ -5512,12 +6067,16 @@ impl Chat {
             if state.in_browse_mode() {
                 match state.handle_url_pointer(&mouse.kind, mouse.modifiers, col, row) {
                     UrlPointerAction::Open(url) => {
-                        match crate::url_open::open(&url).await {
-                            Ok(()) => {}
-                            Err(error) => state.set_info_notice(crate::i18n::t_args(
-                                "zc-chat-open-link-failed",
-                                &[("error", &error.to_string())],
-                            )),
+                        let session_id = state.session_id.clone();
+                        if let Some(notice) = open_link_target(
+                            &url,
+                            self.rpc.transport() == crate::client::Transport::Local,
+                            &session_id,
+                            &self.path_open_tx,
+                        )
+                        .await
+                        {
+                            state.set_info_notice(notice);
                         }
                         return;
                     }
@@ -5550,12 +6109,16 @@ impl Chat {
                                     ChatContextMenuRequest::AddToChat(region),
                                 )
                                 .await;
-                            } else if state.copy_text_and_clear_selection(&region.text) {
+                            } else if let Some(outcome) =
+                                state.copy_text_and_clear_selection(&region.text)
+                            {
                                 match region.kind {
-                                    CopyHitKind::Code => state
-                                        .set_copy_feedback(CopyFeedbackTarget::Code(region.group)),
+                                    CopyHitKind::Code => state.set_copy_feedback(
+                                        CopyFeedbackTarget::Code(region.group),
+                                        outcome,
+                                    ),
                                     CopyHitKind::Transcript => {
-                                        state.set_overlay_copy_feedback(region.rect);
+                                        state.set_overlay_copy_feedback(region.rect, outcome);
                                     }
                                     CopyHitKind::Message => {}
                                 }
@@ -5596,12 +6159,16 @@ impl Chat {
                     MouseEventKind::Up(MouseButton::Left) => {
                         match state.handle_url_pointer(&mouse.kind, mouse.modifiers, col, row) {
                             UrlPointerAction::Open(url) => {
-                                match crate::url_open::open(&url).await {
-                                    Ok(()) => {}
-                                    Err(error) => state.set_info_notice(crate::i18n::t_args(
-                                        "zc-chat-open-link-failed",
-                                        &[("error", &error.to_string())],
-                                    )),
+                                let session_id = state.session_id.clone();
+                                if let Some(notice) = open_link_target(
+                                    &url,
+                                    self.rpc.transport() == crate::client::Transport::Local,
+                                    &session_id,
+                                    &self.path_open_tx,
+                                )
+                                .await
+                                {
+                                    state.set_info_notice(notice);
                                 }
                             }
                             UrlPointerAction::Consumed => {}
@@ -5623,16 +6190,19 @@ impl Chat {
                         .find(|r| mouse::in_rect(col, row, r.rect))
                         .cloned()
                     {
-                        if state.copy_text_and_clear_selection(&region.text) {
+                        if let Some(outcome) = state.copy_text_and_clear_selection(&region.text) {
                             match region.kind {
                                 CopyHitKind::Code => {
-                                    state.set_copy_feedback(CopyFeedbackTarget::Code(region.group));
+                                    state.set_copy_feedback(
+                                        CopyFeedbackTarget::Code(region.group),
+                                        outcome,
+                                    );
                                 }
                                 CopyHitKind::Message => {
-                                    state.set_overlay_copy_feedback(region.rect);
+                                    state.set_overlay_copy_feedback(region.rect, outcome);
                                 }
                                 CopyHitKind::Transcript => {
-                                    state.set_overlay_copy_feedback(region.rect);
+                                    state.set_overlay_copy_feedback(region.rect, outcome);
                                 }
                             }
                         }
@@ -5835,13 +6405,24 @@ impl Chat {
 
     /// Copy is local even when normal pane dispatch is disabled after a
     /// disconnect. Do not call the general handler: other keys can send RPCs.
-    pub(crate) fn copy_composer_selection(&self, key: &KeyEvent) -> bool {
-        matches!(&self.phase, ChatPhase::Active(state)
-            if state.composer_owns_text_input()
-                && state.input_bar.has_selection()
-                && crate::keymap::InputBarAction::from_chord(key)
-                    == Some(crate::keymap::InputBarAction::CopySelection)
-                && state.input_bar.copy_selection())
+    pub(crate) fn copy_composer_selection(&mut self, key: &KeyEvent) -> bool {
+        let ChatPhase::Active(state) = &mut self.phase else {
+            return false;
+        };
+        if !state.composer_owns_text_input()
+            || crate::keymap::InputBarAction::from_chord(key)
+                != Some(crate::keymap::InputBarAction::CopySelection)
+        {
+            return false;
+        }
+        let Some(result) = state.input_bar.copy_selection() else {
+            return false;
+        };
+        state.set_info_notice(match result {
+            Ok(outcome) => outcome.notice(),
+            Err(error) => crate::clipboard::copy_failure_notice(&error),
+        });
+        true
     }
 
     pub(crate) fn wants_quit_chord(&self, key: &KeyEvent) -> bool {
@@ -6151,6 +6732,10 @@ impl crate::widgets::HelpContext for Chat {
                         chord_label(ChatTabAction::SwitchSession),
                         crate::i18n::t("zc-chat-help-switch-session"),
                     ),
+                    E::key(
+                        chord_label(ChatTabAction::RefreshSession),
+                        crate::i18n::t("zc-chat-help-refresh-session"),
+                    ),
                     E::spacer(),
                     E::key(
                         chord_label(ChatTabAction::PauseResumeQueue),
@@ -6158,6 +6743,7 @@ impl crate::widgets::HelpContext for Chat {
                     ),
                 ];
                 pane_entries.extend(queue_sidebar_help_entries());
+                pane_entries.push(E::desc(crate::i18n::t("zc-chat-help-load-session")));
                 // Code owns a session root the user can re-select; Chat
                 // sessions keep the root they started with, so the hint is
                 // scoped to this pane.
@@ -6360,7 +6946,7 @@ enum PlanPlacement {
 
 #[cfg(test)]
 fn render(f: &mut Frame, state: &mut ChatState, area: Rect, pane_kind: PaneKind) {
-    render_with_plan_placement(f, state, area, pane_kind, PlanPlacement::Legacy);
+    render_with_plan_placement(f, state, area, pane_kind, PlanPlacement::Legacy, false);
 }
 
 fn render_with_plan_placement(
@@ -6369,6 +6955,7 @@ fn render_with_plan_placement(
     area: Rect,
     pane_kind: PaneKind,
     plan_placement: PlanPlacement,
+    path_links: bool,
 ) {
     // The shell owns the dock split in production. Keep the old in-pane carve
     // only for narrow widget tests that exercise the tracker in isolation.
@@ -6478,7 +7065,7 @@ fn render_with_plan_placement(
         conv_area
     };
 
-    render_conversation(f, state, actual_conv);
+    render_conversation_with_path_links(f, state, actual_conv, path_links);
     #[cfg(test)]
     if matches!(plan_placement, PlanPlacement::Legacy) {
         render_context_menu(f, state);
@@ -6583,6 +7170,13 @@ fn resume_queue_chord_label() -> String {
             (action == ChatTabAction::PauseResumeQueue).then(|| chord.display())
         })
         .unwrap_or_default()
+}
+
+fn queue_full_notice() -> String {
+    crate::i18n::t_args(
+        "zc-queue-full",
+        &[("cap", &MessageQueue::CAPACITY.to_string())],
+    )
 }
 
 fn paused_queue_hint(reason: Option<QueuePauseReason>) -> String {
@@ -7218,6 +7812,105 @@ fn render_tool_entry(
                 }
             }
         }
+        "ask_user" | "poll" => {
+            // The card is the durable record of a question (the daemon
+            // persists the tool call), so it leads with the question and
+            // lists the choices, in every disclosure. The generic preview
+            // showed the first bytes of key-sorted JSON, which put `channel`
+            // and `choices` ahead of the question and cut it off.
+            let parsed = serde_json::from_str::<serde_json::Value>(input_json).ok();
+            let question = parsed
+                .as_ref()
+                .and_then(|input| input.get("question"))
+                .and_then(serde_json::Value::as_str);
+            if let (Some(input), Some(question)) = (parsed.as_ref(), question) {
+                let (question, limited) = terminal_safe_tool_text_limited(
+                    question,
+                    TOOL_EXPANDED_MAX_BYTES,
+                    TOOL_EXPANDED_MAX_LINES,
+                );
+                display_limited |= limited;
+                push_text(lines, &crate::i18n::t("zc-chat-tool-question"), &question);
+                let choices = input
+                    .get(if name == "poll" { "options" } else { "choices" })
+                    .and_then(serde_json::Value::as_array);
+                let choices = choices.map(Vec::as_slice).unwrap_or_default();
+                let count = choices.len();
+                let full = matches!(disclosure, ToolDisclosure::Full);
+                let limit = if full {
+                    TOOL_EXPANDED_MAX_LINES
+                } else {
+                    FILE_TOOL_PREVIEW_LINES
+                };
+                let mut remaining_bytes = TOOL_EXPANDED_MAX_BYTES;
+                let mut remaining_lines = limit;
+                let mut shown = 0;
+                for (i, choice) in choices.iter().enumerate() {
+                    if remaining_lines == 0 {
+                        break;
+                    }
+                    let Some(choice) = choice.as_str() else {
+                        continue;
+                    };
+                    let prefix = format!("    {}. ", i + 1);
+                    if !full {
+                        let row = format!("{prefix}{}", preview(choice, 200));
+                        if row.len() > remaining_bytes {
+                            break;
+                        }
+                        remaining_bytes -= row.len();
+                        remaining_lines -= 1;
+                        lines.push(Line::from(Span::styled(
+                            row,
+                            theme::dim_style().add_modifier(sel_mod),
+                        )));
+                        shown += 1;
+                        continue;
+                    }
+                    // Expanded cards are the only place a closed question's
+                    // choices can be read in full, so each choice gets the
+                    // shared expanded byte and line limits rather than the
+                    // one-line preview, with continuation lines indented
+                    // under the choice's first line.
+                    let (text, cut) = terminal_safe_tool_text_limited(
+                        choice,
+                        remaining_bytes.saturating_sub(prefix.len()),
+                        remaining_lines,
+                    );
+                    if cut && text.is_empty() {
+                        break;
+                    }
+                    let indent = " ".repeat(prefix.len());
+                    for (row_index, row) in text.split('\n').enumerate() {
+                        let lead = if row_index == 0 { &prefix } else { &indent };
+                        lines.push(Line::from(Span::styled(
+                            format!("{lead}{row}"),
+                            theme::dim_style().add_modifier(sel_mod),
+                        )));
+                        remaining_lines = remaining_lines.saturating_sub(1);
+                    }
+                    remaining_bytes = remaining_bytes.saturating_sub(prefix.len() + text.len());
+                    shown += 1;
+                    if cut {
+                        display_limited = true;
+                        break;
+                    }
+                }
+                if shown < count {
+                    footer = Some(count - shown);
+                    display_limited |= full;
+                }
+                if full {
+                    let metadata =
+                        semantic_tool_metadata(input, &["question", "choices", "options"]);
+                    if metadata != "{}" {
+                        display_limited |= render_field(lines, "input", &metadata, 120);
+                    }
+                }
+            } else {
+                display_limited |= render_generic_input(lines);
+            }
+        }
         _ => display_limited |= render_generic_input(lines),
     }
 
@@ -7270,6 +7963,31 @@ fn render_tool_entry(
         {
             display_limited |=
                 render_field(lines, &crate::i18n::t("zc-chat-tool-details"), details, 120);
+        }
+    } else if let Some(res) = result
+        && matches!(name, "ask_user" | "poll")
+        && !res.starts_with("Error")
+    {
+        // The outcome of a question stands out like the answer line it
+        // replaced: the pick in yellow, or only the DISMISSED marker.
+        let (res, limited) = if matches!(disclosure, ToolDisclosure::Full) {
+            terminal_safe_tool_text_limited(res, TOOL_EXPANDED_MAX_BYTES, TOOL_EXPANDED_MAX_LINES)
+        } else {
+            (preview(res, 200), false)
+        };
+        display_limited |= limited;
+        let answer = theme::warn_style().add_modifier(Modifier::ITALIC | sel_mod);
+        let dim = theme::dim_style().add_modifier(sel_mod);
+        for (i, line) in res.split('\n').enumerate() {
+            let (marked, rest) = match line.strip_prefix("DISMISSED").filter(|_| i == 0) {
+                Some(rest) => ("DISMISSED", rest),
+                None => (line, ""),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(if i == 0 { "  result: " } else { "    " }, dim),
+                Span::styled(marked.to_string(), answer),
+                Span::styled(rest.to_string(), dim),
+            ]));
         }
     } else if let Some(res) = result {
         display_limited |= render_field(lines, "result", res, 200);
@@ -7438,10 +8156,6 @@ fn message_copy_label() -> String {
     crate::i18n::t("zc-chat-copy-message")
 }
 
-fn message_copied_label() -> String {
-    crate::i18n::t("zc-chat-copy-message-copied")
-}
-
 #[cfg(test)]
 fn context_menu_copy_selection_label() -> String {
     crate::i18n::t("zc-chat-context-menu-copy-selection")
@@ -7460,6 +8174,13 @@ fn context_menu_action_label(
         ChatContextMenuAction::AddToChat => "zc-chat-context-menu-add-to-chat",
         ChatContextMenuAction::OpenLink => "zc-chat-context-menu-open-link",
         ChatContextMenuAction::CopyLink => "zc-chat-context-menu-copy-link",
+        ChatContextMenuAction::OpenPath => "zc-chat-context-menu-open-path",
+        ChatContextMenuAction::RevealPath if cfg!(target_os = "macos") => {
+            "zc-chat-context-menu-reveal-path-finder"
+        }
+        ChatContextMenuAction::RevealPath => "zc-chat-context-menu-reveal-path",
+        ChatContextMenuAction::CopyPath => "zc-chat-context-menu-copy-path",
+        ChatContextMenuAction::AddPathToChat => "zc-chat-context-menu-add-path-to-chat",
         ChatContextMenuAction::Edit => "zc-chat-context-menu-edit",
         ChatContextMenuAction::Delete => "zc-chat-context-menu-delete",
     };
@@ -7555,7 +8276,16 @@ fn fenced_text(_lang: Option<&str>, body: &str) -> String {
     body.to_string()
 }
 
+#[cfg(test)]
 fn url_line_regions_for_lines(lines: &[Line<'static>], width: u16) -> Vec<UrlLineRegion> {
+    url_line_regions_with_path_links(lines, width, true)
+}
+
+fn url_line_regions_with_path_links(
+    lines: &[Line<'static>],
+    width: u16,
+    path_links: bool,
+) -> Vec<UrlLineRegion> {
     use ratatui::style::Color;
 
     if width == 0 {
@@ -7565,7 +8295,7 @@ fn url_line_regions_for_lines(lines: &[Line<'static>], width: u16) -> Vec<UrlLin
     let mut screen_row = 0u16;
     for line in lines {
         let rows = wrapped_rows(line, width);
-        let (text, urls) = actionable_url_ranges(line);
+        let (text, urls) = actionable_url_ranges(line, path_links);
         if !urls.is_empty() {
             // Private color tags carry occurrence identity through Paragraph's
             // actual wrapping and alignment; these colors are never displayed.
@@ -7596,8 +8326,13 @@ fn url_line_regions_for_lines(lines: &[Line<'static>], width: u16) -> Vec<UrlLin
     regions
 }
 
-fn finalize_url_line_regions(lines: &mut [Line<'static>], width: u16) -> Vec<UrlLineRegion> {
-    let regions = url_line_regions_for_lines(lines, width);
+fn finalize_url_line_regions(
+    lines: &mut [Line<'static>],
+    width: u16,
+    path_links: bool,
+) -> Vec<UrlLineRegion> {
+    style_recognized_links(lines, path_links);
+    let regions = url_line_regions_with_path_links(lines, width, path_links);
     for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
         if disables_url_actions(span) {
             span.style.underline_color = None;
@@ -7910,10 +8645,20 @@ type ConversationRenderResult = ConversationRenderWork;
 #[cfg(not(test))]
 type ConversationRenderResult = ();
 
+#[cfg(test)]
 fn render_conversation(
     f: &mut Frame,
     state: &mut ChatState,
     area: Rect,
+) -> ConversationRenderResult {
+    render_conversation_with_path_links(f, state, area, false)
+}
+
+fn render_conversation_with_path_links(
+    f: &mut Frame,
+    state: &mut ChatState,
+    area: Rect,
+    path_links: bool,
 ) -> ConversationRenderResult {
     state.refresh_title_hit_rects(area);
     state.expire_copy_feedback();
@@ -7923,13 +8668,23 @@ fn render_conversation(
     let inner_width = area.width.saturating_sub(2);
 
     // ── Rebuild cached lines only when entries changed ────────
+    let width_changed = state.transcript_layout.view().cached_render_width != inner_width;
+    let path_links_changed = state.transcript_layout.view().cached_path_links != path_links;
     if state.transcript_layout.view().dirty != LinesDirty::Clean
-        || state.transcript_layout.view().cached_render_width != inner_width
+        || width_changed
+        || path_links_changed
     {
         // Selection endpoints belong to one stable rendered-content geometry.
-        // Viewport movement preserves them, but a cache rebuild does not.
-        state.clear_transcript_selection_for_render_change();
-        state.rebuild_lines(inner_width);
+        // Viewport movement preserves them, but a cache rebuild does not. A
+        // link restyle keeps text and geometry, so it keeps them too; the
+        // snapshot comparison below still clears them if the text moved.
+        let restyle_only = state.transcript_layout.view().dirty == LinesDirty::Restyle
+            && !width_changed
+            && !path_links_changed;
+        if !restyle_only {
+            state.clear_transcript_selection_for_render_change();
+        }
+        state.rebuild_lines_with_path_links(inner_width, path_links);
     }
 
     // Determine transient overlays (live streaming / approval) up front from
@@ -7992,7 +8747,7 @@ fn render_conversation(
         Vec::new()
     };
     let transient_url_regions = if transient {
-        let mut regions = finalize_url_line_regions(&mut overlay_lines, inner_width);
+        let mut regions = finalize_url_line_regions(&mut overlay_lines, inner_width, path_links);
         offset_url_line_regions(
             &mut regions,
             state.transcript_layout.view().cached_total_rows,
@@ -8284,7 +9039,7 @@ fn render_copy_feedback(f: &mut Frame, state: &ChatState) {
 
     match feedback.target {
         CopyFeedbackTarget::Code(group) => {
-            let label = message_copied_label();
+            let label = feedback.outcome.label();
             for region in state
                 .copy_hit_regions
                 .iter()
@@ -8296,7 +9051,7 @@ fn render_copy_feedback(f: &mut Frame, state: &ChatState) {
             }
         }
         CopyFeedbackTarget::Overlay(rect) => {
-            render_copied_label(f, &message_copied_label(), rect);
+            render_copied_label(f, &feedback.outcome.label(), rect);
         }
     }
 }
@@ -9097,9 +9852,97 @@ fn recognized_url_ranges(text: &str) -> Vec<(usize, usize, String)> {
     ranges
 }
 
+/// A path open/reveal outcome to show on the session that asked for it.
+#[derive(Debug)]
+struct PathOpenNotice {
+    session_id: String,
+    notice: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathAction {
+    Open,
+    Reveal,
+}
+
+/// Run a path open/reveal in the background. Its canonicalize, metadata and
+/// bundle checks can block on a slow or disconnected mount, so the event
+/// loop never waits on them; a notice, if any, comes back on `notices`.
+fn spawn_path_action(
+    action: PathAction,
+    path: String,
+    session_id: String,
+    notices: mpsc::Sender<PathOpenNotice>,
+) {
+    tokio::spawn(async move {
+        let failed = |error: anyhow::Error| {
+            crate::i18n::t_args("zc-chat-open-path-failed", &[("error", &error.to_string())])
+        };
+        let notice = match action {
+            PathAction::Open => match crate::path_open::open(&path).await {
+                Ok(crate::path_open::OpenOutcome::Opened) => None,
+                Ok(crate::path_open::OpenOutcome::Revealed) => {
+                    Some(crate::i18n::t("zc-chat-path-revealed-instead"))
+                }
+                Err(error) => Some(failed(error)),
+            },
+            PathAction::Reveal => crate::path_open::reveal(&path).await.err().map(failed),
+        };
+        if let Some(notice) = notice {
+            let _ = notices.send(PathOpenNotice { session_id, notice }).await;
+        }
+    });
+}
+
+/// Open a transcript link target and return the notice to show, if any.
+/// Paths that could run code when opened are revealed instead. Paths are
+/// handled in the background (see [`spawn_path_action`]), so their notice
+/// arrives later on `path_notices` rather than in the return value.
+async fn open_link_target(
+    target: &str,
+    path_links: bool,
+    session_id: &str,
+    path_notices: &mpsc::Sender<PathOpenNotice>,
+) -> Option<String> {
+    if crate::path_open::is_path_target(target) {
+        if path_links {
+            spawn_path_action(
+                PathAction::Open,
+                target.to_string(),
+                session_id.to_string(),
+                path_notices.clone(),
+            );
+        }
+        None
+    } else {
+        crate::url_open::open(target).await.err().map(|error| {
+            crate::i18n::t_args("zc-chat-open-link-failed", &[("error", &error.to_string())])
+        })
+    }
+}
+
+/// HTTP(S) URLs plus existing local file paths, ordered by start. Both kinds
+/// share one hit map; path targets are absolute and start with `/`, URL
+/// targets carry their scheme, so consumers can tell them apart.
+fn recognized_link_ranges(text: &str, path_links: bool) -> Vec<(usize, usize, String)> {
+    let mut ranges = recognized_url_ranges(text);
+    if path_links && text.contains('/') {
+        let paths = crate::path_open::recognized_path_ranges(text, &ranges);
+        if !paths.is_empty() {
+            ranges.extend(paths);
+            ranges.sort_by_key(|(start, _, _)| *start);
+        }
+    }
+    ranges
+}
+
 fn style_recognized_urls(lines: &mut [Line<'static>]) {
+    style_recognized_links(lines, false);
+}
+
+fn style_recognized_links(lines: &mut [Line<'static>], path_links: bool) {
     for line in lines {
-        let (_, ranges) = actionable_url_ranges(line);
+        let (_, ranges) = actionable_url_ranges(line, path_links);
         if ranges.is_empty() {
             continue;
         }
@@ -9155,7 +9998,10 @@ fn disabled_url_actions_style() -> Style {
     }
 }
 
-fn actionable_url_ranges(line: &Line<'static>) -> (String, Vec<(usize, usize, String)>) {
+fn actionable_url_ranges(
+    line: &Line<'static>,
+    path_links: bool,
+) -> (String, Vec<(usize, usize, String)>) {
     let text = line
         .spans
         .iter()
@@ -9170,7 +10016,7 @@ fn actionable_url_ranges(line: &Line<'static>) -> (String, Vec<(usize, usize, St
         }
         offset = end;
     }
-    let urls = recognized_url_ranges(&text)
+    let urls = recognized_link_ranges(&text, path_links)
         .into_iter()
         .filter(|(start, end, _)| {
             !disabled_ranges
@@ -9528,7 +10374,34 @@ pub struct PendingElicitation {
     pub selected: Vec<bool>,
 }
 
+/// A pending elicitation cleared without an answer, awaiting its `cancel`.
+#[derive(Debug, Clone)]
+struct WithdrawnElicitation {
+    /// Taken once the cancel is sent; a deferred transcript note may remain.
+    request_id: Option<serde_json::Value>,
+    /// Whether to note the withdrawal in this state's transcript. False when
+    /// the state has already moved to a different session.
+    note: bool,
+    /// The question, to place the note after its tool card.
+    question: String,
+}
+
 impl PendingElicitation {
+    /// The chosen choice titles, comma-joined, for the transcript record.
+    fn answer_summary(&self) -> String {
+        if self.multi {
+            self.choices
+                .iter()
+                .zip(&self.selected)
+                .filter(|(_, on)| **on)
+                .map(|(title, _)| title.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            self.choices.get(self.cursor).cloned().unwrap_or_default()
+        }
+    }
+
     /// Number of currently-checked rows (multi-select only).
     pub fn selected_count(&self) -> usize {
         self.selected.iter().filter(|&&b| b).count()
@@ -9566,7 +10439,7 @@ impl PendingElicitation {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ChatEntry {
     AgentMessage(Arc<str>),
     /// A response committed after the prompt RPC returned but before its
@@ -9592,6 +10465,98 @@ pub enum ChatEntry {
         /// `Some(Arc<str>)` once the result arrives.
         result: Option<Arc<str>>,
     },
+}
+
+impl ChatEntry {
+    fn refresh_matches(&self, canonical: &Self, strip_runtime_enrichment: bool) -> bool {
+        if let (
+            Self::UserMessage { text, attachments },
+            Self::UserMessage {
+                text: Some(stored), ..
+            },
+        ) = (self, canonical)
+            && !attachments.is_empty()
+        {
+            let stored = if strip_runtime_enrichment {
+                strip_refresh_enrichment_prefix(stored)
+            } else {
+                stored.as_ref()
+            };
+            let original = text.as_deref().unwrap_or("");
+            // Only remove the daemon suffix when this local row owns attachments.
+            // Never normalize marker-like text in an ordinary user message.
+            let suffix = if original.is_empty() {
+                Some(stored)
+            } else {
+                stored
+                    .strip_prefix(original)
+                    .and_then(|rest| rest.strip_prefix('\n'))
+            };
+            if let Some(suffix) = suffix {
+                let mut markers = suffix.lines();
+                let matched = attachments.iter().all(|_| {
+                    let Some(marker) = markers.next() else {
+                        return false;
+                    };
+                    if let Some(path) = marker
+                        .strip_prefix("[IMAGE:")
+                        .and_then(|m| m.strip_suffix(']'))
+                    {
+                        !path.is_empty()
+                    } else {
+                        // Content-addressed reuse may retain an earlier filename.
+                        marker
+                            .strip_prefix("[Document: ")
+                            .and_then(|rest| rest.split_once("] "))
+                            .is_some_and(|(name, path)| !name.is_empty() && !path.is_empty())
+                    }
+                });
+                if matched && markers.next().is_none() {
+                    return true;
+                }
+            }
+        }
+        match (self, canonical) {
+            (Self::SystemMessage(old), Self::SystemMessage(new)) if strip_runtime_enrichment => {
+                old == new
+            }
+            (Self::SystemMessage(_) | Self::AgentThought(_), _) => false,
+            (Self::UserMessage { text: old, .. }, Self::UserMessage { text: new, .. }) => {
+                if strip_runtime_enrichment {
+                    old.as_deref().map(strip_refresh_enrichment_prefix)
+                        == new.as_deref().map(strip_refresh_enrichment_prefix)
+                } else {
+                    old == new
+                }
+            }
+            (Self::AgentMessageContinuation(old), Self::AgentMessage(new)) => {
+                old.as_str() == new.as_ref()
+            }
+            _ => self == canonical,
+        }
+    }
+
+    fn refresh_identity(&self, strip_runtime_enrichment: bool) -> Option<Self> {
+        match self {
+            // Only ACP history can supply durable system notices to match.
+            Self::SystemMessage(_) if strip_runtime_enrichment => Some(self.clone()),
+            Self::SystemMessage(_) | Self::AgentThought(_) => None,
+            Self::UserMessage { text, .. } => Some(Self::UserMessage {
+                text: text.as_deref().map(|text| {
+                    Arc::from(if strip_runtime_enrichment {
+                        strip_refresh_enrichment_prefix(text)
+                    } else {
+                        text
+                    })
+                }),
+                attachments: Vec::new(),
+            }),
+            Self::AgentMessageContinuation(text) => {
+                Some(Self::AgentMessage(Arc::from(text.as_str())))
+            }
+            _ => Some(self.clone()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -9696,6 +10661,7 @@ struct UrlLineRegion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UrlHitRegion {
     rect: Rect,
+    /// An HTTP(S) URL, or an absolute local path (see `path_open`).
     url: String,
     occurrence: UrlOccurrenceId,
 }
@@ -9739,6 +10705,7 @@ enum CopyFeedbackTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CopyFeedback {
     target: CopyFeedbackTarget,
+    outcome: crate::clipboard::CopyOutcome,
     shown_at: Instant,
 }
 
@@ -9777,6 +10744,12 @@ pub struct ChatState {
     streaming_thought: String,
     pending_approval: Option<PendingApproval>,
     pending_elicitation: Option<PendingElicitation>,
+    /// Elicitations this state cleared without the user's answer (a reload,
+    /// a session reset, a newer prompt). The daemon is still waiting on each
+    /// one, so `Chat::answer_withdrawn_elicitations` sends it a `cancel` and
+    /// notes it in the transcript. Without this the tool call blocks until
+    /// its own timeout (600 s for `ask_user`) with nothing on screen.
+    withdrawn_elicitations: Vec<WithdrawnElicitation>,
     /// Why the sidebar shows this session red. Set when a turn ends
     /// `Failed`; cleared by the next prompt, a completed turn, a session
     /// reset, or a successful re-attach.
@@ -9794,6 +10767,9 @@ pub struct ChatState {
     /// Used by `commit_turn` to decide whether `full_text` is a fallback
     /// (no streaming happened) or a duplicate (streaming already committed).
     turn_had_streaming_text: bool,
+    /// The daemon accepted steering for this turn, but has not confirmed
+    /// consumption. Owned here so an early terminal outcome can warn the user.
+    turn_took_accepted_steer: bool,
     /// Agent-message entry committed by prompt-response fallback while its
     /// terminal notification may still be in flight. Continuation chunks for
     /// the same local generation extend this entry instead of creating a
@@ -9860,7 +10836,7 @@ pub struct ChatState {
     context_copy_regions: Vec<CopyHitRegion>,
     /// Active transcript or queue context menu.
     context_menu: Option<ChatContextMenu>,
-    /// Temporary `[Copied]` overlay for copy labels.
+    /// Temporary overlay for the actual clipboard delivery outcome.
     copy_feedback: Option<CopyFeedback>,
     /// Clickable provider/model title spans from the last draw.
     title_hit_rects: Vec<TitleHitRect>,
@@ -9879,9 +10855,9 @@ pub struct ChatState {
     /// provider (input + cached + output) is added on arrival. Cleared on
     /// session reset only.
     pub context_input_tokens: Option<u64>,
-    /// Provenance of `context_input_tokens` ("provider" or "estimate"). An
-    /// estimated count must be rendered as approximate, never as measured
-    /// usage. Always set and cleared together with the count it describes.
+    /// Provenance of `context_input_tokens`, using the wire values of
+    /// `zeroclaw_api::agent::TokenCountSource`. Derived counts are rendered as
+    /// approximate. Always set and cleared together with the count it describes.
     pub context_input_tokens_source: Option<String>,
     /// Preemptive-trim budget for this session (the bar fills toward this).
     pub context_max_tokens: Option<u64>,
@@ -9893,6 +10869,8 @@ pub struct ChatState {
     budget_warnings_shown: std::collections::HashSet<(String, u64)>,
     /// Outbound message queue; the front dispatches when the session is free.
     message_queue: MessageQueue,
+    /// When the cancel was accepted, restarted by every later frame of the
+    /// cancelled turn; the watchdog fires once this is `CANCEL_WATCHDOG` old.
     cancel_started_at: Option<Instant>,
     /// Per-item clickable rects from the last sidebar draw, mapping a queued
     /// message id to its header-row rect. Drives left-click selection.
@@ -9950,11 +10928,13 @@ impl ChatState {
             streaming_thought: String::new(),
             pending_approval: None,
             pending_elicitation: None,
+            withdrawn_elicitations: Vec::new(),
             last_error: None,
             turn_in_flight: false,
             turn_generation: 0,
             optimistic_user_message: None,
             turn_had_streaming_text: false,
+            turn_took_accepted_steer: false,
             prompt_settled_stream_entry: None,
             turn_had_tool_calls: false,
             turn_status: TurnStatus::Idle,
@@ -10071,6 +11051,13 @@ impl ChatState {
         self.transcript_layout.invalidate_full();
     }
 
+    /// A background path check changed which transcript paths are links.
+    /// Rebuild the cached lines for the new styling and hit regions, but keep
+    /// the selection, menu and pending click: the rendered text is unchanged.
+    fn mark_path_links_restyle(&mut self) {
+        self.transcript_layout.invalidate_restyle();
+    }
+
     fn clear_transcript_selection(&mut self) {
         self.transcript_selection = None;
         self.transcript_drag_active = false;
@@ -10090,8 +11077,15 @@ impl ChatState {
             .context_menu
             .take()
             .filter(|menu| matches!(menu.target, ChatContextMenuTarget::Queue(_)));
+        // Copy has already cleared its selection. A redraw may only be moving
+        // the viewport for the new info notice; validate feedback against the
+        // next snapshot rather than discarding it before that comparison.
+        let feedback = self
+            .copy_feedback
+            .filter(|_| self.transcript_selection.is_none());
         self.clear_transcript_selection();
         self.context_menu = queue_menu;
+        self.copy_feedback = feedback;
     }
 
     fn begin_transcript_drag(&mut self, column: u16, row: u16) -> bool {
@@ -10275,7 +11269,40 @@ impl ChatState {
             .as_ref()
             .is_some_and(|current| current != &snapshot)
         {
+            let feedback = self.copy_feedback.and_then(|mut feedback| {
+                let current = self.transcript_snapshot.as_ref()?;
+                // Compare transcript-global rows, not their screen positions.
+                // Width or content changes invalidate the original copy target.
+                if current.area.width != snapshot.area.width
+                    || current.total_rows != snapshot.total_rows
+                    || !current
+                        .cells
+                        .keys()
+                        .any(|row| snapshot.cells.contains_key(row))
+                    || current.cells.iter().any(|(row, cells)| {
+                        snapshot.cells.get(row).is_some_and(|next| next != cells)
+                    })
+                {
+                    return None;
+                }
+                if let CopyFeedbackTarget::Overlay(mut rect) = feedback.target {
+                    let x =
+                        i32::from(rect.x) + i32::from(snapshot.area.x) - i32::from(current.area.x);
+                    let y = i32::from(rect.y) + i32::from(snapshot.area.y)
+                        - i32::from(current.area.y)
+                        + i32::from(current.scroll)
+                        - i32::from(snapshot.scroll);
+                    rect.x = u16::try_from(x).ok()?;
+                    rect.y = u16::try_from(y).ok()?;
+                    if rect.intersection(snapshot.area) != rect {
+                        return None;
+                    }
+                    feedback.target = CopyFeedbackTarget::Overlay(rect);
+                }
+                Some(feedback)
+            });
             self.clear_transcript_selection_for_render_change();
+            self.copy_feedback = feedback;
         }
         self.transcript_snapshot = Some(snapshot);
     }
@@ -10407,24 +11434,43 @@ impl ChatState {
                     .as_ref()?
                     .selection_anchor_rect(self.transcript_selection?)
             });
-        if !self.copy_text_and_clear_selection(&text) {
-            return false;
-        }
-        if let Some(anchor) = feedback_anchor {
-            self.set_overlay_copy_feedback(anchor);
-        }
-        true
-    }
-
-    fn copy_text_and_clear_selection(&mut self, text: &str) -> bool {
         if text.is_empty() {
             return false;
         }
-        crate::mouse::copy_osc52(text);
+        if let Some(outcome) = self.copy_text_and_clear_selection(&text)
+            && let Some(anchor) = feedback_anchor
+        {
+            self.set_overlay_copy_feedback(anchor, outcome);
+        }
+        // A failed copy still owns the key and leaves the selection available.
+        true
+    }
+
+    fn copy_text(&mut self, text: &str) -> Option<crate::clipboard::CopyOutcome> {
+        if text.is_empty() {
+            return None;
+        }
+        self.copy_feedback = None;
+        match crate::clipboard::copy_text(text) {
+            Ok(outcome) => {
+                self.set_info_notice(outcome.notice());
+                Some(outcome)
+            }
+            Err(error) => {
+                self.set_info_notice(crate::clipboard::copy_failure_notice(&error));
+                None
+            }
+        }
+    }
+
+    fn copy_text_and_clear_selection(
+        &mut self,
+        text: &str,
+    ) -> Option<crate::clipboard::CopyOutcome> {
+        let outcome = self.copy_text(text)?;
         self.clear_mouse_highlight();
         self.clear_browse_selection();
-        self.set_info_notice(crate::i18n::t("zc-chat-copied-clipboard"));
-        true
+        Some(outcome)
     }
 
     fn current_selection_text(&self) -> String {
@@ -10808,7 +11854,14 @@ impl ChatState {
     }
 
     fn rebuild_lines(&mut self, width: u16) {
-        if self.transcript_layout.view().cached_render_width != width {
+        // Geometry-only callers have no transport context and must not probe files.
+        self.rebuild_lines_with_path_links(width, false);
+    }
+
+    fn rebuild_lines_with_path_links(&mut self, width: u16, path_links: bool) {
+        if self.transcript_layout.view().cached_render_width != width
+            || self.transcript_layout.view().cached_path_links != path_links
+        {
             self.pending_url_activation = None;
         }
         let range = self.transcript_layout.render_range(
@@ -10849,8 +11902,13 @@ impl ChatState {
                         disclosure,
                     }
                 });
-        self.transcript_layout
-            .rebuild(width, range.clone(), self.show_thoughts, inputs);
+        self.transcript_layout.rebuild(
+            width,
+            range.clone(),
+            self.show_thoughts,
+            path_links,
+            inputs,
+        );
     }
 
     /// Resolve the ordered cached-entry indices whose screen rows overlap the
@@ -11377,8 +12435,83 @@ impl ChatState {
     /// before the first is answered is a protocol anomaly we resolve by
     /// keeping the newest).
     pub fn set_pending_elicitation(&mut self, e: PendingElicitation) {
+        self.withdraw_pending_elicitation(true);
         self.pending_elicitation = Some(e);
+        self.note_cancelled_turn_activity();
         self.mark_dirty_full();
+    }
+
+    /// Clear the pending elicitation without an answer, queueing the
+    /// `cancel` the daemon is waiting for. Every path that drops the modal
+    /// for a reason other than the user's answer goes through here.
+    fn withdraw_pending_elicitation(&mut self, note: bool) {
+        if let Some(e) = self.pending_elicitation.take() {
+            self.withdrawn_elicitations.push(WithdrawnElicitation {
+                request_id: Some(e.request_id),
+                note,
+                question: e.message,
+            });
+            self.mark_dirty_full();
+        }
+    }
+
+    fn take_withdrawn_elicitations(&mut self) -> Vec<WithdrawnElicitation> {
+        std::mem::take(&mut self.withdrawn_elicitations)
+    }
+
+    /// Note how a question ended (answered, dismissed, withdrawn, expired),
+    /// but only when no unanswered `ask_user` / `poll` card in the latest
+    /// user turn asked it. The
+    /// card is the record: it shows the question and choices in the agent's
+    /// turn, and its `result:` line shows the outcome once the tool returns,
+    /// so a line here would repeat both. The `elicitation/create` request
+    /// can reach the pane before the `ToolCall` update that draws the card
+    /// (the router drains inbound requests before notifications), which is
+    /// why nothing is written on arrival. With no matching card (an older
+    /// history, a card that never arrived) the line is appended so the
+    /// outcome is still on record, and it names the question because no
+    /// card shows it.
+    fn record_elicitation_outcome(&mut self, question: &str, text: String) {
+        if self.elicitation_card_index(question).is_some() {
+            return;
+        }
+        self.entries.push(ChatEntry::SystemMessage(Arc::<str>::from(
+            elicitation_outcome_note(question, &text),
+        )));
+        self.mark_dirty_append();
+    }
+
+    /// Match an unanswered card in the latest user turn. Completed cards
+    /// from earlier questions cannot stand in for a new request after a reload.
+    fn elicitation_card_index(&self, question: &str) -> Option<usize> {
+        let question = question.trim();
+        let turn_start = self
+            .entries
+            .iter()
+            .rposition(|entry| matches!(entry, ChatEntry::UserMessage { .. }))
+            .unwrap_or(0);
+        self.entries[turn_start..]
+            .iter()
+            .rposition(|entry| {
+                let ChatEntry::Tool {
+                    name,
+                    input_json,
+                    result,
+                    ..
+                } = entry
+                else {
+                    return false;
+                };
+                result.is_none()
+                    && matches!(name.as_ref(), "ask_user" | "poll")
+                    && serde_json::from_str::<serde_json::Value>(input_json)
+                        .ok()
+                        .as_ref()
+                        .and_then(|input| input.get("question"))
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|q| q.trim() == question)
+            })
+            .map(|index| turn_start + index)
     }
 
     /// Commit any accumulated streaming thought as an entry. Called at the two
@@ -11456,6 +12589,16 @@ impl ChatState {
         if update_sid != self.session_id {
             return;
         }
+        if matches!(
+            update,
+            SessionUpdate::AgentMessageChunk { .. }
+                | SessionUpdate::AgentThoughtChunk { .. }
+                | SessionUpdate::ToolCall { .. }
+                | SessionUpdate::ToolResult { .. }
+                | SessionUpdate::ApprovalRequest { .. }
+        ) {
+            self.note_cancelled_turn_activity();
+        }
 
         match update {
             SessionUpdate::AgentMessageChunk { text, .. } => {
@@ -11469,21 +12612,13 @@ impl ChatState {
                     self.flush_streaming_thought();
                 }
                 self.streaming_text.push_str(&text);
-                // Guard: don't mutate turn_status after commit_turn has already
-                // set us back to Idle. Late-arriving notifications (broadcast
-                // channel lag) can otherwise flip the input bar back to the
-                // working animator even though the turn is done.
-                if self.turn_in_flight {
-                    self.turn_status = TurnStatus::Responding;
-                }
+                self.set_turn_activity(TurnStatus::Responding);
             }
             SessionUpdate::AgentThoughtChunk { text, .. } => {
                 self.invalidate_url_interactions();
                 self.freeze_prompt_settled_stream();
                 self.streaming_thought.push_str(&text);
-                if self.turn_in_flight {
-                    self.turn_status = TurnStatus::Thinking;
-                }
+                self.set_turn_activity(TurnStatus::Thinking);
             }
             SessionUpdate::ToolCall {
                 tool_call_id,
@@ -11500,9 +12635,7 @@ impl ChatState {
                 }
                 self.flush_streaming_thought();
                 self.turn_had_tool_calls = true;
-                if self.turn_in_flight {
-                    self.turn_status = TurnStatus::CallingTool(name.clone());
-                }
+                self.set_turn_activity(TurnStatus::CallingTool(name.clone()));
                 self.entries.push(ChatEntry::Tool {
                     tool_call_id: Arc::<str>::from(tool_call_id),
                     name: Arc::<str>::from(name),
@@ -11556,9 +12689,7 @@ impl ChatState {
                     arguments_summary,
                     timeout_secs,
                 });
-                if self.turn_in_flight {
-                    self.turn_status = TurnStatus::WaitingForApproval;
-                }
+                self.set_turn_activity(TurnStatus::WaitingForApproval);
             }
             SessionUpdate::ContextUsage {
                 input_tokens,
@@ -11681,6 +12812,17 @@ impl ChatState {
                 self.entries
                     .push(ChatEntry::SystemMessage(Arc::<str>::from(notice)));
                 self.mark_dirty_append();
+                // A real trim supplies a new retained-context estimate. Its
+                // token_budget can be an emergency dispatch threshold, so the
+                // canonical budget/capacity still come only from ContextUsage.
+                // A zero-drop floor notice and a message-only trim do not
+                // replace the last count or its provenance.
+                if dropped_messages > 0
+                    && let Some(after) = tokens_after
+                {
+                    self.context_input_tokens = Some(after);
+                    self.context_input_tokens_source = tokens_after_source;
+                }
             }
             SessionUpdate::BudgetWarning {
                 current_usd,
@@ -11734,12 +12876,23 @@ impl ChatState {
                 if let Some(message_count) = message_count {
                     self.message_count = message_count;
                 }
+                // Close the stale modal and still reply: an uncorrelated
+                // completion may race with a newer inbound elicitation.
+                if let Some(e) = self.pending_elicitation.take() {
+                    self.record_elicitation_outcome(
+                        &e.message,
+                        crate::i18n::t("zc-chat-elicitation-expired"),
+                    );
+                    self.pending_elicitation = Some(e);
+                    self.withdraw_pending_elicitation(false);
+                }
                 match outcome {
                     TurnEndOutcome::Completed => {
                         self.last_error = None;
                         self.commit_turn(content, true);
                     }
                     TurnEndOutcome::Cancelled | TurnEndOutcome::Failed => {
+                        let took_accepted_steer = self.turn_took_accepted_steer;
                         if outcome == TurnEndOutcome::Failed {
                             self.last_error = Some(classify_turn_failure(&content));
                         }
@@ -11747,6 +12900,9 @@ impl ChatState {
                             .push(ChatEntry::SystemMessage(Arc::<str>::from(content.as_str())));
                         self.mark_dirty_append();
                         self.commit_turn(String::new(), false);
+                        if took_accepted_steer {
+                            self.set_info_notice(crate::i18n::t("zc-steer-ended-early"));
+                        }
                     }
                 }
             }
@@ -11787,6 +12943,7 @@ impl ChatState {
             self.mark_dirty_append();
         }
         self.turn_had_streaming_text = false;
+        self.turn_took_accepted_steer = false;
         self.turn_had_tool_calls = false;
         // A terminal notification resolves the earlier uncertainty, but the
         // queued backlog still waits for the user's deliberate resume.
@@ -11812,7 +12969,7 @@ impl ChatState {
             self.freeze_prompt_settled_stream();
         }
         // Preserve per-turn provenance for a delayed terminal notification;
-        // the next turn resets both flags when its user message is committed.
+        // the next turn resets it when its user message is committed.
         self.mark_dirty_append();
         self.settle_turn_lifecycle(false, pause_reason);
     }
@@ -11831,6 +12988,27 @@ impl ChatState {
     pub fn enter_cancelling(&mut self) {
         self.turn_status = TurnStatus::Cancelling;
         self.cancel_started_at = Some(Instant::now());
+    }
+
+    /// Shows what the in-flight turn is doing, from a stream frame. Frames can
+    /// arrive late (broadcast lag, or sent before the daemon saw a cancel), so
+    /// a settled turn stays Idle and a cancelling one stays Cancelling: the
+    /// cancel watchdog and the repeat-cancel guards depend on that status.
+    fn set_turn_activity(&mut self, activity: TurnStatus) {
+        if self.turn_in_flight && !matches!(self.turn_status, TurnStatus::Cancelling) {
+            self.turn_status = activity;
+        }
+    }
+
+    /// Output, a tool step, an approval or a question while cancelling shows
+    /// the daemon is still working on the cancelled turn, so the watchdog
+    /// restarts and settles only after 30 s of silence. Metadata (context
+    /// usage, plans, budget warnings, history trims) can be replayed without
+    /// any turn running, so it does not count.
+    fn note_cancelled_turn_activity(&mut self) {
+        if matches!(self.turn_status, TurnStatus::Cancelling) {
+            self.cancel_started_at = Some(Instant::now());
+        }
     }
 
     pub fn cancel_watchdog_expired(&self) -> bool {
@@ -11903,6 +13081,7 @@ impl ChatState {
         self.optimistic_user_message =
             Some((self.turn_generation, entry_index, prior_message_count));
         self.turn_had_streaming_text = false;
+        self.turn_took_accepted_steer = false;
         self.turn_had_tool_calls = false;
         // Start a fresh status + animation anchor. We're `Working` until the
         // first chunk (thought / message / tool-call) tells us otherwise.
@@ -11990,16 +13169,52 @@ impl ChatState {
             self.surface_cleanup_report(cleanup_report);
             match error {
                 AdmissionError::Empty => crate::i18n::t("zc-queue-empty"),
-                AdmissionError::Full => crate::i18n::t_args(
-                    "zc-queue-full",
-                    &[("cap", &MessageQueue::CAPACITY.to_string())],
-                ),
+                AdmissionError::Full => queue_full_notice(),
             }
         })
     }
 
     fn next_dispatch_index(&self) -> Option<usize> {
         self.message_queue.next_dispatch_index(self.turn_in_flight)
+    }
+
+    /// Whether a message submitted now can be steered into the running turn
+    /// (`session/steer`) instead of queued behind it. Text only (the method
+    /// carries no attachments), and only with an empty queue: steering past
+    /// earlier queued messages would reorder what the user sent.
+    pub(crate) fn can_steer_running_turn(
+        &self,
+        text: &str,
+        attachments: &[PendingAttachment],
+    ) -> bool {
+        self.turn_in_flight
+            && !matches!(self.turn_status, TurnStatus::Cancelling)
+            && self.pending_approval().is_none()
+            && attachments.is_empty()
+            && !text.trim().is_empty()
+            && self.message_queue.is_empty()
+    }
+
+    /// Record a message the daemon accepted into the running turn. Unlike
+    /// [`Self::push_user_message`] this starts no turn: the generation,
+    /// in-flight flag and error state belong to the turn being steered. Text
+    /// streamed so far is committed first so the message sits where it was
+    /// sent. Acceptance does not confirm that the daemon consumed the text.
+    pub(crate) fn push_steered_user_message(&mut self, text: String) {
+        self.turn_took_accepted_steer = true;
+        self.flush_streaming_thought();
+        if self.flush_streaming_text() {
+            self.turn_had_streaming_text = true;
+        }
+        if self.first_message.is_none() && !text.trim().is_empty() {
+            self.first_message = Some(text.clone());
+        }
+        self.entries.push(ChatEntry::UserMessage {
+            text: Some(Arc::<str>::from(text)),
+            attachments: vec![],
+        });
+        self.mark_dirty_append();
+        self.message_count = self.message_count.saturating_add(1);
     }
 
     pub fn take_next_dispatchable(&mut self) -> Option<QueuedMessage> {
@@ -12048,6 +13263,7 @@ impl ChatState {
         interrupted: bool,
         recovery_required: bool,
         turn_failed: bool,
+        cleanup_notice: Option<String>,
     ) {
         self.message_queue.restore(queue.message_queue);
         self.input_bar
@@ -12064,6 +13280,11 @@ impl ChatState {
                 ))));
             self.mark_dirty_append();
         }
+        // The old disconnected pane cannot survive a successful adoption.
+        // Restore its sanitized cleanup warning after the new state is live.
+        if let Some(notice) = cleanup_notice {
+            self.set_info_notice(notice);
+        }
     }
 
     /// Store a transient note for the info bar (queue/attach/detach feedback).
@@ -12073,21 +13294,39 @@ impl ChatState {
         self.info_message = Some(crate::widgets::InfoMessage::note(msg));
     }
 
+    /// Open the session picker over `sessions`, selecting the first row.
+    fn open_session_list(&mut self, sessions: Vec<SessionEntry>) {
+        self.clear_info_notice();
+        let mut list_state = ListState::default();
+        if !sessions.is_empty() {
+            list_state.select(Some(0));
+        }
+        self.session_overlay = SessionOverlay::List {
+            sessions,
+            list_state,
+        };
+    }
+
     fn surface_cleanup_report(&mut self, report: CleanupReport) {
         if let Some(message) = report.notice() {
             self.set_info_notice(message);
         }
     }
 
-    fn set_overlay_copy_feedback(&mut self, anchor: Rect) {
-        if let Some(rect) = centered_copy_feedback_rect(&message_copied_label(), anchor) {
-            self.set_copy_feedback(CopyFeedbackTarget::Overlay(rect));
+    fn set_overlay_copy_feedback(&mut self, anchor: Rect, outcome: crate::clipboard::CopyOutcome) {
+        if let Some(rect) = centered_copy_feedback_rect(&outcome.label(), anchor) {
+            self.set_copy_feedback(CopyFeedbackTarget::Overlay(rect), outcome);
         }
     }
 
-    fn set_copy_feedback(&mut self, target: CopyFeedbackTarget) {
+    fn set_copy_feedback(
+        &mut self,
+        target: CopyFeedbackTarget,
+        outcome: crate::clipboard::CopyOutcome,
+    ) {
         self.copy_feedback = Some(CopyFeedback {
             target,
+            outcome,
             shown_at: Instant::now(),
         });
     }
@@ -12286,7 +13525,7 @@ impl ChatState {
     fn prepare_for_reattach_resync(&mut self, mode: SessionResyncMode) {
         self.freeze_prompt_settled_stream();
         self.pending_approval = None;
-        self.pending_elicitation = None;
+        self.withdraw_pending_elicitation(true);
         if mode == SessionResyncMode::Reattach {
             self.lag_reattach = None;
         }
@@ -12300,12 +13539,16 @@ impl ChatState {
     fn reset_turn_for_resync_reload(&mut self) {
         self.freeze_prompt_settled_stream();
         self.pending_approval = None;
-        self.pending_elicitation = None;
+        // A prompt that arrived while the reload ran is still awaited by the
+        // daemon; dropping it silently left the tool call hanging until its
+        // timeout. Withdraw it so it is answered.
+        self.withdraw_pending_elicitation(true);
         self.streaming_text.clear();
         self.streaming_thought.clear();
         self.turn_in_flight = false;
         self.optimistic_user_message = None;
         self.turn_had_streaming_text = false;
+        self.turn_took_accepted_steer = false;
         self.turn_had_tool_calls = false;
         self.turn_status = TurnStatus::Idle;
         self.cancel_started_at = None;
@@ -12324,6 +13567,8 @@ impl ChatState {
     /// reload (`lag_reattach`). Append-only: caches and the reading
     /// position survive.
     fn reattach_to_running_turn(&mut self) {
+        // The daemon confirmed the turn is still running, which is activity.
+        self.note_cancelled_turn_activity();
         if self.flush_streaming_text() {
             self.turn_had_streaming_text = true;
         }
@@ -12337,6 +13582,7 @@ impl ChatState {
             generation: self.turn_generation,
             carried: None,
             prompt_error: None,
+            steer_ended_early: false,
         });
         self.mark_dirty_append();
     }
@@ -12357,12 +13603,14 @@ impl ChatState {
             } => Some((*outcome, content.clone())),
             _ => None,
         };
+        let took_accepted_steer = self.turn_took_accepted_steer;
         self.apply_update(update);
         if let Some((outcome, content)) = terminal
             && outcome != crate::client::TurnEndOutcome::Completed
             && let Some(lag) = self.lag_reattach.as_mut()
         {
             lag.carried = Some((outcome, Arc::<str>::from(content.as_str())));
+            lag.steer_ended_early = took_accepted_steer;
         }
     }
 
@@ -12386,6 +13634,7 @@ impl ChatState {
         notice: ResyncNotice,
         carried: Option<(crate::client::TurnEndOutcome, Arc<str>)>,
         prompt_error: Option<String>,
+        steer_ended_early: bool,
     ) {
         self.entries.clear();
         self.first_message = None;
@@ -12427,6 +13676,12 @@ impl ChatState {
                 crate::client::TurnEndOutcome::Completed => {}
             }
         }
+        // The steer warning the carried terminal frame raised: the info bar
+        // was cleared above, so raise it again. Set before the prompt error
+        // so the order matches the live path (frame first, then response).
+        if steer_ended_early {
+            self.set_info_notice(crate::i18n::t("zc-steer-ended-early"));
+        }
         // The prompt-response error recorded on the carrier by
         // `drain_prompt_completions`: this reload's own notices cleared the
         // info bar, and this is the last reload the turn's recovery owed, so
@@ -12440,7 +13695,293 @@ impl ChatState {
         self.mark_dirty_full();
     }
 
-    fn load_history(&mut self, messages: Vec<crate::client::MessageEntry>, acp_history: bool) {
+    fn load_history(
+        &mut self,
+        messages: Vec<crate::client::MessageEntry>,
+        strip_runtime_enrichment: bool,
+    ) {
+        let mut entries = std::mem::take(&mut self.entries);
+        Self::append_history(&mut entries, messages, strip_runtime_enrichment);
+        self.seed_first_message(&entries, strip_runtime_enrichment);
+        self.entries = entries;
+        self.mark_dirty_full();
+    }
+
+    fn refresh_is_busy(&self) -> bool {
+        self.turn_in_flight
+            || self.pending_approval.is_some()
+            || self.pending_elicitation.is_some()
+            || !self.streaming_text.is_empty()
+            || !self.streaming_thought.is_empty()
+            || self.last_error == Some(SessionError::ResyncFailed)
+    }
+
+    /// Replace only transcript-derived state. Entry identities are ordered,
+    /// because identical messages in different turns are legitimate.
+    fn refresh_history(
+        &mut self,
+        messages: Vec<crate::client::MessageEntry>,
+        strip_runtime_enrichment: bool,
+    ) -> Result<(), String> {
+        let anchor_error = || crate::i18n::t("zc-chat-refresh-anchor");
+        let mut entries = Self::history_entries(messages, strip_runtime_enrichment);
+        let append_only = entries.len() >= self.entries.len()
+            && self
+                .entries
+                .iter()
+                .zip(&entries)
+                .all(|(old, new)| old.refresh_matches(new, strip_runtime_enrichment));
+        let mut mapped = vec![None; self.entries.len()];
+        if append_only {
+            for (index, old) in self.entries.iter().enumerate() {
+                mapped[index] = Some(index);
+                if matches!(old, ChatEntry::UserMessage { .. }) {
+                    entries[index] = old.clone();
+                }
+            }
+        } else {
+            let mut by_identity: HashMap<ChatEntry, VecDeque<usize>> = HashMap::new();
+            for (index, entry) in entries.iter().enumerate() {
+                if let Some(identity) = entry.refresh_identity(strip_runtime_enrichment) {
+                    by_identity.entry(identity).or_default().push_back(index);
+                }
+            }
+            let mut next = 0;
+            for (old_index, old) in self.entries.iter().enumerate() {
+                let Some(identity) = old.refresh_identity(strip_runtime_enrichment) else {
+                    continue;
+                };
+                let exact = by_identity.get_mut(&identity).and_then(|indices| {
+                    while indices.front().is_some_and(|index| *index < next) {
+                        indices.pop_front();
+                    }
+                    indices.front().copied()
+                });
+                let attachment_match = if matches!(old, ChatEntry::UserMessage { attachments, .. } if !attachments.is_empty())
+                {
+                    entries[next..]
+                        .iter()
+                        .position(|entry| old.refresh_matches(entry, strip_runtime_enrichment))
+                        .map(|index| next + index)
+                } else {
+                    None
+                };
+                if let Some(index) = exact.into_iter().chain(attachment_match).min() {
+                    mapped[old_index] = Some(index);
+                    next = index + 1;
+                    // Keep the already-rendered form of this unchanged user row.
+                    if matches!(old, ChatEntry::UserMessage { .. }) {
+                        entries[index] = old.clone();
+                    }
+                }
+            }
+        }
+        let map_index = |index: usize| {
+            mapped
+                .get(index)
+                .copied()
+                .flatten()
+                .ok_or_else(anchor_error)
+        };
+        let cursor = self.browse_cursor.map(map_index).transpose()?;
+        let browse_anchor = self.browse_anchor.map(map_index).transpose()?;
+        let validate_range = |a: usize, h: usize| -> Result<(), String> {
+            let lo = a.min(h);
+            let first = map_index(lo)?;
+            for index in lo..=a.max(h) {
+                if map_index(index)? != first + index - lo {
+                    return Err(anchor_error());
+                }
+            }
+            Ok(())
+        };
+        if let Some((lo, hi)) = self.browse_range() {
+            validate_range(lo, hi)?;
+        }
+        let browse_multi = self
+            .browse_multi
+            .iter()
+            .copied()
+            .map(map_index)
+            .collect::<Result<_, _>>()?;
+        let mouse_down_entry = self.mouse_down_entry.map(map_index).transpose()?;
+        let row_anchor = |row: u16| {
+            self.transcript_layout
+                .view()
+                .cached_screen_ranges
+                .iter()
+                .find(|(_, lo, hi, _)| *lo <= row && row < *hi)
+                .map(|(index, lo, _, _)| (*index, row.saturating_sub(*lo)))
+        };
+        let scroll_anchor = if self.pinned_to_bottom {
+            None
+        } else {
+            row_anchor(self.scroll_offset)
+                .map(|(index, row)| map_index(index).map(|i| (i, row)))
+                .transpose()?
+        };
+        let selection_anchors = self
+            .transcript_selection
+            .map(|selection| -> Result<_, String> {
+                let (a, a_row) = row_anchor(selection.anchor.row).ok_or_else(anchor_error)?;
+                let (h, h_row) = row_anchor(selection.head.row).ok_or_else(anchor_error)?;
+                // Do not silently select different text when a middle row changed.
+                validate_range(a, h)?;
+                Ok((map_index(a)?, a_row, map_index(h)?, h_row))
+            })
+            .transpose()?;
+        let natural_start = entries.len().saturating_sub(MAX_RENDERED_ENTRIES);
+        let mut start =
+            if self.pinned_to_bottom || self.transcript_layout.view().cached_render_width == 0 {
+                natural_start
+            } else {
+                mapped
+                    .get(self.transcript_layout.view().cached_render_start)
+                    .copied()
+                    .flatten()
+                    .or(scroll_anchor.map(|(index, _)| index))
+                    .unwrap_or(0)
+                    .min(natural_start)
+            };
+        if let Some(cursor) = cursor {
+            if cursor < start {
+                start = cursor;
+            } else if cursor >= start.saturating_add(MAX_RENDERED_ENTRIES) {
+                start = cursor
+                    .saturating_add(1)
+                    .saturating_sub(MAX_RENDERED_ENTRIES);
+            }
+        }
+        start = start.min(natural_start);
+        let end = start
+            .saturating_add(MAX_RENDERED_ENTRIES)
+            .min(entries.len());
+        if selection_anchors
+            .is_some_and(|(a, _, h, _)| a < start || h < start || a >= end || h >= end)
+            || scroll_anchor.is_some_and(|(index, _)| index < start || index >= end)
+        {
+            return Err(anchor_error());
+        }
+
+        // All fallible anchor checks precede the replacement.
+        let old_ranges = self.transcript_layout.view().cached_screen_ranges.clone();
+        let retain_prefix_cache =
+            append_only && start == self.transcript_layout.view().cached_render_start;
+        self.entries = entries;
+        self.first_message = None;
+        let entries = std::mem::take(&mut self.entries);
+        self.seed_first_message(&entries, strip_runtime_enrichment);
+        self.entries = entries;
+        self.browse_cursor = cursor;
+        self.browse_anchor = browse_anchor;
+        self.browse_multi = browse_multi;
+        self.mouse_down_entry = mouse_down_entry;
+        if start != self.transcript_layout.view().cached_render_start {
+            self.transcript_layout.set_render_start(start);
+        }
+        self.prompt_settled_stream_entry = None;
+        self.context_menu = self
+            .context_menu
+            .take()
+            .filter(|menu| matches!(menu.target, ChatContextMenuTarget::Queue(_)));
+        self.copy_feedback = None;
+        self.entry_rects.clear();
+        self.tool_header_rects.clear();
+        self.tool_footer_rects.clear();
+        self.copy_hit_regions.clear();
+        self.context_copy_regions.clear();
+        if retain_prefix_cache {
+            self.mark_dirty_append();
+        } else {
+            self.mark_dirty_full();
+        }
+        if self.transcript_layout.view().cached_render_width != 0 {
+            // Rebuild under the link policy of the last draw. A different
+            // policy forces a full restyled rebuild, and the next draw would
+            // switch back and drop the selection this refresh just remapped.
+            let view = self.transcript_layout.view();
+            let (width, path_links) = (view.cached_render_width, view.cached_path_links);
+            self.rebuild_lines_with_path_links(width, path_links);
+            self.last_total_rows = self.transcript_layout.view().cached_total_rows;
+            let ranges = &self.transcript_layout.view().cached_screen_ranges;
+            let new_row = |index: usize, intra: u16| {
+                ranges
+                    .binary_search_by_key(&index, |(i, _, _, _)| *i)
+                    .ok()
+                    .map(|position| &ranges[position])
+                    .map(|(_, lo, _, _)| lo.saturating_add(intra))
+            };
+            if let Some((index, intra)) = scroll_anchor {
+                self.scroll_offset = new_row(index, intra).unwrap_or(self.scroll_offset);
+            }
+            if let (Some(selection), Some((a, a_row, h, h_row))) =
+                (&mut self.transcript_selection, selection_anchors)
+                && let (Some(anchor), Some(head)) = (new_row(a, a_row), new_row(h, h_row))
+            {
+                selection.anchor.row = anchor;
+                selection.head.row = head;
+            }
+            if let Some(snapshot) = self.transcript_snapshot.as_mut() {
+                let remap_row = |row: u16| {
+                    let position = old_ranges.partition_point(|(_, _, hi, _)| *hi <= row);
+                    let (index, lo, hi, _) = old_ranges.get(position)?;
+                    if row < *lo || row >= *hi {
+                        return None;
+                    }
+                    new_row(
+                        mapped.get(*index).copied().flatten()?,
+                        row.saturating_sub(*lo),
+                    )
+                };
+                snapshot.cells = std::mem::take(&mut snapshot.cells)
+                    .into_iter()
+                    .filter_map(|(row, cells)| Some((remap_row(row)?, cells)))
+                    .collect();
+                snapshot.row_breaks = std::mem::take(&mut snapshot.row_breaks)
+                    .into_iter()
+                    .filter_map(|(row, kind)| Some((remap_row(row)?, kind)))
+                    .collect();
+                snapshot.total_rows = self.transcript_layout.view().cached_total_rows;
+                snapshot.scroll = self.scroll_offset;
+            }
+        }
+        Ok(())
+    }
+
+    fn seed_first_message(&mut self, entries: &[ChatEntry], strip_runtime_enrichment: bool) {
+        if self.first_message.is_some() {
+            return;
+        }
+        self.first_message = entries.iter().find_map(|entry| {
+            let ChatEntry::UserMessage {
+                text: Some(text), ..
+            } = entry
+            else {
+                return None;
+            };
+            let display = if strip_runtime_enrichment {
+                strip_enrichment_prefix(text)
+            } else {
+                text.as_ref()
+            };
+            (!display.trim().is_empty()).then(|| display.to_string())
+        });
+    }
+
+    fn history_entries(
+        messages: Vec<crate::client::MessageEntry>,
+        acp_history: bool,
+    ) -> Vec<ChatEntry> {
+        let mut entries = Vec::new();
+        Self::append_history(&mut entries, messages, acp_history);
+        entries
+    }
+
+    fn append_history(
+        entries: &mut Vec<ChatEntry>,
+        messages: Vec<crate::client::MessageEntry>,
+        acp_history: bool,
+    ) {
         for m in messages {
             match m.kind {
                 crate::client::MessageEntryKind::ToolCall => {
@@ -12449,7 +13990,7 @@ impl ChatState {
                         .as_ref()
                         .and_then(|value| serde_json::to_string(value).ok())
                         .unwrap_or_else(|| "null".to_string());
-                    self.entries.push(ChatEntry::Tool {
+                    entries.push(ChatEntry::Tool {
                         tool_call_id: Arc::<str>::from(m.tool_call_id.unwrap_or_default()),
                         name: Arc::<str>::from(
                             m.tool_name.unwrap_or_else(|| "unknown".to_string()),
@@ -12463,7 +14004,7 @@ impl ChatState {
                     let tool_call_id = m.tool_call_id.unwrap_or_default();
                     let output = bounded_tool_output(m.tool_output.unwrap_or(m.content));
                     if let Some(ChatEntry::Tool { result, .. }) =
-                        self.entries.iter_mut().rev().find(|entry| {
+                        entries.iter_mut().rev().find(|entry| {
                             matches!(
                                 entry,
                                 ChatEntry::Tool {
@@ -12476,7 +14017,7 @@ impl ChatState {
                     {
                         *result = Some(Arc::<str>::from(output));
                     } else {
-                        self.entries.push(ChatEntry::Tool {
+                        entries.push(ChatEntry::Tool {
                             tool_call_id: Arc::<str>::from(tool_call_id),
                             name: Arc::<str>::from(
                                 m.tool_name.unwrap_or_else(|| "unknown".to_string()),
@@ -12492,34 +14033,23 @@ impl ChatState {
             }
             match m.role() {
                 crate::client::MessageRole::User => {
-                    let display = if acp_history {
-                        strip_enrichment_prefix(&m.content)
-                    } else {
-                        &m.content
-                    };
-                    if self.first_message.is_none() && !display.trim().is_empty() {
-                        self.first_message = Some(display.to_string());
-                    }
-                    self.entries.push(ChatEntry::UserMessage {
+                    entries.push(ChatEntry::UserMessage {
                         text: Some(Arc::<str>::from(m.content)),
                         attachments: vec![],
                     });
                 }
                 crate::client::MessageRole::Assistant => {
-                    self.entries
-                        .push(ChatEntry::AgentMessage(Arc::<str>::from(m.content)));
+                    entries.push(ChatEntry::AgentMessage(Arc::<str>::from(m.content)));
                 }
                 crate::client::MessageRole::System if acp_history => {
                     // ACP history excludes real system prompts in the store.
                     // Its system rows are persisted recovery notices, not
                     // provider instructions. Ordinary Chat has no such contract.
-                    self.entries
-                        .push(ChatEntry::SystemMessage(Arc::<str>::from(m.content)));
+                    entries.push(ChatEntry::SystemMessage(Arc::<str>::from(m.content)));
                 }
                 crate::client::MessageRole::System | crate::client::MessageRole::Other => {}
             }
         }
-        self.mark_dirty_full();
     }
     /// Reset conversational state for a new or switched session.
     /// Re-materialize this pane's state for a newly-entered session.
@@ -12554,11 +14084,15 @@ impl ChatState {
         self.context_menu = None;
         self.copy_feedback = None;
         self.pending_approval = None;
-        self.pending_elicitation = None;
+        self.withdraw_pending_elicitation(false);
+        for withdrawn in &mut self.withdrawn_elicitations {
+            withdrawn.note = false;
+        }
         self.last_error = None;
         self.turn_in_flight = false;
         self.message_count = 0;
         self.turn_generation = self.turn_generation.wrapping_add(1);
+        self.turn_took_accepted_steer = false;
         self.prompt_settled_stream_entry = None;
         self.turn_status = TurnStatus::Idle;
         self.cancel_started_at = None;
@@ -12610,6 +14144,20 @@ fn strip_enrichment_prefix(content: &str) -> &str {
         return content;
     };
     rest[bracket_end + 1..].trim_start()
+}
+
+/// Strip the runtime envelope without discarding authored whitespace.
+fn strip_refresh_enrichment_prefix(content: &str) -> &str {
+    let Some(rest) = content.strip_prefix("[CURRENT DATE & TIME:") else {
+        return content;
+    };
+    let Some(bracket_end) = rest.find(']') else {
+        return content;
+    };
+    // The runtime inserts exactly two newlines. Authored whitespace is identity.
+    rest[bracket_end + 1..]
+        .strip_prefix("\n\n")
+        .unwrap_or(content)
 }
 
 /// Body-only clipboard text.
@@ -12959,6 +14507,308 @@ mod tests {
                 assert_eq!(incremental, full);
             }
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn wrapped_path_with_space_is_one_link_on_every_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let folder = dir.path().join("Work SSD").join("worktree");
+        std::fs::create_dir_all(&folder).expect("mkdir");
+        let file = folder.join("pr-11622-01-transcript-times.png");
+        std::fs::write(&file, b"png").expect("write");
+        let path = file.to_str().expect("utf8 path").to_string();
+
+        let lines = vec![Line::from(format!("Image: {path}. It's committed."))];
+        let width = 24;
+        // Existence is checked off the draw path; the first render schedules it.
+        let _ = url_line_regions_for_lines(&lines, width);
+        crate::path_open::wait_for_path_checks();
+        let regions = url_line_regions_for_lines(&lines, width);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].urls.len(), 1);
+        assert_eq!(regions[0].urls[0].2, path, "the full path, space included");
+
+        let rows = wrapped_rows(&lines[0], width);
+        let body = Rect::new(0, 0, width, rows);
+        let hits = project_url_hit_regions(&regions, 0, body);
+        let hit_rows: std::collections::BTreeSet<u16> = hits.iter().map(|hit| hit.rect.y).collect();
+        assert!(
+            hit_rows.len() >= 3,
+            "path wraps over several rows: {hits:?}"
+        );
+        assert!(hits.iter().all(|hit| hit.url == path));
+        let occurrence = hits[0].occurrence;
+        assert!(hits.iter().all(|hit| hit.occurrence == occurrence));
+
+        let mut state = state();
+        state.url_hit_regions = hits.clone();
+        let last = hits.last().expect("hit");
+        assert_eq!(
+            state.handle_url_pointer(
+                &MouseEventKind::Down(MouseButton::Left),
+                crossterm::event::KeyModifiers::NONE,
+                last.rect.x,
+                last.rect.y,
+            ),
+            UrlPointerAction::Consumed
+        );
+        assert_eq!(
+            state.handle_url_pointer(
+                &MouseEventKind::Up(MouseButton::Left),
+                crossterm::event::KeyModifiers::NONE,
+                last.rect.x,
+                last.rect.y,
+            ),
+            UrlPointerAction::Open(path.clone()),
+            "a click on the continuation row opens the whole path"
+        );
+
+        let target = ChatContextMenuTarget::Url(last.clone());
+        assert_eq!(target.actions(), PATH_CONTEXT_ACTIONS);
+        for (step, expected) in [
+            (0, ChatContextMenuRequest::OpenUrl(path.clone())),
+            (1, ChatContextMenuRequest::RevealPath(path.clone())),
+            (2, ChatContextMenuRequest::CopyUrl(path.clone())),
+            (3, ChatContextMenuRequest::AddPathToChat(path.clone())),
+        ] {
+            let menu = ChatContextMenu {
+                rect: Rect::new(0, 0, 30, 6),
+                target: target.clone(),
+                selected: step,
+            };
+            assert_eq!(menu.into_request(), Some(expected));
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn remote_transcripts_keep_local_paths_plain_and_urls_actionable() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("remote-document.md");
+        std::fs::write(&file, "document").unwrap();
+        let path = file.to_str().unwrap().to_string();
+        let url = "https://example.com/docs";
+        let text = format!("{path} {url}");
+        // Warm the shared existence cache as a preceding local pane could.
+        let lines = vec![Line::from(text.clone())];
+        let _ = url_line_regions_for_lines(&lines, 100);
+        crate::path_open::wait_for_path_checks();
+
+        for transport in [
+            crate::client::Transport::Local,
+            crate::client::Transport::Wss,
+        ] {
+            let (mut chat, _rx) = test_chat_with_transport(transport);
+            let mut active = state();
+            active.push_user_message(Some(text.clone()), Vec::new());
+            active.streaming_text = text.clone();
+            chat.phase = ChatPhase::Active(Box::new(active));
+            let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    chat.draw(frame, area);
+                })
+                .unwrap();
+            let ChatPhase::Active(active) = &chat.phase else {
+                panic!("active");
+            };
+            assert!(active.url_hit_regions.iter().any(|hit| hit.url == url));
+            assert_eq!(
+                active.url_hit_regions.iter().any(|hit| hit.url == path),
+                transport == crate::client::Transport::Local,
+                "path actions must follow the pane's live transport",
+            );
+            assert!(
+                active
+                    .transcript_layout
+                    .view()
+                    .cached_url_regions
+                    .iter()
+                    .flat_map(|region| &region.urls)
+                    .all(
+                        |(_, _, target)| transport == crate::client::Transport::Local
+                            || target == url
+                    )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_context_menu_rejects_local_path_actions() {
+        let (mut chat, _rx) = test_chat_with_transport(crate::client::Transport::Wss);
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        chat.execute_context_menu_request(ChatContextMenuRequest::AddPathToChat(
+            "/tmp/document.md".to_string(),
+        ))
+        .await;
+        let ChatPhase::Active(active) = &chat.phase else {
+            panic!("active");
+        };
+        assert!(active.input_bar.input().is_empty());
+        assert_eq!(
+            open_link_target("/tmp/document.md", false, "sess-1", &chat.path_open_tx).await,
+            None
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), chat.path_open_rx.recv())
+                .await
+                .is_err(),
+            "a remote pane must not touch the local path at all"
+        );
+    }
+
+    /// A path click returns at once; the filesystem checks and any failure
+    /// notice finish in the background and land on the session that asked.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn path_open_failures_arrive_off_the_event_loop() {
+        let (mut chat, _rx) = test_chat_with_transport(crate::client::Transport::Local);
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        let missing = "/definitely/not/a/real/zc-path-open";
+        assert_eq!(
+            open_link_target(missing, true, "sess-1", &chat.path_open_tx).await,
+            None,
+            "the click handler does not wait for the filesystem"
+        );
+        chat.execute_context_menu_request(ChatContextMenuRequest::RevealPath(missing.to_string()))
+            .await;
+        for _ in 0..2 {
+            let result = tokio::time::timeout(Duration::from_secs(5), chat.path_open_rx.recv())
+                .await
+                .expect("the background check reports back")
+                .expect("channel open");
+            assert_eq!(result.session_id, "sess-1");
+            let ChatPhase::Active(state) = &mut chat.phase else {
+                panic!("active");
+            };
+            state.set_info_notice(result.notice);
+            let notice = state.info_message.as_ref().map(|n| n.text.clone());
+            assert!(notice.is_some_and(|text| !text.is_empty()));
+        }
+        // A notice for a session this pane no longer has is dropped.
+        chat.path_open_tx
+            .send(PathOpenNotice {
+                session_id: "gone".to_string(),
+                notice: "stale".to_string(),
+            })
+            .await
+            .unwrap();
+        chat.drain_path_open_notices();
+        let ChatPhase::Active(state) = &chat.phase else {
+            panic!("active");
+        };
+        assert_ne!(
+            state.info_message.as_ref().map(|n| n.text.as_str()),
+            Some("stale")
+        );
+    }
+
+    /// A background path check finishing must not wipe the user's
+    /// selection: only link styling changed, not the text.
+    #[tokio::test]
+    async fn path_link_restyle_keeps_the_transcript_selection() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut chat, _rx) = test_chat_with_transport(crate::client::Transport::Local);
+        let mut active = state();
+        active.push_user_message(Some("Quokkaword stays selected".to_string()), Vec::new());
+        chat.phase = ChatPhase::Active(Box::new(active));
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let draw = |terminal: &mut Terminal<TestBackend>, chat: &mut Chat| {
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    chat.draw(frame, area);
+                })
+                .unwrap();
+        };
+        draw(&mut terminal, &mut chat);
+        let buffer = terminal.backend().buffer().clone();
+        let body = {
+            let ChatPhase::Active(state) = &chat.phase else {
+                panic!("active");
+            };
+            state.transcript_snapshot.as_ref().expect("captured").area
+        };
+        // The header also shows the first message; pick the transcript copy.
+        let (col, row) = (body.y..body.bottom())
+            .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                x + 5 <= buffer.area.width
+                    && (0..5)
+                        .map(|i| buffer[(x + i, y)].symbol())
+                        .collect::<String>()
+                        == "Quokk"
+            })
+            .expect("the message is drawn");
+        {
+            let ChatPhase::Active(state) = &mut chat.phase else {
+                panic!("active");
+            };
+            assert!(state.select_transcript_word(col, row));
+        }
+
+        crate::path_open::increment_path_links_generation();
+        chat.refresh_resolved_path_links();
+        {
+            let ChatPhase::Active(state) = &chat.phase else {
+                panic!("active");
+            };
+            assert_eq!(state.transcript_layout.view().dirty, LinesDirty::Restyle);
+        }
+        draw(&mut terminal, &mut chat);
+        {
+            let ChatPhase::Active(state) = &mut chat.phase else {
+                panic!("active");
+            };
+            assert_eq!(state.transcript_layout.view().dirty, LinesDirty::Clean);
+            assert!(
+                state.transcript_selection.is_some(),
+                "a link restyle keeps the selection"
+            );
+            // Control: a real content invalidation still clears it.
+            state.mark_dirty_full();
+        }
+        draw(&mut terminal, &mut chat);
+        let ChatPhase::Active(state) = &chat.phase else {
+            panic!("active");
+        };
+        assert!(state.transcript_selection.is_none());
+    }
+
+    #[test]
+    fn missing_paths_stay_plain_text() {
+        let lines = vec![Line::from(
+            "See /definitely/not/a/real/zc-path and and/or prose.",
+        )];
+        assert!(url_line_regions_for_lines(&lines, 80).is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_path_to_chat_appends_a_code_span() {
+        let mut chat = active_chat();
+        chat.execute_context_menu_request(ChatContextMenuRequest::AddPathToChat(
+            "/Volumes/Work SSD/a.png".to_string(),
+        ))
+        .await;
+        let ChatPhase::Active(ref state) = chat.phase else {
+            panic!("active");
+        };
+        assert_eq!(state.input_bar.input(), "`/Volumes/Work SSD/a.png`");
+
+        let mut chat = active_chat();
+        chat.execute_context_menu_request(ChatContextMenuRequest::AddPathToChat(
+            "/tmp/a`b.txt".to_string(),
+        ))
+        .await;
+        let ChatPhase::Active(ref state) = chat.phase else {
+            panic!("active");
+        };
+        assert_eq!(state.input_bar.input(), "``/tmp/a`b.txt``");
     }
 
     #[test]
@@ -13419,6 +15269,7 @@ mod tests {
             interrupted: false,
             recovery_required: false,
             turn_failed: false,
+            cleanup_notice: None,
         }
     }
 
@@ -14481,6 +16332,188 @@ mod tests {
     }
 
     #[test]
+    fn terminal_requested_copy_renders_outcome_label_with_matching_width() {
+        use ratatui::{Terminal, backend::TestBackend};
+        use unicode_width::UnicodeWidthStr;
+
+        let mut state = state();
+        state
+            .entries
+            .push(ChatEntry::AgentMessage(Arc::<str>::from("whole message")));
+        state.browse_cursor = Some(0);
+        state.copy_hit_regions.push(CopyHitRegion {
+            rect: Rect::new(10, 1, 20, 1),
+            text: Arc::<str>::from("whole message"),
+            kind: CopyHitKind::Message,
+            group: 0,
+            action: CopyHitAction::Copy,
+        });
+        let outcome = crate::clipboard::CopyOutcome::TerminalRequested;
+        crate::clipboard::with_copy_result(Ok(outcome), || {
+            assert!(state.copy_current_selection());
+        });
+        let feedback = state.copy_feedback.expect("requested feedback");
+        assert_eq!(feedback.outcome, outcome);
+        let CopyFeedbackTarget::Overlay(rect) = feedback.target else {
+            panic!("expected overlay");
+        };
+        assert_eq!(
+            usize::from(rect.width),
+            UnicodeWidthStr::width(outcome.label().as_str())
+        );
+        assert_eq!(state.info_message.as_ref().unwrap().text, outcome.notice());
+
+        // Clearing a selection invalidates hit regions; the next draw rebuilds them.
+        state.copy_hit_regions.push(CopyHitRegion {
+            rect: Rect::new(10, 1, 20, 1),
+            text: Arc::<str>::from("whole message"),
+            kind: CopyHitKind::Code,
+            group: 0,
+            action: CopyHitAction::Copy,
+        });
+        for target in [
+            CopyFeedbackTarget::Overlay(rect),
+            CopyFeedbackTarget::Code(0),
+        ] {
+            state.set_copy_feedback(target, outcome);
+            let mut terminal = Terminal::new(TestBackend::new(60, 3)).expect("test terminal");
+            terminal
+                .draw(|frame| render_copy_feedback(frame, &state))
+                .expect("draw feedback");
+            let rendered: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(
+                rendered.contains(&outcome.label()),
+                "rendered: {rendered:?}"
+            );
+            assert!(!rendered.contains(&crate::clipboard::CopyOutcome::Copied.label()));
+        }
+    }
+
+    #[tokio::test]
+    async fn first_copy_badge_survives_app_notice_resize() {
+        for kind in [PaneKind::Chat, PaneKind::Acp] {
+            for outcome in [
+                crate::clipboard::CopyOutcome::Copied,
+                crate::clipboard::CopyOutcome::TerminalRequested,
+            ] {
+                for code_block in [false, true] {
+                    let (mut chat, _rx) = test_chat();
+                    chat.pane_kind = kind;
+                    let mut code = crate::acp::Acp::new(chat.rpc.clone());
+                    let mut active = state();
+                    for _ in 0..60 {
+                        active.entries.push(ChatEntry::AgentMessage(Arc::from(
+                            "message text\n\n```rust\nlet value = 1;\n```",
+                        )));
+                    }
+                    active.mark_dirty_full();
+                    chat.phase = ChatPhase::Active(Box::new(active));
+                    let (_, before) =
+                        draw_app_notice_frame(crate::app::Mode::Chat, &mut chat, &mut code);
+                    let active = active_state(&mut chat);
+                    let target = if code_block {
+                        let region = active
+                            .copy_hit_regions
+                            .iter()
+                            .rev()
+                            .find(|region| region.kind == CopyHitKind::Code)
+                            .expect("visible code copy target");
+                        CopyFeedbackTarget::Code(region.group)
+                    } else {
+                        let (_, rect) = active.entry_rects.last().expect("visible message");
+                        CopyFeedbackTarget::Overlay(
+                            centered_copy_feedback_rect(&outcome.label(), *rect)
+                                .expect("message feedback rect"),
+                        )
+                    };
+                    crate::clipboard::with_copy_result(Ok(outcome), || {
+                        assert_eq!(
+                            active.copy_text_and_clear_selection("copy payload"),
+                            Some(outcome)
+                        );
+                    });
+                    active.set_copy_feedback(target, outcome);
+                    let (rows, after) =
+                        draw_app_notice_frame(crate::app::Mode::Chat, &mut chat, &mut code);
+                    assert!(
+                        after.height < before.height,
+                        "notice must resize the transcript"
+                    );
+                    assert!(
+                        rows.iter().any(|row| row.contains(&outcome.label())),
+                        "first copy badge missing: {rows:?}"
+                    );
+                    assert!(active_state(&mut chat).copy_feedback.is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_keyboard_copy_keeps_transcript_and_browse_selection() {
+        let mut state = state();
+        state
+            .entries
+            .push(ChatEntry::AgentMessage(Arc::<str>::from("whole message")));
+        state.browse_cursor = Some(0);
+        state.browse_multi.insert(0);
+        state.transcript_snapshot = Some(transcript_snapshot(
+            Rect::new(0, 0, 12, 1),
+            &["visible text"],
+        ));
+        state.transcript_selection = Some(TranscriptSelection {
+            anchor: CellPoint { column: 0, row: 0 },
+            head: CellPoint { column: 6, row: 0 },
+            dragged: true,
+        });
+        let selection = state.transcript_selection;
+        state.set_copy_feedback(
+            CopyFeedbackTarget::Overlay(Rect::new(0, 0, 8, 1)),
+            crate::clipboard::CopyOutcome::Copied,
+        );
+        let error = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer rejected copy");
+        let expected = crate::clipboard::copy_failure_notice(&error);
+        crate::clipboard::with_copy_result(Err(error), || {
+            assert!(
+                state.copy_current_selection(),
+                "an attempted copy owns its key"
+            );
+        });
+        assert_eq!(state.transcript_selection, selection);
+        assert_eq!(state.browse_cursor, Some(0));
+        assert!(state.browse_multi.contains(&0));
+        assert!(
+            state.copy_feedback.is_none(),
+            "failed copy must remove stale success feedback"
+        );
+        assert_eq!(state.info_message.as_ref().unwrap().text, expected);
+    }
+
+    #[test]
+    fn unrelated_copy_keeps_transcript_selection() {
+        let mut state = state();
+        state.transcript_snapshot = Some(transcript_snapshot(Rect::new(0, 0, 5, 1), &["hello"]));
+        state.transcript_selection = Some(TranscriptSelection {
+            anchor: CellPoint { column: 0, row: 0 },
+            head: CellPoint { column: 1, row: 0 },
+            dragged: true,
+        });
+        let selection = state.transcript_selection;
+        let outcome = crate::clipboard::CopyOutcome::TerminalRequested;
+        crate::clipboard::with_copy_result(Ok(outcome), || {
+            assert_eq!(state.copy_text("https://example.com"), Some(outcome));
+        });
+        assert_eq!(state.transcript_selection, selection);
+        assert_eq!(state.info_message.as_ref().unwrap().text, outcome.notice());
+    }
+
+    #[test]
     fn copy_shortcuts_do_not_swallow_normal_y_input() {
         use crate::keymap::ChatTabAction;
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -14807,7 +16840,10 @@ mod tests {
         assert!(state.update_transcript_drag(2, 1));
         state.finish_transcript_drag();
         let selection = state.transcript_selection;
-        state.set_overlay_copy_feedback(Rect::new(0, 0, 5, 2));
+        state.set_overlay_copy_feedback(
+            Rect::new(0, 0, 5, 2),
+            crate::clipboard::CopyOutcome::Copied,
+        );
 
         state.scroll_down(1);
         assert_eq!(state.transcript_selection, selection);
@@ -15050,6 +17086,7 @@ mod tests {
             });
             state.copy_feedback = Some(CopyFeedback {
                 target: CopyFeedbackTarget::Overlay(Rect::new(0, 0, 2, 1)),
+                outcome: crate::clipboard::CopyOutcome::Copied,
                 shown_at: Instant::now(),
             });
 
@@ -15924,23 +17961,10 @@ mod tests {
         serde_json::from_str(&line).expect("RPC request should be JSON")
     }
 
-    /// Answer every follow-up request a transition emits (session/close,
-    /// model identity refresh, history load) with a permissive empty result,
-    /// until the pane goes quiet. Keeps transition tests focused on the
-    /// behavior under test rather than on exact RPC choreography.
+    /// Answer every follow-up request permissively; see
+    /// [`drain_and_record_methods`] for the drain behavior.
     async fn drain_pending_requests(rx: &mut mpsc::Receiver<String>, rpc: &RpcOutbound) {
-        while let Ok(Some(line)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
-        {
-            let request: serde_json::Value =
-                serde_json::from_str(&line).expect("RPC request should be JSON");
-            if let Some(id) = request["id"].as_str() {
-                rpc.dispatch_response(
-                    id,
-                    Some(serde_json::json!({ "messages": [], "sessions": [] })),
-                    None,
-                );
-            }
-        }
+        drain_and_record_methods(rx, rpc).await;
     }
 
     fn respond_ok(rpc: &RpcOutbound, request: &serde_json::Value, result: serde_json::Value) {
@@ -15963,6 +17987,569 @@ mod tests {
                 data: None,
             }),
         );
+    }
+
+    fn refresh_messages(rows: &[(&str, &str)]) -> Vec<crate::client::MessageEntry> {
+        rows.iter()
+            .map(|(role, content)| crate::client::MessageEntry {
+                role: (*role).into(),
+                content: (*content).into(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    async fn finish_refresh(chat: &mut Chat) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_refresh_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("refresh result");
+        assert!(chat.has_pending_transport_events());
+        chat.tick_transport_events();
+        assert!(chat.session_refresh.is_none());
+    }
+
+    async fn answer_refresh(
+        rx: &mut mpsc::Receiver<String>,
+        rpc: &RpcOutbound,
+        messages: serde_json::Value,
+        after: &str,
+    ) {
+        let before = next_rpc_request(rx, "read initial lifecycle").await;
+        assert_eq!(before["method"], method::SESSION_STATE);
+        respond_ok(rpc, &before, serde_json::json!({"state": "idle"}));
+        let history = next_rpc_request(rx, "read durable history").await;
+        assert_eq!(history["method"], method::SESSION_MESSAGES);
+        let total = messages.as_array().expect("history array").len();
+        respond_ok(
+            rpc,
+            &history,
+            serde_json::json!({"messages": messages, "total": total, "start": 0}),
+        );
+        let final_state = next_rpc_request(rx, "recheck lifecycle").await;
+        assert_eq!(final_state["method"], method::SESSION_STATE);
+        respond_ok(rpc, &final_state, serde_json::json!({"state": after}));
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn session_refresh_yields_to_typing_composer_bindings_and_modals() {
+        use crate::keymap::{ChatTabAction, Chord, InputBarAction, overrides};
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let _guard = overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        overrides::reset();
+        let mut term = key_term();
+        for kind in [PaneKind::Chat, PaneKind::Acp] {
+            let (tx, mut rx) = mpsc::channel(16);
+            let rpc = Arc::new(RpcOutbound::new(tx));
+            let mut chat = Chat::new(Arc::new(RpcClient::with_rpc(rpc)), kind);
+            let mut prior = state();
+            prior.input_bar.insert_text("draft");
+            chat.phase = ChatPhase::Active(Box::new(prior));
+
+            overrides::set_row(
+                ChatTabAction::TAG,
+                "refresh_session",
+                vec![Chord::char('r')],
+            );
+            chat.handle_key(
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+                &mut term,
+            )
+            .await;
+            assert_eq!(active_state(&mut chat).input_bar.input(), "draftr");
+            assert!(chat.session_refresh.is_none());
+            assert!(rx.try_recv().is_err());
+
+            overrides::reset();
+            overrides::set_row(
+                InputBarAction::TAG,
+                "cursor_left",
+                vec![Chord::key(KeyCode::F(5))],
+            );
+            chat.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), &mut term)
+                .await;
+            assert_eq!(active_state(&mut chat).input_bar.cursor(), "draft".len());
+            assert!(chat.session_refresh.is_none());
+            assert!(rx.try_recv().is_err());
+
+            overrides::reset();
+            active_state(&mut chat).model_picker = ModelPickerOverlay::Loading;
+            chat.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), &mut term)
+                .await;
+            assert!(matches!(
+                active_state(&mut chat).model_picker,
+                ModelPickerOverlay::Loading
+            ));
+            assert_eq!(active_state(&mut chat).input_bar.input(), "draftr");
+            assert!(chat.session_refresh.is_none());
+            assert!(rx.try_recv().is_err());
+        }
+        overrides::reset();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn session_refresh_action_imports_external_turn_without_touching_local_owners() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        for kind in [PaneKind::Chat, PaneKind::Acp] {
+            let (tx, mut rx) = mpsc::channel(16);
+            let rpc = Arc::new(RpcOutbound::new(tx));
+            let mut chat = Chat::new(Arc::new(RpcClient::with_rpc(rpc.clone())), kind);
+            let mut prior = state();
+            prior.load_history(
+                refresh_messages(&[("user", "local ask"), ("assistant", "local answer")]),
+                false,
+            );
+            let dir = tempfile::tempdir().expect("attachment fixture");
+            let path = dir.path().join("draft.png");
+            std::fs::write(&path, b"fixture").expect("attachment file");
+            prior
+                .input_bar
+                .load_for_edit("keep draft".into(), vec![clipboard_att(&path, "draft.png")]);
+            prior
+                .enqueue_message("keep queue".into(), Vec::new())
+                .unwrap();
+            prior.toggle_queue_pause();
+            assert!(prior.queue_paused());
+            prior.message_queue.ensure_selection();
+            let selected_queue = prior.message_queue.selected();
+            assert!(selected_queue.is_some());
+            prior.git_branch_last_fetch = Some(Instant::now());
+            chat.phase = ChatPhase::Active(Box::new(prior));
+            let mut term: crate::config_manager::Term = ratatui::Terminal::with_options(
+                crate::terminal_backend::WideCellCleanupBackend::new(std::io::stdout()),
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+                },
+            )
+            .unwrap();
+            chat.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), &mut term)
+                .await;
+            // This is the history now returned after a different client completed a turn.
+            answer_refresh(
+                &mut rx,
+                &rpc,
+                serde_json::json!([
+                    {"role": "user", "content": "local ask"},
+                    {"role": "assistant", "content": "local answer"},
+                    {"role": "system", "content": "durable recovery notice"},
+                    {"role": "user", "content": "external ask"},
+                    {"role": "assistant", "content": "external answer"}
+                ]),
+                "idle",
+            )
+            .await;
+            finish_refresh(&mut chat).await;
+            let state = active_state(&mut chat);
+            assert_eq!(state.input_bar.input(), "keep draft");
+            assert_eq!(state.input_bar.pending_attachments().len(), 1);
+            assert!(path.exists());
+            assert_eq!(
+                state.message_queue.items().front().unwrap().text,
+                "keep queue"
+            );
+            assert!(state.queue_paused());
+            assert_eq!(state.message_queue.selected(), selected_queue);
+            assert_eq!(state.message_count, 5);
+            let mut output =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            output.draw(|frame| chat.draw(frame, frame.area())).unwrap();
+            let visible = overlay_text(&output, Rect::new(0, 0, 100, 30));
+            assert!(visible.contains("external answer"));
+            assert_eq!(
+                visible.contains("durable recovery notice"),
+                kind == PaneKind::Acp
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "refresh never dispatches, cancels, or answers an interaction"
+            );
+        }
+    }
+
+    #[test]
+    fn session_refresh_preserves_selection_and_scroll_through_final_render() {
+        let mut state = state();
+        let mut rows = vec![("user", "same ask"), ("assistant", "same reply")];
+        rows.extend([("user", "same ask"), ("assistant", "same reply")]);
+        state.load_history(refresh_messages(&rows), false);
+        state.pinned_to_bottom = false;
+        let mut output =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 14)).unwrap();
+        output
+            .draw(|f| {
+                render_conversation(f, &mut state, f.area());
+            })
+            .unwrap();
+        let row = state
+            .transcript_layout
+            .view()
+            .cached_screen_ranges
+            .iter()
+            .find(|(index, _, _, _)| *index == 1)
+            .unwrap()
+            .1;
+        let (first, last) = state
+            .transcript_snapshot
+            .as_ref()
+            .unwrap()
+            .row_text_bounds(row)
+            .unwrap();
+        state.transcript_selection = Some(TranscriptSelection {
+            anchor: CellPoint { column: first, row },
+            head: CellPoint { column: last, row },
+            dragged: true,
+        });
+        let selected = state.transcript_selected_text().unwrap();
+        let scroll = state.scroll_offset;
+        rows.extend([("user", "external ask"), ("assistant", "external answer")]);
+        state
+            .refresh_history(refresh_messages(&rows), false)
+            .unwrap();
+        output
+            .draw(|f| {
+                render_conversation(f, &mut state, f.area());
+            })
+            .unwrap();
+        assert_eq!(
+            state.transcript_selected_text().as_deref(),
+            Some(selected.as_str())
+        );
+        assert_eq!(state.scroll_offset, scroll);
+        assert!(!state.pinned_to_bottom);
+        assert!(overlay_text(&output, Rect::new(0, 0, 80, 14)).contains("external answer"));
+        // Browse ranges also retain the second occurrence, not the first duplicate.
+        state.transcript_selection = None;
+        state.browse_cursor = Some(3);
+        state.browse_anchor = Some(2);
+        state.browse_multi.insert(3);
+        state
+            .refresh_history(refresh_messages(&rows), false)
+            .unwrap();
+        assert_eq!(state.browse_cursor, Some(3));
+        assert_eq!(state.browse_anchor, Some(2));
+        assert_eq!(
+            state.browse_multi.iter().copied().collect::<Vec<_>>(),
+            vec![3]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_refresh_busy_error_and_stale_reads_keep_the_last_valid_view() {
+        for scenario in [
+            "busy_before",
+            "busy_after",
+            "failed",
+            "local_turn",
+            "notification",
+            "focus",
+        ] {
+            let (tx, mut rx) = mpsc::channel(16);
+            let rpc = Arc::new(RpcOutbound::new(tx));
+            let mut chat = Chat::new(Arc::new(RpcClient::with_rpc(rpc.clone())), PaneKind::Acp);
+            let mut prior = state();
+            prior.load_history(
+                refresh_messages(&[("user", "keep ask"), ("assistant", "keep answer")]),
+                false,
+            );
+            prior.git_branch_last_fetch = Some(Instant::now());
+            let expected = prior.entries.clone();
+            chat.phase = ChatPhase::Active(Box::new(prior));
+            chat.begin_session_refresh();
+            match scenario {
+                "busy_before" | "failed" => {
+                    let request = next_rpc_request(&mut rx, "initial read").await;
+                    assert_eq!(request["method"], method::SESSION_STATE);
+                    if scenario == "failed" {
+                        respond_err(&rpc, &request, -32000, "read unavailable");
+                    } else {
+                        respond_ok(&rpc, &request, serde_json::json!({"state": "running"}));
+                    }
+                }
+                _ => {
+                    answer_refresh(&mut rx, &rpc, serde_json::json!([
+                        {"role": "user", "content": "new ask"}, {"role": "assistant", "content": "new answer"}
+                    ]), if scenario == "busy_after" { "running" } else { "idle" }).await;
+                    match scenario {
+                        "local_turn" => {
+                            active_state(&mut chat).turn_generation += 1;
+                        }
+                        "notification" => {
+                            chat.rpc.push_notification_for_test(
+                                "session/update",
+                                serde_json::json!({
+                                    "type": "plan", "session_id": "sess-1", "entries": []
+                                }),
+                            );
+                        }
+                        "focus" => {
+                            let mut other = state_for("other-session", "other-agent");
+                            other.git_branch_last_fetch = Some(Instant::now());
+                            chat.background.push(other);
+                            chat.focus_session("other-session").await;
+                            // The old read must not become valid again after refocusing.
+                            chat.focus_session("sess-1").await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            finish_refresh(&mut chat).await;
+            assert_eq!(active_state(&mut chat).entries, expected, "{scenario}");
+            if scenario == "failed" {
+                assert!(matches!(
+                    active_state(&mut chat).info_message.as_ref().unwrap().kind,
+                    crate::widgets::InfoKind::Error
+                ));
+            }
+            assert!(
+                rx.try_recv().is_err(),
+                "{scenario}: no cancel, retry, or prompt"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_refresh_never_answers_pending_interactions() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut chat = Chat::new(
+            Arc::new(RpcClient::with_rpc(Arc::new(RpcOutbound::new(tx)))),
+            PaneKind::Acp,
+        );
+        let mut prior = state();
+        prior.pending_approval = Some(PendingApproval {
+            request_id: "keep-approval".into(),
+            tool_name: "shell".into(),
+            arguments_summary: "pwd".into(),
+            timeout_secs: 30,
+        });
+        prior.pending_elicitation = Some(single_elicitation());
+        chat.phase = ChatPhase::Active(Box::new(prior));
+        chat.begin_session_refresh();
+        assert!(active_state(&mut chat).pending_approval.is_some());
+        assert!(active_state(&mut chat).pending_elicitation.is_some());
+        assert!(chat.session_refresh.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn session_refresh_missing_anchor_is_a_non_destructive_failure() {
+        let mut state = state();
+        state.load_history(
+            refresh_messages(&[("user", "keep ask"), ("assistant", "selected reply")]),
+            false,
+        );
+        state.browse_cursor = Some(1);
+        let expected = state.entries.clone();
+        assert!(
+            state
+                .refresh_history(refresh_messages(&[("user", "replacement")]), false)
+                .is_err()
+        );
+        assert_eq!(state.entries, expected);
+        assert_eq!(state.browse_cursor, Some(1));
+    }
+
+    #[test]
+    fn session_refresh_browse_range_rejects_changed_interior() {
+        for inserted in [false, true] {
+            let mut state = state();
+            state.load_history(
+                refresh_messages(&[("user", "ask"), ("assistant", "answer")]),
+                false,
+            );
+            if !inserted {
+                state
+                    .entries
+                    .insert(1, ChatEntry::AgentThought("local thought".into()));
+            }
+            state.browse_anchor = Some(0);
+            state.browse_cursor = Some(state.entries.len() - 1);
+            let expected = state.entries.clone();
+            let selected = state.current_selection_text();
+            let rows = if inserted {
+                vec![
+                    ("user", "ask"),
+                    ("assistant", "inserted"),
+                    ("assistant", "answer"),
+                ]
+            } else {
+                vec![("user", "ask"), ("assistant", "answer")]
+            };
+            assert!(
+                state
+                    .refresh_history(refresh_messages(&rows), false)
+                    .is_err()
+            );
+            assert_eq!(state.entries, expected);
+            assert_eq!(state.current_selection_text(), selected);
+        }
+    }
+
+    #[test]
+    fn session_refresh_sent_attachment_rows_keep_display_and_anchors() {
+        for (prompt, enriched) in [
+            (Some("look here"), false),
+            (None, false),
+            (Some("  look here"), true),
+            (None, true),
+        ] {
+            let mut state = state();
+            state.entries.push(ChatEntry::UserMessage {
+                text: prompt.map(Arc::from),
+                attachments: vec!["photo.png".into(), "notes.txt".into()],
+            });
+            state.entries.push(ChatEntry::AgentMessage("done".into()));
+            state.browse_cursor = Some(0);
+            state.browse_anchor = Some(1);
+            state.pinned_to_bottom = false;
+            let original = state.entries[0].clone();
+            let stored = format!(
+                "{}{}[IMAGE:/fixture/uploads/hash.png]\n[Document: earlier-name.txt] /fixture/uploads/hash.txt",
+                if enriched {
+                    "[CURRENT DATE & TIME: fixture]\n\n"
+                } else {
+                    ""
+                },
+                prompt.map(|text| format!("{text}\n")).unwrap_or_default()
+            );
+            state
+                .refresh_history(
+                    refresh_messages(&[
+                        ("user", &stored),
+                        ("assistant", "done"),
+                        ("assistant", "external answer"),
+                    ]),
+                    enriched,
+                )
+                .unwrap();
+            assert_eq!(state.entries[0], original);
+            assert_eq!(state.browse_cursor, Some(0));
+            assert_eq!(state.browse_anchor, Some(1));
+            let mut output =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+            output
+                .draw(|f| {
+                    render_conversation(f, &mut state, f.area());
+                })
+                .unwrap();
+            let visible = overlay_text(&output, Rect::new(0, 0, 80, 20));
+            assert!(visible.contains("photo.png") && visible.contains("notes.txt"));
+            assert!(!visible.contains("/fixture/uploads"));
+        }
+        let ordinary = ChatEntry::UserMessage {
+            text: Some("look here".into()),
+            attachments: Vec::new(),
+        };
+        let marked = ChatEntry::UserMessage {
+            text: Some("look here\n[IMAGE:/fixture/file.png]".into()),
+            attachments: Vec::new(),
+        };
+        assert!(!ordinary.refresh_matches(&marked, false));
+    }
+
+    #[tokio::test]
+    async fn session_refresh_first_plan_keeps_visibility_and_selection() {
+        let mut chat = active_chat();
+        let state = active_state(&mut chat);
+        state.todo_tracker =
+            crate::todo_tracker::TodoTracker::new(crate::config::TodoLocation::Right, true, false);
+        state.load_history(
+            refresh_messages(&[("user", "ask"), ("assistant", "selected answer")]),
+            false,
+        );
+        state.pinned_to_bottom = false;
+        let mut output =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        output.draw(|f| chat.draw(f, f.area())).unwrap();
+        let state = active_state(&mut chat);
+        let row = state
+            .transcript_layout
+            .view()
+            .cached_screen_ranges
+            .iter()
+            .find(|(i, _, _, _)| *i == 1)
+            .unwrap()
+            .1;
+        let (first, last) = state
+            .transcript_snapshot
+            .as_ref()
+            .unwrap()
+            .row_text_bounds(row)
+            .unwrap();
+        state.transcript_selection = Some(TranscriptSelection {
+            anchor: CellPoint { column: first, row },
+            head: CellPoint { column: last, row },
+            dragged: true,
+        });
+        let selected = state.transcript_selected_text().unwrap();
+        chat.session_refresh = Some(SessionRefreshAttempt {
+            session_id: state.session_id.clone(),
+            turn_generation: state.turn_generation,
+            invalidated: false,
+        });
+        chat.session_refresh_tx
+            .try_send(Ok(SessionResyncSnapshot {
+                messages: refresh_messages(&[
+                    ("user", "ask"),
+                    ("assistant", "selected answer"),
+                    ("assistant", "external answer"),
+                ]),
+                message_count: 3,
+                plan: Some(vec![crate::wire::PlanEntry {
+                    content: "new plan".into(),
+                    status: crate::wire::PlanStatus::Pending,
+                    priority: crate::wire::PlanPriority::Medium,
+                    active_form: None,
+                }]),
+                turn_running: false,
+            }))
+            .unwrap();
+        chat.drain_session_refresh_results();
+        assert!(!chat.plan_visible());
+        assert_eq!(
+            active_state(&mut chat).todo_tracker.entries()[0].content,
+            "new plan"
+        );
+        output.draw(|f| chat.draw(f, f.area())).unwrap();
+        assert_eq!(
+            chat.transcript_selected_text_for_test().as_deref(),
+            Some(selected.as_str())
+        );
+    }
+
+    #[test]
+    fn session_refresh_append_keeps_existing_rendered_prefix() {
+        let mut state = state();
+        let contents = (0..900).map(|i| format!("message {i}")).collect::<Vec<_>>();
+        let mut rows = contents
+            .iter()
+            .map(|text| ("assistant", text.as_str()))
+            .collect::<Vec<_>>();
+        state.load_history(refresh_messages(&rows), false);
+        state.rebuild_lines(80);
+        let prefix = state.transcript_layout.view().cached_lines.clone();
+        rows.push(("assistant", "external answer"));
+        state
+            .refresh_history(refresh_messages(&rows), false)
+            .unwrap();
+        assert_eq!(
+            &state.transcript_layout.view().cached_lines[..prefix.len()],
+            prefix.as_slice()
+        );
+        assert_eq!(state.transcript_layout.view().dirty, LinesDirty::Clean);
+        assert_eq!(state.transcript_layout.view().cached_entry_count, 901);
     }
 
     #[test]
@@ -17659,6 +20246,7 @@ mod tests {
             entry.interrupted,
             entry.recovery_required,
             entry.turn_failed,
+            entry.cleanup_notice,
         );
         assert_eq!(rebuilt.queue_len(), 1);
         assert_eq!(
@@ -17717,7 +20305,7 @@ mod tests {
         );
         assert!(snapshot.message_queue.resume_override());
         let mut adopted = state_for("sess-r", "alpha");
-        adopted.restore_reconnect_state(snapshot, true, false, false);
+        adopted.restore_reconnect_state(snapshot, true, false, false, None);
         assert!(
             !adopted.message_queue.resume_override(),
             "adoption must discard the old turn's override"
@@ -17812,6 +20400,260 @@ mod tests {
             s.sidebar_status(),
             SidebarStatus::Errored,
             "error outranks everything"
+        );
+    }
+
+    #[test]
+    fn steering_is_offered_only_for_a_plain_message_into_a_running_turn() {
+        let mut s = state();
+        assert!(
+            !s.can_steer_running_turn("hi", &[]),
+            "idle: an ordinary prompt, not a steer"
+        );
+        s.push_user_message(Some("first".into()), Vec::new());
+        assert!(s.can_steer_running_turn("follow-up", &[]));
+        assert!(!s.can_steer_running_turn("   ", &[]), "blank text");
+        let attachment = PendingAttachment {
+            path: std::path::PathBuf::from("/nonexistent/a.txt"),
+            mime_type: "text/plain".to_string(),
+            filename: "a.txt".to_string(),
+            size_bytes: 1,
+            source: crate::attachment::AttachmentSource::File,
+        };
+        assert!(
+            !s.can_steer_running_turn("with file", std::slice::from_ref(&attachment)),
+            "session/steer carries no attachments"
+        );
+        s.enqueue_message("queued earlier".into(), Vec::new())
+            .unwrap();
+        assert!(
+            !s.can_steer_running_turn("later", &[]),
+            "steering past a queued message would reorder what the user sent"
+        );
+        s.message_queue.clear();
+        s.enter_cancelling();
+        assert!(
+            !s.can_steer_running_turn("too late", &[]),
+            "a cancelling turn will not read it"
+        );
+    }
+
+    #[test]
+    fn a_steered_message_joins_the_running_turn_without_starting_one() {
+        let mut s = state();
+        s.push_user_message(Some("first".into()), Vec::new());
+        let generation = s.turn_generation;
+        s.apply_update(SessionUpdate::AgentMessageChunk {
+            session_id: "sess-1".to_string(),
+            text: "partial answer".to_string(),
+        });
+        let count_before = s.message_count;
+
+        s.push_steered_user_message("actually, also do X".into());
+
+        assert!(s.turn_in_flight, "the steered turn is still running");
+        assert_eq!(
+            s.turn_generation, generation,
+            "a steer must not start a new client turn generation"
+        );
+        assert_eq!(s.message_count, count_before + 1);
+        let tail: Vec<String> = s
+            .entries
+            .iter()
+            .rev()
+            .take(2)
+            .map(|entry| match entry {
+                ChatEntry::AgentMessage(text) => format!("agent:{text}"),
+                ChatEntry::UserMessage { text, .. } => {
+                    format!("user:{}", text.as_deref().unwrap_or(""))
+                }
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            tail,
+            vec![
+                "user:actually, also do X".to_string(),
+                "agent:partial answer".to_string(),
+            ],
+            "text streamed before the steer is committed above it"
+        );
+        assert!(s.streaming_text.is_empty());
+
+        // The turn's own completion still settles it.
+        s.apply_update(turn_complete("sess-1", TurnEndOutcome::Completed, "done"));
+        assert!(!s.turn_in_flight);
+    }
+
+    #[test]
+    fn an_accepted_steer_then_cancelled_turn_shows_delivery_notice() {
+        let mut s = state();
+        s.push_user_message(Some("first".into()), Vec::new());
+        s.push_steered_user_message("also X".into());
+
+        s.apply_update(turn_complete(
+            "sess-1",
+            TurnEndOutcome::Cancelled,
+            "[interrupted by user]",
+        ));
+
+        assert!(!s.turn_in_flight);
+        assert!(!s.turn_took_accepted_steer);
+        assert_eq!(
+            s.info_message.as_ref().map(|notice| notice.text.as_str()),
+            Some(crate::i18n::t("zc-steer-ended-early").as_str()),
+        );
+        assert_eq!(s.queue_len(), 0, "uncertain delivery must not resend");
+    }
+
+    #[test]
+    fn an_accepted_steer_then_failed_turn_shows_delivery_notice() {
+        let mut s = state();
+        s.push_user_message(Some("first".into()), Vec::new());
+        s.push_steered_user_message("also X".into());
+
+        s.apply_update(turn_complete(
+            "sess-1",
+            TurnEndOutcome::Failed,
+            "Provider request failed",
+        ));
+
+        assert!(!s.turn_in_flight);
+        assert!(!s.turn_took_accepted_steer);
+        assert!(s.last_error.is_some());
+        assert_eq!(
+            s.info_message.as_ref().map(|notice| notice.text.as_str()),
+            Some(crate::i18n::t("zc-steer-ended-early").as_str()),
+        );
+    }
+
+    #[test]
+    fn an_accepted_steer_then_completed_turn_has_no_delivery_notice() {
+        let mut s = state();
+        s.push_user_message(Some("first".into()), Vec::new());
+        s.push_steered_user_message("also X".into());
+
+        s.apply_update(turn_complete("sess-1", TurnEndOutcome::Completed, "done"));
+
+        assert!(!s.turn_in_flight);
+        assert!(!s.turn_took_accepted_steer);
+        assert!(s.info_message.is_none());
+    }
+
+    #[test]
+    fn a_turn_after_cancelled_steering_starts_without_delivery_uncertainty() {
+        let mut s = state();
+        s.push_user_message(Some("first".into()), Vec::new());
+        s.push_steered_user_message("also X".into());
+        s.apply_update(turn_complete(
+            "sess-1",
+            TurnEndOutcome::Cancelled,
+            "[interrupted by user]",
+        ));
+        assert!(s.info_message.is_some());
+
+        // Submit clears the previous notice before dispatching a fresh turn.
+        s.clear_info_notice();
+        s.push_user_message(Some("next".into()), Vec::new());
+        assert!(!s.turn_took_accepted_steer);
+        s.apply_update(turn_complete(
+            "sess-1",
+            TurnEndOutcome::Cancelled,
+            "[interrupted by user]",
+        ));
+        assert!(s.info_message.is_none(), "no steer belongs to this turn");
+    }
+
+    #[test]
+    fn a_steer_on_the_last_output_does_not_repeat_the_answer_at_completion() {
+        let mut s = state();
+        s.push_user_message(Some("first".into()), Vec::new());
+        s.apply_update(SessionUpdate::AgentMessageChunk {
+            session_id: "sess-1".to_string(),
+            text: "the answer".to_string(),
+        });
+        s.push_steered_user_message("also X".into());
+        // No further chunk: the turn ends with its final text.
+        s.apply_update(turn_complete(
+            "sess-1",
+            TurnEndOutcome::Completed,
+            "the answer",
+        ));
+        let answers = s
+            .entries
+            .iter()
+            .filter(
+                |entry| matches!(entry, ChatEntry::AgentMessage(text) if &**text == "the answer"),
+            )
+            .count();
+        assert_eq!(answers, 1, "streamed text must not be appended again");
+    }
+
+    #[test]
+    fn a_steer_timeout_is_not_treated_as_a_refusal() {
+        let timeout = anyhow::Error::new(crate::client::DaemonRpcTimeout {
+            method: "session/steer".to_string(),
+            timeout: std::time::Duration::from_secs(5),
+        });
+        assert_eq!(
+            SteerOutcome::from_reply(Err(timeout), false),
+            SteerOutcome::Unknown
+        );
+        let refusal = anyhow::Error::new(crate::jsonrpc::JsonRpcError {
+            code: crate::jsonrpc::error_codes::METHOD_NOT_FOUND,
+            message: "Unknown method".to_string(),
+            data: None,
+        });
+        assert_eq!(
+            SteerOutcome::from_reply(Err(refusal), false),
+            SteerOutcome::Refused
+        );
+    }
+
+    #[test]
+    fn a_steer_lost_to_a_dropped_connection_is_not_treated_as_a_refusal() {
+        // What `fail_pending` hands a request that was in flight when the
+        // transport closed, wrapped the way `RpcClient::call` wraps it.
+        let closed = || {
+            let error = crate::jsonrpc::JsonRpcError {
+                code: crate::jsonrpc::error_codes::INTERNAL_ERROR,
+                message: "Connection closed: eof".to_string(),
+                data: None,
+            };
+            let message = format!("RPC session/steer: {} ({})", error.message, error.code);
+            anyhow::Error::new(error).context(message)
+        };
+        assert_eq!(
+            SteerOutcome::from_reply(Err(closed()), true),
+            SteerOutcome::Unknown
+        );
+        // Even if the state already flipped back, the synthesized code alone
+        // keeps it unknown.
+        assert_eq!(
+            SteerOutcome::from_reply(Err(closed()), false),
+            SteerOutcome::Unknown
+        );
+        // A real daemon refusal that arrives as the link drops is still not
+        // safe to queue: the connection loss wins.
+        let busy = anyhow::Error::new(crate::jsonrpc::JsonRpcError {
+            code: crate::jsonrpc::error_codes::METHOD_NOT_FOUND,
+            message: "Unknown method".to_string(),
+            data: None,
+        });
+        assert_eq!(
+            SteerOutcome::from_reply(Err(busy), true),
+            SteerOutcome::Unknown
+        );
+        // A daemon refusal wrapped by `RpcClient::call` still reads as one.
+        let wrapped = anyhow::Error::new(crate::jsonrpc::JsonRpcError {
+            code: crate::jsonrpc::error_codes::METHOD_NOT_FOUND,
+            message: "Unknown method".to_string(),
+            data: None,
+        })
+        .context("RPC session/steer: Unknown method (-32601)");
+        assert_eq!(
+            SteerOutcome::from_reply(Err(wrapped), false),
+            SteerOutcome::Refused
         );
     }
 
@@ -17991,6 +20833,7 @@ mod tests {
             ResyncNotice::Idle,
             None,
             None,
+            false,
         );
         assert_eq!(failed.last_error, Some(SessionError::TurnFailed));
         assert_eq!(failed.sidebar_status(), SidebarStatus::Errored);
@@ -18003,6 +20846,7 @@ mod tests {
             ResyncNotice::Idle,
             None,
             None,
+            false,
         );
         assert_eq!(unreconciled.last_error, None);
         assert_eq!(unreconciled.sidebar_status(), SidebarStatus::Ready);
@@ -18046,6 +20890,7 @@ mod tests {
                 entry.interrupted,
                 entry.recovery_required,
                 entry.turn_failed,
+                entry.cleanup_notice,
             );
             match entry.session_id.as_str() {
                 "sess-a" => {
@@ -18999,6 +21844,108 @@ mod tests {
             writer_rx.try_recv().is_err(),
             "a session-lost turn must not dispatch a new prompt before re-attaching"
         );
+    }
+
+    /// A kept-running turn that took an accepted steer and then ends early:
+    /// the steer delivery warning its terminal frame raised must survive the
+    /// terminal reload, which otherwise clears the info bar.
+    #[tokio::test]
+    async fn lag_reattach_keeps_steer_warning_across_terminal_reload() {
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        let mut running = state_for("sess-1", "myagent");
+        running.push_user_message(Some("kept running".to_string()), Vec::new());
+        running.push_steered_user_message("also X".into());
+        chat.phase = ChatPhase::Active(Box::new(running));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        for _ in 0..65 {
+            chat.rpc
+                .push_notification_for_test("session/update", serde_json::Value::Null);
+        }
+        chat.drain_notifications();
+        for _ in 0..2 {
+            let frame = next_rpc_request(&mut writer_rx, "resync reloads the session").await;
+            match frame.get("method").and_then(serde_json::Value::as_str) {
+                Some(method::SESSION_STATE) => respond_ok(
+                    &outbound,
+                    &frame,
+                    serde_json::json!({ "session_id": "sess-1", "state": "running", "turn_id": "9" }),
+                ),
+                Some(method::SESSION_MESSAGES) => respond_ok(
+                    &outbound,
+                    &frame,
+                    serde_json::json!({
+                        "messages": [{ "role": "user", "content": "kept running" }],
+                        "total": 1
+                    }),
+                ),
+                other => panic!("unexpected resync frame: {other:?}"),
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first resync should finish");
+        chat.tick_transport_events();
+
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "turn_complete",
+                "session_id": "sess-1",
+                "outcome": "cancelled",
+                "content": "[interrupted by user]",
+                "client_turn_generation": 1,
+            }),
+        );
+        chat.tick_transport_events();
+
+        let idle = next_rpc_request(&mut writer_rx, "terminal frame triggers reload").await;
+        assert_eq!(idle["method"], method::SESSION_STATE);
+        respond_ok(
+            &outbound,
+            &idle,
+            serde_json::json!({ "session_id": "sess-1", "state": "idle" }),
+        );
+        let reconciled =
+            next_rpc_request(&mut writer_rx, "terminal reload fetches the transcript").await;
+        assert_eq!(reconciled["method"], method::SESSION_MESSAGES);
+        respond_ok(
+            &outbound,
+            &reconciled,
+            serde_json::json!({
+                "messages": [{ "role": "user", "content": "kept running" }]
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("terminal reload should finish");
+        chat.tick_transport_events();
+
+        let ChatPhase::Active(state) = &chat.phase else {
+            panic!("session remains active after the terminal reload");
+        };
+        assert!(state.lag_reattach.is_none());
+        assert!(!state.turn_in_flight);
+        assert_eq!(
+            state
+                .info_message
+                .as_ref()
+                .map(|notice| notice.text.as_str()),
+            Some(crate::i18n::t("zc-steer-ended-early").as_str()),
+            "the steer warning must outlive the terminal reload"
+        );
+        assert_eq!(state.queue_len(), 0, "uncertain delivery must not resend");
     }
 
     /// A kept-running turn that completes cleanly: the intercepted terminal
@@ -21557,6 +24504,484 @@ mod tests {
         chat
     }
 
+    fn listed_session(id: &str, name: Option<&str>, channel: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "session_id": id,
+            "session_key": id,
+            "created_at": "2026-10-27T00:00:00Z",
+            "last_activity": "2026-10-27T00:05:00Z",
+            "message_count": 2,
+            "agent_alias": "alpha",
+            "channel_id": channel,
+            "name": name,
+        })
+    }
+
+    #[tokio::test]
+    async fn list_pane_sessions_uses_the_acp_store_for_code_panes() {
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+        let task =
+            tokio::spawn(async move { Chat::list_pane_sessions(&client, PaneKind::Acp).await });
+        let request = next_rpc_request(&mut rx, "Code panes list the ACP store").await;
+        assert_eq!(request["method"], method::SESSION_LIST_ACP);
+        respond_ok(
+            &rpc,
+            &request,
+            serde_json::json!({ "sessions": [listed_session("acp-1", None, None)] }),
+        );
+        let ids: Vec<String> = task
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect();
+        assert_eq!(ids, ["acp-1"]);
+    }
+
+    #[tokio::test]
+    async fn list_pane_sessions_hides_channel_sessions_in_chat_panes() {
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+        let task =
+            tokio::spawn(async move { Chat::list_pane_sessions(&client, PaneKind::Chat).await });
+        let request = next_rpc_request(&mut rx, "Chat panes list the unified store").await;
+        assert_eq!(request["method"], method::SESSION_LIST);
+        respond_ok(
+            &rpc,
+            &request,
+            serde_json::json!({ "sessions": [
+                listed_session("chan-1", None, Some("telegram")),
+                listed_session("web-1", None, None),
+            ] }),
+        );
+        let ids: Vec<String> = task
+            .await
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect();
+        assert_eq!(ids, ["web-1"]);
+    }
+
+    #[tokio::test]
+    async fn list_pane_sessions_reports_store_errors() {
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+        let task =
+            tokio::spawn(async move { Chat::list_pane_sessions(&client, PaneKind::Acp).await });
+        let request = next_rpc_request(&mut rx, "listing should reach the daemon").await;
+        respond_err(&rpc, &request, -32000, "store unavailable");
+        let error = task.await.unwrap().expect_err("an RPC error must surface");
+        assert!(error.contains("store unavailable"), "got: {error}");
+    }
+
+    #[test]
+    fn open_session_list_selects_the_first_row_or_none() {
+        let mut state = state_for("sess-1", "alpha");
+        state.open_session_list(Vec::new());
+        let SessionOverlay::List {
+            sessions,
+            list_state,
+        } = &state.session_overlay
+        else {
+            panic!("the picker must open even when empty");
+        };
+        assert!(sessions.is_empty());
+        assert_eq!(list_state.selected(), None);
+
+        let entries = vec![
+            serde_json::from_value::<crate::client::SessionEntry>(listed_session("a", None, None))
+                .unwrap(),
+            serde_json::from_value::<crate::client::SessionEntry>(listed_session("b", None, None))
+                .unwrap(),
+        ];
+        state.open_session_list(entries);
+        let SessionOverlay::List {
+            sessions,
+            list_state,
+        } = &state.session_overlay
+        else {
+            panic!("the picker must open with entries");
+        };
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(list_state.selected(), Some(0));
+    }
+
+    /// Answer every follow-up request a transition emits (session/close,
+    /// model identity refresh, history load) with a permissive empty result,
+    /// until the pane goes quiet, and return the methods seen in order. Keeps
+    /// transition tests focused on the behavior under test rather than on
+    /// exact RPC choreography, while still letting a test assert that a
+    /// given request (e.g. `session/new`) was never sent.
+    async fn drain_and_record_methods(
+        rx: &mut mpsc::Receiver<String>,
+        rpc: &RpcOutbound,
+    ) -> Vec<String> {
+        let mut methods = Vec::new();
+        while let Ok(Some(line)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            let request: serde_json::Value =
+                serde_json::from_str(&line).expect("RPC request should be JSON");
+            methods.push(request["method"].as_str().unwrap_or_default().to_string());
+            if let Some(id) = request["id"].as_str() {
+                rpc.dispatch_response(
+                    id,
+                    Some(serde_json::json!({ "messages": [], "sessions": [] })),
+                    None,
+                );
+            }
+        }
+        methods
+    }
+
+    #[tokio::test]
+    async fn load_session_by_uuid_attaches_from_the_acp_store() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let mut chat = local_code_chat_with_session(&rpc, "sess-old", "/old/project");
+
+        let task = tokio::spawn(async move {
+            chat.load_session_by_query("sess-target").await;
+            chat
+        });
+        let list = next_rpc_request(&mut rx, "load-session should list the ACP store").await;
+        assert_eq!(list["method"], method::SESSION_LIST_ACP);
+        respond_ok(
+            &rpc,
+            &list,
+            serde_json::json!({ "sessions": [
+                listed_session("sess-other", None, None),
+                listed_session("sess-target", None, None),
+            ] }),
+        );
+        let attach = next_rpc_request(&mut rx, "a unique match should attach").await;
+        assert_eq!(attach["method"], method::SESSION_NEW);
+        assert_eq!(attach["params"]["session_id"], "sess-target");
+        respond_ok(
+            &rpc,
+            &attach,
+            serde_json::json!({ "session_id": "sess-target", "workspace_dir": "/w" }),
+        );
+        drain_pending_requests(&mut rx, &rpc).await;
+
+        let chat = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("load should finish")
+            .unwrap();
+        assert_eq!(chat.current_session_id(), Some("sess-target"));
+        assert!(
+            chat.background.iter().any(|s| s.session_id == "sess-old"),
+            "the previously focused session stays live in the background"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_session_by_name_in_a_chat_pane_ignores_channel_sessions() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        chat.session_order.push("sess-1".to_string());
+        chat.phase = ChatPhase::Active(Box::new(state_for("sess-1", "alpha")));
+
+        let task = tokio::spawn(async move {
+            chat.load_session_by_query("release notes").await;
+            chat
+        });
+        let list = next_rpc_request(&mut rx, "load-session should list the chat store").await;
+        assert_eq!(list["method"], method::SESSION_LIST);
+        respond_ok(
+            &rpc,
+            &list,
+            serde_json::json!({ "sessions": [
+                listed_session("sess-chan", Some("Release notes"), Some("telegram")),
+                listed_session("sess-web", Some("Release notes"), None),
+            ] }),
+        );
+        let attach = next_rpc_request(&mut rx, "the single non-channel match should attach").await;
+        assert_eq!(attach["method"], method::SESSION_NEW);
+        assert_eq!(attach["params"]["session_id"], "sess-web");
+        respond_ok(
+            &rpc,
+            &attach,
+            serde_json::json!({ "session_id": "sess-web", "workspace_dir": null }),
+        );
+        drain_pending_requests(&mut rx, &rpc).await;
+
+        let chat = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("load should finish")
+            .unwrap();
+        assert_eq!(chat.current_session_id(), Some("sess-web"));
+    }
+
+    #[tokio::test]
+    async fn load_session_focuses_a_background_session_without_attaching() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let mut chat = local_code_chat_with_session(&rpc, "sess-old", "/old/project");
+        chat.session_order.push("sess-bg".to_string());
+        chat.background.push(state_for("sess-bg", "alpha"));
+
+        let task = tokio::spawn(async move {
+            chat.load_session_by_query("sess-bg").await;
+            chat
+        });
+        let list = next_rpc_request(&mut rx, "load-session should list the ACP store").await;
+        respond_ok(
+            &rpc,
+            &list,
+            serde_json::json!({ "sessions": [
+                listed_session("sess-old", None, None),
+                listed_session("sess-bg", None, None),
+            ] }),
+        );
+        let methods = drain_and_record_methods(&mut rx, &rpc).await;
+        let chat = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("load should finish")
+            .unwrap();
+
+        assert_eq!(chat.current_session_id(), Some("sess-bg"));
+        assert!(
+            !methods.iter().any(|m| m == method::SESSION_NEW),
+            "a tracked session must not be attached twice: {methods:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn load_session_on_the_focused_session_shows_a_notice() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let mut chat = local_code_chat_with_session(&rpc, "sess-old", "/old/project");
+
+        let task = tokio::spawn(async move {
+            chat.load_session_by_query("sess-old").await;
+            chat
+        });
+        let list = next_rpc_request(&mut rx, "load-session should list the ACP store").await;
+        respond_ok(
+            &rpc,
+            &list,
+            serde_json::json!({ "sessions": [listed_session("sess-old", None, None)] }),
+        );
+        let methods = drain_and_record_methods(&mut rx, &rpc).await;
+        let chat = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("load should finish")
+            .unwrap();
+
+        assert!(methods.is_empty(), "no RPC beyond the listing: {methods:?}");
+        assert_eq!(chat.current_session_id(), Some("sess-old"));
+        assert_eq!(
+            active_info_notice(&chat),
+            crate::i18n::t("zc-chat-load-session-already-active")
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_load_session_opens_a_filtered_picker() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let mut chat = local_code_chat_with_session(&rpc, "sess-old", "/old/project");
+
+        let task = tokio::spawn(async move {
+            chat.load_session_by_query("sess-dup").await;
+            chat
+        });
+        let list = next_rpc_request(&mut rx, "load-session should list the ACP store").await;
+        respond_ok(
+            &rpc,
+            &list,
+            serde_json::json!({ "sessions": [
+                listed_session("sess-dup-1", None, None),
+                listed_session("sess-other", None, None),
+                listed_session("sess-dup-2", None, None),
+            ] }),
+        );
+        let methods = drain_and_record_methods(&mut rx, &rpc).await;
+        let mut chat = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("load should finish")
+            .unwrap();
+
+        assert!(!methods.iter().any(|m| m == method::SESSION_NEW));
+        assert_eq!(chat.current_session_id(), Some("sess-old"));
+        let SessionOverlay::List {
+            sessions,
+            list_state,
+        } = &active_state(&mut chat).session_overlay
+        else {
+            panic!("an ambiguous query must open the session picker");
+        };
+        let ids: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(ids, ["sess-dup-1", "sess-dup-2"]);
+        assert_eq!(list_state.selected(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn load_session_with_no_match_shows_a_notice_and_starts_nothing() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let mut chat = local_code_chat_with_session(&rpc, "sess-old", "/old/project");
+
+        let task = tokio::spawn(async move {
+            chat.load_session_by_query("nope").await;
+            chat
+        });
+        let list = next_rpc_request(&mut rx, "load-session should list the ACP store").await;
+        respond_ok(
+            &rpc,
+            &list,
+            serde_json::json!({ "sessions": [listed_session("sess-old", None, None)] }),
+        );
+        let methods = drain_and_record_methods(&mut rx, &rpc).await;
+        let chat = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("load should finish")
+            .unwrap();
+
+        assert!(!methods.iter().any(|m| m == method::SESSION_NEW));
+        assert_eq!(
+            active_info_notice(&chat),
+            crate::i18n::t_args("zc-chat-load-session-not-found", &[("query", "nope")])
+        );
+    }
+
+    #[tokio::test]
+    async fn load_session_listing_failure_shows_a_notice_and_starts_nothing() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let mut chat = local_code_chat_with_session(&rpc, "sess-old", "/old/project");
+
+        let task = tokio::spawn(async move {
+            chat.load_session_by_query("sess-target").await;
+            chat
+        });
+        let list = next_rpc_request(&mut rx, "load-session should list the ACP store").await;
+        respond_err(&rpc, &list, -32000, "store unavailable");
+        let methods = drain_and_record_methods(&mut rx, &rpc).await;
+        let chat = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("load should finish")
+            .unwrap();
+
+        assert!(!methods.iter().any(|m| m == method::SESSION_NEW));
+        assert_eq!(chat.current_session_id(), Some("sess-old"));
+        let notice = active_info_notice(&chat);
+        assert!(notice.contains("store unavailable"), "got: {notice}");
+    }
+
+    #[tokio::test]
+    async fn load_session_respects_the_session_cap() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let mut chat = local_code_chat_with_session(&rpc, "sess-old", "/old/project");
+        for idx in 2..=MAX_TRACKED_SESSIONS_PER_PANE {
+            let session_id = format!("sess-{idx}");
+            chat.session_order.push(session_id.clone());
+            chat.background.push(state_for(&session_id, "alpha"));
+        }
+
+        let task = tokio::spawn(async move {
+            chat.load_session_by_query("sess-target").await;
+            chat
+        });
+        let list = next_rpc_request(&mut rx, "load-session should list the ACP store").await;
+        respond_ok(
+            &rpc,
+            &list,
+            serde_json::json!({ "sessions": [listed_session("sess-target", None, None)] }),
+        );
+        let methods = drain_and_record_methods(&mut rx, &rpc).await;
+        let chat = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("load should finish")
+            .unwrap();
+
+        assert!(!methods.iter().any(|m| m == method::SESSION_NEW));
+        assert_eq!(
+            active_info_notice(&chat),
+            crate::i18n::t_args(
+                "zc-chat-session-cap",
+                &[("max", &MAX_TRACKED_SESSIONS_PER_PANE.to_string())]
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn load_session_command_reaches_the_handler_mid_turn() {
+        use crossterm::event::KeyCode;
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let mut chat = local_code_chat_with_session(&rpc, "sess-old", "/old/project");
+        let state = active_state(&mut chat);
+        state.turn_in_flight = true;
+        state.input_bar.insert_text("/load-session sess-target");
+
+        let task = tokio::spawn(async move {
+            let mut term = headless_term();
+            chat.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+                .await;
+            chat
+        });
+        let list = next_rpc_request(&mut rx, "Enter on /load-session should list the store").await;
+        assert_eq!(list["method"], method::SESSION_LIST_ACP);
+        respond_ok(
+            &rpc,
+            &list,
+            serde_json::json!({ "sessions": [listed_session("sess-target", None, None)] }),
+        );
+        let attach = next_rpc_request(&mut rx, "a unique match should attach mid-turn").await;
+        assert_eq!(attach["method"], method::SESSION_NEW);
+        assert_eq!(attach["params"]["session_id"], "sess-target");
+        respond_ok(
+            &rpc,
+            &attach,
+            serde_json::json!({ "session_id": "sess-target", "workspace_dir": "/w" }),
+        );
+        drain_pending_requests(&mut rx, &rpc).await;
+
+        let chat = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("load should finish")
+            .unwrap();
+        assert_eq!(chat.current_session_id(), Some("sess-target"));
+    }
+
     fn headless_term() -> crate::config_manager::Term {
         ratatui::Terminal::with_options(
             crate::terminal_backend::WideCellCleanupBackend::new(std::io::stdout()),
@@ -23602,6 +27027,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scrolling_a_different_session_under_the_pointer_breaks_double_click() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(rpc.clone()));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        let area = Rect::new(0, 0, 80, 20);
+        let modal = session_list_overlay_area(area);
+        let sessions: Vec<SessionEntry> = (0..24)
+            .map(|i| SessionEntry {
+                session_id: format!("saved-{i:02}"),
+                session_key: format!("saved-{i:02}"),
+                created_at: "2026-07-07T00:00:00Z".into(),
+                last_activity: "2026-07-07T00:00:00Z".into(),
+                message_count: 1,
+                agent_alias: Some("test".into()),
+                channel_id: None,
+                name: None,
+            })
+            .collect();
+        let mut active = state();
+        active.open_session_list(sessions);
+        chat.phase = ChatPhase::Active(Box::new(active));
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: modal.x + 4,
+            row: modal.bottom() - 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        let draw_row = |term: &mut ratatui::Terminal<ratatui::backend::TestBackend>,
+                        chat: &mut Chat| {
+            term.draw(|f| chat.draw(f, area)).unwrap();
+            overlay_text(term, Rect::new(modal.x, click.row, modal.width, 1))
+        };
+        let before = draw_row(&mut term, &mut chat);
+        chat.handle_mouse(click, area).await;
+        chat.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                ..click
+            },
+            area,
+        )
+        .await;
+        let after = draw_row(&mut term, &mut chat);
+        assert_ne!(
+            before, after,
+            "scroll puts a different session under the pointer"
+        );
+
+        tokio::select! {
+            biased;
+            request = rx.recv() => panic!("click on a different session tried to resume it: {request:?}"),
+            () = chat.handle_mouse(click, area) => {}
+        }
+        assert_eq!(chat.current_session_id(), Some("sess-1"));
+        assert!(matches!(
+            active_state(&mut chat).session_overlay,
+            SessionOverlay::List { .. }
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn session_picker_double_click_resumes_selected_session() {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -24121,6 +27614,72 @@ mod tests {
             rx.try_recv().is_err(),
             "switching must not cancel/close the old session"
         );
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn saved_sessions_distinguish_list_errors_from_an_empty_store() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        let mut term = key_term();
+        for (kind, method) in [
+            (PaneKind::Chat, method::SESSION_LIST),
+            (PaneKind::Acp, method::SESSION_LIST_ACP),
+        ] {
+            for command in [false, true] {
+                let (tx, mut rx) = mpsc::channel(2);
+                let rpc = Arc::new(RpcOutbound::new(tx));
+                let client = Arc::new(RpcClient::with_rpc(rpc.clone()));
+                let mut chat = Chat::new(client, kind);
+                chat.phase = ChatPhase::Active(Box::new(state()));
+                for failure in [true, false] {
+                    let key = if command {
+                        for c in "/load-session".chars() {
+                            chat.handle_key(KeyEvent::from(KeyCode::Char(c)), &mut term)
+                                .await;
+                        }
+                        KeyEvent::from(KeyCode::Enter)
+                    } else {
+                        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)
+                    };
+                    tokio::join!(chat.handle_key(key, &mut term), async {
+                        let request = next_rpc_request(&mut rx, "list saved sessions").await;
+                        assert_eq!(request["method"], method);
+                        if failure {
+                            respond_err(&rpc, &request, -32000, "store is temporarily unavailable");
+                        } else {
+                            respond_ok(&rpc, &request, serde_json::json!({"sessions": []}));
+                        }
+                    });
+                    assert_eq!(chat.current_session_id(), Some("sess-1"));
+                    assert!(rx.try_recv().is_err());
+                    let state = active_state(&mut chat);
+                    if failure {
+                        assert!(matches!(state.session_overlay, SessionOverlay::None));
+                        let notice = &state
+                            .info_message
+                            .as_ref()
+                            .expect("listing error notice")
+                            .text;
+                        assert!(notice.starts_with("Failed to list saved sessions:"));
+                        assert!(notice.contains("store is temporarily unavailable"));
+                    } else {
+                        assert!(matches!(
+                            &state.session_overlay,
+                            SessionOverlay::List { sessions, .. } if sessions.is_empty()
+                        ));
+                        assert!(
+                            state.info_message.is_none(),
+                            "success clears the stale error"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // This test intentionally holds the process-global keymap test guard while
@@ -26182,6 +29741,169 @@ mod tests {
                 if text.contains("Earlier conversation history was trimmed")
                     && !text.contains("could not be trimmed")
         ));
+    }
+
+    #[test]
+    fn history_trimmed_refreshes_the_displayed_context_budget() {
+        let mut s = state();
+        s.apply_update(SessionUpdate::ContextUsage {
+            session_id: "sess-1".to_string(),
+            input_tokens: Some(180_000),
+            input_tokens_source: Some("provider".to_string()),
+            max_context_tokens: Some(160_000),
+            model_context_window: Some(200_000),
+        });
+
+        // The terminal trim is emitted after the last accepted usage event, so
+        // the bar must adopt the trim's post-trim count while keeping the
+        // canonical budget. The event's threshold may be an emergency cap.
+        s.apply_update(SessionUpdate::HistoryTrimmed {
+            session_id: "sess-1".to_string(),
+            dropped_messages: 4,
+            dropped_turns: Some(1),
+            kept_turns: 1,
+            reason: "context token budget exceeded".to_string(),
+            token_budget: Some(128_000),
+            tokens_before: Some(180_000),
+            tokens_after: Some(90_000),
+            tokens_before_source: Some("provider".to_string()),
+            tokens_after_source: Some("calibrated".to_string()),
+            unsatisfiable_floor: None,
+        });
+
+        assert_eq!(s.context_input_tokens, Some(90_000));
+        assert_eq!(
+            s.context_input_tokens_source.as_deref(),
+            Some("calibrated"),
+            "the bar must describe the post-trim count, not the pre-trim provider sample"
+        );
+        assert_eq!(
+            s.context_max_tokens,
+            Some(160_000),
+            "the event threshold must not replace the canonical trim budget"
+        );
+        assert_eq!(
+            s.context_model_window,
+            Some(200_000),
+            "a trim does not re-resolve model capacity"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_trimmed_rpc_updates_the_real_status_bar_without_changing_limits() {
+        let (mut chat, _writer_rx) = test_chat();
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        let apply = |chat: &mut Chat, update: serde_json::Value| {
+            chat.rpc
+                .push_notification_for_test("session/update", update);
+            chat.tick_transport_events();
+            let (input, source, budget, window) = chat.ctx_tokens();
+            crate::app::tests::render_status_bar_cells(
+                crate::widgets::CtxBar::new(input, source, budget, window),
+                120,
+            )
+        };
+        let usage = |input: Option<u64>, budget: u64, window: Option<u64>| {
+            serde_json::json!({
+                "type": "context_usage", "session_id": "sess-1", "input_tokens": input,
+                "input_tokens_source": "provider", "max_context_tokens": budget,
+                "model_context_window": window,
+            })
+        };
+        let trim = |session: &str, dropped: usize, after: Option<u64>| {
+            serde_json::json!({
+                "type": "history_trimmed", "session_id": session,
+                "dropped_messages": dropped, "dropped_turns": usize::from(dropped > 0),
+                "kept_turns": 1, "reason": "context token budget exceeded",
+                "token_budget": 200_000, "tokens_before": 180_000,
+                "tokens_after": after, "tokens_before_source": "provider",
+                "tokens_after_source": "calibrated", "unsatisfiable_floor": true,
+            })
+        };
+        let before = apply(&mut chat, usage(Some(180_000), 160_000, Some(200_000)));
+        assert!(before.contains("180,000 / 200,000"), "{before}");
+        let unchanged = apply(&mut chat, trim("sess-1", 0, Some(90_000)));
+        assert_eq!(
+            unchanged, before,
+            "a floor notice without drops is not a new count"
+        );
+        assert_eq!(
+            apply(&mut chat, trim("other-session", 4, Some(90_000))),
+            before
+        );
+        assert_eq!(apply(&mut chat, trim("sess-1", 4, None)), before);
+
+        let after = apply(&mut chat, trim("sess-1", 4, Some(90_000)));
+        assert!(
+            after.contains("~ 90,000 / 200,000"),
+            "real terminal status cells: {after}"
+        );
+        assert!(
+            after.contains("~45%"),
+            "real terminal status percentage: {after}"
+        );
+        assert_eq!(
+            chat.ctx_tokens().2,
+            Some(160_000),
+            "emergency threshold cannot move the canonical marker"
+        );
+        assert!(
+            after.contains('│'),
+            "canonical trim marker remains visible: {after}"
+        );
+
+        let measured = apply(&mut chat, usage(Some(70_000), 160_000, Some(200_000)));
+        assert!(measured.contains("70,000 / 200,000"), "{measured}");
+        assert!(
+            !measured.contains('~'),
+            "later measured usage clears estimate provenance"
+        );
+        apply(&mut chat, usage(None, 160_000, Some(200_000)));
+        assert_eq!(chat.ctx_tokens().0, None);
+        assert_eq!(chat.ctx_tokens().1, None);
+
+        let disabled = apply(&mut chat, usage(Some(12_000), 0, None));
+        assert!(
+            !disabled.contains(" / "),
+            "no configured denominator: {disabled}"
+        );
+        let still_disabled = apply(&mut chat, trim("sess-1", 2, Some(6_000)));
+        assert!(
+            !still_disabled.contains(" / "),
+            "trim must not invent a denominator: {still_disabled}"
+        );
+        assert_eq!(chat.ctx_tokens().2, Some(0));
+    }
+
+    #[test]
+    fn history_trimmed_without_token_accounting_leaves_the_displayed_budget_alone() {
+        let mut s = state();
+        s.apply_update(SessionUpdate::ContextUsage {
+            session_id: "sess-1".to_string(),
+            input_tokens: Some(12_000),
+            input_tokens_source: Some("provider".to_string()),
+            max_context_tokens: Some(32_000),
+            model_context_window: Some(200_000),
+        });
+
+        s.apply_update(SessionUpdate::HistoryTrimmed {
+            session_id: "sess-1".to_string(),
+            dropped_messages: 2,
+            dropped_turns: Some(1),
+            kept_turns: 1,
+            reason: "history message limit exceeded".to_string(),
+            token_budget: None,
+            tokens_before: None,
+            tokens_after: None,
+            tokens_before_source: None,
+            tokens_after_source: None,
+            unsatisfiable_floor: None,
+        });
+
+        assert_eq!(s.context_input_tokens, Some(12_000));
+        assert_eq!(s.context_input_tokens_source.as_deref(), Some("provider"));
+        assert_eq!(s.context_max_tokens, Some(32_000));
+        assert_eq!(s.context_model_window, Some(200_000));
     }
 
     #[test]
@@ -29906,6 +33628,116 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn normal_exit_cleans_active_clipboard_attachment_without_touching_user_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let clipboard_path = dir.path().join("normal-exit-clipboard.png");
+        let user_path = dir.path().join("normal-exit-user.png");
+        std::fs::write(&clipboard_path, b"clipboard").expect("write clipboard temp");
+        std::fs::write(&user_path, b"user").expect("write user file");
+
+        let (tx, _rx) = mpsc::channel::<String>(16);
+        let client = Arc::new(RpcClient::with_rpc(Arc::new(RpcOutbound::new(tx))));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        let mut active = state();
+        active.active_turn_attachments = vec![
+            clipboard_att(&clipboard_path, "normal-exit-clipboard.png"),
+            PendingAttachment {
+                path: user_path.clone(),
+                mime_type: "image/png".to_string(),
+                filename: "normal-exit-user.png".to_string(),
+                size_bytes: 4,
+                source: crate::attachment::AttachmentSource::File,
+            },
+        ];
+        chat.phase = ChatPhase::Active(Box::new(active));
+        // This is invoked by the app's normal exit path after the event loop.
+        chat.cleanup_active_turn_on_shutdown();
+
+        assert!(
+            !clipboard_path.exists(),
+            "normal exit must reclaim the active clipboard temp"
+        );
+        assert!(
+            user_path.exists(),
+            "normal exit must preserve user-selected files"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_cleans_background_turn_without_touching_unsent_attachments() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let active = dir.path().join("active.png");
+        let draft = dir.path().join("draft.png");
+        let queued = dir.path().join("queued.png");
+        for path in [&active, &draft, &queued] {
+            std::fs::write(path, b"clipboard").expect("write clipboard temp");
+        }
+        let (tx, _rx) = mpsc::channel::<String>(16);
+        let client = Arc::new(RpcClient::with_rpc(Arc::new(RpcOutbound::new(tx))));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        let mut background = state_for("background", "beta");
+        background.active_turn_attachments = vec![clipboard_att(&active, "active.png")];
+        background.input_bar.load_for_edit(
+            "draft".to_string(),
+            vec![clipboard_att(&draft, "draft.png")],
+        );
+        background
+            .enqueue_message(
+                "queued".to_string(),
+                vec![clipboard_att(&queued, "queued.png")],
+            )
+            .expect("enqueue message");
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        chat.background.push(background);
+
+        chat.cleanup_active_turn_on_disconnect();
+
+        assert!(!active.exists());
+        assert!(draft.exists());
+        assert!(queued.exists());
+        let background = &chat.background[0];
+        assert_eq!(background.input_bar.input(), "draft");
+        assert_eq!(background.input_bar.pending_attachments().len(), 1);
+        assert_eq!(background.queue_len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reconnect_adoption_restores_active_turn_cleanup_failure_notice() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let blocked_path = dir.path().join("cleanup-failure");
+        std::fs::create_dir(&blocked_path).expect("create forced-failure path");
+        let (tx, _rx) = mpsc::channel::<String>(16);
+        let client = Arc::new(RpcClient::with_rpc(Arc::new(RpcOutbound::new(tx))));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        let mut active = state();
+        active.active_turn_attachments = vec![clipboard_att(&blocked_path, "cleanup-failure")];
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        chat.cleanup_active_turn_on_disconnect();
+        let entry = chat
+            .resume_entries()
+            .into_iter()
+            .next()
+            .expect("focused session must be retained");
+        let mut rebuilt = state();
+        rebuilt.restore_reconnect_state(
+            entry.queue,
+            entry.interrupted,
+            entry.recovery_required,
+            entry.turn_failed,
+            entry.cleanup_notice,
+        );
+
+        assert!(
+            rebuilt
+                .info_message
+                .as_ref()
+                .is_some_and(|message| { message.text.contains("1 temporary file") })
+        );
+    }
+
     #[test]
     fn completion_does_not_delete_an_unsent_composer_attachment() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -30510,6 +34342,288 @@ mod tests {
     }
 
     #[test]
+    fn late_frames_keep_cancelling_and_restart_the_watchdog() {
+        let mut s = state();
+        s.turn_in_flight = true;
+        s.enter_cancelling();
+        // Frames the daemon sent before it saw the cancel can still arrive.
+        let late = [
+            SessionUpdate::AgentMessageChunk {
+                session_id: "sess-1".to_string(),
+                text: "late text".to_string(),
+            },
+            SessionUpdate::AgentThoughtChunk {
+                session_id: "sess-1".to_string(),
+                text: "late thought".to_string(),
+            },
+            SessionUpdate::ToolCall {
+                session_id: "sess-1".to_string(),
+                tool_call_id: "tc1".to_string(),
+                name: "shell".to_string(),
+                raw_input: serde_json::json!({"command": "ls"}),
+            },
+            SessionUpdate::ToolResult {
+                session_id: "sess-1".to_string(),
+                tool_call_id: "tc1".to_string(),
+                raw_output: "file.txt\n".to_string(),
+            },
+            SessionUpdate::ApprovalRequest {
+                session_id: "sess-1".to_string(),
+                request_id: "req-1".to_string(),
+                tool_name: "shell".to_string(),
+                arguments_summary: "ls".to_string(),
+                timeout_secs: 30,
+            },
+        ];
+        for update in late {
+            s.cancel_started_at = Some(Instant::now() - CANCEL_WATCHDOG);
+            assert!(s.cancel_watchdog_expired());
+            s.apply_update(update);
+            assert!(
+                matches!(s.turn_status, TurnStatus::Cancelling),
+                "a late frame must not leave Cancelling, got {:?}",
+                s.turn_status
+            );
+            assert!(
+                !s.cancel_watchdog_expired(),
+                "a late frame must push the watchdog deadline out"
+            );
+        }
+    }
+
+    /// Moves the cancel watchdog's clock back, as if `by` had passed.
+    fn age_cancel(s: &mut ChatState, by: Duration) {
+        s.cancel_started_at = s.cancel_started_at.map(|at| at - by);
+    }
+
+    fn late_chunk() -> SessionUpdate {
+        SessionUpdate::AgentMessageChunk {
+            session_id: "sess-1".to_string(),
+            text: "still streaming".to_string(),
+        }
+    }
+
+    #[test]
+    fn continuous_streaming_never_trips_the_cancel_watchdog() {
+        let mut s = state();
+        s.turn_in_flight = true;
+        s.enter_cancelling();
+        // Ten frames, each just under the bound after the previous one: far
+        // more than the bound in total since the cancel.
+        for _ in 0..10 {
+            age_cancel(&mut s, CANCEL_WATCHDOG - Duration::from_secs(1));
+            assert!(!s.cancel_watchdog_expired());
+            s.apply_update(late_chunk());
+            assert!(
+                !s.cancel_watchdog_expired(),
+                "a daemon still streaming the cancelled turn is not stuck"
+            );
+        }
+        assert!(matches!(s.turn_status, TurnStatus::Cancelling));
+    }
+
+    #[tokio::test]
+    async fn silence_after_late_frames_trips_the_cancel_watchdog() {
+        let (mut chat, _writer_rx) = test_chat();
+        let mut active = state();
+        active.turn_in_flight = true;
+        active.enter_cancelling();
+        active.apply_update(late_chunk());
+        chat.phase = ChatPhase::Active(Box::new(active));
+
+        chat.settle_stuck_cancel();
+        assert!(
+            active_state(&mut chat).turn_in_flight,
+            "a frame just arrived; the turn is not stuck yet"
+        );
+
+        age_cancel(active_state(&mut chat), CANCEL_WATCHDOG);
+        chat.settle_stuck_cancel();
+        let active = active_state(&mut chat);
+        assert!(
+            !active.turn_in_flight,
+            "the bound of silence settles the turn"
+        );
+        assert!(system_messages(active).contains(&crate::i18n::t("zc-cancel-timed-out")));
+    }
+
+    #[tokio::test]
+    async fn stuck_cancel_settle_withdraws_a_question_the_turn_left_behind() {
+        let (mut chat, mut writer_rx) = test_chat();
+        let mut active = state();
+        active.turn_in_flight = true;
+        active.enter_cancelling();
+        active.set_pending_elicitation(single_elicitation());
+        active
+            .inject_message("follow-up".to_string(), Vec::new())
+            .unwrap();
+        active.cancel_started_at = Some(Instant::now() - CANCEL_WATCHDOG);
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_order = vec!["sess-1".to_string()];
+
+        chat.settle_stuck_cancel();
+        chat.answer_withdrawn_elicitations();
+
+        let active = active_state(&mut chat);
+        assert!(
+            active.pending_elicitation().is_none(),
+            "the abandoned turn's question must not keep owning the composer"
+        );
+        // The outcome belongs to the abandoned turn: it is recorded before
+        // the injected follow-up the settle released.
+        let note = elicitation_outcome_note(
+            "Pick a fruit",
+            &crate::i18n::t("zc-chat-elicitation-expired"),
+        );
+        let entries = active.entries();
+        let note_at = entries
+            .iter()
+            .position(
+                |entry| matches!(entry, ChatEntry::SystemMessage(text) if text.as_ref() == note),
+            )
+            .expect("the question's outcome is noted");
+        let follow_up_at = entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    entry,
+                    ChatEntry::UserMessage { text: Some(text), .. } if text.as_ref() == "follow-up"
+                )
+            })
+            .expect("the injected follow-up was dispatched");
+        assert!(note_at < follow_up_at, "{entries:?}");
+
+        let mut cancels = 0;
+        while let Ok(Some(line)) =
+            tokio::time::timeout(Duration::from_millis(200), writer_rx.recv()).await
+        {
+            let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if frame["id"] == "elicit-1" {
+                assert_eq!(frame["result"]["action"], "cancel");
+                cancels += 1;
+            }
+        }
+        assert_eq!(cancels, 1, "the question gets exactly one cancel reply");
+    }
+
+    #[test]
+    fn metadata_while_cancelling_does_not_restart_the_watchdog_but_a_question_does() {
+        let mut s = state();
+        s.turn_in_flight = true;
+        s.enter_cancelling();
+        s.cancel_started_at = Some(Instant::now() - CANCEL_WATCHDOG);
+        let stale_generation = s.turn_generation.wrapping_sub(1);
+        let metadata = [
+            SessionUpdate::ContextUsage {
+                session_id: "sess-1".to_string(),
+                input_tokens: Some(10),
+                input_tokens_source: None,
+                max_context_tokens: None,
+                model_context_window: None,
+            },
+            SessionUpdate::Plan {
+                session_id: "sess-1".to_string(),
+                entries: Vec::new(),
+            },
+            SessionUpdate::BudgetWarning {
+                session_id: "sess-1".to_string(),
+                current_usd: 1.0,
+                limit_usd: 2.0,
+                period: "day".to_string(),
+            },
+            SessionUpdate::TurnComplete {
+                session_id: "sess-1".to_string(),
+                outcome: TurnEndOutcome::Cancelled,
+                content: String::new(),
+                client_turn_generation: Some(stale_generation),
+                message_count: None,
+            },
+        ];
+        for update in metadata {
+            s.apply_update(update);
+            assert!(
+                s.cancel_watchdog_expired(),
+                "metadata or a stale terminal frame is not activity of the cancelled turn"
+            );
+        }
+        s.set_pending_elicitation(single_elicitation());
+        assert!(
+            !s.cancel_watchdog_expired(),
+            "a question from the cancelled turn is activity"
+        );
+    }
+
+    #[test]
+    fn streaming_outside_a_cancel_leaves_the_watchdog_unarmed() {
+        let mut s = state();
+        s.turn_in_flight = true;
+        s.apply_update(late_chunk());
+        assert_eq!(s.cancel_started_at, None);
+    }
+
+    #[tokio::test]
+    async fn resync_holds_the_cancel_watchdog_and_a_running_turn_restarts_it() {
+        let (mut chat, _writer_rx) = test_chat();
+        let mut active = state();
+        active.turn_in_flight = true;
+        active.enter_cancelling();
+        active.cancel_started_at = Some(Instant::now() - CANCEL_WATCHDOG);
+        chat.phase = ChatPhase::Active(Box::new(active));
+        chat.session_resync_in_flight.insert(
+            "sess-1".to_string(),
+            ResyncInFlight {
+                mode: SessionResyncMode::Reattach,
+                owned_turn: None,
+            },
+        );
+
+        chat.settle_stuck_cancel();
+        assert!(
+            active_state(&mut chat).turn_in_flight,
+            "frames are held back during a resync, so silence is not evidence"
+        );
+
+        active_state(&mut chat).reattach_to_running_turn();
+        assert!(!active_state(&mut chat).cancel_watchdog_expired());
+        chat.session_resync_in_flight.remove("sess-1");
+        chat.settle_stuck_cancel();
+        assert!(active_state(&mut chat).turn_in_flight);
+    }
+
+    #[tokio::test]
+    async fn stuck_cancel_settle_rejects_an_approval_the_turn_left_behind() {
+        let (mut chat, mut writer_rx) = test_chat();
+        let mut active = state();
+        active.turn_in_flight = true;
+        active.enter_cancelling();
+        active.apply_update(SessionUpdate::ApprovalRequest {
+            session_id: "sess-1".to_string(),
+            request_id: "req-late".to_string(),
+            tool_name: "shell".to_string(),
+            arguments_summary: "ls".to_string(),
+            timeout_secs: 30,
+        });
+        active.cancel_started_at = Some(Instant::now() - CANCEL_WATCHDOG);
+        chat.phase = ChatPhase::Active(Box::new(active));
+
+        chat.settle_stuck_cancel();
+
+        let active = active_state(&mut chat);
+        assert!(
+            !active.turn_in_flight,
+            "the watchdog settles the turn locally"
+        );
+        assert!(
+            active.pending_approval().is_none(),
+            "the abandoned turn's approval must not keep owning the composer"
+        );
+        let request = next_rpc_request(&mut writer_rx, "the approval is rejected").await;
+        assert_eq!(request["method"], "session/approve");
+        assert_eq!(request["params"]["request_id"], "req-late");
+        assert_eq!(request["params"]["decision"], "reject");
+    }
+
+    #[test]
     fn info_notice_set_and_cleared_without_touching_entries() {
         let mut s = state();
         let before = s.entries.len();
@@ -30543,6 +34657,7 @@ mod tests {
         });
         s.copy_feedback = Some(CopyFeedback {
             target: CopyFeedbackTarget::Overlay(Rect::new(1, 1, 8, 1)),
+            outcome: crate::clipboard::CopyOutcome::Copied,
             shown_at: Instant::now(),
         });
         s.reset_for_session(
@@ -30570,6 +34685,90 @@ mod tests {
         assert!(s.queue_paused());
         assert!(!s.toggle_queue_pause());
         assert!(!s.queue_paused());
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn full_queue_rejects_the_send_without_consuming_the_draft() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        let mut term = key_term();
+        let inject = crate::keymap::Chord::with_primary(KeyCode::Enter, KeyModifiers::NONE);
+        for (key, draft) in [
+            (KeyEvent::from(KeyCode::Enter), "  keep draft  "),
+            (
+                KeyEvent::new(KeyCode::Enter, inject.effective_modifiers()),
+                "  ",
+            ),
+        ] {
+            let (mut chat, mut requests) = test_chat();
+            let dir = tempfile::tempdir().unwrap();
+            let attachment = dir.path().join("draft.png");
+            std::fs::write(&attachment, b"test attachment").unwrap();
+            let mut active = state();
+            active.turn_in_flight = true;
+            for n in 0..MessageQueue::CAPACITY {
+                active
+                    .enqueue_message(format!("queued {n}"), Vec::new())
+                    .unwrap();
+            }
+            active
+                .input_bar
+                .load_for_edit(String::new(), vec![clipboard_att(&attachment, "draft.png")]);
+            for c in draft.chars() {
+                active
+                    .input_bar
+                    .handle_key(KeyEvent::from(KeyCode::Char(c)));
+            }
+            active.input_bar.move_cursor_left();
+            let cursor = active.input_bar.cursor();
+            chat.phase = ChatPhase::Active(Box::new(active));
+
+            chat.handle_key(key, &mut term).await;
+
+            let active = active_state(&mut chat);
+            assert_eq!(active.input_bar.input(), draft);
+            assert_eq!(active.input_bar.cursor(), cursor);
+            assert_eq!(active.input_bar.pending_attachments().len(), 1);
+            assert!(attachment.is_file());
+            assert_eq!(active.queue_len(), MessageQueue::CAPACITY);
+            assert!(
+                matches!(active.entries.last(), Some(ChatEntry::SystemMessage(text)) if text.as_ref().starts_with("Queue is full"))
+            );
+            assert!(
+                requests.try_recv().is_err(),
+                "no cancellation or submission on refusal"
+            );
+
+            // The dock's delete action frees a slot without editing the draft.
+            let id = active.message_queue.items()[0].id;
+            assert!(active.delete_queued_by_id(id));
+            chat.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+                .await;
+            let active = active_state(&mut chat);
+            assert_eq!(active.queue_len(), MessageQueue::CAPACITY);
+            let sent = active.message_queue.items().back().expect("queued draft");
+            assert_eq!(sent.text, draft);
+            assert_eq!(sent.attachments.len(), 1);
+            assert!(active.input_bar.pending_attachments().is_empty());
+            assert!(attachment.is_file());
+
+            // A local command still works at capacity, with surrounding space.
+            for c in "  /clear-queue 1  ".chars() {
+                chat.handle_key(KeyEvent::from(KeyCode::Char(c)), &mut term)
+                    .await;
+            }
+            chat.handle_key(KeyEvent::from(KeyCode::Enter), &mut term)
+                .await;
+            assert_eq!(
+                active_state(&mut chat).queue_len(),
+                MessageQueue::CAPACITY - 1
+            );
+        }
     }
 
     #[test]
@@ -30836,31 +35035,29 @@ mod tests {
         use crate::client::MessageEntry;
         use ratatui::{Terminal, backend::TestBackend};
         let mut s = state();
-        s.load_history(
-            vec![
-                MessageEntry {
-                    role: "user".to_string(),
-                    content: "question".to_string(),
-                    ..Default::default()
-                },
-                MessageEntry {
-                    role: "assistant".to_string(),
-                    content: "partial answer".to_string(),
-                    ..Default::default()
-                },
-                MessageEntry {
-                    role: "system".to_string(),
-                    content: "localized recovery notice".to_string(),
-                    ..Default::default()
-                },
-                MessageEntry {
-                    role: "user".to_string(),
-                    content: "continue".to_string(),
-                    ..Default::default()
-                },
-            ],
-            true,
-        );
+        let mut messages = vec![
+            MessageEntry {
+                role: "user".to_string(),
+                content: "question".to_string(),
+                ..Default::default()
+            },
+            MessageEntry {
+                role: "assistant".to_string(),
+                content: "partial answer".to_string(),
+                ..Default::default()
+            },
+            MessageEntry {
+                role: "system".to_string(),
+                content: "localized recovery notice".to_string(),
+                ..Default::default()
+            },
+            MessageEntry {
+                role: "user".to_string(),
+                content: "continue".to_string(),
+                ..Default::default()
+            },
+        ];
+        s.load_history(messages.clone(), true);
         assert!(matches!(
             s.entries.as_slice(),
             [ChatEntry::UserMessage { .. }, ChatEntry::AgentMessage(partial),
@@ -30886,6 +35083,45 @@ mod tests {
             .expect("recovery notice is visible in the final terminal cells");
         let next = text.find("continue").expect("next prompt is visible");
         assert!(partial < notice && notice < next, "{text}");
+
+        let s = active_state(&mut chat);
+        s.browse_cursor = Some(3);
+        s.browse_anchor = Some(1);
+        s.browse_multi.insert(2);
+        let prefix = s.transcript_layout.view().cached_lines.clone();
+        messages.push(MessageEntry {
+            role: "assistant".to_string(),
+            content: "external answer".to_string(),
+            ..Default::default()
+        });
+        s.refresh_history(messages.clone(), true).unwrap();
+        assert_eq!(s.browse_cursor, Some(3));
+        assert_eq!(s.browse_anchor, Some(1));
+        assert!(s.browse_multi.contains(&2));
+        assert_eq!(
+            &s.transcript_layout.view().cached_lines[..prefix.len()],
+            prefix.as_slice()
+        );
+
+        // A changed prefix also maps the unchanged notice's identity.
+        messages.insert(
+            0,
+            MessageEntry {
+                role: "user".to_string(),
+                content: "earlier prompt".to_string(),
+                ..Default::default()
+            },
+        );
+        s.refresh_history(messages, true).unwrap();
+        assert_eq!(s.browse_cursor, Some(4));
+        assert_eq!(s.browse_anchor, Some(2));
+        assert!(s.browse_multi.contains(&3));
+        terminal
+            .draw(|frame| chat.draw_with_dock(frame, area, None, None))
+            .unwrap();
+        let text = overlay_text(&terminal, area);
+        assert!(text.contains("localized recovery notice"));
+        assert!(text.contains("external answer"));
     }
 
     #[test]
@@ -31126,6 +35362,505 @@ mod tests {
         assert!(
             s.pending_elicitation().is_none(),
             "a session switch must drop any stale elicitation modal"
+        );
+    }
+
+    #[test]
+    fn replacing_an_elicitation_queues_only_the_older_request() {
+        let mut s = state();
+        s.set_pending_elicitation(single_elicitation());
+        let mut newer = single_elicitation();
+        newer.request_id = serde_json::json!("newer");
+        s.set_pending_elicitation(newer);
+        let withdrawn = s.take_withdrawn_elicitations();
+        assert_eq!(withdrawn.len(), 1);
+        assert_eq!(withdrawn[0].request_id, Some(serde_json::json!("elicit-1")));
+        assert_eq!(
+            s.pending_elicitation().unwrap().request_id,
+            serde_json::json!("newer")
+        );
+    }
+
+    #[test]
+    fn older_elicitation_cards_do_not_hide_new_outcomes() {
+        let mut s = state();
+        stream_ask_user_turn(&mut s);
+        s.apply_update(SessionUpdate::ToolResult {
+            session_id: "sess-1".to_string(),
+            tool_call_id: "tc-ask".to_string(),
+            raw_output: "Yes".to_string(),
+        });
+        s.record_elicitation_outcome("Pick one", "new withdrawal".to_string());
+        assert!(system_texts(&s).contains(&elicitation_outcome_note("Pick one", "new withdrawal")));
+
+        // An unanswered card from a prior user turn cannot match either.
+        let mut s = state();
+        stream_ask_user_turn(&mut s);
+        s.push_user_message(Some("Next turn".to_string()), Vec::new());
+        s.record_elicitation_outcome("Pick one", "new expiry".to_string());
+        assert!(system_texts(&s).contains(&elicitation_outcome_note("Pick one", "new expiry")));
+    }
+
+    #[tokio::test]
+    async fn withdrawn_elicitation_note_waits_for_resync_without_resending_cancel() {
+        let (mut chat, mut writer_rx) = test_chat();
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        chat.session_order = vec!["sess-1".to_string()];
+        chat.session_resync_in_flight.insert(
+            "sess-1".to_string(),
+            ResyncInFlight {
+                mode: SessionResyncMode::Reattach,
+                owned_turn: None,
+            },
+        );
+        let s = active_state(&mut chat);
+        s.set_pending_elicitation(single_elicitation());
+        s.withdraw_pending_elicitation(true);
+        chat.answer_withdrawn_elicitations();
+        let frame = next_rpc_request(&mut writer_rx, "cancel must not wait for reload").await;
+        assert_eq!(frame["result"]["action"], "cancel");
+        assert!(system_texts(active_state(&mut chat)).is_empty());
+        chat.answer_withdrawn_elicitations();
+        assert!(writer_rx.try_recv().is_err(), "cancel is sent only once");
+        chat.apply_session_resync_result(SessionResyncResult {
+            session_id: "sess-1".to_string(),
+            result: Ok(SessionResyncSnapshot {
+                messages: Vec::new(),
+                message_count: 0,
+                plan: None,
+                turn_running: false,
+            }),
+        });
+        chat.answer_withdrawn_elicitations();
+        assert!(
+            system_texts(active_state(&mut chat)).contains(&elicitation_outcome_note(
+                "Pick a fruit",
+                &crate::i18n::t("zc-chat-elicitation-withdrawn")
+            ))
+        );
+        assert!(
+            writer_rx.try_recv().is_err(),
+            "recording the note sends no second cancel"
+        );
+    }
+
+    #[test]
+    fn elicitation_cards_bound_choices_and_preserve_expanded_results() {
+        for name in ["ask_user", "poll"] {
+            let choices: Vec<_> = (0..150).map(|i| format!("option-{i}")).collect();
+            let input = if name == "poll" {
+                serde_json::json!({"question": "Pick", "options": choices})
+            } else {
+                serde_json::json!({"question": "Pick", "choices": choices})
+            }
+            .to_string();
+            let result = format!("{}\nlast answer", "a".repeat(250));
+            let mut lines = Vec::new();
+            assert!(
+                render_tool_entry(
+                    &mut lines,
+                    name,
+                    &input,
+                    Some(&result),
+                    false,
+                    ToolDisclosure::Collapsed
+                )
+                .is_some()
+            );
+            let text = rendered_text(&lines);
+            assert!(text.contains("option-5"));
+            assert!(!text.contains("option-6"));
+            assert!(text.contains("144 more lines"));
+            assert!(!text.contains("last answer"));
+            lines.clear();
+            render_tool_entry(
+                &mut lines,
+                name,
+                &input,
+                Some(&result),
+                false,
+                ToolDisclosure::Full,
+            );
+            let text = rendered_text(&lines);
+            assert!(text.contains(&"a".repeat(250)));
+            assert!(text.contains("last answer"));
+            assert_eq!(text.matches("question:").count(), 1);
+            assert!(!text.contains("option-100"));
+            assert!(text.contains(&crate::i18n::t("zc-chat-tool-display-limited")));
+            assert!(lines.len() < 2 * TOOL_EXPANDED_MAX_LINES + 10);
+        }
+    }
+
+    #[test]
+    fn reset_for_session_queues_a_cancel_for_the_dropped_elicitation() {
+        let mut s = state();
+        s.set_pending_elicitation(single_elicitation());
+        s.reset_for_session(
+            "sess-2".to_string(),
+            None,
+            crate::todo_tracker::TodoTrackerSettings::default(),
+        );
+        let withdrawn = s.take_withdrawn_elicitations();
+        assert_eq!(withdrawn.len(), 1, "the daemon is still waiting on it");
+        assert_eq!(withdrawn[0].request_id, Some(serde_json::json!("elicit-1")));
+        assert!(
+            !withdrawn[0].note,
+            "the old session's note does not belong in the new one"
+        );
+    }
+
+    fn system_texts(state: &ChatState) -> Vec<String> {
+        state
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::SystemMessage(text) => Some(text.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Regression (2026-10-09): a prompt that arrives while a reattach reload
+    /// is in flight was installed, then wiped by the reload's turn reset with
+    /// no reply. The daemon's `ask_user` waited out its 600 s timeout and the
+    /// user never saw the question. It must be answered `cancel` and noted.
+    #[tokio::test]
+    async fn elicitation_installed_during_reload_is_answered_not_dropped() {
+        let (mut chat, mut writer_rx) = test_chat();
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        chat.session_order = vec!["sess-1".to_string()];
+        chat.session_resync_in_flight.insert(
+            "sess-1".to_string(),
+            ResyncInFlight {
+                mode: SessionResyncMode::Reattach,
+                owned_turn: None,
+            },
+        );
+        assert!(matches!(
+            chat.try_install_elicitation(inbound_single_elicitation("e-mid", "sess-1")),
+            ElicitationRouting::Installed
+        ));
+
+        chat.apply_session_resync_result(SessionResyncResult {
+            session_id: "sess-1".to_string(),
+            result: Ok(SessionResyncSnapshot {
+                messages: Vec::new(),
+                message_count: 0,
+                plan: None,
+                turn_running: false,
+            }),
+        });
+        chat.answer_withdrawn_elicitations();
+
+        let frame = next_rpc_request(&mut writer_rx, "the dropped prompt must be answered").await;
+        assert_eq!(frame["id"], "e-mid");
+        assert_eq!(frame["result"]["action"], "cancel");
+        let state = active_state(&mut chat);
+        assert!(state.pending_elicitation.is_none());
+        let withdrawn =
+            elicitation_outcome_note("Pick one", &crate::i18n::t("zc-chat-elicitation-withdrawn"));
+        assert!(
+            withdrawn.contains("Pick one"),
+            "the note names the dropped question"
+        );
+        assert_eq!(
+            system_texts(state).last(),
+            Some(&withdrawn),
+            "the note lands after the reloaded history"
+        );
+    }
+
+    /// The agent's turn as the daemon streams it before an `ask_user`: some
+    /// text, then the tool call whose card carries the question.
+    fn stream_ask_user_turn(state: &mut ChatState) {
+        state.apply_update(SessionUpdate::AgentMessageChunk {
+            session_id: "sess-1".to_string(),
+            text: "Answer this one:".to_string(),
+        });
+        state.apply_update(SessionUpdate::ToolCall {
+            session_id: "sess-1".to_string(),
+            tool_call_id: "tc-ask".to_string(),
+            name: "ask_user".to_string(),
+            raw_input: serde_json::json!({
+                "channel": "rpc",
+                "choices": ["Yes", "No"],
+                "question": "Pick one"
+            }),
+        });
+    }
+
+    fn rendered_transcript(state: &mut ChatState) -> String {
+        state.rebuild_lines(200);
+        rendered_text(&state.transcript_layout.view().cached_lines)
+    }
+
+    fn test_term() -> crate::config_manager::Term {
+        ratatui::Terminal::with_options(
+            crate::terminal_backend::WideCellCleanupBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .unwrap()
+    }
+
+    // Keymap overrides are process-global; hold the test lock across the
+    // key dispatch so another test cannot remap Enter mid-test.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn elicitation_question_choices_and_answer_are_recorded() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        use crossterm::event::{KeyCode, KeyModifiers};
+        crate::keymap::overrides::reset();
+        let (mut chat, mut writer_rx) = test_chat();
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        chat.session_order = vec!["sess-1".to_string()];
+        stream_ask_user_turn(active_state(&mut chat));
+        assert!(matches!(
+            chat.try_install_elicitation(inbound_single_elicitation("e-rec", "sess-1")),
+            ElicitationRouting::Installed
+        ));
+        assert!(
+            system_texts(active_state(&mut chat)).is_empty(),
+            "the tool card is the record of the question; arrival adds no line"
+        );
+
+        let mut term = test_term();
+        chat.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut term)
+            .await;
+        chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+            .await;
+
+        let frame = next_rpc_request(&mut writer_rx, "the answer must be sent").await;
+        assert_eq!(frame["id"], "e-rec");
+        assert_eq!(frame["result"]["content"]["choice"], "choice-1");
+        let state = active_state(&mut chat);
+        state.apply_update(SessionUpdate::ToolResult {
+            session_id: "sess-1".to_string(),
+            tool_call_id: "tc-ask".to_string(),
+            raw_output: "No".to_string(),
+        });
+        assert!(
+            system_texts(state).is_empty(),
+            "the card's result is the record of the answer; no extra line"
+        );
+        let text = rendered_transcript(state);
+        assert_eq!(
+            text.matches("Pick one").count(),
+            1,
+            "the question is shown once, on the card: {text}"
+        );
+        assert!(text.contains("  question: Pick one"), "{text}");
+        assert!(
+            text.contains("    2. No"),
+            "the choices stay on record: {text}"
+        );
+    }
+
+    /// Regression (dogfood, 2026-10-13 and 2026-10-17): the "asked" line was
+    /// written when `elicitation/create` arrived, which can be before the
+    /// agent's text and the `ask_user` `ToolCall` are drained, so it sat
+    /// above the agent label and repeated the card. The outcome line then
+    /// repeated the card's `result:`. Here the request lands first, the turn
+    /// streams in after it, a parallel tool call finishes, and the user
+    /// presses Esc. The question appears once, inside the agent's turn, and
+    /// no outcome line is added next to the card.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn elicitation_with_a_card_adds_no_outcome_line() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        use crossterm::event::{KeyCode, KeyModifiers};
+        crate::keymap::overrides::reset();
+        let (mut chat, mut writer_rx) = test_chat();
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        chat.session_order = vec!["sess-1".to_string()];
+        assert!(matches!(
+            chat.try_install_elicitation(inbound_single_elicitation("e-ord", "sess-1")),
+            ElicitationRouting::Installed
+        ));
+        let state = active_state(&mut chat);
+        stream_ask_user_turn(state);
+        state.apply_update(SessionUpdate::ToolCall {
+            session_id: "sess-1".to_string(),
+            tool_call_id: "tc-shell".to_string(),
+            name: "shell".to_string(),
+            raw_input: serde_json::json!({"command": "ls"}),
+        });
+        state.apply_update(SessionUpdate::ToolResult {
+            session_id: "sess-1".to_string(),
+            tool_call_id: "tc-shell".to_string(),
+            raw_output: "file.txt".to_string(),
+        });
+        state.browse_cursor = Some(2);
+
+        let mut term = test_term();
+        chat.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut term)
+            .await;
+        let frame = next_rpc_request(&mut writer_rx, "the dismissal must be sent").await;
+        assert_eq!(frame["id"], "e-ord");
+        assert_eq!(frame["result"]["action"], "cancel");
+
+        let state = active_state(&mut chat);
+        let kinds: Vec<String> = state
+            .entries()
+            .iter()
+            .map(|entry| match entry {
+                ChatEntry::AgentMessage(_) => "agent".to_string(),
+                ChatEntry::Tool { name, .. } => format!("tool:{name}"),
+                ChatEntry::SystemMessage(text) => format!("system:{text}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "agent".to_string(),
+                "tool:ask_user".to_string(),
+                "tool:shell".to_string(),
+            ]
+        );
+        assert_eq!(
+            state.browse_cursor,
+            Some(2),
+            "the browse cursor is untouched"
+        );
+        let text = rendered_transcript(state);
+        assert_eq!(text.matches("Pick one").count(), 1, "{text}");
+        let label = text
+            .find(&crate::i18n::t("zc-chat-label-agent"))
+            .expect("agent label");
+        let question = text.find("question: Pick one").expect("card question");
+        assert!(
+            label < question,
+            "the card sits inside the agent turn: {text}"
+        );
+    }
+
+    #[test]
+    fn turn_complete_closes_a_stale_elicitation_and_records_it() {
+        let mut s = state();
+        s.set_pending_elicitation(single_elicitation());
+        s.apply_update(turn_complete("sess-1", TurnEndOutcome::Completed, "done"));
+        assert!(
+            s.pending_elicitation().is_none(),
+            "nobody is waiting on a prompt once its turn ends"
+        );
+        assert!(
+            system_texts(&s).contains(&elicitation_outcome_note(
+                "Pick a fruit",
+                &crate::i18n::t("zc-chat-elicitation-expired")
+            )),
+            "the unanswered outcome is recorded"
+        );
+        let withdrawn = s.take_withdrawn_elicitations();
+        assert_eq!(withdrawn.len(), 1);
+        assert_eq!(withdrawn[0].request_id, Some(serde_json::json!("elicit-1")));
+        assert!(!withdrawn[0].note, "the expiry was already recorded");
+    }
+
+    #[test]
+    fn ask_user_card_leads_with_the_question_and_lists_choices() {
+        // Key-sorted, as the daemon serializes tool input.
+        let input = serde_json::json!({
+            "channel": "rpc",
+            "choices": [
+                "A+B+C as proposed, filing all three upstream tonight",
+                "Only A and C now, B waits for the dogfood rebase",
+                "Something else (I'll type)"
+            ],
+            "question": "Which plan should I follow for the three bugs?",
+            "timeout_secs": 600
+        })
+        .to_string();
+        let mut lines = Vec::new();
+        render_tool_entry(
+            &mut lines,
+            "ask_user",
+            &input,
+            Some("Only A and C now, B waits for the dogfood rebase"),
+            false,
+            ToolDisclosure::Collapsed,
+        );
+        let text = rendered_text(&lines);
+        assert!(
+            text.contains("  question: Which plan should I follow for the three bugs?"),
+            "{text}"
+        );
+        assert!(text.contains("    1. A+B+C as proposed"), "{text}");
+        assert!(text.contains("    3. Something else (I'll type)"), "{text}");
+        assert!(
+            text.find("question:") < text.find("result:"),
+            "question before the outcome: {text}"
+        );
+    }
+
+    #[test]
+    fn expanded_ask_user_card_shows_whole_choices_within_shared_limits() {
+        let long = format!("{} end-of-long-choice", "word ".repeat(60));
+        let input = serde_json::json!({
+            "choices": [long, "first line\nsecond line of the choice", "short"],
+            "question": "Which one?"
+        })
+        .to_string();
+        let mut lines = Vec::new();
+        render_tool_entry(
+            &mut lines,
+            "ask_user",
+            &input,
+            None,
+            false,
+            ToolDisclosure::Full,
+        );
+        let text = rendered_text(&lines);
+        assert!(text.contains("end-of-long-choice"), "{text}");
+        assert!(text.contains("    2. first line"), "{text}");
+        assert!(text.contains("       second line of the choice"), "{text}");
+        assert!(text.contains("    3. short"), "{text}");
+
+        let mut collapsed = Vec::new();
+        render_tool_entry(
+            &mut collapsed,
+            "ask_user",
+            &input,
+            None,
+            false,
+            ToolDisclosure::Collapsed,
+        );
+        let collapsed = rendered_text(&collapsed);
+        assert!(!collapsed.contains("end-of-long-choice"), "{collapsed}");
+        assert!(
+            !collapsed.contains("second line of the choice"),
+            "{collapsed}"
+        );
+    }
+
+    #[test]
+    fn expanded_ask_user_choices_stop_at_the_shared_line_limit() {
+        let choices: Vec<String> = (0..TOOL_EXPANDED_MAX_LINES)
+            .map(|i| format!("choice {i}\nmore {i}"))
+            .collect();
+        let mut lines = Vec::new();
+        render_tool_entry(
+            &mut lines,
+            "poll",
+            &serde_json::json!({ "options": choices, "question": "Pick" }).to_string(),
+            None,
+            false,
+            ToolDisclosure::Full,
+        );
+        let choice_rows = rendered_text(&lines)
+            .lines()
+            .filter(|line| line.starts_with("    ") && !line.trim_start().is_empty())
+            .filter(|line| line.contains("choice ") || line.contains("more "))
+            .count();
+        assert_eq!(choice_rows, TOOL_EXPANDED_MAX_LINES);
+        assert!(
+            rendered_text(&lines).contains(&crate::i18n::t("zc-chat-tool-show-less")),
+            "the cut-off list keeps its footer"
         );
     }
 
@@ -31378,7 +36113,7 @@ mod tests {
                     session_id: "sess-1".to_string(),
                     text: "last streamed chunk".to_string(),
                 });
-                assert!(!matches!(active.turn_status, TurnStatus::Cancelling));
+                assert!(matches!(active.turn_status, TurnStatus::Cancelling));
                 assert!(active.cancel_started_at.is_some());
             }
             respond_ok(
@@ -32213,6 +36948,222 @@ mod tests {
         }
     }
 
+    /// Enter while a turn runs sends `session/steer`. Accepted: the message
+    /// is in the transcript and nothing is queued. Refused (no active turn on
+    /// the daemon, or a daemon without the method): it lands in the queue as
+    /// before, so nothing typed is lost.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn submit_during_a_running_turn_steers_and_falls_back_to_the_queue() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+
+        for (reply, expect_steered) in [
+            (
+                Some(serde_json::json!({"session_id": "sess-1", "accepted": true})),
+                true,
+            ),
+            (None, false),
+        ] {
+            let (tx, mut rx) = mpsc::channel::<String>(16);
+            let rpc = Arc::new(RpcOutbound::new(tx));
+            let client = Arc::new(RpcClient::with_rpc(rpc.clone()));
+            let mut chat = Chat::new(client, PaneKind::Acp);
+            let mut active = state();
+            active.push_user_message(Some("first".into()), Vec::new());
+            active.input_bar.insert_text("also do X");
+            chat.phase = ChatPhase::Active(Box::new(active));
+            let mut term: crate::config_manager::Term = ratatui::Terminal::with_options(
+                crate::terminal_backend::WideCellCleanupBackend::new(std::io::stdout()),
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+                },
+            )
+            .unwrap();
+
+            let responder = {
+                let rpc = rpc.clone();
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    // Bounded: if Submit never sends (steering not attempted),
+                    // fail here instead of hanging the whole test binary.
+                    let line = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                        .await
+                        .expect("Enter during a running turn must send session/steer")
+                        .expect("submit must send a request");
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(req["method"], "session/steer");
+                    assert_eq!(req["params"]["content"], "also do X");
+                    let id = req["id"].as_str().unwrap().to_string();
+                    match reply {
+                        Some(result) => rpc.dispatch_response(&id, Some(result), None),
+                        None => rpc.dispatch_response(
+                            &id,
+                            None,
+                            Some(crate::jsonrpc::JsonRpcError {
+                                code: -32001,
+                                message: "No active turn for this session".to_string(),
+                                data: None,
+                            }),
+                        ),
+                    }
+                    rx
+                })
+            };
+            chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+                .await;
+            let mut rx = tokio::time::timeout(std::time::Duration::from_secs(5), responder)
+                .await
+                .expect("responder must finish")
+                .expect(
+                    "responder must not panic: Enter during a running turn must send session/steer",
+                );
+
+            let state = active_state(&mut chat);
+            let last_user = state.entries.iter().rev().find_map(|entry| match entry {
+                ChatEntry::UserMessage { text, .. } => text.as_deref().map(str::to_owned),
+                _ => None,
+            });
+            if expect_steered {
+                assert_eq!(last_user.as_deref(), Some("also do X"));
+                assert_eq!(state.queue_len(), 0, "a steered message is not queued");
+            } else {
+                assert_eq!(
+                    last_user.as_deref(),
+                    Some("first"),
+                    "a refused steer must not appear as sent"
+                );
+                assert_eq!(
+                    state.queue_len(),
+                    1,
+                    "a refused steer falls back to the queue"
+                );
+            }
+            assert!(state.turn_in_flight);
+            assert!(
+                rx.try_recv().is_err(),
+                "no session/prompt while the turn is still running"
+            );
+        }
+    }
+
+    /// A steer that times out may still have reached the turn, so it is not
+    /// queued (that could send it twice); the text goes back to the input.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_steer_returns_the_text_to_the_input_instead_of_queueing() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(rpc.clone()));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        let mut active = state();
+        active.push_user_message(Some("first".into()), Vec::new());
+        active.input_bar.insert_text("also do X");
+        chat.phase = ChatPhase::Active(Box::new(active));
+        let mut term: crate::config_manager::Term = ratatui::Terminal::with_options(
+            crate::terminal_backend::WideCellCleanupBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+            },
+        )
+        .unwrap();
+
+        // Never answers: the client's request timeout decides.
+        chat.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+            .await;
+        let line = rx.try_recv().expect("Enter must send session/steer");
+        assert!(line.contains("session/steer"));
+
+        let state = active_state(&mut chat);
+        assert_eq!(
+            state.queue_len(),
+            0,
+            "an unconfirmed steer must not be queued"
+        );
+        assert_eq!(state.input_bar.input(), "also do X");
+        assert!(rx.try_recv().is_err(), "no session/prompt either");
+    }
+
+    #[test]
+    fn connected_composer_copy_feedback_reaches_chat_and_code_info_bar() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _runtime_guard = runtime.enter();
+        for kind in [PaneKind::Chat, PaneKind::Acp] {
+            let (tx, mut rx) = mpsc::channel::<String>(16);
+            let rpc = Arc::new(RpcOutbound::new(tx));
+            let client = Arc::new(RpcClient::with_rpc(rpc));
+            let mut chat = Chat::new(client, kind);
+            let mut active = state();
+            active
+                .input_bar
+                .load_for_edit("selected draft".into(), Vec::new());
+            chat.phase = ChatPhase::Active(Box::new(active));
+            let mut term: crate::config_manager::Term = ratatui::Terminal::with_options(
+                crate::terminal_backend::WideCellCleanupBackend::new(std::io::stdout()),
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+                },
+            )
+            .expect("test terminal");
+            runtime.block_on(chat.handle_key(
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+                &mut term,
+            ));
+            let copy = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            let outcome = crate::clipboard::CopyOutcome::TerminalRequested;
+            crate::clipboard::with_copy_result(Ok(outcome), || {
+                assert!(!runtime.block_on(chat.handle_key(copy, &mut term)));
+            });
+            assert_eq!(
+                active_state(&mut chat).info_message.as_ref().unwrap().text,
+                outcome.notice()
+            );
+            assert_eq!(active_state(&mut chat).input_bar.input(), "selected draft");
+            assert!(active_state(&mut chat).input_bar.has_selection());
+
+            for key in ['c', 'x'] {
+                let error =
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer rejected copy");
+                let expected = crate::clipboard::copy_failure_notice(&error);
+                crate::clipboard::with_copy_result(Err(error), || {
+                    assert!(!runtime.block_on(chat.handle_key(
+                        KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL),
+                        &mut term,
+                    )));
+                });
+                assert_eq!(
+                    active_state(&mut chat).info_message.as_ref().unwrap().text,
+                    expected
+                );
+                assert_eq!(active_state(&mut chat).input_bar.input(), "selected draft");
+                assert!(active_state(&mut chat).input_bar.has_selection());
+                assert!(
+                    chat.wants_quit_chord(&copy),
+                    "failed copy keeps composer ownership"
+                );
+            }
+            assert!(rx.try_recv().is_err(), "composer copy must not issue RPCs");
+        }
+    }
+
     // Keymap overrides are process-global; retain the existing test lock across
     // async dispatch so another override test cannot change the routing basis.
     #[allow(clippy::await_holding_lock)]
@@ -32700,6 +37651,55 @@ mod tests {
         assert!(
             rx.try_recv().is_err(),
             "the pane must not answer requests behind the app router"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_resolved_path_links_marks_parked_sessions_for_restyle() {
+        use crate::chat::transcript_layout::LinesDirty;
+
+        let (mut chat, _rx) = test_chat();
+
+        // Set up active session
+        let mut active_state = state();
+        active_state.session_id = "active-session".to_string();
+        active_state.transcript_layout.fixture_mut().dirty = LinesDirty::Clean;
+
+        // Set up parked session in background
+        let mut parked_state = state();
+        parked_state.session_id = "parked-session".to_string();
+        parked_state.transcript_layout.fixture_mut().dirty = LinesDirty::Clean;
+
+        chat.phase = ChatPhase::Active(Box::new(active_state));
+        chat.background.push(parked_state);
+
+        // Record initial generation
+        let initial_gen = crate::path_open::path_links_generation();
+        chat.path_links_generation = initial_gen;
+
+        // Simulate a path check completing (increments generation)
+        crate::path_open::increment_path_links_generation();
+
+        // Refresh should mark both active and parked sessions
+        chat.refresh_resolved_path_links();
+
+        // Verify active session was marked
+        if let ChatPhase::Active(state) = &chat.phase {
+            assert_ne!(
+                state.transcript_layout.view().dirty,
+                LinesDirty::Clean,
+                "active session must be marked for restyle after path check"
+            );
+        } else {
+            panic!("expected Active phase");
+        }
+
+        // Verify parked session was also marked
+        assert_eq!(chat.background.len(), 1, "parked session must still exist");
+        assert_ne!(
+            chat.background[0].transcript_layout.view().dirty,
+            LinesDirty::Clean,
+            "parked session must be marked for restyle so switching back shows clickable paths"
         );
     }
 }

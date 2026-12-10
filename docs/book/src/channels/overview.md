@@ -36,11 +36,10 @@ Real-time messaging where the agent can hold a conversation, get notified of new
 | LINE | `channel-line` | [LINE](./line.md) |
 | Nextcloud Talk | `channel-nextcloud` | [Nextcloud Talk](./nextcloud-talk.md) |
 | Signal | `channel-signal` | [Signal](./signal.md) |
-| Twitch | `channel-twitch` | [Twitch](./social.md#twitch) |
 | WhatsApp Cloud API | `channel-whatsapp-cloud` | [WhatsApp](./whatsapp.md) |
 | WhatsApp Web | `whatsapp-web` | [WhatsApp](./whatsapp.md) |
 | WeCom (Bot Webhook / AI Bot WS) | `channel-wecom`, `channel-wecom-ws` | [Other chat platforms](./chat-others.md) |
-| iMessage, WeChat personal iLink Bot, DingTalk, Lark, QQ, IRC, Mochat, Notion | per channel | [Other chat platforms](./chat-others.md) |
+| iMessage, WeChat personal iLink Bot, DingTalk, Lark, QQ, Mochat, Notion | per channel | [Other chat platforms](./chat-others.md) |
 
 ### Social & broadcast
 
@@ -106,6 +105,47 @@ Input-only transports that feed events into the agent loop or the SOP engine. Th
 
 See [MQTT](./mqtt.md), [AMQP](./amqp.md), and [Filesystem](./filesystem.md).
 
+### Plugin channels
+
+Some channels ship as WASM plugins in the plugin registry rather than as
+compiled-in features. Installing one needs no rebuild of ZeroClaw:
+
+| Channel | Plugin | Guide |
+|---|---|---|
+| IRC | `irc` | [`irc` plugin](https://github.com/zeroclaw-labs/zeroclaw-plugins/tree/main/plugins/irc) |
+| Twitch | `twitch` | [`twitch` plugin](https://github.com/zeroclaw-labs/zeroclaw-plugins/tree/main/plugins/twitch) |
+
+Install a plugin channel, bind it to an alias, and route `plugin.<alias>` to
+an agent like any other channel:
+
+```sh
+zeroclaw plugin install twitch
+zeroclaw plugin bind twitch --channel-alias stream --egress declared
+```
+
+See [Activating a channel plugin](../plugins/writing-a-channel-plugin.md#activating-a-channel-plugin)
+for the config the binding writes, and
+[Declaring and granting egress](../plugins/index.md#declaring-and-granting-egress)
+for granting a server the package does not declare, as an IRC server.
+
+#### Moving from the built-in IRC or Twitch channel
+
+Earlier builds compiled IRC and Twitch in. Their `[channels.irc.<alias>]`
+and `[channels.twitch.<alias>]` sections are now retired keys. Each load
+drops them and prints a notice naming the plugin to install. The next save
+removes them from `config.toml`, credentials included, and
+`zeroclaw config migrate` removes them immediately.
+
+That is not the only copy on disk. `zeroclaw config migrate` first copies the
+whole original file to `config.toml.backup`, which keeps the old IRC SASL or
+NickServ password and Twitch OAuth token until a later migration replaces it.
+Any `config.toml.v<version>.backup` an earlier upgrade kept, and any copy you
+made yourself, holds them too (see
+[Config lifecycle](../architecture/config-lifecycle.md)). Treat those files as
+secret material. Delete them once the plugin binding is delivering messages
+and you no longer need to roll back to a build with the built-in channel.
+Rotate the credential if a copy may have been exposed.
+
 ## Configuration
 
 Modern channel instances are configured under `[channels.<type>.<alias>]`, with `default` as the common first alias. Set them through any config surface:
@@ -123,7 +163,7 @@ Secrets (bot tokens, API keys, passwords) are stored encrypted; set them through
 | `draft_update_interval_ms` | Streaming edit cadence (default 500 ms) |
 | `approval_timeout_secs` | Seconds to wait for operator approval on `always_ask` tools before auto-denying |
 
-Inbound senders are gated through [peer groups](./peer-groups.md), not a per-channel field.
+Inbound senders are gated through [peer groups](./peer-groups.md). Some channels also expose explicit channel-level grants, such as Telegram's `trusted_groups`, which admits every member of a listed group without replacing the sender allowlist.
 
 ### Model fallback notices
 
@@ -148,6 +188,23 @@ zeroclaw config set channels.model_fallback_notice redacted
 The orchestrator reads the current live config when it delivers the reply, so a published mode change can affect a turn already in progress. Saving a file alone does not update a running daemon's live config. Use the existing config publication and reload paths described in [Config lifecycle](../architecture/config-lifecycle.md#saved-vs-applied); standalone CLI writes take effect on the next load or reload.
 
 These notices are added only to outbound delivery. Stored assistant history keeps the model's response without the notice, so later turns do not receive this delivery metadata as conversation content. Attribution must identify a successful fallback to a different model before a notice is added; same-family, same-model profile changes remain indistinguishable in the current attribution record.
+
+### Provider fallback footer
+
+When a reply is served by a different provider than the one requested, channel delivery tells the audience, naming both providers and the served model. `channels.provider_fallback_footer` decides where that notice goes:
+
+| Value | What the audience gets |
+|---|---|
+| `inline` (default) | The notice appended to the reply, after a `---` line. |
+| `separate` | The reply on its own, then the notice as a second message right behind it, in the same thread. The reply can be forwarded or copied without the notice. |
+
+```bash
+zeroclaw config set channels.provider_fallback_footer separate
+```
+
+With `separate`, the notice is sent only after the reply was delivered, is never voiced, and is not stored in the conversation history. If sending it fails, the failure is logged and the turn is unaffected. The model-naming line the channel footer adds beside a server-side safeguard notice follows the same setting.
+
+This setting affects channel delivery only: agent turns (gateway web chat, ZeroCode, RPC sessions, scheduled jobs) are unchanged, as are `channels.model_fallback_notice` (same-family fallback, above) and the safeguard notices. Like `model_fallback_notice`, it is global, has no per-channel override, and is read from the live config when the reply is delivered.
 
 ## Streaming capability
 

@@ -20,6 +20,15 @@ fn fixture(tmp: &TempDir) -> Config {
     };
     config.memory.backend = "none".into();
     config.plugins.enabled = false;
+    // `git_forge` is registered only when a git channel is enabled, and this
+    // fixture pins the full builtin surface, so give it one.
+    config.channels.git.insert(
+        "boundary".into(),
+        zeroclaw_config::schema::GitConfig {
+            enabled: true,
+            ..Default::default()
+        },
+    );
     config
         .agents
         .insert("boundary".into(), AliasedAgentConfig::default());
@@ -251,6 +260,7 @@ fn full_chat_fixture_names() -> BTreeSet<String> {
         "poll",
         "proxy_config",
         "reaction",
+        "read_skill",
         "schedule",
         "send_message_to_peer",
         "send_via",

@@ -11,10 +11,15 @@ publish = true
 [dependencies]
 # Internal workspace crates
 zeroclaw-api.workspace = true
+zeroclaw-rpc-client.workspace = true
+zeroclaw-rpc-proto.workspace = true
 zeroclaw-spawn.workspace = true
 zeroclaw-config.workspace = true
 zeroclaw-tls.workspace = true
 zeroclaw-infra.workspace = true
+zeroclaw-i18n.workspace = true
+zeroclaw-observability.workspace = true
+zeroclaw-security.workspace = true
 zeroclaw-log.workspace = true
 zeroclaw-memory.workspace = true
 zeroclaw-providers.workspace = true
@@ -30,6 +35,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-grac
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tower-http = { version = "0.6", default-features = false, features = ["limit", "timeout", "fs"] }
 http-body-util = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 # TLS
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
@@ -69,6 +75,8 @@ directories = "6.0"
 hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
+# Dashboard sign-in access tokens are wiped from memory when dropped.
+zeroize.workspace = true
 
 # Database (session queue)
 rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
@@ -79,6 +87,8 @@ parking_lot = "0.12"
 toml = "1.0"
 toml_edit = "0.25"
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
+# Dashboard sign-in session and CSRF tokens.
+rand = "0.10"
 
 # Unix-only: self-signal SIGTERM to trigger the daemon's graceful shutdown for
 # supervised post-upgrade restart (version.rs).
@@ -89,7 +99,6 @@ libc = "0.2"
 # A plain HTTP/2 (h2c) client for the connection-drain tests.
 h2 = "0.4"
 zeroclaw-config = { workspace = true, features = ["test-helpers"] }
-rand = "0.10"
 rcgen = "0.13"
 tempfile = "3.26"
 # Enables deterministic clock and shared-authority helpers for gateway fixtures;
@@ -111,7 +120,7 @@ default = ["schema-export", "a2a"]
 # no a2a-rs/protobuf footprint.
 a2a = []
 plugins-wasm = ["dep:zeroclaw-plugins"]
-webauthn = ["zeroclaw-runtime/webauthn"]
+webauthn = ["zeroclaw-runtime/webauthn", "zeroclaw-security/webauthn"]
 observability-prometheus = ["zeroclaw-runtime/observability-prometheus"]
 channel-acp-server = ["zeroclaw-channels/channel-acp-server"]
 channel-email = ["zeroclaw-channels/channel-email"]
@@ -121,12 +130,11 @@ channel-nostr = ["zeroclaw-channels/channel-nostr"]
 channel-wechat = ["zeroclaw-channels/channel-wechat"]
 channel-whatsapp-cloud = ["zeroclaw-channels/channel-whatsapp-cloud"]
 whatsapp-web = ["zeroclaw-channels/whatsapp-web"]
-gateway-voice-duplex = []
 # Serves the Claude Code runner's progress hooks at `/hooks/claude-code`.
 tool-claude-code-runner = ["zeroclaw-tools/tool-claude-code-runner"]
 # Enables OPTIONS /api/config* responses with the schemars-generated
 # JSON Schema body and the serde-side schemars derives transitively. Defaults
 # on; turning it off omits OPTIONS schema bodies (returns a small placeholder)
 # and saves a bit of build time. Mirrors zeroclaw-config's `schema-export`.
-schema-export = ["zeroclaw-config/schema-export", "zeroclaw-runtime/schema-export", "dep:schemars"]
+schema-export = ["zeroclaw-config/schema-export", "zeroclaw-runtime/schema-export", "zeroclaw-observability/schema-export", "dep:schemars"]
 embedded-web = ["dep:include_dir"]

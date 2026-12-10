@@ -24,9 +24,9 @@ relates-to:
   - docs/book/src/security/model.md
   - crates/zeroclaw-api/src/ingress.rs
   - crates/zeroclaw-runtime/src/agent/turn/mod.rs
-  - crates/zeroclaw-runtime/src/security/ingress.rs
-  - crates/zeroclaw-runtime/src/security/audit.rs
-  - crates/zeroclaw-runtime/src/approval/mod.rs
+  - crates/zeroclaw-security/src/security/ingress.rs
+  - crates/zeroclaw-security/src/security/audit.rs
+  - crates/zeroclaw-security/src/approval/mod.rs
   - crates/zeroclaw-runtime/src/cron/scheduler.rs
   - crates/zeroclaw-runtime/src/tools/send_message_to_peer.rs
   - crates/zeroclaw-runtime/src/tools/spawn_subagent.rs
@@ -180,9 +180,9 @@ Negative consequences:
 - [Security model](../../security/model.md)
 - `crates/zeroclaw-api/src/ingress.rs`
 - `crates/zeroclaw-runtime/src/agent/turn/mod.rs`
-- `crates/zeroclaw-runtime/src/security/ingress.rs`
-- `crates/zeroclaw-runtime/src/security/audit.rs`
-- `crates/zeroclaw-runtime/src/approval/mod.rs`
+- `crates/zeroclaw-security/src/security/ingress.rs`
+- `crates/zeroclaw-security/src/security/audit.rs`
+- `crates/zeroclaw-security/src/approval/mod.rs`
 - `crates/zeroclaw-runtime/src/cron/scheduler.rs`
 - `crates/zeroclaw-runtime/src/tools/send_message_to_peer.rs`
 - `crates/zeroclaw-runtime/src/tools/spawn_subagent.rs`

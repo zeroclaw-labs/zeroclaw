@@ -10,6 +10,8 @@ use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::policy::ToolOperation;
 use zeroclaw_config::schema::ClaudeCodeRunnerConfig;
 
+use crate::coding_cli::resolve_working_directory;
+
 const SAFE_ENV_VARS: &[&str] = &[
     "PATH", "HOME", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "USER", "SHELL", "TMPDIR",
 ];
@@ -134,55 +136,9 @@ impl Tool for ClaudeCodeRunnerTool {
             anyhow::Error::msg("Missing 'prompt' parameter")
         })?;
 
-        // Validate working directory
-        let work_dir = if let Some(wd) = args.get("working_directory").and_then(|v| v.as_str()) {
-            let wd_path = std::path::PathBuf::from(wd);
-            let wd_path = if wd_path.is_relative() {
-                self.security.workspace_dir.join(&wd_path)
-            } else {
-                wd_path
-            };
-            let workspace = &self.security.workspace_dir;
-            let canonical_wd = match wd_path.canonicalize() {
-                Ok(p) => p,
-                Err(_) => {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(format!(
-                            "working_directory '{}' does not exist or is not accessible",
-                            wd
-                        )),
-                    });
-                }
-            };
-            let canonical_ws = match workspace.canonicalize() {
-                Ok(p) => p,
-                Err(_) => {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(format!(
-                            "workspace directory '{}' does not exist or is not accessible",
-                            workspace.display()
-                        )),
-                    });
-                }
-            };
-            if !canonical_wd.starts_with(&canonical_ws) {
-                return Ok(ToolResult {
-                    success: false,
-                    output: ToolOutput::default(),
-                    error: Some(format!(
-                        "working_directory '{}' is outside the workspace '{}'",
-                        wd,
-                        workspace.display()
-                    )),
-                });
-            }
-            canonical_wd
-        } else {
-            self.security.workspace_dir.clone()
+        let work_dir = match resolve_working_directory(&self.security.workspace_dir, &args) {
+            Ok(dir) => dir,
+            Err(refusal) => return Ok(refusal),
         };
 
         let slack_channel = match args.get("slack_channel") {

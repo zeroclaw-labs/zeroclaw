@@ -466,6 +466,18 @@ fn windows_owner_sid_matches(owner: &[u8], current_user: &[u8]) -> bool {
     !owner.is_empty() && owner == current_user
 }
 
+/// The owner is acceptable when it equals the token user SID or, when the
+/// token owner SID could be read, the token owner SID. TOKEN_OWNER is the
+/// identity that owns objects this process creates; for elevated admins
+/// and LocalSystem it is BUILTIN\Administrators, i.e. "created by some
+/// elevated admin process" rather than strictly this process. That is
+/// still safe: an unprivileged process cannot stamp that owner.
+#[cfg(any(windows, test))]
+fn owner_is_acceptable(owner: &[u8], user: &[u8], token_owner: Option<&[u8]>) -> bool {
+    windows_owner_sid_matches(owner, user)
+        || token_owner.is_some_and(|to| windows_owner_sid_matches(owner, to))
+}
+
 #[cfg(any(windows, test))]
 fn windows_acl_ace_flags(is_directory: bool) -> u32 {
     if is_directory { 0x1 | 0x2 } else { 0 }
@@ -478,7 +490,7 @@ fn enforce_windows_private_acl(file: &fs::File, path: &Path, is_directory: bool)
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{
         ACE_FLAGS, ACL, ACL_REVISION, AddAccessAllowedAceEx, GetLengthSid, GetTokenInformation,
-        InitializeAcl, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        InitializeAcl, PSID, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -561,7 +573,38 @@ fn enforce_windows_private_acl(file: &fs::File, path: &Path, is_directory: bool)
             }
             let owner_sid =
                 unsafe { std::slice::from_raw_parts(owner_sid.cast::<u8>(), owner_sid_len) };
-            if !windows_owner_sid_matches(owner_sid, current_sid_bytes) {
+            // Ownership on objects this process creates comes from
+            // TOKEN_OWNER, not TOKEN_USER; see owner_is_acceptable. A token
+            // owner we cannot read simply does not widen acceptance.
+            let mut token_owner: Option<&[u8]> = None;
+            let mut owner_storage: Vec<u64>;
+            {
+                let mut tlen = 0u32;
+                let _ = unsafe { GetTokenInformation(token, TokenOwner, None, 0, &mut tlen) };
+                if tlen > 0 {
+                    owner_storage = vec![0u64; (tlen as usize).div_ceil(8)];
+                    if unsafe {
+                        GetTokenInformation(
+                            token,
+                            TokenOwner,
+                            Some(owner_storage.as_mut_ptr().cast()),
+                            tlen,
+                            &mut tlen,
+                        )
+                    }
+                    .is_ok()
+                    {
+                        let tok_owner = unsafe { &*owner_storage.as_ptr().cast::<TOKEN_OWNER>() };
+                        let olen = unsafe { GetLengthSid(tok_owner.Owner) } as usize;
+                        if olen > 0 {
+                            token_owner = Some(unsafe {
+                                std::slice::from_raw_parts(tok_owner.Owner.0.cast::<u8>(), olen)
+                            });
+                        }
+                    }
+                }
+            }
+            if !owner_is_acceptable(owner_sid, current_sid_bytes, token_owner) {
                 bail!(
                     "{} is not owned by the current Windows user; refusing ACL hardening",
                     path.display()
@@ -1524,7 +1567,7 @@ async fn supervise_desktop_child(
 /// a failed assignment is returned and the child cannot have spawned descendants.
 #[cfg(windows)]
 #[derive(Debug)]
-struct WindowsSpawnFailureGuard;
+pub(crate) struct WindowsSpawnFailureGuard;
 
 #[cfg(windows)]
 impl CommandWrapper for WindowsSpawnFailureGuard {
@@ -2643,14 +2686,16 @@ fn install_linux(config: &Config, init_system: InitSystem) -> Result<()> {
     }
 }
 
-fn install_linux_systemd(config: &Config) -> Result<()> {
-    let file = linux_service_file(config)?;
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent)?;
-    }
+/// Seconds the systemd and OpenRC services wait after asking the daemon to stop
+/// before they kill it. The daemon drains admitted agent turns on shutdown with
+/// no deadline of its own, so this budget is what bounds that drain; systemd's
+/// default (90s) ends a long turn before it can persist. Unrelated to
+/// `SERVICE_STOP_TIMEOUT`, which is how long the launchd wrapper waits for its
+/// child.
+const SHUTDOWN_DRAIN_BUDGET_SECS: u64 = 600;
 
-    let exe = std::env::current_exe().context("Failed to resolve current executable")?;
-    let unit = format!(
+fn linux_systemd_unit_contents(exe: &Path) -> String {
+    format!(
         "[Unit]\n\
          Description=ZeroClaw daemon\n\
          After=network.target\n\
@@ -2660,6 +2705,13 @@ fn install_linux_systemd(config: &Config) -> Result<()> {
          ExecStart={exe} daemon\n\
          Restart=always\n\
          RestartSec=3\n\
+         # On stop the daemon waits for in-flight agent turns to finish and\n\
+         # persist; give it time before systemd escalates to SIGKILL.\n\
+         TimeoutStopSec={stop_timeout}\n\
+         # Signal only the daemon: its tool subprocesses (MCP servers, shell\n\
+         # commands) must stay up for the turns it is still draining. Whatever\n\
+         # remains is killed with the unit when the daemon exits or times out.\n\
+         KillMode=mixed\n\
          # Ensure HOME is set so headless browsers can create profile/cache dirs.\n\
          Environment=HOME=%h\n\
          # Allow inheriting DISPLAY and XDG_RUNTIME_DIR from the user session\n\
@@ -2668,8 +2720,19 @@ fn install_linux_systemd(config: &Config) -> Result<()> {
          \n\
          [Install]\n\
          WantedBy=default.target\n",
-        exe = exe.display()
-    );
+        exe = exe.display(),
+        stop_timeout = SHUTDOWN_DRAIN_BUDGET_SECS,
+    )
+}
+
+fn install_linux_systemd(config: &Config) -> Result<()> {
+    let file = linux_service_file(config)?;
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let exe = std::env::current_exe().context("Failed to resolve current executable")?;
+    let unit = linux_systemd_unit_contents(&exe);
 
     fs::write(&file, unit)?;
     let _ = run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]));
@@ -3085,6 +3148,8 @@ command_args="--config-dir {config_dir} daemon"
 command_background="yes"
 command_user="zeroclaw:zeroclaw"
 pidfile="/run/${{RC_SVCNAME}}.pid"
+# On stop the daemon waits for in-flight agent turns to finish and persist.
+retry="TERM/{stop_timeout}/KILL/5"
 umask 027
 output_logger="{output_logger}"
 error_logger="{error_logger}"
@@ -3106,6 +3171,7 @@ start_pre() {{
         config_dir = config_dir.display().to_string(),
         output_logger = output_logger,
         error_logger = error_logger,
+        stop_timeout = SHUTDOWN_DRAIN_BUDGET_SECS,
     )
 }
 
@@ -4120,6 +4186,28 @@ mod bounded_service_log_tests {
         assert!(!windows_owner_sid_matches(b"", b""));
     }
 
+    #[test]
+    fn owner_acceptance_covers_user_token_owner_and_rejects_foreign() {
+        // plain-user path: owner equals the token user
+        assert!(owner_is_acceptable(b"S-1-5-21-7", b"S-1-5-21-7", None));
+        // elevated admin / LocalSystem: owner is the token owner, not the user
+        assert!(owner_is_acceptable(
+            b"S-1-5-32-544",
+            b"S-1-5-18",
+            Some(b"S-1-5-32-544")
+        ));
+        // foreign owner: neither identity matches
+        assert!(!owner_is_acceptable(
+            b"S-1-5-21-999",
+            b"S-1-5-21-7",
+            Some(b"S-1-5-32-544")
+        ));
+        // unreadable token owner must not widen acceptance
+        assert!(!owner_is_acceptable(b"S-1-5-32-544", b"S-1-5-18", None));
+        // empty owner never passes
+        assert!(!owner_is_acceptable(b"", b"", Some(b"")));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_signal_reaps_owned_child_and_preserves_status() {
@@ -4287,6 +4375,27 @@ mod linux_service_tests {
             SystemdUserLinger::Disabled {
                 user: "1000".to_string()
             }
+        );
+    }
+
+    #[test]
+    fn linux_systemd_unit_gives_the_shutdown_drain_time_before_sigkill() {
+        let unit = linux_systemd_unit_contents(Path::new("/usr/local/bin/zeroclaw"));
+        assert!(unit.contains("ExecStart=/usr/local/bin/zeroclaw daemon\n"));
+        assert!(unit.contains("Restart=always\n"));
+
+        let service_section = unit
+            .split("[Service]")
+            .nth(1)
+            .and_then(|rest| rest.split("[Install]").next())
+            .expect("unit has a [Service] section followed by [Install]");
+        assert!(
+            service_section.contains(&format!("\nTimeoutStopSec={SHUTDOWN_DRAIN_BUDGET_SECS}\n")),
+            "the stop timeout must sit in [Service]: {unit}"
+        );
+        assert!(
+            service_section.contains("\nKillMode=mixed\n"),
+            "tool subprocesses must outlive the stop signal while turns drain: {unit}"
         );
     }
 
@@ -4501,6 +4610,12 @@ mod service_helper_tests {
         assert!(!script.contains("env ZEROCLAW_CONFIG_DIR"));
         assert!(!script.contains("env ZEROCLAW_WORKSPACE"));
         assert!(script.contains("command_background=\"yes\""));
+        assert!(
+            script.contains(&format!(
+                "retry=\"TERM/{SHUTDOWN_DRAIN_BUDGET_SECS}/KILL/5\""
+            )),
+            "OpenRC must wait for the shutdown drain before escalating to KILL"
+        );
         assert!(script.contains("command_user=\"zeroclaw:zeroclaw\""));
         assert!(script.contains("pidfile=\"/run/${RC_SVCNAME}.pid\""));
         assert!(script.contains("umask 027"));
