@@ -70,6 +70,9 @@ export type MemoryBackendDisplay =
       label: string;
     };
 
+// `lucid` was removed, but the daemon still reports an install-wide `lucid`
+// (set after load, by an environment override or `config set`) by name, since
+// the factory refuses it rather than falling back to Markdown.
 const MEMORY_BACKEND_KINDS = new Set([
   'sqlite',
   'postgres',
@@ -82,7 +85,7 @@ const MEMORY_BACKEND_KINDS = new Set([
 // Backends that are selectable per agent but leave the install-wide
 // `[memory].backend` in place. `sqlite` is omitted: it is also the default,
 // so an explicit sqlite selector cannot be told apart from an unset one.
-const INERT_MEMORY_BACKEND_KINDS = new Set(['postgres', 'qdrant', 'lucid']);
+const INERT_MEMORY_BACKEND_KINDS = new Set(['postgres', 'qdrant']);
 
 /** The backend kind of a dotted `[memory].backend` reference, or null when
  * the reference is empty (the lookup failed). Mirrors the daemon, which
