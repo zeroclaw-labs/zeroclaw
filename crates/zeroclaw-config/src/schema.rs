@@ -9516,7 +9516,8 @@ pub struct HttpRequestConfig {
 pub struct ScopedHttpCredential {
     pub origin: String,
     #[serde(default)]
-    pub http_allowed: bool,
+    #[serde(alias = "http_allowed")]
+    pub http_use_allowed: bool,
     pub auth: ScopedHttpAuth,
 }
 
