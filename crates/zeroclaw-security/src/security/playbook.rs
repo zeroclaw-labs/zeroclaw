@@ -100,7 +100,7 @@ pub fn load_playbooks(dir: &Path) -> Vec<Playbook> {
                                 )
                                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                                 .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                                &format!("Failed to parse playbook {}", path.display().to_string())
+                                &format!("Failed to parse playbook {}", path.display())
                             );
                         }
                     },
@@ -113,7 +113,7 @@ pub fn load_playbooks(dir: &Path) -> Vec<Playbook> {
                             )
                             .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                             .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                            &format!("Failed to read playbook {}", path.display().to_string())
+                            &format!("Failed to read playbook {}", path.display())
                         );
                     }
                 }
