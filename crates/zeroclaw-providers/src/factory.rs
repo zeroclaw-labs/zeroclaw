@@ -1764,13 +1764,15 @@ impl FamilyProviderFactory for CopilotModelProviderConfig {
         alias: &str,
         key: Option<&str>,
         _api_url: Option<&str>,
-        _opts: &ModelProviderRuntimeOptions,
+        opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
-        Ok(Box::new(
-            crate::copilot::CopilotModelProvider::builder(alias)
-                .github_token(key)
-                .build(),
-        ))
+        let mut b = crate::copilot::CopilotModelProvider::builder(alias)
+            .github_token(key)
+            .max_tokens(opts.provider_max_tokens);
+        if let Some(t) = opts.provider_timeout_secs {
+            b = b.timeout_secs(t);
+        }
+        Ok(Box::new(b.build()))
     }
 
     fn fallback_auth_ready(&self, _key: Option<&str>, _opts: &ModelProviderRuntimeOptions) -> bool {
@@ -3057,6 +3059,26 @@ mod tests {
         .expect("persisted openai dispatch should build");
         assert_eq!(provider.default_wire_api(), "responses");
         assert!(provider.capabilities().native_tool_calling);
+    }
+
+    #[tokio::test]
+    async fn copilot_factory_honors_runtime_options() {
+        let config = CopilotModelProviderConfig::default();
+        for (max_tokens, timeout_secs, expected_max_tokens, expect_timeout) in
+            [(512, 1, Some(512), true), (0, 0, None, false)]
+        {
+            let opts = ModelProviderRuntimeOptions {
+                provider_max_tokens: Some(max_tokens),
+                provider_timeout_secs: Some(timeout_secs),
+                ..Default::default()
+            };
+            crate::copilot::tests::assert_chat_options(
+                || config.create_provider("test", None, None, &opts).unwrap(),
+                expected_max_tokens,
+                expect_timeout,
+            )
+            .await;
+        }
     }
 
     #[tokio::test]
