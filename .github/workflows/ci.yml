@@ -513,7 +513,7 @@ jobs:
         # release optimization and thin LTO before the short smoke.
         shell: bash
         run: >-
-          cargo build --profile dev --locked -p zeroclaw-runtime
+          cargo build --profile dev --locked -p zeroclaw-service
           --example windows_service_smoke_fixture
           --target x86_64-pc-windows-msvc
       - name: Exercise installed Windows service lifecycle
@@ -1966,7 +1966,7 @@ jobs:
           curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
           tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run Landlock tests
-        run: cargo nextest run --locked -p zeroclaw-runtime --features sandbox-landlock -- landlock
+        run: cargo nextest run --locked -p zeroclaw-security --features sandbox-landlock -- landlock
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"

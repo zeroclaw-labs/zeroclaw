@@ -17,7 +17,7 @@ zeroclaw service uninstall   # remove it
 
 </div>
 
-The platform-specific backends are implemented in `crates/zeroclaw-runtime/src/service/`. You don't have to think about them, but knowing what they produce helps when debugging.
+The platform-specific backends are implemented in `crates/zeroclaw-service/src/`. You don't have to think about them, but knowing what they produce helps when debugging.
 
 ## Linux: systemd
 
