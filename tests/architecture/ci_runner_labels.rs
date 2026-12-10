@@ -58,7 +58,7 @@ const HOUSEKEEPING_JOBS: [&str; 19] = [
     "windows-tests.yml/windows-test-scope",
 ];
 
-/// Jobs that stay on GitHub-hosted `ubuntu-latest` because they depend on the
+/// Jobs that stay on a pinned GitHub-hosted Ubuntu image because they depend on the
 /// hosted image itself. `test-landlock` exercises the Landlock LSM, which the
 /// GitHub kernel enables; a different runner class could silently skip that
 /// security coverage. Adding a job here requires a reason of that kind, not
@@ -309,9 +309,17 @@ fn hosted_linux_stays_an_explicit_allowlist() {
 
     let hosted: BTreeSet<String> = blocks
         .iter()
-        .filter(|(_, block)| block.contains("    runs-on: ubuntu-latest\n"))
+        .filter(|(_, block)| {
+            block
+                .lines()
+                .any(|line| line.starts_with("    runs-on: ubuntu-"))
+        })
         .map(|(name, _)| name.clone())
         .collect();
+    assert!(
+        blocks["ci.yml/test-landlock"].contains("    runs-on: ubuntu-24.04\n"),
+        "Landlock requires the reviewed Ubuntu 24.04 kernel/package image"
+    );
     let declared: BTreeSet<String> = HOSTED_LINUX_JOBS
         .into_iter()
         .map(|name| format!("ci.yml/{name}"))
@@ -319,7 +327,7 @@ fn hosted_linux_stays_an_explicit_allowlist() {
 
     assert_eq!(
         hosted, declared,
-        "a Linux job may use GitHub-hosted ubuntu-latest only when it depends \
+        "a Linux job may use GitHub-hosted Ubuntu only when it depends \
          on the hosted image itself (see HOSTED_LINUX_JOBS): every job here is \
          one these workflows cannot run during a hosted-runner outage"
     );
