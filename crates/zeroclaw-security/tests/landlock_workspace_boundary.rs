@@ -9,8 +9,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use zeroclaw_runtime::security::landlock::LandlockSandbox;
-use zeroclaw_runtime::security::traits::Sandbox;
+use zeroclaw_security::security::landlock::LandlockSandbox;
+use zeroclaw_security::security::traits::Sandbox;
 
 /// Query the Landlock ABI version via the documented kernel API:
 /// `landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)`.
