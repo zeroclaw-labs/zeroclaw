@@ -24613,6 +24613,7 @@ pub(crate) mod connection_test_support {
         pub(crate) superseded_budget: bool,
         pub(crate) queued_budget_limit: Option<u64>,
         pub(crate) applied_budget: Option<crate::rpc::types::GoalStatusWire>,
+        pub(crate) reload_pause: Option<bool>,
         initial_control: crate::rpc::types::GoalQueuedControlWire,
     }
 
@@ -24626,6 +24627,7 @@ pub(crate) mod connection_test_support {
                 superseded_budget: false,
                 queued_budget_limit: None,
                 applied_budget: None,
+                reload_pause: None,
                 initial_control: case
                     .queued()
                     .unwrap_or(crate::rpc::types::GoalQueuedControlWire::Resume),
@@ -24645,7 +24647,9 @@ pub(crate) mod connection_test_support {
             session_id: &str,
         ) -> Option<crate::rpc::types::GoalStatusWire> {
             use crate::rpc::types::GoalResponseWire as GoalResponse;
-            use crate::rpc::types::{SessionGoalUpdate, SessionUpdateEvent};
+            use crate::rpc::types::{
+                GoalPauseReasonWire, SessionGoalUpdate, SessionUpdateEvent, TurnCompletionOutcome,
+            };
 
             assert!(frame["error"].is_null(), "{frame}");
             match frame["method"].as_str() {
@@ -24656,14 +24660,25 @@ pub(crate) mod connection_test_support {
                     );
                     let event: SessionUpdateEvent =
                         serde_json::from_value(frame["params"].clone()).unwrap();
-                    if let SessionUpdateEvent::AgentMessageChunk {
-                        session_id: actual,
-                        text,
-                        ..
-                    } = event
-                    {
-                        assert_eq!(actual, session_id);
-                        self.text.push_str(&text);
+                    match event {
+                        SessionUpdateEvent::AgentMessageChunk {
+                            session_id: actual,
+                            text,
+                            ..
+                        } => {
+                            assert_eq!(actual, session_id);
+                            self.text.push_str(&text);
+                        }
+                        SessionUpdateEvent::TurnComplete { outcome, .. }
+                            if self.reload_pause.is_some() =>
+                        {
+                            assert_ne!(
+                                outcome,
+                                TurnCompletionOutcome::Failed,
+                                "a clean reload must not emit a failed parent turn: {frame}"
+                            );
+                        }
+                        _ => {}
                     }
                     None
                 }
@@ -24679,6 +24694,23 @@ pub(crate) mod connection_test_support {
                             assert_eq!(actual, session_id);
                             assert!(self.announced);
                             self.candidates.push(candidate);
+                            None
+                        }
+                        SessionGoalUpdate::PausedForBlocker {
+                            session_id: actual,
+                            reason: Some(GoalPauseReasonWire::DaemonRestart),
+                        } => {
+                            assert_eq!(actual, session_id);
+                            assert_eq!(
+                                self.reload_pause.replace(true),
+                                Some(false),
+                                "a settled restart must publish exactly one expected pause"
+                            );
+                            assert_eq!(
+                                self.candidates,
+                                ["ordinary answer"],
+                                "the settled parent candidate must precede the reload pause"
+                            );
                             None
                         }
                         SessionGoalUpdate::Lifecycle {

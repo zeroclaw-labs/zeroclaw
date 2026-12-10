@@ -1861,6 +1861,7 @@ goal-mode-pause-pending = ⏳ Goal pause accepted; waiting for the active operat
 goal-mode-tool-batch-interrupted = ⏸️ Goal execution was interrupted before the next tool batch started.
 goal-mode-paused-blocked = ⏸️ Goal paused: resolution is required before it can continue.
 goal-mode-paused-blocked-detail = ⏸️ Goal paused. Needed to continue: { $detail }
+goal-mode-paused-reload = ⏸️ Goal paused for daemon reload or restart. Run /goal resume to continue.
 goal-mode-paused-context-window = ⏸️ Goal paused: shorten the context or choose a model with a larger window, then run /goal resume.
 goal-mode-paused-tool-approval = ⏸️ Goal paused: review the approval outcome before running /goal resume.
 goal-mode-paused-tool-repetition = ⏸️ Goal paused: a tool kept returning the same result. Review the loop before running /goal resume.

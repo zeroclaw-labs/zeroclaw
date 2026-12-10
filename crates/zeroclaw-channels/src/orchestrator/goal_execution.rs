@@ -36,6 +36,7 @@ use zeroclaw_goal::{
     GoalSessionBinding, GoalSessionDriver, GoalSessionExecutionLease, GoalSessionKey,
     GoalSessionLease, GoalSupervisorRetired, GoalSurface, GoalTurnBoundary,
     GoalVerifierAttribution, GoalVerifierResult, GoalVerifierTurn,
+    accounting::GoalOperationFenced,
     checkpoint::GoalParentTurnCheckpoint,
     control::{GoalControlClass, classify_goal_control, goal_parent_turn_input},
 };
@@ -919,7 +920,7 @@ fn matrix_goal_core_error_text(
     message: &ChannelMessage,
     error: &anyhow::Error,
 ) -> Option<String> {
-    if zeroclaw_goal::accounting::GoalOperationFenced::is_unstarted_tool_batch_refusal(error) {
+    if GoalOperationFenced::is_unstarted_tool_batch_refusal(error) {
         let notice =
             zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-tool-batch-interrupted");
         return Some(matrix_goal_safe_outbound_text(context, message, &notice));
@@ -2128,13 +2129,17 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                 }
                 match error {
                     AttemptFailure::Core(error) => {
-                        publish_matrix_goal_core_error(
-                            self.context.as_ref(),
-                            channel.as_ref(),
-                            &self.message,
-                            &error,
-                        )
-                        .await;
+                        // The controller resolves model admission against the
+                        // durable lifecycle and accounting before publication.
+                        if !GoalOperationFenced::defer_model_admission_error(&error) {
+                            publish_matrix_goal_core_error(
+                                self.context.as_ref(),
+                                channel.as_ref(),
+                                &self.message,
+                                &error,
+                            )
+                            .await;
+                        }
                         return Err(error);
                     }
                     AttemptFailure::TimedOut(error) => {
@@ -2311,6 +2316,7 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                 )
                 .await;
         if let Err(error) = &result
+            && !GoalOperationFenced::defer_model_admission_error(error)
             && let Some(channel) =
                 find_channel_for_message(&self.context.channels_by_name, &self.message)
         {
@@ -2368,6 +2374,7 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
         let key = match &notice {
             GoalExecutionNotice::Completed => "goal-mode-completed",
             GoalExecutionNotice::PausedForBlocker { .. } => "goal-mode-paused-blocked",
+            GoalExecutionNotice::PausedForReload => "goal-mode-paused-reload",
             GoalExecutionNotice::PausedForLocalStop(kind) => match kind {
                 zeroclaw_goal::control::GoalLocalStopKind::ContextWindow => {
                     "goal-mode-paused-context-window"
@@ -5666,6 +5673,33 @@ mod tests {
             history_has_trim_breadcrumb: false,
         };
         (tmp, lease)
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_reload_pause_is_a_normal_notice() {
+        let channel = Arc::new(MatrixGoalErrorRecordingChannel::default());
+        let (_tmp, mut lease) = matrix_original_error_lease(channel.clone()).await;
+        lease
+            .publish_goal_notice(GoalExecutionNotice::PausedForReload)
+            .await
+            .unwrap();
+        assert_eq!(
+            channel.messages.lock().await.as_slice(),
+            ["⏸️ Goal paused for daemon reload or restart. Run /goal resume to continue."]
+        );
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_can_render_a_model_admission_error_after_classification() {
+        let channel = Arc::new(MatrixGoalErrorRecordingChannel::default());
+        let (_tmp, mut lease) = matrix_original_error_lease(channel.clone()).await;
+        let error = anyhow::Error::new(GoalOperationFenced::ADMISSION_FENCE_LOST);
+        assert!(GoalOperationFenced::defer_model_admission_error(&error));
+        lease.publish_goal_core_error(&error).await.unwrap();
+        assert_eq!(
+            channel.messages.lock().await.as_slice(),
+            ["⚠️ Error: Goal operation admission lost its execution fence"]
+        );
     }
 
     #[tokio::test]

@@ -870,6 +870,8 @@ pub enum GoalExecutionNotice {
         detail: Option<String>,
     },
     PausedForLocalStop(GoalLocalStopKind),
+    /// The retiring daemon fenced this epoch and the admitted work settled.
+    PausedForReload,
     Failed(GoalFailureReason),
 }
 
@@ -882,6 +884,7 @@ impl fmt::Debug for GoalExecutionNotice {
                 .debug_tuple("PausedForLocalStop")
                 .field(kind)
                 .finish(),
+            Self::PausedForReload => formatter.write_str("PausedForReload"),
             Self::Failed(reason) => formatter.debug_tuple("Failed").field(reason).finish(),
         }
     }
@@ -923,6 +926,9 @@ pub trait GoalSessionExecutionLease: Send {
     /// the host boundary under its ordinary suppression and egress policy.
     /// This requires the attempt, not successful delivery; a publication failure
     /// must not replace the original operation error.
+    /// The exception is a pure model-admission refusal identified by
+    /// `GoalOperationFenced::defer_model_admission_error`: the executor
+    /// decides whether to deliver an interruption or a native error.
     async fn run_parent_turn(
         &mut self,
         operation: &GoalOperationScope,
@@ -932,6 +938,7 @@ pub trait GoalSessionExecutionLease: Send {
     /// Every returned ordinary operation error, including preparation failures,
     /// has the same one-attempt native publication obligation and ordinary
     /// suppression/egress policy as `run_parent_turn`, not guaranteed delivery.
+    /// The same model-admission deferral applies.
     async fn run_verifier(
         &mut self,
         operation: &GoalOperationScope,
@@ -964,6 +971,12 @@ pub trait GoalSessionExecutionLease: Send {
     /// return its result where the transport reports delivery failures.
     async fn publish_goal_core_error(&mut self, _error: &anyhow::Error) -> Result<()> {
         bail!("Goal session driver cannot publish an original execution error")
+    }
+    /// Close presentation of a turn whose next model call was cleanly fenced.
+    /// This is not a failure or lifecycle transition. Hosts without a pending
+    /// stream completion have nothing further to deliver here.
+    async fn publish_model_admission_interrupted(&mut self) -> Result<()> {
+        Ok(())
     }
     async fn publish_goal_notice(&mut self, notice: GoalExecutionNotice) -> Result<()>;
 }

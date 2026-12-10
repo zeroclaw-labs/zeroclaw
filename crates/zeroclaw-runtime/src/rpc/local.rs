@@ -3547,6 +3547,7 @@ mod tests {
                 .await
                 .expect("resume must respond before starting Goal work");
         let mut events = GoalParentPauseEvents::new(case);
+        events.reload_pause = restart.then_some(false);
         assert_eq!(
             resumed.resume_wait,
             case.queued()
@@ -4707,6 +4708,7 @@ mod tests {
                     let GoalResponse::Status(status) = result.response else {
                         panic!("drained restart must have native paused status");
                     };
+                    assert_eq!(events.reload_pause, Some(true));
                     assert_eq!(events.candidates, ["ordinary answer"]);
                     break status;
                 }

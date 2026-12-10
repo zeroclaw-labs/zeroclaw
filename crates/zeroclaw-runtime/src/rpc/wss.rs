@@ -3801,6 +3801,7 @@ mod accept_error_tests {
         assert!(frame["error"].is_null(), "{frame}");
         let resumed: SessionGoalResult = serde_json::from_value(frame["result"].clone()).unwrap();
         let mut events = GoalParentPauseEvents::new(case);
+        events.reload_pause = restart.then_some(false);
         assert_eq!(
             resumed.resume_wait,
             case.queued()
@@ -4992,6 +4993,7 @@ mod accept_error_tests {
                     let GoalResponse::Status(status) = result.response else {
                         panic!("drained restart must have native paused status");
                     };
+                    assert_eq!(events.reload_pause, Some(true));
                     assert_eq!(events.candidates, ["ordinary answer"]);
                     break status;
                 }

@@ -224,6 +224,13 @@ impl Lease {
                     .fetch_add(1, Ordering::SeqCst);
             }
         }
+        // Exercise the native reload path with the pure refusal. The other
+        // scenarios retain their contextualized host-error coverage.
+        if self.control == Control::Restart
+            && GoalOperationFenced::defer_model_admission_error(&error)
+        {
+            return Err(error);
+        }
         self.observation
             .events
             .lock()
@@ -340,6 +347,15 @@ impl GoalSessionExecutionLease for Lease {
             .lock()
             .unwrap()
             .push(format!("notice:{notice:?}"));
+        Ok(())
+    }
+
+    async fn publish_model_admission_interrupted(&mut self) -> anyhow::Result<()> {
+        self.observation
+            .events
+            .lock()
+            .unwrap()
+            .push("model_admission_interrupted".into());
         Ok(())
     }
 }
@@ -674,19 +690,28 @@ async fn run_case_with_paired_tool(
             _ => GoalAccountingState::Complete,
         }
     );
+    let clean_reload = control == Control::Restart && refusal == Refusal::Fenced;
     assert_eq!(
         events
             .iter()
             .filter(|e| e.starts_with("host_error:"))
             .count(),
-        1
+        usize::from(!clean_reload)
     );
     if !failed {
-        assert_eq!(
-            events.len(),
-            1,
-            "no duplicate core error or failure notice: {events:?}"
-        );
+        if clean_reload {
+            assert_eq!(
+                events,
+                ["model_admission_interrupted", "notice:PausedForReload"],
+                "reload should report the pause once, without a core error"
+            );
+        } else {
+            assert_eq!(
+                events.len(),
+                1,
+                "no duplicate core error or failure notice: {events:?}"
+            );
+        }
         assert_eq!(task.execution_epoch, original.execution_epoch + 1);
         assert_eq!(
             store

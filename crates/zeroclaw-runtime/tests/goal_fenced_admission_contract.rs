@@ -31,7 +31,8 @@ use zeroclaw_goal::{
     GoalSessionExecutionLease, GoalSessionKey, GoalSessionLease, GoalTaskRegistry,
     GoalTransitionResult, GoalVerifierResult, GoalVerifierTurn,
     accounting::{
-        GOAL_OPERATION_ACCOUNTING, GoalOperationRequest, GoalOperationSettlement, GoalUsageEvent,
+        GOAL_OPERATION_ACCOUNTING, GoalOperationFenced, GoalOperationRequest,
+        GoalOperationSettlement, GoalUsageEvent,
     },
     control::GoalParentTurnInput,
 };
@@ -51,6 +52,7 @@ use goal_transition_fault::{FenceAdmissionObservation, FinishFaultRegistry};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Window {
     Parent,
+    ForegroundChild,
     Verifier,
 }
 
@@ -80,6 +82,7 @@ struct FenceDriver {
     key: GoalSessionKey,
     gate: Arc<FenceGate>,
     window: Window,
+    fence_at_dispatch: bool,
     plain_error: bool,
     uncertainty: Uncertainty,
     store: Arc<SqliteTaskStore>,
@@ -90,6 +93,7 @@ struct FenceLease {
     key: GoalSessionKey,
     gate: Arc<FenceGate>,
     window: Window,
+    fence_at_dispatch: bool,
     plain_error: bool,
     uncertainty: Uncertainty,
     store: Arc<SqliteTaskStore>,
@@ -119,6 +123,7 @@ impl GoalSessionDriver for FenceDriver {
             key: self.key.clone(),
             gate: self.gate.clone(),
             window: self.window,
+            fence_at_dispatch: self.fence_at_dispatch,
             plain_error: self.plain_error,
             uncertainty: self.uncertainty,
             store: self.store.clone(),
@@ -153,6 +158,11 @@ impl FenceLease {
     }
 
     async fn fenced_admission(&self, scope: &GoalOperationScope) -> anyhow::Result<()> {
+        let accountant = GOAL_OPERATION_ACCOUNTING.with(Clone::clone).unwrap();
+        let request = GoalOperationRequest::new("fixture.route", "fixture-model");
+        if self.fence_at_dispatch {
+            accountant.admit(request.clone()).await?;
+        }
         // Inject uncertainty only in the named negative controls. Already-known
         // usage and real tool pairing remain unchanged in every scenario.
         if self.uncertainty != Uncertainty::None {
@@ -188,18 +198,35 @@ impl FenceLease {
         self.gate.released.notified().await;
         let error = if self.plain_error {
             anyhow::Error::msg("fixture plain parent failure after pause")
+        } else if self.fence_at_dispatch {
+            // This is the refused pre-send dispatch found with a real reload.
+            // Admission made a durable slot, but no provider request ran.
+            let Err(error) = accountant.begin_dispatch().await else {
+                panic!("reload must win before the provider dispatch");
+            };
+            assert_eq!(
+                error.downcast_ref::<GoalOperationFenced>(),
+                Some(&GoalOperationFenced::ADMISSION_FENCE_LOST)
+            );
+            accountant.release_unstarted().await?;
+            error
         } else {
-            GOAL_OPERATION_ACCOUNTING
-                .with(Clone::clone)
-                .unwrap()
-                .admit(GoalOperationRequest::new("fixture.route", "fixture-model"))
+            accountant
+                .admit(request)
                 .await
                 .expect_err("the exact epoch was fenced before admission")
         };
-        self.events
-            .lock()
-            .unwrap()
-            .push(format!("host_error:{error}"));
+        let error = if self.window == Window::ForegroundChild {
+            error.context(zeroclaw_api::tool::GoalChildOperationError)
+        } else {
+            error
+        };
+        if !GoalOperationFenced::defer_model_admission_error(&error) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("host_error:{error}"));
+        }
         Err(error)
     }
 }
@@ -225,9 +252,21 @@ impl GoalSessionExecutionLease for FenceLease {
         let batch = zeroclaw_goal::tool_pairing::admit_goal_tool_batch(1)
             .await?
             .unwrap();
-        batch.settle()?;
-        if self.window == Window::Parent && turn.kind != GoalParentTurnKind::Resume {
-            self.fenced_admission(scope).await?;
+        if self.window == Window::ForegroundChild {
+            let _permit = zeroclaw_goal::child_fence::admit_goal_child()
+                .await?
+                .expect("foreground child participates in the Goal fence");
+            let result = zeroclaw_goal::child_fence::scope_goal_child(Box::pin(
+                self.fenced_admission(scope),
+            ))
+            .await;
+            batch.settle()?;
+            result?;
+        } else {
+            batch.settle()?;
+            if self.window == Window::Parent && turn.kind != GoalParentTurnKind::Resume {
+                self.fenced_admission(scope).await?;
+            }
         }
         GoalParentTurnResult::from_completed_agent_turn(
             "bounded candidate".into(),
@@ -241,7 +280,7 @@ impl GoalSessionExecutionLease for FenceLease {
         _: GoalVerifierTurn,
     ) -> anyhow::Result<GoalVerifierResult> {
         self.settled_operation().await?;
-        if self.window == Window::Parent {
+        if self.window != Window::Verifier {
             assert_eq!(self.gate.reached.load(Ordering::SeqCst), 1);
             return Ok(GoalVerifierResult {
                 response: r#"{"decision":"complete","reason":"done","blockers":[]}"#.into(),
@@ -261,6 +300,14 @@ impl GoalSessionExecutionLease for FenceLease {
             .lock()
             .unwrap()
             .push(format!("core_error:{error:#}"));
+        Ok(())
+    }
+
+    async fn publish_model_admission_interrupted(&mut self) -> anyhow::Result<()> {
+        self.events
+            .lock()
+            .unwrap()
+            .push("model_admission_interrupted".into());
         Ok(())
     }
 
@@ -371,10 +418,13 @@ async fn run_case(
         reached: AtomicUsize::new(0),
     });
     let events = Arc::new(Mutex::new(vec![]));
+    let fence_at_dispatch =
+        control == Control::Restart && uncertainty == Uncertainty::None && !plain_error;
     let driver = Arc::new(FenceDriver {
         key: key.clone(),
         gate: gate.clone(),
         window,
+        fence_at_dispatch,
         plain_error,
         uncertainty,
         store: store.clone(),
@@ -470,6 +520,10 @@ async fn run_case(
             )
             .await
             .unwrap();
+            assert!(
+                events.lock().unwrap().is_empty(),
+                "a committed reload fence is not yet a settled pause"
+            );
             gate.released.notify_one();
             timeout(Duration::from_secs(5), task)
                 .await
@@ -489,7 +543,7 @@ async fn run_case(
     assert_eq!(registry.fault_counts(), (0, 0, 0));
     assert_eq!(
         observation.operation_admissions.load(Ordering::SeqCst),
-        if window == Window::Verifier { 2 } else { 1 }
+        1 + usize::from(window == Window::Verifier) + usize::from(fence_at_dispatch)
     );
     assert_eq!(observation.tool_admissions.load(Ordering::SeqCst), 1);
     assert_eq!(observation.tool_settlements.load(Ordering::SeqCst), 1);
@@ -552,20 +606,33 @@ async fn run_case(
             Uncertainty::Missing => GoalAccountingState::Missing,
         }
     );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event.starts_with("host_error:"))
-            .count(),
-        1
-    );
     if expected_status != TaskStatus::Failed {
-        assert_eq!(events.len(), 1);
         if plain_error {
             assert_eq!(
                 events,
                 ["host_error:fixture plain parent failure after pause"]
             );
+        } else if control == Control::Restart {
+            assert_eq!(
+                events,
+                ["model_admission_interrupted", "notice:PausedForReload"]
+            );
+            let status = supervisor
+                .submit(
+                    &source.snapshot().settings(),
+                    ingress.clone(),
+                    driver.clone(),
+                    GoalCommand::Status,
+                )
+                .await
+                .unwrap();
+            let GoalResponse::Status(status) = status.response() else {
+                panic!("a clean reload must leave an inspectable Goal");
+            };
+            assert_eq!(status.task_id, original.id);
+            assert!(status.resumable);
+        } else {
+            assert_eq!(events, ["model_admission_interrupted"]);
         }
         assert_eq!(terminal_verifier_diagnostics, 0);
         assert_eq!(verifier_operation_diagnostics, 0);
@@ -584,7 +651,7 @@ async fn run_case(
             }
         }
     } else {
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 2, "{events:?}");
         let (core_error, terminal_reason) = match uncertainty {
             Uncertainty::None => {
                 unreachable!("a settled operation cannot replace the committed pause")
@@ -606,7 +673,7 @@ async fn run_case(
                 "accounting_missing_or_invalid",
             ),
         };
-        assert_eq!(events[1], core_error);
+        assert_eq!(events[0], core_error);
         assert_eq!(
             store
                 .terminal_reason_for_session_goal(&task.id, &key.durable_id())
@@ -615,13 +682,8 @@ async fn run_case(
                 .as_deref(),
             Some(terminal_reason)
         );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.starts_with("notice:"))
-                .count(),
-            1
-        );
+        assert!(events[1].starts_with("notice:"), "{events:?}");
+        assert_ne!(events[1], "notice:PausedForReload");
     }
     if control == Control::PauseAndResume {
         let mut resumed = supervisor
@@ -743,6 +805,54 @@ fence_case!(
     Restart,
     false,
     None
+);
+fence_case!(
+    fenced_admission_matrix_restart_with_foreground_child,
+    matrix_key,
+    ForegroundChild,
+    Restart,
+    false,
+    None
+);
+fence_case!(
+    fenced_admission_zerocode_restart_with_foreground_child,
+    zerocode_key,
+    ForegroundChild,
+    Restart,
+    false,
+    None
+);
+fence_case!(
+    fenced_admission_matrix_verifier_restart,
+    matrix_key,
+    Verifier,
+    Restart,
+    false,
+    None
+);
+fence_case!(
+    fenced_admission_zerocode_verifier_restart,
+    zerocode_key,
+    Verifier,
+    Restart,
+    false,
+    None
+);
+fence_case!(
+    fenced_admission_matrix_restart_with_unsettled_usage,
+    matrix_key,
+    Parent,
+    Restart,
+    false,
+    Pending
+);
+fence_case!(
+    fenced_admission_zerocode_verifier_restart_with_missing_usage,
+    zerocode_key,
+    Verifier,
+    Restart,
+    false,
+    Missing
 );
 fence_case!(
     fenced_admission_matrix_external_cancel,

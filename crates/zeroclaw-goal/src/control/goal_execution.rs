@@ -24,6 +24,7 @@ use zeroclaw_commands::goal::GoalCommand;
 use crate::{
     accounting::{
         GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure, GoalOperationAccountingFactory,
+        GoalOperationFenced,
     },
     checkpoint::{GoalCheckpointClosed, GoalDeferredControlTicket, GoalParentTurnCheckpoint},
     task::{
@@ -3627,6 +3628,24 @@ impl GoalExecutionEngine {
                 }
             }
         }
+        if matches!(&result, Ok(GoalExecutionOutcome::Fenced)) {
+            // Use the retiring worker's own native lease before listeners and
+            // connections close. Other committed fences (including operator
+            // pause, policy revocation and session replacement) never announce
+            // a reload. A delivery failure cannot change the durable outcome.
+            let delivery = async {
+                if self.is_settled_reload_pause(&scope).await? {
+                    lease
+                        .publish_goal_notice(GoalExecutionNotice::PausedForReload)
+                        .await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = delivery {
+                log_failure_notice_delivery_error(self, &scope, &error);
+            }
+        }
         if result.is_err()
             && let Some(failure_publication) = failure_publication
             && let Err(error) = publish_failure_notice_with_lease(
@@ -3640,6 +3659,40 @@ impl GoalExecutionEngine {
             log_failure_notice_delivery_error(self, &scope, &error);
         }
         result
+    }
+
+    async fn is_settled_reload_pause(&self, scope: &GoalExecutionScope) -> Result<bool> {
+        let is_exact_pause = |task: &TaskRecord| {
+            task.id == scope.task_id()
+                && task.status == TaskStatus::Paused
+                && scope.execution_epoch().checked_add(1) == Some(task.execution_epoch)
+        };
+        if !self
+            .registry
+            .current_goal_for_session(scope.session_id())
+            .await?
+            .as_ref()
+            .is_some_and(is_exact_pause)
+        {
+            return Ok(false);
+        }
+        let goal = self
+            .registry
+            .get_goal_task(scope.task_id())
+            .await?
+            .context("Goal extension disappeared while checking a reload pause")?;
+        Ok(goal.pause_reason == Some(GoalPauseReason::DaemonRestart)
+            && goal.accounting_state == GoalAccountingState::Complete
+            && goal.pending_call_id.is_none()
+            && goal.pending_call_epoch.is_none()
+            && goal.pending_tool_batch_id.is_none()
+            && goal.pending_tool_epoch.is_none()
+            && self
+                .registry
+                .current_goal_for_session(scope.session_id())
+                .await?
+                .as_ref()
+                .is_some_and(is_exact_pause))
     }
 
     async fn current_objective(&self, scope: &GoalExecutionScope) -> Result<Option<(i64, String)>> {
@@ -3876,10 +3929,11 @@ impl GoalExecutionEngine {
                     // A refused successor admission follows the committed
                     // lifecycle fence only after prior usage settled cleanly.
                     if let Some(outcome) = self
-                        .fenced_operation_outcome(
+                        .resolve_operation_fence(
                             &parent_error,
                             scope,
                             accountant.as_ref(),
+                            lease,
                             &mut error_report,
                         )
                         .await?
@@ -3969,6 +4023,13 @@ impl GoalExecutionEngine {
                     return Err(error);
                 }
                 (Err(parent_error), Err(pairing_error)) => {
+                    if GoalOperationFenced::defer_model_admission_error(&parent_error) {
+                        // The adapter did not present the provisional fence.
+                        // Pairing/persistence is the real error in this branch.
+                        if let Err(delivery) = lease.publish_goal_core_error(&pairing_error).await {
+                            log_failure_notice_delivery_error(self, scope, &delivery);
+                        }
+                    }
                     if pairing_error.is::<GoalCheckpointPersistence>() {
                         let transition = self.fail(scope, "candidate_persistence_failed").await;
                         let error = match transition {
@@ -3987,6 +4048,7 @@ impl GoalExecutionEngine {
                         ),
                     };
                     if error_report.is_some()
+                        && !GoalOperationFenced::defer_model_admission_error(&parent_error)
                         && pairing_error
                             .downcast_ref::<crate::tool_pairing::GoalToolSettlementStoreContext>()
                             .is_some()
@@ -4073,10 +4135,11 @@ impl GoalExecutionEngine {
                     // A clean lifecycle refusal is not a verifier failure and
                     // must not produce a terminal-failure diagnostic.
                     if let Some(outcome) = self
-                        .fenced_operation_outcome(
+                        .resolve_operation_fence(
                             &error,
                             scope,
                             accountant.as_ref(),
+                            lease,
                             &mut error_report,
                         )
                         .await?
@@ -4409,25 +4472,53 @@ impl GoalExecutionEngine {
         }
     }
 
-    async fn fenced_operation_outcome(
+    async fn resolve_operation_fence(
         &self,
         error: &anyhow::Error,
         scope: &GoalExecutionScope,
         accountant: &dyn crate::accounting::GoalOperationAccounting,
+        lease: &mut dyn GoalSessionExecutionLease,
         error_report: &mut Option<&mut GoalRunErrorReport>,
     ) -> Result<Option<GoalExecutionOutcome>> {
-        if error
-            .downcast_ref::<crate::accounting::GoalOperationFenced>()
-            .is_none()
-            || accounting_failure_metadata(error).is_some()
-            || self.exact_running_task_or_fenced(scope).await?.is_some()
-        {
+        if !error.is::<GoalOperationFenced>() || accounting_failure_metadata(error).is_some() {
             return Ok(None);
         }
-        self.require_complete_accounting(scope, accountant, error_report)
-            .await?;
-        report_run_error(error_report, GoalRunErrorReport::Surfaced(None));
-        Ok(Some(GoalExecutionOutcome::Fenced))
+        let deferred = GoalOperationFenced::defer_model_admission_error(error);
+        let result = async {
+            if self.exact_running_task_or_fenced(scope).await?.is_some() {
+                return Ok(None);
+            }
+            if deferred {
+                // Retain the real error for native delivery on this lease even
+                // if a competing pause prevents a terminal notice.
+                self.require_complete_accounting(scope, accountant, &mut None)
+                    .await?;
+            } else {
+                self.require_complete_accounting(scope, accountant, error_report)
+                    .await?;
+            }
+            Ok(Some(GoalExecutionOutcome::Fenced))
+        }
+        .await;
+        if deferred {
+            let delivery = match &result {
+                Ok(Some(_)) => lease.publish_model_admission_interrupted().await,
+                Ok(None) => lease.publish_goal_core_error(error).await,
+                Err(settlement_error) => lease.publish_goal_core_error(settlement_error).await,
+            };
+            if let Err(delivery_error) = delivery {
+                log_failure_notice_delivery_error(self, scope, &delivery_error);
+            }
+        }
+        match &result {
+            Ok(Some(_)) => report_run_error(error_report, GoalRunErrorReport::Surfaced(None)),
+            Err(error) if deferred => report_run_error(
+                error_report,
+                GoalRunErrorReport::Surfaced(accounting_failure_metadata(error)),
+            ),
+            _ => {}
+        }
+        result
     }
 
     /// Ordinary spend refusal is resumable only with positive local phase

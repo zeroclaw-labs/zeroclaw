@@ -55,17 +55,42 @@ impl GoalOperationFenced {
         message: "Goal budget is exhausted",
     };
 
+    /// Defer a model-admission refusal to the execution owner. The type does
+    /// not prove a clean pause: the owner must verify the durable fence and
+    /// settlement first. A foreground-child marker alone adds no second fault.
+    #[must_use]
+    pub fn defer_model_admission_error(error: &anyhow::Error) -> bool {
+        matches!(
+            Self::sole_refusal(error),
+            Some(
+                &Self::NO_CURRENT_TASK
+                    | &Self::STALE_TASK
+                    | &Self::NOT_RUNNING
+                    | &Self::STALE_EPOCH
+                    | &Self::ADMISSION_FENCE_LOST
+            )
+        )
+    }
+
     /// Recognize the refusal before dispatch, directly or as the sole cause
     /// of a foreground child error. Additional context may describe a real
     /// timeout, settlement failure, or integrity error; don't relabel it.
     #[must_use]
     pub fn is_unstarted_tool_batch_refusal(error: &anyhow::Error) -> bool {
+        Self::sole_refusal(error) == Some(&Self::TOOL_BATCH_FENCE_LOST)
+    }
+
+    fn sole_refusal(error: &anyhow::Error) -> Option<&Self> {
         let simple = match error.chain().len() {
             1 => true,
             2 => error.is::<zeroclaw_api::tool::GoalChildOperationError>(),
             _ => false,
         };
-        simple && error.root_cause().downcast_ref::<Self>() == Some(&Self::TOOL_BATCH_FENCE_LOST)
+        if simple {
+            error.root_cause().downcast_ref::<Self>()
+        } else {
+            None
+        }
     }
 }
 
@@ -566,6 +591,28 @@ tokio::task_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_admission_deferral_does_not_hide_other_errors() {
+        use zeroclaw_api::tool::GoalChildOperationError;
+
+        let refusal = || anyhow::Error::new(GoalOperationFenced::ADMISSION_FENCE_LOST);
+        let defer = GoalOperationFenced::defer_model_admission_error;
+        assert!(defer(&refusal()));
+        assert!(defer(&refusal().context(GoalChildOperationError)));
+        assert!(defer(&GoalOperationFenced::NOT_RUNNING.into()));
+        assert!(!defer(&anyhow::Error::msg(refusal().to_string())));
+        assert!(!defer(
+            &refusal().context("release of the pending operation failed")
+        ));
+        assert!(!defer(
+            &refusal()
+                .context(GoalChildOperationError)
+                .context("tool result could not be saved")
+        ));
+        assert!(!defer(&GoalOperationFenced::TOOL_BATCH_FENCE_LOST.into()));
+        assert!(!defer(&GoalOperationFenced::BUDGET_EXHAUSTED.into()));
+    }
 
     #[test]
     fn tool_batch_interruption_requires_a_typed_refusal_without_other_failures() {

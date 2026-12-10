@@ -1849,8 +1849,17 @@ impl ModelProvider for GoalHeldToolBatchProvider {
     }
 }
 
-/// Counts executions, so zero proves that no tool in a refused batch started.
-struct GoalHeldBatchTool(Arc<std::sync::atomic::AtomicUsize>);
+/// Counts executions and optionally holds the admitted tool before it returns.
+struct GoalHeldBatchTool {
+    runs: Arc<std::sync::atomic::AtomicUsize>,
+    hold: Option<Arc<GoalHeldBatchToolBarrier>>,
+}
+
+#[derive(Default)]
+struct GoalHeldBatchToolBarrier {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
 
 zeroclaw_api::tool_attribution!(
     GoalHeldBatchTool,
@@ -1875,17 +1884,22 @@ impl zeroclaw_api::tool::Tool for GoalHeldBatchTool {
         &self,
         _: serde_json::Value,
     ) -> anyhow::Result<zeroclaw_api::tool::ToolResult> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(hold) = &self.hold {
+            hold.entered.notify_one();
+            hold.release.notified().await;
+        }
         Ok(zeroclaw_api::tool::ToolResult::ok("held batch ran"))
     }
 }
 
-/// The control committed while the held parent call is in flight.
+/// The control committed while parent model work or its tool is in flight.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HeldToolBatchControl {
     PauseNow,
     Stop,
     Restart,
+    RestartWithAdmittedTool,
     Unfenced,
 }
 
@@ -1914,6 +1928,14 @@ fn matrix_goal_restart_keeps_resumable_pause_after_refused_tool_batch() {
     run_matrix_held_tool_batch_test(
         stringify!(matrix_goal_restart_keeps_resumable_pause_after_refused_tool_batch),
         HeldToolBatchControl::Restart,
+    );
+}
+
+#[test]
+fn matrix_goal_reload_reports_pause_after_refused_model_admission() {
+    run_matrix_held_tool_batch_test(
+        stringify!(matrix_goal_reload_reports_pause_after_refused_model_admission),
+        HeldToolBatchControl::RestartWithAdmittedTool,
     );
 }
 
@@ -1951,6 +1973,8 @@ async fn assert_matrix_held_tool_batch(control: HeldToolBatchControl) {
     let channel = Arc::new(SendMessageRecordingChannel::matrix());
     let provider = Arc::new(GoalHeldToolBatchProvider::default());
     let tool_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tool_hold = (control == HeldToolBatchControl::RestartWithAdmittedTool)
+        .then(|| Arc::new(GoalHeldBatchToolBarrier::default()));
     let mut config = matrix_control_test_config();
     config.data_dir = directory.path().to_owned();
     configure_matrix_fixture_verifier(&mut config);
@@ -1963,7 +1987,10 @@ async fn assert_matrix_held_tool_batch(control: HeldToolBatchControl) {
         "test-provider",
         None,
         Arc::new(zeroclaw_runtime::observability::NoopObserver),
-        vec![Box::new(GoalHeldBatchTool(tool_runs.clone()))],
+        vec![Box::new(GoalHeldBatchTool {
+            runs: tool_runs.clone(),
+            hold: tool_hold.clone(),
+        })],
     );
     Arc::get_mut(&mut context).unwrap().session_store = Some(Arc::new(
         zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(directory.path()).unwrap(),
@@ -2026,6 +2053,15 @@ async fn assert_matrix_held_tool_batch(control: HeldToolBatchControl) {
         .unwrap()
         .unwrap();
     assert_eq!(before.status, TaskStatus::Running);
+    if let Some(hold) = &tool_hold {
+        provider.first_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), hold.entered.notified())
+            .await
+            .expect("the tool batch must be admitted before the reload");
+        let executing = registry.get_goal_task(&before.id).await.unwrap().unwrap();
+        assert!(executing.pending_tool_batch_id.is_some());
+        assert!(executing.pending_call_id.is_none());
+    }
     let pending = channel_runtime_cli_string("goal-mode-pause-pending");
     match control {
         HeldToolBatchControl::Unfenced => {
@@ -2048,10 +2084,16 @@ async fn assert_matrix_held_tool_batch(control: HeldToolBatchControl) {
             // The isolated child process ends here with the next call held.
             return;
         }
-        HeldToolBatchControl::Restart => {
+        HeldToolBatchControl::Restart | HeldToolBatchControl::RestartWithAdmittedTool => {
             let restarting = supervisor.clone();
-            let mut restart =
-                zeroclaw_spawn::spawn!(async move { restarting.pause_for_restart().await });
+            let coordinator = tool_hold.as_ref().map(|_| handle.goal_execution_restart());
+            let mut restart = zeroclaw_spawn::spawn!(async move {
+                if let Some(coordinator) = coordinator {
+                    coordinator.quiesce_for_restart().await
+                } else {
+                    restarting.pause_for_restart().await
+                }
+            });
             tokio::time::timeout(Duration::from_secs(2), async {
                 while registry
                     .current_goal_for_session(&key)
@@ -2066,10 +2108,14 @@ async fn assert_matrix_held_tool_batch(control: HeldToolBatchControl) {
             })
             .await
             .expect("restart must fence before waiting for admitted settlement");
-            provider.first_release.notify_one();
+            if let Some(hold) = &tool_hold {
+                hold.release.notify_one();
+            } else {
+                provider.first_release.notify_one();
+            }
             tokio::time::timeout(Duration::from_secs(3), &mut restart)
                 .await
-                .expect("restart must drain after provider release")
+                .expect("restart must drain after the admitted work is released")
                 .unwrap()
                 .unwrap();
         }
@@ -2156,9 +2202,13 @@ async fn assert_matrix_held_tool_batch(control: HeldToolBatchControl) {
     assert_eq!(paused.id, before.id);
     assert_eq!(paused.execution_epoch, before.execution_epoch + 1);
     let goal = registry.get_goal_task(&paused.id).await.unwrap().unwrap();
+    let daemon_restart = matches!(
+        control,
+        HeldToolBatchControl::Restart | HeldToolBatchControl::RestartWithAdmittedTool
+    );
     assert_eq!(
         goal.pause_reason,
-        Some(if control == HeldToolBatchControl::Restart {
+        Some(if daemon_restart {
             GoalPauseReason::DaemonRestart
         } else {
             GoalPauseReason::OperatorPaused
@@ -2177,8 +2227,8 @@ async fn assert_matrix_held_tool_batch(control: HeldToolBatchControl) {
     assert_eq!(provider.calls.load(SeqCst), 1);
     assert_eq!(
         tool_runs.load(SeqCst),
-        0,
-        "the fenced epoch must refuse the held operation's tool batch"
+        usize::from(tool_hold.is_some()),
+        "the fence must not admit a tool batch, but one already entered may settle"
     );
     assert_eq!(tracker.get_usage_totals_for_task(&paused.id).unwrap().0, 12);
     let ledger = std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
@@ -2198,8 +2248,8 @@ async fn assert_matrix_held_tool_batch(control: HeldToolBatchControl) {
             .iter()
             .filter(|reply| **reply == refusal_reply)
             .count(),
-        1,
-        "the unstarted tool batch interruption must be shown exactly once: {replies:?}"
+        usize::from(tool_hold.is_none()),
+        "only the unstarted tool batch must show the tool interruption: {replies:?}"
     );
     let failure = channel_runtime_cli_string("goal-mode-failure-executor");
     let terminal = channel_runtime_cli_string("goal-mode-terminal");
@@ -2211,7 +2261,26 @@ async fn assert_matrix_held_tool_batch(control: HeldToolBatchControl) {
             && !reply.contains(refusal_text)),
         "no failure notice or terminal response may follow a resumable pause: {replies:?}"
     );
-    if control == HeldToolBatchControl::Restart {
+    if tool_hold.is_some() {
+        let paused_for_reload = channel_runtime_cli_string("goal-mode-paused-reload");
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|reply| **reply == paused_for_reload)
+                .count(),
+            1,
+            "the clean reload pause must be announced once: {replies:?}"
+        );
+        assert!(
+            replies.iter().all(|reply| {
+                !reply.starts_with("⚠️ Error:")
+                    && !reply.contains("lost its execution fence")
+                    && !reply.contains("Goal task is not running")
+            }),
+            "the model-admission fence must not be shown as an error: {replies:?}"
+        );
+    }
+    if daemon_restart {
         return;
     }
     let paused_headline = channel_runtime_cli_string("goal-mode-paused");

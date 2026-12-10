@@ -44,7 +44,7 @@ use crate::{
 };
 
 use zeroclaw_commands::goal::GoalCommand;
-use zeroclaw_goal::accounting::{GoalUsagePrice, GoalUsagePricer};
+use zeroclaw_goal::accounting::{GoalOperationFenced, GoalUsagePrice, GoalUsagePricer};
 use zeroclaw_goal::control::{
     GoalControlAbandonReason, GoalControlAdmission, GoalExecutionNotice, GoalExecutionScope,
     GoalExecutionSupervisor, GoalHostSettingsSource, GoalIngressContext, GoalIngressPrincipal,
@@ -928,14 +928,47 @@ fn run_session_write<T>(write: impl FnOnce() -> T) -> T {
 fn goal_tool_batch_interruption(
     error: &anyhow::Error,
 ) -> Option<(crate::rpc::types::TurnCompletionOutcome, String)> {
-    zeroclaw_goal::accounting::GoalOperationFenced::is_unstarted_tool_batch_refusal(error).then(
-        || {
-            (
-                crate::rpc::types::TurnCompletionOutcome::Cancelled,
-                crate::i18n::get_required_cli_string("goal-mode-tool-batch-interrupted"),
-            )
-        },
-    )
+    GoalOperationFenced::is_unstarted_tool_batch_refusal(error).then(|| {
+        (
+            crate::rpc::types::TurnCompletionOutcome::Cancelled,
+            crate::i18n::get_required_cli_string("goal-mode-tool-batch-interrupted"),
+        )
+    })
+}
+
+fn goal_notice_update(
+    session_id: &str,
+    notice: &GoalExecutionNotice,
+) -> (&'static str, crate::rpc::types::SessionGoalUpdate) {
+    use crate::rpc::types::{SessionGoalUpdate, goal_failure_reason_wire, goal_pause_reason_wire};
+
+    let pause = |reason: Option<GoalPauseReason>| {
+        (
+            "paused_for_blocker",
+            SessionGoalUpdate::PausedForBlocker {
+                session_id: session_id.to_owned(),
+                reason: reason.map(goal_pause_reason_wire),
+            },
+        )
+    };
+    match notice {
+        GoalExecutionNotice::Completed => (
+            "completed",
+            SessionGoalUpdate::Completed {
+                session_id: session_id.to_owned(),
+            },
+        ),
+        GoalExecutionNotice::PausedForBlocker { .. } => pause(None),
+        GoalExecutionNotice::PausedForLocalStop(kind) => pause(Some(kind.pause_reason())),
+        GoalExecutionNotice::PausedForReload => pause(Some(GoalPauseReason::DaemonRestart)),
+        GoalExecutionNotice::Failed(reason) => (
+            "failed",
+            SessionGoalUpdate::Failed {
+                session_id: session_id.to_owned(),
+                reason: goal_failure_reason_wire(*reason),
+            },
+        ),
+    }
 }
 
 #[async_trait]
@@ -963,6 +996,16 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
 
     async fn publish_goal_core_error(&mut self, error: &anyhow::Error) -> Result<()> {
         self.publish_parent_turn_failure(error).await
+    }
+
+    async fn publish_model_admission_interrupted(&mut self) -> Result<()> {
+        // Close the stream without an error row; the controller publishes the
+        // settled Goal's pause separately using its native lifecycle notice.
+        self.publish_turn_end(
+            crate::rpc::types::TurnCompletionOutcome::Cancelled,
+            String::new(),
+        )
+        .await
     }
 
     async fn append_resume_response(&mut self, response: String) -> Result<()> {
@@ -1126,7 +1169,9 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                 Ok(parent)
             }
             Err(error) => {
-                let _ = self.publish_parent_turn_failure(&error).await;
+                if !GoalOperationFenced::defer_model_admission_error(&error) {
+                    let _ = self.publish_parent_turn_failure(&error).await;
+                }
                 Err(error)
             }
         }
@@ -1194,7 +1239,9 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                 root.scope(work).await
             })
             .await;
-        if let Err(error) = &result {
+        if let Err(error) = &result
+            && !GoalOperationFenced::defer_model_admission_error(error)
+        {
             let _ = self.publish_parent_turn_failure(error).await;
         }
         result
@@ -1290,37 +1337,7 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
             GoalExecutionNotice::PausedForBlocker { detail } => detail.as_deref(),
             _ => None,
         };
-        let (kind, update) = match &notice {
-            GoalExecutionNotice::Completed => (
-                "completed",
-                crate::rpc::types::SessionGoalUpdate::Completed {
-                    session_id: session_id.to_owned(),
-                },
-            ),
-            GoalExecutionNotice::PausedForBlocker { .. } => (
-                "paused_for_blocker",
-                crate::rpc::types::SessionGoalUpdate::PausedForBlocker {
-                    session_id: session_id.to_owned(),
-                    reason: None,
-                },
-            ),
-            GoalExecutionNotice::PausedForLocalStop(kind) => (
-                "paused_for_blocker",
-                crate::rpc::types::SessionGoalUpdate::PausedForBlocker {
-                    session_id: session_id.to_owned(),
-                    reason: Some(crate::rpc::types::goal_pause_reason_wire(
-                        kind.pause_reason(),
-                    )),
-                },
-            ),
-            GoalExecutionNotice::Failed(reason) => (
-                "failed",
-                crate::rpc::types::SessionGoalUpdate::Failed {
-                    session_id: session_id.to_owned(),
-                    reason: crate::rpc::types::goal_failure_reason_wire(*reason),
-                },
-            ),
-        };
+        let (kind, update) = goal_notice_update(session_id, &notice);
         let frame = encode_goal_update(update)?;
         if self
             .publish_frame(session_id, frame, GoalFrameClass::Notice)
@@ -2009,6 +2026,24 @@ mod tests {
             "⏸️ Goal execution was interrupted before the next tool batch started."
         );
         assert!(goal_tool_batch_interruption(&error.context("pairing failed")).is_none());
+    }
+
+    #[test]
+    fn goal_reload_pause_uses_the_existing_typed_pause_notification() {
+        let (_, update) =
+            goal_notice_update("fixture-session", &GoalExecutionNotice::PausedForReload);
+        let frame: serde_json::Value =
+            serde_json::from_str(&encode_goal_update(update).unwrap()).unwrap();
+        assert_eq!(frame["method"], "session/goal_update");
+        assert_eq!(
+            frame["params"],
+            serde_json::json!({
+                "paused_for_blocker": {
+                    "session_id": "fixture-session",
+                    "reason": "daemon_restarted",
+                }
+            })
+        );
     }
 
     #[tokio::test]

@@ -3464,6 +3464,7 @@ impl Chat {
                     Some("pending_tool_approval") => "zc-goal-paused-tool-approval",
                     Some("identical_tool_output") => "zc-goal-paused-tool-repetition",
                     Some("turn_timeout") => "zc-goal-paused-turn-timeout",
+                    Some("daemon_restarted") => "zc-goal-paused-reload",
                     _ => "zc-goal-paused-blocked",
                 };
                 state
@@ -13788,7 +13789,11 @@ impl ChatState {
                         },
                         occurrence,
                     );
-                    if outcome != TurnEndOutcome::Completed {
+                    // An empty Goal cancellation just closes the live stream.
+                    // A separately delivered lifecycle notice explains the pause.
+                    if outcome == TurnEndOutcome::Failed
+                        || (outcome == TurnEndOutcome::Cancelled && !content.is_empty())
+                    {
                         self.present_turn_error(&content);
                     }
                     return;
@@ -15343,6 +15348,7 @@ mod tests {
             "context_window",
             "pending_tool_approval",
             "identical_tool_output",
+            "daemon_restarted",
         ] {
             let current = serde_json::json!({
                 "paused_for_blocker":{"session_id":"fixture", "reason":reason}
@@ -30141,6 +30147,7 @@ mod tests {
             "zc-goal-paused-tool-approval",
             "zc-goal-paused-tool-repetition",
             "zc-goal-paused-turn-timeout",
+            "zc-goal-paused-reload",
             "zc-goal-value-unknown",
         ] {
             let value = crate::i18n::t(key);
@@ -31182,6 +31189,53 @@ mod tests {
         expected.push(ChatEntry::AgentMessage("next answer".into()));
         chat.tick_transport_events();
         assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn goal_reload_closes_the_stream_without_error_and_renders_the_pause() {
+        let (mut chat, _writer_rx) = test_chat();
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        active_state(&mut chat).turn_in_flight = true;
+        reconnect_chunk(&chat, "partial Goal output");
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "turn_complete", "session_id": "sess-1", "outcome": "cancelled",
+                "content": "", "goal_owned": true,
+            }),
+        );
+        chat.rpc.push_notification_for_test(
+            "session/goal_update",
+            serde_json::json!({
+                "paused_for_blocker": {"session_id": "sess-1", "reason": "daemon_restarted"},
+            }),
+        );
+        chat.tick_transport_events();
+
+        const PAUSE: &str =
+            "⏸️ Goal paused for daemon reload or restart. Run /goal resume to continue.";
+        let active = active_state(&mut chat);
+        assert!(
+            active.turn_in_flight,
+            "Goal cancellation settled an ordinary prompt"
+        );
+        assert!(active.last_error.is_none());
+        assert!(active.streaming_text.is_empty());
+        assert_eq!(
+            active.entries(),
+            &[
+                ChatEntry::AgentMessage("partial Goal output".into()),
+                ChatEntry::SystemMessage(PAUSE.into()),
+            ],
+        );
+
+        let rendered = render_reconnect_transcript(&mut chat);
+        let normalized = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(normalized.matches(PAUSE).count(), 1, "{rendered}");
+        assert!(
+            normalized.find("partial Goal output").unwrap() < normalized.find(PAUSE).unwrap(),
+            "{rendered}"
+        );
     }
 
     #[tokio::test]
