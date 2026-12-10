@@ -567,7 +567,8 @@
   - changed-files:
       - any-glob-to-any-file:
           - "crates/zeroclaw-runtime/src/tools/security_ops.rs"
-          - "crates/zeroclaw-runtime/src/tools/verifiable_intent.rs"
+          - "crates/zeroclaw-tools/src/verifiable_intent_tool.rs"
+          - "crates/zeroclaw-tools/src/verifiable_intent/**"
 
 "tool:cloud":
   - changed-files:
