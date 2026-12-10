@@ -1033,6 +1033,9 @@ fn agent_job_turn<'a>(
     job: &'a CronJob,
     execution_admission: Option<AgentExecutionAdmission>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = (bool, String)> + Send + 'a>> {
+    // The attempt loop has just asked the stop, and a refusal there is a
+    // deferral; asking again here would turn a stop engaged in between into
+    // an ordinary failed attempt.
     Box::pin(run_agent_job_inner(
         config,
         capabilities,
@@ -1040,7 +1043,18 @@ fn agent_job_turn<'a>(
         agent_alias,
         job,
         execution_admission,
+        StopCheck::AskedByTheAttemptLoop,
     ))
+}
+
+/// Whether `run_agent_job_inner` asks the emergency stop itself.
+#[derive(Clone, Copy)]
+enum StopCheck {
+    /// The scheduler's attempt loop asked at the start of this attempt and
+    /// turns a refusal into a deferral.
+    AskedByTheAttemptLoop,
+    /// A direct entry point: nothing asked before it, so the turn asks.
+    AskHere,
 }
 
 /// The jobs one poll may run. The emergency stop is asked here, before
@@ -1305,6 +1319,7 @@ fn run_agent_job<'a>(
         agent_alias,
         job,
         execution_admission,
+        StopCheck::AskHere,
     )
 }
 
@@ -1318,7 +1333,15 @@ pub fn run_agent_job_with_capabilities<'a>(
     agent_alias: &'a str,
     job: &'a CronJob,
 ) -> impl std::future::Future<Output = (bool, String)> + 'a {
-    run_agent_job_inner(config, Some(capabilities), security, agent_alias, job, None)
+    run_agent_job_inner(
+        config,
+        Some(capabilities),
+        security,
+        agent_alias,
+        job,
+        None,
+        StopCheck::AskHere,
+    )
 }
 
 async fn run_agent_job_inner(
@@ -1328,12 +1351,14 @@ async fn run_agent_job_inner(
     agent_alias: &str,
     job: &CronJob,
     execution_admission: Option<AgentExecutionAdmission>,
+    stop_check: StopCheck,
 ) -> (bool, String) {
-    // Every entry point that runs a model turn ends here, so the stop is asked
-    // here: the public entry points return this future without an `async fn`
-    // layer of their own, and the attempt loop that asks for the scheduler is
-    // not on their path.
-    if let Err(denied) = stop_refusal(job) {
+    // The direct entry points return this future without an `async fn` layer
+    // of their own, so the stop is asked here for them. The scheduler's
+    // attempt loop asked already and defers a refusal; see `agent_job_turn`.
+    if matches!(stop_check, StopCheck::AskHere)
+        && let Err(denied) = stop_refusal(job)
+    {
         return (false, denied.to_string());
     }
     if !security.can_act() {
@@ -3447,6 +3472,43 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    /// The turn the attempt loop runs does not ask the stop a second time: the
+    /// loop asked at the start of the attempt and defers a refusal, and a
+    /// second question would turn a stop engaged in between into an ordinary
+    /// failed attempt that is recorded. A read-only policy shows how far the
+    /// turn got: past the stop, to the policy check after it.
+    #[tokio::test]
+    async fn the_attempt_loop_turn_leaves_the_stop_to_the_loop() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config
+            .risk_profiles
+            .entry(TEST_AGENT.into())
+            .or_default()
+            .level = crate::security::AutonomyLevel::ReadOnly;
+        let mut job = test_job("");
+        job.job_type = JobType::Agent;
+        job.prompt = Some("Say hello".into());
+        let security = test_security(&config);
+
+        let (success, output) = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            crate::test_gates::WorkDeniedAfter::all(),
+            agent_job_turn(&config, None, &security, TEST_AGENT, &job, None),
+        )
+        .await;
+        assert!(!success);
+        assert!(output.contains("read-only"), "{output}");
+
+        // A direct entry point under the same gate is refused by the stop.
+        let (success, output) = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            crate::test_gates::WorkDeniedAfter::all(),
+            Box::pin(run_agent_job(&config, &security, TEST_AGENT, &job, None)),
+        )
+        .await;
+        assert!(!success);
+        assert!(output.contains("scheduled agent job"), "{output}");
     }
 
     /// The public entry point that runs a model turn asks the stop itself.
