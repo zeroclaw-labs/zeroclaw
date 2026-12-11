@@ -212,217 +212,217 @@ impl SimplexChannel {
             .get(&self.inner.alias)
             .cloned()
             .context("simplex_alias_missing")?;
-    let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
-for (delivered, text) in format::simplex_text_messages(&message.content)
-    .into_iter()
-    .enumerate()
-{
-    let result = async {
-        ensure!(
-            self.allowed(&message.recipient, false),
-            "simplex_contact_not_authorized"
-        );
-        ensure!(
-            message
-                .cancellation_token
-                .as_ref()
-                .is_none_or(|token| !token.is_cancelled()),
-            "simplex_message_cancelled"
-        );
-        let content = json!([{"msgContent":{"type":"text","text":text}}]);
-        let reply = cli
-            .command(&format!("/_send @{} json {content}", message.recipient))
-            .await
-            .map_err(|_| zeroclaw_api::channel::FinalizeUncertainDelivery {
-                reason: "simplex_cli_delivery_unconfirmed".into(),
-            })?;
-        ensure!(
-            reply["type"] == "newChatItems",
-            zeroclaw_api::channel::FinalizeUncertainDelivery {
-                reason: "simplex_cli_delivery_unconfirmed".into(),
+        let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
+        for (delivered, text) in format::simplex_text_messages(&message.content)
+            .into_iter()
+            .enumerate()
+        {
+            let result = async {
+                ensure!(
+                    self.allowed(&message.recipient, false),
+                    "simplex_contact_not_authorized"
+                );
+                ensure!(
+                    message
+                        .cancellation_token
+                        .as_ref()
+                        .is_none_or(|token| !token.is_cancelled()),
+                    "simplex_message_cancelled"
+                );
+                let content = json!([{"msgContent":{"type":"text","text":text}}]);
+                let reply = cli
+                    .command(&format!("/_send @{} json {content}", message.recipient))
+                    .await
+                    .map_err(|_| zeroclaw_api::channel::FinalizeUncertainDelivery {
+                        reason: "simplex_cli_delivery_unconfirmed".into(),
+                    })?;
+                ensure!(
+                    reply["type"] == "newChatItems",
+                    zeroclaw_api::channel::FinalizeUncertainDelivery {
+                        reason: "simplex_cli_delivery_unconfirmed".into(),
+                    }
+                );
+                Ok::<_, anyhow::Error>(())
             }
-        );
-        Ok::<_, anyhow::Error>(())
-    }
-    .await;
-    if let Err(error) = result {
-        if delivered != 0 {
-            return Err(zeroclaw_api::channel::FinalizePartialDelivery { delivered }.into());
-        }
-        return Err(error);
-    }
-}
-Ok(())
-}
-
-async fn request(&self, value: Value) -> Result<()> {
-self.request_reply(value).await.map(|_| ())
-}
-async fn native_live_request(&self, request: &Value) -> Result<Value> {
-let id = request["draft"]
-    .as_str()
-    .context("simplex_live_id_missing")?;
-let contact = request["contact"]
-    .as_str()
-    .context("simplex_contact_missing")?;
-let kind = request["type"]
-    .as_str()
-    .context("simplex_live_command_missing")?;
-let state = {
-    let mut drafts = self.inner.native_live.lock();
-    if kind == "live_start" {
-        ensure!(
-            self.allowed(contact, false),
-            "simplex_contact_not_authorized"
-        );
-        ensure!(
-            drafts.len() < 32 && !drafts.contains_key(id),
-            "simplex_live_draft_limit"
-        );
-        drafts.insert(
-            id.to_owned(),
-            Arc::new(tokio::sync::Mutex::new(live_text::LiveText::new(
-                contact.to_owned(),
-            ))),
-        );
-    }
-    drafts
-        .get(id)
-        .cloned()
-        .context("simplex_live_scope_missing")?
-};
-let result = async {
-    let settings = self
-        .inner
-        .config
-        .read()
-        .channels
-        .simplex
-        .get(&self.inner.alias)
-        .cloned()
-        .context("simplex_alias_missing")?;
-    let mut state = state.lock().await;
-    let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
-    state.apply(self, &mut cli, request).await
-}
-.await;
-if (kind == "live_start" && result.is_err())
-    || kind == "live_finish"
-    || kind == "live_cancel" && result.is_ok()
-{
-    self.inner.native_live.lock().remove(id);
-}
-result.map(|()| Value::Null)
-}
-async fn native_cli(&self) -> Result<cli::Cli> {
-let settings = self
-    .inner
-    .config
-    .read()
-    .channels
-    .simplex
-    .get(&self.inner.alias)
-    .cloned()
-    .context("simplex_alias_missing")?;
-cli::Cli::connect(&settings, &self.inner.alias).await
-}
-
-fn queue_native_invitation(
-&self,
-jobs: &mut JoinSet<()>,
-event: Value,
-tx: &mpsc::Sender<ChannelMessage>,
-) {
-if jobs.len() >= MAX_PENDING_ORDERED_MESSAGES {
-    return;
-}
-let channel = self.clone();
-let tx = tx.clone();
-jobs.spawn(async move {
-    if let Err(error) = channel.event(event.clone(), &tx).await {
-        channel
-            .report_event_failure(
-                event["contact"].as_str().unwrap_or_default(),
-                event["type"] == "voice_invitation",
-                error,
-            )
             .await;
+            if let Err(error) = result {
+                if delivered != 0 {
+                    return Err(zeroclaw_api::channel::FinalizePartialDelivery { delivered }.into());
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
     }
-});
-}
 
-async fn native_receive_note(&self, request: &Value) -> Result<()> {
-let contact = request["contact"]
-    .as_str()
-    .context("simplex_contact_missing")?;
-let revision = self.inner.config.revision();
-let mut cli = self.native_cli().await?;
-notes::Notes::receive(&self.inner.native_notes, &mut cli, request, || {
-    self.allowed(contact, false) && self.inner.config.revision() == revision
-})
-.await
-}
-
-async fn native_send_note(
-&self,
-contact: &str,
-text: &str,
-audio: &str,
-duration: u64,
-revision: ConfigRevision,
-) -> Result<()> {
-let _permit = self.inner.native_note_uploads.try_acquire().map_err(|_| {
-    zeroclaw_api::channel::FinalizeUndelivered {
-        reason: "simplex_voice_upload_limit".into(),
+    async fn request(&self, value: Value) -> Result<()> {
+        self.request_reply(value).await.map(|_| ())
     }
-})?;
-let bytes = base64::engine::general_purpose::STANDARD
-    .decode(audio)
-    .context("simplex_voice_encoding")?;
-let mut cli = self.native_cli().await?;
-notes::Notes::send(
-    &self.inner.native_notes,
-    &mut cli,
-    contact,
-    text,
-    &bytes,
-    duration,
-    || self.allowed(contact, false) && self.inner.config.revision() == revision,
-)
-.await
-}
-
-async fn request_reply(&self, value: Value) -> Result<Value> {
-#[cfg(feature = "simplex-native-call")]
-if matches!(
-    value["type"].as_str(),
-    Some("audio" | "speech_start" | "stop_audio" | "hangup")
-) {
-    let call = self.inner.native_call.lock().clone();
-    let call =
-        call.filter(|call| call.matches(value["contact"].as_str().unwrap_or_default()));
-    if value["type"] == "stop_audio" && call.is_none() {
-        return Ok(Value::Null);
+    async fn native_live_request(&self, request: &Value) -> Result<Value> {
+        let id = request["draft"]
+            .as_str()
+            .context("simplex_live_id_missing")?;
+        let contact = request["contact"]
+            .as_str()
+            .context("simplex_contact_missing")?;
+        let kind = request["type"]
+            .as_str()
+            .context("simplex_live_command_missing")?;
+        let state = {
+            let mut drafts = self.inner.native_live.lock();
+            if kind == "live_start" {
+                ensure!(
+                    self.allowed(contact, false),
+                    "simplex_contact_not_authorized"
+                );
+                ensure!(
+                    drafts.len() < 32 && !drafts.contains_key(id),
+                    "simplex_live_draft_limit"
+                );
+                drafts.insert(
+                    id.to_owned(),
+                    Arc::new(tokio::sync::Mutex::new(live_text::LiveText::new(
+                        contact.to_owned(),
+                    ))),
+                );
+            }
+            drafts
+                .get(id)
+                .cloned()
+                .context("simplex_live_scope_missing")?
+        };
+        let result = async {
+            let settings = self
+                .inner
+                .config
+                .read()
+                .channels
+                .simplex
+                .get(&self.inner.alias)
+                .cloned()
+                .context("simplex_alias_missing")?;
+            let mut state = state.lock().await;
+            let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
+            state.apply(self, &mut cli, request).await
+        }
+        .await;
+        if (kind == "live_start" && result.is_err())
+            || kind == "live_finish"
+            || kind == "live_cancel" && result.is_ok()
+        {
+            self.inner.native_live.lock().remove(id);
+        }
+        result.map(|()| Value::Null)
     }
-    return call.context("simplex_call_closed")?.request(value).await;
-}
-if value["type"] == "receive_voice" {
-    self.native_receive_note(&value).await?;
-    return Ok(Value::Null);
-}
-if value["type"] == "send" {
-    ensure!(
-        value["voice"].is_null(),
-        "simplex_native_voice_requires_revision"
-    );
-    let recipient = value["contact"]
-        .as_str()
-        .context("simplex_contact_missing")?;
-    let text = value["text"].as_str().context("simplex_text_missing")?;
-    self.send_native_text(&SendMessage::new(text, recipient))
-        .await?;
-    return Ok(Value::Null);
-}
+    async fn native_cli(&self) -> Result<cli::Cli> {
+        let settings = self
+            .inner
+            .config
+            .read()
+            .channels
+            .simplex
+            .get(&self.inner.alias)
+            .cloned()
+            .context("simplex_alias_missing")?;
+        cli::Cli::connect(&settings, &self.inner.alias).await
+    }
+
+    fn queue_native_invitation(
+        &self,
+        jobs: &mut JoinSet<()>,
+        event: Value,
+        tx: &mpsc::Sender<ChannelMessage>,
+    ) {
+        if jobs.len() >= MAX_PENDING_ORDERED_MESSAGES {
+            return;
+        }
+        let channel = self.clone();
+        let tx = tx.clone();
+        jobs.spawn(async move {
+            if let Err(error) = channel.event(event.clone(), &tx).await {
+                channel
+                    .report_event_failure(
+                        event["contact"].as_str().unwrap_or_default(),
+                        event["type"] == "voice_invitation",
+                        error,
+                    )
+                    .await;
+            }
+        });
+    }
+
+    async fn native_receive_note(&self, request: &Value) -> Result<()> {
+        let contact = request["contact"]
+            .as_str()
+            .context("simplex_contact_missing")?;
+        let revision = self.inner.config.revision();
+        let mut cli = self.native_cli().await?;
+        notes::Notes::receive(&self.inner.native_notes, &mut cli, request, || {
+            self.allowed(contact, false) && self.inner.config.revision() == revision
+        })
+        .await
+    }
+
+    async fn native_send_note(
+        &self,
+        contact: &str,
+        text: &str,
+        audio: &str,
+        duration: u64,
+        revision: ConfigRevision,
+    ) -> Result<()> {
+        let _permit = self.inner.native_note_uploads.try_acquire().map_err(|_| {
+            zeroclaw_api::channel::FinalizeUndelivered {
+                reason: "simplex_voice_upload_limit".into(),
+            }
+        })?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(audio)
+            .context("simplex_voice_encoding")?;
+        let mut cli = self.native_cli().await?;
+        notes::Notes::send(
+            &self.inner.native_notes,
+            &mut cli,
+            contact,
+            text,
+            &bytes,
+            duration,
+            || self.allowed(contact, false) && self.inner.config.revision() == revision,
+        )
+        .await
+    }
+
+    async fn request_reply(&self, value: Value) -> Result<Value> {
+        #[cfg(feature = "simplex-native-call")]
+        if matches!(
+            value["type"].as_str(),
+            Some("audio" | "speech_start" | "stop_audio" | "hangup")
+        ) {
+            let call = self.inner.native_call.lock().clone();
+            let call =
+                call.filter(|call| call.matches(value["contact"].as_str().unwrap_or_default()));
+            if value["type"] == "stop_audio" && call.is_none() {
+                return Ok(Value::Null);
+            }
+            return call.context("simplex_call_closed")?.request(value).await;
+        }
+        if value["type"] == "receive_voice" {
+            self.native_receive_note(&value).await?;
+            return Ok(Value::Null);
+        }
+        if value["type"] == "send" {
+            ensure!(
+                value["voice"].is_null(),
+                "simplex_native_voice_requires_revision"
+            );
+            let recipient = value["contact"]
+                .as_str()
+                .context("simplex_contact_missing")?;
+            let text = value["text"].as_str().context("simplex_text_missing")?;
+            self.send_native_text(&SendMessage::new(text, recipient))
+                .await?;
+            return Ok(Value::Null);
+        }
         if matches!(
             value["type"].as_str(),
             Some(
@@ -434,616 +434,612 @@ if value["type"] == "send" {
                     | "live_cancel"
             )
         ) {
-            eprintln!("request_reply: live {:?}", value["type"]);
             let result = self.native_live_request(&value).await;
-            eprintln!("request_reply: live result {result:?}");
             return result;
         }
         anyhow::bail!("simplex_request_unsupported");
     }
     fn take_draft(&self, recipient: &str, id: &str) -> Result<Option<VoiceDraft>> {
-let mut drafts = self.inner.drafts.lock();
-if let Some(draft) = drafts.get(id) {
-    ensure!(draft.contact == recipient, "simplex_draft_scope_mismatch");
-}
-Ok(drafts.remove(id))
-}
-fn take_draft_for_delivery(&self, recipient: &str, id: &str) -> Result<VoiceDraft> {
-let mut drafts = self.inner.drafts.lock();
-let Some(draft) = drafts.get(id) else {
-    return Err(zeroclaw_api::channel::FinalizeUndelivered {
-        reason: "simplex_draft_not_owned".into(),
+        let mut drafts = self.inner.drafts.lock();
+        if let Some(draft) = drafts.get(id) {
+            ensure!(draft.contact == recipient, "simplex_draft_scope_mismatch");
+        }
+        Ok(drafts.remove(id))
     }
-    .into());
-};
-ensure!(draft.contact == recipient, "simplex_draft_scope_mismatch");
-ensure!(!draft.cancelled, "simplex_draft_cancelled");
-drafts.remove(id).context("simplex_draft_not_owned")
-}
-async fn cancel_call_drafts(&self, contact: &str, call_id: &str) -> Result<()> {
-let ids: Vec<_> = self
-    .inner
-    .drafts
-    .lock()
-    .iter()
-    .filter(|(_, draft)| {
-        draft.contact == contact && draft.scope.split('/').next() == Some(call_id)
-    })
-    .map(|(id, _)| id.clone())
-    .collect();
-let mut first_error = None;
-for id in ids {
-    if let Err(error) = self.cancel_draft(contact, &id).await
-        && first_error.is_none()
-    {
-        first_error = Some(error);
-    }
-}
-first_error.map_or(Ok(()), Err)
-}
-fn manager(&self, contact: &str, call: bool) -> Result<crate::tts::TtsManager> {
-ensure!(self.allowed(contact, call), "simplex_voice_not_authorized");
-let config = self.inner.config.read();
-ensure!(config.tts.enabled, "simplex_tts_disabled");
-let owner = config
-    .agent_for_channel(&format!("simplex.{}", self.inner.alias))
-    .context("simplex_unowned_channel")?;
-crate::tts::TtsManager::from_config_for_agent(&config, Some(owner))
-}
-fn start_note(&self, recipient: &str, force: bool) -> Result<NoteSpeech> {
-// Permissions, modality and the selected provider all come from this
-// publication. A later publication invalidates speculative audio.
-let config = self.inner.config.clone();
-let revision = config.revision();
-ensure!(
-    self.wants_note(recipient, force),
-    "simplex_voice_not_selected"
-);
-let manager = Arc::new(self.manager(recipient, false)?);
-let check = move || {
-    ensure!(
-        config.revision() == revision,
-        "simplex_voice_policy_changed"
-    );
-    Ok(())
-};
-check()?;
-Ok(NoteSpeech {
-    revision,
-    job: crate::tts::SpeechJob::start_guarded(manager.clone(), check),
-    manager,
-})
-}
-fn wants_note(&self, contact: &str, force: bool) -> bool {
-use zeroclaw_config::multi_agent::OutputModality;
-let config = self.inner.config.read();
-let matches = |modality| {
-    config
-        .channel_modality_peers("simplex", &self.inner.alias, modality)
-        .iter()
-        .any(|peer| zeroclaw_config::schema::peer_grant_identity(peer) == Some(contact))
-};
-!matches(OutputModality::Text) && (force || matches(OutputModality::Voice))
-}
-fn call_transcription_generation(&self, contact: &str, call_id: &str) -> CancellationToken {
-self.inner
-    .call_transcriptions
-    .lock()
-    .entry((contact.to_string(), call_id.to_string()))
-    .or_default()
-    .clone()
-}
-fn invalidate_call_transcription(&self, contact: &str, call_id: &str) {
-let mut call_transcriptions = self.inner.call_transcriptions.lock();
-if let Some(generation) =
-    call_transcriptions.remove(&(contact.to_string(), call_id.to_string()))
-{
-    generation.cancel();
-}
-let prefix = format!("{call_id}/");
-self.inner
-    .transcripts
-    .lock()
-    .retain(|(scope_contact, scope), _| {
-        scope_contact != contact || !scope.starts_with(&prefix)
-    });
-}
-async fn report_event_failure(&self, contact: &str, voice: bool, error: anyhow::Error) {
-if voice && let Err(notice_error) = self.voice_notice(contact, false).await {
-    ::zeroclaw_log::record!(
-        WARN,
-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-            .with_attrs(json!({"error": notice_error.to_string()})),
-        "simplex_voice_note_failure_notice_failed"
-    );
-}
-::zeroclaw_log::record!(
-    WARN,
-    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-        .with_attrs(json!({"error": error.to_string()})),
-    "SimpleX event processing failed"
-);
-}
-async fn voice_notice(&self, contact: &str, outgoing: bool) -> Result<()> {
-if !self.allowed(contact, false) {
-    return Ok(());
-}
-let text = zeroclaw_runtime::i18n::get_required_cli_string(if outgoing {
-    "channel-simplex-voice-reply-failed"
-} else {
-    "channel-simplex-voice-note-failed"
-});
-self.request(json!({"type":"send", "contact":contact, "text":text}))
-    .await
-}
-async fn finish_reply(
-&self,
-recipient: &str,
-mut draft: Option<VoiceDraft>,
-draft_id: Option<&str>,
-text: &str,
-suppress_voice: bool,
-force_voice: bool,
-) -> Result<()> {
-ensure!(
-    self.allowed(recipient, false),
-    "simplex_contact_not_authorized"
-);
-if let Some(draft) = &draft {
-    ensure!(draft.contact == recipient, "simplex_draft_scope_mismatch");
-    ensure!(!draft.cancelled, "simplex_draft_cancelled");
-}
-let is_call = draft.as_ref().is_some_and(|d| !d.scope.is_empty());
-let suppress_voice =
-    suppress_voice || text.trim() == crate::orchestrator::SESSION_INTERRUPTED_MARKER;
-let live_text = draft.as_mut().and_then(|draft| draft.text.as_mut());
-let text_committed = if let (Some(live), Some(id)) = (live_text, draft_id) {
-    live.stop().await?;
-    // Commit the text immediately; speech may still be synthesizing.
-    // Never replace an uncertain edit with a second full text send.
-    self.request(json!({"type":"live_finish","contact":recipient,"draft":id,"text":text}))
-        .await
-        .map_err(|_| {
-            anyhow::Error::new(zeroclaw_api::channel::FinalizeUncertainDelivery {
-                reason: "simplex_live_finalization_failed".into(),
-            })
-        })?;
-    true
-} else {
-    false
-};
-let mut voice = None;
-if !is_call && !suppress_voice && self.wants_note(recipient, force_voice) {
-    let prepared = draft.as_mut().and_then(|d| d.note.take());
-    let result = async {
-        let note = match prepared {
-            Some(note) if note.revision == self.inner.config.revision() => note,
-            _ => self.start_note(recipient, force_voice)?,
+    fn take_draft_for_delivery(&self, recipient: &str, id: &str) -> Result<VoiceDraft> {
+        let mut drafts = self.inner.drafts.lock();
+        let Some(draft) = drafts.get(id) else {
+            return Err(zeroclaw_api::channel::FinalizeUndelivered {
+                reason: "simplex_draft_not_owned".into(),
+            }
+            .into());
         };
-        let parts = note.job.finish(text).await?;
-        let format = note_audio::ProviderAudioFormat::from_output_format(
-            note.manager.agent_output_format().unwrap_or("wav"),
-        )?;
-        let encoded = tokio::task::spawn_blocking(move || {
-            note_audio::encode_voice_note(&parts, format, Default::default())
+        ensure!(draft.contact == recipient, "simplex_draft_scope_mismatch");
+        ensure!(!draft.cancelled, "simplex_draft_cancelled");
+        drafts.remove(id).context("simplex_draft_not_owned")
+    }
+    async fn cancel_call_drafts(&self, contact: &str, call_id: &str) -> Result<()> {
+        let ids: Vec<_> = self
+            .inner
+            .drafts
+            .lock()
+            .iter()
+            .filter(|(_, draft)| {
+                draft.contact == contact && draft.scope.split('/').next() == Some(call_id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut first_error = None;
+        for id in ids {
+            if let Err(error) = self.cancel_draft(contact, &id).await
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+    fn manager(&self, contact: &str, call: bool) -> Result<crate::tts::TtsManager> {
+        ensure!(self.allowed(contact, call), "simplex_voice_not_authorized");
+        let config = self.inner.config.read();
+        ensure!(config.tts.enabled, "simplex_tts_disabled");
+        let owner = config
+            .agent_for_channel(&format!("simplex.{}", self.inner.alias))
+            .context("simplex_unowned_channel")?;
+        crate::tts::TtsManager::from_config_for_agent(&config, Some(owner))
+    }
+    fn start_note(&self, recipient: &str, force: bool) -> Result<NoteSpeech> {
+        // Permissions, modality and the selected provider all come from this
+        // publication. A later publication invalidates speculative audio.
+        let config = self.inner.config.clone();
+        let revision = config.revision();
+        ensure!(
+            self.wants_note(recipient, force),
+            "simplex_voice_not_selected"
+        );
+        let manager = Arc::new(self.manager(recipient, false)?);
+        let check = move || {
+            ensure!(
+                config.revision() == revision,
+                "simplex_voice_policy_changed"
+            );
+            Ok(())
+        };
+        check()?;
+        Ok(NoteSpeech {
+            revision,
+            job: crate::tts::SpeechJob::start_guarded(manager.clone(), check),
+            manager,
         })
-        .await??;
-        let duration = encoded.message_duration_secs();
-        let audio = encoded.m4a;
-        ensure!(audio.len() <= notes::MAX_AUDIO, "simplex_voice_size_limit");
+    }
+    fn wants_note(&self, contact: &str, force: bool) -> bool {
+        use zeroclaw_config::multi_agent::OutputModality;
+        let config = self.inner.config.read();
+        let matches = |modality| {
+            config
+                .channel_modality_peers("simplex", &self.inner.alias, modality)
+                .iter()
+                .any(|peer| zeroclaw_config::schema::peer_grant_identity(peer) == Some(contact))
+        };
+        !matches(OutputModality::Text) && (force || matches(OutputModality::Voice))
+    }
+    fn call_transcription_generation(&self, contact: &str, call_id: &str) -> CancellationToken {
+        self.inner
+            .call_transcriptions
+            .lock()
+            .entry((contact.to_string(), call_id.to_string()))
+            .or_default()
+            .clone()
+    }
+    fn invalidate_call_transcription(&self, contact: &str, call_id: &str) {
+        let mut call_transcriptions = self.inner.call_transcriptions.lock();
+        if let Some(generation) =
+            call_transcriptions.remove(&(contact.to_string(), call_id.to_string()))
+        {
+            generation.cancel();
+        }
+        let prefix = format!("{call_id}/");
+        self.inner
+            .transcripts
+            .lock()
+            .retain(|(scope_contact, scope), _| {
+                scope_contact != contact || !scope.starts_with(&prefix)
+            });
+    }
+    async fn report_event_failure(&self, contact: &str, voice: bool, error: anyhow::Error) {
+        if voice && let Err(notice_error) = self.voice_notice(contact, false).await {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_attrs(json!({"error": notice_error.to_string()})),
+                "simplex_voice_note_failure_notice_failed"
+            );
+        }
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(json!({"error": error.to_string()})),
+            "SimpleX event processing failed"
+        );
+    }
+    async fn voice_notice(&self, contact: &str, outgoing: bool) -> Result<()> {
+        if !self.allowed(contact, false) {
+            return Ok(());
+        }
+        let text = zeroclaw_runtime::i18n::get_required_cli_string(if outgoing {
+            "channel-simplex-voice-reply-failed"
+        } else {
+            "channel-simplex-voice-note-failed"
+        });
+        self.request(json!({"type":"send", "contact":contact, "text":text}))
+            .await
+    }
+    async fn finish_reply(
+        &self,
+        recipient: &str,
+        mut draft: Option<VoiceDraft>,
+        draft_id: Option<&str>,
+        text: &str,
+        suppress_voice: bool,
+        force_voice: bool,
+    ) -> Result<()> {
         ensure!(
             self.allowed(recipient, false),
             "simplex_contact_not_authorized"
         );
-        Ok::<_, anyhow::Error>((
-            note.revision,
-            base64::engine::general_purpose::STANDARD.encode(audio),
-            duration,
-        ))
-    }
-    .await;
-    match result {
-        Ok(audio) => voice = Some(audio),
-        Err(_) => {
-            // Synthesis has no transport effect. Preserve the text response.
+        if let Some(draft) = &draft {
+            ensure!(draft.contact == recipient, "simplex_draft_scope_mismatch");
+            ensure!(!draft.cancelled, "simplex_draft_cancelled");
+        }
+        let is_call = draft.as_ref().is_some_and(|d| !d.scope.is_empty());
+        let suppress_voice =
+            suppress_voice || text.trim() == crate::orchestrator::SESSION_INTERRUPTED_MARKER;
+        let live_text = draft.as_mut().and_then(|draft| draft.text.as_mut());
+        let text_committed = if let (Some(live), Some(id)) = (live_text, draft_id) {
+            live.stop().await?;
+            // Commit the text immediately; speech may still be synthesizing.
+            // Never replace an uncertain edit with a second full text send.
+            self.request(json!({"type":"live_finish","contact":recipient,"draft":id,"text":text}))
+                .await
+                .map_err(|_| {
+                    anyhow::Error::new(zeroclaw_api::channel::FinalizeUncertainDelivery {
+                        reason: "simplex_live_finalization_failed".into(),
+                    })
+                })?;
+            true
+        } else {
+            false
+        };
+        let mut voice = None;
+        if !is_call && !suppress_voice && self.wants_note(recipient, force_voice) {
+            let prepared = draft.as_mut().and_then(|d| d.note.take());
+            let result = async {
+                let note = match prepared {
+                    Some(note) if note.revision == self.inner.config.revision() => note,
+                    _ => self.start_note(recipient, force_voice)?,
+                };
+                let parts = note.job.finish(text).await?;
+                let format = note_audio::ProviderAudioFormat::from_output_format(
+                    note.manager.agent_output_format().unwrap_or("wav"),
+                )?;
+                let encoded = tokio::task::spawn_blocking(move || {
+                    note_audio::encode_voice_note(&parts, format, Default::default())
+                })
+                .await??;
+                let duration = encoded.message_duration_secs();
+                let audio = encoded.m4a;
+                ensure!(audio.len() <= notes::MAX_AUDIO, "simplex_voice_size_limit");
+                ensure!(
+                    self.allowed(recipient, false),
+                    "simplex_contact_not_authorized"
+                );
+                Ok::<_, anyhow::Error>((
+                    note.revision,
+                    base64::engine::general_purpose::STANDARD.encode(audio),
+                    duration,
+                ))
+            }
+            .await;
+            match result {
+                Ok(audio) => voice = Some(audio),
+                Err(_) => {
+                    // Synthesis has no transport effect. Preserve the text response.
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail),
+                        "SimpleX voice note synthesis failed; delivering text"
+                    );
+                }
+            }
+        }
+        // Live text is committed independently. Direct non-draft replies retain
+        // their combined text/note boundary; speech failure must not repeat text.
+        if !suppress_voice
+            && let Some(mut draft) = draft
+            && let Err(error) = draft.finish(text).await
+        {
+            // Text is the final delivery boundary. A handled speech failure
+            // must not turn an unattempted text send into uncertain capture.
             ::zeroclaw_log::record!(
                 WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail),
-                "SimpleX voice note synthesis failed; delivering text"
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_attrs(json!({"error": error.to_string()})),
+                "SimpleX speech failed; delivering final text"
             );
         }
-    }
-}
-// Live text is committed independently. Direct non-draft replies retain
-// their combined text/note boundary; speech failure must not repeat text.
-if !suppress_voice
-    && let Some(mut draft) = draft
-    && let Err(error) = draft.finish(text).await
-{
-    // Text is the final delivery boundary. A handled speech failure
-    // must not turn an unattempted text send into uncertain capture.
-    ::zeroclaw_log::record!(
-        WARN,
-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-            .with_attrs(json!({"error": error.to_string()})),
-        "SimpleX speech failed; delivering final text"
-    );
-}
-let text = if text_committed { "" } else { text };
-if let Some((revision, audio, duration)) = voice
-    && self.inner.config.revision() == revision
-    && self.allowed(recipient, false)
-    && self.wants_note(recipient, force_voice)
-{
-    match self
-        .native_send_note(recipient, text, &audio, duration, revision)
-        .await
-    {
-        Ok(()) => return Ok(()),
-        Err(error) if text_committed => {
-            let _ = self.voice_notice(recipient, true).await;
-            return if error.is::<zeroclaw_api::channel::FinalizeUncertainDelivery>() {
-                Err(
-                    zeroclaw_api::channel::FinalizePartialDelivery { delivered: 1 }
-                        .into(),
-                )
-            } else {
-                Ok(())
-            };
+        let text = if text_committed { "" } else { text };
+        if let Some((revision, audio, duration)) = voice
+            && self.inner.config.revision() == revision
+            && self.allowed(recipient, false)
+            && self.wants_note(recipient, force_voice)
+        {
+            match self
+                .native_send_note(recipient, text, &audio, duration, revision)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) if text_committed => {
+                    let _ = self.voice_notice(recipient, true).await;
+                    return if error.is::<zeroclaw_api::channel::FinalizeUncertainDelivery>() {
+                        Err(zeroclaw_api::channel::FinalizePartialDelivery { delivered: 1 }.into())
+                    } else {
+                        Ok(())
+                    };
+                }
+                Err(error) if error.is::<zeroclaw_api::channel::FinalizeUndelivered>() => {}
+                Err(error) => return Err(error),
+            }
         }
-        Err(error) if error.is::<zeroclaw_api::channel::FinalizeUndelivered>() => {}
-        Err(error) => return Err(error),
+        if text_committed {
+            return Ok(());
+        }
+        self.send_native_text(&SendMessage::new(text, recipient))
+            .await
     }
-}
-if text_committed {
-    return Ok(());
-}
-self.send_native_text(&SendMessage::new(text, recipient)).await
-}
 
-fn stream_authorized(&self, contact: &str, call: &str) -> bool {
-if !self.allowed(contact, true) {
-    return false;
-}
-let config = self.inner.config.read();
-if !config.transcription.enabled {
-    return false;
-}
-let selected = config
-    .agent_for_channel(&format!("simplex.{}", self.inner.alias))
-    .and_then(|owner| config.agents.get(owner))
-    .and_then(|agent| {
-        config
-            .providers
-            .transcription
-            .compatible_endpoint(&agent.transcription_provider)
-    })
-    .and_then(|provider| provider.stream_uri.as_deref());
-self.inner
-    .recognition
-    .lock()
-    .get(call)
-    .is_some_and(|resource| selected == Some(resource.endpoint.as_str()))
-}
-async fn start_recognition(
-&self,
-contact: &str,
-call_id: &str,
-tx: &mpsc::Sender<ChannelMessage>,
-) -> Result<bool> {
-let config = self.inner.config.snapshot();
-let owner = config
-    .agent_for_channel(&format!("simplex.{}", self.inner.alias))
-    .context("simplex_unowned_channel")?;
-if let Some(uri) = config
-    .agents
-    .get(owner)
-    .and_then(|agent| {
-        config
-            .providers
-            .transcription
-            .compatible_endpoint(&agent.transcription_provider)
-    })
-    .and_then(|provider| provider.stream_uri.as_deref())
-{
-    ensure!(
-        zeroclaw_config::simplex::live_transcription_url_allowed(uri),
-        "simplex_live_requires_loopback"
-    );
-}
-let Some(session) = LiveVoiceSession::connect(&config, owner).await? else {
-    return Ok(false);
-};
-let endpoint = session.endpoint().to_owned();
-let audio = session.audio();
-let call = SimplexLiveCall {
-    inner: Arc::downgrade(&self.inner),
-    contact: contact.to_owned(),
-    call: call_id.to_owned(),
-    tx: tx.clone(),
-};
-// Hold registration until the worker is visible to authorization.
-let mut recognition = self.inner.recognition.lock();
-let worker = zeroclaw_spawn::spawn!(async move {
-    if let Err(error) = session.run(&call).await {
-        let Some(inner) = call.inner.upgrade() else {
-            return;
-        };
-        let channel = SimplexChannel { inner };
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                .with_attrs(json!({"error": error.to_string()})),
-            "simplex_live_recognition_failed"
-        );
-        if channel.allowed(&call.contact, false) {
-            let text = zeroclaw_runtime::i18n::get_required_cli_string(
-                "channel-simplex-live-recognition-failed",
-            );
-            let _ = channel
-                .request(json!({"type":"send","contact":call.contact,"text":text}))
-                .await;
+    fn stream_authorized(&self, contact: &str, call: &str) -> bool {
+        if !self.allowed(contact, true) {
+            return false;
         }
-        let _ = channel
-            .request(json!({"type":"hangup","contact":call.contact,"call_id":call.call}))
-            .await;
-    }
-});
-recognition.insert(
-    call_id.into(),
-    CallRecognition {
-        audio,
-        endpoint,
-        events: worker,
-    },
-);
-Ok(true)
-}
-async fn playback_observation(
-&self,
-event: &Value,
-tx: &mpsc::Sender<ChannelMessage>,
-interrupt: bool,
-) -> Result<()> {
-let contact = event["contact"].as_str().unwrap_or("");
-if !self.allowed(contact, true) {
-    return Ok(());
-}
-let report = &event["playback"];
-let text = if report["interrupted"] == true {
-    let completed = report["completed"]
-        .as_array()
-        .context("simplex_playback_report_invalid")?
-        .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let partial = report["partial"]["text"].as_str().unwrap_or("");
-    ensure!(
-        completed.len() + partial.len() <= 262144,
-        "simplex_playback_report_limit"
-    );
-    zeroclaw_runtime::i18n::get_required_cli_string_with_args(
-        "channel-simplex-playback-interrupted",
-        &[
-            ("completed", completed.as_str()),
-            ("partial", partial),
-            (
-                "played",
-                &report["partial"]["played_ms"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .to_string(),
-            ),
-            (
-                "duration",
-                &report["partial"]["duration_ms"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .to_string(),
-            ),
-        ],
-    )
-} else {
-    String::new()
-};
-if !interrupt && text.is_empty() {
-    return Ok(());
-}
-tx.send(ChannelMessage {
-    id: uuid::Uuid::new_v4().to_string(),
-    sender: contact.into(),
-    platform_sender_id: Some(contact.into()),
-    reply_target: contact.into(),
-    channel: "simplex".into(),
-    channel_alias: Some(self.inner.alias.clone()),
-    content: text,
-    passive_context: true,
-    control: interrupt.then_some(ChannelControl::Interrupt),
-    timestamp: std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs(),
-    thread_ts: event["scope"].as_str().map(str::to_string),
-    interruption_scope_id: event["call_id"].as_str().map(str::to_string),
-    ..Default::default()
-})
-.await
-.context("simplex_dispatch_closed")
-}
-async fn event(&self, event: Value, tx: &mpsc::Sender<ChannelMessage>) -> Result<()> {
-let kind = event["type"].as_str().unwrap_or("");
-let contact = event["contact"].as_str().unwrap_or("");
-if matches!(kind, "interrupted" | "call_ended") {
-    // Only this call's batch work is stale. Ordinary text and notes
-    // from the same contact retain their own order and token.
-    self.invalidate_call_transcription(contact, event["call_id"].as_str().unwrap_or(""));
-}
-        if matches!(kind, "interrupted" | "call_ended") {
-    // Deliver interruption control before waiting for text cleanup ACKs.
-    // A slow platform edit must never delay cancellation of the model.
-    self.playback_observation(
-        &event,
-        tx,
-        kind == "interrupted" || event["interrupt_on_end"] == true,
-    )
-    .await?;
-    // The reader cancels speech immediately. Settle text here, where
-    // awaiting an edit ACK cannot block the reader that receives it.
-    let call_id = event["call_id"].as_str().unwrap_or("");
-    self.cancel_call_drafts(contact, call_id).await?;
-}
-if kind == "interrupted" {
-    return Ok(());
-}
-if kind == "call_audio" {
-    let call = event["call_id"]
-        .as_str()
-        .context("simplex_call_id_missing")?;
-    if !self.stream_authorized(contact, call) {
-        return self
-            .request(json!({"type":"hangup","contact":contact,"call_id":call}))
-            .await;
-    }
-    let sender = self
-        .inner
-        .recognition
-        .lock()
-        .get(call)
-        .map(|r| r.audio.clone());
-    if let Some(sender) = sender {
-        let pcm = base64::engine::general_purpose::STANDARD
-            .decode(event["audio"].as_str().context("simplex_audio_missing")?)?;
-        if let Err(error) = sender.send_pcm(pcm).await {
-            self.inner.recognition.lock().remove(call);
-            self.request(json!({"type":"hangup","contact":contact,"call_id":call}))
-                .await?;
-            return Err(error.context("simplex_live_audio_failed"));
+        let config = self.inner.config.read();
+        if !config.transcription.enabled {
+            return false;
         }
+        let selected = config
+            .agent_for_channel(&format!("simplex.{}", self.inner.alias))
+            .and_then(|owner| config.agents.get(owner))
+            .and_then(|agent| {
+                config
+                    .providers
+                    .transcription
+                    .compatible_endpoint(&agent.transcription_provider)
+            })
+            .and_then(|provider| provider.stream_uri.as_deref());
+        self.inner
+            .recognition
+            .lock()
+            .get(call)
+            .is_some_and(|resource| selected == Some(resource.endpoint.as_str()))
     }
-    return Ok(());
-}
-if kind == "call_ended" {
-    if let Some(call) = event["call_id"].as_str() {
-        self.inner.recognition.lock().remove(call);
-    }
-    return Ok(());
-}
-if kind == "voice_transfer_failed" {
-    return self.voice_notice(contact, event["outgoing"] == true).await;
-}
-if kind == "voice_invitation" {
-    if !self.allowed(contact, false) {
-        return Ok(());
-    }
-    let limits = {
-        let config = self.inner.config.read();
-        (
-            config.transcription.enabled,
-            config.transcription.max_duration_secs,
-            config
-                .transcription
-                .max_audio_bytes
-                .unwrap_or(5 * 1024 * 1024)
-                .min(5 * 1024 * 1024),
-        )
-    };
-    if !limits.0
-        || !event["duration"]
-            .as_u64()
-            .is_some_and(|n| n > 0 && n <= limits.1)
-        || !event["bytes"]
-            .as_u64()
-            .is_some_and(|n| n > 0 && n <= limits.2 as u64)
-    {
-        return self.voice_notice(contact, false).await;
-    }
-    return self
-        .request(json!({"type":"receive_voice", "contact":contact,
-        "message_id":event["id"], "file_id":event["file_id"], "filename":event["filename"],
-        "max_duration":limits.1, "max_bytes":limits.2}))
-        .await;
-}
-if !matches!(kind, "message" | "utterance" | "voice_note")
-    || !self.allowed(contact, kind == "utterance")
-{
-    return Ok(());
-}
-let call = kind == "utterance";
-let voice = call || kind == "voice_note";
-let generation = if call {
-    self.call_transcription_generation(
-        contact,
-        event["call_id"]
-            .as_str()
-            .context("simplex_call_id_missing")?,
-    )
-} else {
-    CancellationToken::new()
-};
-self.message_event(event, voice, call, generation, tx).await
-}
-async fn message_event(
-&self,
-event: Value,
-voice: bool,
-call: bool,
-generation: CancellationToken,
-tx: &mpsc::Sender<ChannelMessage>,
-) -> Result<()> {
-ensure!(!generation.is_cancelled(), "simplex_message_cancelled");
-let contact = event["contact"]
-    .as_str()
-    .context("simplex_contact_missing")?;
-if !self.allowed(contact, call) {
-    return Ok(());
-}
-let mut text = if voice {
-    let prepare_started = std::time::Instant::now();
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(event["audio"].as_str().context("simplex_audio_missing")?)?;
-    ensure!(
-        if call {
-            bytes.len() <= 1_000_000 && bytes.starts_with(b"RIFF")
-        } else {
-            !bytes.is_empty() && bytes.len() <= 5 * 1024 * 1024
-        },
-        "simplex_invalid_utterance"
-    );
-    let manager = {
-        let config = self.inner.config.read();
-        ensure!(
-            config.transcription.enabled,
-            "simplex_transcription_disabled"
-        );
-        ensure!(
-            call || event["duration"].as_f64().is_some_and(
-                |n| n > 0.0 && n <= config.transcription.max_duration_secs as f64
-            ),
-            "simplex_voice_duration_limit"
-        );
+    async fn start_recognition(
+        &self,
+        contact: &str,
+        call_id: &str,
+        tx: &mpsc::Sender<ChannelMessage>,
+    ) -> Result<bool> {
+        let config = self.inner.config.snapshot();
         let owner = config
             .agent_for_channel(&format!("simplex.{}", self.inner.alias))
             .context("simplex_unowned_channel")?;
-        zeroclaw_providers::transcription::TranscriptionManager::from_config_for_agent(
-            &config,
-            Some(owner),
-        )?
-    };
-    let filename = if call {
-        "call.wav"
-    } else {
-        event["filename"]
+        if let Some(uri) = config
+            .agents
+            .get(owner)
+            .and_then(|agent| {
+                config
+                    .providers
+                    .transcription
+                    .compatible_endpoint(&agent.transcription_provider)
+            })
+            .and_then(|provider| provider.stream_uri.as_deref())
+        {
+            ensure!(
+                zeroclaw_config::simplex::live_transcription_url_allowed(uri),
+                "simplex_live_requires_loopback"
+            );
+        }
+        let Some(session) = LiveVoiceSession::connect(&config, owner).await? else {
+            return Ok(false);
+        };
+        let endpoint = session.endpoint().to_owned();
+        let audio = session.audio();
+        let call = SimplexLiveCall {
+            inner: Arc::downgrade(&self.inner),
+            contact: contact.to_owned(),
+            call: call_id.to_owned(),
+            tx: tx.clone(),
+        };
+        // Hold registration until the worker is visible to authorization.
+        let mut recognition = self.inner.recognition.lock();
+        let worker = zeroclaw_spawn::spawn!(async move {
+            if let Err(error) = session.run(&call).await {
+                let Some(inner) = call.inner.upgrade() else {
+                    return;
+                };
+                let channel = SimplexChannel { inner };
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_attrs(json!({"error": error.to_string()})),
+                    "simplex_live_recognition_failed"
+                );
+                if channel.allowed(&call.contact, false) {
+                    let text = zeroclaw_runtime::i18n::get_required_cli_string(
+                        "channel-simplex-live-recognition-failed",
+                    );
+                    let _ = channel
+                        .request(json!({"type":"send","contact":call.contact,"text":text}))
+                        .await;
+                }
+                let _ = channel
+                    .request(json!({"type":"hangup","contact":call.contact,"call_id":call.call}))
+                    .await;
+            }
+        });
+        recognition.insert(
+            call_id.into(),
+            CallRecognition {
+                audio,
+                endpoint,
+                events: worker,
+            },
+        );
+        Ok(true)
+    }
+    async fn playback_observation(
+        &self,
+        event: &Value,
+        tx: &mpsc::Sender<ChannelMessage>,
+        interrupt: bool,
+    ) -> Result<()> {
+        let contact = event["contact"].as_str().unwrap_or("");
+        if !self.allowed(contact, true) {
+            return Ok(());
+        }
+        let report = &event["playback"];
+        let text = if report["interrupted"] == true {
+            let completed = report["completed"]
+                .as_array()
+                .context("simplex_playback_report_invalid")?
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let partial = report["partial"]["text"].as_str().unwrap_or("");
+            ensure!(
+                completed.len() + partial.len() <= 262144,
+                "simplex_playback_report_limit"
+            );
+            zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+                "channel-simplex-playback-interrupted",
+                &[
+                    ("completed", completed.as_str()),
+                    ("partial", partial),
+                    (
+                        "played",
+                        &report["partial"]["played_ms"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .to_string(),
+                    ),
+                    (
+                        "duration",
+                        &report["partial"]["duration_ms"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .to_string(),
+                    ),
+                ],
+            )
+        } else {
+            String::new()
+        };
+        if !interrupt && text.is_empty() {
+            return Ok(());
+        }
+        tx.send(ChannelMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            sender: contact.into(),
+            platform_sender_id: Some(contact.into()),
+            reply_target: contact.into(),
+            channel: "simplex".into(),
+            channel_alias: Some(self.inner.alias.clone()),
+            content: text,
+            passive_context: true,
+            control: interrupt.then_some(ChannelControl::Interrupt),
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs(),
+            thread_ts: event["scope"].as_str().map(str::to_string),
+            interruption_scope_id: event["call_id"].as_str().map(str::to_string),
+            ..Default::default()
+        })
+        .await
+        .context("simplex_dispatch_closed")
+    }
+    async fn event(&self, event: Value, tx: &mpsc::Sender<ChannelMessage>) -> Result<()> {
+        let kind = event["type"].as_str().unwrap_or("");
+        let contact = event["contact"].as_str().unwrap_or("");
+        if matches!(kind, "interrupted" | "call_ended") {
+            // Only this call's batch work is stale. Ordinary text and notes
+            // from the same contact retain their own order and token.
+            self.invalidate_call_transcription(contact, event["call_id"].as_str().unwrap_or(""));
+        }
+        if matches!(kind, "interrupted" | "call_ended") {
+            // Deliver interruption control before waiting for text cleanup ACKs.
+            // A slow platform edit must never delay cancellation of the model.
+            self.playback_observation(
+                &event,
+                tx,
+                kind == "interrupted" || event["interrupt_on_end"] == true,
+            )
+            .await?;
+            // The reader cancels speech immediately. Settle text here, where
+            // awaiting an edit ACK cannot block the reader that receives it.
+            let call_id = event["call_id"].as_str().unwrap_or("");
+            self.cancel_call_drafts(contact, call_id).await?;
+        }
+        if kind == "interrupted" {
+            return Ok(());
+        }
+        if kind == "call_audio" {
+            let call = event["call_id"]
+                .as_str()
+                .context("simplex_call_id_missing")?;
+            if !self.stream_authorized(contact, call) {
+                return self
+                    .request(json!({"type":"hangup","contact":contact,"call_id":call}))
+                    .await;
+            }
+            let sender = self
+                .inner
+                .recognition
+                .lock()
+                .get(call)
+                .map(|r| r.audio.clone());
+            if let Some(sender) = sender {
+                let pcm = base64::engine::general_purpose::STANDARD
+                    .decode(event["audio"].as_str().context("simplex_audio_missing")?)?;
+                if let Err(error) = sender.send_pcm(pcm).await {
+                    self.inner.recognition.lock().remove(call);
+                    self.request(json!({"type":"hangup","contact":contact,"call_id":call}))
+                        .await?;
+                    return Err(error.context("simplex_live_audio_failed"));
+                }
+            }
+            return Ok(());
+        }
+        if kind == "call_ended" {
+            if let Some(call) = event["call_id"].as_str() {
+                self.inner.recognition.lock().remove(call);
+            }
+            return Ok(());
+        }
+        if kind == "voice_transfer_failed" {
+            return self.voice_notice(contact, event["outgoing"] == true).await;
+        }
+        if kind == "voice_invitation" {
+            if !self.allowed(contact, false) {
+                return Ok(());
+            }
+            let limits = {
+                let config = self.inner.config.read();
+                (
+                    config.transcription.enabled,
+                    config.transcription.max_duration_secs,
+                    config
+                        .transcription
+                        .max_audio_bytes
+                        .unwrap_or(5 * 1024 * 1024)
+                        .min(5 * 1024 * 1024),
+                )
+            };
+            if !limits.0
+                || !event["duration"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0 && n <= limits.1)
+                || !event["bytes"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0 && n <= limits.2 as u64)
+            {
+                return self.voice_notice(contact, false).await;
+            }
+            return self
+                .request(json!({"type":"receive_voice", "contact":contact,
+        "message_id":event["id"], "file_id":event["file_id"], "filename":event["filename"],
+        "max_duration":limits.1, "max_bytes":limits.2}))
+                .await;
+        }
+        if !matches!(kind, "message" | "utterance" | "voice_note")
+            || !self.allowed(contact, kind == "utterance")
+        {
+            return Ok(());
+        }
+        let call = kind == "utterance";
+        let voice = call || kind == "voice_note";
+        let generation = if call {
+            self.call_transcription_generation(
+                contact,
+                event["call_id"]
+                    .as_str()
+                    .context("simplex_call_id_missing")?,
+            )
+        } else {
+            CancellationToken::new()
+        };
+        self.message_event(event, voice, call, generation, tx).await
+    }
+    async fn message_event(
+        &self,
+        event: Value,
+        voice: bool,
+        call: bool,
+        generation: CancellationToken,
+        tx: &mpsc::Sender<ChannelMessage>,
+    ) -> Result<()> {
+        ensure!(!generation.is_cancelled(), "simplex_message_cancelled");
+        let contact = event["contact"]
             .as_str()
-            .context("simplex_voice_filename_missing")?
-    };
-    let transcription_started = std::time::Instant::now();
-    let transcription = tokio::select! {
-        biased;
-        () = generation.cancelled() => return Ok(()),
-        result = manager.transcribe(&bytes, filename) => result,
-    };
-    if !call {
-        ::zeroclaw_log::record!(
+            .context("simplex_contact_missing")?;
+        if !self.allowed(contact, call) {
+            return Ok(());
+        }
+        let mut text = if voice {
+            let prepare_started = std::time::Instant::now();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(event["audio"].as_str().context("simplex_audio_missing")?)?;
+            ensure!(
+                if call {
+                    bytes.len() <= 1_000_000 && bytes.starts_with(b"RIFF")
+                } else {
+                    !bytes.is_empty() && bytes.len() <= 5 * 1024 * 1024
+                },
+                "simplex_invalid_utterance"
+            );
+            let manager = {
+                let config = self.inner.config.read();
+                ensure!(
+                    config.transcription.enabled,
+                    "simplex_transcription_disabled"
+                );
+                ensure!(
+                    call || event["duration"].as_f64().is_some_and(
+                        |n| n > 0.0 && n <= config.transcription.max_duration_secs as f64
+                    ),
+                    "simplex_voice_duration_limit"
+                );
+                let owner = config
+                    .agent_for_channel(&format!("simplex.{}", self.inner.alias))
+                    .context("simplex_unowned_channel")?;
+                zeroclaw_providers::transcription::TranscriptionManager::from_config_for_agent(
+                    &config,
+                    Some(owner),
+                )?
+            };
+            let filename = if call {
+                "call.wav"
+            } else {
+                event["filename"]
+                    .as_str()
+                    .context("simplex_voice_filename_missing")?
+            };
+            let transcription_started = std::time::Instant::now();
+            let transcription = tokio::select! {
+                biased;
+                () = generation.cancelled() => return Ok(()),
+                result = manager.transcribe(&bytes, filename) => result,
+            };
+            if !call {
+                ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_attrs(json!({
@@ -1058,356 +1054,341 @@ let mut text = if voice {
                 })),
             "simplex_voice_ingress_timing"
         );
+            }
+            transcription?
+        } else {
+            event["text"]
+                .as_str()
+                .context("simplex_text_missing")?
+                .to_string()
+        };
+        // Speech recognition is asynchronous. Recheck policy after it returns.
+        if generation.is_cancelled()
+            || (!voice && text.trim().is_empty())
+            || !self.allowed(contact, call)
+        {
+            return Ok(());
+        }
+        if call {
+            let scope = event["scope"]
+                .as_str()
+                .context("simplex_voice_scope_missing")?;
+            let Some(complete) = self.assemble_transcript(
+                contact,
+                scope,
+                &text,
+                event["finished"] == true,
+                &generation,
+            )?
+            else {
+                return Ok(());
+            };
+            text = complete;
+        }
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        ensure!(!generation.is_cancelled(), "simplex_message_cancelled");
+        self.dispatch_message(&event, text, voice, call, &generation, tx)
+            .await
     }
-    transcription?
-} else {
-    event["text"]
-        .as_str()
-        .context("simplex_text_missing")?
-        .to_string()
-};
-// Speech recognition is asynchronous. Recheck policy after it returns.
-if generation.is_cancelled()
-    || (!voice && text.trim().is_empty())
-    || !self.allowed(contact, call)
-{
-    return Ok(());
-}
-if call {
-    let scope = event["scope"]
-        .as_str()
-        .context("simplex_voice_scope_missing")?;
-    let Some(complete) = self.assemble_transcript(
-        contact,
-        scope,
-        &text,
-        event["finished"] == true,
-        &generation,
-    )?
-    else {
-        return Ok(());
-    };
-    text = complete;
-}
-if text.trim().is_empty() {
-    return Ok(());
-}
-ensure!(!generation.is_cancelled(), "simplex_message_cancelled");
-self.dispatch_message(&event, text, voice, call, &generation, tx)
-    .await
-}
-async fn dispatch_message(
-&self,
-event: &Value,
-text: String,
-voice: bool,
-call: bool,
-generation: &CancellationToken,
-tx: &mpsc::Sender<ChannelMessage>,
-) -> Result<()> {
-let contact = event["contact"]
-    .as_str()
-    .context("simplex_contact_missing")?;
-if !self.allowed(contact, call) || text.trim().is_empty() {
-    return Ok(());
-}
-let message = ChannelMessage {
-    id: event["id"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-    sender: contact.into(),
-    platform_sender_id: Some(contact.into()),
-    reply_target: contact.into(),
-    content: text,
-    channel: "simplex".into(),
-    channel_alias: Some(self.inner.alias.clone()),
-    timestamp: std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs(),
-    thread_ts: call.then(|| event["scope"].as_str().unwrap_or("").to_string()),
-    interruption_scope_id: call
-        .then(|| event["call_id"].as_str().unwrap_or("").to_string()),
-    voice_origin: voice,
-    explicitly_addressed: true,
-    ..Default::default()
-};
-tokio::select! {
-    biased;
-    () = generation.cancelled() => Ok(()),
-    result = tx.send(message) => result.context("simplex_dispatch_closed"),
-}
-}
-fn assemble_transcript(
-&self,
-contact: &str,
-scope: &str,
-text: &str,
-finished: bool,
-generation: &CancellationToken,
-) -> Result<Option<String>> {
-let mut transcripts = self.inner.transcripts.lock();
-ensure!(!generation.is_cancelled(), "simplex_message_cancelled");
-let key = (contact.to_string(), scope.to_string());
-ensure!(
-    transcripts.contains_key(&key) || transcripts.len() < 32,
-    "simplex_unfinished_turn_limit"
-);
-let combined = transcripts.entry(key.clone()).or_default();
-ensure!(
-    combined.len() + text.len() <= 256_000,
-    "simplex_transcript_limit"
-);
-if !text.trim().is_empty() {
-    if !combined.is_empty() {
-        combined.push(' ');
+    async fn dispatch_message(
+        &self,
+        event: &Value,
+        text: String,
+        voice: bool,
+        call: bool,
+        generation: &CancellationToken,
+        tx: &mpsc::Sender<ChannelMessage>,
+    ) -> Result<()> {
+        let contact = event["contact"]
+            .as_str()
+            .context("simplex_contact_missing")?;
+        if !self.allowed(contact, call) || text.trim().is_empty() {
+            return Ok(());
+        }
+        let message = ChannelMessage {
+            id: event["id"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            sender: contact.into(),
+            platform_sender_id: Some(contact.into()),
+            reply_target: contact.into(),
+            content: text,
+            channel: "simplex".into(),
+            channel_alias: Some(self.inner.alias.clone()),
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs(),
+            thread_ts: call.then(|| event["scope"].as_str().unwrap_or("").to_string()),
+            interruption_scope_id: call
+                .then(|| event["call_id"].as_str().unwrap_or("").to_string()),
+            voice_origin: voice,
+            explicitly_addressed: true,
+            ..Default::default()
+        };
+        tokio::select! {
+            biased;
+            () = generation.cancelled() => Ok(()),
+            result = tx.send(message) => result.context("simplex_dispatch_closed"),
+        }
     }
-    combined.push_str(text.trim());
-}
-Ok(if finished {
-    transcripts.remove(&key)
-} else {
-    None
-})
-}
+    fn assemble_transcript(
+        &self,
+        contact: &str,
+        scope: &str,
+        text: &str,
+        finished: bool,
+        generation: &CancellationToken,
+    ) -> Result<Option<String>> {
+        let mut transcripts = self.inner.transcripts.lock();
+        ensure!(!generation.is_cancelled(), "simplex_message_cancelled");
+        let key = (contact.to_string(), scope.to_string());
+        ensure!(
+            transcripts.contains_key(&key) || transcripts.len() < 32,
+            "simplex_unfinished_turn_limit"
+        );
+        let combined = transcripts.entry(key.clone()).or_default();
+        ensure!(
+            combined.len() + text.len() <= 256_000,
+            "simplex_transcript_limit"
+        );
+        if !text.trim().is_empty() {
+            if !combined.is_empty() {
+                combined.push(' ');
+            }
+            combined.push_str(text.trim());
+        }
+        Ok(if finished {
+            transcripts.remove(&key)
+        } else {
+            None
+        })
+    }
 }
 
 /// Runs batch-capable ingress away from the transport control task. At most
 /// one task per contact runs, so transcriptions may execute concurrently
 /// across contacts without reordering a contact's messages.
 struct OrderedMessageIngress {
-channel: SimplexChannel,
-tx: mpsc::Sender<ChannelMessage>,
-max_concurrency: usize,
-workers: JoinSet<(String, bool, Result<()>)>,
-active: HashSet<String>,
-pending: HashMap<String, VecDeque<OrderedMessage>>,
-pending_events: usize,
+    channel: SimplexChannel,
+    tx: mpsc::Sender<ChannelMessage>,
+    max_concurrency: usize,
+    workers: JoinSet<(String, bool, Result<()>)>,
+    active: HashSet<String>,
+    pending: HashMap<String, VecDeque<OrderedMessage>>,
+    pending_events: usize,
 }
 
 enum OrderedEvent {
-Ready(Value),
-Download(notes::Download),
+    Ready(Value),
+    Download(notes::Download),
 }
 
 struct OrderedMessage {
-event: OrderedEvent,
-contact: String,
-voice: bool,
-call: bool,
-generation: CancellationToken,
+    event: OrderedEvent,
+    contact: String,
+    voice: bool,
+    call: bool,
+    generation: CancellationToken,
 }
 
 impl OrderedMessageIngress {
-fn new(
-channel: SimplexChannel,
-tx: mpsc::Sender<ChannelMessage>,
-max_concurrency: usize,
-) -> Self {
-Self {
-    channel,
-    tx,
-    max_concurrency: max_concurrency.max(1),
-    workers: JoinSet::new(),
-    active: HashSet::new(),
-    pending: HashMap::new(),
-    pending_events: 0,
-}
-}
+    fn new(
+        channel: SimplexChannel,
+        tx: mpsc::Sender<ChannelMessage>,
+        max_concurrency: usize,
+    ) -> Self {
+        Self {
+            channel,
+            tx,
+            max_concurrency: max_concurrency.max(1),
+            workers: JoinSet::new(),
+            active: HashSet::new(),
+            pending: HashMap::new(),
+            pending_events: 0,
+        }
+    }
 
-fn accepts(event: &Value) -> bool {
-matches!(
-    event["type"].as_str(),
-    Some("message" | "utterance" | "voice_note")
-)
-}
+    fn accepts(event: &Value) -> bool {
+        matches!(
+            event["type"].as_str(),
+            Some("message" | "utterance" | "voice_note")
+        )
+    }
 
-fn submit(&mut self, event: Value) -> Result<()> {
-let kind = event["type"]
-    .as_str()
-    .context("simplex_event_type_missing")?;
-let contact = event["contact"]
-    .as_str()
-    .context("simplex_contact_missing")?;
-let call = kind == "utterance";
-if !self.channel.allowed(contact, call) {
-    return Ok(());
-}
-let generation = if call {
-    self.channel.call_transcription_generation(
-        contact,
-        event["call_id"]
+    fn submit(&mut self, event: Value) -> Result<()> {
+        let kind = event["type"]
             .as_str()
-            .context("simplex_call_id_missing")?,
-    )
-} else {
-    CancellationToken::new()
-};
-let contact = contact.to_string();
-let voice = call || kind == "voice_note";
-self.enqueue(OrderedMessage {
-    event: OrderedEvent::Ready(event),
-    contact,
-    voice,
-    call,
-    generation,
-})
-}
-
-fn submit_download(&mut self, download: notes::Download) -> Result<()> {
-let contact = download.contact().to_owned();
-if !self.channel.allowed(&contact, false) {
-    return Ok(());
-}
-self.enqueue(OrderedMessage {
-    event: OrderedEvent::Download(download),
-    contact,
-    voice: true,
-    call: false,
-    generation: CancellationToken::new(),
-})
-}
-
-fn enqueue(&mut self, message: OrderedMessage) -> Result<()> {
-ensure!(
-    self.pending_events < MAX_PENDING_ORDERED_MESSAGES,
-    "simplex_ordered_message_limit"
-);
-if self.active.contains(&message.contact) || self.active.len() >= self.max_concurrency {
-    self.pending_events += 1;
-    self.pending
-        .entry(message.contact.clone())
-        .or_default()
-        .push_back(message);
-} else {
-    self.start(message)?;
-}
-Ok(())
-}
-
-fn start(&mut self, message: OrderedMessage) -> Result<()> {
-ensure!(
-    self.active.len() < self.max_concurrency,
-    "simplex_ordered_worker_limit"
-);
-ensure!(
-    !self.active.contains(&message.contact),
-    "simplex_ordered_contact_active"
-);
-self.active.insert(message.contact.clone());
-let channel = self.channel.clone();
-let tx = self.tx.clone();
-self.workers.spawn(async move {
-    let event = match message.event {
-        OrderedEvent::Ready(event) => event,
-        OrderedEvent::Download(download) => download.resolve().await,
-    };
-    if event["type"] == "voice_transfer_failed" {
-        let result = channel.voice_notice(&message.contact, false).await;
-        return (message.contact, false, result);
+            .context("simplex_event_type_missing")?;
+        let contact = event["contact"]
+            .as_str()
+            .context("simplex_contact_missing")?;
+        let call = kind == "utterance";
+        if !self.channel.allowed(contact, call) {
+            return Ok(());
+        }
+        let generation = if call {
+            self.channel.call_transcription_generation(
+                contact,
+                event["call_id"]
+                    .as_str()
+                    .context("simplex_call_id_missing")?,
+            )
+        } else {
+            CancellationToken::new()
+        };
+        let contact = contact.to_string();
+        let voice = call || kind == "voice_note";
+        self.enqueue(OrderedMessage {
+            event: OrderedEvent::Ready(event),
+            contact,
+            voice,
+            call,
+            generation,
+        })
     }
-    let result = channel
-        .message_event(event, message.voice, message.call, message.generation, &tx)
-        .await;
-    (message.contact, message.voice, result)
-});
-Ok(())
-}
 
-fn has_workers(&self) -> bool {
-!self.workers.is_empty()
-}
-
-async fn join_next(
-&mut self,
-) -> Option<std::result::Result<(String, bool, Result<()>), tokio::task::JoinError>> {
-self.workers.join_next().await
-}
-
-fn pop_ready(&mut self) -> Option<OrderedMessage> {
-loop {
-    let contact = self
-        .pending
-        .iter()
-        .find(|(contact, pending)| !self.active.contains(*contact) && !pending.is_empty())
-        .map(|(contact, _)| contact.clone())?;
-    let next = self.pending.get_mut(&contact).and_then(VecDeque::pop_front);
-    let Some(message) = next else {
-        self.pending.remove(&contact);
-        continue;
-    };
-    self.pending_events -= 1;
-    if message.generation.is_cancelled() {
-        continue;
+    fn submit_download(&mut self, download: notes::Download) -> Result<()> {
+        let contact = download.contact().to_owned();
+        if !self.channel.allowed(&contact, false) {
+            return Ok(());
+        }
+        self.enqueue(OrderedMessage {
+            event: OrderedEvent::Download(download),
+            contact,
+            voice: true,
+            call: false,
+            generation: CancellationToken::new(),
+        })
     }
-    if self.pending.get(&contact).is_some_and(VecDeque::is_empty) {
-        self.pending.remove(&contact);
+
+    fn enqueue(&mut self, message: OrderedMessage) -> Result<()> {
+        ensure!(
+            self.pending_events < MAX_PENDING_ORDERED_MESSAGES,
+            "simplex_ordered_message_limit"
+        );
+        if self.active.contains(&message.contact) || self.active.len() >= self.max_concurrency {
+            self.pending_events += 1;
+            self.pending
+                .entry(message.contact.clone())
+                .or_default()
+                .push_back(message);
+        } else {
+            self.start(message)?;
+        }
+        Ok(())
     }
-    return Some(message);
-}
-}
 
-fn fill_slots(&mut self) -> Result<()> {
-while self.active.len() < self.max_concurrency {
-    let Some(message) = self.pop_ready() else {
-        return Ok(());
-    };
-    self.start(message)?;
-}
-Ok(())
-}
+    fn start(&mut self, message: OrderedMessage) -> Result<()> {
+        ensure!(
+            self.active.len() < self.max_concurrency,
+            "simplex_ordered_worker_limit"
+        );
+        ensure!(
+            !self.active.contains(&message.contact),
+            "simplex_ordered_contact_active"
+        );
+        self.active.insert(message.contact.clone());
+        let channel = self.channel.clone();
+        let tx = self.tx.clone();
+        self.workers.spawn(async move {
+            let event = match message.event {
+                OrderedEvent::Ready(event) => event,
+                OrderedEvent::Download(download) => download.resolve().await,
+            };
+            if event["type"] == "voice_transfer_failed" {
+                let result = channel.voice_notice(&message.contact, false).await;
+                return (message.contact, false, result);
+            }
+            let result = channel
+                .message_event(event, message.voice, message.call, message.generation, &tx)
+                .await;
+            (message.contact, message.voice, result)
+        });
+        Ok(())
+    }
 
-async fn complete(
-&mut self,
-joined: std::result::Result<(String, bool, Result<()>), tokio::task::JoinError>,
-) -> Result<()> {
-let (contact, voice, result) = joined.context("simplex_ordered_message_worker_failed")?;
-self.active.remove(&contact);
-self.fill_slots()?;
-if let Err(error) = result {
-    self.channel
-        .report_event_failure(&contact, voice, error)
-        .await;
-}
-Ok(())
-}
+    fn has_workers(&self) -> bool {
+        !self.workers.is_empty()
+    }
 
-async fn drain(&mut self) -> Result<()> {
-while self.has_workers() {
-    let joined = self
-        .join_next()
-        .await
-        .context("simplex_ordered_message_worker_missing")?;
-    self.complete(joined).await?;
-}
-ensure!(
-    self.pending_events == 0,
-    "simplex_ordered_message_worker_missing"
-);
-Ok(())
-}
+    async fn join_next(
+        &mut self,
+    ) -> Option<std::result::Result<(String, bool, Result<()>), tokio::task::JoinError>> {
+        self.workers.join_next().await
+    }
+
+    fn pop_ready(&mut self) -> Option<OrderedMessage> {
+        loop {
+            let contact = self
+                .pending
+                .iter()
+                .find(|(contact, pending)| !self.active.contains(*contact) && !pending.is_empty())
+                .map(|(contact, _)| contact.clone())?;
+            let next = self.pending.get_mut(&contact).and_then(VecDeque::pop_front);
+            let Some(message) = next else {
+                self.pending.remove(&contact);
+                continue;
+            };
+            self.pending_events -= 1;
+            if message.generation.is_cancelled() {
+                continue;
+            }
+            if self.pending.get(&contact).is_some_and(VecDeque::is_empty) {
+                self.pending.remove(&contact);
+            }
+            return Some(message);
+        }
+    }
+
+    fn fill_slots(&mut self) -> Result<()> {
+        while self.active.len() < self.max_concurrency {
+            let Some(message) = self.pop_ready() else {
+                return Ok(());
+            };
+            self.start(message)?;
+        }
+        Ok(())
+    }
+
+    async fn complete(
+        &mut self,
+        joined: std::result::Result<(String, bool, Result<()>), tokio::task::JoinError>,
+    ) -> Result<()> {
+        let (contact, voice, result) = joined.context("simplex_ordered_message_worker_failed")?;
+        self.active.remove(&contact);
+        self.fill_slots()?;
+        if let Err(error) = result {
+            self.channel
+                .report_event_failure(&contact, voice, error)
+                .await;
+        }
+        Ok(())
+    }
 }
 
 impl zeroclaw_api::attribution::Attributable for SimplexChannel {
-fn role(&self) -> zeroclaw_api::attribution::Role {
-zeroclaw_api::attribution::Role::Channel(zeroclaw_api::attribution::ChannelKind::Simplex)
-}
-fn alias(&self) -> &str {
-&self.inner.alias
-}
+    fn role(&self) -> zeroclaw_api::attribution::Role {
+        zeroclaw_api::attribution::Role::Channel(zeroclaw_api::attribution::ChannelKind::Simplex)
+    }
+    fn alias(&self) -> &str {
+        &self.inner.alias
+    }
 }
 
 #[async_trait]
 impl Channel for SimplexChannel {
-fn name(&self) -> &str {
-"simplex"
-}
-fn uses_cancel_token(&self) -> bool {
-true
-}
-fn set_cancel_token(&self, token: CancellationToken) {
-*self.inner.cancel.lock() = token;
-}
+    fn name(&self) -> &str {
+        "simplex"
+    }
+    fn uses_cancel_token(&self) -> bool {
+        true
+    }
+    fn set_cancel_token(&self, token: CancellationToken) {
+        *self.inner.cancel.lock() = token;
+    }
     async fn health_check(&self) -> bool {
         let settings = self
             .inner
@@ -1425,49 +1406,49 @@ fn set_cancel_token(&self, token: CancellationToken) {
             Err(_) => false,
         }
     }
-fn supports_draft_updates(&self) -> bool {
-true
-}
-fn is_direct_message(&self, message: &ChannelMessage) -> bool {
-message.channel == "simplex"
-    && message.platform_sender_id.as_deref() == Some(message.reply_target.as_str())
-}
-async fn listen(&self, tx: mpsc::Sender<ChannelMessage>) -> Result<()> {
-let settings = self
-    .inner
-    .config
-    .read()
-    .channels
-    .simplex
-    .get(&self.inner.alias)
-    .cloned()
-    .context("simplex_alias_missing")?;
-settings.validate(&self.inner.alias)?;
-ensure!(
-    !settings.calls_enabled || cfg!(feature = "simplex-native-call"),
-    "simplex_native_calls_not_compiled"
-);
-let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
-    let cancel = self.inner.cancel.lock().clone();
-    let mut ingress =
-        OrderedMessageIngress::new(self.clone(), tx, MAX_CONCURRENT_BATCH_TRANSCRIPTIONS);
-    // Profile commands use their own socket so a slow registration
-    // cannot delay incoming messages or consume their events.
-    let menu = async {
-        if let Ok(mut cli) = cli::Cli::connect(&settings, &self.inner.alias).await {
-            let _ = cli.register_bot_menu(&simplex_bot_commands()).await;
-            let _ = recovery::recover(self, &mut cli).await;
-            notes::Notes::recover(&mut cli).await.unwrap_or_default()
-        } else {
-            Vec::new()
-        }
-    };
-    tokio::pin!(menu);
-    let mut menu_pending = true;
-    let mut expiry = tokio::time::interval(Duration::from_secs(5));
-    let mut note_tasks = JoinSet::new();
-    let mut call_tasks = JoinSet::<Result<()>>::new();
-    let listen_result = async {
+    fn supports_draft_updates(&self) -> bool {
+        true
+    }
+    fn is_direct_message(&self, message: &ChannelMessage) -> bool {
+        message.channel == "simplex"
+            && message.platform_sender_id.as_deref() == Some(message.reply_target.as_str())
+    }
+    async fn listen(&self, tx: mpsc::Sender<ChannelMessage>) -> Result<()> {
+        let settings = self
+            .inner
+            .config
+            .read()
+            .channels
+            .simplex
+            .get(&self.inner.alias)
+            .cloned()
+            .context("simplex_alias_missing")?;
+        settings.validate(&self.inner.alias)?;
+        ensure!(
+            !settings.calls_enabled || cfg!(feature = "simplex-native-call"),
+            "simplex_native_calls_not_compiled"
+        );
+        let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
+        let cancel = self.inner.cancel.lock().clone();
+        let mut ingress =
+            OrderedMessageIngress::new(self.clone(), tx, MAX_CONCURRENT_BATCH_TRANSCRIPTIONS);
+        // Profile commands use their own socket so a slow registration
+        // cannot delay incoming messages or consume their events.
+        let menu = async {
+            if let Ok(mut cli) = cli::Cli::connect(&settings, &self.inner.alias).await {
+                let _ = cli.register_bot_menu(&simplex_bot_commands()).await;
+                let _ = recovery::recover(self, &mut cli).await;
+                notes::Notes::recover(&mut cli).await.unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+        tokio::pin!(menu);
+        let mut menu_pending = true;
+        let mut expiry = tokio::time::interval(Duration::from_secs(5));
+        let mut note_tasks = JoinSet::new();
+        let mut call_tasks = JoinSet::<Result<()>>::new();
+        let listen_result = async {
         loop {
         tokio::select! {
             () = cancel.cancelled() => return Ok(()),
@@ -1551,18 +1532,18 @@ let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
         }
         }
     }.await;
-    #[cfg(feature = "simplex-native-call")]
-    {
-        if let Some(call) = self.inner.native_call.lock().as_ref() {
-            call.cancel();
+        #[cfg(feature = "simplex-native-call")]
+        {
+            if let Some(call) = self.inner.native_call.lock().as_ref() {
+                call.cancel();
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while call_tasks.join_next().await.is_some() {}
+            })
+            .await;
         }
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
-            while call_tasks.join_next().await.is_some() {}
-        })
-        .await;
+        listen_result
     }
-    listen_result
-}
     async fn send(&self, message: &SendMessage) -> Result<()> {
         ensure!(
             self.allowed(&message.recipient, false),
@@ -1715,10 +1696,7 @@ let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
             live.stop().await?;
             let request = json!({"type":"live_flush","contact":recipient,"draft":id,"text":suffix,
                 "receipt":format!("{:x}",Sha256::digest(text.as_bytes()))});
-            eprintln!("flush_draft_turn: sending {request:?}");
-            let result = self.request(request).await;
-            eprintln!("flush_draft_turn: result {result:?}");
-            result
+            self.request(request).await
         } else {
             self.request(json!({"type":"send", "contact":recipient, "text":suffix}))
                 .await
@@ -1929,39 +1907,26 @@ impl LiveTextDraft {
         let channel = Arc::downgrade(&channel.inner);
         let worker = zeroclaw_spawn::spawn!(async move {
             let mut last = tokio::time::Instant::now() - Duration::from_millis(500);
-            let mut iterations = 0;
             loop {
-                iterations += 1;
-                eprintln!("worker: iteration {iterations}");
-                eprintln!("worker: before await, iteration {iterations}");
-                let changed = {
-                    eprintln!("worker: about to await rx.changed()");
-                    let c = rx.changed().await;
-                    c
-                };
-                eprintln!("worker: after await");
-                if changed.is_err() { return Ok(()); }
-                eprintln!("worker: after changed, iteration {iterations}");
-                eprintln!("worker: last={:?}", last);
+                let changed = rx.changed().await;
+                if changed.is_err() {
+                    return Ok(());
+                }
                 tokio::select! {
-                    () = stop.cancelled() => { eprintln!("worker: cancelled2"); return Ok(()); },
-                    () = tokio::time::sleep_until(last + Duration::from_millis(500)) => { eprintln!("worker: slept"); }
+                    () = stop.cancelled() => return Ok(()),
+                    () = tokio::time::sleep_until(last + Duration::from_millis(500)) => {}
                 }
                 let frame = rx.borrow_and_update().clone();
                 let Some(frame) = frame else {
-                    eprintln!("worker: frame none");
                     continue;
                 };
                 let Some(inner) = channel.upgrade() else {
-                    eprintln!("worker: upgrade failed");
                     return Ok(());
                 };
                 let channel = SimplexChannel { inner };
                 if !channel.allowed(&contact, false) {
-                    eprintln!("worker: not allowed");
                     return Ok(());
                 }
-                eprintln!("worker: sending {:?}", frame.text);
                 // Let admitted edits settle their receipts even if cancellation
                 // arrives while the CLI acknowledgement is in flight.
                 let result = channel
@@ -1970,8 +1935,6 @@ impl LiveTextDraft {
                         "contact":contact,"draft":id,"text":frame.text}),
                     )
                     .await;
-                eprintln!("worker: result {result:?}");
-                eprintln!("worker: last set");
                 if result.is_err() {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -1980,15 +1943,14 @@ impl LiveTextDraft {
                     );
                 }
                 last = tokio::time::Instant::now();
-                eprintln!("worker: iteration done");
             }
         });
         let hb_cancel = cancel.clone();
         let _hb = zeroclaw_spawn::spawn!(async move {
             loop {
                 tokio::select! {
-                    () = hb_cancel.cancelled() => { eprintln!("hb: cancelled"); return; },
-                    () = tokio::time::sleep(Duration::from_millis(250)) => { eprintln!("hb: tick"); },
+                    () = hb_cancel.cancelled() => return,
+                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
                 }
             }
         });
@@ -1999,7 +1961,6 @@ impl LiveTextDraft {
         }
     }
     fn update(&self, text: &str, status: bool) {
-        eprintln!("LiveTextDraft.update: worker={:?} text={:?}", self.worker.is_some(), text);
         if self.worker.is_some() {
             self.updates.send_replace(Some(LiveTextFrame {
                 text: text.into(),
@@ -2519,28 +2480,6 @@ mod tests {
         assert_eq!(ingress.pending_events, 0);
     }
     #[tokio::test]
-    async fn debug_raw_frames() {
-        let (channel, live) = fixture();
-        let (_address, commands, server) = cli_socket(
-            &live,
-            vec![
-                json!({"type":"newChatItems","chatItems":[{"chatInfo":{"type":"direct","contact":{"contactId":17}},"chatItem":{"chatDir":{"type":"directSnd"},"meta":{"itemId":1}}}]}),
-                json!({"type":"cmdOk"}),
-                json!({"type":"cmdOk"}),
-            ],
-        ).await;
-        let id = channel
-            .send_draft(&SendMessage::new("", "17"))
-            .await
-            .unwrap()
-            .unwrap();
-        eprintln!("after send_draft, flushing");
-        channel.flush_draft_turn("17", &id, "I will check that now.").await.unwrap();
-        eprintln!("after flush");
-        server.abort();
-    }
-
-    #[tokio::test]
     async fn live_text_waits_in_processing_until_reasoning_is_observed() {
         let (channel, live) = fixture();
         // live_start, then one live_status per lifecycle transition.
@@ -2570,8 +2509,6 @@ mod tests {
                 .unwrap();
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
-        eprintln!("DEBUG frames after 500ms: {:?}", commands.lock());
-        eprintln!("DEBUG native_live keys: {:?}", channel.inner.native_live.lock().keys().collect::<Vec<_>>());
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let done = commands
@@ -2592,15 +2529,19 @@ mod tests {
         })
         .await
         .unwrap();
-        eprintln!("frames: {:?}", commands.lock());
         let commands = commands.lock().clone();
-        assert!(commands[0]["cmd"].as_str().unwrap().starts_with("/_send @17 live=on"));
         assert!(
-            commands
-                .iter()
-                .skip(1)
-                .all(|value| value["cmd"].as_str().unwrap().starts_with("/_update item @17"))
+            commands[0]["cmd"]
+                .as_str()
+                .unwrap()
+                .starts_with("/_send @17 live=on")
         );
+        assert!(commands.iter().skip(1).all(|value| {
+            value["cmd"]
+                .as_str()
+                .unwrap()
+                .starts_with("/_update item @17")
+        }));
         channel.cancel_draft("17", &id).await.unwrap();
         server.abort();
     }
@@ -2662,13 +2603,11 @@ mod tests {
         assert!(updates.len() < 5);
         let last = updates.last().unwrap()["cmd"].as_str().unwrap();
         assert!(last.contains("Visible partial 99"));
-        assert!(
-            frames
-                .iter()
-                .all(|value| value["cmd"]
-                    .as_str()
-                    .is_none_or(|cmd| !cmd.contains("private tool arguments")))
-        );
+        assert!(frames.iter().all(|value| {
+            value["cmd"]
+                .as_str()
+                .is_none_or(|cmd| !cmd.contains("private tool arguments"))
+        }));
         assert!(channel.cancel_draft("18", &id).await.is_err());
         assert!(channel.inner.drafts.lock().contains_key(&id));
         channel
@@ -2686,13 +2625,11 @@ mod tests {
                 .is_some()
         );
         assert_eq!(commands.lock().len(), before);
-        assert!(
-            frames
-                .iter()
-                .all(|value| value["cmd"]
-                    .as_str()
-                    .is_none_or(|cmd| !cmd.starts_with("/_send @17 json")))
-        );
+        assert!(frames.iter().all(|value| {
+            value["cmd"]
+                .as_str()
+                .is_none_or(|cmd| !cmd.starts_with("/_send @17 json"))
+        }));
         server.abort();
     }
     #[tokio::test]
@@ -2930,13 +2867,11 @@ mod tests {
             .collect();
         assert_eq!(updates.len(), 1);
         assert!(updates[0]["cmd"].as_str().unwrap().contains("First frame"));
-        assert!(
-            frames
-                .iter()
-                .all(|value| value["cmd"]
-                    .as_str()
-                    .is_none_or(|cmd| !cmd.contains("Must not leave after revocation")))
-        );
+        assert!(frames.iter().all(|value| {
+            value["cmd"]
+                .as_str()
+                .is_none_or(|cmd| !cmd.contains("Must not leave after revocation"))
+        }));
         server.abort();
     }
     #[test]
@@ -3558,11 +3493,7 @@ mod tests {
         config.transcription.enabled = true;
         config.transcription.max_duration_secs = 600;
         live.publish(live.next_revision().unwrap(), config).unwrap();
-        let (_address, commands, server) = cli_socket(
-            &live,
-            vec![json!({"type":"cmdOk"})],
-        )
-        .await;
+        let (_address, commands, server) = cli_socket(&live, vec![json!({"type":"cmdOk"})]).await;
         let (tx, _rx) = mpsc::channel(4);
         // Contact 18 is not granted: the invitation is dropped without a CLI effect.
         channel
@@ -3708,7 +3639,8 @@ mod tests {
         );
         let final_text = sends[0]["cmd"].as_str().unwrap();
         assert!(
-            final_text.contains("processing") || final_text.contains(&simplex_progress("processing")),
+            final_text.contains("processing")
+                || final_text.contains(&simplex_progress("processing")),
             "the opener must be synthesized once, not twice"
         );
         assert!(channel.inner.drafts.lock().is_empty());
@@ -3761,30 +3693,26 @@ mod tests {
                 .filter_map(|value| value["cmd"].as_str())
                 .collect();
             assert_eq!(
-                cmds
-                    .iter()
+                cmds.iter()
                     .filter(|cmd| cmd.starts_with("/_send @17 live=on"))
                     .count(),
                 1,
                 "the live preview starts once: {cmds:?}"
             );
             assert!(
-                cmds
-                    .iter()
+                cmds.iter()
                     .filter(|cmd| cmd.starts_with("/_update item @17"))
                     .count()
                     >= 1,
                 "narration flushes edit the live item: {cmds:?}"
             );
             assert!(
-                cmds
-                    .iter()
+                cmds.iter()
                     .any(|cmd| cmd.contains("Here is the final answer.")),
                 "the final reply reaches the CLI: {cmds:?}"
             );
             assert!(
-                cmds
-                    .iter()
+                cmds.iter()
                     .all(|cmd| !cmd.contains("I will check that now.\n\nI will check that now.")),
                 "the accepted prefix is not duplicated: {cmds:?}"
             );
@@ -3870,9 +3798,9 @@ mod tests {
         );
         assert!(
             updates.iter().all(|value| {
-                value["cmd"].as_str().is_some_and(|cmd| {
-                    cmd.contains("Checking now.") && !cmd.contains("A rewrite.")
-                })
+                value["cmd"]
+                    .as_str()
+                    .is_some_and(|cmd| cmd.contains("Checking now.") && !cmd.contains("A rewrite."))
             }),
             "unconfirmed and revoked narration never reaches the CLI: {frames:?}"
         );

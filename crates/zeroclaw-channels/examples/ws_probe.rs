@@ -10,19 +10,13 @@ async fn main() {
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
         let msg = socket.next().await.unwrap();
         println!("server got: {msg:?}");
-        socket
-            .send(Message::Text("ok".into()))
-            .await
-            .unwrap();
+        socket.send(Message::Text("ok".into())).await.unwrap();
         let _ = socket.next().await;
     });
     let result = tokio_tungstenite::connect_async(format!("ws://{addr}")).await;
     println!("connect ok: {}", result.is_ok());
     if let Ok((mut socket, _)) = result {
-        socket
-            .send(Message::Text("ping".into()))
-            .await
-            .unwrap();
+        socket.send(Message::Text("ping".into())).await.unwrap();
         let reply = socket.next().await;
         println!("reply: {reply:?}");
     }
