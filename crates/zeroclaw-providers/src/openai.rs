@@ -987,6 +987,23 @@ impl ResponsesRequestIds {
     }
 }
 
+/// Carries a proof from the detached HTTP task to the polled dispatch leaf.
+/// Only a failure before calling the HTTP client can set this flag.
+#[derive(Clone, Default)]
+pub(crate) struct ResponsesRequestDelivery(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl ResponsesRequestDelivery {
+    pub(crate) fn mark_not_sent(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn settle(&self, event: &StreamResult<StreamEvent>) {
+        if event.is_err() && self.0.load(std::sync::atomic::Ordering::Acquire) {
+            crate::dispatch::accounting::finish_current_attempt_rejected_before_generation();
+        }
+    }
+}
+
 /// Drive a Responses API SSE connection to completion, emitting events on `tx`.
 /// `request_builder` must already have URL, auth headers, `Accept: text/event-stream`,
 /// and the JSON body attached. `idle_timeout` is the streaming client's
@@ -996,6 +1013,7 @@ impl ResponsesRequestIds {
 pub(crate) async fn run_responses_sse(
     request_builder: reqwest::RequestBuilder,
     tx: &tokio::sync::mpsc::Sender<StreamResult<StreamEvent>>,
+    delivery: &ResponsesRequestDelivery,
     count_tokens: bool,
     idle_timeout: super::StreamIdleBound,
 ) {
@@ -1006,7 +1024,10 @@ pub(crate) async fn run_responses_sse(
             ids.attach_client_id(&mut request);
             client.execute(request).await
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            delivery.mark_not_sent();
+            Err(error)
+        }
     };
     let http_response = match result {
         Ok(r) => r,
@@ -1663,7 +1684,12 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             Some(c) => c,
             None => {
                 let err = StreamError::ModelProvider("OpenAI API key not set".to_string());
-                return stream::once(async move { Err(err) }).boxed();
+                return stream::once(async move {
+                    crate::dispatch::accounting::finish_current_attempt_rejected_before_generation(
+                    );
+                    Err(err)
+                })
+                .boxed();
             }
         };
 
@@ -1684,6 +1710,8 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         let alias = ::zeroclaw_log::debug_enabled().then(|| self.alias.clone());
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
+        let delivery = ResponsesRequestDelivery::default();
+        let send_delivery = delivery.clone();
         let handle = ::zeroclaw_spawn::spawn!(async move {
             let (instructions, input) = build_responses_input(&messages_owned, &model);
             let instructions = instructions.filter(|text| !text.is_empty());
@@ -1739,13 +1767,21 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             }
             let request_builder = request_builder.json(&req);
 
-            run_responses_sse(request_builder, &tx, count_tokens, idle_timeout).await;
+            run_responses_sse(
+                request_builder,
+                &tx,
+                &send_delivery,
+                count_tokens,
+                idle_timeout,
+            )
+            .await;
         });
 
         let guard = AbortOnDrop::new(handle.abort_handle());
         stream::unfold((rx, guard), |(mut rx, guard)| async move {
             rx.recv().await.map(|event| (event, (rx, guard)))
         })
+        .inspect(move |event| delivery.settle(event))
         .boxed()
     }
 }
@@ -2905,6 +2941,7 @@ mod tests {
             run_responses_sse(
                 request,
                 &tx,
+                &Default::default(),
                 false,
                 crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
             ),
@@ -4611,6 +4648,7 @@ mod tests {
             run_responses_sse(
                 request,
                 &tx,
+                &Default::default(),
                 false,
                 crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT),
             ),

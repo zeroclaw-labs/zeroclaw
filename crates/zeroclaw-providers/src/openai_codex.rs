@@ -2004,6 +2004,8 @@ impl ModelProvider for OpenAiCodexModelProvider {
         let model = model.to_string();
         let count_tokens = options.count_tokens;
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
+        let delivery = crate::openai::ResponsesRequestDelivery::default();
+        let send_delivery = delivery.clone();
 
         let handle = ::zeroclaw_spawn::spawn!(async move {
             let prepared = match crate::multimodal::prepare_messages_for_provider(
@@ -2017,6 +2019,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
             {
                 Ok(prepared) => prepared,
                 Err(err) => {
+                    send_delivery.mark_not_sent();
                     let _ = tx
                         .send(Err(StreamError::ModelProvider(err.to_string())))
                         .await;
@@ -2027,6 +2030,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
             let creds = match provider.resolve_credentials().await {
                 Ok(c) => c,
                 Err(err) => {
+                    send_delivery.mark_not_sent();
                     let _ = tx
                         .send(Err(StreamError::ModelProvider(err.to_string())))
                         .await;
@@ -2091,6 +2095,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
             crate::openai::run_responses_sse(
                 request_builder,
                 &tx,
+                &send_delivery,
                 count_tokens,
                 crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
             )
@@ -2101,6 +2106,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
         stream::unfold((rx, guard), |(mut rx, guard)| async move {
             rx.recv().await.map(|event| (event, (rx, guard)))
         })
+        .inspect(move |event| delivery.settle(event))
         .boxed()
     }
 }

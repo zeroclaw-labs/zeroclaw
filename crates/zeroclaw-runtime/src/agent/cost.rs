@@ -2347,6 +2347,93 @@ mod tests {
         assert_eq!(billable_provider_attempts(attempts).count(), 1);
     }
 
+    #[tokio::test]
+    async fn goal_responses_stream_only_settles_proven_unsent_attempts_as_zero() {
+        use crate::control_plane::GoalAccountingState;
+        use futures_util::StreamExt;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_providers::{
+            openai::OpenAiResponsesModelProvider,
+            traits::{StreamError, StreamOptions},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .respond_with(ResponseTemplate::new(503).set_body_string(concat!(
+                "upstream connect error or disconnect/reset before headers. ",
+                "reset reason: connection termination",
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let fallback = PricedLeaf {
+            alias: "fallback",
+            usage: reported_usage(15, 3),
+        };
+        let messages = [ChatMessage::user("test")];
+        let request = || ChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+        };
+        for (url, unsent) in [("not a URL".to_owned(), true), (server.uri(), false)] {
+            let primary = OpenAiResponsesModelProvider::builder("primary")
+                .api_url(&url)
+                .credential(Some("fixture-key"))
+                .build();
+            let scope = AccountedChatScope::new();
+            scope
+                .scope(async {
+                    let events = ProviderDispatch::from_ref(&primary)
+                        .stream_chat(request(), "primary-model", None, StreamOptions::new(true))
+                        .collect::<Vec<_>>()
+                        .await;
+                    let [Err(StreamError::ModelProvider(message))] = events.as_slice() else {
+                        panic!("expected a single stream error");
+                    };
+                    if !unsent {
+                        assert!(message.contains("503 Service Unavailable"));
+                    }
+                    with_exact_dispatch_route(
+                        "openai.fallback".into(),
+                        "fallback-model".into(),
+                        ProviderDispatch::from_ref(&fallback).chat(
+                            request(),
+                            "fallback-model",
+                            None,
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                })
+                .await;
+            scope.mark_logical_success();
+            let report = scope.take();
+            let attempts = report.attempts();
+            assert_eq!(attempts.len(), 2);
+            match (unsent, attempts[0].outcome()) {
+                (true, AttemptUsageOutcome::RejectedBeforeGeneration)
+                | (false, AttemptUsageOutcome::OutcomeUnknown { observed: None }) => {}
+                other => panic!("unexpected first-attempt accounting: {other:?}"),
+            }
+            let settlement = goal_operation_settlement(attempts);
+            assert_eq!(
+                settlement.accounting_state,
+                if unsent {
+                    GoalAccountingState::Complete
+                } else {
+                    GoalAccountingState::OutcomeUnknown
+                }
+            );
+            assert_eq!(settlement.issues.is_empty(), unsent);
+            assert_eq!(settlement.events.len(), 1);
+            assert_eq!(settlement.events[0].provider_ref, "openai.fallback");
+            assert_eq!(settlement.events[0].usage.output_tokens, Some(3));
+        }
+    }
+
     #[test]
     fn goal_settlement_keeps_fallback_and_partial_unknown_usage_with_actual_routes() {
         let primary = goal_usage_event_for_attempt(
