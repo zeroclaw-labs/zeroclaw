@@ -263,6 +263,7 @@ fn default_eval_max_retries() -> u32 {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "agent.eval"]
 pub struct EvalConfig {
+    /// Reserved for in-loop response scoring. Only false is supported.
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_min_quality_score")]
@@ -288,9 +289,7 @@ fn default_eval_mode() -> String {
     "replay".to_string()
 }
 
-/// Configuration for the agent evaluation harness (`[eval]`), surfaced via the
-/// `zeroclaw eval` command. Distinct from `[agent.eval]`, which is the in-loop
-/// response-quality scorer.
+/// Suite and mode defaults for `zeroclaw eval run`.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "eval"]

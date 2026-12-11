@@ -70,20 +70,21 @@ is_aggregate() {
   case " $NON_ROW_FEATURES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
-# Expand `default` to the picker rows it implies: walk aggregates
-# (default-channels, etc.) until only real feature names remain. Reads the
-# graph from Cargo.toml — no hardcoded channel list.
-expand_default_features() {
-  local toml="$1" queue leaf=" " f members
-  queue=$(printf '%s' "$DEFAULT_FEATURES" | tr ',' ' ')
+# Walk aggregates (default-channels, ci-all, aliases, etc.) to find the
+# selectable feature rows implied by a feature list from Cargo.toml.
+expand_feature_rows() {
+  local toml="$1" features="$2" queue leaf=" " seen=" " f members
+  queue=$(printf '%s' "$features" | tr ',' ' ')
   while [ -n "$queue" ]; do
     f=${queue%% *}; queue=${queue#"$f"}; queue=${queue# }
-    case "$f" in dep:* | */*) continue ;; esac
+    case "$f" in '' | dep:* | */*) continue ;; esac
+    case "$seen" in *" $f "*) continue ;; esac
+    seen="$seen$f "
     if is_aggregate "$f"; then
       members=$(feature_members "$toml" "$f" | tr '\n' ' ')
       queue="$queue $members"
     else
-      case "$leaf" in *" $f "*) ;; *) leaf="$leaf$f " ;; esac
+      leaf="$leaf$f "
     fi
   done
   printf '%s' "$leaf"
@@ -353,7 +354,7 @@ install_prebuilt() {
     return 0
   fi
 
-  tmp_dir=$(mktemp -d)
+  tmp_dir=$(mktemp -d) || die "Could not create a temporary directory for the release download"
   trap 'rm -rf "$tmp_dir"' EXIT
 
   # Fetch the checksum manifest first — it lists every published asset, so we
@@ -364,6 +365,8 @@ install_prebuilt() {
   if ! curl -fsSL "$sha256_url" -o "$tmp_dir/SHA256SUMS" 2>/dev/null; then
     warn "Could not fetch SHA256SUMS — falling back to source build"
     rm -rf "$tmp_dir"
+    # tmp_dir is local to this function, so its trap cannot outlive a fallback.
+    trap - EXIT
     return 1
   fi
 
@@ -371,6 +374,7 @@ install_prebuilt() {
   if [ -z "$expected" ]; then
     warn "No pre-built binary published for $triple — falling back to source build"
     rm -rf "$tmp_dir"
+    trap - EXIT
     return 1
   fi
 
@@ -378,6 +382,7 @@ install_prebuilt() {
     {
       warn "Download failed — falling back to source build"
       rm -rf "$tmp_dir"
+      trap - EXIT
       return 1
     }
 
@@ -388,6 +393,7 @@ install_prebuilt() {
   else
     warn "No checksum tool available (sha256sum/shasum) — falling back to source build"
     rm -rf "$tmp_dir"
+    trap - EXIT
     return 1
   fi
 
@@ -396,17 +402,18 @@ install_prebuilt() {
   fi
   info "Checksum verified"
 
-  tar -xzf "$tmp_dir/$asset_name" -C "$tmp_dir"
-  mkdir -p "$CARGO_HOME/bin"
-  install -m 755 "$tmp_dir/zeroclaw" "$CARGO_HOME/bin/zeroclaw"
+  # The caller tests this function in an if statement, so set -e is inactive here.
+  tar -xzf "$tmp_dir/$asset_name" -C "$tmp_dir" || die "Could not extract the release archive $asset_name"
+  mkdir -p "$CARGO_HOME/bin" || die "Could not create the binary install directory $CARGO_HOME/bin"
+  install -m 755 "$tmp_dir/zeroclaw" "$CARGO_HOME/bin/zeroclaw" || die "Could not install zeroclaw to $CARGO_HOME/bin"
   if [ -f "$tmp_dir/$TUI_BIN_NAME" ]; then
-    install -m 755 "$tmp_dir/$TUI_BIN_NAME" "$CARGO_HOME/bin/$TUI_BIN_NAME"
+    install -m 755 "$tmp_dir/$TUI_BIN_NAME" "$CARGO_HOME/bin/$TUI_BIN_NAME" || die "Could not install $TUI_BIN_NAME to $CARGO_HOME/bin"
   fi
 
   # Install web dashboard assets bundled in the release tarball
   if [ -d "$tmp_dir/web/dist" ]; then
-    mkdir -p "$web_data_dir"
-    cp -r "$tmp_dir/web/dist/." "$web_data_dir/"
+    mkdir -p "$web_data_dir" || die "Could not create the dashboard directory $web_data_dir"
+    cp -r "$tmp_dir/web/dist/." "$web_data_dir/" || die "Could not copy dashboard files to $web_data_dir"
     info "Web dashboard installed to $web_data_dir"
   fi
 
@@ -443,7 +450,7 @@ Options:
   --list-features      Print all available features and exit
   --prefix PATH        Install everything under PATH (default: \$HOME)
                        Sets CARGO_HOME, RUSTUP_HOME, source checkout, config
-  --dry-run            Show what would happen without building or installing
+  --dry-run            Preview installation or removal without changing files
   --no-modify-path     Don't add ZeroClaw to PATH in your shell profile; just
                        print the line to add manually
   --skip-quickstart       Skip the post-install quickstart prompt
@@ -474,6 +481,13 @@ EOF
 # ── Uninstall ─────────────────────────────────────────────────────
 
 do_uninstall() {
+  if [ "$DRY_RUN" = true ]; then
+    info "[dry-run] Would uninstall the service and remove binaries from $CARGO_HOME/bin"
+    info "[dry-run] Would offer to remove config and data at $PREFIX/.zeroclaw in an interactive shell"
+    info "[dry-run] Would remove the installer PATH block from $(detect_shell_profile) if present"
+    exit 0
+  fi
+
   echo
   printf "%s\n" "$(bold "Uninstalling ZeroClaw")"
   echo
@@ -593,7 +607,7 @@ interactive_feature_picker() {
   # `default = [...]` list, expanded transitively so aggregate defaults like
   # `default-channels` pre-check their leaf channel-* rows.
   selected_apps="$DEFAULT_APPS"
-  selected_features=$(expand_default_features "$toml")
+  selected_features=$(expand_feature_rows "$toml" "$DEFAULT_FEATURES")
 
   # Flat entry list, in display order: apps, then features, then channels.
   # Each entry is tagged "app:" or "feat:" so toggling routes to the right
@@ -977,6 +991,12 @@ fi
     SIZE=$(du -h "$BIN" | awk '{print $1}')
     echo
     info "Installed: $BIN (v$NEW_VERSION, $SIZE)"
+
+    ACTIVE_BIN=$(PATH="$ORIGINAL_PATH" command -v zeroclaw 2>/dev/null || true)
+    if [ -n "$ACTIVE_BIN" ] && [ ! "$ACTIVE_BIN" -ef "$BIN" ]; then
+      warn "zeroclaw at $ACTIVE_BIN will shadow the v$NEW_VERSION binary installed at $BIN"
+      warn "Put $CARGO_HOME/bin earlier in your PATH to use the new binary"
+    fi
   fi
   TUI_BIN="$CARGO_HOME/bin/$TUI_BIN_NAME"
   if [ -f "$TUI_BIN" ]; then
@@ -1002,13 +1022,21 @@ if [ "${PREBUILT_OK:-false}" != true ]; then
     INSTALL_DIR="$(pwd)"
     info "Building from $(pwd)"
   elif [ -d "$INSTALL_DIR/.git" ]; then
-    info "Updating source in $INSTALL_DIR"
-    git -C "$INSTALL_DIR" pull --ff-only --quiet 2>/dev/null || {
-      warn "Fast-forward pull failed — resetting to origin/master"
-      git -C "$INSTALL_DIR" fetch origin master --quiet
-      git -C "$INSTALL_DIR" reset --hard origin/master --quiet
-    }
+    if [ "$DRY_RUN" = true ]; then
+      info "[dry-run] Would update source in $INSTALL_DIR before building"
+    else
+      info "Updating source in $INSTALL_DIR"
+      git -C "$INSTALL_DIR" pull --ff-only --quiet 2>/dev/null || {
+        warn "Fast-forward pull failed — resetting to origin/master"
+        git -C "$INSTALL_DIR" fetch origin master --quiet
+        git -C "$INSTALL_DIR" reset --hard origin/master --quiet
+      }
+    fi
     cd "$INSTALL_DIR"
+  elif [ "$DRY_RUN" = true ]; then
+    info "[dry-run] Would clone $REPO_URL into $INSTALL_DIR"
+    info "[dry-run] Would build from that checkout and install to $CARGO_HOME/bin"
+    exit 0
   else
     info "Cloning into $INSTALL_DIR"
     mkdir -p "$(dirname "$INSTALL_DIR")"
@@ -1052,21 +1080,6 @@ if [ "${PREBUILT_OK:-false}" != true ]; then
   fi
   # >>> end generated:rust-bootstrap <<<
 
-  # ── Preflight: 32-bit ARM ────────────────────────────────────────
-
-  case "$(uname -m)" in
-  armv7l | armv6l | armhf)
-    die "32-bit ARM detected — the default feature 'observability-prometheus'
-requires 64-bit atomics and will not compile on this architecture.
-
-Example (full agent without prometheus):
-  $0 --minimal --features agent-runtime,schema-export
-
-See all available features:
-  $0 --list-features"
-    ;;
-  esac
-
   # ── Build feature flags ──────────────────────────────────────────
   #
   # Cargo cannot remove individual entries from `default`, so toggling
@@ -1103,6 +1116,12 @@ See all available features:
     case "$CARGO_FLAGS" in
     *--no-default-features*) USER_FEATURES="${USER_FEATURES:+$USER_FEATURES,}gateway" ;;
     esac
+  fi
+
+  # Resolving these presets through Cargo can compile the registry tool.
+  if [ "$DRY_RUN" = true ] && { [ "$PRESET" = "full" ] || [ "$PRESET" = "cli-only" ]; }; then
+    info "[dry-run] Would resolve the $PRESET feature preset before building and installing to $CARGO_HOME/bin"
+    exit 0
   fi
 
   # `--preset full` must actually deliver the broad bundle the installer
@@ -1188,6 +1207,30 @@ See all available features:
     fi
   fi
   # >>> end generated:feature-picker <<<
+
+  # ── Preflight: 32-bit ARM ────────────────────────────────────────
+
+  case "$(uname -m)" in
+  armv7l | armv6l | armhf)
+    arm_features="$USER_FEATURES"
+    case "$CARGO_FLAGS" in
+    *--no-default-features*) ;;
+    *) arm_features="default${arm_features:+,$arm_features}" ;;
+    esac
+    case "$(expand_feature_rows Cargo.toml "$arm_features")" in
+    *" observability-prometheus "*)
+      die "32-bit ARM detected — 'observability-prometheus' requires 64-bit
+atomics and will not compile on this architecture.
+
+Example (agent runtime without Prometheus):
+  $0 --minimal --features agent-runtime,schema-export
+
+See all available features:
+  $0 --list-features"
+      ;;
+    esac
+    ;;
+  esac
 
   # ── Detect existing installs ──────────────────────────────────────
 

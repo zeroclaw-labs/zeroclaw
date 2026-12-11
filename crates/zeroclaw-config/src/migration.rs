@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use std::path::Path;
 
+use crate::api_error::{ConfigApiCode, ConfigApiError};
 use crate::schema::Config;
 use crate::schema::v1::V1Config;
 use crate::schema::v2::V2Config;
@@ -212,6 +213,13 @@ pub const RETIRED_KEYS: &[RetiredKey] = &[
         path: &["channels", "twitch"],
         reason: RETIRED_TWITCH,
         reason_id: "cli-config-retired-reason-twitch",
+    },
+    RetiredKey {
+        retired_in: 4,
+        path: &["channels", "voice_duplex"],
+        reason: "the experimental voice duplex WebSocket protocol was removed; no released \
+                 build handled its events",
+        reason_id: "cli-config-retired-reason-voice-duplex",
     },
     // Spellings no schema field reads, so serde would ignore them silently.
     // Twitter and Reddit stay channels (`[channels.twitter.<alias>]`,
@@ -506,10 +514,10 @@ pub fn detect_version(value: &toml::Value) -> Result<u32> {
             }
         },
         Some(toml::Value::Integer(n)) if *n >= 1 => u32::try_from(*n).map_err(|_| {
-            anyhow::Error::msg(format!(
-                "config schema_version {n} is newer than this binary supports \
-                 ({CURRENT_SCHEMA_VERSION})"
-            ))
+            ConfigApiError::new(ConfigApiCode::InvalidFormat, format!(
+                "config schema_version {n} is newer than this binary supports ({CURRENT_SCHEMA_VERSION})"
+            )).with_path("schema_version").into()
+
         }),
         Some(other) => {
             ::zeroclaw_log::record!(
@@ -519,7 +527,7 @@ pub fn detect_version(value: &toml::Value) -> Result<u32> {
                     .with_attrs(::serde_json::json!({"found": other.to_string()})),
                 "config schema_version is not a positive integer"
             );
-            anyhow::bail!("schema_version must be a positive integer, got {other}")
+            crate::validation_bail!(InvalidFormat, "schema_version", "schema_version must be a positive integer, got {other}")
         }
     }
 }
@@ -952,11 +960,20 @@ pub(crate) fn refuse_spellings_left_by_migration(existing: &str) -> Result<()> {
         return Ok(());
     }
     let migrated = run_chain(value, from, &mut Vec::new())?;
-    let mut migrated: toml_edit::DocumentMut = toml::to_string(&migrated)
+    let migrated: toml_edit::DocumentMut = toml::to_string(&migrated)
         .context("failed to render the migrated config")?
         .parse()
         .context("failed to parse the migrated config")?;
-    if let Err(err) = use_written_spellings(migrated.as_table_mut()) {
+    refuse_spellings_left_in(migrated.as_table(), from)
+}
+
+/// Refuse `migrated`, a config migrated from schema V`from`, when it still
+/// holds two spellings of one setting, which the schema cannot read together
+/// (see [`use_written_spellings`]). Checks a copy, so `migrated` keeps the
+/// spellings it was written with.
+fn refuse_spellings_left_in(migrated: &toml_edit::Table, from: u32) -> Result<()> {
+    let mut probe = migrated.clone();
+    if let Err(err) = use_written_spellings(&mut probe) {
         anyhow::bail!("{err} (the file is V{from}, and migrating it does not choose between them)");
     }
     Ok(())
@@ -1404,7 +1421,9 @@ fn migrate_toml(value: toml::Value) -> Result<Option<Migrated>> {
                 })),
             "config schema_version is newer than this binary supports"
         );
-        anyhow::bail!(
+        crate::validation_bail!(
+            InvalidFormat,
+            "schema_version",
             "config schema_version {from} is newer than this binary supports ({CURRENT_SCHEMA_VERSION})"
         );
     }
@@ -1509,6 +1528,18 @@ pub fn migrate_file_with_notices(input: &str) -> Result<Option<(String, Vec<Migr
             doc.insert("tools", toml_value_to_edit_item(&omitted_tool_selection()));
         }
         stamp_doc_schema_version(doc.as_table_mut());
+        // The file written back must load. A V3 file that spells one section
+        // both ways (its `channels` beside a `channels_config`, say) is
+        // otherwise stamped and written as-is, and the strict load then
+        // refuses the duplicate field, leaving a config that only a manual
+        // edit recovers. Check a copy for the conflict every save refuses,
+        // without rewriting the spellings of the output itself.
+        let mut probe = doc.clone();
+        if let Err(err) = use_written_spellings(probe.as_table_mut()) {
+            anyhow::bail!(
+                "{err} (the file is V{from}, and migrating it does not choose between them)"
+            );
+        }
         log_notices(&notices);
         return Ok(Some((doc.to_string(), notices)));
     }
@@ -1525,14 +1556,22 @@ pub fn migrate_file_with_notices(input: &str) -> Result<Option<(String, Vec<Migr
     // Try to preserve comments by reconciling into the original DocumentMut.
     // If the original doesn't parse as toml_edit (rare — toml::from_str
     // already succeeded on it), fall back to a fresh serialization.
-    if let Ok(mut doc) = input.parse::<toml_edit::DocumentMut>() {
-        sync_table(doc.as_table_mut(), &migrated_table);
-        Ok(Some((doc.to_string(), notices)))
-    } else {
-        let serialized = toml::to_string_pretty(&toml::Value::Table(migrated_table))
-            .context("failed to serialize migrated config")?;
-        Ok(Some((serialized, notices)))
-    }
+    let migrated: toml_edit::DocumentMut = match input.parse::<toml_edit::DocumentMut>() {
+        Ok(mut doc) => {
+            sync_table(doc.as_table_mut(), &migrated_table);
+            doc
+        }
+        Err(_) => toml::to_string_pretty(&toml::Value::Table(migrated_table))
+            .context("failed to serialize migrated config")?
+            .parse()
+            .context("failed to parse the migrated config")?,
+    };
+    // The chain chooses between some spellings itself (V1's `channels_config`
+    // over `channels`); one it leaves, such as a V2 file's `channels` beside
+    // its `channels_config`, would be written into a file the schema cannot
+    // read. Refuse it, as a save refuses it.
+    refuse_spellings_left_in(migrated.as_table(), from)?;
+    Ok(Some((migrated.to_string(), notices)))
 }
 
 /// Set `schema_version` to [`CURRENT_SCHEMA_VERSION`] in place, keeping the
@@ -1681,8 +1720,15 @@ fn encrypt_in_place(value: &mut toml::Value, store: &crate::secrets::SecretStore
 pub fn migrate_to_current(input: &str) -> Result<Config> {
     let _attribution = ::zeroclaw_log::attribution_span!(&ConfigLoadAttribution).entered();
     let (final_value, _notices) = migrate_value(input)?;
-    final_value
-        .try_into()
+    serde_path_to_error::deserialize(final_value)
+        .map_err(|e| {
+            let field = ConfigApiError::new(
+                ConfigApiCode::ValueTypeMismatch,
+                "value does not match the current schema",
+            )
+            .with_path(e.path().to_string());
+            anyhow::Error::new(e.into_inner()).context(field)
+        })
         .context("migrated config failed to deserialize as current schema")
 }
 
@@ -2058,7 +2104,7 @@ fn channel_alias_is_invalid(chan_type: &str, alias_value: &toml::Value) -> bool 
 pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
     let _attribution = ::zeroclaw_log::attribution_span!(&ConfigLoadAttribution).entered();
     let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read config at {}", path.display().to_string()))?;
+        .with_context(|| format!("failed to read config at {}", path.display()))?;
     let (migrated, notices) = match migrate_file_with_notices(&raw)? {
         Some(migrated) => migrated,
         None => return Ok(None),
@@ -2072,18 +2118,13 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
     } else {
         None
     };
-    let parent = path.parent().with_context(|| {
-        format!(
-            "config path {} has no parent directory",
-            path.display().to_string()
-        )
-    })?;
-    let file_name = path.file_name().and_then(|s| s.to_str()).with_context(|| {
-        format!(
-            "config path {} has no file name",
-            path.display().to_string()
-        )
-    })?;
+    let parent = path
+        .parent()
+        .with_context(|| format!("config path {} has no parent directory", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .with_context(|| format!("config path {} has no file name", path.display()))?;
     let backup_path = parent.join(format!("{file_name}.backup"));
     let temp_path = parent.join(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
 
@@ -2103,10 +2144,7 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
             )
         })?;
         std::io::Write::write_all(&mut temp, migrated.as_bytes()).with_context(|| {
-            format!(
-                "failed to write migrated config to {}",
-                temp_path.display().to_string()
-            )
+            format!("failed to write migrated config to {}", temp_path.display())
         })?;
         temp.sync_all().with_context(|| {
             format!(
@@ -2120,8 +2158,8 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
     replace_private_backup(path, &backup_path).with_context(|| {
         format!(
             "failed to write backup {} before migration (temp file intact at {})",
-            backup_path.display().to_string(),
-            temp_path.display().to_string(),
+            backup_path.display(),
+            temp_path.display(),
         )
     })?;
     // 3. Atomic rename. On failure, restore from backup so the operator
@@ -2145,8 +2183,8 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
         anyhow::bail!(
             "failed to atomically replace {} with migrated config: {rename_err} \
              (backup retained at {})",
-            path.display().to_string(),
-            backup_path.display().to_string(),
+            path.display(),
+            backup_path.display(),
         );
     }
 
@@ -2470,19 +2508,13 @@ fn hard_link_for_backup(original: &Path, link: &Path) -> std::io::Result<()> {
 /// Uses `FILE_FLAG_BACKUP_SEMANTICS` on Windows, tolerating the expected
 /// `ERROR_ACCESS_DENIED` (5) from `FlushFileBuffers` on directory handles while
 /// propagating directory-open and all other flush errors.
-#[allow(clippy::unused_async)] // kept sync to mirror Config::save()'s helper
 fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        let dir = std::fs::File::open(path).with_context(|| {
-            format!(
-                "failed to open directory for fsync: {}",
-                path.display().to_string()
-            )
-        })?;
-        dir.sync_all().with_context(|| {
-            format!("failed to fsync directory: {}", path.display().to_string())
-        })?;
+        let dir = std::fs::File::open(path)
+            .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
+        dir.sync_all()
+            .with_context(|| format!("failed to fsync directory: {}", path.display()))?;
     }
     #[cfg(windows)]
     {
@@ -2492,28 +2524,18 @@ fn sync_directory(path: &Path) -> Result<()> {
             .read(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
-            .with_context(|| {
-                format!(
-                    "failed to open directory for fsync: {}",
-                    path.display().to_string()
-                )
-            })?;
+            .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
         if let Err(e) = dir.sync_all() {
             if e.raw_os_error() != Some(5) {
-                return Err(e).with_context(|| {
-                    format!("failed to fsync directory: {}", path.display().to_string())
-                });
+                return Err(e)
+                    .with_context(|| format!("failed to fsync directory: {}", path.display()));
             }
         }
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = std::fs::File::open(path).with_context(|| {
-            format!(
-                "failed to open directory for fsync: {}",
-                path.display().to_string()
-            )
-        })?;
+        let _ = std::fs::File::open(path)
+            .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
     }
     Ok(())
 }
@@ -2539,9 +2561,8 @@ pub fn ensure_disk_at_current_version(path: &Path) -> Result<()> {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
-            return Err(anyhow::Error::from(e)).with_context(|| {
-                format!("failed to read config at {}", path.display().to_string())
-            });
+            return Err(anyhow::Error::from(e))
+                .with_context(|| format!("failed to read config at {}", path.display()));
         }
     };
     let value: toml::Value =
@@ -2553,13 +2574,13 @@ pub fn ensure_disk_at_current_version(path: &Path) -> Result<()> {
     if from > CURRENT_SCHEMA_VERSION {
         anyhow::bail!(
             "config at {} is schema_version {from}, newer than this binary supports ({})",
-            path.display().to_string(),
+            path.display(),
             CURRENT_SCHEMA_VERSION,
         );
     }
     anyhow::bail!(
         "config at {} is schema_version {from}; run `zeroclaw config migrate` to update before modifying",
-        path.display().to_string(),
+        path.display(),
     );
 }
 
@@ -7864,6 +7885,14 @@ mention_only = false
             "channels_config.twitch",
             "[channels_config.twitch]\nbot_username = \"x\"\n",
         ),
+        (
+            "channels.voice_duplex",
+            "[channels.voice_duplex]\nenabled = true\n",
+        ),
+        (
+            "channels_config.voice_duplex",
+            "[channels_config.voice_duplex]\nenabled = true\n",
+        ),
         ("twitter", "[twitter]\nbearer_token = \"x\"\n"),
         ("reddit", "[reddit]\nclient_id = \"x\"\n"),
         ("channels.notion", "[channels.notion]\ntoken = \"x\"\n"),
@@ -9020,6 +9049,65 @@ summary_model = "opus"
             |n| matches!(n, MigrationNotice::Removed { path, .. } if path == "channels.wati")
         ));
         assert!(!migrated.contains("SENTINEL"), "{migrated}");
+    }
+
+    #[test]
+    fn voice_duplex_sections_are_retired_on_every_path() {
+        let sections = [
+            (
+                "[channels.voice_duplex]\nenabled = true\n",
+                "channels.voice_duplex",
+            ),
+            (
+                "[channels.voice_duplex.default]\nenabled = true\nexcluded_tools = [\"shell\"]\n\n\
+                 [channels.voice_duplex.lobby]\nenabled = false\n",
+                "channels.voice_duplex",
+            ),
+            (
+                "[channels_config.voice_duplex]\nenabled = true\n",
+                "channels_config.voice_duplex",
+            ),
+        ];
+        for (section, expected) in sections {
+            for version in [3, CURRENT_SCHEMA_VERSION] {
+                let raw = format!("schema_version = {version}\nlocale = \"en\"\n\n{section}");
+                let (migrated, notices) = migrate_file_with_notices(&raw)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("V{version}: {expected} must trigger a rewrite"));
+                assert_eq!(removed_paths(&notices), [expected], "V{version}");
+                assert!(notices.iter().all(|notice| matches!(
+                    notice,
+                    MigrationNotice::Removed { reason, .. }
+                        if retirement_reason_id(reason)
+                            == Some("cli-config-retired-reason-voice-duplex")
+                )));
+                assert!(
+                    !migrated.contains("voice_duplex"),
+                    "V{version}:\n{migrated}"
+                );
+                migrate_to_current(&raw)
+                    .unwrap_or_else(|err| panic!("V{version} {expected} must load: {err:#}"));
+                let load = migrate_to_current_salvaged(&raw);
+                assert_eq!(removed_paths(&load.notices), [expected], "V{version} load");
+                assert!(load.dropped.is_empty() && load.dropped_security.is_empty());
+
+                let (out, notices) = apply_doc(&raw);
+                assert_eq!(removed_paths(&notices), [expected], "V{version} document");
+                assert!(!out.contains("voice_duplex"), "{out}");
+            }
+        }
+
+        // A legacy V1 file is renamed by the V1 step, then retired.
+        let (migrated, notices) =
+            migrate_file_with_notices("[channels_config.voice_duplex]\nenabled = true\n")
+                .unwrap()
+                .unwrap();
+        assert!(notices.contains(&MigrationNotice::AssumedV1));
+        assert!(notices.iter().any(|n| matches!(
+            n,
+            MigrationNotice::Removed { path, .. } if path == "channels.voice_duplex"
+        )));
+        assert!(!migrated.contains("voice_duplex"), "{migrated}");
     }
 
     // ── F3: `config migrate` from V3 or later edits the file in place ──
