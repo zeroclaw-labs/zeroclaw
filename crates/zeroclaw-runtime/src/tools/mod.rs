@@ -532,6 +532,7 @@ pub(crate) const SESSION_DATA_TOOL_NAMES: &[&str] = &[
     "sessions_list",
     "sessions_history",
     "sessions_send",
+    #[cfg(feature = "session-messages")]
     "sessions_message",
 ];
 

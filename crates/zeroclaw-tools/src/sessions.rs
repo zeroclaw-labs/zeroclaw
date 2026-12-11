@@ -177,10 +177,12 @@ fn validate_session_id(session_id: &str) -> Result<(), SessionValidationError> {
 
 /// Chat-mode RPC sessions run their turns under the bare session ID but store
 /// their transcript and metadata under this prefix.
+#[cfg(feature = "session-messages")]
 const RPC_SESSION_KEY_PREFIX: &str = "rpc_";
 
 /// The key the backend stores a running session under: the tool-loop key
 /// itself, or its RPC transcript key when only that one has metadata.
+#[cfg(feature = "session-messages")]
 fn stored_session_key(backend: &dyn SessionBackend, loop_key: &str) -> String {
     if backend.get_session_metadata(loop_key).is_none() {
         let rpc_key = format!("{RPC_SESSION_KEY_PREFIX}{loop_key}");
