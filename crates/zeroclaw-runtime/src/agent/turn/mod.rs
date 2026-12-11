@@ -7910,6 +7910,7 @@ mod sop_step_reassembly_tests {
                 Some("outer"),
                 Some(SopStepReassembly {
                     config: &config,
+                    caller_allowed: None,
                     capabilities: None,
                     live_config: None,
                     memory_owner: None,

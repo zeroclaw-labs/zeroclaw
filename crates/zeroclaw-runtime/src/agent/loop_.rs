@@ -3833,6 +3833,7 @@ pub async fn process_message_with_live_config_and_admission_and_history(
         agent_alias,
         message,
         session_id,
+        None,
         origin,
         execution_admission,
         None,
@@ -3852,9 +3853,10 @@ async fn process_message_inner(
     message: &str,
     session_id: Option<&str>,
     // The per-run caller ceiling, when this entry point has one (the
-    // `send_message_to_peer` bounded relay). `process_message`'s other three
-    // sibling entry points (the channel daemon, the gateway, and the plain
-    // shared-snapshot path) have no caller to bound against and pass `None`.
+    // `send_message_to_peer` bounded relay). `process_message`'s other sibling
+    // entry points (the channel daemon, the gateway with or without a prior
+    // transcript, and the plain shared-snapshot path) have no caller to bound
+    // against and pass `None`.
     allowed_tools: Option<Vec<String>>,
     origin: TurnOrigin,
     execution_admission: Option<AgentExecutionAdmission>,
