@@ -63,12 +63,12 @@ const ZONE_LAYOUTS: [ZoneLayout; 12] = [
     ZoneLayout {
         zone: ZONE_RUST_BOOTSTRAP,
         range_start: "  # ── Preflight: Rust ───────────────────────────────────────────────",
-        range_end: "  # ── Preflight: 32-bit ARM ────────────────────────────────────────",
+        range_end: "  # ── Build feature flags ──────────────────────────────────────────",
     },
     ZoneLayout {
         zone: ZONE_FEATURE_PICKER,
         range_start: "  # Interactive picker — only when the operator did not pin features or",
-        range_end: "  # ── Detect existing installs ──────────────────────────────────────",
+        range_end: "  # ── Preflight: 32-bit ARM ────────────────────────────────────────",
     },
     ZoneLayout {
         zone: ZONE_CARGO_INSTALL,
@@ -326,7 +326,7 @@ interactive_feature_picker() {
   # `default = [...]` list, expanded transitively so aggregate defaults like
   # `default-channels` pre-check their leaf channel-* rows.
   selected_apps="$DEFAULT_APPS"
-  selected_features=$(expand_default_features "$toml")
+  selected_features=$(expand_feature_rows "$toml" "$DEFAULT_FEATURES")
 
   # Flat entry list, in display order: apps, then features, then channels.
   # Each entry is tagged "app:" or "feat:" so toggling routes to the right
@@ -939,7 +939,7 @@ mod tests {
     fn installer_contract_restores_picker_helper_drift() {
         let script = std::fs::read_to_string(root().join("install.sh")).unwrap();
         let mismatch = script.replacen(
-            "  selected_features=$(expand_default_features \"$toml\")",
+            "  selected_features=$(expand_feature_rows \"$toml\" \"$DEFAULT_FEATURES\")",
             "  selected_features=\"\"",
             1,
         );
