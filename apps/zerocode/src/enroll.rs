@@ -2146,11 +2146,13 @@ mod tests {
     }
 
     /// Echo the relay subprotocol so the client's handshake completes.
-    ///
-    /// The error type is tungstenite's `ErrorResponse`, which carries a whole
-    /// HTTP response and so trips the large-error lint; the signature is the
-    /// library's, and this handshake never takes the error path.
-    #[allow(clippy::result_large_err)]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::result_large_err,
+            reason = "tungstenite's Callback fixes Err to ErrorResponse, a whole HTTP response"
+        )
+    )]
     fn echo_subprotocol(
         req: &tokio_tungstenite::tungstenite::handshake::server::Request,
         mut resp: tokio_tungstenite::tungstenite::handshake::server::Response,
