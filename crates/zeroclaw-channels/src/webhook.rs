@@ -178,9 +178,15 @@ impl WebhookChannel {
             request = request.header("Authorization", auth);
         }
 
+        // `send_url` is the operator's own endpoint and is often itself the
+        // credential (a hook URL with a secret path or query). A reqwest
+        // transport error repeats the URL, and this text is logged on every
+        // retry and returned when the retries run out, so the URL is stripped.
         let resp = match request.json(payload).send().await {
             Ok(r) => r,
-            Err(e) => return AttemptOutcome::Retry(format!("network error: {e}")),
+            Err(e) => {
+                return AttemptOutcome::Retry(format!("network error: {}", e.without_url()));
+            }
         };
 
         let status = resp.status();
@@ -1018,6 +1024,42 @@ mod tests {
 
     fn test_message() -> SendMessage {
         SendMessage::new("hello", "zeroclaw_user")
+    }
+
+    /// A hook URL is often the credential itself, and a reqwest transport
+    /// error repeats the URL. The server closes every connection, so every
+    /// attempt fails the way a refused connection or a timeout does, and the error
+    /// returned when the retries run out must not name the URL.
+    #[tokio::test]
+    async fn send_network_error_does_not_carry_the_send_url() {
+        const SECRET: &str = "WEBHOOK-TEST-SECRET-0123456789";
+        // A server that closes every connection: the request fails at the
+        // transport level on every platform, and the port stays this test's.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        zeroclaw_spawn::spawn!(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let url = format!("http://{addr}/hooks/{SECRET}?token={SECRET}");
+
+        let ch = make_channel_to(&url);
+        let err = ch
+            .send(&test_message())
+            .await
+            .expect_err("the server closes the connection");
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("network error"),
+            "expected the network error path, got {chain}"
+        );
+        for rendered in [format!("{err}"), chain, format!("{err:?}")] {
+            assert!(
+                !rendered.contains(SECRET),
+                "network error carries the send URL: {rendered}"
+            );
+        }
     }
 
     #[tokio::test]

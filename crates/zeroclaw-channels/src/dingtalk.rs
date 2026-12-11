@@ -226,12 +226,16 @@ impl Channel for DingTalkChannel {
             }
         });
 
+        // The session webhook URL carries the session's access token in its
+        // query, and a reqwest transport error repeats the URL. A failed send
+        // is logged and handed to the model, so the URL is stripped first.
         let resp = self
             .http_client()
             .post(webhook_url)
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         crate::util::ensure_success(resp, "webhook reply").await?;
 
@@ -614,6 +618,50 @@ mod tests {
             Arc::new(Vec::new),
         );
         assert_eq!(ch.name(), "dingtalk");
+    }
+
+    /// The session webhook URL carries an access token and a reqwest transport
+    /// error repeats the URL. The server closes the connection, so the send
+    /// fails the way a refused connection or a timeout does.
+    #[tokio::test]
+    async fn send_transport_error_does_not_carry_the_session_webhook_url() {
+        const SESSION: &str = "DINGTALK-TEST-SESSION-0123456789";
+        // A server that closes every connection: the request fails at the
+        // transport level on every platform, and the port stays this test's.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        zeroclaw_spawn::spawn!(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let url = format!("http://{addr}/robot/sendBySession?session={SESSION}");
+        let ch = DingTalkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "dingtalk_test_alias",
+            Arc::new(Vec::new),
+        );
+        ch.session_webhooks
+            .write()
+            .await
+            .insert("chat-1".to_string(), url);
+
+        let err = ch
+            .send(&SendMessage::new("hello", "chat-1"))
+            .await
+            .expect_err("the server closes the connection");
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("error sending request"),
+            "expected a transport error, got {chain}"
+        );
+        for rendered in [format!("{err}"), chain, format!("{err:?}")] {
+            assert!(
+                !rendered.contains(SESSION),
+                "transport error carries the session webhook URL: {rendered}"
+            );
+        }
     }
 
     #[test]
