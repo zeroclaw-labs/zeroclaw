@@ -1,10 +1,7 @@
-// `apps/zerocode` is a standalone TUI client, not daemon-path code.
-// It speaks JSON-RPC to whatever ZeroClaw daemon is at the configured
-// address; the daemon owns attribution, the TUI owns its session id.
-// Bare `tokio::spawn` is the right primitive here — the workspace-wide
-// `zeroclaw_spawn::spawn!` rule is daemon-path only (see `clippy.toml`'s
-// commentary, which records this crate as the sole exemption).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "standalone TUI client; its tasks have no daemon attribution span for spawn! to carry"
+)]
 
 use std::path::PathBuf;
 use std::process::{ExitCode, ExitStatus};
@@ -45,6 +42,7 @@ mod logs;
 mod mouse;
 mod oidc_enroll;
 mod osc_status;
+mod path_open;
 mod quickstart_pane;
 mod relay_proto;
 mod secure_file;

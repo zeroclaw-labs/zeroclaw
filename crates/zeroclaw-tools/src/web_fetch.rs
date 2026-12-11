@@ -1,10 +1,7 @@
 use crate::helpers::domain_guard;
 use async_trait::async_trait;
 use serde_json::json;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
@@ -17,6 +14,10 @@ const FIRECRAWL_MIN_BODY_LEN: usize = 100;
 /// Appended once when a response was cut short, whether by the display cap or by
 /// a decode budget that stopped the decompressor.
 const TRUNCATION_MARKER: &str = "\n\n... [Response truncated due to size limit] ...";
+
+/// Most redirects one fetch follows. Each hop is validated and pinned on its
+/// own, so this only bounds the work a redirect chain can cause.
+const MAX_REDIRECTS: usize = 10;
 
 const WEB_FETCH_PROXY_PINNING_ERROR: &str = "web_fetch requires direct transport so validated DNS answers remain pinned; set \
      proxy.scope = \"services\" and omit tool.* from proxy.services, or disable the proxy; \
@@ -134,52 +135,20 @@ impl WebFetchTool {
         crate::http_decode::read_decoded_text(response, limit, None).await
     }
 
-    /// Build the standard-fetch client, wiring the redirect policy that keeps
-    /// the DNS pin honest.
+    /// Build the client for one hop of the standard fetch, pinned to the
+    /// addresses `resolve_target` validated for that hop.
     ///
-    /// The custom policy is the SSRF boundary for redirects: it caps the chain,
-    /// refuses any hop that leaves the pinned host, and re-runs the target
-    /// validation on each hop. When it denies a hop it sets the returned flag,
-    /// which `should_fallback_to_firecrawl` reads to guarantee that a redirect
-    /// blocked here is never retried through Firecrawl — that would hand the
-    /// blocked URL to a third party and defeat the denial.
-    ///
-    /// `execute()` and the redirect regression tests both build their client
-    /// here so the policy under test is the policy that ships.
-    fn build_redirect_guarded_client(
+    /// Redirects are never followed by the client itself:
+    /// `fetch_following_redirects` reads each `Location`, sends it through the
+    /// same validation as the first URL, and builds a new pinned client for the
+    /// next hop. A redirect to another host is therefore checked against the
+    /// domain lists and the SSRF rules, and its DNS answer is pinned like the
+    /// first one.
+    fn build_pinned_client(
         &self,
         target: &ResolvedWebFetchTarget,
-        timeout_secs: u64,
-    ) -> reqwest::Result<RedirectGuardedClient> {
-        let allowed_domains = self.allowed_domains.clone();
-        let blocked_domains = self.blocked_domains.clone();
-        let allowed_private_hosts = self.allowed_private_hosts.clone();
-        let pinned_host = target.host.clone();
-        let redirect_policy_rejected = Arc::new(AtomicBool::new(false));
-        let rejected_by_policy = Arc::clone(&redirect_policy_rejected);
-        let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 10 {
-                rejected_by_policy.store(true, Ordering::Relaxed);
-                return attempt.error(std::io::Error::other("Too many redirects (max 10)"));
-            }
-
-            if let Err(err) = validate_redirect_target(
-                attempt.url().as_str(),
-                &pinned_host,
-                &allowed_domains,
-                &blocked_domains,
-                &allowed_private_hosts,
-            ) {
-                rejected_by_policy.store(true, Ordering::Relaxed);
-                return attempt.error(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("Blocked redirect target: {err}"),
-                ));
-            }
-
-            attempt.follow()
-        });
-
+        timeout: Duration,
+    ) -> reqwest::Result<reqwest::Client> {
         // Negotiate the encodings `http_decode` can decode. reqwest's own
         // compression features are intentionally disabled (they'd unify across
         // the whole workspace), so this header is set explicitly here.
@@ -190,26 +159,128 @@ impl WebFetchTool {
         );
         let builder = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(timeout_secs))
+            .timeout(timeout)
             .connect_timeout(Duration::from_secs(10))
-            .redirect(redirect_policy)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("ZeroClaw/0.1 (web_fetch)")
             .default_headers(default_headers);
-        let client = pin_resolved_host(builder, target).build()?;
+        pin_resolved_host(builder, target).build()
+    }
 
-        Ok(RedirectGuardedClient {
-            client,
-            redirect_policy_rejected,
+    /// Fetch `first`, following up to `MAX_REDIRECTS` redirects. `timeout_secs`
+    /// bounds the whole chain, as it did when reqwest followed redirects: each
+    /// hop gets only the time left.
+    ///
+    /// Every `Location` goes through `resolve_target`, the same check the
+    /// first URL passed: scheme, allowed and blocked domains, private hosts,
+    /// then a DNS lookup whose answers must be public and are pinned for that
+    /// hop. A hop that fails the check, a `Location` that is not a valid URL,
+    /// or a chain longer than the cap ends the fetch with `redirect_refused`
+    /// set, which `should_fallback_to_firecrawl` reads so a refused redirect is
+    /// never retried through Firecrawl: that would hand the URL to a third
+    /// party and undo the refusal.
+    async fn fetch_following_redirects(
+        &self,
+        first: ResolvedWebFetchTarget,
+        timeout_secs: u64,
+    ) -> RedirectedFetch {
+        self.fetch_following_redirects_with(first, timeout_secs, |url| async move {
+            self.resolve_target(&url).await
         })
+        .await
+    }
+
+    /// `fetch_following_redirects` with the per-hop check passed in, so tests
+    /// can stand in a slow resolver. The check of each `Location` gets only
+    /// the time left on the chain. When that runs out the fetch ends as a
+    /// timeout and the next hop is never contacted. A blocking lookup cannot
+    /// be cancelled, so its thread finishes on its own and the answer is
+    /// dropped.
+    async fn fetch_following_redirects_with<R, F>(
+        &self,
+        first: ResolvedWebFetchTarget,
+        timeout_secs: u64,
+        resolve: R,
+    ) -> RedirectedFetch
+    where
+        R: Fn(String) -> F,
+        F: std::future::Future<Output = anyhow::Result<ResolvedWebFetchTarget>>,
+    {
+        let timed_out = || {
+            RedirectedFetch::failed(format!(
+                "HTTP request failed: timed out after {timeout_secs}s while following redirects"
+            ))
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let mut target = first;
+        for hop in 0..=MAX_REDIRECTS {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return timed_out();
+            }
+            let client = match self.build_pinned_client(&target, remaining) {
+                Ok(client) => client,
+                Err(e) => {
+                    return RedirectedFetch::failed(format!("Failed to build HTTP client: {e}"));
+                }
+            };
+            let response = match client.get(&target.url).send().await {
+                Ok(response) => response,
+                Err(e) => return RedirectedFetch::failed(format!("HTTP request failed: {e}")),
+            };
+
+            let location = redirect_location(&response);
+            let Some(location) = location else {
+                return RedirectedFetch {
+                    result: self.read_fetch_response(response).await,
+                    redirect_refused: false,
+                };
+            };
+
+            if hop == MAX_REDIRECTS {
+                return RedirectedFetch::refused(format!(
+                    "Too many redirects (max {MAX_REDIRECTS})"
+                ));
+            }
+
+            let next = match reqwest::Url::parse(&target.url)
+                .and_then(|current| current.join(&location))
+            {
+                Ok(next) => next,
+                Err(e) => {
+                    return RedirectedFetch::refused(format!(
+                        "Blocked redirect target: invalid Location: {e}"
+                    ));
+                }
+            };
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let checked = tokio::time::timeout(remaining, resolve(next.to_string())).await;
+            target = match checked {
+                Err(_elapsed) => return timed_out(),
+                Ok(Ok(next_target)) => next_target,
+                Ok(Err(e)) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "hop": hop + 1,
+                                "error": format!("{e}"),
+                            })),
+                        "web_fetch: redirect target refused"
+                    );
+                    return RedirectedFetch::refused(format!("Blocked redirect target: {e}"));
+                }
+            };
+        }
+        // The loop returns on every path: the last iteration either reads a
+        // non-redirect response or refuses at the cap.
+        RedirectedFetch::refused(format!("Too many redirects (max {MAX_REDIRECTS})"))
     }
 
     /// Whether the standard fetch result should trigger a Firecrawl fallback.
-    fn should_fallback_to_firecrawl(
-        &self,
-        result: &ToolResult,
-        redirect_policy_rejected: bool,
-    ) -> bool {
-        if !self.firecrawl.enabled || redirect_policy_rejected {
+    fn should_fallback_to_firecrawl(&self, result: &ToolResult, redirect_refused: bool) -> bool {
+        if !self.firecrawl.enabled || redirect_refused {
             return false;
         }
         // Fallback on failure (HTTP error, network error, etc.)
@@ -334,19 +405,23 @@ impl WebFetchTool {
         })
     }
 
-    /// Perform the standard HTTP GET fetch and convert to text.
+    /// Perform one HTTP GET with `client` and convert the response to text.
+    /// Tests use it with a client they built; `execute` goes through
+    /// `fetch_following_redirects`.
+    #[cfg(test)]
     async fn standard_fetch(&self, client: &reqwest::Client, url: &str) -> ToolResult {
-        let response = match client.get(url).send().await {
-            Ok(r) => r,
-            Err(e) => {
-                return ToolResult {
-                    success: false,
-                    output: ToolOutput::default(),
-                    error: Some(format!("HTTP request failed: {e}")),
-                };
-            }
-        };
+        match client.get(url).send().await {
+            Ok(response) => self.read_fetch_response(response).await,
+            Err(e) => ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(format!("HTTP request failed: {e}")),
+            },
+        }
+    }
 
+    /// Turn a final (non-redirect) response into the tool result.
+    async fn read_fetch_response(&self, response: reqwest::Response) -> ToolResult {
         let status = response.status();
         if !status.is_success() {
             return ToolResult {
@@ -426,7 +501,7 @@ impl Tool for WebFetchTool {
         "Fetch a web page and return its content as clean plain text. \
          HTML pages are automatically converted to readable text. \
          JSON and plain text responses are returned as-is. \
-         Only GET requests; follows same-host redirects and rejects cross-host redirects. \
+         Only GET requests; follows up to 10 redirects, checking each hop like the first URL. \
          Falls back to Firecrawl for JS-heavy/bot-blocked sites (if enabled). \
          Security: allowlist-only domains, no local/private hosts."
     }
@@ -506,7 +581,7 @@ impl Tool for WebFetchTool {
         };
         let url = target.url.clone();
 
-        // Build client: follow redirects, set timeout, set User-Agent
+        // Each hop builds its own pinned client with this timeout.
         let timeout_secs = if self.timeout_secs == 0 {
             ::zeroclaw_log::record!(
                 WARN,
@@ -519,21 +594,10 @@ impl Tool for WebFetchTool {
             self.timeout_secs
         };
 
-        let RedirectGuardedClient {
-            client,
-            redirect_policy_rejected,
-        } = match self.build_redirect_guarded_client(&target, timeout_secs) {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(ToolResult {
-                    success: false,
-                    output: ToolOutput::default(),
-                    error: Some(format!("Failed to build HTTP client: {e}")),
-                });
-            }
-        };
-
-        let mut standard_result = self.standard_fetch(&client, &url).await;
+        let RedirectedFetch {
+            result: mut standard_result,
+            redirect_refused,
+        } = self.fetch_following_redirects(target, timeout_secs).await;
         if let Some(variable) = ignored_environment_proxy
             && !standard_result.success
         {
@@ -547,10 +611,7 @@ impl Tool for WebFetchTool {
 
         // If standard fetch succeeded well enough, return it directly.
         // Otherwise, try Firecrawl fallback if enabled.
-        if self.should_fallback_to_firecrawl(
-            &standard_result,
-            redirect_policy_rejected.load(Ordering::Relaxed),
-        ) {
+        if self.should_fallback_to_firecrawl(&standard_result, redirect_refused) {
             ::zeroclaw_log::record!(
                 INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -616,12 +677,45 @@ struct ResolvedWebFetchTarget {
     resolved_addrs: Vec<std::net::SocketAddr>,
 }
 
-/// A standard-fetch client together with the flag its redirect policy sets
-/// when it denies a hop. The two are returned as a pair because reading the
-/// flag only means anything for the client that owns it.
-struct RedirectGuardedClient {
-    client: reqwest::Client,
-    redirect_policy_rejected: Arc<AtomicBool>,
+/// The result of the standard fetch, and whether it ended because a redirect
+/// was refused. A refused redirect must never be retried through Firecrawl.
+struct RedirectedFetch {
+    result: ToolResult,
+    redirect_refused: bool,
+}
+
+impl RedirectedFetch {
+    fn failed(error: String) -> Self {
+        Self {
+            result: ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(error),
+            },
+            redirect_refused: false,
+        }
+    }
+
+    fn refused(error: String) -> Self {
+        Self {
+            redirect_refused: true,
+            ..Self::failed(error)
+        }
+    }
+}
+
+/// The `Location` of a redirect `execute` follows, or `None` when the response
+/// is final. Only the statuses reqwest itself follows count; a 3xx without a
+/// usable `Location` is returned to the caller as an HTTP error.
+fn redirect_location(response: &reqwest::Response) -> Option<String> {
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
 }
 
 fn pin_resolved_host(
@@ -638,30 +732,6 @@ fn pin_resolved_host(
 fn proxy_conflicts_with_dns_pinning(config: &ProxyConfig) -> bool {
     (config.enabled && config.scope == ProxyScope::Environment)
         || (config.has_any_proxy_url() && config.should_apply_to_service("tool.web_fetch"))
-}
-
-fn validate_redirect_target(
-    raw_url: &str,
-    pinned_host: &str,
-    allowed_domains: &[String],
-    blocked_domains: &[String],
-    allowed_private_hosts: &[String],
-) -> anyhow::Result<()> {
-    let redirect_url = reqwest::Url::parse(raw_url)
-        .map_err(|e| anyhow::Error::msg(format!("Invalid URL format: {e}")))?;
-    if redirect_url.host_str() != Some(pinned_host) {
-        anyhow::bail!("Cross-host redirects are blocked so DNS validation remains pinned");
-    }
-
-    validate_target_url_with_dns_check(
-        raw_url,
-        allowed_domains,
-        blocked_domains,
-        allowed_private_hosts,
-        "web_fetch",
-        |_, _| Ok(()),
-    )?;
-    Ok(())
 }
 
 fn resolve_target_url(
@@ -1182,43 +1252,6 @@ mod tests {
     }
 
     #[test]
-    fn redirect_target_cannot_escape_the_pinned_host() {
-        let allowed = vec!["*".to_string()];
-        let err = validate_redirect_target(
-            "https://other.example/page",
-            "initial.example",
-            &allowed,
-            &[],
-            &[],
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("Cross-host redirects"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn redirect_target_rejects_trailing_dot_variant_of_pinned_host() {
-        let allowed = vec!["*".to_string()];
-        let err = validate_redirect_target(
-            "https://initial.example./page",
-            "initial.example",
-            &allowed,
-            &[],
-            &[],
-        )
-        .unwrap_err()
-        .to_string();
-
-        assert!(
-            err.contains("Cross-host redirects"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
     fn resolved_target_canonicalizes_trailing_dot_before_dns_pinning() {
         let target = resolve_target_url(
             "http://dns-rebinding.invalid.:8080/path?x=1",
@@ -1536,7 +1569,7 @@ mod tests {
         // client the test built, so it would stay green if the production
         // client stopped advertising the encodings. This one goes through
         // `Tool::execute`, which builds its client in
-        // `build_redirect_guarded_client`: the mock answers only a request that
+        // `build_pinned_client`: the mock answers only a request that
         // carries the exact Accept-Encoding value, so a decoded body here proves
         // the production wiring end to end.
         let payload = "ZEROCLAW_PRODUCTION_PATH_OK";
@@ -2053,13 +2086,14 @@ mod tests {
         server.await.unwrap();
     }
 
-    // ── Redirect boundary, end to end over real sockets ─────────────
+    // ── Redirects, end to end over real sockets ─────────────────────
     //
-    // These drive a real 3xx through the real client built by
-    // `build_redirect_guarded_client` — the same constructor `execute()`
-    // uses. Everything else in this file tests `validate_redirect_target` in
-    // isolation, which cannot catch the policy being unwired from the client
-    // or the rejection flag going missing.
+    // These drive real 3xx responses through `fetch_following_redirects`, the
+    // path `execute()` takes, so they catch a hop that skips validation or a
+    // refusal that loses its flag. Test builds stub DNS to return no
+    // addresses, so a hop after the first uses the `127.0.0.1` literal, which
+    // needs no lookup and is admitted only when the tool lists it in
+    // `allowed_private_hosts`.
 
     /// A raw loopback HTTP server that counts accepted connections and replies
     /// with a canned response chosen by request path.
@@ -2114,94 +2148,159 @@ mod tests {
         CountingServer { addr, hits, handle }
     }
 
-    /// A 302 whose `Location` leaves the pinned host must not be followed, and
-    /// the resulting failure must never be retried through Firecrawl — that
-    /// would hand the blocked URL to a third party and undo the denial.
-    #[tokio::test]
-    async fn cross_host_redirect_is_denied_and_never_falls_back_to_firecrawl() {
-        // Server B: the off-host redirect target. Must never be contacted.
-        let server_b = spawn_counting_server(|_| {
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\
-             Content-Length: 7\r\n\r\nLEAKED!"
-                .to_string()
-        })
-        .await;
+    /// Firecrawl is enabled on purpose: with it on and a fetch failing, the
+    /// refusal flag is the only thing that keeps a refused redirect from being
+    /// handed to a third party.
+    fn redirect_test_tool(allowed_private_hosts: Vec<&str>) -> WebFetchTool {
+        WebFetchTool::new(
+            Arc::new(SecurityPolicy {
+                autonomy: AutonomyLevel::Supervised,
+                ..SecurityPolicy::default()
+            }),
+            vec!["*".into()],
+            vec!["blocked.test".into()],
+            500_000,
+            30,
+            FirecrawlConfig {
+                enabled: true,
+                ..FirecrawlConfig::default()
+            },
+            allowed_private_hosts
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            vec![],
+        )
+        .unwrap()
+    }
 
-        // Server A: pinned host, redirects off-host to server B. The literal
-        // 127.0.0.1 is resolvable without the pin, so a policy that follows
-        // this hop really does reach B.
-        let location = format!("http://127.0.0.1:{}/leak", server_b.addr.port());
-        let server_a = spawn_counting_server(move |_| {
+    fn pinned_target(server: &CountingServer) -> ResolvedWebFetchTarget {
+        ResolvedWebFetchTarget {
+            url: format!("http://pinned.invalid:{}/", server.addr.port()),
+            host: "pinned.invalid".to_string(),
+            resolved_addrs: vec![std::net::SocketAddr::new(server.addr.ip(), 0)],
+        }
+    }
+
+    fn loopback_target(server: &CountingServer) -> ResolvedWebFetchTarget {
+        ResolvedWebFetchTarget {
+            url: format!("http://127.0.0.1:{}/", server.addr.port()),
+            host: "127.0.0.1".to_string(),
+            resolved_addrs: Vec::new(),
+        }
+    }
+
+    fn redirect_to(location: String) -> impl Fn(&str) -> String + Send + Sync + 'static {
+        move |_| {
             format!(
                 "HTTP/1.1 302 Found\r\nLocation: {location}\r\nConnection: close\r\n\
                  Content-Length: 0\r\n\r\n"
             )
-        })
+        }
+    }
+
+    fn plain_body(body: String) -> impl Fn(&str) -> String + Send + Sync + 'static {
+        move |_| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\
+                 Content-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        }
+    }
+
+    /// A redirect to another host is followed once that host passes the same
+    /// checks as the first URL. This is the apex-to-`www` case that used to
+    /// fail every time.
+    #[tokio::test]
+    async fn cross_host_redirect_is_followed_once_the_new_host_passes_validation() {
+        let body = "b".repeat(200);
+        let server_b = spawn_counting_server(plain_body(body.clone())).await;
+        let server_a = spawn_counting_server(redirect_to(format!(
+            "http://127.0.0.1:{}/page",
+            server_b.addr.port()
+        )))
         .await;
 
-        // Firecrawl ENABLED on purpose: with it enabled and the fetch failing,
-        // the redirect-policy flag is the only thing that can suppress the
-        // fallback, so assertion (c) below tests exactly that flag.
-        let tool = test_tool_with_firecrawl(FirecrawlConfig {
-            enabled: true,
-            ..FirecrawlConfig::default()
-        });
-        let target = ResolvedWebFetchTarget {
-            url: format!("http://pinned.invalid:{}/", server_a.addr.port()),
-            host: "pinned.invalid".to_string(),
-            resolved_addrs: vec![std::net::SocketAddr::new(server_a.addr.ip(), 0)],
-        };
+        let tool = redirect_test_tool(vec!["127.0.0.1"]);
+        let fetch = tool
+            .fetch_following_redirects(pinned_target(&server_a), 5)
+            .await;
 
-        let guarded = tool
-            .build_redirect_guarded_client(&target, 5)
-            .expect("client builds");
-        let result = tool.standard_fetch(&guarded.client, &target.url).await;
-        let rejected = guarded.redirect_policy_rejected.load(Ordering::Relaxed);
+        assert!(fetch.result.success, "error={:?}", fetch.result.error);
+        assert_eq!(fetch.result.output, body);
+        assert!(!fetch.redirect_refused);
+        assert_eq!(server_a.hits(), 1);
+        assert_eq!(server_b.hits(), 1);
+    }
 
-        assert_eq!(server_a.hits(), 1, "the pinned host should be fetched once");
+    /// A redirect to a host the policy refuses is never contacted, and the
+    /// failure is never retried through Firecrawl.
+    #[tokio::test]
+    async fn redirect_to_a_refused_host_is_not_followed_and_never_falls_back_to_firecrawl() {
+        let server_b = spawn_counting_server(plain_body("LEAKED!".to_string())).await;
+        let server_a = spawn_counting_server(redirect_to(format!(
+            "http://127.0.0.1:{}/leak",
+            server_b.addr.port()
+        )))
+        .await;
 
-        // (a) the cross-host hop was not followed.
+        // No private hosts allowed: the loopback target must be refused.
+        let tool = redirect_test_tool(vec![]);
+        let fetch = tool
+            .fetch_following_redirects(pinned_target(&server_a), 5)
+            .await;
+
+        assert_eq!(server_a.hits(), 1);
         assert_eq!(
             server_b.hits(),
             0,
-            "cross-host redirect was followed to the off-host target; error={:?}",
-            result.error
+            "the refused host was contacted; error={:?}",
+            fetch.result.error
         );
+        assert!(!fetch.result.success);
         assert!(
-            !result.success,
-            "a denied redirect must surface as a failed fetch"
+            !tool.should_fallback_to_firecrawl(&fetch.result, fetch.redirect_refused),
+            "a refused redirect must never be retried through Firecrawl"
         );
-
-        // (c) before (b) deliberately: the security-relevant consequence of
-        // losing the flag is the Firecrawl retry, so assert the real decision
-        // fn on the real flag first and let that be the failure that shows.
+        assert!(fetch.redirect_refused);
+        let error = fetch.result.error.unwrap_or_default();
         assert!(
-            !tool.should_fallback_to_firecrawl(&result, rejected),
-            "an SSRF-blocked redirect must never be retried through Firecrawl"
-        );
-
-        // (b) the outcome is marked as a redirect-policy rejection.
-        assert!(
-            rejected,
-            "a policy-denied redirect must set the redirect-policy flag"
+            error.starts_with("Blocked redirect target:") && error.contains("local/private"),
+            "unexpected error: {error}"
         );
     }
 
-    /// The counterpart: the policy must not be a blanket deny. A redirect that
-    /// stays on the pinned host is still followed, and does not trip the
-    /// rejection flag.
+    /// `blocked_domains` applies to redirect targets as well as to the first URL.
     #[tokio::test]
-    async fn same_host_redirect_is_followed_without_tripping_the_policy_flag() {
+    async fn redirect_to_a_blocked_domain_is_refused() {
+        let server = spawn_counting_server(redirect_to("http://blocked.test/".to_string())).await;
+
+        let tool = redirect_test_tool(vec![]);
+        let fetch = tool
+            .fetch_following_redirects(pinned_target(&server), 5)
+            .await;
+
+        assert!(fetch.redirect_refused);
+        assert!(!fetch.result.success);
+        let error = fetch.result.error.unwrap_or_default();
+        assert!(
+            error.contains("blocked_domains"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// A redirect that stays on the host is still followed, with a relative
+    /// `Location` resolved against the current URL.
+    #[tokio::test]
+    async fn same_host_relative_redirect_is_followed() {
         let body = "b".repeat(200);
         let body_for_server = body.clone();
+        let second = plain_body(body_for_server);
         let server = spawn_counting_server(move |path| {
             if path == "/second" {
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\
-                     Content-Length: {}\r\n\r\n{}",
-                    body_for_server.len(),
-                    body_for_server
-                )
+                second(path)
             } else {
                 "HTTP/1.1 302 Found\r\nLocation: /second\r\nConnection: close\r\n\
                  Content-Length: 0\r\n\r\n"
@@ -2210,37 +2309,101 @@ mod tests {
         })
         .await;
 
-        let tool = test_tool_with_firecrawl(FirecrawlConfig {
-            enabled: true,
-            ..FirecrawlConfig::default()
-        });
-        let target = ResolvedWebFetchTarget {
-            url: format!("http://pinned.invalid:{}/", server.addr.port()),
-            host: "pinned.invalid".to_string(),
-            resolved_addrs: vec![std::net::SocketAddr::new(server.addr.ip(), 0)],
-        };
+        let tool = redirect_test_tool(vec!["127.0.0.1"]);
+        let fetch = tool
+            .fetch_following_redirects(loopback_target(&server), 5)
+            .await;
 
-        let guarded = tool
-            .build_redirect_guarded_client(&target, 5)
-            .expect("client builds");
-        let result = tool.standard_fetch(&guarded.client, &target.url).await;
-        let rejected = guarded.redirect_policy_rejected.load(Ordering::Relaxed);
+        assert!(fetch.result.success, "error={:?}", fetch.result.error);
+        assert_eq!(fetch.result.output, body);
+        assert!(!fetch.redirect_refused);
+        assert_eq!(server.hits(), 2);
+    }
 
-        assert!(
-            result.success,
-            "same-host redirect must still be followed; error={:?}",
-            result.error
-        );
-        assert_eq!(result.output, body, "must return the redirected body");
-        assert!(
-            !rejected,
-            "an allowed redirect must not set the redirect-policy flag"
-        );
+    /// A chain longer than `MAX_REDIRECTS` stops at the cap and is treated as
+    /// a refusal.
+    #[tokio::test]
+    async fn redirect_chain_longer_than_the_cap_is_refused() {
+        let server = spawn_counting_server(redirect_to("/again".to_string())).await;
+
+        let tool = redirect_test_tool(vec!["127.0.0.1"]);
+        let fetch = tool
+            .fetch_following_redirects(loopback_target(&server), 5)
+            .await;
+
+        assert!(fetch.redirect_refused);
+        assert!(!fetch.result.success);
         assert_eq!(
-            server.hits(),
-            2,
-            "both the 302 and the followed request should reach the pinned host"
+            fetch.result.error.as_deref(),
+            Some("Too many redirects (max 10)")
         );
+        assert_eq!(server.hits(), MAX_REDIRECTS + 1);
+    }
+
+    /// A slow lookup for a redirect target is cut off at the chain deadline:
+    /// the fetch returns as a timeout and the next hop is never contacted.
+    /// The resolver blocks a thread, as the system lookup does.
+    #[tokio::test]
+    async fn a_slow_redirect_lookup_ends_at_the_chain_deadline() {
+        let server_b = spawn_counting_server(plain_body("late".to_string())).await;
+        let server_a = spawn_counting_server(redirect_to(format!(
+            "http://127.0.0.1:{}/page",
+            server_b.addr.port()
+        )))
+        .await;
+        let next_port = server_b.addr.port();
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let tool = redirect_test_tool(vec!["127.0.0.1"]);
+        let started = std::time::Instant::now();
+        let fetch = tool
+            .fetch_following_redirects_with(pinned_target(&server_a), 1, |url| {
+                let lookups = Arc::clone(&lookups);
+                async move {
+                    lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::task::spawn_blocking(move || {
+                        std::thread::sleep(Duration::from_secs(3));
+                        ResolvedWebFetchTarget {
+                            url,
+                            host: "127.0.0.1".to_string(),
+                            resolved_addrs: vec![std::net::SocketAddr::from((
+                                [127, 0, 0, 1],
+                                next_port,
+                            ))],
+                        }
+                    })
+                    .await
+                    .map_err(|e| anyhow::Error::msg(e.to_string()))
+                }
+            })
+            .await;
+        let elapsed = started.elapsed();
+
+        assert!(!fetch.result.success);
+        assert!(!fetch.redirect_refused);
+        assert_eq!(
+            fetch.result.error.as_deref(),
+            Some("HTTP request failed: timed out after 1s while following redirects")
+        );
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(server_a.hits(), 1);
+        assert_eq!(server_b.hits(), 0);
+    }
+
+    /// The timeout bounds the whole chain: with no time left, no hop is sent.
+    #[tokio::test]
+    async fn no_request_is_sent_once_the_chain_deadline_has_passed() {
+        let server = spawn_counting_server(plain_body("late".to_string())).await;
+
+        let tool = redirect_test_tool(vec!["127.0.0.1"]);
+        let fetch = tool
+            .fetch_following_redirects(loopback_target(&server), 0)
+            .await;
+
+        assert!(!fetch.result.success);
+        assert!(!fetch.redirect_refused);
+        assert_eq!(server.hits(), 0);
     }
 
     // ── Firecrawl config parsing ────────────────────────────────────
