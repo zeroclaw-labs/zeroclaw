@@ -279,6 +279,15 @@ tool-web-search-tool-error-autom-unknown-engine = Unknown Autom engine '{ $engin
 tool-web-search-tool-error-autom-invalid-response = Invalid Autom API response
 tool-web-search-tool-error-autom-api = Autom returned an error: { $message }
 tool-web-search-tool-autom-no-title = No title
+tool-web-search-tool-error-aimlapi-api-key-not-configured = AI/ML API key not configured. Set [web_search] aimlapi_api_key in config.toml (or ZEROCLAW_web_search__aimlapi_api_key). Obtain one at https://aimlapi.com/app/keys
+tool-web-search-tool-error-aimlapi-api-key-decrypted-empty = AI/ML API key not configured (decrypted value is empty)
+tool-web-search-tool-error-aimlapi-config-read = Failed to read config file { $path } for AI/ML API key: { $error }
+tool-web-search-tool-error-aimlapi-config-parse = Failed to parse config file { $path } for AI/ML API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-aimlapi-config-parse-line = , line={ $line }
+tool-web-search-tool-error-aimlapi-invalid-response = Invalid AI/ML API Toolbox response
+tool-web-search-tool-error-aimlapi-api = AI/ML API web search returned an error: { $message }
+tool-web-search-tool-aimlapi-no-title = No title
+tool-web-search-tool-aimlapi-no-error-details = (no message)
 
 tool-workspace = Manage multi-client workspaces. Subcommands: list, switch, create, info, export. Each workspace provides isolated memory, audit, secrets, and tool restrictions.
 

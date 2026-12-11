@@ -2298,6 +2298,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("bf16", "bf16.ai", false),
             ("lowrefusal", "LowRefusal", false),
             ("obscurify", "Obscurify.ai", false),
+            ("aimlapi", "AI/ML API", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -2591,6 +2592,97 @@ mod tests {
         assert_eq!(canonicalize_v2_model_provider_name("bf16"), "bf16");
         for alias in ["bf16.ai", "bf16-ai", "bf16_ai"] {
             assert_eq!(canonicalize_v2_model_provider_name(alias), alias);
+        }
+    }
+
+    #[test]
+    fn resolve_aimlapi_credential_stays_on_typed_alias_boundary() {
+        let _env_lock = env_lock();
+        let _guard = EnvGuard::set("AIMLAPI_API_KEY", Some("  aimlapi-env-key  "));
+        assert!(resolve_model_provider_credential("aimlapi", None).is_none());
+        assert_eq!(
+            resolve_model_provider_credential("aimlapi", Some("  explicit-key  ")).as_deref(),
+            Some("explicit-key")
+        );
+    }
+
+    #[test]
+    fn aimlapi_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let aimlapi = providers
+            .iter()
+            .find(|provider| provider.name == "aimlapi")
+            .expect("AI/ML API provider should be listed");
+        assert_eq!(aimlapi.display_name, "AI/ML API");
+        assert!(!aimlapi.local);
+        assert!(
+            create_model_provider("aimlapi", Some("provider-test-credential")).is_ok(),
+            "AI/ML API should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    /// The AI/ML API key rides in `Authorization: Bearer` to the configured
+    /// endpoint only. A redirect to another origin must arrive without it.
+    #[tokio::test]
+    async fn aimlapi_bearer_key_is_not_forwarded_across_a_redirect() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let foreign = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }]
+            })))
+            .mount(&foreign)
+            .await;
+
+        let origin = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(307).insert_header(
+                "Location",
+                format!("{}/v1/chat/completions", foreign.uri()).as_str(),
+            ))
+            .mount(&origin)
+            .await;
+
+        let provider = create_model_provider_with_url(
+            "aimlapi",
+            Some("aimlapi-redirect-test-key"),
+            Some(&format!("{}/v1", origin.uri())),
+        )
+        .expect("AI/ML API provider builds with an explicit endpoint");
+        let _ = provider
+            .simple_chat("hi", "openai/gpt-5.6-luna", None)
+            .await;
+
+        let origin_requests = origin.received_requests().await.unwrap();
+        assert!(
+            origin_requests.iter().any(|request| {
+                request
+                    .headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    == Some("Bearer aimlapi-redirect-test-key")
+            }),
+            "the configured AI/ML API endpoint should receive the bearer key"
+        );
+        let foreign_requests = foreign.received_requests().await.unwrap();
+        assert!(
+            !foreign_requests.is_empty(),
+            "the redirect should have been followed to the foreign origin"
+        );
+        for request in foreign_requests {
+            assert!(
+                request.headers.get("authorization").is_none(),
+                "the AI/ML API key must not follow a redirect to another origin"
+            );
         }
     }
 
@@ -4128,6 +4220,10 @@ model = "{MODEL}"
         assert_eq!(
             default_model_provider_url("bf16"),
             Some("https://api.bf16.ai/v1")
+        );
+        assert_eq!(
+            default_model_provider_url("aimlapi"),
+            Some("https://api.aimlapi.com/v1")
         );
     }
 

@@ -10,6 +10,9 @@ use crate::compatible::{MAX_MODELS_RESPONSE_BYTES, read_body_capped};
 const NEARAI_CATALOG_URL: &str = "https://cloud-api.near.ai/v1/model/list";
 const ATLASCLOUD_CATALOG_URL: &str = "https://api.atlascloud.ai/v1/models";
 const OBSCURIFY_CATALOG_URL: &str = "https://obscurify.ai/v1/models";
+const AIMLAPI_CATALOG_URL: &str = "https://api.aimlapi.com/v1/models";
+/// Catalog `type` of models served through `POST /v1/chat/completions`.
+const AIMLAPI_CHAT_MODEL_TYPE: &str = "openai/chat-completions";
 const FETCH_TIMEOUT_SECS: u64 = 10;
 
 /// `(models.dev key, openrouter.ai vendor prefix)` for a family name.
@@ -77,6 +80,9 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         // Obscurify.ai also serves a no-auth OpenAI-compatible `/models`
         // endpoint, handled in `list_models_for_family` like Atlas Cloud.
         "obscurify" => (None, None),
+        // AI/ML API serves a no-auth `/models` index covering chat, image,
+        // video and audio models; only the chat ones are listed.
+        "aimlapi" => (None, None),
         "synthetic" => (Some("synthetic"), None),
         "opencode" => (Some("opencode"), None),
         "atomic_chat" => (Some("atomic-chat"), None),
@@ -146,6 +152,49 @@ pub(crate) fn parse_openai_models_catalog(bytes: &[u8]) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+#[derive(Debug, Deserialize)]
+struct AimlapiModelsCatalog {
+    #[serde(default)]
+    data: Vec<AimlapiModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AimlapiModelEntry {
+    id: String,
+    #[serde(default, rename = "type")]
+    model_type: Option<String>,
+}
+
+/// Parse the AI/ML API `/v1/models` index, keeping only chat-completions
+/// models. The same index lists image, video, audio and embedding models,
+/// which the chat path cannot call.
+pub(crate) fn parse_aimlapi_catalog(bytes: &[u8]) -> Result<Vec<String>> {
+    let catalog: AimlapiModelsCatalog = serde_json::from_slice(bytes)?;
+    let mut ids: Vec<String> = catalog
+        .data
+        .into_iter()
+        .filter(|model| model.model_type.as_deref() == Some(AIMLAPI_CHAT_MODEL_TYPE))
+        .map(|model| model.id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+async fn list_aimlapi_models() -> Result<Vec<String>> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(FETCH_TIMEOUT_SECS))
+        .build()?;
+    let response = client
+        .get(AIMLAPI_CATALOG_URL)
+        .send()
+        .await?
+        .error_for_status()?;
+    let bytes = read_body_capped(response, MAX_MODELS_RESPONSE_BYTES).await?;
+    parse_aimlapi_catalog(&bytes)
+}
+
 fn is_nearai_chat_model(model: &NearaiModel) -> bool {
     // Brittle: relies on NEAR keeping the "privacy-filter" substring in
     // audit-class model IDs. Revisit if NEAR exposes an architectural
@@ -209,6 +258,9 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
     }
     if family == "obscurify" {
         return list_public_openai_models(OBSCURIFY_CATALOG_URL).await;
+    }
+    if family == "aimlapi" {
+        return list_aimlapi_models().await;
     }
 
     if family == "lowrefusal" {
@@ -511,6 +563,36 @@ mod tests {
         let (md, or) = catalog_source_for("obscurify").expect("obscurify is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
+    }
+
+    #[test]
+    fn aimlapi_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("aimlapi").expect("aimlapi is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn parse_aimlapi_catalog_keeps_only_chat_completions_models() {
+        let raw = r#"{
+            "object": "list",
+            "data": [
+                {"id": "openai/gpt-5.6-luna", "type": "openai/chat-completions"},
+                {"id": " deepseek/deepseek-v4.1-flash ", "type": "openai/chat-completions"},
+                {"id": "flux/schnell", "type": "image"},
+                {"id": "text-embedding-3-small", "type": "embedding"},
+                {"id": "untyped-model"},
+                {"id": "openai/gpt-5.6-luna", "type": "openai/chat-completions"}
+            ]
+        }"#;
+        let ids = parse_aimlapi_catalog(raw.as_bytes()).unwrap();
+        assert_eq!(
+            ids,
+            vec![
+                "deepseek/deepseek-v4.1-flash".to_string(),
+                "openai/gpt-5.6-luna".to_string(),
+            ]
+        );
     }
 
     #[test]
