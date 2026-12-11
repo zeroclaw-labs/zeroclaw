@@ -196,6 +196,14 @@ pub struct Config {
     /// section is impossible to miss.
     #[serde(skip)]
     pub degraded_sections: Vec<String>,
+    /// The key segments of each section in `degraded_security` and
+    /// `degraded_sections` the loader dropped, as the file spells them; each
+    /// entry there is one of these joined with `.`. A dotted name cannot tell
+    /// an alias named `work.team` from a `team` table under an alias `work`,
+    /// so a full save finds the file's copy of an unread section by these.
+    /// Never serialized — a load-time signal.
+    #[serde(skip)]
+    pub degraded_section_keys: Vec<Vec<String>>,
     /// What migrating this config to the current schema changed or assumed
     /// (retired keys removed, a missing `schema_version` read as V1 or V3).
     /// Never serialized; the CLI surfaces each on stderr, since the matching
@@ -22697,6 +22705,7 @@ impl Default for Config {
             dirty_paths: std::collections::HashSet::new(),
             degraded_security: Vec::new(),
             degraded_sections: Vec::new(),
+            degraded_section_keys: Vec::new(),
             migration_notices: Vec::new(),
             loaded_from: None,
             schema_version: crate::migration::CURRENT_SCHEMA_VERSION,
@@ -24791,6 +24800,18 @@ impl Config {
         self.env_overridden_paths.contains(path)
     }
 
+    /// The config a resilient load read, carrying what it could not read:
+    /// the sections it reset to their defaults, by name and by key, and its
+    /// migration notices.
+    fn from_resilient_load(load: crate::migration::ResilientLoad) -> Self {
+        let mut config = load.config;
+        config.degraded_security = load.dropped_security;
+        config.degraded_sections = load.dropped;
+        config.degraded_section_keys = load.dropped_keys;
+        config.migration_notices = load.notices;
+        config
+    }
+
     pub async fn load_or_init() -> Result<Self> {
         let (default_zeroclaw_dir, default_workspace_dir) = default_config_and_data_dirs()?;
 
@@ -24954,10 +24975,7 @@ impl Config {
             // drops are recorded on `degraded_security` for exposure gating.
             // Strict validation lives in `zeroclaw config migrate`.
             let salvage = crate::migration::migrate_to_current_salvaged(&contents);
-            let mut config: Config = salvage.config;
-            config.degraded_security = salvage.dropped_security;
-            config.degraded_sections = salvage.dropped;
-            config.migration_notices = salvage.notices;
+            let mut config = Config::from_resilient_load(salvage);
             if let Some(from_version) = stale_version {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -28429,11 +28447,32 @@ impl Config {
                 config_path.display()
             );
         }
+        // An existing file that cannot be read, or does not hold UTF-8 text,
+        // is an error: read as empty, it would be written over whole as if
+        // it were new.
         let existing = if target_exists {
-            fs::read_to_string(&config_path).await.unwrap_or_default()
+            Some(fs::read_to_string(&config_path).await.with_context(|| {
+                format!(
+                    "Failed to read existing config {} before saving over it",
+                    config_path.display()
+                )
+            })?)
         } else {
-            String::new()
+            None
         };
+        // A missing or empty file holds no copy of a section the load could
+        // not read, so writing the snapshot as a new file would delete it.
+        if existing.as_deref().is_none_or(str::is_empty)
+            && let Some(section) = unread_sections(self).next()
+        {
+            return Err(unread_section_refusal(
+                &config_path,
+                section,
+                "the file is now missing or empty, so it holds no copy of it to keep",
+            ));
+        }
+        let existing = existing.unwrap_or_default();
+        let unread = unread_section_keys(&config_path, self)?;
         let on_disk = prepare_on_disk_config_for_save(&config_path, &existing).await?;
         let zeroclaw_dir = config_path
             .parent()
@@ -28455,7 +28494,7 @@ impl Config {
             &self.dirty_paths,
         )?;
         // Checked before encryption, which makes equal secrets compare unequal.
-        refuse_changes_to_unread_sections(&config_path, &config_to_save)?;
+        refuse_changes_to_unread_sections(&config_path, &config_to_save, &unread)?;
         let store = crate::secrets::SecretStore::new(zeroclaw_dir, config_to_save.secrets.encrypt);
 
         // Encrypt all #[secret]-annotated fields via Configurable derive
@@ -28502,6 +28541,12 @@ impl Config {
             let mut doc: toml_edit::DocumentMut = existing
                 .parse()
                 .context("Failed to parse existing config for comment preservation")?;
+            // The snapshot holds a section its load could not read only as
+            // its default, so the sync would delete the file's copy of it.
+            // Take that copy as the file holds it, before any policy below
+            // edits the document, to put it back after the sync as written,
+            // as `save_dirty` keeps every section it does not edit.
+            let kept = take_unread_sections(&config_path, &unread, &on_disk, &doc, &mut new_table)?;
             // Apply the `RETIRED_KEYS` policy to the file on disk before
             // syncing, as the load path and `save_dirty` do. The sync would
             // drop a retired key anyway, since the typed config has no field
@@ -28524,13 +28569,10 @@ impl Config {
             } else {
                 crate::migration::use_written_spellings(doc.as_table_mut())?;
             }
-            // The snapshot holds a section its load could not read only as
-            // its default, so the sync would delete the file's copy of it.
-            // Keep that copy as written, as `save_dirty` keeps every section
-            // it does not edit.
-            let unread = take_unread_sections(&config_path, self, &on_disk, &doc, &mut new_table)?;
+            // A policy that changed a kept section is refused, not undone.
+            refuse_policy_changes_to_unread_sections(&config_path, &doc, &kept)?;
             crate::migration::sync_table(doc.as_table_mut(), &new_table);
-            restore_unread_sections(doc.as_table_mut(), unread)?;
+            restore_unread_sections(doc.as_table_mut(), kept)?;
             (doc, retired)
         };
         crate::comment_writer::decorate_keys(doc.as_table_mut(), annotations);
@@ -28839,13 +28881,73 @@ fn unread_section_refusal(config_path: &Path, section: &str, reason: &str) -> an
     ))
 }
 
+/// A section the load could not read: the dotted name the load reports it
+/// by, and the keys the file holds it under.
+struct UnreadSectionKey<'a> {
+    name: &'a str,
+    key: Vec<&'a str>,
+}
+
+/// Where the file holds each section the load of `config` could not read,
+/// by the keys the load recorded in `degraded_section_keys`.
+///
+/// Refused when the load could not read the file at all, when it recorded no
+/// keys for a name (one added by other code), or two different sets of keys
+/// that both read as that name. A dotted name cannot say which table
+/// of the file it is: `channels.telegram.work.team` is the alias `work.team`
+/// or a `team` table under the alias `work`, and keeping the wrong one would
+/// delete the other.
+fn unread_section_keys<'a>(
+    config_path: &Path,
+    config: &'a Config,
+) -> Result<Vec<UnreadSectionKey<'a>>> {
+    let mut found = Vec::new();
+    for name in unread_sections(config) {
+        if name == crate::migration::WHOLE_CONFIG_SENTINEL {
+            return Err(unread_section_refusal(
+                config_path,
+                name,
+                "it stands for the whole file, so no part of the file can be kept as written",
+            ));
+        }
+        let mut recorded = config
+            .degraded_section_keys
+            .iter()
+            .filter(|key| key.join(".") == name);
+        let Some(key) = recorded.next() else {
+            return Err(unread_section_refusal(
+                config_path,
+                name,
+                "the load recorded no key for it in the file, so its copy cannot be found",
+            ));
+        };
+        if recorded.any(|other| other != key) {
+            return Err(unread_section_refusal(
+                config_path,
+                name,
+                "the load could not read two sections of the file that both go by that name, \
+                 so which one it is cannot be told",
+            ));
+        }
+        found.push(UnreadSectionKey {
+            name,
+            key: key.iter().map(String::as_str).collect(),
+        });
+    }
+    Ok(found)
+}
+
 /// Refuse a full save of `snapshot` that changes a section its load could
-/// not read. The save keeps the file's copy of such a section, which would
-/// drop the change; writing the change instead would replace settings that
-/// were never read. `snapshot` is the value being saved, before its secrets
-/// are encrypted.
-fn refuse_changes_to_unread_sections(config_path: &Path, snapshot: &Config) -> Result<()> {
-    if unread_sections(snapshot).next().is_none() {
+/// not read, one of `unread`. The save keeps the file's copy of such a
+/// section, which would drop the change; writing the change instead would
+/// replace settings that were never read. `snapshot` is the value being
+/// saved, before its secrets are encrypted.
+fn refuse_changes_to_unread_sections(
+    config_path: &Path,
+    snapshot: &Config,
+    unread: &[UnreadSectionKey<'_>],
+) -> Result<()> {
+    if unread.is_empty() {
         return Ok(());
     }
     let held: toml::Table = toml::Value::try_from(snapshot)
@@ -28861,12 +28963,11 @@ fn refuse_changes_to_unread_sections(config_path: &Path, snapshot: &Config) -> R
         .context("Failed to serialize the empty config to TOML value")?
         .try_into()
         .context("Serialized empty config is not a TOML table")?;
-    for section in unread_sections(snapshot) {
-        let path: Vec<&str> = section.split('.').collect();
-        if lookup_path_in_table(&held, &path) != lookup_path_in_table(&reset, &path) {
+    for section in unread {
+        if lookup_path_in_table(&held, &section.key) != lookup_path_in_table(&reset, &section.key) {
             return Err(unread_section_refusal(
                 config_path,
-                section,
+                section.name,
                 "this config changed it since, which would replace the file's copy with \
                  settings never read from it",
             ));
@@ -28876,34 +28977,35 @@ fn refuse_changes_to_unread_sections(config_path: &Path, snapshot: &Config) -> R
 }
 
 /// A section the load could not read, as the file holds it.
-struct UnreadSection {
-    path: Vec<String>,
+struct UnreadSection<'a> {
+    name: &'a str,
+    key: Vec<&'a str>,
     item: toml_edit::Item,
 }
 
-/// Take the file's copy of each section the load of `config` could not read
-/// from `doc`, before a full save syncs `new_table` onto it. Each copy's value
-/// also goes into `new_table`, so the sync keeps its key and position; then
-/// [`restore_unread_sections`] puts the copy itself back, as written.
+/// Take the file's copy of each of `unread` from `doc`, as read from disk and
+/// before any save policy edits it, ahead of a full save syncing `new_table`
+/// onto `doc`. Each copy's value also goes into `new_table`, so the sync
+/// keeps its key and position; then [`restore_unread_sections`] puts the
+/// copy itself back, as written.
 ///
 /// Refused when a copy cannot be kept as written: the file is in an older
 /// layout, which the save rewrites in the current one, or it does not hold
-/// the section under the path the load reported.
-fn take_unread_sections(
+/// the section under the keys the load recorded.
+fn take_unread_sections<'a>(
     config_path: &Path,
-    config: &Config,
+    unread: &[UnreadSectionKey<'a>],
     on_disk: &OnDiskConfig,
     doc: &toml_edit::DocumentMut,
     new_table: &mut toml::Table,
-) -> Result<Vec<UnreadSection>> {
-    let mut sections = unread_sections(config).peekable();
-    if sections.peek().is_none() {
+) -> Result<Vec<UnreadSection<'a>>> {
+    let Some(first) = unread.first() else {
         return Ok(Vec::new());
-    }
-    if let (Some(section), OnDiskConfig::NeedsStructuralMigration) = (sections.peek(), on_disk) {
+    };
+    if *on_disk == OnDiskConfig::NeedsStructuralMigration {
         return Err(unread_section_refusal(
             config_path,
-            section,
+            first.name,
             "the file is in an older schema layout, which a full save rewrites, so its copy \
              cannot be kept as written",
         ));
@@ -28913,38 +29015,69 @@ fn take_unread_sections(
         .parse()
         .context("Failed to read back the existing config")?;
     let mut kept = Vec::new();
-    for section in sections {
-        let path: Vec<&str> = section.split('.').collect();
+    for section in unread {
         let (Some(item), Some(value)) = (
-            item_in_doc(doc.as_table(), &path),
-            lookup_path_in_table(&written, &path),
+            item_in_doc(doc.as_table(), &section.key),
+            lookup_path_in_table(&written, &section.key),
         ) else {
             return Err(unread_section_refusal(
                 config_path,
-                section,
+                section.name,
                 "the file does not hold it under that name, so its copy cannot be kept as \
                  written",
             ));
         };
-        insert_path_in_table(new_table, &path, value.clone())?;
+        insert_path_in_table(new_table, &section.key, value.clone())?;
         kept.push(UnreadSection {
-            path: path.iter().map(ToString::to_string).collect(),
+            name: section.name,
+            key: section.key.clone(),
             item: item.clone(),
         });
     }
     Ok(kept)
 }
 
+/// Refuse a full save when a save policy run on `doc` (retiring keys,
+/// lowering values to their caps, renaming keys to the spelling the schema
+/// writes) changed a section of `kept`, which [`take_unread_sections`] took
+/// before the policies ran. Putting the copy back would undo the policy,
+/// and keeping the policy's result would not keep the section as written.
+fn refuse_policy_changes_to_unread_sections(
+    config_path: &Path,
+    doc: &toml_edit::DocumentMut,
+    kept: &[UnreadSection<'_>],
+) -> Result<()> {
+    for section in kept {
+        let now = item_in_doc(doc.as_table(), &section.key).map(rendered_item);
+        if now.as_deref() != Some(rendered_item(&section.item).as_str()) {
+            return Err(unread_section_refusal(
+                config_path,
+                section.name,
+                "saving the file applies a policy to it (removing a retired setting, lowering \
+                 a value to its cap, or renaming a key to the spelling the schema writes), so \
+                 its copy cannot be kept as written",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `item` as a document of that one item renders it, to compare two items
+/// byte for byte.
+fn rendered_item(item: &toml_edit::Item) -> String {
+    let mut doc = toml_edit::DocumentMut::new();
+    doc.insert("item", item.clone());
+    doc.to_string()
+}
+
 /// Put back each section [`take_unread_sections`] took, as the file held it.
-fn restore_unread_sections(root: &mut toml_edit::Table, kept: Vec<UnreadSection>) -> Result<()> {
-    for UnreadSection { path, item } in kept {
-        let segs: Vec<&str> = path.iter().map(String::as_str).collect();
-        let slot = item_in_doc_mut(root, &segs).with_context(|| {
-            format!(
-                "`{}` is missing from the config after syncing it",
-                path.join(".")
-            )
-        })?;
+fn restore_unread_sections(
+    root: &mut toml_edit::Table,
+    kept: Vec<UnreadSection<'_>>,
+) -> Result<()> {
+    for UnreadSection { name, key, item } in kept {
+        let slot = item_in_doc_mut(root, &key)
+            .with_context(|| format!("`{name}` is missing from the config after syncing it"))?;
         *slot = item;
     }
     Ok(())
@@ -37486,6 +37619,7 @@ auto_save = true
             eval: crate::scattered_types::EvalHarnessConfig::default(),
             degraded_security: Vec::new(),
             degraded_sections: Vec::new(),
+            degraded_section_keys: Vec::new(),
             migration_notices: Vec::new(),
             loaded_from: None,
             schema_version: crate::migration::CURRENT_SCHEMA_VERSION,
@@ -39137,6 +39271,7 @@ default_temperature = 0.7
             eval: crate::scattered_types::EvalHarnessConfig::default(),
             degraded_security: Vec::new(),
             degraded_sections: Vec::new(),
+            degraded_section_keys: Vec::new(),
             migration_notices: Vec::new(),
             loaded_from: None,
             schema_version: crate::migration::CURRENT_SCHEMA_VERSION,
@@ -43187,6 +43322,332 @@ name = "weather-tool"
             "{error:#}"
         );
         assert_eq!(written, raw);
+    }
+
+    /// `raw` written to `config.toml` in a fresh directory and loaded from it
+    /// as the daemon's resilient load reads a file, without touching the
+    /// process environment. Returns the directory, the file and the config.
+    async fn config_loaded_from_file(raw: &[u8]) -> (TempDir, PathBuf, Config) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, raw).await.unwrap();
+        let mut config = Config::from_resilient_load(
+            crate::migration::migrate_to_current_salvaged(&String::from_utf8_lossy(raw)),
+        );
+        config.config_path = path.clone();
+        config.data_dir = dir.path().join("data");
+        config.loaded_from = Some(path.clone());
+        (dir, path, config)
+    }
+
+    /// The load reports an unread alias named `work.team` as the dotted
+    /// `channels.telegram.work.team`, which is also the name of a `team`
+    /// table under the alias `work`. A full save must put back the alias the
+    /// load dropped, byte for byte, not keep the nested table in its place.
+    #[test]
+    async fn full_save_keeps_an_unread_alias_not_a_nested_table_of_the_same_dotted_name() {
+        let raw = "schema_version = 4\n\n[channels.telegram.\"work.team\"]\nbot_token = 42 # keep\n\n\
+                   [channels.telegram.work]\nenabled = true\n\n[channels.telegram.work.team]\n\
+                   label = 'unrelated'\n";
+        let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+        assert_eq!(
+            config.degraded_sections,
+            vec!["channels.telegram.work.team".to_string()]
+        );
+
+        config.observability.backend = ObservabilityBackend::Otel;
+        config.save().await.unwrap();
+        let written = fs::read_to_string(&path).await.unwrap();
+        assert!(
+            written.contains("[channels.telegram.\"work.team\"]\nbot_token = 42 # keep\n"),
+            "the unread alias must be kept as written; got:\n{written}"
+        );
+        assert!(written.contains("backend = \"otel\""), "{written}");
+    }
+
+    /// An unread alias whose name holds a dot, with no namesake: the file
+    /// holds it under exactly the keys the load dropped, so a full save keeps
+    /// it as written instead of reporting that the file does not hold it.
+    #[test]
+    async fn full_save_keeps_an_unread_alias_whose_name_holds_a_dot() {
+        let raw = "schema_version = 4\n\n[channels.telegram.\"work.team\"]\nbot_token = 42\n";
+        let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+        config.observability.backend = ObservabilityBackend::Otel;
+        config.save().await.unwrap();
+        let written = fs::read_to_string(&path).await.unwrap();
+        assert!(
+            written.contains("[channels.telegram.\"work.team\"]\nbot_token = 42\n"),
+            "{written}"
+        );
+        assert!(written.contains("backend = \"otel\""), "{written}");
+    }
+
+    /// The changed-section guard looks the unread alias up by the keys the
+    /// load dropped. A snapshot that gives the alias `work.team` settings of
+    /// its own is refused, and the file left byte for byte; checking the
+    /// nested `work` / `team` path instead would find nothing changed and
+    /// keep the file's copy, silently dropping the edit.
+    #[test]
+    async fn full_save_refuses_a_change_to_an_unread_alias_whose_name_holds_a_dot() {
+        let raw = "schema_version = 4\n\n[channels.telegram.\"work.team\"]\nbot_token = 42\n";
+        let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+        let alias: TelegramConfig = toml::from_str("enabled = true\nbot_token = 'new'\n").unwrap();
+        config
+            .channels
+            .telegram
+            .insert("work.team".to_string(), alias);
+
+        let error = config.save().await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("changed it since"), "{message}");
+        assert!(message.contains("channels.telegram.work.team"), "{message}");
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), raw);
+    }
+
+    /// A name on `degraded_sections` the load recorded no keys for (added by
+    /// other code) does not say which table of the file it is, so a full
+    /// save refuses rather than guess by splitting it at its dots.
+    #[test]
+    async fn full_save_refuses_an_unread_section_the_load_recorded_no_key_for() {
+        let raw = "schema_version = 4\n\n[gateway]\nport = 4242 # mine\n";
+        let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+        config.degraded_sections.push("gateway".to_string());
+        config.observability.backend = ObservabilityBackend::Otel;
+
+        let error = config.save().await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("`gateway`"), "{message}");
+        assert!(message.contains("recorded no key"), "{message}");
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), raw);
+    }
+
+    /// A load that could not read the file at all holds only defaults, so a
+    /// full save over that file, or over a repaired copy of it, would replace
+    /// all of it. It is refused, saying so, and the file is left byte for byte.
+    #[test]
+    async fn full_save_refuses_a_file_the_load_could_not_read_at_all() {
+        for repaired in [false, true] {
+            let raw = "schema_version = 4\n[gateway\n";
+            let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+            assert_eq!(
+                config.degraded_security,
+                vec![crate::migration::WHOLE_CONFIG_SENTINEL.to_string()]
+            );
+            let on_disk = if repaired {
+                "schema_version = 4\n[gateway]\nport = 4242\n"
+            } else {
+                raw
+            };
+            fs::write(&path, on_disk).await.unwrap();
+            config.observability.backend = ObservabilityBackend::Otel;
+
+            let error = config.save().await.unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("stands for the whole file"), "{message}");
+            assert_eq!(fs::read_to_string(&path).await.unwrap(), on_disk);
+        }
+    }
+
+    /// Two different sets of keys recorded under one dotted name leave it
+    /// open which table of the file is the unread one, so a full save refuses
+    /// instead of keeping either.
+    #[test]
+    async fn full_save_refuses_an_unread_name_recorded_under_two_keys() {
+        let raw = "schema_version = 4\n\n[channels.telegram.\"work.team\"]\nbot_token = 42\n";
+        let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+        config.degraded_section_keys.push(
+            ["channels", "telegram", "work", "team"]
+                .map(String::from)
+                .to_vec(),
+        );
+        config.observability.backend = ObservabilityBackend::Otel;
+
+        let error = config.save().await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("channels.telegram.work.team"), "{message}");
+        assert!(message.contains("cannot be told"), "{message}");
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), raw);
+    }
+
+    /// A file that cannot be read as text is an error from the save, never an
+    /// empty document that the save then fills with the snapshot: with or
+    /// without a section the load could not read, it is left byte for byte.
+    #[test]
+    async fn full_save_refuses_a_file_it_cannot_decode() {
+        for raw in [
+            "schema_version = 4\n\n[gateway]\nport = 'bad'\n",
+            "schema_version = 4\n\n[gateway]\nport = 4242\n",
+        ] {
+            let (_dir, path, config) = config_loaded_from_file(raw.as_bytes()).await;
+            let mut undecodable = raw.as_bytes().to_vec();
+            undecodable.push(0xff);
+            fs::write(&path, &undecodable).await.unwrap();
+
+            let error = config.save().await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("Failed to read existing config"),
+                "{error:#}"
+            );
+            assert_eq!(fs::read(&path).await.unwrap(), undecodable, "{raw}");
+        }
+    }
+
+    /// How a test empties the config file after the load read it.
+    #[derive(Debug, Clone, Copy)]
+    enum FileGone {
+        Truncated,
+        Removed,
+    }
+
+    /// Which save a test makes.
+    #[derive(Debug, Clone, Copy)]
+    enum SaveMode {
+        Full,
+        Dirty,
+        DirtyWithComment,
+    }
+
+    async fn save_in_mode(config: &mut Config, mode: SaveMode) -> Result<()> {
+        match mode {
+            SaveMode::Full => {
+                config.observability.backend = ObservabilityBackend::Otel;
+                config.save().await
+            }
+            SaveMode::Dirty => {
+                config.set_prop("observability.backend", "otel")?;
+                config.mark_dirty("observability.backend");
+                config.save_dirty().await
+            }
+            SaveMode::DirtyWithComment => {
+                config.set_prop("observability.backend", "otel")?;
+                config.mark_dirty("observability.backend");
+                config
+                    .save_dirty_with_comments(&[(
+                        "observability.backend".to_string(),
+                        "trace".to_string(),
+                    )])
+                    .await
+            }
+        }
+    }
+
+    /// A file emptied or removed after the load no longer holds the section
+    /// the load could not read, so no save can keep it; writing the snapshot
+    /// as a new file would delete it. Each save that would create the file
+    /// whole is refused, naming the section, and leaves the file as it
+    /// found it. A config the load read completely is still written.
+    #[test]
+    async fn saves_refuse_to_recreate_a_file_that_held_a_section_the_load_could_not_read() {
+        for gone in [FileGone::Truncated, FileGone::Removed] {
+            for mode in [SaveMode::Full, SaveMode::Dirty, SaveMode::DirtyWithComment] {
+                // An emptied file that still exists is edited in place by the
+                // incremental saves, which write only the paths they edit.
+                let creates_whole =
+                    matches!(gone, FileGone::Removed) || matches!(mode, SaveMode::Full);
+                for (raw, unread) in [
+                    ("schema_version = 4\n\n[gateway]\nport = 'bad'\n", true),
+                    ("schema_version = 4\n\n[gateway]\nport = 4242\n", false),
+                ] {
+                    let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+                    match gone {
+                        FileGone::Truncated => fs::write(&path, b"").await.unwrap(),
+                        FileGone::Removed => fs::remove_file(&path).await.unwrap(),
+                    }
+                    let saved = save_in_mode(&mut config, mode).await;
+                    let after = fs::read(&path).await.ok();
+                    if unread && creates_whole {
+                        let error = saved.unwrap_err();
+                        assert!(
+                            format!("{error:#}").contains("`gateway`"),
+                            "{gone:?} {mode:?}: {error:#}"
+                        );
+                        let expected = match gone {
+                            FileGone::Truncated => Some(Vec::new()),
+                            FileGone::Removed => None,
+                        };
+                        assert_eq!(after, expected, "{gone:?} {mode:?}");
+                    } else {
+                        saved.unwrap_or_else(|e| panic!("{gone:?} {mode:?} {raw}: {e:#}"));
+                        let written = String::from_utf8(after.unwrap()).unwrap();
+                        assert!(written.contains("backend = \"otel\""), "{written}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The copy of an unread section is the file's own, taken before any
+    /// save policy edits the document. Where a policy would change something
+    /// inside it (a value above its cap, a retired child table), applying
+    /// the policy to the copy would not keep it as written and skipping it
+    /// would keep a setting the schema forbids, so the save is refused,
+    /// naming the section, and the file is left byte for byte.
+    #[test]
+    async fn full_save_refuses_when_a_save_policy_would_change_an_unread_section() {
+        for (raw, section) in [
+            (
+                "schema_version = 4\n\n[gateway]\nport = 'bad'\n\n[gateway.pairing_dashboard]\n\
+                 code_ttl_secs = 3600 # chosen\n",
+                "`gateway`",
+            ),
+            (
+                "schema_version = 4\n\n[security]\naudit = 'bad'\n\n[security.nevis]\n\
+                 label = 'old' # note\n",
+                "`security`",
+            ),
+        ] {
+            let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+            config.observability.backend = ObservabilityBackend::Otel;
+            let error = config.save().await.unwrap_err();
+            assert!(format!("{error:#}").contains(section), "{error:#}");
+            assert_eq!(fs::read_to_string(&path).await.unwrap(), raw);
+        }
+    }
+
+    /// An unread section with a child table no policy touches is kept whole:
+    /// its own table and the child's, with their comments.
+    #[test]
+    async fn full_save_keeps_the_child_tables_of_an_unread_section() {
+        let raw = "schema_version = 4\n\n[gateway]\nport = 'bad'\n\n[gateway.pairing_dashboard]\n\
+                   code_ttl_secs = 300 # chosen\n";
+        let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+        config.observability.backend = ObservabilityBackend::Otel;
+        config.save().await.unwrap();
+        let written = fs::read_to_string(&path).await.unwrap();
+        assert!(written.contains("[gateway]\nport = 'bad'\n"), "{written}");
+        assert!(
+            written.contains("[gateway.pairing_dashboard]\ncode_ttl_secs = 300 # chosen\n"),
+            "{written}"
+        );
+    }
+
+    /// A multi-line string holding a line that looks like a table header is
+    /// written back with the value it had: the output formatter must not add
+    /// a blank line inside it, in an unread section a full save puts back or
+    /// in an untouched section of a dirty save.
+    #[test]
+    async fn saves_keep_a_multi_line_value_that_holds_a_header_line() {
+        let unread =
+            "schema_version = 4\n\n[gateway]\nport = 'bad'\nhost = '''one\n[two]\nthree'''\n";
+        let (_dir, path, mut config) = config_loaded_from_file(unread.as_bytes()).await;
+        config.observability.backend = ObservabilityBackend::Otel;
+        config.save().await.unwrap();
+        let written = fs::read_to_string(&path).await.unwrap();
+        assert!(
+            written.contains("[gateway]\nport = 'bad'\nhost = '''one\n[two]\nthree'''\n"),
+            "{written}"
+        );
+
+        let clean = "schema_version = 4\n\n[future]\nnotes = '''one\n[two]\nthree'''\n";
+        let (_dir, path, mut config) = config_loaded_from_file(clean.as_bytes()).await;
+        save_in_mode(&mut config, SaveMode::Dirty).await.unwrap();
+        let written = fs::read_to_string(&path).await.unwrap();
+        let value: toml::Table = toml::from_str(&written).unwrap();
+        assert_eq!(
+            value["future"]["notes"].as_str(),
+            Some("one\n[two]\nthree"),
+            "{written}"
+        );
     }
 
     #[test]
