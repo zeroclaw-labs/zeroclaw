@@ -127,6 +127,85 @@ pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     s.floor_char_boundary(max_bytes)
 }
 
+/// Check a marker path before resolving it on disk. Returns the candidate and
+/// its lexically normalized path relative to the workspace. Callers resolving
+/// the candidate must also check canonical containment for symlinks.
+#[cfg(any(
+    test,
+    feature = "channel-discord",
+    feature = "channel-lark",
+    feature = "channel-matrix",
+    feature = "channel-qq",
+    feature = "channel-signal",
+    feature = "channel-slack",
+    feature = "channel-telegram",
+    feature = "whatsapp-web"
+))]
+pub(crate) fn check_workspace_attachment_path(
+    target: &std::path::Path,
+    workspace: &std::path::Path,
+    workspace_canon: &std::path::Path,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    use std::path::{Component, Path, Prefix};
+    use zeroclaw_config::paths::normalize_lexical;
+
+    // Reject Windows network and device spellings even where Path treats
+    // backslashes as filename characters. Allow verbatim disk paths.
+    let raw = target.as_os_str().as_encoded_bytes();
+    let has_namespace_prefix = matches!(raw, [b'\\' | b'/', b'\\' | b'/', ..]);
+    let is_verbatim_disk = matches!(
+        raw,
+        [b'\\', b'\\', b'?', b'\\', drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()
+    );
+    if has_namespace_prefix && !is_verbatim_disk {
+        return None;
+    }
+
+    let has_local_prefix = |path: &Path| {
+        !matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    };
+    if !has_local_prefix(target) {
+        return None;
+    }
+    let candidate = workspace_canon.join(target);
+    if !has_local_prefix(&candidate) {
+        return None;
+    }
+
+    let normalized = normalize_lexical(&candidate);
+    let workspace_norm = normalize_lexical(workspace);
+    let relative = [workspace_canon, &workspace_norm]
+        .into_iter()
+        .filter(|root| root.is_absolute())
+        .find_map(|root| {
+            if let Ok(relative) = normalized.strip_prefix(root) {
+                return Some(relative);
+            }
+            #[cfg(windows)]
+            {
+                // Canonical paths use a verbatim drive prefix. Compare the
+                // drive and remaining components to accept either spelling.
+                let drive = |component| match component {
+                    Some(Component::Prefix(prefix)) => match prefix.kind() {
+                        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(letter),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let mut target = normalized.components();
+                let mut root = root.components();
+                if drive(target.next())? == drive(root.next())?
+                    && root.all(|component| target.next() == Some(component))
+                {
+                    return Some(target.as_path());
+                }
+            }
+            None
+        })?;
+    Some((candidate, relative.to_path_buf()))
+}
+
 #[cfg(any(test, feature = "channel-qq", feature = "channel-telegram"))]
 pub(crate) struct OpenedWorkspaceAttachment {
     pub file_name: String,
@@ -148,95 +227,29 @@ pub(crate) fn read_workspace_attachment_limited(
     use cap_std::ambient_authority;
     use cap_std::fs::Dir;
     use std::io::Read;
-    use std::path::{Component, Path, PathBuf};
-
-    fn normalize_lexical(path: &Path) -> PathBuf {
-        let mut normalized = PathBuf::new();
-        for comp in path.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    normalized.pop();
-                }
-                other => normalized.push(other.as_os_str()),
-            }
-        }
-        normalized
-    }
+    use std::path::Path;
 
     let workspace_dir = workspace_dir.ok_or_else(|| {
         anyhow::Error::msg(
             "workspace directory is not configured; cannot send local attachment path",
         )
     })?;
-    let workspace_norm = normalize_lexical(workspace_dir);
     let workspace_canon = std::fs::canonicalize(workspace_dir).with_context(|| {
         format!(
             "workspace_dir {} could not be canonicalized",
             workspace_dir.display()
         )
     })?;
-    let root_dir =
-        Dir::open_ambient_dir(&workspace_canon, ambient_authority()).with_context(|| {
+    let target = raw_target.trim();
+    let target = target.strip_prefix("file://").unwrap_or(target);
+    let target = Path::new(target.strip_prefix("/workspace/").unwrap_or(target));
+    let (_, rel_path) = check_workspace_attachment_path(target, workspace_dir, &workspace_canon)
+        .with_context(|| {
             format!(
-                "workspace_dir {} could not be opened",
+                "attachment path {raw_target} resolves outside workspace {}",
                 workspace_canon.display()
             )
         })?;
-
-    let target = raw_target.trim();
-    let target = target.strip_prefix("file://").unwrap_or(target);
-
-    let rel_path: PathBuf = if let Some(rel) = target.strip_prefix("/workspace/") {
-        let candidate = normalize_lexical(&workspace_canon.join(rel));
-        candidate
-            .strip_prefix(&workspace_canon)
-            .map(Path::to_path_buf)
-            .map_err(|_| {
-                anyhow::Error::msg(format!(
-                    "attachment path {raw_target} resolves outside workspace {}",
-                    workspace_canon.display()
-                ))
-            })?
-    } else {
-        let raw_path = Path::new(target);
-        if raw_path.is_absolute() {
-            // Try matching against both the canonical workspace prefix and the
-            // lexically normalized configured workspace prefix so symlinked
-            // workspaces (e.g. macOS `/var` -> `/private/var`, bind mounts) and
-            // Windows `\\?\C:\...` vs `C:\...` paths resolve cleanly before
-            // `cap-std` enforces strict handle confinement.
-            let norm_abs = normalize_lexical(raw_path);
-            norm_abs
-                .strip_prefix(&workspace_canon)
-                .or_else(|_| norm_abs.strip_prefix(&workspace_norm))
-                .map(Path::to_path_buf)
-                .or_else(|_| {
-                    let canon = std::fs::canonicalize(&norm_abs)?;
-                    canon
-                        .strip_prefix(&workspace_canon)
-                        .map(Path::to_path_buf)
-                        .map_err(anyhow::Error::from)
-                })
-                .map_err(|_| {
-                    anyhow::Error::msg(format!(
-                        "attachment path {raw_target} resolves outside workspace {}",
-                        workspace_canon.display()
-                    ))
-                })?
-        } else {
-            let candidate = normalize_lexical(&workspace_canon.join(raw_path));
-            candidate
-                .strip_prefix(&workspace_canon)
-                .map(Path::to_path_buf)
-                .map_err(|_| {
-                    anyhow::Error::msg(format!(
-                        "attachment path {raw_target} resolves outside workspace {}",
-                        workspace_canon.display()
-                    ))
-                })?
-        }
-    };
 
     if rel_path.as_os_str().is_empty() {
         anyhow::bail!("attachment path is not a regular file: {raw_target}");
@@ -247,6 +260,13 @@ pub(crate) fn read_workspace_attachment_limited(
     // a pre-existing or concurrently swapped FIFO/special file always returns
     // promptly without blocking a worker thread, then verify `is_file()` and
     // read bounded bytes directly from that exact file handle.
+    let root_dir =
+        Dir::open_ambient_dir(&workspace_canon, ambient_authority()).with_context(|| {
+            format!(
+                "workspace_dir {} could not be opened",
+                workspace_canon.display()
+            )
+        })?;
     let mut open_opts = cap_std::fs::OpenOptions::new();
     open_opts.read(true);
     #[cfg(unix)]
@@ -1872,6 +1892,109 @@ mod tests {
             "a consumed approval must not fall through after its receiver closes"
         );
         assert!(pending.lock().await.is_empty());
+    }
+
+    #[test]
+    fn check_workspace_attachment_path_refuses_network_and_device_prefixes() {
+        use std::path::Path;
+
+        let workspace = tempfile::tempdir().unwrap();
+        let workspace_canon = workspace.path().canonicalize().unwrap();
+        for target in [
+            r"\\server.invalid\share\image.png",
+            r"\\server.invalid@80\share\image.png",
+            r"\\?\UNC\server.invalid\share\image.png",
+            r"\\.\pipe\example",
+            "//server.invalid/share/image.png",
+        ] {
+            assert!(
+                check_workspace_attachment_path(
+                    Path::new(target),
+                    workspace.path(),
+                    &workspace_canon
+                )
+                .is_none(),
+                "accepted {target}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn check_workspace_attachment_path_accepts_both_windows_disk_prefixes() {
+        use std::path::Path;
+
+        let workspace = Path::new(r"C:\workspace-alias");
+        let workspace_canon = Path::new(r"\\?\C:\workspace");
+        for target in [
+            r"C:\workspace-alias\file.txt",
+            r"\\?\C:\workspace-alias\file.txt",
+            r"C:\workspace\file.txt",
+            r"\\?\C:\workspace\file.txt",
+            r"file.txt",
+        ] {
+            let (_, relative) =
+                check_workspace_attachment_path(Path::new(target), workspace, workspace_canon)
+                    .unwrap_or_else(|| panic!("refused {target}"));
+            assert_eq!(relative, Path::new("file.txt"), "{target}");
+        }
+
+        for target in [r"D:\workspace\file.txt", r"C:workspace\file.txt"] {
+            assert!(
+                check_workspace_attachment_path(Path::new(target), workspace, workspace_canon)
+                    .is_none(),
+                "accepted {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_workspace_attachment_limited_rejects_paths_before_opening() {
+        use std::io::{Error, ErrorKind};
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let outside = workspace.join("..").join("missing.txt");
+        for target in [
+            outside.to_str().unwrap(),
+            r"file://\\server.invalid\share\image.png",
+            r"/workspace/\\server.invalid@80\share\image.png",
+        ] {
+            let result = read_workspace_attachment_limited(Some(&workspace), target, 64);
+            let err = result.err().expect("target must be refused");
+            assert!(
+                err.to_string().contains("resolves outside workspace"),
+                "{err}"
+            );
+        }
+
+        let result = read_workspace_attachment_limited(Some(&workspace), "missing.txt", 64);
+        let err = result.err().expect("file should be missing");
+        assert_eq!(
+            err.downcast_ref::<Error>().unwrap().kind(),
+            ErrorKind::NotFound
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_workspace_attachment_limited_refuses_an_alias_outside_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("file.txt"), b"inside").unwrap();
+        let alias = root.path().join("outside-alias");
+        std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+        let target = alias.join("file.txt");
+
+        let result =
+            read_workspace_attachment_limited(Some(&workspace), target.to_str().unwrap(), 64);
+        let err = result.err().expect("external alias must be refused");
+        assert!(
+            err.to_string().contains("resolves outside workspace"),
+            "{err}"
+        );
     }
 
     #[test]

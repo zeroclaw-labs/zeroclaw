@@ -609,17 +609,19 @@ fn validate_lark_marker_target(
         anyhow::Error::msg("Lark/Feishu channel was started without a workspace_dir")
     })?;
 
-    let workspace = std::fs::canonicalize(workspace).map_err(|err| {
+    let workspace_canon = std::fs::canonicalize(workspace).map_err(|err| {
         anyhow::Error::msg(format!(
             "canonicalize Lark/Feishu workspace_dir failed: {err}"
         ))
     })?;
-    let candidate = Path::new(trimmed);
-    let candidate = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        workspace.join(candidate)
-    };
+    let (candidate, _) = crate::util::check_workspace_attachment_path(
+        Path::new(trimmed),
+        workspace,
+        &workspace_canon,
+    )
+    .ok_or_else(|| {
+        anyhow::Error::msg("Lark/Feishu marker target resolves outside workspace_dir")
+    })?;
 
     let candidate = std::fs::canonicalize(&candidate).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -637,7 +639,7 @@ fn validate_lark_marker_target(
         }
     })?;
 
-    if !candidate.starts_with(&workspace) {
+    if !candidate.starts_with(&workspace_canon) {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -4694,18 +4696,25 @@ mod tests {
 
     #[test]
     fn lark_marker_target_rejects_workspace_escape() {
-        let workspace = tempfile::tempdir().expect("workspace");
-        let outside = tempfile::tempdir().expect("outside");
-        let file = outside.path().join("secret.txt");
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace directory");
+        let file = root.path().join("secret.txt");
         std::fs::write(&file, b"secret").expect("write outside file");
 
-        let err = validate_lark_marker_target(&file.to_string_lossy(), Some(workspace.path()))
-            .expect_err("outside workspace must be refused");
+        for target in [file.to_str().expect("utf8 path"), "../missing.png"] {
+            let err = validate_lark_marker_target(target, Some(&workspace))
+                .expect_err("outside workspace must be refused");
+            assert!(err.to_string().contains("outside workspace_dir"), "{err}");
+        }
+    }
 
-        assert!(
-            err.to_string().contains("outside workspace_dir"),
-            "expected workspace escape error, got: {err}"
-        );
+    #[test]
+    fn lark_marker_target_reports_missing_workspace_file() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let err = validate_lark_marker_target("missing.png", Some(workspace.path())).unwrap_err();
+
+        assert!(err.to_string().contains("not found on disk"), "{err}");
     }
 
     #[test]
