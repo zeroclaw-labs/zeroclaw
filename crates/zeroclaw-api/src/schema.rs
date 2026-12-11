@@ -111,6 +111,25 @@ const SCHEMA_NON_VALIDATING_KEYS: &[&str] = &[
 /// that would exceed the budget is treated like an unresolvable one.
 const MAX_REF_INLINE_NODES: usize = 50_000;
 
+/// Upper bound on the string bytes (object keys and string values) `$ref`
+/// inlining may copy into one cleaned schema.
+///
+/// The node budget counts a string once whatever its length, so on its own it
+/// would let one long description be copied once per reference. A `$ref`
+/// whose definition would exceed either budget is treated like an
+/// unresolvable one.
+const MAX_REF_INLINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Deepest nesting level, inlined definitions included, at which a `$ref` is
+/// still expanded.
+///
+/// Cleaning recurses once per level. Without this bound a flat list of
+/// definitions that each refer to the next one makes the cleaner recurse far
+/// deeper than the JSON parser did when it read the schema; past it a `$ref`
+/// is treated like an unresolvable one, so a cleaned schema is at most this
+/// deep plus the depth of one definition.
+const MAX_REF_EXPANSION_DEPTH: usize = 64;
+
 /// Schema cleaning strategies for different LLM model_providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CleaningStrategy {
@@ -271,7 +290,8 @@ impl SchemaCleanr {
         strategy: CleaningStrategy,
         ref_stack: &mut RefStack,
     ) -> Value {
-        match schema {
+        ref_stack.depth += 1;
+        let cleaned = match schema {
             Value::Object(obj) => Self::clean_object(obj, defs, strategy, ref_stack),
             Value::Array(arr) => Value::Array(
                 arr.into_iter()
@@ -279,7 +299,9 @@ impl SchemaCleanr {
                     .collect(),
             ),
             other => other,
-        }
+        };
+        ref_stack.depth -= 1;
+        cleaned
     }
 
     /// Clean an object schema.
@@ -295,10 +317,12 @@ impl SchemaCleanr {
         }
 
         // Handle anyOf/oneOf simplification
-        if (obj.contains_key("anyOf") || obj.contains_key("oneOf"))
-            && let Some(simplified) = Self::try_simplify_union(&obj, defs, strategy, ref_stack)
-        {
-            return simplified;
+        let mut cleaned_union = None;
+        if obj.contains_key("anyOf") || obj.contains_key("oneOf") {
+            match Self::try_simplify_union(&obj, defs, strategy, ref_stack) {
+                UnionSimplification::Simplified(simplified) => return simplified,
+                UnionSimplification::Kept(variants) => cleaned_union = variants,
+            }
         }
 
         // Build cleaned object
@@ -332,7 +356,14 @@ impl SchemaCleanr {
                     cleaned.insert(key, cleaned_value);
                 }
                 "anyOf" | "oneOf" | "allOf" => {
-                    let cleaned_value = Self::clean_union(value, defs, strategy, ref_stack);
+                    // Reuse the variants the simplification pass already
+                    // cleaned: cleaning them again would charge their `$ref`
+                    // inlining against the budget a second time.
+                    let cleaned_value =
+                        match cleaned_union.take_if(|(union_key, _)| *union_key == key) {
+                            Some((_, variants)) => Value::Array(variants),
+                            None => Self::clean_union(value, defs, strategy, ref_stack),
+                        };
                     cleaned.insert(key, cleaned_value);
                 }
                 // Keep all other keys, cleaning nested objects/arrays recursively.
@@ -369,21 +400,32 @@ impl SchemaCleanr {
         if let Some(def_name) = Self::parse_local_ref(ref_value)
             && let Some(definition) = defs.get(def_name.as_str())
         {
-            let nodes = *ref_stack
-                .definition_nodes
-                .entry(def_name)
-                .or_insert_with(|| json_node_count(definition));
-            if nodes > ref_stack.remaining_nodes {
-                if !ref_stack.budget_warned {
-                    ref_stack.budget_warned = true;
+            if ref_stack.depth > MAX_REF_EXPANSION_DEPTH {
+                if !ref_stack.depth_warned {
+                    ref_stack.depth_warned = true;
                     eprintln!(
-                        "warn: $ref inlining budget of {MAX_REF_INLINE_NODES} schema nodes exhausted; \
+                        "warn: $ref expansion depth limit of {MAX_REF_EXPANSION_DEPTH} levels reached; \
                          leaving {ref_value} unresolved"
                     );
                 }
                 return Self::preserve_meta(obj, Value::Object(Map::new()));
             }
-            ref_stack.remaining_nodes -= nodes;
+            let cost = *ref_stack
+                .definition_costs
+                .entry(def_name)
+                .or_insert_with(|| InlineCost::of(definition));
+            if cost.nodes > ref_stack.remaining.nodes || cost.bytes > ref_stack.remaining.bytes {
+                if !ref_stack.budget_warned {
+                    ref_stack.budget_warned = true;
+                    eprintln!(
+                        "warn: $ref inlining budget of {MAX_REF_INLINE_NODES} schema nodes and \
+                         {MAX_REF_INLINE_BYTES} string bytes exhausted; leaving {ref_value} unresolved"
+                    );
+                }
+                return Self::preserve_meta(obj, Value::Object(Map::new()));
+            }
+            ref_stack.remaining.nodes -= cost.nodes;
+            ref_stack.remaining.bytes -= cost.bytes;
             ref_stack.active.insert(ref_value.to_string());
             let cleaned = Self::clean_with_defs(definition.clone(), defs, strategy, ref_stack);
             ref_stack.active.remove(ref_value);
@@ -439,13 +481,13 @@ impl SchemaCleanr {
         defs: &HashMap<String, Value>,
         strategy: CleaningStrategy,
         ref_stack: &mut RefStack,
-    ) -> Option<Value> {
+    ) -> UnionSimplification {
         let union_key = if obj.contains_key("anyOf") {
             "anyOf"
         } else if obj.contains_key("oneOf") {
             "oneOf"
         } else {
-            return None;
+            return UnionSimplification::Kept(None);
         };
 
         let unsupported = strategy.unsupported_keywords();
@@ -457,10 +499,12 @@ impl SchemaCleanr {
                 && !SCHEMA_NON_VALIDATING_KEYS.contains(&key)
                 && !unsupported.contains(&key)
         }) {
-            return None;
+            return UnionSimplification::Kept(None);
         }
 
-        let variants = obj.get(union_key)?.as_array()?;
+        let Some(variants) = obj.get(union_key).and_then(Value::as_array) else {
+            return UnionSimplification::Kept(None);
+        };
 
         // Clean all variants first
         let cleaned_variants: Vec<Value> = variants
@@ -468,26 +512,43 @@ impl SchemaCleanr {
             .map(|v| Self::clean_with_defs(v.clone(), defs, strategy, ref_stack))
             .collect();
 
-        // Strip null variants
-        let non_null: Vec<Value> = cleaned_variants
-            .into_iter()
+        // Strip null variants. Decide on borrowed variants, so a union that
+        // stays can hand all of them back to the caller unchanged.
+        let non_null: Vec<&Value> = cleaned_variants
+            .iter()
             .filter(|v| !Self::is_null_schema(v))
             .collect();
-
-        let simplified = if non_null.len() == 1 {
-            non_null.into_iter().next()?
+        let flattened = if non_null.len() == 1 {
+            None
         } else {
-            Self::try_flatten_literal_union(&non_null)?
+            Self::try_flatten_literal_union(&non_null)
+        };
+        let simplified_type = match (&flattened, non_null.as_slice()) {
+            (Some(flattened), _) => Some(flattened.get("type")),
+            (None, [only]) => Some(only.get("type")),
+            (None, _) => None,
         };
 
         // A sibling type is redundant only when the result preserves it exactly.
-        if let Some(sibling_type) = obj.get("type")
-            && simplified.get("type") != Some(sibling_type)
-        {
-            return None;
+        let collapses = simplified_type.is_some_and(|simplified_type| {
+            obj.get("type")
+                .is_none_or(|sibling_type| simplified_type == Some(sibling_type))
+        });
+        if !collapses {
+            return UnionSimplification::Kept(Some((union_key, cleaned_variants)));
         }
 
-        Some(Self::preserve_meta(obj, simplified))
+        let simplified = match flattened {
+            Some(flattened) => flattened,
+            None => match cleaned_variants
+                .into_iter()
+                .find(|v| !Self::is_null_schema(v))
+            {
+                Some(only) => only,
+                None => return UnionSimplification::Kept(None),
+            },
+        };
+        UnionSimplification::Simplified(Self::preserve_meta(obj, simplified))
     }
 
     /// Check if a schema represents null type.
@@ -517,7 +578,7 @@ impl SchemaCleanr {
     /// Try to flatten anyOf/oneOf with only literal values to enum.
     ///
     /// Example: `anyOf: [{const: "a"}, {const: "b"}]` -> `{type: "string", enum: ["a", "b"]}`
-    fn try_flatten_literal_union(variants: &[Value]) -> Option<Value> {
+    fn try_flatten_literal_union(variants: &[&Value]) -> Option<Value> {
         if variants.is_empty() {
             return None;
         }
@@ -630,39 +691,82 @@ impl SchemaCleanr {
     }
 }
 
+/// Outcome of [`SchemaCleanr::try_simplify_union`].
+enum UnionSimplification {
+    /// The union collapses to this schema.
+    Simplified(Value),
+    /// The union stays. When its variants were already cleaned they come back
+    /// with the keyword they belong to, so the caller reuses them instead of
+    /// cleaning them, and paying for their `$ref` inlining, a second time.
+    Kept(Option<(&'static str, Vec<Value>)>),
+}
+
 /// `$ref` inlining state for one [`SchemaCleanr::clean`] call.
 struct RefStack {
     /// References being inlined on the current path; a repeat is a cycle.
     active: HashSet<String>,
-    /// Nodes that may still be inlined (see [`MAX_REF_INLINE_NODES`]).
-    remaining_nodes: usize,
-    /// Node count of each definition, computed on first use.
-    definition_nodes: HashMap<String, usize>,
+    /// Nesting depth of the value being cleaned (see
+    /// [`MAX_REF_EXPANSION_DEPTH`]).
+    depth: usize,
+    /// What may still be inlined (see [`MAX_REF_INLINE_NODES`] and
+    /// [`MAX_REF_INLINE_BYTES`]).
+    remaining: InlineCost,
+    /// Cost of each definition, computed on first use.
+    definition_costs: HashMap<String, InlineCost>,
     /// Whether the exhausted-budget warning was already printed.
     budget_warned: bool,
+    /// Whether the expansion-depth warning was already printed.
+    depth_warned: bool,
 }
 
 impl RefStack {
     fn new() -> Self {
         Self {
             active: HashSet::new(),
-            remaining_nodes: MAX_REF_INLINE_NODES,
-            definition_nodes: HashMap::new(),
+            depth: 0,
+            remaining: InlineCost {
+                nodes: MAX_REF_INLINE_NODES,
+                bytes: MAX_REF_INLINE_BYTES,
+            },
+            definition_costs: HashMap::new(),
             budget_warned: false,
+            depth_warned: false,
         }
     }
 }
 
-/// Number of JSON values in `value`, itself included.
-fn json_node_count(value: &Value) -> usize {
-    match value {
-        Value::Array(items) => items.iter().fold(1usize, |total, child| {
-            total.saturating_add(json_node_count(child))
-        }),
-        Value::Object(entries) => entries.values().fold(1usize, |total, child| {
-            total.saturating_add(json_node_count(child))
-        }),
-        _ => 1,
+/// What copying a JSON value costs against the `$ref` inlining budgets.
+#[derive(Clone, Copy)]
+struct InlineCost {
+    /// Number of JSON values, the value itself included.
+    nodes: usize,
+    /// Bytes of object keys and string values.
+    bytes: usize,
+}
+
+impl InlineCost {
+    fn of(value: &Value) -> Self {
+        let leaf = |bytes| Self { nodes: 1, bytes };
+        match value {
+            Value::String(text) => leaf(text.len()),
+            Value::Array(items) => items
+                .iter()
+                .fold(leaf(0), |total, child| total.plus(Self::of(child), 0)),
+            Value::Object(entries) => entries.iter().fold(leaf(0), |total, (key, child)| {
+                total.plus(Self::of(child), key.len())
+            }),
+            _ => leaf(0),
+        }
+    }
+
+    fn plus(self, child: Self, key_bytes: usize) -> Self {
+        Self {
+            nodes: self.nodes.saturating_add(child.nodes),
+            bytes: self
+                .bytes
+                .saturating_add(child.bytes)
+                .saturating_add(key_bytes),
+        }
     }
 }
 
@@ -1595,6 +1699,188 @@ mod tests {
             "over-budget $ref was inlined ({} nodes)",
             json_nodes(big)
         );
+    }
+
+    #[test]
+    fn union_variants_are_charged_once_against_the_node_budget() {
+        // Two alternatives whose fields both refer to one enum of 12,500
+        // codes: 12,503 nodes per copy, 25,006 for the two the union keeps.
+        let codes: Vec<Value> = (0..12_500).map(|i| json!(format!("P{i:05}"))).collect();
+        let product = json!({"type": "string", "enum": codes});
+        let alternative = |field: &str, schema: Value| json!({"type": "object", "properties": {field: schema}, "required": [field]});
+        let product_ref = json!({"$ref": "#/$defs/Product"});
+        let expected = json!([
+            alternative("pickup", product.clone()),
+            alternative("delivery", product.clone()),
+        ]);
+
+        for union_key in ["anyOf", "oneOf"] {
+            let schema = json!({
+                union_key: [
+                    alternative("pickup", product_ref.clone()),
+                    alternative("delivery", product_ref.clone()),
+                ],
+                "$defs": {"Product": product.clone()},
+            });
+            for strategy in ALL_STRATEGIES {
+                let cleaned = SchemaCleanr::clean(schema.clone(), strategy);
+                assert!(
+                    cleaned[union_key] == expected,
+                    "{union_key} {strategy:?}: delivery is {}",
+                    cleaned[union_key][1]["properties"]["delivery"]
+                );
+            }
+        }
+    }
+
+    /// Chained definitions: definition `i` wraps the reference to definition
+    /// `i + 1` in `wrappers[i]` nested object schemas (two JSON levels each).
+    fn nested_ref_chain(wrappers: &[usize]) -> Value {
+        let links = wrappers.len();
+        let mut defs = Map::new();
+        for (i, &count) in wrappers.iter().enumerate() {
+            let mut schema = json!({
+                "$ref": format!("#/$defs/D{}", i + 1),
+                "description": format!("link {}", i + 1),
+            });
+            for _ in 0..count {
+                schema = json!({"type": "object", "properties": {"next": schema}});
+            }
+            defs.insert(format!("D{i}"), schema);
+        }
+        defs.insert(format!("D{links}"), json!({"type": "string"}));
+        json!({
+            "type": "object",
+            "properties": {"next": {"$ref": "#/$defs/D0", "description": "link 0"}},
+            "$defs": defs,
+        })
+    }
+
+    fn json_depth(value: &Value) -> usize {
+        match value {
+            Value::Array(items) => 1 + items.iter().map(json_depth).max().unwrap_or(0),
+            Value::Object(entries) => 1 + entries.values().map(json_depth).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    fn json_string_bytes(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text.len(),
+            Value::Array(items) => items.iter().map(json_string_bytes).sum(),
+            Value::Object(entries) => entries
+                .iter()
+                .map(|(key, child)| key.len() + json_string_bytes(child))
+                .sum(),
+            _ => 0,
+        }
+    }
+
+    /// Follow `properties.next` from the root; return how many references
+    /// were expanded and the schema the walk stopped at.
+    fn follow_chain(cleaned: &Value) -> (usize, &Value) {
+        let mut node = &cleaned["properties"]["next"];
+        let mut expanded = 0;
+        while node["type"] == "object" {
+            expanded += 1;
+            node = &node["properties"]["next"];
+        }
+        (expanded, node)
+    }
+
+    #[test]
+    fn ref_chain_within_the_expansion_depth_is_fully_inlined() {
+        // 30 links, 60 levels of schema: deeper than any schema measured.
+        let cleaned =
+            SchemaCleanr::clean(nested_ref_chain(&[1; 30]), CleaningStrategy::Conservative);
+        let (expanded, end) = follow_chain(&cleaned);
+        assert_eq!(expanded, 30);
+        assert_eq!(*end, json!({"type": "string", "description": "link 30"}));
+    }
+
+    #[test]
+    fn ref_past_the_expansion_depth_becomes_the_unresolved_ref_schema() {
+        for strategy in ALL_STRATEGIES {
+            let cleaned = SchemaCleanr::clean(nested_ref_chain(&[1; 100]), strategy);
+            let (expanded, end) = follow_chain(&cleaned);
+            assert!(
+                (30..MAX_REF_EXPANSION_DEPTH).contains(&expanded),
+                "{strategy:?}: {expanded} links expanded"
+            );
+            assert_eq!(*end, json!({"description": format!("link {expanded}")}));
+        }
+    }
+
+    #[test]
+    fn deepest_expandable_ref_chain_cleans_on_a_small_stack() {
+        // Each definition after the first nests the reference to the next as
+        // deep as serde_json lets a parsed document go; varying the first one
+        // puts a reference at every depth up to the bound. Unbounded, these
+        // 40 links recurse about 2,500 schema levels, which overflows any
+        // thread stack below several MiB. Half the 2 MiB default for spawned
+        // threads must be enough.
+        let chains: Vec<Value> = (0..=62)
+            .map(|first| {
+                let mut wrappers = vec![62; 40];
+                wrappers[0] = first;
+                let text = nested_ref_chain(&wrappers).to_string();
+                serde_json::from_str(&text).expect("within serde_json's depth limit")
+            })
+            .collect();
+        let depths = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                chains
+                    .into_iter()
+                    .map(|schema| {
+                        let cleaned = SchemaCleanr::clean(schema, CleaningStrategy::Conservative);
+                        assert!(!cleaned.to_string().is_empty());
+                        json_depth(&cleaned)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .expect("spawn")
+            .join()
+            .expect("cleaning finished on a 1 MiB stack");
+        let deepest = depths.into_iter().max().unwrap_or_default();
+        assert!(
+            deepest <= 2 * (MAX_REF_EXPANSION_DEPTH + 64),
+            "cleaned schema is {deepest} levels deep"
+        );
+    }
+
+    #[test]
+    fn ref_inlining_is_bounded_by_the_byte_budget() {
+        // One definition carrying half the byte budget in a description; the
+        // node budget alone would copy it for every reference.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "a": {"$ref": "#/$defs/Doc"},
+                "b": {"$ref": "#/$defs/Doc", "title": "kept"},
+                "c": {"$ref": "#/$defs/Doc"},
+                "d": {"$ref": "#/$defs/Doc"},
+            },
+            "$defs": {"Doc": {"type": "string", "description": "x".repeat(MAX_REF_INLINE_BYTES / 2)}},
+        });
+        let input_bytes = json_string_bytes(&schema);
+
+        for strategy in ALL_STRATEGIES {
+            let cleaned = SchemaCleanr::clean(schema.clone(), strategy);
+            let output_bytes = json_string_bytes(&cleaned);
+            assert!(
+                output_bytes <= input_bytes + MAX_REF_INLINE_BYTES,
+                "{strategy:?}: {input_bytes} input string bytes cleaned to {output_bytes}"
+            );
+            assert_eq!(cleaned["properties"]["a"]["type"], "string", "{strategy:?}");
+            assert_eq!(
+                cleaned["properties"]["b"],
+                json!({"title": "kept"}),
+                "{strategy:?}"
+            );
+            assert_eq!(cleaned["properties"]["c"], json!({}), "{strategy:?}");
+            assert_eq!(cleaned["properties"]["d"], json!({}), "{strategy:?}");
+        }
     }
 
     #[test]
