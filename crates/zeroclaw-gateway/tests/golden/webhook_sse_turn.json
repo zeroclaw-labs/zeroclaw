@@ -29,7 +29,7 @@
       "dir": "recv",
       "payload": {
         "data": {
-          "text": "Streamed "
+          "text": "Streamed"
         },
         "event": "token"
       }
@@ -39,7 +39,7 @@
       "dir": "recv",
       "payload": {
         "data": {
-          "text": "Streamed webhook "
+          "text": "Streamed webhook"
         },
         "event": "token"
       }
