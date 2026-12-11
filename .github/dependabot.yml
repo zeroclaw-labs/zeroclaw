@@ -1,10 +1,16 @@
 version: 2
 
+# Every ecosystem waits seven days before proposing a newly published
+# version, which gives registries and other users time to find and pull a
+# compromised release before it reaches a pull request here. Security
+# updates are not delayed: cooldown applies to version updates only.
 updates:
   - package-ecosystem: cargo
     directory: "/"
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     target-branch: master
     open-pull-requests-limit: 3
     labels:
@@ -27,6 +33,8 @@ updates:
     directory: "/web"
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 2
     labels:
       - "dependencies"
@@ -43,6 +51,8 @@ updates:
     directory: "/"
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     target-branch: master
     open-pull-requests-limit: 1
     labels:
@@ -60,6 +70,8 @@ updates:
     directory: "/"
     schedule:
       interval: daily
+    cooldown:
+      default-days: 7
     target-branch: master
     open-pull-requests-limit: 1
     labels:

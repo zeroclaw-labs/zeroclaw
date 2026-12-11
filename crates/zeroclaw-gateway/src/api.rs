@@ -86,7 +86,7 @@ fn openrouter_credits_client(
 }
 
 fn integration_entry_json(
-    entry: &zeroclaw_runtime::integrations::IntegrationEntry,
+    entry: &zeroclaw_providers::integrations::IntegrationEntry,
 ) -> serde_json::Value {
     serde_json::json!({
         "name": &entry.name,
@@ -1089,7 +1089,7 @@ pub async fn handle_api_integrations(
     }
 
     let config = state.config.read().clone();
-    let entries = zeroclaw_runtime::integrations::registry::all_integrations(&config);
+    let entries = zeroclaw_providers::integrations::registry::all_integrations(&config);
 
     let integrations: Vec<serde_json::Value> = entries.iter().map(integration_entry_json).collect();
 
@@ -1106,13 +1106,13 @@ pub async fn handle_api_integrations_settings(
     }
 
     let config = state.config.read().clone();
-    let entries = zeroclaw_runtime::integrations::registry::all_integrations(&config);
+    let entries = zeroclaw_providers::integrations::registry::all_integrations(&config);
 
     let mut settings = serde_json::Map::new();
     for entry in &entries {
         let enabled = matches!(
             entry.status,
-            zeroclaw_runtime::integrations::IntegrationStatus::Active
+            zeroclaw_providers::integrations::IntegrationStatus::Active
         );
         settings.insert(
             entry.name.clone(),
@@ -2050,6 +2050,13 @@ pub async fn handle_api_sessions_list(
             });
             if let Some(name) = meta.name {
                 entry["name"] = serde_json::Value::String(name);
+            }
+            // A generated title is listed only while titling is on, so turning
+            // it off restores the id label without deleting stored titles.
+            if config.gateway.session_titles
+                && let Some(title) = meta.title.filter(|title| !title.is_empty())
+            {
+                entry["title"] = serde_json::Value::String(title);
             }
             entry
         })
@@ -3513,11 +3520,11 @@ pub(crate) mod tests {
 
     #[test]
     fn integration_entry_json_derives_category_label_from_category() {
-        let entry = zeroclaw_runtime::integrations::IntegrationEntry {
+        let entry = zeroclaw_providers::integrations::IntegrationEntry {
             name: "Browser".into(),
             description: "Run browser automation".into(),
-            category: zeroclaw_runtime::integrations::IntegrationCategory::ToolsAutomation,
-            status: zeroclaw_runtime::integrations::IntegrationStatus::Active,
+            category: zeroclaw_providers::integrations::IntegrationCategory::ToolsAutomation,
+            status: zeroclaw_providers::integrations::IntegrationStatus::Active,
             key: None,
         };
 
@@ -3531,11 +3538,11 @@ pub(crate) mod tests {
 
     #[test]
     fn integration_entry_json_exposes_config_key() {
-        let entry = zeroclaw_runtime::integrations::IntegrationEntry {
+        let entry = zeroclaw_providers::integrations::IntegrationEntry {
             name: "Z.AI".into(),
             description: String::new(),
-            category: zeroclaw_runtime::integrations::IntegrationCategory::AiModel,
-            status: zeroclaw_runtime::integrations::IntegrationStatus::Available,
+            category: zeroclaw_providers::integrations::IntegrationCategory::AiModel,
+            status: zeroclaw_providers::integrations::IntegrationStatus::Available,
             key: Some("zai".into()),
         };
 
@@ -4416,6 +4423,68 @@ pub(crate) mod tests {
         let mut state = test_state(config);
         state.session_backend = Some(backend);
         state
+    }
+
+    #[tokio::test]
+    async fn sessions_list_shows_a_generated_title_only_while_titling_is_on() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend: Arc<dyn SessionBackend> =
+            Arc::new(SqliteSessionBackend::new(tmp.path()).unwrap());
+        for key in ["gw_titled", "gw_named"] {
+            backend
+                .append(
+                    key,
+                    &zeroclaw_providers::ChatMessage::user("plan the migration"),
+                )
+                .unwrap();
+            backend.set_session_agent_alias(key, "default").unwrap();
+        }
+        assert!(
+            backend
+                .set_generated_session_title("gw_titled", "Postgres migration")
+                .unwrap()
+        );
+        backend.set_session_name("gw_named", "Billing DB").unwrap();
+
+        let listed = |enabled: bool| {
+            let mut config = zeroclaw_config::schema::Config::default();
+            config.gateway.session_titles = enabled;
+            let state = test_state_with_session_backend(config, backend.clone());
+            async move {
+                let response = handle_api_sessions_list(State(state), HeaderMap::new())
+                    .await
+                    .into_response();
+                assert_eq!(response.status(), StatusCode::OK);
+                let json = response_json(response).await;
+                let row = |id: &str| {
+                    json["sessions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|s| s["session_id"] == id)
+                        .cloned()
+                        .unwrap()
+                };
+                (row("titled"), row("named"))
+            }
+        };
+
+        let (titled, named) = listed(true).await;
+        assert_eq!(titled["title"], "Postgres migration");
+        assert!(titled.get("name").is_none());
+        assert_eq!(named["name"], "Billing DB");
+        assert!(named.get("title").is_none());
+
+        // Turned off: the id label comes back and the stored title survives.
+        let (titled, _) = listed(false).await;
+        assert!(titled.get("title").is_none());
+        assert_eq!(
+            backend
+                .get_session_metadata("gw_titled")
+                .and_then(|meta| meta.title)
+                .as_deref(),
+            Some("Postgres migration")
+        );
     }
 
     #[tokio::test]

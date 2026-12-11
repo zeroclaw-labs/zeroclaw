@@ -513,7 +513,7 @@ jobs:
         # release optimization and thin LTO before the short smoke.
         shell: bash
         run: >-
-          cargo build --profile dev --locked -p zeroclaw-runtime
+          cargo build --profile dev --locked -p zeroclaw-service
           --example windows_service_smoke_fixture
           --target x86_64-pc-windows-msvc
       - name: Exercise installed Windows service lifecycle
@@ -1945,7 +1945,9 @@ jobs:
     name: Test (Landlock)
     needs: [master-debounce]
     if: ${{ !cancelled() && needs.master-debounce.result != 'failure' }}
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 runners can refresh apt with no mold candidate.
+    # Keep this kernel-level regression suite on the supported 24.04 image.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -1966,7 +1968,7 @@ jobs:
           curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-nextest.tar.gz" https://get.nexte.st/latest/linux
           tar zxf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C ~/.cargo/bin
       - name: Run Landlock tests
-        run: cargo nextest run --locked -p zeroclaw-runtime --features sandbox-landlock -- landlock
+        run: cargo nextest run --locked -p zeroclaw-security --features sandbox-landlock -- landlock
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -1979,6 +1981,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # The advisory gate below scans the first parent as its base.
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: 1.98.0
@@ -1994,8 +1999,8 @@ jobs:
           tar zxf "$RUNNER_TEMP/cargo-deny.tar.gz" -C ~/.cargo/bin --strip-components=1
       - name: Validate scoped lru advisory exception
         run: python3 scripts/ci/lru_advisory_scope_test.py
-      - name: Check licenses, sources, and advisories
-        run: cargo deny check
+      - name: Check bans, licenses, and sources
+        run: cargo deny check bans licenses sources
       - name: Lockfile integrity
         run: cargo verify-project && cargo fetch --locked
 
@@ -2023,8 +2028,13 @@ jobs:
           curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-audit.tgz" \
             https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.22.2/cargo-audit-x86_64-unknown-linux-gnu-v0.22.2.tgz
           tar zxf "$RUNNER_TEMP/cargo-audit.tgz" -C ~/.cargo/bin --strip-components=1
-      - name: Run cargo audit (RustSec advisory database)
-        run: cargo audit
+      # Bespoke gate: see "Advisory Diff" in the gate registry in README.md.
+      # The first parent is the base branch on pull requests, the queue base
+      # on merge groups, and the previous commit on master pushes.
+      - name: Advisory gate tests
+        run: python3 scripts/ci/advisory_diff_gate_test.py
+      - name: Advisories introduced by this change (cargo-deny and cargo-audit)
+        run: python3 scripts/ci/advisory_diff_gate.py --base 'HEAD^1'
 
   # Detect non-Rust job families a PR touches,
   # so unrelated PRs do not pay for them. Cheap and always-on; forces every
@@ -2231,7 +2241,7 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Install web dependencies
         working-directory: web
-        run: npm ci
+        run: npm ci --ignore-scripts
       - name: Typecheck generated dashboard contract
         run: cargo web check
       - name: Run dashboard logic tests
