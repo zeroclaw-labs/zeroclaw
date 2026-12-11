@@ -902,6 +902,10 @@ zc-config-application-awaiting = Awaiting acknowledgement
 zc-config-application-scope-unavailable = Change scope unavailable
 zc-config-application-retired = Target retired
 zc-config-application-whole-config = Whole configuration; individual changed paths are unavailable
+zc-config-array-not-configured = not configured
+zc-config-array-empty-selection = No entries selected; saving clears this list
+zc-config-action-toggle-selection = Toggle selection
+zc-config-help-mouse-toggle = Click, scroll, double-click to toggle selection
 
 zc-zerocode-bindings-title = Keybindings
 zc-zerocode-locale-title = Locale
