@@ -1299,22 +1299,43 @@ cli-auth-codex-refresh-reused = This OpenAI Codex refresh token was already used
 cli-auth-removed = Removed auth profile {$provider}:{$profile}
 cli-auth-not-found = Auth profile not found: {$provider}:{$profile}
 cli-auth-xai-imported = Imported xAI auth profile from {$path}
+cli-auth-gemini-imported = Imported Gemini auth profile from {$path}
+cli-auth-gemini-device-code-started = Google/Gemini device-code login started.
+cli-auth-gemini-open-oauth-url = Open this Google/Gemini OAuth URL in your browser and authorize access:
+cli-auth-gemini-no-pending-login = No pending Gemini login found. Run `zeroclaw auth login --model-provider gemini` first.
 cli-auth-gemini-personal-account-warning =
     ================================================================================
-    WARNING: PERSONAL GOOGLE ACCOUNTS DO NOT WORK WITH THIS LOGIN
+    WARNING: PERSONAL GOOGLE ACCOUNTS DO NOT WORK WITH CODE ASSIST LOGIN
     ================================================================================
     Google stopped serving Gemini Code Assist to Google AI free, Pro, and Ultra
     accounts on June 18, 2026, and suspends accounts that use a consumer Google
-    login from third-party tools such as ZeroClaw. Do not sign in with a personal
-    Google account here.
+    login against Code Assist from third-party tools. Do not sign in with a
+    personal Google account in `code_assist` mode.
 
     Continue only with your own Google Cloud OAuth client and an account licensed
     for Gemini Code Assist Standard or Enterprise.
 
-    For everything else, use one of:
+    For personal Google AI Ultra accounts in Google's 30-day third-party coding
+    agent pilot, set `oauth_mode = "per_user_quota"` with an allowlisted Desktop
+    OAuth `oauth_client_id`, or use one of:
       - providers.models.gemini.<alias> with an API key
       - providers.models.antigravity_cli.<alias> with a Gemini API key, Agent
         Platform, or Gemini Enterprise
+    ================================================================================
+cli-auth-gemini-per-user-quota-notice =
+    ================================================================================
+    GEMINI PERSONAL OAUTH (GOOGLE AI ULTRA 30-DAY PILOT — PER-USER QUOTA)
+    ================================================================================
+    This login requests the `generative-language.peruserquota` scope using PKCE
+    and RFC 9449 DPoP device-bound tokens, routing requests through
+    `POST /v1beta/interactions:createPerUserQuota`.
+
+    Requirements & Terms:
+      - Requires a Google-allowlisted Desktop OAuth `oauth_client_id`.
+      - Requires an eligible personal Google AI Ultra subscription.
+      - Pilot requests draw from a separate monthly third-party allowance and are
+        governed by Google's Unpaid Services data terms (prompts/code may be used
+        to improve models; do not route confidential enterprise code here).
     ================================================================================
 cli-auth-xai-device-code-started = xAI device-code login started.
 cli-auth-oauth-visit = Visit: {$uri}

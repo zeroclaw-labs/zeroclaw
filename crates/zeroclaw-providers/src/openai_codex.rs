@@ -2773,6 +2773,7 @@ mod tests {
                     expires_at: None,
                     token_type: Some("Bearer".into()),
                     scope: None,
+                    dpop_private_key_pkcs8: None,
                 },
                 Some("test-account".into()),
                 true,

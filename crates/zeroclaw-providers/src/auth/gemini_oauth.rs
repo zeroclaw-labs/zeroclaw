@@ -1,5 +1,6 @@
 //! Google/Gemini OAuth2 authentication flow.
 
+use crate::auth::dpop::{DPOP_HEADER, DpopKeyPair, extract_dpop_nonce};
 use crate::auth::oauth_common::{is_structured_callback_input, parse_query_params, url_encode};
 use crate::auth::profiles::TokenSet;
 use anyhow::{Context, Result};
@@ -11,6 +12,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use zeroclaw_config::schema::GeminiOAuthMode;
 
 // Re-export for external use (used by main.rs)
 pub use crate::auth::oauth_common::{PkceState, generate_pkce_state};
@@ -20,9 +22,36 @@ pub const GOOGLE_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const GOOGLE_OAUTH_DEVICE_CODE_URL: &str = "https://oauth2.googleapis.com/device/code";
 pub const GEMINI_OAUTH_REDIRECT_URI: &str = "http://localhost:1456/auth/callback";
 
-/// Scopes required for Gemini API access.
+/// Legacy Code Assist Enterprise scope (`cloud-platform`).
 pub const GEMINI_OAUTH_SCOPES: &str =
     "openid profile email https://www.googleapis.com/auth/cloud-platform";
+
+/// Official Google AI Ultra / personal OAuth 30-day pilot scope for third-party
+/// coding clients targeting `POST /v1beta/interactions:createPerUserQuota`.
+pub const GEMINI_PER_USER_QUOTA_SCOPE: &str =
+    "https://www.googleapis.com/auth/generative-language.peruserquota";
+
+/// Full OAuth scope string for personal per-user quota sign-in.
+pub const GEMINI_PER_USER_QUOTA_SCOPES: &str =
+    "openid profile email https://www.googleapis.com/auth/generative-language.peruserquota";
+
+/// Canonical OAuth scope string for a configured [`GeminiOAuthMode`].
+#[must_use]
+pub const fn scopes_for_oauth_mode(mode: GeminiOAuthMode) -> &'static str {
+    match mode {
+        GeminiOAuthMode::CodeAssist => GEMINI_OAUTH_SCOPES,
+        GeminiOAuthMode::PerUserQuota => GEMINI_PER_USER_QUOTA_SCOPES,
+    }
+}
+
+/// Returns `true` when an OAuth scope string includes Google's per-user quota scope.
+#[must_use]
+pub fn is_per_user_quota_scope(scope: Option<&str>) -> bool {
+    scope.is_some_and(|s| {
+        s.split_whitespace()
+            .any(|item| item == GEMINI_PER_USER_QUOTA_SCOPE)
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct DeviceCodeStart {
@@ -68,16 +97,30 @@ struct OAuthErrorResponse {
 }
 
 pub fn build_authorize_url(client_id: &str, pkce: &PkceState) -> Result<String> {
+    build_authorize_url_with_options(client_id, pkce, GEMINI_OAUTH_SCOPES, None)
+}
+
+/// Build the Google OAuth 2.0 authorization URL with explicit scopes and
+/// optional RFC 9449 `dpop_jkt` key thumbprint binding.
+pub fn build_authorize_url_with_options(
+    client_id: &str,
+    pkce: &PkceState,
+    scopes: &str,
+    dpop_jkt: Option<&str>,
+) -> Result<String> {
     let mut params = BTreeMap::new();
     params.insert("response_type", "code");
     params.insert("client_id", client_id);
     params.insert("redirect_uri", GEMINI_OAUTH_REDIRECT_URI);
-    params.insert("scope", GEMINI_OAUTH_SCOPES);
+    params.insert("scope", scopes);
     params.insert("code_challenge", pkce.code_challenge.as_str());
     params.insert("code_challenge_method", "S256");
     params.insert("state", pkce.state.as_str());
     params.insert("access_type", "offline");
     params.insert("prompt", "consent");
+    if let Some(jkt) = dpop_jkt.map(str::trim).filter(|j| !j.is_empty()) {
+        params.insert("dpop_jkt", jkt);
+    }
 
     let mut encoded: Vec<String> = Vec::with_capacity(params.len());
     for (k, v) in params {
@@ -91,6 +134,94 @@ pub fn build_authorize_url(client_id: &str, pkce: &PkceState) -> Result<String> 
     ))
 }
 
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Send a form-encoded POST to a Google OAuth token endpoint, attaching a
+/// signed DPoP proof when `dpop` is provided and performing one RFC 9449
+/// `use_dpop_nonce` retry if the authorization server challenges with a fresh
+/// `DPoP-Nonce` header.
+async fn post_token_request_with_dpop(
+    client: &Client,
+    token_url: &str,
+    form: &[(&str, &str)],
+    dpop: Option<&DpopKeyPair>,
+) -> Result<(reqwest::StatusCode, String)> {
+    let mut nonce: Option<String> = None;
+    for attempt in 0..2 {
+        let mut req = client.post(token_url).form(form);
+        if let Some(key) = dpop {
+            let proof = key.create_proof("POST", token_url, None, nonce.as_deref())?;
+            req = req.header(DPOP_HEADER, proof);
+        }
+        let response = req
+            .send()
+            .await
+            .context("Failed to send Google OAuth token request")?;
+        let status = response.status();
+        let next_nonce = extract_dpop_nonce(response.headers());
+        let body = response
+            .text()
+            .await
+            .context("Failed to read Google OAuth token response body")?;
+
+        if !status.is_success()
+            && attempt == 0
+            && dpop.is_some()
+            && let Some(fresh_nonce) = next_nonce
+            && serde_json::from_str::<OAuthErrorResponse>(&body)
+                .is_ok_and(|err| err.error == "use_dpop_nonce")
+        {
+            nonce = Some(fresh_nonce);
+            continue;
+        }
+
+        return Ok((status, body));
+    }
+
+    anyhow::bail!("Google OAuth token request exhausted DPoP nonce retries")
+}
+
+fn parse_token_response(
+    status: reqwest::StatusCode,
+    body: &str,
+    dpop: Option<&DpopKeyPair>,
+    error_prefix: &str,
+) -> Result<TokenSet> {
+    if !status.is_success() {
+        if let Ok(err) = serde_json::from_str::<OAuthErrorResponse>(body) {
+            anyhow::bail!(
+                "{error_prefix} ({status}): {} - {}",
+                err.error,
+                err.error_description.unwrap_or_default()
+            );
+        }
+        anyhow::bail!("{error_prefix} ({status}): {body}");
+    }
+
+    let token_response: TokenResponse =
+        serde_json::from_str(body).context("Failed to parse token response")?;
+
+    let expires_at = token_response
+        .expires_in
+        .map(|secs| Utc::now() + chrono::Duration::seconds(secs));
+
+    let default_token_type = if dpop.is_some() { "DPoP" } else { "Bearer" };
+
+    Ok(TokenSet {
+        access_token: token_response.access_token,
+        refresh_token: token_response.refresh_token,
+        id_token: token_response.id_token,
+        expires_at,
+        token_type: token_response
+            .token_type
+            .or_else(|| Some(default_token_type.into())),
+        scope: token_response.scope,
+        dpop_private_key_pkcs8: dpop.map(DpopKeyPair::to_pkcs8_b64),
+    })
+}
+
 pub async fn exchange_code_for_tokens(
     client: &Client,
     client_id: &str,
@@ -98,54 +229,42 @@ pub async fn exchange_code_for_tokens(
     code: &str,
     pkce: &PkceState,
 ) -> Result<TokenSet> {
-    let form = [
+    exchange_code_for_tokens_with_options(
+        client,
+        GOOGLE_OAUTH_TOKEN_URL,
+        client_id,
+        non_empty(Some(client_secret)),
+        code,
+        pkce,
+        None,
+    )
+    .await
+}
+
+/// Exchange an authorization code for tokens, supporting public PKCE Desktop
+/// clients (optional `client_secret`) and RFC 9449 DPoP proof binding.
+pub async fn exchange_code_for_tokens_with_options(
+    client: &Client,
+    token_url: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    code: &str,
+    pkce: &PkceState,
+    dpop: Option<&DpopKeyPair>,
+) -> Result<TokenSet> {
+    let mut form: Vec<(&str, &str)> = vec![
         ("grant_type", "authorization_code"),
         ("code", code),
         ("redirect_uri", GEMINI_OAUTH_REDIRECT_URI),
         ("client_id", client_id),
-        ("client_secret", client_secret),
         ("code_verifier", &pkce.code_verifier),
     ];
-
-    let response = client
-        .post(GOOGLE_OAUTH_TOKEN_URL)
-        .form(&form)
-        .send()
-        .await
-        .context("Failed to send token exchange request")?;
-
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .context("Failed to read token response body")?;
-
-    if !status.is_success() {
-        if let Ok(err) = serde_json::from_str::<OAuthErrorResponse>(&body) {
-            anyhow::bail!(
-                "Google OAuth error: {} - {}",
-                err.error,
-                err.error_description.unwrap_or_default()
-            );
-        }
-        anyhow::bail!("Google OAuth token exchange failed ({}): {}", status, body);
+    if let Some(secret) = non_empty(client_secret) {
+        form.push(("client_secret", secret));
     }
 
-    let token_response: TokenResponse =
-        serde_json::from_str(&body).context("Failed to parse token response")?;
-
-    let expires_at = token_response
-        .expires_in
-        .map(|secs| Utc::now() + chrono::Duration::seconds(secs));
-
-    Ok(TokenSet {
-        access_token: token_response.access_token,
-        refresh_token: token_response.refresh_token,
-        id_token: token_response.id_token,
-        expires_at,
-        token_type: token_response.token_type.or_else(|| Some("Bearer".into())),
-        scope: token_response.scope,
-    })
+    let (status, body) = post_token_request_with_dpop(client, token_url, &form, dpop).await?;
+    parse_token_response(status, &body, dpop, "Google OAuth token exchange failed")
 }
 
 pub async fn refresh_access_token(
@@ -154,56 +273,53 @@ pub async fn refresh_access_token(
     client_secret: &str,
     refresh_token: &str,
 ) -> Result<TokenSet> {
-    let form = [
+    refresh_access_token_with_options(
+        client,
+        GOOGLE_OAUTH_TOKEN_URL,
+        client_id,
+        non_empty(Some(client_secret)),
+        refresh_token,
+        None,
+    )
+    .await
+}
+
+/// Refresh a Google OAuth access token with optional `client_secret` and
+/// optional RFC 9449 DPoP proof binding (re-attaching the same DPoP key to the
+/// refreshed [`TokenSet`]).
+pub async fn refresh_access_token_with_options(
+    client: &Client,
+    token_url: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+    refresh_token: &str,
+    dpop: Option<&DpopKeyPair>,
+) -> Result<TokenSet> {
+    let mut form: Vec<(&str, &str)> = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
-        ("client_id", client_id),
-        ("client_secret", client_secret),
     ];
-
-    let response = client
-        .post(GOOGLE_OAUTH_TOKEN_URL)
-        .form(&form)
-        .send()
-        .await
-        .context("Failed to send refresh token request")?;
-
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .context("Failed to read refresh response body")?;
-
-    if !status.is_success() {
-        if let Ok(err) = serde_json::from_str::<OAuthErrorResponse>(&body) {
-            anyhow::bail!(
-                "Google OAuth refresh error ({status}): {} - {}",
-                err.error,
-                err.error_description.unwrap_or_default()
-            );
-        }
-        anyhow::bail!("Google OAuth refresh failed ({}): {}", status, body);
+    if let Some(id) = non_empty(Some(client_id)) {
+        form.push(("client_id", id));
+    }
+    if let Some(secret) = non_empty(client_secret) {
+        form.push(("client_secret", secret));
     }
 
-    let token_response: TokenResponse =
-        serde_json::from_str(&body).context("Failed to parse refresh response")?;
-
-    let expires_at = token_response
-        .expires_in
-        .map(|secs| Utc::now() + chrono::Duration::seconds(secs));
-
-    Ok(TokenSet {
-        access_token: token_response.access_token,
-        refresh_token: token_response.refresh_token,
-        id_token: token_response.id_token,
-        expires_at,
-        token_type: token_response.token_type.or_else(|| Some("Bearer".into())),
-        scope: token_response.scope,
-    })
+    let (status, body) = post_token_request_with_dpop(client, token_url, &form, dpop).await?;
+    parse_token_response(status, &body, dpop, "Google OAuth refresh error")
 }
 
 pub async fn start_device_code_flow(client: &Client, client_id: &str) -> Result<DeviceCodeStart> {
-    let form = [("client_id", client_id), ("scope", GEMINI_OAUTH_SCOPES)];
+    start_device_code_flow_with_scopes(client, client_id, GEMINI_OAUTH_SCOPES).await
+}
+
+pub async fn start_device_code_flow_with_scopes(
+    client: &Client,
+    client_id: &str,
+    scopes: &str,
+) -> Result<DeviceCodeStart> {
+    let form = [("client_id", client_id), ("scope", scopes)];
 
     let response = client
         .post(GOOGLE_OAUTH_DEVICE_CODE_URL)
@@ -261,12 +377,14 @@ pub async fn poll_device_code_tokens(
 
         tokio::time::sleep(interval).await;
 
-        let form = [
+        let mut form: Vec<(&str, &str)> = vec![
             ("client_id", client_id),
-            ("client_secret", client_secret),
             ("device_code", device.device_code.as_str()),
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
         ];
+        if let Some(secret) = non_empty(Some(client_secret)) {
+            form.push(("client_secret", secret));
+        }
 
         let response = client
             .post(GOOGLE_OAUTH_TOKEN_URL)
@@ -293,6 +411,7 @@ pub async fn poll_device_code_tokens(
                 expires_at,
                 token_type: token_response.token_type.or_else(|| Some("Bearer".into())),
                 scope: token_response.scope,
+                dpop_private_key_pkcs8: None,
             });
         }
 
@@ -557,6 +676,157 @@ pub fn extract_account_email_from_id_token(id_token: &str) -> Option<String> {
     payload.email
 }
 
+/// Import an existing Gemini OAuth credentials JSON file (for example
+/// `~/.gemini/oauth_creds.json` or an exported DPoP token set) into ZeroClaw's
+/// encrypted auth profile store and mark it as the active `gemini` profile.
+pub async fn import_gemini_auth_profile(
+    auth_service: &super::AuthService,
+    profile: &str,
+    import_path: &std::path::Path,
+) -> Result<()> {
+    ::zeroclaw_log::scope!(
+        model_provider_type: "gemini",
+        model_provider_alias: profile,
+        => async move {
+            import_gemini_auth_profile_inner(auth_service, profile, import_path).await
+        }
+    )
+    .await
+}
+
+async fn import_gemini_auth_profile_inner(
+    auth_service: &super::AuthService,
+    profile: &str,
+    import_path: &std::path::Path,
+) -> Result<()> {
+    #[derive(Debug, Deserialize)]
+    struct ImportedGeminiCreds {
+        access_token: Option<String>,
+        #[serde(default)]
+        refresh_token: Option<String>,
+        #[serde(default, alias = "idToken")]
+        id_token: Option<String>,
+        #[serde(default, alias = "expiryDate")]
+        expiry_date: Option<i64>,
+        #[serde(default)]
+        expiry: Option<String>,
+        #[serde(default)]
+        expires_at: Option<String>,
+        #[serde(default)]
+        token_type: Option<String>,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        email: Option<String>,
+        #[serde(default)]
+        dpop_private_key_pkcs8: Option<String>,
+    }
+
+    let raw = std::fs::read_to_string(import_path).with_context(|| {
+        format!(
+            "Failed to read Gemini auth import file {}",
+            import_path.display()
+        )
+    })?;
+    let parsed: ImportedGeminiCreds = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "Failed to parse Gemini auth import file {}",
+            import_path.display()
+        )
+    })?;
+
+    let access_token = parsed
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            anyhow::Error::msg(format!(
+                "Gemini auth file {} is missing a non-empty `access_token`",
+                import_path.display()
+            ))
+        })?;
+
+    let dpop_private_key_pkcs8 = parsed
+        .dpop_private_key_pkcs8
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|pkcs8| {
+            DpopKeyPair::from_pkcs8_b64(pkcs8)
+                .context("Invalid `dpop_private_key_pkcs8` in Gemini auth import file")?;
+            Ok::<_, anyhow::Error>(pkcs8.to_string())
+        })
+        .transpose()?;
+
+    let expires_at = parsed
+        .expiry_date
+        .and_then(chrono::DateTime::<Utc>::from_timestamp_millis)
+        .or_else(|| {
+            parsed
+                .expires_at
+                .as_deref()
+                .or(parsed.expiry.as_deref())
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+        });
+
+    let default_token_type = if dpop_private_key_pkcs8.is_some() {
+        "DPoP"
+    } else {
+        "Bearer"
+    };
+    let account_id = parsed
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            parsed
+                .id_token
+                .as_deref()
+                .and_then(extract_account_email_from_id_token)
+        });
+
+    let token_set = TokenSet {
+        access_token,
+        refresh_token: parsed
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        id_token: parsed
+            .id_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        expires_at,
+        token_type: parsed
+            .token_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| Some(default_token_type.to_string())),
+        scope: parsed
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        dpop_private_key_pkcs8,
+    };
+
+    auth_service
+        .store_gemini_tokens(profile, token_set, account_id, true)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,5 +935,161 @@ mod tests {
 
         let email = extract_account_email_from_id_token(&token);
         assert_eq!(email, Some("test@example.com".to_string()));
+    }
+
+    #[test]
+    fn per_user_quota_authorize_url_includes_scope_and_dpop_jkt() {
+        let pkce = generate_pkce_state();
+        let dpop = DpopKeyPair::generate().unwrap();
+        let url = build_authorize_url_with_options(
+            "desktop-client-id",
+            &pkce,
+            scopes_for_oauth_mode(GeminiOAuthMode::PerUserQuota),
+            Some(dpop.jkt()),
+        )
+        .unwrap();
+
+        assert!(url.contains("generative-language.peruserquota"));
+        assert!(url.contains(&format!("dpop_jkt={}", url_encode(dpop.jkt()))));
+        assert!(is_per_user_quota_scope(Some(GEMINI_PER_USER_QUOTA_SCOPES)));
+        assert!(!is_per_user_quota_scope(Some(GEMINI_OAUTH_SCOPES)));
+    }
+
+    #[tokio::test]
+    async fn dpop_token_exchange_handles_use_dpop_nonce_challenge_and_public_client() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = Arc::clone(&attempts);
+
+        struct DpopNonceResponder {
+            attempts: Arc<AtomicUsize>,
+        }
+
+        impl Respond for DpopNonceResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+                let body_str = String::from_utf8_lossy(&request.body);
+                assert!(
+                    !body_str.contains("client_secret="),
+                    "public PKCE client must omit client_secret"
+                );
+                let proof = request
+                    .headers
+                    .get("dpop")
+                    .expect("DPoP header required")
+                    .to_str()
+                    .unwrap();
+                let payload_part = proof.split('.').nth(1).unwrap();
+                let payload: serde_json::Value = serde_json::from_slice(
+                    &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(payload_part)
+                        .unwrap(),
+                )
+                .unwrap();
+
+                if n == 0 {
+                    assert!(payload.get("nonce").is_none());
+                    ResponseTemplate::new(400)
+                        .insert_header("DPoP-Nonce", "fresh-nonce-123")
+                        .set_body_json(serde_json::json!({
+                            "error": "use_dpop_nonce",
+                            "error_description": "Authorization server requires nonce"
+                        }))
+                } else {
+                    assert_eq!(payload["nonce"], "fresh-nonce-123");
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "access_token": "test-dpop-bound-token",
+                        "refresh_token": "test-dpop-refresh-token",
+                        "token_type": "DPoP",
+                        "expires_in": 3600,
+                        "scope": GEMINI_PER_USER_QUOTA_SCOPES
+                    }))
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(DpopNonceResponder {
+                attempts: attempts_clone,
+            })
+            .mount(&server)
+            .await;
+
+        let dpop = DpopKeyPair::generate().unwrap();
+        let pkce = generate_pkce_state();
+        let client = Client::new();
+        let token_set = exchange_code_for_tokens_with_options(
+            &client,
+            &format!("{}/token", server.uri()),
+            "desktop-client-id",
+            None,
+            "test-auth-code",
+            &pkce,
+            Some(&dpop),
+        )
+        .await
+        .expect("token exchange with DPoP nonce retry should succeed");
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(token_set.access_token, "test-dpop-bound-token");
+        assert_eq!(token_set.token_type.as_deref(), Some("DPoP"));
+        assert_eq!(
+            token_set.dpop_private_key_pkcs8.as_deref(),
+            Some(dpop.to_pkcs8_b64().as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn import_gemini_auth_profile_loads_bearer_and_dpop_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_service = super::super::AuthService::new(dir.path(), true);
+        let dpop = DpopKeyPair::generate().unwrap();
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(r#"{"email":"ultra@example.com"}"#);
+        let id_token = format!("{header}.{payload}.sig");
+
+        let import_file = dir.path().join("gemini_oauth.json");
+        std::fs::write(
+            &import_file,
+            serde_json::json!({
+                "access_token": "test-imported-token",
+                "refresh_token": "test-imported-refresh-token",
+                "id_token": id_token,
+                "expiry_date": (Utc::now() + chrono::Duration::hours(1)).timestamp_millis(),
+                "scope": GEMINI_PER_USER_QUOTA_SCOPES,
+                "dpop_private_key_pkcs8": dpop.to_pkcs8_b64()
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        import_gemini_auth_profile(&auth_service, "default", &import_file)
+            .await
+            .expect("import should succeed");
+
+        let creds = auth_service
+            .get_valid_gemini_credentials(Some("default"), "", "")
+            .await
+            .unwrap()
+            .expect("imported credentials should be stored");
+        assert_eq!(creds.access_token, "test-imported-token");
+        assert!(creds.is_per_user_quota());
+        assert_eq!(
+            creds.dpop_private_key_pkcs8.as_deref(),
+            Some(dpop.to_pkcs8_b64().as_str())
+        );
+        let profile = auth_service
+            .get_gemini_profile(Some("default"))
+            .await
+            .unwrap()
+            .expect("profile should exist");
+        assert_eq!(profile.account_id.as_deref(), Some("ultra@example.com"));
     }
 }
