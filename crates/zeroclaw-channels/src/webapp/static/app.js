@@ -54,6 +54,20 @@ const STRINGS = {
 // Two instances mounted under different paths on one origin must not share
 // a saved session, so the keys carry the mount path.
 const NS = location.pathname.split("/").filter(Boolean).join(".") || "root";
+
+// The server is the single source for the app title (`notification_title`
+// config): boot fetches it from api/me and applies it to the tab title and
+// header. STRINGS.appTitle is only the pre-fetch fallback.
+let appTitle = null;
+let titleEl = null;
+
+function applyTitle(t) {
+  if (!t) return;
+  appTitle = t;
+  document.title = t;
+  if (titleEl) titleEl.textContent = t;
+}
+
 const KEYS = {
   token: `webapp.${NS}.token`,
   user: `webapp.${NS}.user`,
@@ -814,7 +828,8 @@ function renderChat() {
 
   // Header with a small menu (sign out this device).
   const header = el("div", "chat-header");
-  header.append(el("div", "title", STRINGS.appTitle));
+  titleEl = el("div", "title", appTitle || STRINGS.appTitle);
+  header.append(titleEl);
   const menuBtn = el("button", "menu-btn", "⋯");
   header.append(menuBtn);
   chat.append(header);
@@ -1076,6 +1091,11 @@ function startChat() {
       const hours = data ? Number(data.hours) : NaN;
       if (Number.isFinite(hours) && hours > 0) retentionHoursCache = hours;
     })
+  // The configured brand title arrives post-login: startChat is the shared
+  // entry point for boot-with-token and for in-page pairing completion.
+  void api("api/me")
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => d && applyTitle(d.title))
     .catch(() => {});
   // Self-heal a stale push subscription; refresh the menu if it is open.
   void healPushSubscription().then(() => syncNotifMenu());
