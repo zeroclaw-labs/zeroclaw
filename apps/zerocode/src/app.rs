@@ -1232,6 +1232,25 @@ where
     Ok((input_event, PostPollDispatchState::new(connection_state())))
 }
 
+/// Drop type-ahead only after the new Config dialog has reached the terminal.
+/// The decoder can hold both complete events and an unfinished mouse sequence,
+/// independently of the events still buffered by crossterm.
+fn discard_buffered_input<P, R>(
+    input_decoder: &mut SgrMouseEventDecoder,
+    mut poll: P,
+    mut read: R,
+) -> Result<()>
+where
+    P: FnMut(Duration) -> Result<bool>,
+    R: FnMut() -> Result<Event>,
+{
+    *input_decoder = SgrMouseEventDecoder::default();
+    while poll(Duration::ZERO)? {
+        read()?;
+    }
+    Ok(())
+}
+
 /// Wait up to `timeout` for terminal input, returning early (as a timeout)
 /// once transport events are pending so the loop redraws them.
 ///
@@ -1915,6 +1934,7 @@ pub async fn run(
                             chat_pane.commit_reconnect_handoff();
                             acp_pane.commit_reconnect_handoff();
                             let previous_flushed = inbound_router.cancel_pending().await;
+                            config_app.hand_off_mutation_outcome(&mut panes.1);
                             // Assigned as one tuple: every pane the builder
                             // produces is adopted, and a later pane addition
                             // cannot stay bound to the old client silently.
@@ -2115,7 +2135,6 @@ pub async fn run(
 
             // Help modal overlay (drawn last so it sits on top).
             if let Some(state) = help_overlay.as_mut() {
-                let mut node = HelpNode::entries(global_help_entries());
                 let pane_node = match mode {
                     Mode::Dashboard => dashboard_pane.help_context(),
                     Mode::Config => config_app.help_context(),
@@ -2126,7 +2145,7 @@ pub async fn run(
                     Mode::Quickstart => quickstart.help_context(),
                     Mode::Sop => sop_pane.help_context(),
                 };
-                node.children.push(pane_node);
+                let node = help_node_for_pane(mode, pane_node);
                 draw_help_modal(frame, frame.area(), &node, state);
             }
 
@@ -2140,6 +2159,21 @@ pub async fn run(
                 draw_reload_status_toast(frame, frame.area(), msg);
             }
         })?;
+
+        if mode == Mode::Config
+            && help_overlay.is_none()
+            && !reload_confirm
+            && !quit_confirm
+            && !sidebar.picker_open()
+        {
+            config_app.arm_mutation_dialog_after_draw(|| {
+                discard_buffered_input(
+                    &mut input_decoder,
+                    |timeout| Ok(event::poll(timeout)?),
+                    || Ok(event::read()?),
+                )
+            })?;
+        }
 
         // Restore the base palette so the override never leaks into the next
         // frame, a different pane, or live theme changes from the Config pane.
@@ -2359,6 +2393,31 @@ pub async fn run(
         if confirmation_modal_owns_event(&input_event, reload_confirm, quit_confirm) {
             // The visible confirmation modal is the authoritative input
             // owner; discard paste instead of forwarding it underneath.
+            continue;
+        }
+
+        // Config confirmation owns input before global pane/sidebar navigation.
+        // Paste cannot fall through and edit or confirm the underlying row.
+        if mode == Mode::Config
+            && config_app.has_mutation_dialog()
+            && matches!(
+                input_event,
+                Event::Key(_) | Event::Mouse(_) | Event::Paste(_)
+            )
+        {
+            if dispatch_state.rpc_allowed() || !config_app.has_pending_mutation() {
+                match input_event {
+                    Event::Key(key) => {
+                        config_app.handle_key(key, term).await?;
+                    }
+                    Event::Mouse(mouse) => {
+                        config_app.handle_mouse(mouse, content_area, term).await?;
+                    }
+                    _ => {}
+                }
+            } else {
+                config_app.cancel_mutation_dialog();
+            }
             continue;
         }
 
@@ -3382,6 +3441,15 @@ fn format_bytes(bytes: u64) -> String {
 
 // ── Help modal ───────────────────────────────────────────────────
 
+fn help_node_for_pane(mode: Mode, mut pane: HelpNode) -> HelpNode {
+    let mut node = HelpNode::entries(global_help_entries());
+    if mode == Mode::Config {
+        node.description = pane.description.take();
+    }
+    node.children.push(pane);
+    node
+}
+
 /// Flatten a `HelpNode` tree into renderable lines, depth-first.
 /// Returns `(key_string, action)` pairs; both empty = spacer; action empty +
 /// key non-empty = section header; key == "\x01" = dim rule separator.
@@ -3393,7 +3461,7 @@ fn flatten_help_node(node: &HelpNode, out: &mut Vec<(String, String)>, inner_wid
 
     // Description prose → soft-wrapped plain lines, no key column.
     if let Some(desc) = &node.description {
-        let wrap_at = inner_width.saturating_sub(2).max(20);
+        let wrap_at = inner_width.saturating_sub(2).max(1);
         for line in soft_wrap(desc, wrap_at) {
             out.push(("".into(), line));
         }
@@ -3413,28 +3481,13 @@ fn flatten_help_node(node: &HelpNode, out: &mut Vec<(String, String)>, inner_wid
     }
 }
 
-/// Naive soft-wrap: split `text` into lines no longer than `width`.
-/// Breaks on word boundaries where possible.
+/// Wrap prose using the same terminal-cell and long-token rules as text input.
 fn soft_wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
-        let mut current = String::new();
-        for word in paragraph.split_whitespace() {
-            if current.is_empty() {
-                current.push_str(word);
-            } else if current.len() + 1 + word.len() <= width {
-                current.push(' ');
-                current.push_str(word);
-            } else {
-                lines.push(current.clone());
-                current = word.to_string();
-            }
-        }
-        if !current.is_empty() {
-            lines.push(current);
-        }
-    }
-    lines
+    let width = width.min(u16::MAX as usize) as u16;
+    crate::input_bar::wrap_visual_lines(text, width)
+        .into_iter()
+        .map(|line| text[line.start..line.end].to_string())
+        .collect()
 }
 
 fn filter_help_node(node: &HelpNode, query: &str) -> Option<HelpNode> {
@@ -3443,17 +3496,21 @@ fn filter_help_node(node: &HelpNode, query: &str) -> Option<HelpNode> {
         return Some(node.clone());
     }
 
-    let node_matches = node
+    if node
         .title
         .as_deref()
         .is_some_and(|title| title.to_lowercase().contains(&needle))
-        || node
-            .description
-            .as_deref()
-            .is_some_and(|description| description.to_lowercase().contains(&needle));
-    if node_matches {
+    {
         return Some(node.clone());
     }
+    // A matching description keeps only the prose; sibling entries and
+    // children are still filtered, so the root's field details don't pull
+    // every global shortcut into the results.
+    let description = node
+        .description
+        .as_ref()
+        .filter(|description| description.to_lowercase().contains(&needle))
+        .cloned();
 
     let entries: Vec<HelpEntry> = node
         .entries
@@ -3470,13 +3527,13 @@ fn filter_help_node(node: &HelpNode, query: &str) -> Option<HelpNode> {
         .filter_map(|child| filter_help_node(child, &needle))
         .collect();
 
-    if entries.is_empty() && children.is_empty() {
+    if description.is_none() && entries.is_empty() && children.is_empty() {
         return None;
     }
 
     Some(HelpNode {
         title: node.title.clone(),
-        description: None,
+        description,
         entries,
         children,
     })
@@ -3502,7 +3559,7 @@ fn draw_help_modal(
 ) {
     // We need inner_width to soft-wrap descriptions. Use a generous default
     // first pass, then clamp to terminal width.
-    let max_inner_w = (area.width as usize).saturating_sub(6).max(30);
+    let max_inner_w = (area.width as usize).saturating_sub(6).max(1);
 
     let mut all_flat: Vec<(String, String)> = Vec::new();
     flatten_help_node(node, &mut all_flat, max_inner_w);
@@ -4863,6 +4920,55 @@ pub(crate) mod tests {
 
     fn key_event(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn config_dialog_input_barrier_discards_decoder_and_terminal_type_ahead() {
+        let mut decoder = SgrMouseEventDecoder::default();
+        decoder.feed(key_event(KeyCode::Esc));
+        decoder.feed(key_event(KeyCode::Char('[')));
+        decoder.push_front(key_event(KeyCode::Enter));
+        assert!(!decoder.candidate.is_empty());
+        assert!(decoder.candidate_started_at.is_some());
+        let queued = std::cell::RefCell::new(VecDeque::from([
+            key_event(KeyCode::Enter),
+            Event::Paste("buffered paste".into()),
+            Event::Resize(80, 24),
+        ]));
+        discard_buffered_input(
+            &mut decoder,
+            |timeout| {
+                assert_eq!(timeout, Duration::ZERO);
+                Ok(!queued.borrow().is_empty())
+            },
+            || Ok(queued.borrow_mut().pop_front().unwrap()),
+        )
+        .unwrap();
+        assert!(queued.borrow().is_empty());
+        assert_eq!(decoder.next(), None);
+        assert!(decoder.candidate.is_empty());
+        assert!(decoder.candidate_started_at.is_none());
+
+        // Input arriving after the barrier is available for deliberate action.
+        decoder.feed(key_event(KeyCode::Enter));
+        assert_eq!(decoder.next(), Some(key_event(KeyCode::Enter)));
+    }
+
+    #[test]
+    fn config_dialog_input_barrier_propagates_poll_and_read_errors() {
+        let mut decoder = SgrMouseEventDecoder::default();
+        let error = discard_buffered_input(
+            &mut decoder,
+            |_| anyhow::bail!("poll failed"),
+            || panic!("must not read after a failed poll"),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "poll failed");
+
+        let error =
+            discard_buffered_input(&mut decoder, |_| Ok(true), || anyhow::bail!("read failed"))
+                .unwrap_err();
+        assert_eq!(error.to_string(), "read failed");
     }
 
     fn decode_sgr_sequence(sequence: &str) -> Vec<Event> {
@@ -6351,6 +6457,89 @@ pub(crate) mod tests {
         })
         .await
         .expect("aborted connection task should drop its state");
+    }
+
+    #[test]
+    fn help_search_matching_field_details_drops_unrelated_shortcuts() {
+        let pane = HelpNode {
+            description: Some("Path: agents.demo.precheck.timeout_secs".into()),
+            ..Default::default()
+        };
+        let node = help_node_for_pane(Mode::Config, pane);
+        assert!(!node.entries.is_empty(), "root carries global shortcuts");
+        let filtered = filter_help_node(&node, "precheck").expect("details should match");
+        assert!(
+            filtered
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("precheck.timeout_secs"))
+        );
+        assert!(filtered.entries.is_empty());
+        assert!(filtered.children.is_empty());
+    }
+
+    #[test]
+    fn help_details_wrap_complete_long_tokens_and_unicode_and_scroll_to_the_end() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let token = format!("/{}", "界🔧config_path_".repeat(35));
+        for (width, height) in [(60, 24), (120, 40)] {
+            let description = format!(
+                "Path: {token}\n{}\nEND-OF-FIELD",
+                "full description\n".repeat(45)
+            );
+            let node = HelpNode {
+                description: Some(description),
+                ..Default::default()
+            };
+            let node = help_node_for_pane(Mode::Config, node);
+            let mut flat = Vec::new();
+            flatten_help_node(&node, &mut flat, width as usize - 6);
+            assert!(
+                flat.iter().all(
+                    |(_, text)| crate::display_width::display_width(text) <= width as usize - 8
+                )
+            );
+            let joined: String = flat.iter().map(|(_, text)| text.as_str()).collect();
+            assert!(
+                joined.contains(&token),
+                "wrapped tokens must retain every grapheme"
+            );
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut state = HelpOverlayState::default();
+            terminal
+                .draw(|frame| draw_help_modal(frame, frame.area(), &node, &mut state))
+                .unwrap();
+            let first: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(!first.contains("END-OF-FIELD"));
+            assert!(
+                first.contains("Path:"),
+                "field details should appear before global bindings"
+            );
+            state.scroll = flat
+                .iter()
+                .position(|(_, text)| text.contains("END-OF-FIELD"))
+                .unwrap();
+            terminal
+                .draw(|frame| draw_help_modal(frame, frame.area(), &node, &mut state))
+                .unwrap();
+            let last: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(
+                last.contains("END-OF-FIELD"),
+                "the full description must be reachable by scrolling"
+            );
+        }
     }
 
     #[test]

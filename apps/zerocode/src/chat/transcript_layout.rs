@@ -33,6 +33,8 @@ pub(super) struct EntryLayoutInput<'a> {
     pub entry: &'a ChatEntry,
     pub highlighted: bool,
     pub disclosure: ToolDisclosure,
+    /// A tool card whose call started in the running turn and has no result.
+    pub waiting: bool,
     pub local_file_diff: Option<&'a zeroclaw_api::local_file_diff::LocalFileDiff>,
 }
 
@@ -290,6 +292,7 @@ impl TranscriptLayoutCache {
             show_thoughts,
             input.disclosure,
             width,
+            input.waiting,
             input.local_file_diff,
             &mut self.layout.cached_lines,
         );
