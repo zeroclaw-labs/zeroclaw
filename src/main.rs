@@ -9379,8 +9379,9 @@ static SYNC_LOG_AT_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// writer is a detached thread: without this, a process that returns from
 /// `main` or calls `std::process::exit` ends with those events unwritten.
 /// Each way out of the process makes this one call, so `LOG_FLUSH_AT_EXIT`
-/// is all the time an exit spends on the log. The exception is a daemon
-/// that restarts itself, which also drains before it starts its successor.
+/// is all the time an exit spends on the log. The exception is a process
+/// that restarts itself, which also drains before it starts its successor
+/// (`respawn_if_requested_after_log_drain`).
 fn settle_log_before_exit() -> Result<()> {
     if SYNC_LOG_AT_EXIT.load(std::sync::atomic::Ordering::Relaxed) {
         zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT)
@@ -9421,6 +9422,21 @@ fn warn_log_incomplete(err: &anyhow::Error) {
 fn exit_after_log_flush(code: i32) -> ! {
     flush_log_before_exit();
     std::process::exit(code)
+}
+
+/// Start this process's successor, if an in-app upgrade asked for one. The
+/// successor writes to the same log, so this process's backlog goes in
+/// first, as far as `LOG_FLUSH_AT_EXIT` allows: the two are then not both
+/// appending and trimming for as long as that backlog lasts. Best effort.
+/// The successor is started whether or not the backlog got through.
+#[cfg(feature = "agent-runtime")]
+fn respawn_if_requested_after_log_drain() {
+    if zeroclaw_runtime::restart::respawn_requested()
+        && let Err(err) = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT)
+    {
+        warn_log_incomplete(&err);
+    }
+    zeroclaw_runtime::restart::respawn_if_requested();
 }
 
 /// `exit_after_log_flush` for a command that has printed its error on stderr
@@ -11942,15 +11958,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             // gateway listener is released), so launch the upgraded binary as a
             // detached child before we exit. No-op unless an in-app upgrade
             // requested a self-respawn.
-            if zeroclaw_runtime::restart::respawn_requested() {
-                // The successor writes to the same log. This process's
-                // backlog goes in before it starts, so that the two are not
-                // both appending and trimming for as long as that takes.
-                if let Err(err) = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT) {
-                    warn_log_incomplete(&err);
-                }
-            }
-            zeroclaw_runtime::restart::respawn_if_requested();
+            respawn_if_requested_after_log_drain();
             Ok(())
         }
 
@@ -14069,27 +14077,42 @@ Add pricing to the active provider profile or supply a catalog entry."
                 #[cfg(feature = "agent-runtime")]
                 if !verifiable_intent_was_enabled && config.verifiable_intent.enabled {
                     // Settle what this process logged before the notice, so
-                    // that the answer below is about the notice.
+                    // that the answer below is about the notice. If the
+                    // writer gave no answer in time, what it had to report
+                    // is still unreported, and the second answer may be
+                    // about that and not about the notice.
                     let earlier = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT);
+                    let earlier_unanswered = earlier.as_ref().is_err_and(|err| {
+                        err.downcast_ref::<zeroclaw_log::NotAnswered>().is_some()
+                    });
                     warn_verifiable_intent_withheld(&config);
                     let notice = zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT);
+                    let notice_not_flushed = || {
+                        t(
+                            "cli-config-patch-notice-flush-failed",
+                            "Config patch was saved, but its notice could not be flushed",
+                        )
+                    };
                     let outcome = match (earlier, notice) {
-                        (Ok(()), notice) => notice,
+                        (Ok(()), notice) => notice.context(notice_not_flushed()),
                         (Err(earlier), Ok(())) => {
                             warn_log_incomplete(&earlier);
                             Ok(())
                         }
-                        // Both are said. When the first drain did not get
-                        // its answer, the second may include what the first
-                        // was there to settle.
-                        (Err(earlier), Err(notice)) => Err(anyhow::Error::msg(format!(
-                            "{notice:#}; and before the notice: {earlier:#}"
-                        ))),
+                        // Both are said, the notice's own first.
+                        (Err(earlier), Err(notice)) => {
+                            let both = anyhow::Error::msg(format!("{notice:#}; {earlier:#}"));
+                            Err(if earlier_unanswered {
+                                both.context(t(
+                                    "cli-config-patch-log-unconfirmed",
+                                    "Config patch was saved, but the trace log could not be confirmed complete",
+                                ))
+                            } else {
+                                both.context(notice_not_flushed())
+                            })
+                        }
                     };
-                    outcome.context(t(
-                        "cli-config-patch-notice-flush-failed",
-                        "Config patch was saved, but its notice could not be flushed",
-                    ))?;
+                    outcome?;
                 }
 
                 if json {
@@ -17066,7 +17089,7 @@ async fn run_gateway_if_enabled(
     // Self-respawn after the listener is released, if an in-app upgrade
     // requested it. No-op when no respawn was requested or on supervised
     // restart modes.
-    zeroclaw_runtime::restart::respawn_if_requested();
+    respawn_if_requested_after_log_drain();
     match result {
         Err(err) if is_addr_in_use_error(&err) => {
             let restart_port = available_gateway_restart_hint_port(host, port);

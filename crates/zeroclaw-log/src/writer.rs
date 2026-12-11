@@ -189,9 +189,10 @@ struct Unsettled {
     failed_writes: AtomicU64,
     /// What the most recent of them failed with.
     last_failure: parking_lot::Mutex<Option<String>>,
-    /// The active file of a writer that exited with writes on it that its
-    /// last sync did not cover. The next writer of that file syncs it.
-    unsynced_at_exit: parking_lot::Mutex<Option<PathBuf>>,
+    /// The active files of writers that exited with writes on them that
+    /// their last sync did not cover. The next writer of one of these files
+    /// takes that sync over.
+    unsynced_at_exit: parking_lot::Mutex<Vec<PathBuf>>,
 }
 
 impl Unsettled {
@@ -206,7 +207,7 @@ impl Unsettled {
     fn clear(&self) {
         self.failed_writes.store(0, Ordering::Release);
         *self.last_failure.lock() = None;
-        *self.unsynced_at_exit.lock() = None;
+        self.unsynced_at_exit.lock().clear();
     }
 
     /// What a caller is told while `failed` writes are outstanding.
@@ -417,13 +418,13 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
     let mut check_tail = true;
 
     // A writer that exited with writes on this file that its last sync did
-    // not cover leaves that sync to this one. A different file stays noted
-    // for a writer of that file: syncing it from here would make this
+    // not cover leaves that sync to this one. Other files stay noted, each
+    // for a writer of that file: syncing one from here would make this
     // file's events wait on the other one's disk.
     {
         let mut left = state.unsettled.unsynced_at_exit.lock();
-        if left.as_ref() == Some(&state.policy.path) {
-            *left = None;
+        if let Some(own) = left.iter().position(|path| *path == state.policy.path) {
+            left.swap_remove(own);
             // Unsynced, as after a failed sync.
             writes_since_sync = 1;
             last_sync_failed = true;
@@ -562,7 +563,10 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
     // If it fails with writes still unsynced, the writer that replaces this
     // one takes the sync over.
     if sync_active_file(&state).is_err() && writes_since_sync > 0 {
-        *state.unsettled.unsynced_at_exit.lock() = Some(state.policy.path.clone());
+        let mut left = state.unsettled.unsynced_at_exit.lock();
+        if !left.contains(&state.policy.path) {
+            left.push(state.policy.path.clone());
+        }
     }
     state.worker_dead.store(true, Ordering::Release);
     if let Some(ack) = shutdown_ack {
@@ -793,13 +797,35 @@ pub fn flush_within(limit: Duration) -> Result<()> {
     barrier_within(limit, true)
 }
 
+/// The error [`drain_within`] and [`flush_within`] return when the limit
+/// passed before the writer answered. Whatever the writer had to report is
+/// then still unreported, and a later call is the one that hears it. A
+/// caller that needs to tell this from the writer's own answer can
+/// `downcast_ref` to it.
+#[derive(Debug)]
+pub struct NotAnswered(String);
+
+impl std::fmt::Display for NotAnswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotAnswered {}
+
+fn not_answered(what: String) -> anyhow::Error {
+    anyhow::Error::new(NotAnswered(what))
+}
+
 fn barrier_within(limit: Duration, sync: bool) -> Result<()> {
     let deadline = Instant::now() + limit;
     // A reload takes the old writer out before the new one is in, and holds
     // the events recorded meanwhile. Asking now would find no writer, or put
     // the request ahead of those events.
     let Some(_no_reload) = REINIT_LOCK.try_lock_until(deadline) else {
-        anyhow::bail!("a reload of the log writer had not finished after {limit:?}");
+        return Err(not_answered(format!(
+            "a reload of the log writer had not finished after {limit:?}"
+        )));
     };
     let Some(state) = current_state() else {
         return Ok(());
@@ -820,7 +846,9 @@ fn barrier_within(limit: Duration, sync: bool) -> Result<()> {
                 thread::sleep(Duration::from_millis(1));
             }
             Err(TrySendError::Full(_)) => {
-                anyhow::bail!("log writer queue was still full after {limit:?}")
+                return Err(not_answered(format!(
+                    "log writer queue was still full after {limit:?}"
+                )));
             }
             Err(TrySendError::Disconnected(_)) => {
                 anyhow::bail!("log writer worker disconnected before the drain request")
@@ -829,9 +857,9 @@ fn barrier_within(limit: Duration, sync: bool) -> Result<()> {
     }
     match ack_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            anyhow::bail!("log writer had not written its queue after {limit:?}")
-        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(not_answered(format!(
+            "log writer had not written its queue after {limit:?}"
+        ))),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             anyhow::bail!("log writer worker disconnected before reporting the drain result")
         }
@@ -1533,10 +1561,12 @@ mod tests {
             log_persistence_max_entries: max_entries,
             ..LogConfig::default()
         };
-        init_from_config(&cfg, dir);
-        // The writer this replaced has exited by now, so nothing more is
-        // added to what it left.
+        // The writer this replaces exits first, so that nothing it leaves
+        // is added after the ledger is cleared, and the new one starts
+        // after, so that nothing of its own is cleared.
+        shutdown_current_writer(SHUTDOWN_WARN_AFTER);
         process_unsettled().clear();
+        init_from_config(&cfg, dir);
     }
 
     fn detached_enabled_policy(dir: &Path) -> ResolvedPolicy {
@@ -1756,6 +1786,7 @@ mod tests {
         let limit = Duration::from_millis(150);
         let started = Instant::now();
         let err = flush_within(limit).unwrap_err();
+        assert!(err.downcast_ref::<NotAnswered>().is_some(), "{err:#}");
         assert!(started.elapsed() >= limit, "gave up before the limit");
         assert_eq!(
             err.to_string(),
@@ -1781,6 +1812,7 @@ mod tests {
         let limit = Duration::from_millis(150);
         let started = Instant::now();
         let err = flush_within(limit).unwrap_err();
+        assert!(err.downcast_ref::<NotAnswered>().is_some(), "{err:#}");
         assert!(started.elapsed() >= limit, "gave up before the limit");
         assert_eq!(
             err.to_string(),
@@ -1990,7 +2022,7 @@ mod tests {
         }
         assert_eq!(
             first.unsettled.unsynced_at_exit.lock().clone(),
-            Some(first.policy.path.clone())
+            vec![first.policy.path.clone()]
         );
 
         // Its replacement, on the same file, has written nothing itself and
@@ -2002,10 +2034,57 @@ mod tests {
         let (tx, worker, drain) = draining_worker(&second);
         drain().unwrap();
         assert_eq!(second.sync_attempts.load(Ordering::Acquire), 1);
-        assert!(second.unsettled.unsynced_at_exit.lock().is_none());
+        assert!(second.unsettled.unsynced_at_exit.lock().is_empty());
         drain().unwrap();
         assert_eq!(second.sync_attempts.load(Ordering::Acquire), 1);
 
+        drop(drain);
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn each_file_left_unsynced_waits_for_a_writer_of_its_own() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let here = tempfile::tempdir().unwrap();
+        let there = tempfile::tempdir().unwrap();
+        let ledger: Arc<Unsettled> = Arc::default();
+        // A writer on a file, sharing `ledger`, with only the syncs a test
+        // asks for.
+        let writer_on = |dir: &Path| {
+            let mut state = trim_state(dir, 100);
+            Arc::get_mut(&mut state).unwrap().unsettled = Arc::clone(&ledger);
+            state.no_periodic_sync.store(true, Ordering::Release);
+            state
+        };
+        // Writes one row and exits with a final sync that fails.
+        let leave_unsynced = |state: &Arc<WorkerState>| {
+            let (tx, worker, drain) = draining_worker(state);
+            tx.send(write_job("written")).unwrap();
+            state.fail_syncs.store(true, Ordering::Release);
+            drop(drain);
+            drop(tx);
+            worker.join().unwrap();
+        };
+
+        // First one file is left unsynced, then another.
+        let first_here = writer_on(here.path());
+        leave_unsynced(&first_here);
+        let first_there = writer_on(there.path());
+        assert_ne!(first_here.policy.path, first_there.policy.path);
+        leave_unsynced(&first_there);
+        assert_eq!(ledger.unsynced_at_exit.lock().len(), 2);
+
+        // A writer back on the first file still has its sync to make, and
+        // leaves the other file's note alone.
+        let back_here = writer_on(here.path());
+        let (tx, worker, drain) = draining_worker(&back_here);
+        drain().unwrap();
+        assert_eq!(back_here.sync_attempts.load(Ordering::Acquire), 1);
+        assert_eq!(
+            ledger.unsynced_at_exit.lock().clone(),
+            vec![first_there.policy.path.clone()]
+        );
         drop(drain);
         drop(tx);
         worker.join().unwrap();
@@ -2020,7 +2099,11 @@ mod tests {
         state.no_periodic_sync.store(true, Ordering::Release);
         // A writer of some other file exited with it unsynced.
         let elsewhere = other.path().join("elsewhere.jsonl");
-        *state.unsettled.unsynced_at_exit.lock() = Some(elsewhere.clone());
+        state
+            .unsettled
+            .unsynced_at_exit
+            .lock()
+            .push(elsewhere.clone());
 
         let (tx, worker, drain) = draining_worker(&state);
         drain().unwrap();
@@ -2030,7 +2113,7 @@ mod tests {
         assert!(!elsewhere.exists());
         assert_eq!(
             state.unsettled.unsynced_at_exit.lock().clone(),
-            Some(elsewhere)
+            vec![elsewhere]
         );
 
         drop(drain);
@@ -2049,6 +2132,7 @@ mod tests {
         let limit = Duration::from_millis(150);
         let started = Instant::now();
         let err = flush_within(limit).unwrap_err();
+        assert!(err.downcast_ref::<NotAnswered>().is_some(), "{err:#}");
         assert!(started.elapsed() >= limit, "gave up before the limit");
         assert_eq!(
             err.to_string(),
