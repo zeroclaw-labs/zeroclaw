@@ -48605,6 +48605,18 @@ api_key = "other-key"
         assert!(err.to_string().contains("multiple configured aliases"));
     }
 
+    #[cfg(feature = "channel-discord")]
+    #[test]
+    fn every_discord_builtin_slash_command_is_a_runtime_command() {
+        for spec in crate::discord::builtin_slash_commands() {
+            let line = format!("/{}", spec.name);
+            assert!(
+                parse_runtime_command("discord", &line).is_some() || is_stop_command(&line),
+                "Discord registers {line} as a slash command but the channel runtime does not handle it"
+            );
+        }
+    }
+
     #[test]
     fn discord_listener_retries_network_failures_that_name_a_port() {
         let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
