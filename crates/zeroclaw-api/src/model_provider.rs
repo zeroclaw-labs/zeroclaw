@@ -619,6 +619,13 @@ pub enum StreamError {
     #[error("ModelProvider error: {0}")]
     ModelProvider(String),
 
+    /// A non-terminal provider error that retains its cause chain. Consumers
+    /// decide retry and fallback eligibility from that chain.
+    /// Dispatch may wrap the boxed value in a provider-internal carrier, so
+    /// consumers walk the `source()` chain rather than downcasting the box directly.
+    #[error("ModelProvider error: {0}")]
+    ModelProviderSource(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
+
     /// A provider returned a non-success HTTP response before streaming began.
     #[error("ModelProvider HTTP {status}: {message}")]
     HttpStatus { status: u16, message: String },

@@ -186,6 +186,19 @@ impl AuthProfilesStore {
         model_provider: &str,
         profile_override: Option<&str>,
     ) -> Result<Option<OAuthAccessSnapshot>> {
+        let directory = self
+            .path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let secret_store = tokio::task::spawn_blocking(move || {
+            SecretStore::for_read_only_profile_snapshot(&directory)
+        })
+        .await
+        .context("Read-only credential directory verification task failed")??;
+        let Some(secret_store) = secret_store else {
+            return Ok(None);
+        };
         let persisted = self.read_persisted_snapshot().await?;
         let Some(profile_id) = super::select_profile_id_from(
             &persisted.active_profiles,
@@ -208,8 +221,7 @@ impl AuthProfilesStore {
         let Some(stored_access) = p.access_token.as_deref().filter(|v| !v.trim().is_empty()) else {
             return Ok(Some(OAuthAccessSnapshot::MissingAccessToken));
         };
-        let access_token = self
-            .secret_store
+        let access_token = secret_store
             .decrypt(stored_access)
             .map_err(|_| anyhow::Error::msg("failed to decode the selected access credential"))?;
         if access_token.trim().is_empty() {
@@ -461,11 +473,13 @@ impl AuthProfilesStore {
     }
 
     async fn read_persisted_snapshot(&self) -> Result<PersistedAuthProfiles> {
-        if !self.path.exists() {
-            return Ok(PersistedAuthProfiles::default());
+        let bytes = match fs::read(&self.path).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PersistedAuthProfiles::default());
+            }
+            result => result,
         }
-
-        let bytes = fs::read(&self.path).await.with_context(|| {
+        .with_context(|| {
             format!(
                 "Failed to read auth profile store at {}",
                 self.path.display()
@@ -523,41 +537,14 @@ impl AuthProfilesStore {
         opts.create_new(true).write(true);
         #[cfg(unix)]
         opts.mode(0o600);
-        let mut tmp_file = opts.open(&tmp_path).await.with_context(|| {
-            format!(
-                "Failed to create temporary auth profile file at {}",
-                tmp_path.display()
-            )
-        })?;
-        let write_result = async {
-            tmp_file.write_all(&json).await.with_context(|| {
-                format!(
-                    "Failed to write temporary auth profile file at {}",
-                    tmp_path.display()
-                )
-            })?;
-            tmp_file.sync_all().await.with_context(|| {
-                format!(
-                    "Failed to sync temporary auth profile file at {}",
-                    tmp_path.display()
-                )
-            })?;
-            drop(tmp_file);
-
-            fs::rename(&tmp_path, &self.path).await.with_context(|| {
-                format!(
-                    "Failed to replace auth profile store at {}",
-                    self.path.display()
-                )
-            })
-        }
-        .await;
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path).await;
-            return Err(err);
-        }
-
-        Ok(())
+        write_profile_and_replace(
+            opts.open(&tmp_path).await,
+            &json,
+            &tmp_path,
+            &self.path,
+            |file| async move { file.sync_all().await },
+        )
+        .await
     }
 
     fn encrypt_optional(&self, value: Option<&str>) -> Result<Option<String>> {
@@ -579,8 +566,18 @@ impl AuthProfilesStore {
 
     async fn acquire_lock(&self) -> Result<AuthProfileLockGuard> {
         if let Some(parent) = self.lock_path.parent() {
-            fs::create_dir_all(parent).await.with_context(|| {
-                format!("Failed to create lock directory at {}", parent.display())
+            // Preparing operations enter here before lock, migration or key effects.
+            let directory = parent.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                zeroclaw_config::secrets::ensure_credential_store_dir(&directory)
+            })
+            .await
+            .context("Credential directory verification task failed")?
+            .with_context(|| {
+                format!(
+                    "Failed to verify auth profile directory at {}",
+                    parent.display()
+                )
             })?;
         }
 
@@ -643,6 +640,55 @@ impl AuthProfilesStore {
             }
         }
     }
+}
+
+/// Keep write completion and replacement in one path for real files and tests.
+async fn write_profile_and_replace<W, F>(
+    file: std::io::Result<W>,
+    json: &[u8],
+    tmp_path: &Path,
+    path: &Path,
+    sync: impl FnOnce(W) -> F,
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    let file = file.with_context(|| {
+        format!(
+            "Failed to create temporary auth profile file at {}",
+            tmp_path.display()
+        )
+    })?;
+    // Only a successful exclusive open establishes cleanup ownership.
+    let write_result = async move {
+        let mut file = file;
+        let write_context = || {
+            format!(
+                "Failed to write temporary auth profile file at {}",
+                tmp_path.display()
+            )
+        };
+        file.write_all(json).await.with_context(write_context)?;
+        // Tokio may accept the last buffer before its backing write finishes.
+        // Join that write and propagate its error before publishing the file.
+        file.flush().await.with_context(write_context)?;
+        // Consuming the handle closes it before rename or error cleanup.
+        sync(file).await.with_context(|| {
+            format!(
+                "Failed to sync temporary auth profile file at {}",
+                tmp_path.display()
+            )
+        })?;
+        fs::rename(tmp_path, path)
+            .await
+            .with_context(|| format!("Failed to replace auth profile store at {}", path.display()))
+    }
+    .await;
+    if write_result.is_err() {
+        let _ = fs::remove_file(tmp_path).await;
+    }
+    write_result
 }
 
 struct AuthProfileLockGuard {
@@ -755,6 +801,708 @@ pub fn profile_id(model_provider: &str, profile_name: &str) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn read_oauth_access_only_absent_directory_stays_absent() {
+        let tmp = TempDir::new().unwrap();
+        let directory = tmp.path().join("absent");
+        let store = AuthProfilesStore::new(&directory, true);
+        assert!(
+            store
+                .read_oauth_access_only("openai-codex", None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!directory.exists());
+    }
+
+    #[tokio::test]
+    async fn read_oauth_access_only_refuses_missing_or_corrupt_keys_without_provisioning() {
+        for corrupt in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let store = AuthProfilesStore::new(tmp.path(), true);
+            let access = SecretStore::new(tmp.path(), true)
+                .encrypt("synthetic-access")
+                .unwrap();
+            let raw = serde_json::to_vec(&serde_json::json!({"profiles": {
+                "openai-codex:default": {
+                    "model_provider":"openai-codex", "profile_name":"default", "kind":"oauth",
+                    "access_token":access
+                }
+            }}))
+            .unwrap();
+            std::fs::write(store.path(), &raw).unwrap();
+            let key = tmp.path().join(".secret_key");
+            if corrupt {
+                std::fs::write(&key, "synthetic-corrupt-key").unwrap();
+            } else {
+                std::fs::remove_file(&key).unwrap();
+            }
+            let error = store
+                .read_oauth_access_only("openai-codex", None)
+                .await
+                .err()
+                .expect("selected key must fail");
+            assert_eq!(
+                format!("{error:#}"),
+                "failed to decode the selected access credential"
+            );
+            assert_eq!(std::fs::read(store.path()).unwrap(), raw);
+            if corrupt {
+                assert_eq!(
+                    std::fs::read_to_string(key).unwrap(),
+                    "synthetic-corrupt-key"
+                );
+            } else {
+                assert!(!key.exists());
+            }
+            assert_eq!(
+                std::fs::read_dir(tmp.path()).unwrap().count(),
+                if corrupt { 2 } else { 1 }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_oauth_access_only_preserves_selected_fields_and_ignores_other_secrets() {
+        for encoding in ["plain", "enc2", "enc"] {
+            let tmp = TempDir::new().unwrap();
+            let store = AuthProfilesStore::new(tmp.path(), true);
+            let access = match encoding {
+                "enc2" => SecretStore::new(tmp.path(), true)
+                    .encrypt("synthetic-access")
+                    .unwrap(),
+                "enc" => {
+                    let key = [0x35u8; 32];
+                    let key_hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+                    std::fs::write(tmp.path().join(".secret_key"), key_hex).unwrap();
+                    let bytes: String = b"synthetic-access"
+                        .iter()
+                        .enumerate()
+                        .map(|(index, byte)| format!("{:02x}", byte ^ key[index % key.len()]))
+                        .collect();
+                    format!("enc:{bytes}")
+                }
+                _ => "synthetic-access".into(),
+            };
+            let raw = serde_json::to_vec(&serde_json::json!({
+                "active_profiles": {"openai-codex":"openai-codex:selected"},
+                "profiles": {
+                    "openai-codex:selected": {
+                        "model_provider":"openai-codex", "profile_name":"selected", "kind":"oauth",
+                        "account_id":"synthetic-account", "access_token":access,
+                        "expires_at":"2030-01-01T00:00:00Z",
+                        "refresh_token":"enc2:invalid", "id_token":"enc:invalid", "token":"op://unselected"
+                    },
+                    "other:unselected": {
+                        "model_provider":"other", "profile_name":"unselected", "kind":"invalid",
+                        "access_token":"op://unselected", "refresh_token":"enc2:invalid"
+                    }
+                }
+            })).unwrap();
+            std::fs::write(store.path(), &raw).unwrap();
+            let key_before = std::fs::read(tmp.path().join(".secret_key")).ok();
+            let entries_before = std::fs::read_dir(tmp.path()).unwrap().count();
+            let loaded = store
+                .read_oauth_access_only("openai-codex", None)
+                .await
+                .unwrap()
+                .unwrap();
+            let OAuthAccessSnapshot::Access { account_id, tokens } = loaded else {
+                panic!("expected selected OAuth access");
+            };
+            assert_eq!(account_id.as_deref(), Some("synthetic-account"));
+            assert_eq!(tokens.access_token, "synthetic-access");
+            assert_eq!(
+                tokens.expires_at,
+                Some(parse_datetime("2030-01-01T00:00:00Z").unwrap())
+            );
+            assert!(tokens.refresh_token.is_none());
+            assert!(tokens.id_token.is_none());
+            for selected in ["missing", "other:unselected"] {
+                assert!(
+                    store
+                        .read_oauth_access_only("openai-codex", Some(selected))
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            assert_eq!(std::fs::read(store.path()).unwrap(), raw);
+            assert_eq!(
+                std::fs::read(tmp.path().join(".secret_key")).ok(),
+                key_before
+            );
+            assert_eq!(
+                std::fs::read_dir(tmp.path()).unwrap().count(),
+                entries_before
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_oauth_access_only_refuses_writable_directory_before_any_credential() {
+        use std::os::unix::fs::PermissionsExt;
+        for original in [0o775, 0o777, 0o1777] {
+            for access in ["synthetic-access", "op://must-not-resolve"] {
+                let tmp = TempDir::new().unwrap();
+                let store = AuthProfilesStore::new(tmp.path(), true);
+                let raw = serde_json::to_vec(&serde_json::json!({"profiles": {
+                    "openai-codex:default": {"model_provider":"openai-codex", "profile_name":"default", "kind":"oauth", "access_token":access}
+                }})).unwrap();
+                std::fs::write(store.path(), &raw).unwrap();
+                std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(original))
+                    .unwrap();
+                assert!(
+                    store
+                        .read_oauth_access_only("openai-codex", None)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    std::fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o7777,
+                    original
+                );
+                assert_eq!(std::fs::read(store.path()).unwrap(), raw);
+                assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    mod publication {
+        use super::*;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context as TaskContext, Poll};
+        use tokio::io::AsyncWrite;
+        use tokio::sync::oneshot;
+
+        // Gate final completion, not the caller's acceptance of the write buffer.
+        struct GatedFile {
+            file: fs::File,
+            entered: Option<oneshot::Sender<()>>,
+            release: oneshot::Receiver<()>,
+            released: bool,
+            fail_completion: bool,
+        }
+
+        impl AsyncWrite for GatedFile {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+                bytes: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.file).poll_write(cx, bytes)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if let Some(entered) = self.entered.take() {
+                    entered.send(()).unwrap();
+                }
+                if !self.released {
+                    match Pin::new(&mut self.release).poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(result) => {
+                            result.unwrap();
+                            self.released = true;
+                        }
+                    }
+                }
+                if self.fail_completion {
+                    return Poll::Ready(Err(std::io::Error::other(
+                        "synthetic profile completion failure",
+                    )));
+                }
+                Pin::new(&mut self.file).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.file).poll_shutdown(cx)
+            }
+        }
+
+        async fn assert_completion_before_publication(fail_completion: bool) {
+            let tmp = TempDir::new().unwrap();
+            let store = AuthProfilesStore::new(tmp.path(), false);
+            let previous = serde_json::to_vec(&PersistedAuthProfiles::default()).unwrap();
+            fs::write(store.path(), &previous).await.unwrap();
+            let tmp_path = tmp.path().join("synthetic-profile.tmp");
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .await
+                .unwrap();
+            let (entered, observed) = oneshot::channel();
+            let (release, receiver) = oneshot::channel();
+            let file = GatedFile {
+                file,
+                entered: Some(entered),
+                release: receiver,
+                released: false,
+                fail_completion,
+            };
+            let persisted = PersistedAuthProfiles {
+                updated_at: "2026-01-01T00:00:00Z".into(),
+                ..PersistedAuthProfiles::default()
+            };
+            let replacement = serde_json::to_vec(&persisted).unwrap();
+            let publication = write_profile_and_replace(
+                Ok(file),
+                &replacement,
+                &tmp_path,
+                store.path(),
+                |file| async move { file.file.sync_all().await },
+            );
+            tokio::pin!(publication);
+            tokio::select! {
+                result = &mut publication => {
+                    assert_eq!(fs::read(store.path()).await.unwrap(), previous);
+                    panic!("publication returned before final completion: {result:?}");
+                }
+                result = observed => result.expect("publisher must reach final completion"),
+            }
+            assert_eq!(fs::read(store.path()).await.unwrap(), previous);
+            assert!(tmp_path.exists());
+            release.send(()).unwrap();
+            let result = publication.await;
+            if fail_completion {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "Failed to write temporary auth profile file at {}",
+                        tmp_path.display(),
+                    )
+                );
+                assert!(
+                    error
+                        .chain()
+                        .any(|cause| cause.to_string() == "synthetic profile completion failure")
+                );
+                assert_eq!(fs::read(store.path()).await.unwrap(), previous);
+                assert!(
+                    !tmp_path.exists(),
+                    "the owned failed temporary file is removed"
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(fs::read(store.path()).await.unwrap(), replacement);
+                assert!(!tmp_path.exists());
+                assert_eq!(
+                    store.load().await.unwrap().updated_at,
+                    parse_datetime(&persisted.updated_at).unwrap()
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn profile_publication_waits_for_completed_write_before_rename() {
+            assert_completion_before_publication(false).await;
+        }
+
+        #[tokio::test]
+        async fn profile_publication_sync_failure_preserves_store_and_cleans_owned_temp() {
+            let tmp = TempDir::new().unwrap();
+            let store = AuthProfilesStore::new(tmp.path(), false);
+            let previous = serde_json::to_vec(&PersistedAuthProfiles::default()).unwrap();
+            fs::write(store.path(), &previous).await.unwrap();
+            let stage = tmp.path().join("synthetic-sync.tmp");
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&stage)
+                .await;
+            let error = write_profile_and_replace(
+                file,
+                b"replacement",
+                &stage,
+                store.path(),
+                |file| async move {
+                    file.sync_all().await?;
+                    Err(std::io::Error::other("synthetic sync failure"))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Failed to sync temporary auth profile file")
+            );
+            assert!(
+                error
+                    .chain()
+                    .any(|cause| cause.to_string() == "synthetic sync failure")
+            );
+            assert!(!stage.exists());
+            assert_eq!(fs::read(store.path()).await.unwrap(), previous);
+            store.load().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn profile_publication_rename_failure_preserves_store_and_primary_error() {
+            let tmp = TempDir::new().unwrap();
+            let store = AuthProfilesStore::new(tmp.path(), false);
+            let previous = serde_json::to_vec(&PersistedAuthProfiles::default()).unwrap();
+            fs::write(store.path(), &previous).await.unwrap();
+            let stage = tmp.path().join("synthetic-rename.tmp");
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&stage)
+                .await;
+            let staged_path = stage.clone();
+            let error = write_profile_and_replace(
+                file,
+                b"replacement",
+                &stage,
+                store.path(),
+                |file| async move {
+                    file.sync_all().await?;
+                    drop(file);
+                    fs::remove_file(staged_path).await
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Failed to replace auth profile store")
+            );
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert!(!stage.exists());
+            assert_eq!(fs::read(store.path()).await.unwrap(), previous);
+            store.load().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn profile_publication_write_failure_cleans_only_its_owned_temp() {
+            let tmp = TempDir::new().unwrap();
+            let store = AuthProfilesStore::new(tmp.path(), false);
+            let previous = serde_json::to_vec(&PersistedAuthProfiles::default()).unwrap();
+            fs::write(store.path(), &previous).await.unwrap();
+            let stage = tmp.path().join("synthetic-write.tmp");
+            let owned = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&stage)
+                .await
+                .unwrap();
+            drop(owned);
+            let read_only = fs::File::open(&stage).await;
+            let error = write_profile_and_replace(
+                read_only,
+                b"replacement",
+                &stage,
+                store.path(),
+                |file| async move { file.sync_all().await },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Failed to write temporary auth profile file")
+            );
+            assert!(error.downcast_ref::<std::io::Error>().is_some());
+            assert!(!stage.exists());
+            assert_eq!(fs::read(store.path()).await.unwrap(), previous);
+            store.load().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn profile_publication_exclusive_open_collision_keeps_foreign_temp() {
+            let tmp = TempDir::new().unwrap();
+            let store = AuthProfilesStore::new(tmp.path(), false);
+            let previous = serde_json::to_vec(&PersistedAuthProfiles::default()).unwrap();
+            fs::write(store.path(), &previous).await.unwrap();
+            let stage = tmp.path().join("foreign.tmp");
+            fs::write(&stage, b"sentinel").await.unwrap();
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&stage)
+                .await;
+            let error = write_profile_and_replace(
+                file,
+                b"replacement",
+                &stage,
+                store.path(),
+                |file| async move { file.sync_all().await },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Failed to create temporary auth profile file")
+            );
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(fs::read(&stage).await.unwrap(), b"sentinel");
+            assert_eq!(fs::read(store.path()).await.unwrap(), previous);
+            store.load().await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn profile_publication_preserves_committed_bytes_on_completion_error() {
+            assert_completion_before_publication(true).await;
+        }
+    }
+
+    #[cfg(unix)]
+    mod credential_directory {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn set_mode(path: &Path, mode: u32) {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        fn oauth_profile() -> AuthProfile {
+            AuthProfile::new_oauth(
+                "openai-codex",
+                "work",
+                TokenSet {
+                    access_token: "synthetic-access".into(),
+                    refresh_token: None,
+                    id_token: None,
+                    expires_at: None,
+                    token_type: Some("Bearer".into()),
+                    scope: None,
+                },
+            )
+        }
+
+        #[tokio::test]
+        async fn store_refuses_unsafe_parent_before_lock_key_or_profile_bytes() {
+            let tmp = TempDir::new().unwrap();
+            set_mode(tmp.path(), 0o1777);
+            let store = AuthProfilesStore::new(tmp.path(), true);
+            assert!(store.load().await.is_err());
+            assert!(store.list_profile_ids().await.is_err());
+            assert!(store.remove_profile("anthropic:work").await.is_err());
+            assert!(
+                store
+                    .set_active_profile("anthropic", "anthropic:work")
+                    .await
+                    .is_err()
+            );
+            assert!(store.clear_active_profile("anthropic").await.is_err());
+            assert!(
+                store
+                    .update_profile("anthropic:work", |_| {
+                        panic!(
+                            "an unsafe parent must be rejected before reading or updating a profile"
+                        )
+                    })
+                    .await
+                    .is_err()
+            );
+            assert!(
+                store
+                    .upsert_profile(
+                        AuthProfile::new_token("anthropic", "work", "synthetic-token".into()),
+                        false
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(store.upsert_profile(oauth_profile(), false).await.is_err());
+            assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+            assert_eq!(
+                std::fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o7777,
+                0o1777
+            );
+        }
+
+        #[tokio::test]
+        async fn store_refuses_unsafe_parent_before_migrating_existing_entries() {
+            let tmp = TempDir::new().unwrap();
+            let key = [0x42u8; 32];
+            let key_hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            let encrypted: String = b"synthetic-legacy"
+                .iter()
+                .enumerate()
+                .map(|(i, b)| format!("{:02x}", b ^ key[i % key.len()]))
+                .collect();
+            std::fs::write(tmp.path().join(".secret_key"), key_hex.as_bytes()).unwrap();
+            let raw = serde_json::to_vec(&serde_json::json!({
+                "profiles": {"anthropic:work": {
+                    "model_provider":"anthropic", "profile_name":"work",
+                    "kind":"token", "token":format!("enc:{encrypted}")
+                }}
+            }))
+            .unwrap();
+            let store = AuthProfilesStore::new(tmp.path(), true);
+            std::fs::write(store.path(), &raw).unwrap();
+            set_mode(tmp.path(), 0o1777);
+            let error = store.load().await.unwrap_err();
+            assert!(format!("{error:#}").contains("sticky"));
+            assert_eq!(std::fs::read(store.path()).unwrap(), raw);
+            assert_eq!(
+                std::fs::read(tmp.path().join(".secret_key")).unwrap(),
+                key_hex.as_bytes()
+            );
+            assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
+        }
+
+        #[tokio::test]
+        async fn store_migrates_legacy_entries_before_returning_and_reuses_key() {
+            let tmp = TempDir::new().unwrap();
+            set_mode(tmp.path(), 0o700);
+            let key = [0x42u8; 32];
+            let key_hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            let encrypted: String = b"synthetic-legacy"
+                .iter()
+                .enumerate()
+                .map(|(i, b)| format!("{:02x}", b ^ key[i % key.len()]))
+                .collect();
+            std::fs::write(tmp.path().join(".secret_key"), key_hex.as_bytes()).unwrap();
+            let store = AuthProfilesStore::new(tmp.path(), true);
+            let raw = serde_json::to_vec(&serde_json::json!({
+                "profiles": {"anthropic:work": {
+                    "model_provider":"anthropic", "profile_name":"work",
+                    "kind":"token", "token":format!("enc:{encrypted}")
+                }}
+            }))
+            .unwrap();
+            std::fs::write(store.path(), &raw).unwrap();
+            let migrated = store.load().await.unwrap();
+            assert_eq!(
+                migrated.profiles["anthropic:work"].token.as_deref(),
+                Some("synthetic-legacy")
+            );
+            let bytes = std::fs::read(store.path()).unwrap();
+            let persisted: PersistedAuthProfiles = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                persisted.profiles["anthropic:work"]
+                    .token
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("enc2:")
+            );
+            let reloaded = AuthProfilesStore::new(tmp.path(), true)
+                .load()
+                .await
+                .unwrap();
+            assert_eq!(
+                reloaded.profiles["anthropic:work"].token,
+                migrated.profiles["anthropic:work"].token
+            );
+            assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
+            assert_eq!(
+                std::fs::read(tmp.path().join(".secret_key")).unwrap(),
+                key_hex.as_bytes()
+            );
+            assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
+        }
+
+        #[tokio::test]
+        async fn store_refuses_unsafe_parent_before_missing_key_recovery() {
+            let tmp = TempDir::new().unwrap();
+            let raw = br#"{"profiles":{"anthropic:work":{"model_provider":"anthropic","profile_name":"work","kind":"token","token":"enc2:0000"}}}"#;
+            let store = AuthProfilesStore::new(tmp.path(), true);
+            std::fs::write(store.path(), raw).unwrap();
+            set_mode(tmp.path(), 0o1777);
+            let error = store.load().await.unwrap_err();
+            assert!(format!("{error:#}").contains("sticky"));
+            assert_eq!(std::fs::read(store.path()).unwrap(), raw);
+            assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+        }
+
+        #[tokio::test]
+        async fn store_tightens_writable_parent_and_round_trips_both_profile_kinds() {
+            let tmp = TempDir::new().unwrap();
+            set_mode(tmp.path(), 0o777);
+            let store = AuthProfilesStore::new(tmp.path(), true);
+            store
+                .upsert_profile(
+                    AuthProfile::new_token("anthropic", "work", "synthetic-token".into()),
+                    false,
+                )
+                .await
+                .unwrap();
+            let key = std::fs::read(tmp.path().join(".secret_key")).unwrap();
+            store.upsert_profile(oauth_profile(), true).await.unwrap();
+            let profiles = AuthProfilesStore::new(tmp.path(), true)
+                .load()
+                .await
+                .unwrap();
+            assert_eq!(
+                profiles.profiles["anthropic:work"].token.as_deref(),
+                Some("synthetic-token")
+            );
+            assert_eq!(
+                profiles.profiles["openai-codex:work"]
+                    .token_set
+                    .as_ref()
+                    .unwrap()
+                    .access_token,
+                "synthetic-access"
+            );
+            assert_eq!(std::fs::read(tmp.path().join(".secret_key")).unwrap(), key);
+            assert_eq!(
+                std::fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert_eq!(
+                std::fs::metadata(store.path())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            let entries = std::fs::read_dir(tmp.path()).unwrap().count();
+            assert_eq!(entries, 2, "only the committed store and key remain");
+        }
+
+        #[tokio::test]
+        async fn store_keeps_group_readable_parent_unchanged() {
+            for mode in [0o750, 0o755] {
+                let tmp = TempDir::new().unwrap();
+                set_mode(tmp.path(), mode);
+                let store = AuthProfilesStore::new(tmp.path(), true);
+                store
+                    .upsert_profile(
+                        AuthProfile::new_token("anthropic", "work", "synthetic-token".into()),
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    std::fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o777,
+                    mode
+                );
+                assert!(
+                    store
+                        .load()
+                        .await
+                        .unwrap()
+                        .profiles
+                        .contains_key("anthropic:work")
+                );
+            }
+        }
+    }
 
     #[test]
     fn profile_id_format() {
