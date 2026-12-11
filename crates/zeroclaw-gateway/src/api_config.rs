@@ -949,6 +949,36 @@ fn load_on_disk_for_drift(raw: &str) -> Option<Box<zeroclaw_config::schema::Conf
     }
 }
 
+/// The on-disk config the drift check compares with, from its loading task.
+/// A task that did not finish (a panic in the loader, a runtime shutting
+/// down) says nothing about the file, so it is not reported as malformed.
+/// The panic payload stays out of the message: it is shown to the dashboard.
+fn on_disk_for_drift(
+    loaded: Result<Option<Box<zeroclaw_config::schema::Config>>, tokio::task::JoinError>,
+) -> Result<Box<zeroclaw_config::schema::Config>, ConfigApiError> {
+    match loaded {
+        Ok(Some(config)) => Ok(config),
+        Ok(None) => Err(ConfigApiError::new(
+            ConfigApiCode::ConfigChangedExternally,
+            "cannot compare changes because the canonical config is malformed",
+        )),
+        Err(join_error) => {
+            let how = if join_error.is_panic() {
+                "panicked"
+            } else {
+                "was cancelled"
+            };
+            Err(ConfigApiError::new(
+                ConfigApiCode::ConfigChangedExternally,
+                format!(
+                    "cannot compare changes because loading the canonical config did not \
+                     finish (the loading task {how})"
+                ),
+            ))
+        }
+    }
+}
+
 pub async fn compute_drift(in_memory: &zeroclaw_config::schema::Config) -> Vec<DriftEntry> {
     try_compute_drift(in_memory).await.unwrap_or_default()
 }
@@ -971,16 +1001,8 @@ pub(crate) async fn try_compute_drift(
     // The loader's call chain is deep and its frames are large in an
     // unoptimized build, so it runs on a blocking thread's own stack instead
     // of on top of the request handler's.
-    let loaded = tokio::task::spawn_blocking(move || load_on_disk_for_drift(&raw))
-        .await
-        .ok()
-        .flatten();
-    let Some(mut on_disk) = loaded else {
-        return Err(ConfigApiError::new(
-            ConfigApiCode::ConfigChangedExternally,
-            "cannot compare changes because the canonical config is malformed",
-        ));
-    };
+    let loaded = tokio::task::spawn_blocking(move || load_on_disk_for_drift(&raw)).await;
+    let mut on_disk = on_disk_for_drift(loaded)?;
     on_disk.config_path = path.clone();
 
     let in_memory_props: std::collections::HashMap<String, zeroclaw_config::traits::PropFieldInfo> =
@@ -6252,7 +6274,40 @@ mod tests {
 
             let error = try_compute_drift(&cfg).await.expect_err(raw);
             assert_eq!(error.code, ConfigApiCode::ConfigChangedExternally, "{raw}");
+            assert!(error.message.contains("malformed"), "{}", error.message);
         }
+    }
+
+    /// The loading task can fail on its own: a panic in the loader, or a
+    /// runtime shutting down. That is not a malformed file and is not
+    /// reported as one.
+    #[tokio::test]
+    async fn drift_reports_a_failed_load_task_apart_from_a_malformed_file() {
+        let panicked =
+            tokio::task::spawn_blocking(|| -> Option<Box<zeroclaw_config::schema::Config>> {
+                panic!("drift test: the loading task panics")
+            })
+            .await;
+        let error = on_disk_for_drift(panicked).expect_err("a failed task has nothing to compare");
+        assert_eq!(error.code, ConfigApiCode::ConfigChangedExternally);
+        assert!(!error.message.contains("malformed"), "{}", error.message);
+        assert!(
+            error.message.contains("did not finish"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("the loading task panics"),
+            "the panic payload stays out of the response: {}",
+            error.message
+        );
+
+        let malformed = on_disk_for_drift(Ok(None)).expect_err("nothing to compare");
+        assert!(
+            malformed.message.contains("malformed"),
+            "{}",
+            malformed.message
+        );
     }
 
     /// The salvaging loader logs the parser's message, which quotes the
