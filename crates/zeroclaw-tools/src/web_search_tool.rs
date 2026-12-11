@@ -8252,6 +8252,8 @@ serply_api_key = "serply-from-disk"
 keenable_api_key = "keenable-from-disk"
 firecrawl_api_key = "firecrawl-from-disk"
 searxng_instance_url = "https://searx.example"
+autom_api_key = "autom-from-disk"
+autom_engine = "bing"
 "#;
 
     /// Run every resolver that re-reads `config_path`, with no boot-time
@@ -8284,17 +8286,76 @@ searxng_instance_url = "https://searx.example"
             ("keenable", optional(tool.resolve_keenable_api_key())),
             ("firecrawl", required(tool.resolve_firecrawl_api_key())),
             ("searxng", required(tool.resolve_searxng_instance_url())),
+            ("autom", required(tool.resolve_autom_engine_and_key())),
         ]
     }
 
     fn assert_every_web_search_value_read(config_path: PathBuf) {
         for (provider, read) in reread_every_web_search_value(config_path) {
-            let expected = if provider == "searxng" {
-                "https://searx.example".to_string()
-            } else {
-                format!("{provider}-from-disk")
+            let expected = match provider {
+                "searxng" => "https://searx.example".to_string(),
+                "autom" => "Autom/Bing:autom-from-disk".to_string(),
+                _ => format!("{provider}-from-disk"),
             };
             assert_eq!(read, Ok(Some(expected)), "{provider}");
+        }
+    }
+
+    /// A schema 1 file, which keeps channels under `[channels_config]`.
+    #[test]
+    fn web_search_rereads_a_schema_1_file_the_daemon_runs_from() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let raw = format!(
+            "schema_version = 1\n\n[channels_config.discord]\nenabled = true\n\
+             bot_token = \"tok\"\nguild_id = \"123\"\n{REREAD_WEB_SEARCH_SECTION}"
+        );
+        std::fs::write(&config_path, &raw).unwrap();
+        assert!(
+            toml::from_str::<zeroclaw_config::schema::Config>(&raw).is_err(),
+            "premise: a plain typed parse rejects this file"
+        );
+        let live = zeroclaw_config::migration::migrate_to_current(&raw).unwrap();
+        assert_eq!(
+            live.web_search.autom_api_key.as_deref(),
+            Some("autom-from-disk"),
+            "premise: the running daemon holds the keys"
+        );
+
+        assert_every_web_search_value_read(config_path);
+    }
+
+    /// `[secrets]` decides how a stored key is decrypted and `[proxy]` which
+    /// route a search may take. When the loader drops either, no resolver
+    /// reads its key from that file, even with `[web_search]` intact.
+    #[test]
+    fn web_search_rereads_report_a_broken_secrets_or_proxy_section() {
+        for broken in [
+            "[secrets]\nencrypt = \"typo\"\n",
+            "[proxy]\nenabled = \"typo\"\n",
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            let raw = format!(
+                "schema_version = {}\n\n{broken}{REREAD_WEB_SEARCH_SECTION}",
+                zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+            );
+            std::fs::write(&config_path, &raw).unwrap();
+            let live = zeroclaw_config::migration::migrate_to_current_salvaged(&raw);
+            assert_eq!(
+                live.config.web_search.brave_api_key.as_deref(),
+                Some("brave-from-disk"),
+                "premise: the section itself loads"
+            );
+
+            let path = config_path.display().to_string();
+            for (provider, read) in reread_every_web_search_value(config_path) {
+                let error = read.expect_err(provider);
+                assert!(
+                    error.contains(&path),
+                    "{provider}: a parse failure names the file, got {error}"
+                );
+            }
         }
     }
 

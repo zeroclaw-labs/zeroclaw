@@ -9,29 +9,44 @@
 //! that re-reads it goes through the loader:
 //!
 //! - A tool that saves what it read uses the strict
-//!   [`migrate_to_current`](zeroclaw_config::migration::migrate_to_current).
-//!   A full save writes the whole value back, so saving a salvaged load would
-//!   replace a broken section in the file with that section's defaults.
+//!   [`migrate_to_current`](zeroclaw_config::migration::migrate_to_current),
+//!   so it never acts on a load that skipped a broken section, and writes
+//!   only the paths it changed with `save_dirty`: a full save rewrites the
+//!   file from the typed value and drops every key the schema does not know.
 //! - A tool that only reads one top-level section uses
 //!   [`parse_for_section`]: a broken section elsewhere does not stop it, as it
-//!   does not stop the daemon, but a broken copy of the section it reads is
-//!   an error rather than a silent default.
+//!   does not stop the daemon, but a broken copy of the section it reads, or
+//!   of a section every read depends on, is an error rather than a silent
+//!   default.
 //!
-//! The scan test below keeps typed parses of `Config` out of the tools that
-//! re-read the file.
+//! The scan test below walks every source file of the crate and keeps typed
+//! parses of `Config` out of all of them.
 
 use zeroclaw_config::migration::{
     WHOLE_CONFIG_SENTINEL, migrate_to_current, migrate_to_current_salvaged,
 };
 use zeroclaw_config::schema::Config;
 
+/// Sections every read depends on besides the one it reads: `[secrets]`
+/// decides how a stored value is decrypted, `[proxy]` which route an
+/// outbound request may take. A load that dropped either serves its default
+/// in its place.
+const SECTIONS_EVERY_READ_NEEDS: [&str; 2] = ["secrets", "proxy"];
+
+/// Whether dropped config path `path` is top-level `section` or lies in it.
+fn is_in_section(path: &str, section: &str) -> bool {
+    path.strip_prefix(section)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
 /// Build the `Config` a tool reads top-level `section` from, out of the
 /// `contents` of `config.toml`.
 ///
 /// A file the strict loader accepts is returned as it loads. Otherwise the
 /// file is loaded the way the daemon loads it, skipping broken sections, and
-/// the result is used only if `section` survived. Secrets are returned as
-/// stored; decrypting them is the caller's job.
+/// the result is used only if `section`, `[secrets]` and `[proxy]` all
+/// survived. Secrets are returned as stored; decrypting them is the caller's
+/// job.
 pub(crate) fn parse_for_section(contents: &str, section: &str) -> anyhow::Result<Config> {
     let strict_error = match migrate_to_current(contents) {
         Ok(config) => return Ok(config),
@@ -46,14 +61,21 @@ pub(crate) fn parse_for_section(contents: &str, section: &str) -> anyhow::Result
     }
 
     let load = migrate_to_current_salvaged(contents);
-    let nested = format!("{section}.");
-    let section_lost = load
-        .dropped
-        .iter()
-        .chain(&load.dropped_security)
-        .any(|path| path == WHOLE_CONFIG_SENTINEL || path == section || path.starts_with(&nested));
-    if section_lost {
+    let mut dropped = load.dropped.iter().chain(&load.dropped_security);
+    if dropped
+        .clone()
+        .any(|path| path == WHOLE_CONFIG_SENTINEL || is_in_section(path, section))
+    {
         return Err(strict_error.context(format!("config section `{section}` does not load")));
+    }
+    if let Some(path) = dropped.find(|path| {
+        SECTIONS_EVERY_READ_NEEDS
+            .iter()
+            .any(|needed| is_in_section(path, needed))
+    }) {
+        return Err(strict_error.context(format!(
+            "config section `{path}` does not load, and reading `{section}` depends on it"
+        )));
     }
     Ok(load.config)
 }
@@ -134,6 +156,41 @@ brave_api_key = "brave-from-disk"
 
         // The same file still loads for a reader of another section.
         assert!(parse_for_section(&contents, "http_request").is_ok());
+    }
+
+    /// `[secrets]` decides how a stored key is decrypted and `[proxy]` which
+    /// route an outbound request may take, so a reader of any section depends
+    /// on both. A load that dropped either serves its default in its place;
+    /// the read is refused, naming the section that does not load.
+    #[test]
+    fn a_broken_secrets_or_proxy_section_is_an_error_for_every_reader() {
+        for (broken, dropped) in [
+            ("[secrets]\nencrypt = \"typo\"\n", "secrets"),
+            ("[proxy]\nenabled = \"typo\"\n", "proxy"),
+        ] {
+            let contents = format!(
+                "schema_version = {CURRENT}\n\n{broken}\n[web_search]\n\
+                 brave_api_key = \"brave-from-disk\"\n\n[http_request.secrets]\n\
+                 api_token = \"fixture\"\n"
+            );
+            let load = migrate_to_current_salvaged(&contents);
+            assert_eq!(load.dropped, vec![dropped.to_string()], "premise");
+            assert_eq!(
+                load.config.web_search.brave_api_key.as_deref(),
+                Some("brave-from-disk"),
+                "premise: the section read is intact"
+            );
+
+            for section in ["web_search", "http_request"] {
+                let error = parse_for_section(&contents, section).unwrap_err();
+                let message = format!("{error:#}");
+                assert!(
+                    message.contains(&format!("config section `{dropped}` does not load")),
+                    "{section}: {message}"
+                );
+                assert!(message.contains(&format!("`{section}`")), "{message}");
+            }
+        }
     }
 
     /// A version the chain refuses leaves the salvaging loader nothing but
@@ -270,31 +327,90 @@ brave_api_key = "brave-from-disk"
         found
     }
 
+    /// Source files under `src/` whose production code may parse TOML into a
+    /// typed value, each with why that value is not read from `config.toml`.
+    /// The scan covers every other file; an entry here must still have such a
+    /// parse, so a stale exception fails too.
+    const TYPED_PARSE_EXCEPTIONS: &[(&str, &str)] = &[];
+
+    /// Every `.rs` file under `dir`, as (path relative to `root` with `/`
+    /// separators, contents).
+    fn rust_sources(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut Vec<(String, String)>,
+    ) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap_or_else(|error| panic!("read {}: {error}", dir.display()))
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                rust_sources(root, &path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((relative, std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+    }
+
+    /// Any tool can be given the config path, so the scan walks every source
+    /// file of the crate rather than a list of known readers, which missed
+    /// one before.
     #[test]
-    fn config_rereading_tools_have_no_typed_config_parse() {
-        let sources = [
-            ("config_file.rs", include_str!("config_file.rs")),
-            ("proxy_config.rs", include_str!("proxy_config.rs")),
-            ("http_request.rs", include_str!("http_request.rs")),
-            ("web_search_tool.rs", include_str!("web_search_tool.rs")),
-            (
-                "web_search_tool/parallel.rs",
-                include_str!("web_search_tool/parallel.rs"),
-            ),
-            (
-                "model_routing_config.rs",
-                include_str!("model_routing_config.rs"),
-            ),
-        ];
-        for (file, source) in sources {
-            let found = typed_config_parses(&production_source(source));
+    fn no_tool_source_parses_config_toml_without_the_loader() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut sources = Vec::new();
+        rust_sources(&root, &root, &mut sources);
+        for reader in [
+            "config_file.rs",
+            "http_request.rs",
+            "model_routing_config.rs",
+            "proxy_config.rs",
+            "web_search_tool.rs",
+            "web_search_tool/autom.rs",
+        ] {
             assert!(
-                found.is_empty(),
-                "{file} parses config.toml without the loader (use \
-                 `config_file::parse_for_section`, or `migrate_to_current` \
-                 before a save): {found:#?}"
+                sources.iter().any(|(file, _)| file == reader),
+                "the walk reaches {reader}"
             );
         }
+
+        let mut violations = Vec::new();
+        for (file, source) in &sources {
+            let found = typed_config_parses(&production_source(source));
+            let exception = TYPED_PARSE_EXCEPTIONS
+                .iter()
+                .find(|(excepted, _)| excepted == file);
+            match exception {
+                Some((_, reason)) => assert!(
+                    !found.is_empty(),
+                    "{file} is excepted ({reason}) but has no typed parse left"
+                ),
+                None if !found.is_empty() => violations.push((file.clone(), found)),
+                None => {}
+            }
+        }
+        for (excepted, _) in TYPED_PARSE_EXCEPTIONS {
+            assert!(
+                sources.iter().any(|(file, _)| file == excepted),
+                "excepted file {excepted} does not exist"
+            );
+        }
+        assert!(
+            violations.is_empty(),
+            "typed parses of config.toml outside the loader (use \
+             `config_file::parse_for_section`, or `migrate_to_current` before a \
+             save, or add a named exception if the value is not config.toml): \
+             {violations:#?}"
+        );
     }
 
     #[test]
