@@ -8,7 +8,7 @@ calls in Rust.
 
 To switch an existing configuration to Rust, supply the TURN username and
 password to the daemon as `SIMPLEX_TURN_USERNAME` and
-`SIMPLEX_TURN_PASSWORD`, remove `bridge_command`, and restart ZeroClaw.
+`SIMPLEX_TURN_PASSWORD`, and restart ZeroClaw.
 Keep the same CLI endpoint and database so contact IDs and peer grants carry
 over. The media path uses `turn.simplex.im:443` over TLS and offers no direct
 ICE route. If you use only messages and voice notes, leave `calls_enabled`
@@ -27,41 +27,14 @@ voice notes, or build with `--features simplex-native-call` for calls. Add
 `embedded-web` if you also want the bundled dashboard. The Rust transport
 does not run Node, Chromium, ffmpeg, or ffprobe.
 
-The existing bridge remains available as a rollback option. Restore your
-previous `bridge_command` and restart ZeroClaw to switch back. To run it, install Node.js 20 or newer and ffmpeg
-and ffprobe with AAC support, then run:
+The Rust path is the only supported transport: there is no Node bridge to
+fall back to. The official SimpleX CLI remains an external dependency, so
+install it for your platform and point `SIMPLEX_CLI_PATH` at the binary. For
+calls, supply TURN credentials through the daemon environment.
 
-```sh
-cd contrib/simplex
-npm ci --ignore-scripts
-node setup.mjs
-npx playwright-core install chromium
-```
-
-The setup command verifies pinned upstream artifact digests and preserves the
-SimpleX license. It downloads a Linux x86-64 CLI binary on that platform; other
-platforms need their own compatible official CLI. SimpleX and its WebRTC assets
-remain separately installed external software, with their upstream licenses.
-
-Set `CHROMIUM_PATH` in the daemon's environment to the installed Chromium
-executable. `SIMPLEX_CALL_ASSETS` can select the directory containing `call.js`
-and `lz-string.min.js`; it defaults to `~/.local/share/zeroclaw-simplex`.
-
-The helper starts Chromium headlessly with `chromiumSandbox: true` and a fixed
-launch argument list. It never adds `--no-sandbox`, falls back to an unsandboxed
-browser, or reads an environment switch for either behavior. If Chromium cannot
-start with its sandbox, the call fails with `simplex_rtc_start_failed` instead
-of running upstream WebRTC code without that boundary. Configure the host to
-provide Chromium's sandbox before enabling calls.
-
-ZeroClaw starts the Node helper with a short bridge allowlist: `PATH`, `HOME`,
-temporary-directory and locale variables, plus the explicit `CHROMIUM_PATH` and
-`SIMPLEX_CALL_ASSETS` settings described above. The RTC module then gives the
-Chromium child its own, smaller runtime allowlist for `PATH`, `HOME`, temporary
-directories, locale, and the platform paths needed to start the executable.
-Provider keys, `ZEROCLAW_*` overrides, `CHROMIUM_FLAGS`, and loader variables
-are not inherited. The asset path and Chromium executable path are consumed by
-the Node helper and are not passed to the browser environment.
+Calls run entirely in-process. Encrypted audio, RTP, and the WebRTC peer
+connection are handled by the Rust `simplex-native-call` feature, so there is no
+browser subprocess and no separate asset directory to install.
 
 Create a private directory for the SimpleX databases and run the CLI with a
 loopback WebSocket API (for example, port 5225). Use a service with `UMask=0077`
@@ -326,54 +299,30 @@ cargo test -p zeroclaw-channels --features channel-simplex --lib \
 
 This requires access to the public SimpleX relays.
 
-The opt-in native call fixture runs the real daemon against the pinned SimpleX
-browser client over public TURN/TLS. It uses simulated CLI signaling and local
-test providers. It checks batch and streaming transcription, audible responses,
-interruption receipts, hangup, and redial. With the test dependencies installed
-in `contrib/simplex`, supply the TURN environment above and run:
+The adapter tests run in Rust and need no Node, Chromium, ffmpeg, or ffprobe:
 
 ```sh
-SIMPLEX_NATIVE_DAEMON_TEST=1 ZEROCLAW_TEST_BINARY=/path/to/zeroclaw \
-  node --test native-daemon.test.mjs
+cargo test -p zeroclaw-channels --no-default-features \
+  --features simplex-native-call,channel-telegram --lib
+cargo test -p zeroclaw-channels --no-default-features \
+  --features simplex-native-call,channel-telegram --test live_voice_session
 ```
 
-Chromium runs only as the caller in this fixture.
-
-Run the Node tests from `contrib/simplex`. `ffmpeg` and `ffprobe` are required
-for the voice-note tests:
-
-```sh
-npm ci --ignore-scripts
-npm test
-```
-
-The default run includes checks that the Chromium launch always enables its
-sandbox, gives the browser only the environment allowlist, closes a browser
-after setup failure, and returns the stable startup error without retrying the
-launch. The encrypted-call integration tests are opt-in because they use public
-TURN relays:
-
-```sh
-export CHROMIUM_PATH=/usr/bin/chromium
-export SIMPLEX_CALL_ASSETS="$HOME/.local/share/zeroclaw-simplex"
-SIMPLEX_RTC_TEST=1 node --test rtc.test.mjs
-```
-
-That run checks encrypted audio in both directions and rejects mismatched
-encryption keys. `SIMPLEX_CLI_TEST=1 npm test` additionally creates two
-temporary CLI profiles and verifies live message creation, edits, finalization,
-parsed formatting, and encrypted voice-note transfers in both directions
-through public relays; `SIMPLEX_CLI_PATH` selects the CLI binary.
-`SIMPLEX_DAEMON_TEST=1 node --test live-daemon.test.mjs` drives an isolated real
-daemon and helper with mock model and SimpleX WebSocket endpoints. Build the
-native binary first; `ZEROCLAW_TEST_BINARY` can select its path. This checks
-status, streaming edits, tool narration, finalization, and conversation
-continuity without contacting existing users or model services. Rust adapter
-tests exercise peer denial, live policy changes, routing, and speech before
-finalization. `SIMPLEX_RELAY_TEST=1 npm test` additionally exercises the real
-helper through public TURN relays with simulated CLI signaling, including
-speech detection and interruption. It does not contact phone users or invoke
-model providers.
+The default run exercises peer admission, live policy changes, routing,
+encrypted audio handling, and speech before finalization. The encrypted-call
+integration tests are opt-in because they use public TURN relays; supply the
+TURN environment above and build the native binary first, with
+`ZEROCLAW_TEST_BINARY` selecting its path. That run checks encrypted audio in
+both directions and rejects mismatched encryption keys. `SIMPLEX_CLI_TEST=1`
+additionally creates two temporary CLI profiles and verifies live message
+creation, edits, finalization, parsed formatting, and encrypted voice-note
+transfers in both directions through public relays; `SIMPLEX_CLI_PATH` selects
+the CLI binary. `SIMPLEX_DAEMON_TEST=1` drives an isolated real daemon with mock
+model and SimpleX WebSocket endpoints, checking status, streaming edits, tool
+narration, finalization, and conversation continuity without contacting existing
+users or model services. `SIMPLEX_RELAY_TEST=1` exercises the real media path
+through public TURN relays with simulated CLI signaling, including speech
+detection and interruption.
 
 For an end-to-end check, send text and a voice note from Android. Confirm
 transcription and text-plus-voice delivery with `output_modality = "voice"`.

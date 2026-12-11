@@ -133,8 +133,6 @@ async fn concat_parts_with_command(
 pub(crate) enum SpeechContainer {
     #[cfg(any(feature = "channel-telegram", test))]
     Opus,
-    #[cfg(feature = "channel-simplex")]
-    M4a,
 }
 
 pub(crate) async fn concat_parts_with_format(
@@ -209,18 +207,6 @@ async fn stage_and_concat(
         #[cfg(any(feature = "channel-telegram", test))]
         SpeechContainer::Opus => &[
             "-f", "ogg", "-acodec", "libopus", "-b:a", "32k", "-vbr", "on", "pipe:1",
-        ],
-        #[cfg(feature = "channel-simplex")]
-        SpeechContainer::M4a => &[
-            "-c:a",
-            "aac",
-            "-b:a",
-            "64k",
-            "-movflags",
-            "frag_keyframe+empty_moov",
-            "-f",
-            "mp4",
-            "pipe:1",
         ],
     };
     let child = command
