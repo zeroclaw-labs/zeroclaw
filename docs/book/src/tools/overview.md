@@ -143,7 +143,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, or Autom |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, Autom, or Sofya |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -227,6 +227,26 @@ restart; a `ZEROCLAW_web_search__autom_engine` or
 engine. Selecting this provider sends search queries to a third-party
 service. It does not change the default provider and is not used as an
 automatic fallback.
+
+### Sofya provider
+
+Sofya is an explicit, opt-in backend for `web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "sofya"
+sofya_api_key = "..."
+```
+
+Create a key at <https://sofya.co/dashboard>; the API is documented at
+<https://sofya.co/docs>. Search queries and the configured result limit are sent
+to `https://sofya.co/v1/search`. ZeroClaw sends the key only as a Bearer
+authorization header, and the request asks for snippets only, so each result is
+a title, URL, and short description like the other providers. Sofya uses the
+query to answer the request and does not keep it afterwards, except in request
+logs kept up to 30 days ([privacy policy](https://sofya.co/privacy)). Selecting
+this provider sends search queries to a third-party service. It does not change
+the default provider and is not used as an automatic fallback.
 
 Additional first-party built-ins, included in full but not in minimal:
 
