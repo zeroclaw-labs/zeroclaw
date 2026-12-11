@@ -23,34 +23,22 @@ pub type PinAliases = HashMap<String, u32>;
 /// - Markdown table `| alias | pin |`
 pub fn parse_pin_aliases(content: &str) -> PinAliases {
     let mut aliases = PinAliases::new();
-    let content_lower = content.to_lowercase();
 
-    // Find ## Pin Aliases section
     let section_markers = ["## pin aliases", "## pin alias", "## pins"];
-    let mut in_section = false;
-    let mut section_start = 0;
-
-    for marker in section_markers {
-        if let Some(pos) = content_lower.find(marker) {
-            in_section = true;
-            section_start = pos + marker.len();
-            break;
-        }
-    }
-
-    if !in_section {
+    let Some(section) = section_markers.into_iter().find_map(|marker| {
+        let mut lines = content.lines();
+        lines
+            .any(|line| {
+                let line = line.trim();
+                line.starts_with("## ") && line.to_lowercase() == marker
+            })
+            .then_some(lines)
+    }) else {
         return aliases;
-    }
-
-    let rest = &content[section_start..];
-    let section_end = rest
-        .find("\n## ")
-        .map(|i| section_start + i)
-        .unwrap_or(content.len());
-    let section = &content[section_start..section_end];
+    };
 
     // Parse "alias: pin" or "alias = pin" lines
-    for line in section.lines() {
+    for line in section.take_while(|line| !line.trim_start().starts_with("## ")) {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -120,6 +108,7 @@ impl HardwareRag {
     /// Load datasheets from a directory. Expects .md and .txt files.
     /// Filename (without extension) is used as board tag.
     /// Supports `## Pin Aliases` section for explicit alias→pin mapping.
+    /// For duplicate aliases on the same board, the last file in sorted path order wins.
     pub fn load(workspace_dir: &Path, datasheet_dir: &str) -> anyhow::Result<Self> {
         let base = workspace_dir.join(datasheet_dir);
         if !base.exists() || !base.is_dir() {
@@ -131,6 +120,7 @@ impl HardwareRag {
 
         let mut paths: Vec<std::path::PathBuf> = Vec::new();
         collect_md_txt_paths(&base, &mut paths);
+        paths.sort();
 
         let mut chunks = Vec::new();
         let mut pin_aliases: HashMap<String, PinAliases> = HashMap::new();
@@ -155,7 +145,7 @@ impl HardwareRag {
             if let Some(ref b) = board
                 && !aliases.is_empty()
             {
-                pin_aliases.insert(b.clone(), aliases);
+                pin_aliases.entry(b.clone()).or_default().extend(aliases);
             }
 
             for chunk in chunker::chunk_markdown(&content, max_tokens) {
@@ -275,19 +265,25 @@ mod tests {
 
     #[test]
     pub fn parse_pin_aliases_key_value() {
-        let md = r#"## Pin Aliases
+        let md = r#"## Pins
+fallback: 1
+## Pin Aliases
 red_led: 13
 builtin_led: 13
-user_led: 5"#;
+### User LEDs
+user_led = 5
+## GPIO
+gpio: 6"#;
         let a = parse_pin_aliases(md);
         assert_eq!(a.get("red_led"), Some(&13));
         assert_eq!(a.get("builtin_led"), Some(&13));
         assert_eq!(a.get("user_led"), Some(&5));
+        assert_eq!(a.len(), 3);
     }
 
     #[test]
     pub fn parse_pin_aliases_table() {
-        let md = r#"## Pin Aliases
+        let md = r#"  ## PIN ALIASES
 | alias | pin |
 |-------|-----|
 | red_led | 13 |
@@ -301,6 +297,22 @@ user_led: 5"#;
     pub fn parse_pin_aliases_empty() {
         let a = parse_pin_aliases("No aliases here");
         assert!(a.is_empty());
+    }
+
+    #[test]
+    fn parse_pin_aliases_after_unicode() {
+        for prefix in ["K", "İ", "ẞ"] {
+            let md = format!("{}\n## Pin Aliases\nred_led: 13", prefix.repeat(20));
+            assert_eq!(parse_pin_aliases(&md).get("red_led"), Some(&13), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn parse_pin_aliases_requires_exact_heading() {
+        for line in ["See ## pins for details.", "## Pin Aliases Notes"] {
+            let md = format!("{line}\nred_led: 13");
+            assert!(parse_pin_aliases(&md).is_empty(), "{line}");
+        }
     }
 
     #[test]
@@ -340,6 +352,29 @@ Pin 13: LED
         assert!(!chunks.is_empty());
         let ctx = rag.pin_alias_context("red led", &boards);
         assert!(ctx.contains("13"));
+    }
+
+    #[test]
+    fn hardware_rag_merges_board_pin_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("datasheets");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("test-board.txt"),
+            "## Pins\nbuiltin_led: 2\nshared_led: 5",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("test-board.md"),
+            "## Pin Alias\nred_led: 13\nshared_led: 3",
+        )
+        .unwrap();
+
+        let rag = HardwareRag::load(tmp.path(), "datasheets").unwrap();
+        let aliases = rag.pin_aliases_for_board("test-board").unwrap();
+        assert_eq!(aliases.get("red_led"), Some(&13));
+        assert_eq!(aliases.get("builtin_led"), Some(&2));
+        assert_eq!(aliases.get("shared_led"), Some(&5));
     }
 
     #[test]
