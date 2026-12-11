@@ -16,12 +16,14 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  packages: write
-  # OIDC (`id-token: write`) is granted at the job level only — see
-  # `publish` and `docker` — so non-signing jobs cannot mint OIDC tokens.
-  # Workflow-level grants would also propagate to validate/build/redeploy/
-  # package-sync, which never need keyless signing.
+  contents: read
+  # Every write is granted at the job level only: `publish` (contents,
+  # id-token, attestations), `deploy-docs` (actions), `docker-matrix`
+  # (packages, id-token, security-events) and `docker` (packages, id-token).
+  # Jobs that compile or install third-party code (npm packages, crate build
+  # scripts, proc macros) therefore hold a read-only token: a compromised
+  # dependency running there cannot use it to push, retag, or replace release
+  # assets.
 
 env:
   CARGO_TERM_COLOR: always
@@ -85,6 +87,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # stable
         with:
           toolchain: 1.98.0
@@ -100,7 +104,8 @@ jobs:
         # 2. runs `npx openapi-typescript` to produce
         #    `web/src/lib/api-generated.ts` (gitignored — never
         #    committed since #4f60f4405),
-        # 3. runs `npm ci` + `npm run build` (tsc + vite).
+        # 3. runs `npm ci --ignore-scripts` (when node_modules is
+        #    missing or stale) + `npm run build` (tsc + vite).
         # Plain `cd web && npm run build` skips step 1+2 and tsc
         # fails on the missing import.
         run: cargo web build
@@ -272,6 +277,8 @@ jobs:
     continue-on-error: ${{ matrix.experimental || false }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # stable
         with:
           toolchain: 1.98.0
@@ -367,6 +374,8 @@ jobs:
       MACOS_DMG_PATH: desktop-assets/ZeroClaw.dmg
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       # Validate before either architecture compiles. Absent credential groups
       # retain optional signing/notarization; partial or rejected groups fail.
@@ -600,6 +609,8 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - name: Install Linux desktop toolchain
         run: |
@@ -668,6 +679,8 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # stable
         with:
@@ -1211,7 +1224,7 @@ jobs:
         env:
           PAT: ${{ secrets.WEBSITE_REPO_PAT }}
         run: |
-          curl -fsSL -X POST \
+          curl -fsSL --retry 3 --retry-max-time 60 -X POST \
             -H "Authorization: token $PAT" \
             -H "Accept: application/vnd.github+json" \
             https://api.github.com/repos/zeroclaw-labs/zeroclaw-website/dispatches \

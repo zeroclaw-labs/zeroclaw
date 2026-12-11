@@ -234,6 +234,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn glob_search_preserves_unicode_paths_and_escaped_literal_brackets() {
+        let dir = TempDir::new().unwrap();
+        let nested = dir.path().join("资料 space");
+        std::fs::create_dir_all(nested.join("directory.txt")).unwrap();
+        for name in ["[draft]🦀.txt", "中.txt", "excluded.md"] {
+            std::fs::write(nested.join(name), "fixture").unwrap();
+        }
+        let tool = GlobSearchTool::new(test_security(dir.path().to_path_buf()));
+        let bracket_path = PathBuf::from("资料 space").join("[draft]🦀.txt");
+        let other_path = PathBuf::from("资料 space").join("中.txt");
+
+        let result = tool
+            .execute(json!({"pattern": "资料 space/*.txt"}))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(
+            result.output.as_str(),
+            format!(
+                "{}\n{}\n\nTotal: 2 files",
+                bracket_path.display(),
+                other_path.display()
+            )
+        );
+
+        let literal = tool
+            .execute(json!({"pattern": "资料 space/[[]draft[]]🦀.txt"}))
+            .await
+            .unwrap();
+        assert!(literal.success, "{:?}", literal.error);
+        assert_eq!(
+            literal.output.as_str(),
+            format!("{}\n\nTotal: 1 files", bracket_path.display())
+        );
+    }
+
+    #[tokio::test]
     async fn glob_search_multiple_files() {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("a.txt"), "").unwrap();
@@ -431,7 +468,11 @@ mod tests {
         });
         let tool = GlobSearchTool::new(security);
 
-        let pattern = format!("{}/docs/*.md", project_canon.display());
+        let pattern = project_canon
+            .join("docs")
+            .join("*.md")
+            .display()
+            .to_string();
         let result = tool.execute(json!({ "pattern": pattern })).await.unwrap();
 
         assert!(result.success, "{:?}", result.error);
@@ -459,7 +500,7 @@ mod tests {
         });
         let tool = GlobSearchTool::new(security);
 
-        let pattern = format!("{}/*.md", shared_canon.display());
+        let pattern = shared_canon.join("*.md").display().to_string();
         let result = tool.execute(json!({ "pattern": pattern })).await.unwrap();
 
         assert!(result.success, "{:?}", result.error);
@@ -488,13 +529,66 @@ mod tests {
         });
         let tool = GlobSearchTool::new(security);
 
-        let pattern = format!("{}/*", drop_canon.display());
+        let pattern = drop_canon.join("*").display().to_string();
         let result = tool.execute(json!({ "pattern": pattern })).await.unwrap();
 
         assert!(
             !result.output.contains("secret.txt"),
             "write-only root must not be listed; got: {}",
             result.output
+        );
+    }
+
+    // A workspace-relative pattern that reaches a read-write root through a
+    // workspace symlink must list the file with its absolute path, not drop it.
+    // With `workspace_only` set, the root is what makes the file readable, and
+    // the same symlink without the root must list nothing. Unix-only because
+    // it uses `std::os::unix::fs::symlink`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn glob_search_lists_files_through_workspace_symlink_into_allowed_root() {
+        let workspace = TempDir::new().unwrap();
+        let allowed = TempDir::new().unwrap();
+        std::fs::write(allowed.path().join("allowed.txt"), "content").unwrap();
+        let allowed_canon = std::fs::canonicalize(allowed.path()).unwrap();
+
+        std::os::unix::fs::symlink(&allowed_canon, workspace.path().join("link")).unwrap();
+
+        let policy_with = |allowed_roots: Vec<std::path::PathBuf>| {
+            Arc::new(SecurityPolicy {
+                autonomy: AutonomyLevel::Supervised,
+                workspace_dir: workspace.path().to_path_buf(),
+                allowed_roots,
+                workspace_only: true,
+                ..SecurityPolicy::default()
+            })
+        };
+
+        let tool = GlobSearchTool::new(policy_with(vec![allowed_canon.clone()]));
+        let result = tool
+            .execute(json!({ "pattern": "link/*.txt" }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        let expected = allowed_canon.join("allowed.txt");
+        assert_eq!(
+            result.output.as_str(),
+            format!("{}\n\nTotal: 1 files", expected.display()),
+            "match behind a workspace symlink into an allowed root must be listed once, with its absolute path"
+        );
+
+        let tool = GlobSearchTool::new(policy_with(Vec::new()));
+        let result = tool
+            .execute(json!({ "pattern": "link/*.txt" }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(
+            result.output.as_str(),
+            "No files matching pattern 'link/*.txt' found in workspace.",
+            "without the allowed root the symlink target must be filtered out by policy"
         );
     }
 

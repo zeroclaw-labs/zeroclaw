@@ -21,6 +21,8 @@ section.
 
 ## Minimal and full tools
 
+To decide between full, minimal and shell-only setups, and what each costs per model call, see [Choosing a tool set](choosing-a-tool-set.md).
+
 Configurations use **full** unless they select minimal: every built-in carried
 by this binary and allowed by its existing configuration, prerequisites and
 permission rules. Setup and config generation write `optional = ["*"]`. A file
@@ -141,13 +143,24 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, or Keenable (no key required; optional key lifts rate limits) |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, or Autom |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
 | `memory_store` | Store a fact, preference, or note in long-term memory |
 | `ask_user` | Send a question to the active channel and wait for a reply. Supports optional `choices` for structured responses (inline keyboard on Telegram, numbered list on CLI). On ACP, `choices` are required: free-form ask awaits the ACP elicitation RFD. Parameters: `question` (required), `choices` (optional list), `timeout_secs` (default 600). |
 | `escalate_to_human` | Send a structured escalation message with urgency routing. `high` / `critical` urgency additionally notifies any channels listed in `[escalation] alert_channels`. Parameters: `summary` (required), `context` (optional), `urgency` (`low`/`medium`/`high`/`critical`, default `medium`), `wait_for_response` (bool, default false), `timeout_secs` (default 600). On ACP, `wait_for_response: true` fails immediately if the channel cannot receive free-form replies (awaits ACP elicitation RFD). |
+
+### Parallel provider
+
+To use [Parallel Unified MCP](https://docs.parallel.ai/integrations/mcp) for
+`web_search_tool`, set `search_provider = "parallel"` under `[web_search]`
+in `config.toml`. ZeroClaw sends queries to Parallel's keyless MCP endpoint,
+where they may be retained and used to train Parallel's models under its
+[Customer Terms](https://parallel.ai/customer-terms) and
+[Privacy Policy](https://parallel.ai/privacy-policy). Searches return source
+links and excerpts. Anonymous access is rate limited and requires no API key or
+MCP bundle. The built-in tool calls only `web_search`.
 
 ### AnySearch provider
 
@@ -166,6 +179,54 @@ ZeroClaw sends it only as a Bearer authorization header; without a key, no
 `Authorization` header is sent. Selecting this provider therefore sends search
 queries to a third-party service even in anonymous mode. It does not change the
 default provider and is not used as an automatic fallback.
+
+### Firecrawl provider
+
+Firecrawl is an explicit, opt-in backend for `web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "firecrawl"
+firecrawl_api_key = "..."
+```
+
+Search queries, the configured result limit and a fixed `origin` identifier
+(`zeroclaw`) are sent to `https://api.firecrawl.dev/v2/search`. ZeroClaw sends
+the key only as a Bearer authorization header, and the request asks for web
+results only, so each result is a title, URL, and short description like the
+other providers. Use `web_fetch` to read a full page; its optional Firecrawl
+fallback is configured separately under `[web_fetch.firecrawl]` and uses its own
+key. Selecting this provider
+sends search queries to a third-party service. It does not change the default
+provider and is not used as an automatic fallback.
+
+### Autom provider
+
+[Autom](https://autom.dev) is an explicit, opt-in backend for `web_search_tool`
+that returns search engine results as structured JSON, with one key for several
+engines:
+
+```toml
+[web_search]
+search_provider = "autom"
+autom_api_key = "..."
+# Optional: google (default), google_news, bing, brave, duckduckgo, or yahoo.
+autom_engine = "google"
+```
+
+Search queries are sent to the engine's endpoint under `https://api.autom.dev/v1/`
+(for example `/v1/google/search` or `/v1/bing/search`). ZeroClaw sends the key
+only in the `x-api-key` header, and the request carries only the query: no
+paging or locale parameters. Each result is the title, link, and snippet of an
+organic result, plus the publication date when the engine reports one (Google
+News). `autom_engine` and `autom_api_key` are read from `config.toml` on each
+search, so an accepted config edit takes effect on the next search without a
+restart; a `ZEROCLAW_web_search__autom_engine` or
+`ZEROCLAW_web_search__autom_api_key` override wins over the file. An unknown
+`autom_engine` value fails the search instead of falling back to another
+engine. Selecting this provider sends search queries to a third-party
+service. It does not change the default provider and is not used as an
+automatic fallback.
 
 Additional first-party built-ins, included in full but not in minimal:
 
@@ -221,7 +282,7 @@ Register via the runtime's tool factory. See [Developing → Plugin protocol](..
 
 Tool descriptions are [Mozilla Fluent](https://projectfluent.org/) strings: one per tool, localised per locale. This keeps tool descriptions terse in the model's context window while allowing UI localisation.
 
-Source of truth: `crates/zeroclaw-runtime/locales/en/tools.ftl`. Translations are generated and maintained via `cargo fluent fill --locale <code>` (see [Maintainers → Docs & Translations](../maintainers/docs-and-translations.md)).
+Source of truth: `crates/zeroclaw-i18n/locales/en/tools.ftl`. Translations are generated and maintained via `cargo fluent fill --locale <code>` (see [Maintainers → Docs & Translations](../maintainers/docs-and-translations.md)).
 
 ## Risk and approval
 

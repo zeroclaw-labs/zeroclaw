@@ -2340,13 +2340,13 @@ fn storage_has_ref(config: &Config, reference: &str) -> bool {
         .any(|configured| configured == reference)
 }
 
-pub async fn model_catalog(
-    model_provider: &str,
-) -> (
+type ModelCatalog = (
     Vec<String>,
     Option<std::collections::HashMap<String, zeroclaw_api::model_provider::ModelPricing>>,
     bool,
-) {
+);
+
+pub async fn model_catalog(model_provider: &str) -> ModelCatalog {
     model_catalog_with_config(None, model_provider).await
 }
 
@@ -2357,11 +2357,38 @@ pub async fn model_catalog(
 pub async fn model_catalog_for_fields(
     type_key: &str,
     fields: &std::collections::HashMap<String, String>,
-) -> (
-    Vec<String>,
-    Option<std::collections::HashMap<String, zeroclaw_api::model_provider::ModelPricing>>,
-    bool,
-) {
+) -> ModelCatalog {
+    model_catalog_for_fields_result(type_key, fields)
+        .await
+        .unwrap_or_default()
+}
+
+/// Discover models at an unsaved HTTP endpoint without loading credentials
+/// or headers from a configured profile.
+pub async fn model_catalog_for_draft_uri(
+    type_key: &str,
+    uri: &str,
+) -> anyhow::Result<ModelCatalog> {
+    let Some(uri) = reqwest::Url::parse(uri.trim()).ok().filter(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    }) else {
+        anyhow::bail!(
+            "Model catalog URI must be an absolute HTTP(S) URL without credentials, a query, or a fragment"
+        );
+    };
+    let fields = std::collections::HashMap::from([("uri".to_string(), uri.to_string())]);
+    model_catalog_for_fields_result(type_key, &fields).await
+}
+
+async fn model_catalog_for_fields_result(
+    type_key: &str,
+    fields: &std::collections::HashMap<String, String>,
+) -> anyhow::Result<ModelCatalog> {
     const PROBE_ALIAS: &str = "quickstart";
     let entered = |key: &str| {
         fields
@@ -2372,18 +2399,18 @@ pub async fn model_catalog_for_fields(
     };
     let (uri, api_key) = (entered("uri"), entered("api_key"));
     if uri.is_none() && api_key.is_none() {
-        return model_catalog(type_key).await;
+        return model_catalog_with_config_result(None, type_key).await;
     }
     let Some((provider_type, _)) = resolve_model_provider_type(type_key) else {
-        return model_catalog(type_key).await;
+        return model_catalog_with_config_result(None, type_key).await;
     };
     let mut probe = Config::default();
     let Some(entry) = probe.providers.models.ensure(provider_type, PROBE_ALIAS) else {
-        return model_catalog(type_key).await;
+        return model_catalog_with_config_result(None, type_key).await;
     };
     entry.uri = uri;
     entry.api_key = api_key;
-    model_catalog_with_config(Some(&probe), &format!("{provider_type}.{PROBE_ALIAS}")).await
+    model_catalog_with_config_result(Some(&probe), &format!("{provider_type}.{PROBE_ALIAS}")).await
 }
 
 /// Backward-compatible catalog projection for callers that intentionally treat
@@ -2392,11 +2419,7 @@ pub async fn model_catalog_for_fields(
 pub async fn model_catalog_with_config(
     config: Option<&Config>,
     model_provider: &str,
-) -> (
-    Vec<String>,
-    Option<std::collections::HashMap<String, zeroclaw_api::model_provider::ModelPricing>>,
-    bool,
-) {
+) -> ModelCatalog {
     model_catalog_with_config_result(config, model_provider)
         .await
         .unwrap_or_default()
@@ -2405,16 +2428,8 @@ pub async fn model_catalog_with_config(
 pub async fn model_catalog_with_config_result(
     config: Option<&Config>,
     model_provider: &str,
-) -> anyhow::Result<(
-    Vec<String>,
-    Option<std::collections::HashMap<String, zeroclaw_api::model_provider::ModelPricing>>,
-    bool,
-)> {
+) -> anyhow::Result<ModelCatalog> {
     zeroclaw_providers::catalog::model_catalog_with_config_result(config, model_provider).await
-}
-
-pub(crate) fn model_listing_is_unsupported(error: &anyhow::Error) -> bool {
-    zeroclaw_providers::catalog::model_listing_is_unsupported(error)
 }
 
 /// `true` for model_provider families that need no remote credential.
@@ -2504,8 +2519,8 @@ mod tests {
         let cli_shim = snapshot
             .model_provider_types
             .iter()
-            .find(|provider| provider.kind == "gemini_cli")
-            .expect("Gemini CLI should be present in the canonical provider registry");
+            .find(|provider| provider.kind == "grok_cli")
+            .expect("Grok Build CLI should be present in the canonical provider registry");
         assert!(cli_shim.local);
         assert_eq!(
             cli_shim.default_runtime_profile.as_deref(),
@@ -3115,7 +3130,7 @@ mod tests {
 
     #[test]
     fn non_webhook_channel_quickstart_fields_exclude_webhook_requirements() {
-        for channel_type in ["irc", "lark"] {
+        for channel_type in ["email", "lark"] {
             let rows = super::field_shape(super::FieldSection::Channel, channel_type);
             assert!(
                 rows.iter()
@@ -3907,6 +3922,7 @@ mod tests {
 
     #[test]
     fn model_listing_unsupported_classification_preserves_typed_error_chain() {
+        use zeroclaw_providers::catalog::model_listing_is_unsupported;
         let direct = anyhow::Error::new(zeroclaw_api::model_provider::ModelListingUnsupportedError);
         assert!(model_listing_is_unsupported(&direct));
 
@@ -3935,7 +3951,9 @@ mod tests {
             .await
             .expect_err("Bedrock intentionally has no live listing endpoint");
 
-        assert!(model_listing_is_unsupported(&error));
+        assert!(zeroclaw_providers::catalog::model_listing_is_unsupported(
+            &error
+        ));
         let (models_dev, openrouter) = zeroclaw_providers::catalog::catalog_source_for("bedrock")
             .expect("Bedrock must have a canonical family catalog source");
         assert_eq!(models_dev, Some("amazon-bedrock"));

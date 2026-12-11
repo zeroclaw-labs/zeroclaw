@@ -643,12 +643,13 @@ pub fn load_skills_for_agent_audited(
 ) -> (Vec<Skill>, Vec<DroppedSkill>, Vec<ShadowedSkill>) {
     let (mut skills, mut dropped) = load_skills_with_config_audited(workspace_dir, config);
     let mut shadows: Vec<ShadowedSkill> = Vec::new();
+    let builtins = config.effective_builtin_skills(agent_alias);
     let Some(agent) = config.agent(agent_alias) else {
-        append_missing_builtin_skills(&mut skills);
+        append_missing_builtin_skills(&mut skills, builtins);
         return (skills, dropped, shadows);
     };
     if agent.skill_bundles.is_empty() {
-        append_missing_builtin_skills(&mut skills);
+        append_missing_builtin_skills(&mut skills, builtins);
         return (skills, dropped, shadows);
     }
     let install_root = config.install_root_dir();
@@ -707,7 +708,7 @@ pub fn load_skills_for_agent_audited(
 
     // Built-ins have the lowest precedence: an operator-provided skill with
     // the same name remains an intentional override.
-    append_missing_builtin_skills(&mut skills);
+    append_missing_builtin_skills(&mut skills, builtins);
     (skills, dropped, shadows)
 }
 
@@ -896,6 +897,8 @@ fn load_skills_from_directory_uncached(
         }
     }
 
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    dropped.sort_by(|a, b| a.name.cmp(&b.name));
     (skills, dropped)
 }
 
@@ -1024,6 +1027,8 @@ fn load_open_skills_from_directory_uncached(
         }
     }
 
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    dropped.sort_by(|a, b| a.name.cmp(&b.name));
     (skills, dropped)
 }
 
@@ -1116,6 +1121,8 @@ fn load_open_skills(repo_dir: &Path, allow_scripts: bool) -> (Vec<Skill>, Vec<Dr
         }
     }
 
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    dropped.sort_by(|a, b| a.name.cmp(&b.name));
     (skills, dropped)
 }
 
@@ -1434,7 +1441,10 @@ fn load_builtin_skill(source: &'static str) -> Option<Skill> {
     Some(skill_from_parsed_markdown(parsed, name, None))
 }
 
-fn append_missing_builtin_skills(skills: &mut Vec<Skill>) {
+fn append_missing_builtin_skills(skills: &mut Vec<Skill>, enabled: bool) {
+    if !enabled {
+        return;
+    }
     for definition in BUILTIN_SKILLS {
         let Some(skill) = load_builtin_skill(definition.source) else {
             ::zeroclaw_log::record!(
@@ -2066,6 +2076,12 @@ pub(crate) fn prepare_skill_tools_with_runtime<T>(
             }
             match tool.kind.as_str() {
                 "shell" | "script" => {
+                    // A runtime without a shell cannot run these; leave them
+                    // unregistered so the prompt lists them as unavailable
+                    // instead of offering a call that can only fail.
+                    if !runtime.has_shell_access() {
+                        continue;
+                    }
                     let inner = crate::skills::skill_tool::SkillShellTool::new_with_runtime(
                         &skill.name,
                         tool,
@@ -2133,46 +2149,6 @@ pub(crate) fn prepare_skill_tools_with_runtime<T>(
 /// Get the skills directory path
 pub fn skills_dir(workspace_dir: &Path) -> PathBuf {
     workspace_dir.join("skills")
-}
-
-/// Initialize the skills directory with a README
-pub fn init_skills_dir(workspace_dir: &Path) -> Result<()> {
-    let dir = skills_dir(workspace_dir);
-    std::fs::create_dir_all(&dir)?;
-
-    let readme = dir.join("README.md");
-    if !readme.exists() {
-        std::fs::write(
-            &readme,
-            "# ZeroClaw Skills\n\n\
-             Each subdirectory is a skill. Create a `SKILL.toml` or `SKILL.md` file inside.\n\n\
-             ## SKILL.toml format\n\n\
-             ```toml\n\
-             [skill]\n\
-             name = \"my-skill\"\n\
-             description = \"What this skill does\"\n\
-             version = \"0.1.0\"\n\
-             author = \"your-name\"\n\
-             tags = [\"productivity\", \"automation\"]\n\n\
-             [[tools]]\n\
-             name = \"my_tool\"\n\
-             description = \"What this tool does\"\n\
-             kind = \"shell\"\n\
-             command = \"echo hello\"\n\
-             ```\n\n\
-             ## SKILL.md format (simpler)\n\n\
-             Just write a markdown file with instructions for the agent.\n\
-             Optional YAML frontmatter is supported for `name`, `description`, `version`, `author`, and `tags`.\n\
-             The agent will read it and follow the instructions.\n\n\
-             ## Installing community skills\n\n\
-             ```bash\n\
-             zeroclaw skills install <source>\n\
-             zeroclaw skills list\n\
-             ```\n",
-        )?;
-    }
-
-    Ok(())
 }
 
 pub fn is_git_source(source: &str) -> bool {
@@ -5131,7 +5107,9 @@ mod prompt_callable_name_tests {
 
     #[test]
     fn prompt_callable_predicate_matches_registration_preconditions() {
-        // shell/script/http always register -> always prompt-callable.
+        // shell/script/http register on any runtime with a shell -> prompt-callable.
+        // (A runtime without a shell skips shell/script; the prompt then filters
+        // them through the effective tool surface, not through this predicate.)
         assert!(skill_tool_is_prompt_callable(&tool("run", "shell")));
         assert!(skill_tool_is_prompt_callable(&tool("run", "script")));
         assert!(skill_tool_is_prompt_callable(&tool("fetch", "http")));
@@ -5171,7 +5149,7 @@ mod prompt_callable_name_tests {
             author: None,
             tags: Vec::new(),
             tools: vec![
-                tool("run", "shell"),  // always registers
+                tool("run", "shell"),  // registers when the runtime has a shell
                 tool("orphan", "mcp"), // no target -> skipped
                 tool("sh", "builtin"), // no target -> skipped
             ],
@@ -5228,6 +5206,58 @@ mod prompt_callable_name_tests {
         let names: Vec<&str> = registered.iter().map(|tool| tool.name()).collect();
         assert!(names.contains(&"ops__run"));
         assert!(!names.contains(&"ops__fetch"));
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn runtime_without_shell_omits_shell_and_script_skill_tools() {
+        let skill = Skill {
+            name: "ops".to_string(),
+            description: "d".to_string(),
+            description_localizations: Default::default(),
+            version: "1.0.0".to_string(),
+            author: None,
+            tags: Vec::new(),
+            tools: vec![
+                tool("run", "shell"),
+                tool("job", "script"),
+                tool("fetch", "http"),
+            ],
+            prompts: Vec::new(),
+            slash_options: Vec::new(),
+            always: false,
+            location: None,
+        };
+        let no_shell: std::sync::Arc<dyn crate::platform::RuntimeAdapter> = std::sync::Arc::from(
+            zeroclaw_config::platform::create_runtime(&zeroclaw_config::schema::RuntimeConfig {
+                shell: Some("/nonexistent-zeroclaw-shell/bin/sh".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        assert!(!no_shell.has_shell_access());
+        let names_for = |runtime| {
+            let registered = skills_to_tools_with_context_and_runtime_optional_nat64(
+                std::slice::from_ref(&skill),
+                std::sync::Arc::new(crate::security::SecurityPolicy::default()),
+                &[],
+                runtime,
+                Some(&[]),
+            );
+            registered
+                .iter()
+                .map(|tool| tool.name().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let names = names_for(no_shell);
+        assert_eq!(names, vec!["ops__fetch".to_string()], "got {names:?}");
+        // Positive control: the same skill registers its shell tools with a shell.
+        let names = names_for(std::sync::Arc::new(
+            crate::platform::NativeRuntime::with_shell("sh".into()),
+        ));
+        assert!(names.contains(&"ops__run".to_string()), "got {names:?}");
+        assert!(names.contains(&"ops__job".to_string()), "got {names:?}");
     }
 
     #[test]
@@ -5470,9 +5500,9 @@ mod builtin_skill_tests {
     #[test]
     fn zeroclaw_docs_is_loaded_from_the_embedded_source() {
         let workspace = TempDir::new().unwrap();
-        let config = config_for(workspace.path());
+        let config = config_with_builtin_skills(workspace.path(), true);
 
-        let skills = load_skills_for_agent(workspace.path(), &config, "default");
+        let skills = load_skills_for_agent(workspace.path(), &config, "coder");
         let skill = skills
             .iter()
             .find(|skill| skill.name == "zeroclaw-docs")
@@ -5499,9 +5529,9 @@ mod builtin_skill_tests {
             "---\nname: zeroclaw-docs\ndescription: Operator override\n---\n\n# Override\n",
         )
         .unwrap();
-        let config = config_for(workspace.path());
+        let config = config_with_builtin_skills(workspace.path(), true);
 
-        let matches: Vec<_> = load_skills_for_agent(workspace.path(), &config, "default")
+        let matches: Vec<_> = load_skills_for_agent(workspace.path(), &config, "coder")
             .into_iter()
             .filter(|skill| skill.name == "zeroclaw-docs")
             .collect();
@@ -5510,6 +5540,93 @@ mod builtin_skill_tests {
         assert_eq!(matches[0].description, "Operator override");
         assert!(!is_builtin_skill(&matches[0]));
         assert!(matches[0].location.is_some());
+    }
+
+    fn config_with_builtin_skills(
+        workspace: &Path,
+        builtin_skills: bool,
+    ) -> zeroclaw_config::schema::Config {
+        let mut config = config_for(workspace);
+        config.runtime_profiles.insert(
+            "lean".into(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                builtin_skills: Some(builtin_skills),
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "coder".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                runtime_profile: "lean".into(),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn builtin_skills_load_only_when_a_runtime_profile_turns_them_on() {
+        let workspace = TempDir::new().unwrap();
+        let config = config_for(workspace.path());
+
+        let skills = load_skills_for_agent(workspace.path(), &config, "default");
+        assert!(
+            !skills.iter().any(is_builtin_skill),
+            "agents without the setting must not get the built-in skills"
+        );
+        assert!(
+            skills_to_prompt_with_mode(
+                &skills,
+                workspace.path(),
+                zeroclaw_config::schema::SkillsPromptInjectionMode::Full,
+            )
+            .is_empty(),
+            "an agent with no skills must get no skills prompt section"
+        );
+
+        let off = config_with_builtin_skills(workspace.path(), false);
+        assert!(
+            !load_skills_for_agent(workspace.path(), &off, "coder")
+                .iter()
+                .any(is_builtin_skill),
+            "builtin_skills = false must leave the built-in skills out"
+        );
+
+        let on = config_with_builtin_skills(workspace.path(), true);
+        assert!(
+            load_skills_for_agent(workspace.path(), &on, "coder")
+                .iter()
+                .any(is_builtin_skill),
+            "builtin_skills = true must add the built-in skills"
+        );
+        assert!(
+            !load_skills_for_agent(workspace.path(), &on, "default")
+                .iter()
+                .any(is_builtin_skill),
+            "the setting applies only to agents on that profile"
+        );
+    }
+
+    #[test]
+    fn operator_skill_named_like_a_builtin_still_loads_when_builtins_are_off() {
+        let workspace = TempDir::new().unwrap();
+        let skill_dir = workspace.path().join("skills/zeroclaw-docs");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: zeroclaw-docs\ndescription: Operator override\n---\n\n# Override\n",
+        )
+        .unwrap();
+        let config = config_with_builtin_skills(workspace.path(), false);
+
+        let matches: Vec<_> = load_skills_for_agent(workspace.path(), &config, "coder")
+            .into_iter()
+            .filter(|skill| skill.name == "zeroclaw-docs")
+            .collect();
+
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].description, "Operator override");
+        assert!(!is_builtin_skill(&matches[0]));
     }
 
     #[test]

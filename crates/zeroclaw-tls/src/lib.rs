@@ -26,10 +26,11 @@ pub use certgen::{
 pub mod csr;
 pub use csr::{ClientCsr, ClientKey, CsrSigner, SoftwareP256Signer};
 
-/// Shared certificate / CSR generation helpers for downstream test code. Public
-/// under the `testing` feature so the daemon enrollment and relay integration
-/// tests reuse one set of fixtures rather than duplicating rcgen boilerplate;
-/// also available to this crate's own tests under `cfg(test)`.
+/// Shared certificate / CSR generation helpers and an accept-any server
+/// verifier for downstream test code. Public under the `testing` feature so the
+/// daemon enrollment and relay integration tests reuse one set of fixtures
+/// rather than duplicating rcgen and rustls boilerplate; also available to this
+/// crate's own tests under `cfg(test)`.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
@@ -48,7 +49,7 @@ pub struct ClientAuthParams {
     pub pinned_certs: Vec<String>,
     /// Optional path to a revoked-fingerprint list (one SHA-256 hex per line).
     /// When set, a client certificate whose fingerprint appears in the file is
-    /// REFUSED at the handshake (A5). The file is re-read when it changes, so a
+    /// REFUSED at the handshake. The file is re-read when it changes, so a
     /// revoke takes effect on the next connection (the daemon materializes it from
     /// the issued-cert ledger on every revoke). Empty disables the check.
     pub crl_path: String,
@@ -125,7 +126,7 @@ pub fn build_mtls_acceptor(
 /// Build a TLS 1.3-only [`rustls::ServerConfig`] that always requires and
 /// verifies a client certificate. See [`build_mtls_acceptor`]; this is the
 /// inner config builder. There is no no-client-auth branch here by design.
-/// `crl_path`, when non-empty, refuses a revoked client certificate (A5).
+/// `crl_path`, when non-empty, refuses a revoked client certificate.
 pub fn build_mtls_server_config(
     cert_path: &str,
     key_path: &str,
@@ -646,7 +647,7 @@ mod tests {
         std::fs::write(ca_file.path(), &ca_crt).unwrap();
         let now = rustls::pki_types::UnixTime::now();
 
-        // CRL lists this fingerprint -> the handshake is refused (A5).
+        // CRL lists this fingerprint -> the handshake is refused.
         let revoked_crl = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(revoked_crl.path(), format!("{fp}\n")).unwrap();
         let revoking = build_client_verifier(&ClientAuthParams {
