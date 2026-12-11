@@ -733,7 +733,7 @@ pub struct ModelProviderRuntimeOptions {
     pub reasoning_effort_passthrough: bool,
     /// HTTP request timeout in seconds for LLM model_provider API calls.
     /// `None` uses the model_provider's built-in default (120s for compatible
-    /// model_providers, 600s for a non-streamed `anthropic` call).
+    /// model_providers, 600s for a non-streamed call to Anthropic's own API).
     pub provider_timeout_secs: Option<u64>,
     /// Extra HTTP headers to include in model_provider API requests.
     pub extra_headers: std::collections::HashMap<String, String>,

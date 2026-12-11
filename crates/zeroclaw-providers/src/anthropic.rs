@@ -141,10 +141,11 @@ pub struct AnthropicModelProvider {
     /// Whole-request deadline for a non-streamed call: the configured
     /// `timeout_secs`, or [`unset_timeout_secs`] for this endpoint.
     timeout_secs: u64,
-    /// How long a streamed call waits for response headers, and for the body
-    /// of an error response: the configured `timeout_secs`, or the shared
-    /// 120-second baseline. A stream has no whole-request deadline.
-    stream_phase_timeout_secs: u64,
+    /// Deadline for a request that doesn't wait on a model's reply: the
+    /// connection warmup, and a streamed call's response headers and error
+    /// body (a stream has no whole-request deadline). The configured
+    /// `timeout_secs`, or the shared 120-second baseline.
+    setup_timeout_secs: u64,
     /// Opt-in Anthropic server-side fallback targets, sent as the native
     /// `fallbacks` parameter (plus the server-side-fallback beta) on
     /// non-streaming requests only. Empty means requests are byte-identical to
@@ -825,7 +826,9 @@ struct NativeContentIn {
 /// `alias` is the only positional argument. Everything else has a
 /// sensible default: the base URL falls back to Anthropic's published
 /// endpoint, no credential leaves the provider unauthenticated (fine
-/// for local mocks), and token/timeout limits use the workspace baselines.
+/// for local mocks), and token and timeout limits follow the endpoint:
+/// Anthropic's own API gets this family's defaults and any other base URL
+/// the workspace baselines.
 #[must_use]
 pub struct AnthropicBuilder {
     alias: String,
@@ -876,8 +879,8 @@ impl AnthropicBuilder {
     /// Override the HTTP request timeout for LLM API calls. When unset, a
     /// non-streamed call to Anthropic's own endpoint gets 600 seconds
     /// (`TIMEOUT_SECS_DEFAULT`), one to a custom base URL gets
-    /// [`zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS`], and a streamed
-    /// call waits the baseline for its response headers.
+    /// [`zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS`], and the
+    /// warmup and a streamed call's response headers wait the baseline.
     pub fn timeout_secs(mut self, timeout_secs: u64) -> Self {
         self.timeout_secs = Some(timeout_secs);
         self
@@ -927,7 +930,7 @@ impl AnthropicBuilder {
                 .timeout_secs
                 .unwrap_or_else(|| unset_timeout_secs(&base_url)),
             base_url,
-            stream_phase_timeout_secs: self
+            setup_timeout_secs: self
                 .timeout_secs
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS),
             server_fallback_models: self.server_fallback_models,
@@ -2696,7 +2699,7 @@ impl AnthropicModelProvider {
         if let Some(forced) = self.block_binding_override {
             return forced;
         }
-        self.base_url.trim_end_matches('/') == BASE_URL
+        is_first_party_endpoint(&self.base_url)
     }
 
     fn http_client(&self) -> Client {
@@ -3497,9 +3500,13 @@ impl ModelProvider for AnthropicModelProvider {
 
     async fn warmup(&self) -> anyhow::Result<()> {
         if let Some(credential) = self.credential.as_ref() {
+            // A warmup waits on no model reply, so the request gets the setup
+            // deadline. It stays on the reply client, whose pool is keyed by
+            // its timeout, so later calls reuse the connection it opens.
             let mut request = self
                 .http_client()
                 .post(format!("{}/v1/messages", self.base_url))
+                .timeout(std::time::Duration::from_secs(self.setup_timeout_secs))
                 .header("anthropic-version", "2023-06-01");
             request = self.apply_auth(request, credential, false, &[]);
             // Send a minimal request; the goal is TLS + HTTP/2 setup, not a valid response.
@@ -3781,7 +3788,7 @@ impl ModelProvider for AnthropicModelProvider {
         let client = self.streaming_http_client();
         let url = format!("{}/v1/messages", self.base_url);
         let is_oauth = Self::is_setup_token(&credential);
-        let phase_timeout = std::time::Duration::from_secs(self.stream_phase_timeout_secs);
+        let phase_timeout = std::time::Duration::from_secs(self.setup_timeout_secs);
         let requested_model = model.to_string();
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(64);
@@ -6098,6 +6105,57 @@ data: {\"type\":\"message_stop\"}\n\n";
         );
     }
 
+    /// The warmup waits on no model reply, so it gives up at the setup
+    /// deadline, not the longer reply deadline.
+    #[tokio::test]
+    async fn warmup_uses_setup_deadline_not_reply_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let received = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let received_srv = std::sync::Arc::clone(&received);
+        let server = zeroclaw_spawn::spawn!(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 4096];
+                if stream.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                    received_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let mut provider = AnthropicModelProvider::builder("warmup")
+            .credential(Some("sk-ant-test"))
+            .base_url(&format!("http://{addr}"))
+            .build();
+        provider.timeout_secs = 30;
+        provider.setup_timeout_secs = 1;
+
+        // With the 30 s reply deadline the warmup would wait out the 5 s
+        // delay and accept the 400 as success.
+        let result = provider.warmup().await;
+        server.abort();
+
+        assert!(
+            received.load(std::sync::atomic::Ordering::SeqCst),
+            "stand-in never received the warmup request"
+        );
+        let error = result.expect_err("warmup should time out at the setup deadline");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected a timeout, got {error:?}"
+        );
+    }
+
     #[tokio::test]
     async fn warmup_without_key_is_noop() {
         let model_provider = AnthropicModelProvider::builder("test").build();
@@ -7143,7 +7201,7 @@ data: {\"type\":\"message_stop\"}\n\n";
         use zeroclaw_api::model_provider::{BASELINE_MAX_TOKENS, BASELINE_TIMEOUT_SECS};
         use zeroclaw_config::schema::AnthropicModelProviderConfig;
 
-        let first_party = (MAX_TOKENS_DEFAULT, TIMEOUT_SECS_DEFAULT);
+        let first_party = (32_000, 600);
         let baseline = (BASELINE_MAX_TOKENS, BASELINE_TIMEOUT_SECS);
         for (uri, expected) in [
             (None, first_party),
@@ -7181,16 +7239,16 @@ data: {\"type\":\"message_stop\"}\n\n";
         use zeroclaw_api::model_provider::{BASELINE_MAX_TOKENS, BASELINE_TIMEOUT_SECS};
 
         let first_party = AnthropicModelProvider::builder("first-party").build();
-        assert_eq!(first_party.max_tokens, MAX_TOKENS_DEFAULT);
-        assert_eq!(first_party.timeout_secs, TIMEOUT_SECS_DEFAULT);
-        assert_eq!(first_party.stream_phase_timeout_secs, BASELINE_TIMEOUT_SECS);
+        assert_eq!(first_party.max_tokens, 32_000);
+        assert_eq!(first_party.timeout_secs, 600);
+        assert_eq!(first_party.setup_timeout_secs, BASELINE_TIMEOUT_SECS);
 
         let custom = AnthropicModelProvider::builder("custom")
             .base_url("https://api.minimax.io/anthropic")
             .build();
         assert_eq!(custom.max_tokens, BASELINE_MAX_TOKENS);
         assert_eq!(custom.timeout_secs, BASELINE_TIMEOUT_SECS);
-        assert_eq!(custom.stream_phase_timeout_secs, BASELINE_TIMEOUT_SECS);
+        assert_eq!(custom.setup_timeout_secs, BASELINE_TIMEOUT_SECS);
 
         for base_url in [BASE_URL, "https://api.minimax.io/anthropic"] {
             let configured = AnthropicModelProvider::builder("configured")
@@ -7200,7 +7258,7 @@ data: {\"type\":\"message_stop\"}\n\n";
                 .build();
             assert_eq!(configured.max_tokens, 2048, "{base_url}");
             assert_eq!(configured.timeout_secs, 45, "{base_url}");
-            assert_eq!(configured.stream_phase_timeout_secs, 45, "{base_url}");
+            assert_eq!(configured.setup_timeout_secs, 45, "{base_url}");
         }
     }
 
