@@ -74,6 +74,17 @@ let clockOffsetMs = 0;
 // drafts, loaded data), so only the same account may be let back in place.
 let lastPrincipalId: string | null = null;
 const sessionListeners = new Set<(session: OidcSession | null) => void>();
+const usableSessionListeners = new Set<() => void>();
+
+/** The held account is unavailable while the dashboard requires sign-in. */
+export function getUsableOidcSession(): OidcSession | null {
+  return reauthPending ? null : oidcSession;
+}
+
+export function subscribeUsableOidcSession(listener: () => void): () => void {
+  usableSessionListeners.add(listener);
+  return () => { usableSessionListeners.delete(listener); };
+}
 
 /** The current auth mode. */
 export function getAuthMode(): AuthMode {
@@ -106,7 +117,9 @@ export function isReauthPending(): boolean {
 }
 
 export function markReauthPending(pending: boolean): void {
+  if (reauthPending === pending) return;
   reauthPending = pending;
+  for (const listener of [...usableSessionListeners]) listener();
 }
 
 /** Enter (or refresh) OIDC mode, or leave it with `null`. */
@@ -117,6 +130,7 @@ export function setOidcSession(session: OidcSession | null, offsetMs = 0): void 
   clockOffsetMs = session ? offsetMs : 0;
   reauthPending = false;
   for (const listener of [...sessionListeners]) listener(session);
+  for (const listener of [...usableSessionListeners]) listener();
 }
 
 /** Observe session changes. Returns the unsubscribe function. */
