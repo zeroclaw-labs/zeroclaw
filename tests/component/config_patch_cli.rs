@@ -555,6 +555,108 @@ fn config_patch_json_rejection_is_in_the_trace_log_after_the_exit() {
     );
 }
 
+/// A config whose trace log cannot be written: a directory sits where the
+/// file should be. `verifiable_intent` is enabled so that start-up records an
+/// event, which then fails to write and gives the exit something to report.
+fn config_dir_with_unwritable_trace_log() -> tempfile::TempDir {
+    let config_dir = tempfile::tempdir().expect("temp config dir");
+    let blocked_log = config_dir.path().join("blocked-runtime-log");
+    std::fs::create_dir(&blocked_log).expect("occupy the log destination with a directory");
+    let log_path = toml::Value::String(blocked_log.to_string_lossy().into_owned());
+    std::fs::write(
+        config_dir.path().join("config.toml"),
+        format!(
+            "schema_version = 4\n\n[observability]\nlog_persistence = \"rolling\"\n\
+             log_persistence_path = {log_path}\n\n[verifiable_intent]\nenabled = true\n"
+        ),
+    )
+    .expect("write config.toml");
+    config_dir
+}
+
+/// Run `zeroclaw config <args>` with `patch_doc` on stdin. `RUST_LOG=warn`,
+/// unlike the `off` the other helpers here use, lets the start-up warning be
+/// recorded, so that there is a write to fail.
+fn run_config_with_warnings_recorded(
+    config_dir: &std::path::Path,
+    args: &[&str],
+    patch_doc: &[u8],
+) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_zeroclaw"))
+        .env("ZEROCLAW_CONFIG_DIR", config_dir)
+        .env("RUST_LOG", "warn")
+        .arg("config")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            {
+                use std::io::Write;
+                child
+                    .stdin
+                    .as_mut()
+                    .expect("child stdin")
+                    .write_all(patch_doc)?;
+            }
+            child.wait_with_output()
+        })
+        .expect("run zeroclaw config")
+}
+
+/// With `--json` the caller reads stderr as one JSON document. A trace log
+/// that could not be written must not add a warning line to it.
+#[test]
+fn config_patch_json_rejection_stays_one_json_document_when_the_trace_log_is_unwritable() {
+    let config_dir = config_dir_with_unwritable_trace_log();
+    let out = run_config_with_warnings_recorded(
+        config_dir.path(),
+        &["patch", "--json", "-"],
+        br#"[{"op":"add","path":"/gateway/host"}]"#,
+    );
+    assert_eq!(out.status.code(), Some(1), "the patch should be rejected");
+    let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
+    let envelope: serde_json::Value = serde_json::from_str(&stderr)
+        .unwrap_or_else(|err| panic!("stderr is not one JSON document ({err}):\n{stderr}"));
+    assert_eq!(envelope["op_index"], 0, "{envelope}");
+}
+
+/// The same for `config get --json` on a property that does not exist.
+#[test]
+fn config_get_json_error_stays_one_json_document_when_the_trace_log_is_unwritable() {
+    let config_dir = config_dir_with_unwritable_trace_log();
+    let out = run_config_with_warnings_recorded(
+        config_dir.path(),
+        &["get", "no.such.property", "--json"],
+        b"",
+    );
+    assert_eq!(out.status.code(), Some(1), "the property does not exist");
+    let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
+    let envelope: serde_json::Value = serde_json::from_str(&stderr)
+        .unwrap_or_else(|err| panic!("stderr is not one JSON document ({err}):\n{stderr}"));
+    assert_eq!(envelope["path"], "no.such.property", "{envelope}");
+}
+
+/// Without `--json` the same failure is said on stderr, with its cause.
+#[test]
+fn an_unwritable_trace_log_is_reported_when_the_command_exits() {
+    let config_dir = config_dir_with_unwritable_trace_log();
+    let out = run_config_with_warnings_recorded(
+        config_dir.path(),
+        &["patch", "-"],
+        br#"[{"op":"add","path":"/gateway/host"}]"#,
+    );
+    assert_eq!(out.status.code(), Some(1), "the patch should be rejected");
+    let stderr = String::from_utf8(out.stderr).expect("stderr is UTF-8");
+    assert!(
+        stderr.contains("warning: the trace log may be missing events:")
+            && stderr.contains("opening log file")
+            && stderr.contains("blocked-runtime-log"),
+        "the exit did not say the trace log could not be written:\n{stderr}"
+    );
+}
+
 #[test]
 fn config_patch_json_value_coercion_failure_emits_structured_error_envelope() {
     let config_dir = tempfile::tempdir().expect("temp config dir");

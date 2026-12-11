@@ -839,11 +839,9 @@ fn config_patch_map_prop_error(err: anyhow::Error, path: &str, op_index: usize) 
 
 #[cfg(feature = "agent-runtime")]
 fn config_patch_json_error(err: &ConfigApiError) -> Result<()> {
-    // The caller reads stderr as one JSON document, so the log is drained
-    // before the error is printed and without the usual warning line.
-    let _ = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT);
     eprintln!("{}", serde_json::to_string_pretty(err)?);
-    std::process::exit(1);
+    // The caller reads stderr as one JSON document.
+    exit_after_quiet_log_flush(1);
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -9372,41 +9370,42 @@ fn async_main(command: clap::Command) -> Result<()> {
 /// `zeroclaw-service`), so that teardown and this wait both fit in that.
 const LOG_FLUSH_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Set by a command that runs until it is stopped. Its last events should
+/// also survive the machine going down, so its exit syncs the log as well as
+/// writing what is queued.
+static SYNC_LOG_AT_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Give the log writer a bounded time to write what is queued for it. The
 /// writer is a detached thread: without this, a process that returns from
 /// `main` or calls `std::process::exit` ends with those events unwritten.
-fn flush_log_before_exit() {
-    // Written, not synced: that is enough to outlive the process, and a sync
-    // here would cost every short-lived command a disk flush. A daemon syncs
-    // before it gets here (`sync_log_at_daemon_stop`).
-    if let Err(err) = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT) {
-        let error = format!("{err:#}");
-        eprintln!(
-            "{}",
-            ta(
-                "cli-log-flush-at-exit-failed",
-                &[("error", &error)],
-                "warning: the trace log may be missing its last events: {$error}",
-            )
-        );
+/// Each way out of the process makes this one call, so `LOG_FLUSH_AT_EXIT`
+/// is all the time an exit spends on the log.
+fn settle_log_before_exit() -> Result<()> {
+    if SYNC_LOG_AT_EXIT.load(std::sync::atomic::Ordering::Relaxed) {
+        zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT)
+    } else {
+        // Written, not synced: that is enough to outlive the process, and a
+        // sync here would cost every short-lived command a disk flush.
+        zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT)
     }
 }
 
-/// What a daemon does for its log when it stops: write what is queued and
-/// sync it, so that its last events also survive the machine going down.
-#[cfg(feature = "agent-runtime")]
-fn sync_log_at_daemon_stop() {
-    if let Err(err) = zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT) {
-        let error = format!("{err:#}");
-        eprintln!(
-            "{}",
-            ta(
-                "cli-log-flush-at-exit-failed",
-                &[("error", &error)],
-                "warning: the trace log may be missing its last events: {$error}",
-            )
-        );
+fn flush_log_before_exit() {
+    if let Err(err) = settle_log_before_exit() {
+        warn_log_incomplete(&err);
     }
+}
+
+fn warn_log_incomplete(err: &anyhow::Error) {
+    let error = format!("{err:#}");
+    eprintln!(
+        "{}",
+        ta(
+            "cli-log-flush-at-exit-failed",
+            &[("error", &error)],
+            "warning: the trace log may be missing events: {$error}",
+        )
+    );
 }
 
 /// `std::process::exit` for code that can run after the log writer is
@@ -9416,6 +9415,14 @@ fn sync_log_at_daemon_stop() {
 #[cfg(feature = "agent-runtime")]
 fn exit_after_log_flush(code: i32) -> ! {
     flush_log_before_exit();
+    std::process::exit(code)
+}
+
+/// `exit_after_log_flush` for a command that has printed its error on stderr
+/// as one JSON document: no warning line follows it there.
+#[cfg(feature = "agent-runtime")]
+fn exit_after_quiet_log_flush(code: i32) -> ! {
+    let _ = settle_log_before_exit();
     std::process::exit(code)
 }
 
@@ -10891,6 +10898,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             ephemeral,
             allow_degraded_security,
         } => {
+            // However this command ends, its exit syncs the log.
+            SYNC_LOG_AT_EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
             // Fail closed before any setup work: refuse to serve with a
             // degraded security posture unless explicitly allowed. This branch
             // never spawns the nag (the `!allow` path only bails); the nag is
@@ -11917,7 +11926,6 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             if let Some(handle) = degraded_nag.take() {
                 handle.abort();
             }
-            sync_log_at_daemon_stop();
             if zeroclaw_runtime::restart::desktop_restart_requested() {
                 exit_after_log_flush(zeroclaw_runtime::restart::DESKTOP_RESTART_EXIT_CODE);
             }
@@ -13205,7 +13213,8 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 .with_path(&path);
                             if json {
                                 eprintln!("{}", serde_json::to_string_pretty(&api_err)?);
-                                exit_after_log_flush(1);
+                                // The caller reads stderr as one JSON document.
+                                exit_after_quiet_log_flush(1);
                             }
                             anyhow::bail!("{e}");
                         }
@@ -14042,11 +14051,17 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // if the persistence writer reports a failure.
                 #[cfg(feature = "agent-runtime")]
                 if !verifiable_intent_was_enabled && config.verifiable_intent.enabled {
+                    // Settle what this process logged before the notice, so
+                    // that the answer below is about the notice.
+                    let earlier = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT);
                     warn_verifiable_intent_withheld(&config);
                     zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT).context(t(
                         "cli-config-patch-notice-flush-failed",
                         "Config patch was saved, but its notice could not be flushed",
                     ))?;
+                    if let Err(err) = earlier {
+                        warn_log_incomplete(&err);
+                    }
                 }
 
                 if json {
