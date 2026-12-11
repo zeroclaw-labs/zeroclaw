@@ -1200,7 +1200,14 @@ fn check_config_semantics(config: &Config, items: &mut Vec<DiagItem>) {
             // Native Ollama services are credential-optional by declaration.
             // Keep this narrow: other local-family diagnostics retain their
             // established API-key warning behavior.
-            if !matches!(family, "ollama" | "hailo_ollama") {
+            let azure_identity = family == "azure"
+                && config
+                    .providers
+                    .models
+                    .azure
+                    .get(alias)
+                    .is_some_and(|azure| !azure.auth_method.is_api_key());
+            if !azure_identity && !matches!(family, "ollama" | "hailo_ollama") {
                 if entry.api_key.as_deref().is_some() {
                     items.push(DiagItem::ok(cat, format!("{label}: API key configured")));
                 } else {

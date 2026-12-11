@@ -5881,6 +5881,49 @@ model = "{MODEL}"
     }
 
     #[test]
+    fn resilient_alias_accepts_azure_identity_fallback_without_an_api_key() -> anyhow::Result<()> {
+        use zeroclaw_config::schema::{AzureOpenAiAuthMethod, Config, ReliabilityConfig};
+
+        let mut config: Config = toml::from_str(
+            r#"
+[providers.models.openai.primary]
+model = "gpt-4o"
+api_key = "synthetic-key"
+fallback = ["azure.backup"]
+
+[providers.models.azure.backup]
+model = "gpt-4o"
+resource = "example-resource"
+deployment = "example-deployment"
+auth_method = "managed_identity"
+"#,
+        )?;
+        let build = |config: &Config| {
+            create_resilient_model_provider_for_alias(
+                config,
+                "openai",
+                "primary",
+                Some("synthetic-key"),
+                None,
+                &ReliabilityConfig::default(),
+                &ModelProviderRuntimeOptions::default(),
+            )
+        };
+        assert!(build(&config).is_ok());
+
+        config
+            .providers
+            .models
+            .azure
+            .get_mut("backup")
+            .unwrap()
+            .auth_method = AzureOpenAiAuthMethod::ApiKey;
+        let error = build(&config).err().unwrap().to_string();
+        assert!(error.contains("azure.backup") && error.contains("api_key"));
+        Ok(())
+    }
+
+    #[test]
     fn resilient_alias_allows_openai_external_auth_fallback_without_api_key() {
         use zeroclaw_config::schema::{Config, ModelProviderConfig, OpenAIModelProviderConfig};
 

@@ -861,7 +861,11 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
             };
             (
                 format!("providers.models.{provider_type}"),
-                MODEL_PROVIDER_ESSENTIALS,
+                if provider_type == "azure" {
+                    AZURE_PROVIDER_ESSENTIALS
+                } else {
+                    MODEL_PROVIDER_ESSENTIALS
+                },
                 codex_auth_preselected,
             )
         }
@@ -927,7 +931,7 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
             // error at request time if a remote provider is missing its key.
             // Everything else in the essentials list is required to actually
             // issue a request.
-            required: !matches!(field_path, "uri" | "api_key"),
+            required: !matches!(field_path, "uri" | "api_key" | "managed_identity_client_id"),
             default,
         });
     }
@@ -952,6 +956,14 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
 /// without. `model` comes last for model providers: the model catalog
 /// is listed from the endpoint and credentials asked before it.
 const MODEL_PROVIDER_ESSENTIALS: &[&str] = &[QUICKSTART_AUTH_MODE_FIELD, "api_key", "uri", "model"];
+const AZURE_PROVIDER_ESSENTIALS: &[&str] = &[
+    "auth_method",
+    "api_key",
+    "managed_identity_client_id",
+    "resource",
+    "deployment",
+    "model",
+];
 const CHANNEL_ESSENTIALS: &[&str] = &["bot_token", "token", "webhook_url", "allowed_users"];
 const WEBHOOK_CHANNEL_ESSENTIALS: &[&str] = &[
     "bot_token",
@@ -1430,6 +1442,21 @@ fn apply_model_provider(
                     ));
                     return None;
                 }
+            }
+            if provider_type == "azure"
+                && let Some(profile) = config.providers.models.azure.get(&choice.alias)
+                && let Err(err) = profile.validate_auth(&choice.alias)
+            {
+                let err = err.to_string();
+                errors.push(QuickstartError::for_surface(
+                    ctx,
+                    QuickstartStep::ModelProvider,
+                    "",
+                    format!("Azure authentication config rejected before persistence: {err}"),
+                    "cli-quickstart-error-auth-validation",
+                    &[("err", &err)],
+                ));
+                return None;
             }
             // Auto-populate context_window from provider's /models endpoint if supported.
             // Silently ignores failures (falls back to config default).
@@ -2977,6 +3004,65 @@ mod tests {
     }
 
     #[test]
+    fn quickstart_saves_keyless_azure_alias() {
+        use zeroclaw_config::schema::AzureOpenAiAuthMethod;
+
+        let fields = field_shape(FieldSection::ModelProvider, "azure");
+        let auth = fields
+            .iter()
+            .find(|field| field.key == "auth_method")
+            .unwrap();
+        assert!(
+            auth.enum_variants
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|value| value == "managed_identity")
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.key == "api_key" && !field.required)
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.key == "managed_identity_client_id" && !field.required)
+        );
+        for required in ["resource", "deployment"] {
+            assert!(
+                fields
+                    .iter()
+                    .any(|field| field.key == required && field.required)
+            );
+        }
+
+        let mut config = Config::default();
+        let mut errors = Vec::new();
+        let alias = apply_model_provider(
+            &mut config,
+            &SelectorChoice::Fresh(ModelProviderChoice {
+                provider_type: "azure".into(),
+                alias: "work".into(),
+                model: "gpt-4o".into(),
+                fields: std::collections::HashMap::from([
+                    ("auth_method".into(), "managed_identity".into()),
+                    ("resource".into(), "example-resource".into()),
+                    ("deployment".into(), "example-deployment".into()),
+                ]),
+            }),
+            &mut errors,
+            None,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(alias.as_deref(), Some("azure.work"));
+        let profile = &config.providers.models.azure["work"];
+        assert_eq!(profile.auth_method, AzureOpenAiAuthMethod::ManagedIdentity);
+        assert!(profile.base.api_key.is_none());
+        profile.validate_auth("work").unwrap();
+    }
+
+    #[test]
     fn field_shape_returns_model_provider_rows_for_canonical_types() {
         for kind in ["anthropic", "openai", "ollama", "openrouter", "groq"] {
             let rows = super::field_shape(super::FieldSection::ModelProvider, kind);
@@ -3191,6 +3277,44 @@ mod tests {
             before, after,
             "a rejected policy must not reach disk before the caller is told nothing was saved"
         );
+    }
+
+    #[tokio::test]
+    async fn quickstart_apply_rejects_invalid_azure_identity_before_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            config_path: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        };
+        config.save().await.unwrap();
+        let before = std::fs::read(&config.config_path).unwrap();
+        let mut submission = fresh_submission("bot");
+        submission.model_provider = SelectorChoice::Fresh(ModelProviderChoice {
+            provider_type: "azure".into(),
+            alias: "work".into(),
+            model: "gpt-4o".into(),
+            fields: std::collections::HashMap::from([
+                ("auth_method".into(), "managed_identity".into()),
+                ("resource".into(), "example.resource".into()),
+                ("deployment".into(), "example-deployment".into()),
+            ]),
+        });
+
+        let errors = apply_with_surface(submission, &mut config, Surface::Cli)
+            .await
+            .expect_err("an invalid Azure identity alias must be rejected");
+
+        assert!(
+            errors.iter().any(|error| {
+                error.step == QuickstartStep::ModelProvider
+                    && error
+                        .message
+                        .contains("providers.models.azure.work.resource")
+            }),
+            "{errors:?}"
+        );
+        assert_eq!(std::fs::read(&config.config_path).unwrap(), before);
     }
 
     #[tokio::test]

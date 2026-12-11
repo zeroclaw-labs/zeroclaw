@@ -1604,17 +1604,23 @@ impl FamilyProviderFactory for AzureModelProviderConfig {
                  `[providers.models.azure.<alias>] deployment = \"...\"` in config.toml.",
             )
         })?;
+        self.validate_auth(alias)?;
         let api_version = self.api_version.as_deref();
         Ok(Box::new(
             crate::azure_openai::AzureOpenAiModelProvider::builder(alias)
                 .resource_name(resource)
                 .deployment_name(deployment)
                 .credential(key)
+                .identity_auth(self.auth_method, self.managed_identity_client_id.as_deref())
                 .api_version(api_version)
                 .reasoning_effort(opts.reasoning_effort.clone())
                 .max_tokens(opts.provider_max_tokens)
                 .build(),
         ))
+    }
+
+    fn fallback_auth_ready(&self, key: Option<&str>, _opts: &ModelProviderRuntimeOptions) -> bool {
+        !self.auth_method.is_api_key() || has_api_key(key)
     }
 }
 
