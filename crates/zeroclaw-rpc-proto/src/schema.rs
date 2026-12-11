@@ -36,6 +36,8 @@ macro_rules! catalog {
 catalog! {
     // Core
     InitializeParams, CommandDescriptor, InitializeResult, StatusResult, DoctorSummary,
+    // Auth
+    OidcDeviceAuthParams, OidcRefreshResult, OidcSignOutResult,
     // TUI
     TuiListEntry, TuiListResult,
     // Sessions
