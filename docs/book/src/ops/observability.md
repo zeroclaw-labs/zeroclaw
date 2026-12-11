@@ -312,6 +312,7 @@ count is pending:
 | `reload_stalled` | met a full reload buffer while the reload was stalled |
 | `write_failed` | the writer took but could not write to the file |
 | `writer_stopped` | were offered after the writer thread had exited |
+| `writer_diagnostics` | the writer thread recorded about its own work and could not hold until they were written |
 
 A reason with a count of zero is left out. A count that cannot be
 written stays pending and is reported later, by the next writer if a
@@ -324,7 +325,8 @@ a process that is killed. Events the writer had accepted when its
 thread died are not counted at all, nor is an event that could not be
 serialized. Under `rolling`, the row ages out of the
 window like any other. A row that was written but whose trim or
-rotation failed is not counted as lost.
+rotation failed is not counted as lost, and neither is one that reached
+the file without the newline that ends it: the next write adds that.
 
 ### `zeroclaw.*` attribution
 
