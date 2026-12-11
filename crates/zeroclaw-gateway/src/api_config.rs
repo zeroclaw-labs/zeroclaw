@@ -470,6 +470,7 @@ pub(crate) async fn persist_and_swap(
         guard,
         Vec::new(),
         Vec::new(),
+        None,
     )
     .await
 }
@@ -488,6 +489,7 @@ async fn persist_and_swap_retaining(
     guard: ConfigWriteGuard,
     agent_reservations: Vec<zeroclaw_runtime::live_config_authority::AgentAdmissionReservation>,
     annotations: Vec<(String, String)>,
+    credential_audit: Option<ScopedCredentialAudit>,
 ) -> Result<RetainedConfigWrite, Response> {
     let config_path = new_config.config_path.clone();
     let pending_reload = Arc::clone(&state.pending_reload);
@@ -500,9 +502,13 @@ async fn persist_and_swap_retaining(
                 controls,
                 new_config,
                 authorization,
+                credential_audit.is_some(),
             )
-            .await?;
-            finish_prepared_channel_generation(prepared, pending_reload).await;
+            .await;
+            if let Some(audit) = credential_audit {
+                audit.record(prepared.is_ok());
+            }
+            finish_prepared_channel_generation(prepared?, pending_reload).await;
             if let Err(e) =
                 zeroclaw_config::comment_writer::apply_comments(&config_path, &annotations).await
             {
@@ -633,6 +639,7 @@ async fn persist_and_swap_prepared(
     reload_controls: Option<zeroclaw_runtime::daemon::GatewayReloadControls>,
     mut new_config: zeroclaw_config::schema::Config,
     authorization: ConfigWriteAuthorization,
+    scoped_credential_mutation: bool,
 ) -> Result<
     Option<(
         zeroclaw_runtime::daemon::PreparedChannelGenerationDrain,
@@ -643,6 +650,17 @@ async fn persist_and_swap_prepared(
     authorization
         .covers_all(new_config.dirty_paths.iter().map(String::as_str))
         .map_err(IntoResponse::into_response)?;
+    // The catalog route authenticates an operator, validates grants, and audits
+    // the mutation. A generic property or section write cannot bypass it.
+    if !scoped_credential_mutation
+        && new_config.http_request.scoped_credentials
+            != commit.current_config().http_request.scoped_credentials
+    {
+        return Err(error_response(ConfigApiError::new(
+            ConfigApiCode::ValidationFailed,
+            "use the scoped credential API to change credential records",
+        )));
+    }
     if let Err(e) = zeroclaw_runtime::rpc::auth::validate_accepted_auth_config(&new_config) {
         return Err(error_response(ConfigApiError::new(
             ConfigApiCode::ValidationFailed,
@@ -1195,13 +1213,13 @@ pub async fn list_plugin_tls_credentials(
 struct PluginTlsCredentialMutation {
     instance: String,
     property: String,
-    operation: PluginTlsCredentialOperation,
+    operation: CredentialOperation,
     value: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum PluginTlsCredentialOperation {
+enum CredentialOperation {
     Create,
     Replace,
     Delete,
@@ -1275,17 +1293,15 @@ async fn mutate_plugin_tls_credential_inner(
         .get(&mutation.property)
         .is_some_and(|value| !value.is_empty());
     let (operation, value, configured, verb) = match (mutation.operation, mutation.value) {
-        (PluginTlsCredentialOperation::Create, Some(value)) if !present => {
+        (CredentialOperation::Create, Some(value)) if !present => {
             ("create", Some(value), true, Verb::Create)
         }
-        (PluginTlsCredentialOperation::Replace, Some(value)) if present => {
+        (CredentialOperation::Replace, Some(value)) if present => {
             ("replace", Some(value), true, Verb::Update)
         }
-        (PluginTlsCredentialOperation::Delete, None) if present => {
-            ("delete", None, false, Verb::Delete)
-        }
-        (PluginTlsCredentialOperation::Delete, Some(_))
-        | (PluginTlsCredentialOperation::Create | PluginTlsCredentialOperation::Replace, None) => {
+        (CredentialOperation::Delete, None) if present => ("delete", None, false, Verb::Delete),
+        (CredentialOperation::Delete, Some(_))
+        | (CredentialOperation::Create | CredentialOperation::Replace, None) => {
             return StatusCode::BAD_REQUEST.into_response();
         }
         _ => return StatusCode::CONFLICT.into_response(),
@@ -1359,6 +1375,291 @@ async fn mutate_plugin_tls_credential_inner(
     } else {
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HttpCredentialMutation {
+    name: String,
+    operation: CredentialOperation,
+    credential: Option<zeroclaw_config::schema::ScopedHttpCredential>,
+    permissions: Option<HttpCredentialGrant>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HttpCredentialGrant {
+    expected_revision: Option<String>,
+    http_use_allowed: bool,
+}
+
+struct ScopedCredentialAudit {
+    actor: Option<String>,
+    name: String,
+    kind: Option<&'static str>,
+    operation: &'static str,
+    grant: Option<serde_json::Value>,
+}
+
+impl ScopedCredentialAudit {
+    fn record(self, saved: bool) {
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                serde_json::json!({
+                    "actor": self.actor,
+                    "credential": self.name,
+                    "kind": self.kind,
+                    "operation": self.operation,
+                    "grant": self.grant,
+                    "saved": saved
+                })
+            ),
+            "Scoped credential mutation"
+        );
+    }
+}
+
+fn credential_revision_token(revision: zeroclaw_config::live::ConfigRevision) -> String {
+    format!("v1:{}:{}", revision.epoch(), revision.sequence())
+}
+
+pub async fn list_http_credentials(
+    State(state): State<AppState>,
+    principal: RequestPrincipal,
+) -> Response {
+    credential_no_store(
+        async {
+            use zeroclaw_config::{
+                schema::{ScopedHttpAuth, ScopedHttpCredential},
+                secrets::SecretStore,
+            };
+            let Ok(guard) = state.begin_config_commit().await else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            if let Err(denied) = crate::principal_gate::require_config_operator(&principal, &guard)
+            {
+                return denied.into_response();
+            }
+            let config = guard.current_config();
+            let Some(dir) = config.config_path.parent() else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            let store = SecretStore::new(dir, config.secrets.encrypt);
+            let mut rows = Vec::new();
+            let mut unavailable = Vec::new();
+            for (name, stored) in &config.http_request.scoped_credentials {
+                let decoded = if stored.starts_with("enc2:") {
+                    store.decrypt(stored)
+                } else {
+                    // The live config loader may already have decrypted secret fields.
+                    Ok(stored.clone())
+                };
+                let Ok(record) = decoded.and_then(|value| {
+                    serde_json::from_str::<ScopedHttpCredential>(&value).map_err(Into::into)
+                }) else {
+                    // Report only the alias: never expose ciphertext or parser errors.
+                    // The operator can delete it without decoding the stored record.
+                    unavailable.push(name);
+                    continue;
+                };
+                let kind = match &record.auth {
+                    ScopedHttpAuth::ApiKey { .. } => "api_key",
+                    ScopedHttpAuth::UserPassword { .. } => "user_password",
+                };
+                let header = match &record.auth {
+                    ScopedHttpAuth::ApiKey { header, .. } => Some(header),
+                    ScopedHttpAuth::UserPassword { .. } => None,
+                };
+                rows.push((
+                    name,
+                    serde_json::json!({
+                        "name": name, "origin": record.origin, "kind": kind,
+                        "header": header, "http_use_allowed": record.http_use_allowed,
+                        "revision": credential_revision_token(guard.published_revision())
+                    }),
+                ));
+            }
+            rows.sort_by_key(|(name, _)| *name);
+            unavailable.sort();
+            Json(serde_json::json!({
+                "encryption_enabled": config.secrets.encrypt,
+                "credentials": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+                "unavailable_credentials": unavailable
+            }))
+            .into_response()
+        }
+        .await,
+    )
+}
+
+pub async fn mutate_http_credential(
+    State(state): State<AppState>,
+    principal: RequestPrincipal,
+    body: axum::body::Bytes,
+) -> Response {
+    credential_no_store(
+        async {
+            use zeroclaw_config::{
+                schema::{ScopedHttpAuth, ScopedHttpCredential},
+                secrets::SecretStore,
+            };
+            let Ok(guard) = state.begin_config_commit().await else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            if let Err(denied) = crate::principal_gate::require_config_operator(&principal, &guard)
+            {
+                return denied.into_response();
+            }
+            let Ok(mutation) = serde_json::from_slice::<HttpCredentialMutation>(&body) else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            let mut config = guard.current_config();
+            let Some(dir) = config.config_path.parent() else {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            };
+            if !matches!(mutation.operation, CredentialOperation::Delete)
+                && (!config.secrets.encrypt
+                    || SecretStore::new(dir, true)
+                        .keyed_digest(b"http-credential-editor-readiness", b"")
+                        .is_err())
+            {
+                return StatusCode::PRECONDITION_FAILED.into_response();
+            }
+            if !ScopedHttpCredential::valid_name(&mutation.name)
+                || (matches!(mutation.operation, CredentialOperation::Create)
+                    && config.http_request.secrets.contains_key(&mutation.name))
+            {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            let credentials = &mut config.http_request.scoped_credentials;
+            let present = credentials.contains_key(&mutation.name);
+            let edit = match (mutation.operation, present) {
+                (CredentialOperation::Create, false) => (Verb::Create, "create"),
+                (CredentialOperation::Replace, true) => (Verb::Update, "replace"),
+                (CredentialOperation::Delete, true) => (Verb::Delete, "delete"),
+                _ => return StatusCode::CONFLICT.into_response(),
+            };
+            let store = SecretStore::new(dir, true);
+            let existing = || {
+                let stored = credentials.get(&mutation.name)?;
+                let decoded = if stored.starts_with("enc2:") {
+                    store.decrypt(stored).ok()?
+                } else {
+                    stored.clone()
+                };
+                serde_json::from_str::<ScopedHttpCredential>(&decoded).ok()
+            };
+            let (record, operation, grant) = match (mutation.credential, mutation.permissions) {
+                (None, Some(permissions)) if edit.1 == "replace" => {
+                    let Some(mut record) = existing() else {
+                        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                    };
+                    if permissions.expected_revision.as_deref()
+                        != Some(credential_revision_token(guard.published_revision()).as_str())
+                    {
+                        return StatusCode::CONFLICT.into_response();
+                    }
+                    record.http_use_allowed = permissions.http_use_allowed;
+                    (
+                        Some(record),
+                        "update_grant",
+                        Some(serde_json::json!(permissions.http_use_allowed)),
+                    )
+                }
+                (Some(mut record), None) if edit.1 != "delete" => {
+                    // Creation always starts denied. Rotation preserves the prior grant.
+                    record.http_use_allowed = if present {
+                        let Some(prior) = existing() else {
+                            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+                        };
+                        ScopedHttpCredential::https_origin(&record.origin).as_deref()
+                            == Some(prior.origin.as_str())
+                            && std::mem::discriminant(&record.auth)
+                                == std::mem::discriminant(&prior.auth)
+                            && prior.http_use_allowed
+                    } else {
+                        false
+                    };
+                    (Some(record), edit.1, None)
+                }
+                (None, None) if edit.1 == "delete" => (None, edit.1, None),
+                _ => return StatusCode::BAD_REQUEST.into_response(),
+            };
+            let prior = if record.is_none() { existing() } else { None };
+            let kind = record
+                .as_ref()
+                .or(prior.as_ref())
+                .map(|record| match &record.auth {
+                    ScopedHttpAuth::ApiKey { .. } => "api_key",
+                    ScopedHttpAuth::UserPassword { .. } => "user_password",
+                });
+            if let Some(mut credential) = record {
+                let Some(origin) =
+                    ScopedHttpCredential::configured_https_origin(&credential.origin)
+                else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                credential.origin = origin;
+                let valid = |value: &str| {
+                    !value.trim().is_empty()
+                        && value.len() <= 4096
+                        && !value.chars().any(char::is_control)
+                        && reject_masked_secret_value("", true, value).is_ok()
+                };
+                let valid_auth = match &credential.auth {
+                    ScopedHttpAuth::ApiKey { value, .. } => valid(value) && value.is_ascii(),
+                    ScopedHttpAuth::UserPassword { username, password } => {
+                        valid(username) && !username.contains(':') && valid(password)
+                    }
+                };
+                if !valid_auth {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                let Ok(ciphertext) = serde_json::to_string(&credential)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|value| SecretStore::new(dir, true).encrypt(&value))
+                else {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                };
+                credentials.insert(mutation.name.clone(), ciphertext);
+            } else {
+                credentials.remove(&mutation.name);
+            }
+            let path = format!("http_request.scoped_credentials.{}", mutation.name);
+            config.mark_dirty(&path);
+            let authorization = match authorize_config_write(
+                &principal,
+                ConfigWriteSet::default().with(path, edit.0),
+                &guard,
+            ) {
+                Ok(authorization) => authorization,
+                Err(denied) => return denied.into_response(),
+            };
+            let audit = ScopedCredentialAudit {
+                actor: crate::principal_gate::request_principal_id(&principal).map(str::to_owned),
+                name: mutation.name,
+                kind,
+                operation,
+                grant,
+            };
+            if let Err(response) = persist_and_swap_retaining(
+                &state,
+                authorization,
+                config,
+                guard,
+                Vec::new(),
+                Vec::new(),
+                Some(audit),
+            )
+            .await
+            {
+                return response;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        .await,
+    )
 }
 
 pub async fn handle_prop_get(
@@ -1486,6 +1787,7 @@ pub async fn handle_prop_put(
         _cfg_guard,
         agent_config_reservation.into_iter().collect(),
         annotations,
+        None,
     )
     .await
     {
@@ -1571,6 +1873,7 @@ pub async fn handle_prop_delete(
         _cfg_guard,
         agent_config_reservation.into_iter().collect(),
         Vec::new(),
+        None,
     )
     .await
     {
@@ -1981,6 +2284,7 @@ async fn delete_agent_cascade(
                 reload_controls,
                 working.clone(),
                 authorization,
+                false,
             )
             .await?;
             // Committed: advance the alias generation exactly once.
@@ -2194,6 +2498,7 @@ pub async fn handle_map_key(
             _cfg_guard,
             agent_config_reservation.into_iter().collect(),
             Vec::new(),
+            None,
         )
         .await
         {
@@ -2742,6 +3047,7 @@ async fn rename_agent_cascade(
                 reload_controls,
                 working.clone(),
                 authorization.expect("persisting rename was authorized"),
+                false,
             )
             .await?
         } else {
@@ -3234,6 +3540,7 @@ pub async fn handle_patch(
         _cfg_guard,
         agent_config_reservations,
         annotations,
+        None,
     )
     .await
     {
