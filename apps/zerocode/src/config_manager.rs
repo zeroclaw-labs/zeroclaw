@@ -7189,9 +7189,11 @@ fn edit_in_external_editor(
 mod tests {
     use super::*;
 
-    // Keep process-wide keymap overrides serialized through current-thread UI calls.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn client_binding_query_owns_printable_outer_keys_and_paste() {
         use crate::keymap::{Chord, ConfigTabAction as A, RebindableActions};
         let _g = crate::keymap::overrides::TEST_GUARD
@@ -7283,7 +7285,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn connection_editor_hints_follow_outer_section_routing() {
         use crate::keymap::{
             Chord, ConfigEditorAction as E, ConfigTabAction as A, RebindableActions,
@@ -8814,7 +8819,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_save_dispatches_scalar_choice_and_array_values_with_resolved_shortcut() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8874,7 +8882,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_cancel_and_mouse_discard_never_write_the_field_draft() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8934,7 +8945,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_left_out_of_changed_choice_asks_before_discarding() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8965,7 +8979,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_staged_secret_map_key_counts_as_pending() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8990,7 +9007,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_filtered_choice_cancel_clears_filter_before_canceling() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9040,7 +9060,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "env_test_lock and TEST_GUARD serialize global state; no spawned task locks either"
+    )]
     async fn config_connection_paste_and_resolved_actions_leave_parked_draft_untouched() {
         let _env = crate::test_support::env_test_lock();
         let _keys = crate::keymap::overrides::TEST_GUARD
@@ -9100,7 +9123,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_alt_section_binding_parks_scalar_draft_without_inserting_text() {
         let _keys = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9152,7 +9178,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_personality_save_preserves_content_baseline_and_second_save() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9202,7 +9231,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_personality_failed_external_import_keeps_draft_for_inline_retry() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9253,7 +9285,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_personality_keyboard_departure_stays_or_discards_without_writes() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9283,7 +9318,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_requires_confirmation_and_refreshes_each_family() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9380,7 +9418,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_blank_unchanged_and_cancel_send_no_rpc() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9416,7 +9457,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_failure_keeps_editable_name_and_requires_reconfirmation() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9483,7 +9527,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_lost_reply_reconciles_before_another_mutation() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9572,7 +9619,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_refresh_failure_does_not_retry_committed_mutation() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9614,7 +9664,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_is_rebindable_and_excludes_other_rows() {
         use crate::keymap::{Chord, ConfigTabAction};
         let _guard = crate::keymap::overrides::TEST_GUARD
@@ -9672,7 +9725,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_settings_cancel_preserves_context_and_rebinding() {
         use crate::keymap::Chord;
         let _guard = crate::keymap::overrides::TEST_GUARD
@@ -9720,7 +9776,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_settings_excludes_non_alias_paths_and_search_input() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9758,7 +9817,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_is_cleared_when_switching_sections() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9912,7 +9974,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_detail_row_click_routes_keyboard_to_the_list() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9993,7 +10058,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_add_mouse_and_keyboard_open_without_mutation() {
         use crate::keymap::Chord;
         let _guard = crate::keymap::overrides::TEST_GUARD
@@ -11795,7 +11863,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn multiline_save_refreshes_once_and_keeps_tab_and_cursor() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()

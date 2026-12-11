@@ -946,7 +946,10 @@ mod tests {
     }
 
     /// Verifies the exported compatibility wrapper retains the legacy UTF-8 boundary contract.
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "tests the deprecated floor_char_boundary wrapper the crate still exports"
+    )]
     #[test]
     fn floor_char_boundary_compatibility_wrapper_delegates_to_std() {
         let text = "abc😀def";

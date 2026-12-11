@@ -1688,7 +1688,6 @@ fn ephemeral_daemon_pid_alive(_pid: u32) -> bool {
 /// daemon disconnects it reconnects in-loop (keeping the cached UI alive
 /// and responsive) and rebuilds its panes against the recovered client.
 /// Returns when the user quits.
-#[allow(clippy::too_many_arguments)]
 pub async fn run(
     rpc: Arc<RpcClient>,
     term: &mut config_manager::Term,
@@ -3896,9 +3895,11 @@ pub(crate) mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    // Keep process-wide keymap overrides serialized through current-thread UI calls.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn binding_query_global_dispatch_keeps_quit_and_modified_shortcuts() {
         use crate::keymap::{Chord, RebindableActions};
         let _g = crate::keymap::overrides::TEST_GUARD
@@ -6140,7 +6141,10 @@ pub(crate) mod tests {
         assert!(should_handle_global_quit(&dispatch_state, false));
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn selected_code_composer_copy_bypasses_app_quit_confirmation() {
         let _guard = crate::keymap::overrides::TEST_GUARD
