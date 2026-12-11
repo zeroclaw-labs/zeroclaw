@@ -8,6 +8,7 @@ pub mod azure_openai;
 pub mod bedrock;
 pub mod catalog;
 pub mod compatible;
+mod conversation_affinity;
 pub mod copilot;
 pub mod decision;
 pub mod dispatch;
