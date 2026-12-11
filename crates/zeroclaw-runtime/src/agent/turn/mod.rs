@@ -1720,21 +1720,27 @@ pub(crate) fn run_tool_call_loop_with_guard<'a>(
     run_tool_call_loop_impl(p, None, None, repetition_guard)
 }
 
-pub async fn run_tool_call_loop(p: ToolLoop<'_>) -> Result<String> {
-    #[cfg(feature = "session-messages")]
-    if p.ingress.origin == zeroclaw_api::ingress::TurnOrigin::SubTurn {
-        use crate::rpc::dispatch::session_mail::SESSION_MAIL;
-        use zeroclaw_tools::sessions::SESSION_MESSAGE_SENDER;
+#[cfg(not(feature = "session-messages"))]
+pub fn run_tool_call_loop(
+    p: ToolLoop<'_>,
+) -> impl std::future::Future<Output = Result<String>> + '_ {
+    run_tool_call_loop_impl(p, None, None, None)
+}
 
+#[cfg(feature = "session-messages")]
+pub fn run_tool_call_loop(p: ToolLoop<'_>) -> futures_util::future::BoxFuture<'_, Result<String>> {
+    use crate::rpc::dispatch::session_mail::SESSION_MAIL;
+    use zeroclaw_tools::sessions::SESSION_MESSAGE_SENDER;
+
+    let nested_turn = p.ingress.origin == zeroclaw_api::ingress::TurnOrigin::SubTurn;
+    let turn = run_tool_call_loop_impl(p, None, None, None);
+    // Keep the tool-loop future off the caller's stack in either branch.
+    if nested_turn {
         // Nested loops can run in the same task as the parent RPC Chat turn.
-        return SESSION_MESSAGE_SENDER
-            .scope(
-                None,
-                SESSION_MAIL.scope(None, run_tool_call_loop_impl(p, None, None, None)),
-            )
-            .await;
+        Box::pin(SESSION_MESSAGE_SENDER.scope(None, SESSION_MAIL.scope(None, turn)))
+    } else {
+        Box::pin(turn)
     }
-    run_tool_call_loop_impl(p, None, None, None).await
 }
 
 async fn run_tool_call_loop_impl<'a>(
