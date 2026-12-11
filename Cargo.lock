@@ -14140,6 +14140,7 @@ name = "zeroclaw-commands"
 version = "0.9.0"
 dependencies = [
  "serde",
+ "zeroclaw-api",
 ]
 
 [[package]]
@@ -14306,6 +14307,21 @@ dependencies = [
  "zeroclaw-tools",
  "zeroclaw-tunnel",
  "zeroize",
+]
+
+[[package]]
+name = "zeroclaw-goal"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "uuid",
+ "zeroclaw-api",
+ "zeroclaw-commands",
+ "zeroclaw-config",
 ]
 
 [[package]]
@@ -14676,6 +14692,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-commands",
  "zeroclaw-config",
+ "zeroclaw-goal",
  "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-log",
