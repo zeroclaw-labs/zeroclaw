@@ -472,6 +472,15 @@ sections! {
     },
 }
 
+impl Section {
+    /// A schema-derived section can contain keyed entries without having a
+    /// picker. Only curated sections with a picker shape support that route.
+    #[must_use]
+    pub const fn has_picker(self) -> bool {
+        !matches!(self.shape(), SectionShape::DirectForm)
+    }
+}
+
 impl std::fmt::Display for Section {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
