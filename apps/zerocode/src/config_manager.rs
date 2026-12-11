@@ -19,7 +19,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::Modifier,
     text::{Line, Span, Text},
-    widgets::{List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -180,6 +180,46 @@ struct DetailOrigin {
     alias_tab: usize,
     cost_cursor: usize,
     field_cursor: usize,
+}
+
+enum ConfigMutation {
+    Delete {
+        path: String,
+        key: String,
+        costs: bool,
+    },
+    Reset {
+        prop: String,
+        prefix: String,
+        tab: Option<ConfigTab>,
+    },
+}
+
+impl ConfigMutation {
+    fn target(&self) -> String {
+        match self {
+            Self::Delete { path, key, .. } => format!("{path}.{key}"),
+            Self::Reset { prop, .. } => prop.clone(),
+        }
+    }
+}
+
+struct PendingConfigMutation {
+    action: ConfigMutation,
+    preview: Option<crate::client::ConfigDeletePlan>,
+    scroll: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MutationDialogInput {
+    AwaitingDraw,
+    AwaitingDrain,
+    Armed,
+}
+
+enum ConfigMutationDialog {
+    Confirm(PendingConfigMutation),
+    Outcome { message: String, scroll: u16 },
 }
 
 enum FilterEditAction {
@@ -400,6 +440,68 @@ fn localize_section_metadata(section: &mut ConfigSectionEntry) {
     localize_section_metadata_with(section, &crate::i18n::try_t_locale);
 }
 
+fn readable_field_label(path: &str) -> String {
+    crate::i18n::try_t(&config_i18n_key("field", path, Some("label"))).unwrap_or_else(|| {
+        path.split('.')
+            .map(|segment| {
+                segment
+                    .split(['_', '-'])
+                    .filter(|word| !word.is_empty())
+                    .map(|word| match word {
+                        "api" | "url" | "uri" | "id" | "mcp" | "tts" | "http" | "tls" | "json"
+                        | "rpc" | "cpu" | "gpu" => word.to_uppercase(),
+                        _ => {
+                            let mut chars = word.chars();
+                            chars.next().map_or_else(String::new, |first| {
+                                first.to_uppercase().collect::<String>() + chars.as_str()
+                            })
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join(" / ")
+    })
+}
+
+fn field_value_display(field: &ConfigFieldEntry) -> String {
+    if !field.populated {
+        crate::i18n::t("zc-config-field-unset")
+    } else if field.is_secret {
+        crate::i18n::t("zc-config-field-secret-set")
+    } else {
+        field.value.as_ref().map_or_else(
+            || crate::i18n::t("zc-config-field-value-unavailable"),
+            |value| match value {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            },
+        )
+    }
+}
+
+fn field_summary(text: &str, width: usize) -> String {
+    let text = text.replace(['\n', '\r', '\t'], " ");
+    if crate::display_width::display_width(&text) <= width {
+        return text;
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut summary = String::new();
+    let mut used = 0;
+    for (_, grapheme, cells) in crate::display_width::grapheme_widths(&text) {
+        if used + cells > width - 1 {
+            break;
+        }
+        summary.push_str(grapheme);
+        used += cells;
+    }
+    summary.push('…');
+    summary
+}
+
 /// Joined up/down display chords for list navigation footers.
 fn nav_keys() -> String {
     use crate::keymap::ConfigTabAction as A;
@@ -502,6 +604,12 @@ pub(crate) struct App {
     select_cursor: usize,
     select_items: Vec<String>,
     status_msg: Option<String>,
+    mutation_dialog: Option<ConfigMutationDialog>,
+    /// Created by each new dialog; only the renderer and outer input drain
+    /// advance this readiness state. A key handler cannot arm its own dialog.
+    mutation_input: std::cell::Cell<MutationDialogInput>,
+    /// Furthest the dialog text can scroll, measured at the last draw.
+    mutation_scroll_max: std::cell::Cell<u16>,
     /// The daemon's reason for refusing this principal its config sections
     /// (it lacks `config:read`), shown in place of the section list.
     refused: Option<String>,
@@ -585,6 +693,9 @@ impl App {
             select_cursor: 0,
             select_items: Vec::new(),
             status_msg: None,
+            mutation_dialog: None,
+            mutation_input: std::cell::Cell::new(MutationDialogInput::AwaitingDraw),
+            mutation_scroll_max: std::cell::Cell::new(0),
             refused: None,
             application_feedback: crate::config_application::ApplicationFeedback::new(),
             filter: None,
@@ -731,6 +842,10 @@ impl App {
         self.draw_sections_pane(frame, left, on_sections);
         self.last_section_pane_area = left;
 
+        if self.has_mutation_dialog() {
+            self.draw_mutation_confirmation(frame, right);
+            return;
+        }
         if self.section_filter_has_no_matches() {
             self.last_main_area = Rect::default();
             self.last_tab_area = None;
@@ -987,6 +1102,10 @@ impl App {
     fn bottom_hint(&self) -> String {
         use crate::keymap::{ConfigEditorAction as E, ConfigTabAction as T};
 
+        if self.has_mutation_dialog() {
+            return String::new();
+        }
+
         if self.application_feedback.details_open() {
             return format!(
                 "{}={}",
@@ -1008,16 +1127,41 @@ impl App {
                 )
             }
             Screen::AliasList { .. }
-                if self.zeroclaw_pane == ZeroclawPane::Detail
-                    && self.provider_alias_rename_available()
-                    && self.detail_filter().is_none() =>
+                if self.zeroclaw_pane == ZeroclawPane::Detail && self.detail_filter().is_none() =>
             {
-                format!(
-                    " {}={}  ?={}",
-                    tab_key(T::RenameAlias),
-                    crate::i18n::t("zc-config-footer-action-rename"),
-                    crate::i18n::t("zc-config-footer-action-help"),
-                )
+                let existing_row = if self.alias_list_has_tabs() && self.alias_tab == 1 {
+                    self.cost_cursor < self.cost_resources.len()
+                } else {
+                    self.alias_cursor < self.aliases.len()
+                };
+                let mut actions = Vec::new();
+                if self.provider_alias_rename_available() {
+                    let rename_key = tab_key(T::RenameAlias);
+                    if !rename_key.is_empty() {
+                        actions.push(format!(
+                            "{}={}",
+                            rename_key,
+                            crate::i18n::t("zc-config-footer-action-rename")
+                        ));
+                    }
+                }
+                let delete_key = tab_key(T::Delete);
+                if existing_row && !delete_key.is_empty() {
+                    actions.push(format!(
+                        "{}={}",
+                        delete_key,
+                        crate::i18n::t("zc-config-footer-action-delete")
+                    ));
+                }
+                if actions.is_empty() {
+                    default()
+                } else {
+                    format!(
+                        " {}  ?={}",
+                        actions.join("  "),
+                        crate::i18n::t("zc-config-footer-action-help"),
+                    )
+                }
             }
             Screen::FieldList { .. } if self.zeroclaw_pane == ZeroclawPane::Detail => {
                 if self.detail_filter().is_some() {
@@ -1054,7 +1198,7 @@ impl App {
                         _ => default(),
                     }
                 } else {
-                    let help = crate::i18n::t("zc-config-footer-action-help");
+                    let help = crate::i18n::t("zc-config-footer-action-field-details");
                     let rename = if self.provider_alias_rename_available() {
                         format!(
                             "  {}={}",
@@ -1064,12 +1208,26 @@ impl App {
                     } else {
                         String::new()
                     };
+                    let reset_key = tab_key(T::Reset);
+                    let reset = if !reset_key.is_empty()
+                        && self
+                            .fields
+                            .get(self.field_cursor)
+                            .is_some_and(|field| self.field_reset_available(field))
+                    {
+                        format!(
+                            "  {}={}",
+                            reset_key,
+                            crate::i18n::t("zc-config-footer-action-reset"),
+                        )
+                    } else {
+                        String::new()
+                    };
                     format!(
-                        " {}={}  {}={}{}  ?={}",
+                        " {}={}{}{}  ?={}",
                         tab_key(T::Enter),
                         crate::i18n::t("zc-config-footer-action-edit"),
-                        tab_key(T::DeleteRow),
-                        crate::i18n::t("zc-config-footer-action-reset"),
+                        reset,
                         rename,
                         help,
                     )
@@ -1238,6 +1396,10 @@ impl App {
     }
 
     async fn handle_key_inner(&mut self, key: KeyEvent, term: &mut Term) -> Result<bool> {
+        if self.has_mutation_dialog() {
+            self.handle_mutation_confirmation(key).await?;
+            return Ok(false);
+        }
         if self.pending_confirmation.is_some() {
             self.handle_confirmation(key, term).await?;
             return Ok(false);
@@ -1401,6 +1563,15 @@ impl App {
             return Ok(());
         }
 
+        if self.has_mutation_dialog() {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.scroll_mutation_dialog(false),
+                MouseEventKind::ScrollDown => self.scroll_mutation_dialog(true),
+                MouseEventKind::Down(_) => self.cancel_mutation_dialog(),
+                _ => {}
+            }
+            return Ok(());
+        }
         if self.pending_confirmation.is_some() {
             if mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left)
                 && let Some((stay, proceed)) = self.confirmation_buttons
@@ -1797,39 +1968,86 @@ impl App {
         }
     }
 
-    /// Compute the display label for each tab-visible field. Labels are paths
-    /// relative to the current screen prefix so nested fields stay distinct
-    /// (e.g. `tool_receipts.enabled` instead of just `enabled`).
-    fn field_labels_for_tab(&self, tab_indices: &[usize]) -> Vec<String> {
-        let screen_prefix: &str = match &self.screen {
-            Screen::FieldList { prefix, .. } => prefix.as_str(),
-            _ => "",
-        };
+    /// Match tab-visible fields by relative path or the full readable row label.
+    /// Return positions within `tab_indices` so every selection path uses the same order.
+    fn filtered_field_indices(&self, tab_indices: &[usize]) -> Vec<usize> {
+        let needle = self.detail_filter().map(|query| query.to_lowercase());
         tab_indices
             .iter()
-            .map(|&i| {
-                let path = self.fields[i].path.as_str();
-                let rel = if !screen_prefix.is_empty() {
-                    path.strip_prefix(screen_prefix)
-                        .and_then(|s| s.strip_prefix('.'))
-                        .unwrap_or(path)
-                } else {
-                    path
-                };
-                if rel.is_empty() {
-                    path.rsplit('.').next().unwrap_or(path).to_string()
-                } else {
-                    rel.to_string()
-                }
+            .enumerate()
+            .filter_map(|(position, &index)| {
+                let path = self.relative_field_path(&self.fields[index]);
+                let matches = needle.as_ref().is_none_or(|needle| {
+                    path.to_lowercase().contains(needle)
+                        || readable_field_label(path).to_lowercase().contains(needle)
+                });
+                matches.then_some(position)
             })
             .collect()
+    }
+
+    /// Label/help override keys are screen-relative and shared by sections
+    /// exposing the same relative path.
+    fn relative_field_path<'a>(&self, field: &'a ConfigFieldEntry) -> &'a str {
+        let prefix = match &self.screen {
+            Screen::FieldList { prefix, .. } | Screen::FieldEdit { prefix, .. } => prefix,
+            _ => return &field.path,
+        };
+        field
+            .path
+            .strip_prefix(prefix)
+            .and_then(|path| path.strip_prefix('.'))
+            .filter(|path| !path.is_empty())
+            .unwrap_or(&field.path)
+    }
+
+    fn selected_field_index(&self) -> Option<usize> {
+        match &self.screen {
+            Screen::FieldEdit { field_idx, .. } => Some(*field_idx),
+            Screen::FieldList { .. } if !self.is_composite_tab() => {
+                let tab_indices = self.tab_field_indices();
+                let visible = self.filtered_field_indices(&tab_indices);
+                visible
+                    .get(self.visible_field_cursor())
+                    .and_then(|&index| tab_indices.get(index))
+                    .copied()
+            }
+            _ => None,
+        }
+    }
+
+    fn field_description(&self, field: &ConfigFieldEntry) -> String {
+        translated_config_value(
+            config_i18n_key("field", self.relative_field_path(field), Some("help")),
+            &field.description,
+            &crate::i18n::try_t_locale,
+        )
+    }
+
+    fn field_details(&self) -> Option<String> {
+        let field = self.fields.get(self.selected_field_index()?)?;
+        let mut details = vec![
+            readable_field_label(self.relative_field_path(field)),
+            crate::i18n::t_args("zc-config-field-path", &[("path", &field.path)]),
+        ];
+        if field.is_env_overridden {
+            details.push(crate::i18n::t("zc-config-field-environment-override"));
+        }
+        let description = self.field_description(field);
+        if !description.is_empty() {
+            details.push(String::new());
+            details.push(description);
+        }
+        details.push(String::new());
+        details.push(crate::i18n::t("zc-config-field-current-value"));
+        details.push(field_value_display(field));
+        Some(details.join("\n"))
     }
 
     /// Helper: visible field count for the regular (non-composite) field list.
     fn visible_field_count(&self) -> usize {
         let tab_indices = self.tab_field_indices();
-        let tab_names = self.field_labels_for_tab(&tab_indices);
-        let filter_vis = self.filtered_indices(&tab_names);
+        let filter_vis = self.filtered_field_indices(&tab_indices);
         filter_vis.len()
     }
 
@@ -1896,8 +2114,7 @@ impl App {
             return self.filter_cursor;
         }
         let tab_indices = self.tab_field_indices();
-        let tab_names = self.field_labels_for_tab(&tab_indices);
-        let filter_vis = self.filtered_indices(&tab_names);
+        let filter_vis = self.filtered_field_indices(&tab_indices);
         let visible: Vec<usize> = filter_vis.iter().map(|&fi| tab_indices[fi]).collect();
         visible
             .iter()
@@ -1975,8 +2192,7 @@ impl App {
     /// Helper: set field cursor from visible position.
     fn set_visible_field_cursor(&mut self, pos: usize) {
         let tab_indices = self.tab_field_indices();
-        let tab_names = self.field_labels_for_tab(&tab_indices);
-        let filter_vis = self.filtered_indices(&tab_names);
+        let filter_vis = self.filtered_field_indices(&tab_indices);
         let visible: Vec<usize> = filter_vis.iter().map(|&fi| tab_indices[fi]).collect();
         if self.detail_filter().is_some() {
             self.filter_cursor = pos.min(filter_vis.len().saturating_sub(1));
@@ -2023,8 +2239,7 @@ impl App {
                     // handler. For now, no-op on composite tabs.
                 } else {
                     let tab_indices = self.tab_field_indices();
-                    let labels = self.field_labels_for_tab(&tab_indices);
-                    let visible = self.filtered_indices(&labels);
+                    let visible = self.filtered_field_indices(&tab_indices);
                     if let Some(&pos) = visible.get(self.visible_field_cursor()) {
                         let idx = tab_indices[pos];
                         self.deactivate_filter();
@@ -2242,6 +2457,28 @@ impl App {
 
     fn provider_alias_rename_available(&self) -> bool {
         self.provider_alias_rename_target().is_some()
+    }
+
+    fn field_reset_available(&self, field: &ConfigFieldEntry) -> bool {
+        if field.kind == PropKind::SecretMap {
+            return false;
+        }
+        // Configurable emits the full Rust type in config/list's type_hint.
+        // The daemon clears Option<T> on empty input; required scalars must
+        // instead parse it. Unknown type metadata must not enable a reset.
+        (field.type_hint.starts_with("Option<") && field.type_hint.ends_with('>'))
+            // Secret-map entries are String rows, but empty input removes
+            // their keys. Resolve their container from the same field list.
+            || (field.kind == PropKind::String
+                && field.is_secret
+                && self.fields.iter().any(|parent| {
+                    parent.kind == PropKind::SecretMap
+                        && field
+                            .path
+                            .strip_prefix(parent.path.as_str())
+                            .and_then(|suffix| suffix.strip_prefix('.'))
+                            .is_some_and(|key| !key.is_empty())
+                }))
     }
 
     fn start_alias_rename(&mut self) {
@@ -2932,32 +3169,11 @@ impl App {
             _ if into => {
                 self.activate_alias_list().await?;
             }
-            Some(ConfigTabAction::ToggleSecret) if self.alias_cursor < self.aliases.len() => {
+            Some(ConfigTabAction::Delete) if self.alias_cursor < self.aliases.len() => {
                 if let Screen::AliasList { map_path, .. } = &self.screen {
                     let alias = self.aliases[self.alias_cursor].clone();
                     let map_path = map_path.clone();
-                    match self.rpc.config_map_key_delete(&map_path, &alias).await {
-                        Ok(result) => {
-                            if result.changed {
-                                self.application_feedback
-                                    .record_saved(format!("{map_path}.{alias}"), result.revision);
-                            }
-                            self.status_msg = Some(crate::i18n::t_args(
-                                "zc-config-status-alias-deleted",
-                                &[("alias", &alias)],
-                            ));
-                            self.load_aliases(&map_path).await?;
-                            if self.alias_cursor > 0 && self.alias_cursor >= self.aliases.len() {
-                                self.alias_cursor = self.aliases.len().saturating_sub(1);
-                            }
-                        }
-                        Err(e) => {
-                            self.status_msg = Some(crate::i18n::t_args(
-                                "zc-config-status-delete-failed",
-                                &[("err", &e.to_string())],
-                            ));
-                        }
-                    }
+                    self.begin_delete_confirmation(map_path, alias, false).await;
                 }
             }
             _ => {}
@@ -3053,32 +3269,9 @@ impl App {
             Some(ConfigTabAction::Enter) => {
                 self.activate_alias_list().await?;
             }
-            Some(ConfigTabAction::DeleteRow | ConfigTabAction::ToggleSecret)
-                if self.cost_cursor < self.cost_resources.len() =>
-            {
+            Some(ConfigTabAction::Delete) if self.cost_cursor < self.cost_resources.len() => {
                 let resource = self.cost_resources[self.cost_cursor].clone();
-                match self.rpc.config_map_key_delete(&base, &resource).await {
-                    Ok(result) => {
-                        if result.changed {
-                            self.application_feedback
-                                .record_saved(format!("{base}.{resource}"), result.revision);
-                        }
-                        self.status_msg = Some(crate::i18n::t_args(
-                            "zc-config-status-alias-deleted",
-                            &[("alias", &resource)],
-                        ));
-                        self.load_cost_resources().await?;
-                        if self.cost_cursor > 0 && self.cost_cursor >= self.cost_resources.len() {
-                            self.cost_cursor = self.cost_resources.len().saturating_sub(1);
-                        }
-                    }
-                    Err(e) => {
-                        self.status_msg = Some(crate::i18n::t_args(
-                            "zc-config-status-delete-failed",
-                            &[("err", &e.to_string())],
-                        ));
-                    }
-                }
+                self.begin_delete_confirmation(base, resource, true).await;
             }
             _ => {}
         }
@@ -3511,8 +3704,7 @@ impl App {
 
         // Fields visible under active tab, then filtered by `/` query.
         let tab_indices = self.tab_field_indices();
-        let tab_names = self.field_labels_for_tab(&tab_indices);
-        let filter_vis = self.filtered_indices(&tab_names);
+        let filter_vis = self.filtered_field_indices(&tab_indices);
         // Map back to original field indices.
         let visible: Vec<usize> = filter_vis.iter().map(|&fi| tab_indices[fi]).collect();
 
@@ -3592,41 +3784,38 @@ impl App {
             Some(ConfigTabAction::Enter) if visible.contains(&self.field_cursor) => {
                 self.enter_field_edit(self.field_cursor, term).await;
             }
-            Some(ConfigTabAction::DeleteRow)
-                if self
-                    .fields
-                    .get(self.field_cursor)
-                    .is_some_and(|field| field.kind == PropKind::SecretMap) =>
+            Some(ConfigTabAction::Reset)
+                if visible.contains(&self.field_cursor)
+                    && self
+                        .fields
+                        .get(self.field_cursor)
+                        .is_some_and(|field| field.kind == PropKind::SecretMap) =>
             {
                 // The container row is not itself a value; entries are
                 // removed from their own `<path>.<KEY>` rows.
                 self.status_msg = Some(crate::i18n::t("zc-config-secret-map-delete-hint"));
             }
-            Some(ConfigTabAction::DeleteRow) => {
+            Some(ConfigTabAction::Reset) if visible.contains(&self.field_cursor) => {
                 if let Some(field) = self.fields.get(self.field_cursor) {
+                    if !self.field_reset_available(field) {
+                        self.status_msg =
+                            Some(crate::i18n::t("zc-config-status-reset-unavailable"));
+                        return Ok(());
+                    }
                     let prop = field.path.clone();
-                    let saved_cursor = self.field_cursor;
                     if let Screen::FieldList { prefix, .. } = &self.screen {
                         let prefix = prefix.clone();
-                        match self.rpc.config_delete(&prop).await {
-                            Ok(revision) => {
-                                self.application_feedback
-                                    .record_saved(prop.clone(), revision);
-                                self.status_msg = Some(crate::i18n::t_args(
-                                    "zc-config-status-field-reset",
-                                    &[("prop", &prop)],
-                                ));
-                                self.load_fields(&prefix).await?;
-                                self.field_cursor =
-                                    saved_cursor.min(self.fields.len().saturating_sub(1));
-                            }
-                            Err(e) => {
-                                self.status_msg = Some(crate::i18n::t_args(
-                                    "zc-config-status-delete-failed",
-                                    &[("err", &e.to_string())],
-                                ));
-                            }
-                        }
+                        self.show_mutation_dialog(ConfigMutationDialog::Confirm(
+                            PendingConfigMutation {
+                                action: ConfigMutation::Reset {
+                                    prop,
+                                    prefix,
+                                    tab: self.tab_names.get(self.active_tab).copied(),
+                                },
+                                preview: None,
+                                scroll: 0,
+                            },
+                        ));
                     }
                 }
             }
@@ -3636,6 +3825,428 @@ impl App {
     }
 
     // ── Composite tab helpers ──────────────────────────────────────
+
+    /// Record how far the dialog text can scroll at this size and clamp the
+    /// requested offset, so Down never scrolls the last line out of view.
+    fn clamp_mutation_scroll(&self, text: &Paragraph<'_>, area: Rect, scroll: u16) -> u16 {
+        let lines = u16::try_from(text.line_count(area.width)).unwrap_or(u16::MAX);
+        let max = lines.saturating_sub(area.height);
+        self.mutation_scroll_max.set(max);
+        scroll.min(max)
+    }
+
+    /// A reconnect rebuilds the Config pane. Carry a mutation result into the
+    /// replacement so an error or cleanup warning stays until dismissed; a
+    /// pending confirmation is dropped, since its preview came from the old
+    /// connection.
+    pub(crate) fn hand_off_mutation_outcome(&self, next: &mut App) {
+        if let Some(ConfigMutationDialog::Outcome { message, .. }) = self.mutation_dialog.as_ref() {
+            next.show_mutation_outcome(message.clone());
+        }
+    }
+
+    pub(crate) fn has_mutation_dialog(&self) -> bool {
+        self.mutation_dialog.is_some()
+    }
+
+    pub(crate) fn has_pending_mutation(&self) -> bool {
+        self.pending_mutation().is_some()
+    }
+
+    pub(crate) fn cancel_mutation_dialog(&mut self) {
+        self.mutation_dialog = None;
+    }
+
+    fn pending_mutation(&self) -> Option<&PendingConfigMutation> {
+        match self.mutation_dialog.as_ref() {
+            Some(ConfigMutationDialog::Confirm(pending)) => Some(pending),
+            _ => None,
+        }
+    }
+
+    fn show_mutation_dialog(&mut self, dialog: ConfigMutationDialog) {
+        self.mutation_dialog = Some(dialog);
+        self.mutation_input.set(MutationDialogInput::AwaitingDraw);
+        self.mutation_scroll_max.set(0);
+    }
+
+    fn show_mutation_outcome(&mut self, message: String) {
+        self.show_mutation_dialog(ConfigMutationDialog::Outcome { message, scroll: 0 });
+    }
+
+    /// Called only after a successful terminal draw. Discard type-ahead before
+    /// allowing Enter to confirm or dismiss this particular dialog.
+    pub(crate) fn arm_mutation_dialog_after_draw(
+        &mut self,
+        discard_buffered_input: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.has_mutation_dialog()
+            && self.mutation_input.get() == MutationDialogInput::AwaitingDrain
+        {
+            discard_buffered_input()?;
+            self.mutation_input.set(MutationDialogInput::Armed);
+        }
+        Ok(())
+    }
+
+    fn scroll_mutation_dialog(&mut self, down: bool) {
+        if let Some(dialog) = self.mutation_dialog.as_mut() {
+            let scroll = match dialog {
+                ConfigMutationDialog::Confirm(pending) => &mut pending.scroll,
+                ConfigMutationDialog::Outcome { scroll, .. } => scroll,
+            };
+            *scroll = if down {
+                scroll.saturating_add(1).min(self.mutation_scroll_max.get())
+            } else {
+                scroll.saturating_sub(1)
+            };
+        }
+    }
+
+    async fn begin_delete_confirmation(&mut self, path: String, key: String, costs: bool) {
+        match self.rpc.config_delete_plan(&path, &key).await {
+            Ok(preview)
+                if preview
+                    .as_ref()
+                    .is_none_or(|plan| plan.path == path && plan.key == key) =>
+            {
+                self.show_mutation_dialog(ConfigMutationDialog::Confirm(PendingConfigMutation {
+                    action: ConfigMutation::Delete { path, key, costs },
+                    preview,
+                    scroll: 0,
+                }));
+            }
+            Ok(_) => {
+                self.show_mutation_outcome(crate::i18n::t("zc-config-confirm-target-mismatch"))
+            }
+            Err(error) => self.show_mutation_outcome(crate::i18n::t_args(
+                "zc-config-confirm-preview-failed",
+                &[("err", &error.to_string())],
+            )),
+        }
+    }
+
+    async fn handle_mutation_confirmation(&mut self, key: KeyEvent) -> Result<()> {
+        use crate::keymap::{ConfigEditorAction as E, ConfigTabAction as T, GlobalAction as G};
+        if key.kind != KeyEventKind::Press {
+            return Ok(());
+        }
+        if E::from_chord(&key) == Some(E::Cancel)
+            || matches!(
+                T::from_chord(&key),
+                Some(T::Back | T::SectionNext | T::SectionPrev)
+            )
+            || matches!(
+                G::from_chord(&key),
+                Some(G::PaneNavLeft | G::PaneNavRight | G::Quit)
+            )
+        {
+            self.cancel_mutation_dialog();
+            return Ok(());
+        }
+        if E::from_chord(&key) == Some(E::Confirm)
+            && self.mutation_input.get() != MutationDialogInput::Armed
+        {
+            return Ok(());
+        }
+        if matches!(
+            self.mutation_dialog,
+            Some(ConfigMutationDialog::Outcome { .. })
+        ) && E::from_chord(&key) == Some(E::Confirm)
+        {
+            self.cancel_mutation_dialog();
+            return Ok(());
+        }
+        if E::from_chord(&key) != Some(E::Confirm) {
+            match T::from_chord(&key) {
+                Some(T::Up) => self.scroll_mutation_dialog(false),
+                Some(T::Down) => self.scroll_mutation_dialog(true),
+                _ => {}
+            }
+            return Ok(());
+        }
+        if self
+            .pending_mutation()
+            .is_some_and(|pending| pending.preview.as_ref().is_some_and(|plan| !plan.allowed))
+        {
+            return Ok(());
+        }
+        // Consume intent before any await. A transport or refresh failure cannot
+        // turn a second Enter into an automatic retry of an uncertain mutation.
+        let Some(ConfigMutationDialog::Confirm(pending)) = self.mutation_dialog.take() else {
+            return Ok(());
+        };
+        let target = pending.action.target();
+        match pending.action {
+            ConfigMutation::Delete { path, key, costs } => {
+                match self.rpc.config_map_key_delete(&path, &key).await {
+                    Ok(result) => {
+                        if result.deleted {
+                            self.application_feedback.record_saved(
+                                format!("{}.{}", result.path, result.key),
+                                result.revision,
+                            );
+                        }
+                        let mut status = if result.path != path || result.key != key {
+                            crate::i18n::t("zc-config-confirm-target-mismatch")
+                        } else if !result.deleted {
+                            crate::i18n::t_args(
+                                "zc-config-confirm-not-applied",
+                                &[("target", &target)],
+                            )
+                        } else {
+                            let refresh = if costs {
+                                self.rpc.config_map_keys(&path).await.map(|resources| {
+                                    self.cost_resources = resources;
+                                    self.cost_cursor = 0;
+                                })
+                            } else {
+                                self.load_aliases(&path).await
+                            };
+                            match refresh {
+                                Ok(()) => {
+                                    if costs {
+                                        self.cost_cursor = self
+                                            .cost_cursor
+                                            .min(self.cost_resources.len().saturating_sub(1));
+                                    } else {
+                                        self.alias_cursor = self
+                                            .alias_cursor
+                                            .min(self.aliases.len().saturating_sub(1));
+                                    }
+                                    crate::i18n::t_args(
+                                        "zc-config-confirm-deleted",
+                                        &[("target", &target)],
+                                    )
+                                }
+                                Err(error) => {
+                                    if costs {
+                                        self.cost_resources.clear();
+                                        self.cost_cursor = 0;
+                                    } else {
+                                        self.aliases.clear();
+                                        self.alias_enabled.clear();
+                                        self.alias_cursor = 0;
+                                    }
+                                    self.loaded_section = None;
+                                    crate::i18n::t_args(
+                                        "zc-config-confirm-deleted-refresh-failed",
+                                        &[("target", &target), ("err", &error.to_string())],
+                                    )
+                                }
+                            }
+                        };
+                        if let Some(warnings) =
+                            result.warnings.filter(|warnings| !warnings.is_empty())
+                        {
+                            status.push('\n');
+                            status.push_str(&crate::i18n::t_args(
+                                "zc-config-confirm-warnings",
+                                &[("warnings", &warnings.join("; "))],
+                            ));
+                        }
+                        self.status_msg = Some(status);
+                    }
+                    Err(error) => {
+                        self.status_msg = Some(crate::i18n::t_args(
+                            "zc-config-status-delete-failed",
+                            &[("err", &error.to_string())],
+                        ))
+                    }
+                }
+            }
+            ConfigMutation::Reset { prop, prefix, tab } => {
+                if !self
+                    .fields
+                    .iter()
+                    .find(|field| field.path == prop)
+                    .is_some_and(|field| self.field_reset_available(field))
+                {
+                    self.show_mutation_outcome(crate::i18n::t(
+                        "zc-config-status-reset-unavailable",
+                    ));
+                    return Ok(());
+                }
+                match self.rpc.config_delete(&prop).await {
+                    Ok(result) if result.prop != prop => {
+                        self.status_msg = Some(crate::i18n::t("zc-config-confirm-target-mismatch"))
+                    }
+                    Ok(result) if !result.deleted => {
+                        self.status_msg = Some(crate::i18n::t_args(
+                            "zc-config-confirm-not-applied",
+                            &[("target", &target)],
+                        ))
+                    }
+                    Ok(result) => {
+                        self.application_feedback
+                            .record_saved(prop.clone(), result.revision);
+                        self.status_msg = Some(match self.load_fields(&prefix).await {
+                            Ok(()) => {
+                                self.active_tab = tab
+                                    .and_then(|tab| {
+                                        self.tab_names
+                                            .iter()
+                                            .position(|candidate| *candidate == tab)
+                                    })
+                                    .unwrap_or(0);
+                                self.field_cursor = self
+                                    .fields
+                                    .iter()
+                                    .position(|field| field.path == prop)
+                                    .filter(|idx| self.tab_field_indices().contains(idx))
+                                    .or_else(|| self.tab_field_indices().first().copied())
+                                    .unwrap_or(0);
+                                crate::i18n::t_args(
+                                    "zc-config-status-field-reset",
+                                    &[("prop", &prop)],
+                                )
+                            }
+                            Err(error) => {
+                                self.fields.clear();
+                                self.tab_names.clear();
+                                self.active_tab = 0;
+                                self.field_cursor = 0;
+                                self.loaded_section = None;
+                                crate::i18n::t_args(
+                                    "zc-config-confirm-reset-refresh-failed",
+                                    &[("target", &target), ("err", &error.to_string())],
+                                )
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        self.status_msg = Some(crate::i18n::t_args(
+                            "zc-config-status-delete-failed",
+                            &[("err", &error.to_string())],
+                        ))
+                    }
+                }
+            }
+        }
+        if let Some(message) = self.status_msg.take() {
+            self.show_mutation_outcome(message);
+        }
+        Ok(())
+    }
+
+    fn mark_mutation_dialog_drawn(&self, content: Rect) {
+        if content.width > 0
+            && content.height > 0
+            && self.mutation_input.get() == MutationDialogInput::AwaitingDraw
+        {
+            self.mutation_input.set(MutationDialogInput::AwaitingDrain);
+        }
+    }
+
+    fn draw_mutation_confirmation(&self, frame: &mut Frame, area: Rect) {
+        if let Some(ConfigMutationDialog::Outcome { message, scroll }) =
+            self.mutation_dialog.as_ref()
+        {
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title(crate::i18n::t("zc-config-confirm-result-title"));
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(0), Constraint::Length(2)])
+                .split(inner);
+            self.mark_mutation_dialog_drawn(chunks[0]);
+            let text = Paragraph::new(message.as_str()).wrap(Wrap { trim: false });
+            let scroll = self.clamp_mutation_scroll(&text, chunks[0], *scroll);
+            frame.render_widget(text.scroll((scroll, 0)), chunks[0]);
+            let hint = crate::i18n::t_args(
+                "zc-config-confirm-result-hint",
+                &[
+                    (
+                        "confirm",
+                        &editor_key(crate::keymap::ConfigEditorAction::Confirm),
+                    ),
+                    (
+                        "cancel",
+                        &editor_key(crate::keymap::ConfigEditorAction::Cancel),
+                    ),
+                    ("navigate", &nav_keys()),
+                ],
+            );
+            frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: false }), chunks[1]);
+            return;
+        }
+        let Some(pending) = self.pending_mutation() else {
+            return;
+        };
+        let deleting = matches!(pending.action, ConfigMutation::Delete { .. });
+        let title = crate::i18n::t(if deleting {
+            "zc-config-confirm-delete-title"
+        } else {
+            "zc-config-confirm-reset-title"
+        });
+        let block = Block::default().borders(Borders::ALL).title(title);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(0), Constraint::Length(2)])
+            .split(inner);
+        self.mark_mutation_dialog_drawn(chunks[0]);
+        let mut lines = vec![Line::from(pending.action.target()), Line::default()];
+        if deleting {
+            if let Some(plan) = pending.preview.as_ref() {
+                if !plan.allowed {
+                    lines.push(Line::from(crate::i18n::t("zc-config-confirm-blocked")));
+                }
+                for site in &plan.blockers {
+                    lines.push(Line::from(crate::i18n::t_args(
+                        "zc-config-confirm-blocker",
+                        &[("path", &site.path)],
+                    )));
+                }
+                for site in &plan.scrubs {
+                    lines.push(Line::from(crate::i18n::t_args(
+                        "zc-config-confirm-scrub",
+                        &[("path", &site.path)],
+                    )));
+                }
+                if let Some(count) = plan.live_acp_sessions.filter(|count| *count > 0) {
+                    lines.push(Line::from(crate::i18n::t_args(
+                        "zc-config-confirm-live-sessions",
+                        &[("count", &count.to_string())],
+                    )));
+                }
+                if plan.cascades_owned_state {
+                    lines.push(Line::from(crate::i18n::t("zc-config-confirm-owned-state")));
+                }
+                lines.push(Line::from(crate::i18n::t("zc-config-confirm-rechecked")));
+            } else {
+                lines.push(Line::from(crate::i18n::t(
+                    "zc-config-confirm-preview-unavailable",
+                )));
+            }
+        } else {
+            lines.push(Line::from(crate::i18n::t("zc-config-confirm-reset-effect")));
+        }
+        let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let scroll = self.clamp_mutation_scroll(&text, chunks[0], pending.scroll);
+        frame.render_widget(text.scroll((scroll, 0)), chunks[0]);
+        let confirm = editor_key(crate::keymap::ConfigEditorAction::Confirm);
+        let cancel = editor_key(crate::keymap::ConfigEditorAction::Cancel);
+        let hint = if pending.preview.as_ref().is_some_and(|plan| !plan.allowed) {
+            crate::i18n::t_args(
+                "zc-config-confirm-cancel-hint",
+                &[("cancel", &cancel), ("navigate", &nav_keys())],
+            )
+        } else {
+            crate::i18n::t_args(
+                "zc-config-confirm-action-hint",
+                &[
+                    ("confirm", &confirm),
+                    ("cancel", &cancel),
+                    ("navigate", &nav_keys()),
+                ],
+            )
+        };
+        frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: false }), chunks[1]);
+    }
 
     /// Drop the cached composite-tab data for a section prefix, without
     /// issuing any request. A save inside a composite section can retarget
@@ -4027,7 +4638,7 @@ impl App {
                     }
                 }
             }
-            Some(ConfigTabAction::ToggleSecret) => {
+            Some(ConfigTabAction::Delete) => {
                 if let Some(skill) = self.skills_list.get(self.skills_cursor) {
                     let name = skill.name.clone();
                     let bundle = self.skills_bundle.clone();
@@ -5428,16 +6039,18 @@ impl App {
 
         // Fields visible under active tab, then filtered by `/` query.
         let tab_indices = self.tab_field_indices();
-        let tab_names = self.field_labels_for_tab(&tab_indices);
-        let filter_vis = self.filtered_indices(&tab_names);
+        let filter_vis = self.filtered_field_indices(&tab_indices);
         let visible: Vec<usize> = filter_vis.iter().map(|&fi| tab_indices[fi]).collect();
 
         if let Some(buf) = self.detail_filter() {
             render_filter_bar(frame, r.help, buf, &crate::i18n::t("zc-config-filter-list"));
-        } else if let Some(field) = self.fields.get(self.field_cursor) {
+        } else if let Some(field) = self.selected_field_index().and_then(|i| self.fields.get(i)) {
             frame.render_widget(
-                Paragraph::new(Span::styled(&field.description, theme::dim_style()))
-                    .wrap(Wrap { trim: false }),
+                Paragraph::new(Span::styled(
+                    self.field_description(field),
+                    theme::dim_style(),
+                ))
+                .wrap(Wrap { trim: false }),
                 r.help,
             );
         }
@@ -5450,30 +6063,23 @@ impl App {
                 .position(|&i| i == self.field_cursor)
                 .unwrap_or(0)
         };
-        let selected_field = visible.get(cursor).copied();
-
+        let row_width = r.main.width.saturating_sub(4) as usize;
+        let label_width = (row_width / 2).min(36);
         let items: Vec<ListItem> = visible
             .iter()
             .map(|&i| {
                 let f = &self.fields[i];
-                let short_name =
-                    &tab_names[tab_indices.iter().position(|&ti| ti == i).unwrap_or(0)];
-                let val_display = if f.kind == PropKind::SecretMap {
+                let label = field_summary(
+                    &readable_field_label(self.relative_field_path(f)),
+                    label_width,
+                );
+                let value = if f.kind == PropKind::SecretMap {
                     // Entries are listed as their own `<path>.<KEY>` rows;
                     // the container row is the add affordance.
                     crate::i18n::t("zc-config-secret-map-add")
-                } else if f.is_secret {
-                    "••••••".to_string()
                 } else {
-                    f.value
-                        .as_ref()
-                        .map(|v| match v {
-                            serde_json::Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        })
-                        .unwrap_or_else(|| "<unset>".to_string())
+                    field_value_display(f)
                 };
-
                 let setup_marker = f
                     .setup
                     .as_ref()
@@ -5487,17 +6093,16 @@ impl App {
                     })
                     .unwrap_or_default();
                 let env_marker = if f.is_env_overridden { " [env]" } else { "" };
-                let press_hint = if Some(i) == selected_field {
-                    let enter_key = tab_key(crate::keymap::ConfigTabAction::Enter);
-                    format!(
-                        "  \u{2500}\u{2192} {}",
-                        crate::i18n::t_args("zc-config-field-edit-hint", &[("keys", &enter_key)])
-                    )
-                } else {
-                    String::new()
-                };
-                let line =
-                    format!("{short_name}{setup_marker} = {val_display}{env_marker}{press_hint}");
+                let value_width = row_width.saturating_sub(
+                    crate::display_width::display_width(&label)
+                        + crate::display_width::display_width(&setup_marker)
+                        + 3
+                        + env_marker.len(),
+                );
+                let line = format!(
+                    "{label}{setup_marker} = {}{env_marker}",
+                    field_summary(&value, value_width)
+                );
 
                 let style = if f.populated {
                     theme::body_style()
@@ -5676,7 +6281,7 @@ impl App {
                             ),
                             (
                                 "archive_chord",
-                                &tab_key(crate::keymap::ConfigTabAction::ToggleSecret),
+                                &tab_key(crate::keymap::ConfigTabAction::Delete),
                             ),
                         ],
                     ),
@@ -5744,8 +6349,11 @@ impl App {
                 );
             } else {
                 frame.render_widget(
-                    Paragraph::new(Span::styled(&field.description, theme::dim_style()))
-                        .wrap(Wrap { trim: false }),
+                    Paragraph::new(Span::styled(
+                        self.field_description(field),
+                        theme::dim_style(),
+                    ))
+                    .wrap(Wrap { trim: false }),
                     r.help,
                 );
             }
@@ -5797,8 +6405,11 @@ impl App {
         } else {
             // Text input (masked for secrets) — help text always visible.
             frame.render_widget(
-                Paragraph::new(Span::styled(&field.description, theme::dim_style()))
-                    .wrap(Wrap { trim: false }),
+                Paragraph::new(Span::styled(
+                    self.field_description(field),
+                    theme::dim_style(),
+                ))
+                .wrap(Wrap { trim: false }),
                 r.help,
             );
             let type_prefix = crate::i18n::t("zc-config-field-type-prefix");
@@ -5909,7 +6520,7 @@ impl App {
     /// create/rename, personality/skills editor). Filters out the bracket-paste
     /// terminator bytes and normalises CRLF.
     pub(crate) async fn handle_paste(&mut self, text: &str) {
-        if self.application_feedback.details_open() {
+        if self.has_mutation_dialog() || self.application_feedback.details_open() {
             return;
         }
         if self.pending_confirmation.is_some() {
@@ -6082,6 +6693,9 @@ impl crate::widgets::HelpContext for App {
         }
         let mut node = self.zeroclaw_help_context();
         node.entries.insert(0, section_nav);
+        if self.zeroclaw_pane == ZeroclawPane::Detail {
+            node.description = self.field_details();
+        }
         node
     }
 }
@@ -6181,7 +6795,7 @@ impl App {
                             crate::i18n::t("zc-config-help-switch-tabs"),
                         ),
                         k(A::Enter, "zc-config-help-open-alias"),
-                        k(A::ToggleSecret, "zc-config-help-delete-alias"),
+                        k(A::Delete, "zc-config-help-delete-alias"),
                         back(),
                         help(),
                         E::spacer(),
@@ -6196,7 +6810,7 @@ impl App {
                     let mut entries = vec![
                         nav(),
                         E::new(open, crate::i18n::t("zc-config-help-open-alias")),
-                        k(A::ToggleSecret, "zc-config-help-delete-alias"),
+                        k(A::Delete, "zc-config-help-delete-alias"),
                         filter(),
                         back(),
                         help(),
@@ -6295,7 +6909,7 @@ impl App {
                                     ),
                                     nav(),
                                     k(A::Enter, "zc-config-help-edit-skill"),
-                                    k(A::ToggleSecret, "zc-config-help-archive-skill"),
+                                    k(A::Delete, "zc-config-help-archive-skill"),
                                     back(),
                                     help(),
                                     E::spacer(),
@@ -6416,7 +7030,7 @@ impl App {
             ));
         }
         entries.push(E::new(
-            tab_keys(A::DeleteRow),
+            tab_keys(A::Reset),
             crate::i18n::t("zc-config-help-reset-default"),
         ));
         entries.push(E::new(
@@ -7446,7 +8060,7 @@ mod tests {
         let rendered = render_config_120(&mut manager);
         assert!(rendered.contains("Filter sections: /MCP"));
         assert!(!rendered.contains("Filter list:"));
-        assert!(rendered.contains("first ="));
+        assert!(rendered.contains("First ="));
         manager
             .handle_key(key(KeyCode::Esc), &mut term)
             .await
@@ -7456,7 +8070,7 @@ mod tests {
         assert_eq!(manager.loaded_section, Some(1));
         assert_eq!(manager.field_cursor, 1);
         assert_eq!(manager.active_tab, 1);
-        assert!(render_config_120(&mut manager).contains("second ="));
+        assert!(render_config_120(&mut manager).contains("Second ="));
         assert_eq!(manager.zeroclaw_pane, ZeroclawPane::Sections);
         assert_eq!(
             calls.lock().unwrap().as_slice(),
@@ -7529,7 +8143,7 @@ mod tests {
         }
         let rendered = render_config_120(&mut manager);
         assert_eq!(rendered.matches("No matches").count(), 2);
-        assert!(!rendered.contains("second ="));
+        assert!(!rendered.contains("Second ="));
         assert!(manager.last_section_rows.is_empty());
         assert_eq!(manager.last_main_area, Rect::default());
         assert!(manager.last_tab_area.is_none());
@@ -7563,7 +8177,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(manager.section_cursor, 1);
-        assert!(render_config_120(&mut manager).contains("second ="));
+        assert!(render_config_120(&mut manager).contains("Second ="));
     }
 
     #[tokio::test]
@@ -7735,8 +8349,8 @@ mod tests {
             }
             assert!(manager.status_msg.is_some());
             let rendered = render_config_120(&mut manager);
-            assert!(!rendered.contains("first ="));
-            assert!(!rendered.contains("second ="));
+            assert!(!rendered.contains("First ="));
+            assert!(!rendered.contains("Second ="));
             assert_eq!(manager.last_main_area, Rect::default());
             assert!(manager.last_tab_area.is_none());
             manager
@@ -8084,7 +8698,12 @@ mod tests {
                     .iter()
                     .map(|cell| cell.symbol())
                     .collect();
-                let name = path.rsplit_once('.').unwrap().1;
+                let label_width =
+                    (manager.last_main_area.width.saturating_sub(4) as usize / 2).min(36);
+                let name = field_summary(
+                    &readable_field_label(path.rsplit_once('.').unwrap().1),
+                    label_width,
+                );
                 assert!(
                     text.contains(&format!("{name} [missing]")),
                     "{width} columns: {name}"
@@ -8122,6 +8741,206 @@ mod tests {
             group_key: String::new(),
             shape: None,
             cost_category: cost_category.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn field_label_overrides_use_screen_relative_paths() {
+        let mut manager = test_manager();
+        for (prefix, path, relative, label) in [
+            (
+                "agents.demo",
+                "agents.demo.precheck.timeout_secs",
+                "precheck.timeout_secs",
+                "Precheck timeout (seconds)",
+            ),
+            (
+                "runtime_profiles.demo",
+                "runtime_profiles.demo.max_cost_per_day_cents",
+                "max_cost_per_day_cents",
+                "Maximum cost per day (cents)",
+            ),
+        ] {
+            manager.screen = Screen::FieldList {
+                section_idx: 0,
+                prefix: prefix.into(),
+                breadcrumb: Vec::new(),
+            };
+            let field = field(path);
+            assert_eq!(manager.relative_field_path(&field), relative);
+            assert_eq!(readable_field_label(relative), label);
+        }
+    }
+
+    #[tokio::test]
+    async fn field_filter_matches_readable_labels_and_paths_for_help_and_editing() {
+        use crate::widgets::HelpContext;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        for (query, selected) in [
+            ("Forbidden Paths", 2),
+            ("fOrBiDdEn PaThS", 2),
+            ("forbidden_paths", 2),
+            ("Precheck timeout (seconds)", 3),
+            ("precheck.timeout_secs", 3),
+        ] {
+            let mut manager = test_manager();
+            manager.screen = Screen::FieldList {
+                section_idx: 0,
+                prefix: "agents.demo".into(),
+                breadcrumb: vec!["agents".into(), "demo".into()],
+            };
+            manager.zeroclaw_pane = ZeroclawPane::Detail;
+            manager.fields = vec![
+                field("agents.demo.other_forbidden_paths"),
+                field("agents.demo.enabled"),
+                field("agents.demo.forbidden_paths"),
+                field("agents.demo.precheck.timeout_secs"),
+            ];
+            manager.fields[0].tab = ConfigTab::Advanced;
+            for field in &mut manager.fields[1..] {
+                field.tab = ConfigTab::Settings;
+            }
+            manager.tab_names = vec![ConfigTab::Settings, ConfigTab::Advanced];
+            manager.field_cursor = 1;
+            manager.activate_filter(manager.visible_field_count());
+            manager.filter = Some(query.into());
+            manager.set_visible_field_cursor(0);
+
+            assert_eq!(manager.visible_field_count(), 1, "{query}");
+            assert_eq!(manager.selected_field_index(), Some(selected), "{query}");
+            let path = manager.fields[selected].path.clone();
+            assert!(manager.help_context().description.unwrap().contains(&path));
+            let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+            terminal
+                .draw(|frame| manager.draw_field_list(frame, frame.area(), 0, &[]))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            let label =
+                readable_field_label(manager.relative_field_path(&manager.fields[selected]));
+            assert!(text.contains(&format!("{label} =")), "{query}: {text}");
+            assert!(!text.contains("Enabled ="), "{query}: {text}");
+
+            let mut term = filter_test_term();
+            manager
+                .handle_field_list(key(KeyCode::Enter), &mut term)
+                .await
+                .unwrap();
+            assert!(manager.filter.is_none());
+            assert!(matches!(
+                manager.screen,
+                Screen::FieldEdit { field_idx, .. } if field_idx == selected
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn field_details_follow_filtered_selection_and_preserve_paths_and_masking() {
+        use crate::widgets::HelpContext;
+        let mut manager = test_manager();
+        manager.screen = Screen::FieldList {
+            section_idx: 0,
+            prefix: "agents.demo".into(),
+            breadcrumb: vec!["agents".into(), "demo".into()],
+        };
+        manager.zeroclaw_pane = ZeroclawPane::Detail;
+        let mut stale = field("agents.demo.enabled");
+        stale.description = "Old selection".into();
+        let mut selected = field("agents.demo.precheck.timeout_secs");
+        selected.description = "Timeout in seconds. Unset inherits the default.".into();
+        selected.value = Some(serde_json::json!("23"));
+        selected.populated = true;
+        selected.is_env_overridden = true;
+        manager.fields = vec![stale, selected];
+        manager.field_cursor = 0;
+        manager.filter = Some("precheck.timeout_secs".into());
+        manager.filter_origin = Some(FilterOrigin {
+            pane: ZeroclawPane::Detail,
+            section_cursor: 0,
+            active_tab: 0,
+            detail: None,
+        });
+        manager.filter_cursor = 0;
+        let details = manager.help_context().description.unwrap();
+        assert!(details.contains("Path: agents.demo.precheck.timeout_secs"));
+        assert!(details.contains(&manager.fields[1].description));
+        assert!(details.contains("Environment override is active."));
+        assert!(details.ends_with("23"));
+        assert!(!details.contains("Old selection"));
+
+        manager.fields[1].is_secret = true;
+        manager.fields[1].value = Some(serde_json::json!("must-stay-hidden"));
+        let details = manager.help_context().description.unwrap();
+        assert!(details.ends_with("Set (hidden)"));
+        assert!(!details.contains("must-stay-hidden"));
+        manager.fields[1].populated = false;
+        assert!(manager.field_details().unwrap().ends_with("<unset>"));
+        manager.filter = Some("no-matches".into());
+        assert!(manager.help_context().description.is_none());
+    }
+
+    #[tokio::test]
+    async fn field_details_are_read_only_in_an_editor_and_keep_complete_array_values() {
+        let mut manager = test_manager();
+        manager.screen = Screen::FieldEdit {
+            section_idx: 0,
+            prefix: "risk_profiles.demo".into(),
+            breadcrumb: vec!["risk_profiles".into(), "demo".into()],
+            field_idx: 0,
+        };
+        let mut array = field("risk_profiles.demo.allowed_commands");
+        array.kind = PropKind::StringArray;
+        array.populated = true;
+        let value = format!("[\"{}\"]", "long-item-".repeat(40));
+        array.value = Some(serde_json::json!(value));
+        manager.fields = vec![array];
+        manager.edit_buf = "unsaved draft".into();
+        assert!(manager.field_details().unwrap().ends_with(&value));
+        assert_eq!(manager.edit_buf, "unsaved draft");
+        assert_eq!(
+            manager.relative_field_path(&manager.fields[0]),
+            "allowed_commands"
+        );
+    }
+
+    #[tokio::test]
+    async fn field_rows_keep_value_summaries_visible_at_narrow_and_common_widths() {
+        use ratatui::{Terminal, backend::TestBackend};
+        for width in [60, 120] {
+            let mut manager = test_manager();
+            manager.screen = Screen::FieldList {
+                section_idx: 0,
+                prefix: "risk_profiles.demo".into(),
+                breadcrumb: vec!["risk_profiles".into(), "demo".into()],
+            };
+            let mut array = field("risk_profiles.demo.allowed_commands");
+            array.kind = PropKind::StringArray;
+            array.populated = true;
+            array.value = Some(serde_json::json!(format!("[\"{}\"]", "界".repeat(80))));
+            manager.fields = vec![array];
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal
+                .draw(|frame| manager.draw_field_list(frame, frame.area(), 0, &[]))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(text.contains("Allowed Commands = ["), "{width}: {text}");
+            assert!(
+                text.contains('…'),
+                "long array should visibly indicate omitted content"
+            );
+            assert!(manager.field_details().unwrap().contains(&"界".repeat(80)));
         }
     }
 
@@ -9884,7 +10703,7 @@ mod tests {
             path: path.to_string(),
             category: String::new(),
             kind: PropKind::String,
-            type_hint: String::new(),
+            type_hint: "Option<String>".into(),
             value: None,
             populated: false,
             is_secret: false,
@@ -10260,6 +11079,938 @@ mod tests {
             }
         });
         (manager, calls)
+    }
+
+    fn confirmation_manager(
+        respond: impl Fn(
+            &serde_json::Value,
+        )
+            -> std::result::Result<serde_json::Value, crate::jsonrpc::JsonRpcError>
+        + Send
+        + 'static,
+    ) -> (App, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(16);
+        let outbound = Arc::new(crate::jsonrpc::RpcOutbound::new(tx));
+        let manager = App::new(
+            Arc::new(RpcClient::with_rpc(Arc::clone(&outbound))),
+            std::path::Path::new("/tmp"),
+        );
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Some(raw) = rx.recv().await {
+                let request: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                recorded.lock().unwrap().push(request.clone());
+                let id = request["id"].as_str().unwrap();
+                match respond(&request) {
+                    Ok(value) => outbound.dispatch_response(id, Some(value), None),
+                    Err(error) => outbound.dispatch_response(id, None, Some(error)),
+                }
+            }
+        });
+        (manager, requests)
+    }
+
+    fn confirmation_response(
+        request: &serde_json::Value,
+    ) -> std::result::Result<serde_json::Value, crate::jsonrpc::JsonRpcError> {
+        use serde_json::json;
+        match request["method"].as_str().unwrap() {
+            "config/delete-plan" => Err(crate::jsonrpc::JsonRpcError {
+                code: crate::jsonrpc::error_codes::METHOD_NOT_FOUND,
+                message: "unavailable".into(),
+                data: None,
+            }),
+            "config/map-key-delete" => Ok(
+                json!({"path": request["params"]["path"], "key": request["params"]["key"], "deleted": true}),
+            ),
+            "config/delete" => Ok(json!({"prop": request["params"]["prop"], "deleted": true})),
+            "config/map-keys" => Ok(json!({"keys": []})),
+            "config/list" => {
+                let mut first = field("a.first");
+                first.tab = ConfigTab::Connection;
+                let mut second = field("a.second");
+                second.tab = ConfigTab::Advanced;
+                Ok(json!({"entries": [first, second]}))
+            }
+            other => panic!("unexpected request: {other}"),
+        }
+    }
+
+    fn confirmation_term() -> Term {
+        ratatui::Terminal::with_options(
+            WideCellCleanupBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+            },
+        )
+        .unwrap()
+    }
+
+    fn draw_and_arm_mutation_dialog(manager: &mut App) {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| manager.draw_into(frame, frame.area()))
+            .unwrap();
+        manager.arm_mutation_dialog_after_draw(|| Ok(())).unwrap();
+        assert!(manager.mutation_input.get() == MutationDialogInput::Armed);
+    }
+
+    fn prepare_alias_confirmation(manager: &mut App) {
+        manager.sections = vec![entry_with_cost("providers.models", "models")];
+        manager.screen = Screen::AliasList {
+            section_idx: 0,
+            map_path: "providers.models.test".into(),
+            breadcrumb: vec!["providers.models".into(), "test".into()],
+        };
+        manager.aliases = vec!["first".into(), "second".into()];
+        manager.zeroclaw_pane = ZeroclawPane::Detail;
+    }
+
+    #[tokio::test]
+    async fn config_delete_footer_tracks_available_action_and_resolved_binding() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        crate::keymap::overrides::set_row(
+            "config_tab",
+            "toggle_secret",
+            vec![crate::keymap::Chord::char('z')],
+        );
+        let mut manager = test_manager();
+        prepare_alias_confirmation(&mut manager);
+        let delete_hint = format!("z={}", crate::i18n::t("zc-config-footer-action-delete"));
+        // A provider alias also offers rename; both actions must be listed.
+        let rename_hint = format!(
+            "{}={}",
+            tab_key(crate::keymap::ConfigTabAction::RenameAlias),
+            crate::i18n::t("zc-config-footer-action-rename")
+        );
+        assert!(manager.bottom_hint().contains(&delete_hint));
+        assert!(manager.bottom_hint().contains(&rename_hint));
+
+        manager.alias_cursor = manager.aliases.len();
+        assert!(!manager.bottom_hint().contains(&delete_hint));
+        manager.alias_tab = 1;
+        manager.cost_resources = vec!["priced-model".into()];
+        assert!(manager.bottom_hint().contains(&delete_hint));
+        manager.cost_cursor = manager.cost_resources.len();
+        manager.alias_cursor = 0;
+        assert!(!manager.bottom_hint().contains(&delete_hint));
+
+        manager.alias_tab = 0;
+        manager.filter = Some(String::new());
+        manager.filter_origin = Some(FilterOrigin {
+            pane: ZeroclawPane::Detail,
+            section_cursor: 0,
+            active_tab: 0,
+            detail: None,
+        });
+        assert!(!manager.bottom_hint().contains(&delete_hint));
+        manager.filter = None;
+        manager.filter_origin = None;
+        manager.zeroclaw_pane = ZeroclawPane::Sections;
+        assert!(!manager.bottom_hint().contains(&delete_hint));
+        manager.zeroclaw_pane = ZeroclawPane::Detail;
+        crate::keymap::overrides::set_row("config_tab", "toggle_secret", vec![]);
+        assert!(
+            !manager
+                .bottom_hint()
+                .contains(&crate::i18n::t("zc-config-footer-action-delete"))
+        );
+        crate::keymap::overrides::reset();
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_reset_non_clearable_fields_do_not_offer_or_confirm_reset() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        for (kind, type_hint, value) in [
+            (PropKind::Integer, "usize", serde_json::json!(20)),
+            (PropKind::Bool, "bool", serde_json::json!(true)),
+            (PropKind::Float, "f64", serde_json::json!(0.7)),
+            (PropKind::Enum, "StreamMode", serde_json::json!("auto")),
+            (PropKind::String, "String", serde_json::json!("configured")),
+            (
+                PropKind::StringArray,
+                "Vec<String>",
+                serde_json::json!(["a"]),
+            ),
+            (PropKind::Integer, "", serde_json::json!(20)),
+        ] {
+            let prop = "runtime_profiles.default.max_tool_iterations";
+            let mut configured = field(prop);
+            configured.kind = kind;
+            configured.type_hint = type_hint.into();
+            configured.value = Some(value);
+            configured.populated = true;
+            configured.is_secret = kind == PropKind::String;
+            let (mut manager, requests) = confirmation_manager(move |request| {
+                assert_eq!(request["method"], "config/list");
+                Ok(serde_json::json!({"entries": [configured.clone()]}))
+            });
+            manager
+                .load_fields("runtime_profiles.default")
+                .await
+                .unwrap();
+            manager.screen = Screen::FieldList {
+                section_idx: 0,
+                prefix: "runtime_profiles.default".into(),
+                breadcrumb: vec!["runtime_profiles".into(), "default".into()],
+            };
+            manager.zeroclaw_pane = ZeroclawPane::Detail;
+            assert!(manager.fields[0].populated);
+            assert!(
+                !manager
+                    .bottom_hint()
+                    .contains(&crate::i18n::t("zc-config-footer-action-reset")),
+                "{kind:?} {type_hint}"
+            );
+            let before = requests.lock().unwrap().len();
+            let mut term = confirmation_term();
+            manager
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+                    &mut term,
+                )
+                .await
+                .unwrap();
+            assert!(!manager.has_mutation_dialog(), "{kind:?} {type_hint}");
+            assert_eq!(
+                manager.status_msg,
+                Some(crate::i18n::t("zc-config-status-reset-unavailable"))
+            );
+            assert_eq!(manager.fields[0].path, prop);
+            assert!(manager.fields[0].populated);
+            assert_eq!(requests.lock().unwrap().len(), before);
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_reset_clearable_fields_confirm_and_delete_once() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        for (kind, type_hint, value, secret_map_entry) in [
+            (
+                PropKind::Integer,
+                "Option<usize>",
+                serde_json::json!(20),
+                false,
+            ),
+            (
+                PropKind::String,
+                "Option<String>",
+                serde_json::json!("configured"),
+                false,
+            ),
+            (
+                PropKind::Float,
+                "Option<f64>",
+                serde_json::json!(0.7),
+                false,
+            ),
+            (
+                PropKind::Bool,
+                "Option<bool>",
+                serde_json::json!(true),
+                false,
+            ),
+            // Secret-map keys can contain dots and do not have Option types.
+            (PropKind::String, "String", serde_json::json!("****"), true),
+        ] {
+            let prefix = if secret_map_entry {
+                "mcp.servers.test"
+            } else {
+                "runtime_profiles.default"
+            };
+            let prop = if secret_map_entry {
+                "mcp.servers.test.env.HEADER.NAME"
+            } else {
+                "runtime_profiles.default.limit"
+            };
+            let mut configured = field(prop);
+            configured.kind = kind;
+            configured.type_hint = type_hint.into();
+            configured.value = Some(value);
+            configured.populated = true;
+            configured.is_secret = secret_map_entry;
+            let mut entries = vec![configured];
+            if secret_map_entry {
+                entries.push(secret_map_field("mcp.servers.test.env"));
+            }
+            let (mut manager, requests) = confirmation_manager(move |request| {
+                if request["method"] == "config/list" {
+                    Ok(serde_json::json!({"entries": entries.clone()}))
+                } else {
+                    confirmation_response(request)
+                }
+            });
+            manager.load_fields(prefix).await.unwrap();
+            manager.screen = Screen::FieldList {
+                section_idx: 0,
+                prefix: prefix.into(),
+                breadcrumb: vec![prefix.into()],
+            };
+            manager.zeroclaw_pane = ZeroclawPane::Detail;
+            let reset_hint = format!("d={}", crate::i18n::t("zc-config-footer-action-reset"));
+            assert!(manager.bottom_hint().contains(&reset_hint));
+            crate::keymap::overrides::set_row("config_tab", "delete_row", vec![]);
+            assert!(
+                !manager
+                    .bottom_hint()
+                    .contains(&crate::i18n::t("zc-config-footer-action-reset"))
+            );
+            crate::keymap::overrides::set_row(
+                "config_tab",
+                "delete_row",
+                vec![crate::keymap::Chord::char('z')],
+            );
+            assert!(manager.bottom_hint().contains(&format!(
+                "z={}",
+                crate::i18n::t("zc-config-footer-action-reset")
+            )));
+            let before = requests.lock().unwrap().len();
+            let mut term = confirmation_term();
+            manager
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
+                    &mut term,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                manager.pending_mutation().map(|pending| &pending.action),
+                Some(ConfigMutation::Reset { prop: target, .. }) if target == prop
+            ));
+            assert_eq!(requests.lock().unwrap().len(), before);
+            draw_and_arm_mutation_dialog(&mut manager);
+            manager
+                .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+                .await
+                .unwrap();
+            assert!(matches!(
+                manager.mutation_dialog.as_ref(),
+                Some(ConfigMutationDialog::Outcome { message, .. })
+                    if message == &crate::i18n::t_args("zc-config-status-field-reset", &[("prop", prop)])
+            ));
+            let recorded = requests.lock().unwrap();
+            let deletes: Vec<_> = recorded
+                .iter()
+                .filter(|request| request["method"] == "config/delete")
+                .collect();
+            assert_eq!(deletes.len(), 1);
+            assert_eq!(deletes[0]["params"], serde_json::json!({"prop": prop}));
+            assert_eq!(recorded.len(), before + 2);
+            crate::keymap::overrides::reset();
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_reset_confirmation_rechecks_clearability_without_rpc() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        for missing in [false, true] {
+            let (mut manager, requests) = confirmation_manager(confirmation_response);
+            prepare_alias_confirmation(&mut manager);
+            let mut configured = field("runtime_profiles.default.max_tool_iterations");
+            configured.kind = PropKind::Integer;
+            configured.type_hint = "Option<usize>".into();
+            configured.value = Some(serde_json::json!(20));
+            configured.populated = true;
+            manager.fields = vec![configured];
+            manager.screen = Screen::FieldList {
+                section_idx: 0,
+                prefix: "runtime_profiles.default".into(),
+                breadcrumb: vec!["runtime_profiles".into(), "default".into()],
+            };
+            let mut term = confirmation_term();
+            manager
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+                    &mut term,
+                )
+                .await
+                .unwrap();
+            assert!(manager.has_pending_mutation());
+            // A pending intent must not bypass newer field metadata.
+            if missing {
+                manager.fields.clear();
+            } else {
+                manager.fields[0].type_hint = "usize".into();
+            }
+            draw_and_arm_mutation_dialog(&mut manager);
+            let before = requests.lock().unwrap().len();
+            manager
+                .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+                .await
+                .unwrap();
+            assert!(matches!(
+                manager.mutation_dialog.as_ref(),
+                Some(ConfigMutationDialog::Outcome { message, .. })
+                    if message == &crate::i18n::t("zc-config-status-reset-unavailable")
+            ));
+            assert_eq!(requests.lock().unwrap().len(), before);
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_confirmation_type_ahead_cannot_delete_or_reset_before_draw_and_drain() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        for reset in [false, true] {
+            let (mut manager, requests) = confirmation_manager(confirmation_response);
+            prepare_alias_confirmation(&mut manager);
+            let trigger = if reset {
+                manager.fields = vec![field("a.first")];
+                manager.screen = Screen::FieldList {
+                    section_idx: 0,
+                    prefix: "a".into(),
+                    breadcrumb: vec!["a".into()],
+                };
+                KeyCode::Char('d')
+            } else {
+                KeyCode::Char('x')
+            };
+            let mut term = confirmation_term();
+            let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+            manager.handle_key(key(trigger), &mut term).await.unwrap();
+            assert!(manager.has_pending_mutation());
+            let before = requests.lock().unwrap().len();
+            // Neither an early barrier call nor a plain Press can arm a dialog.
+            manager
+                .arm_mutation_dialog_after_draw(|| panic!("dialog has not been drawn"))
+                .unwrap();
+            manager
+                .handle_key(key(KeyCode::Enter), &mut term)
+                .await
+                .unwrap();
+            assert!(manager.has_pending_mutation());
+            assert_eq!(requests.lock().unwrap().len(), before);
+
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            terminal
+                .draw(|frame| manager.draw_into(frame, frame.area()))
+                .unwrap();
+            manager
+                .handle_key(key(KeyCode::Enter), &mut term)
+                .await
+                .unwrap();
+            assert!(manager.has_pending_mutation());
+            assert_eq!(requests.lock().unwrap().len(), before);
+            assert!(
+                manager
+                    .arm_mutation_dialog_after_draw(|| anyhow::bail!("input drain failed"))
+                    .is_err()
+            );
+            manager
+                .handle_key(key(KeyCode::Enter), &mut term)
+                .await
+                .unwrap();
+            assert!(manager.has_pending_mutation());
+            assert_eq!(requests.lock().unwrap().len(), before);
+
+            manager.arm_mutation_dialog_after_draw(|| Ok(())).unwrap();
+            // Later frames must not discard fresh operator input again.
+            terminal
+                .draw(|frame| manager.draw_into(frame, frame.area()))
+                .unwrap();
+            manager
+                .arm_mutation_dialog_after_draw(|| panic!("dialog is already armed"))
+                .unwrap();
+            manager
+                .handle_key(key(KeyCode::Enter), &mut term)
+                .await
+                .unwrap();
+            assert!(!manager.has_pending_mutation());
+            manager
+                .handle_key(key(KeyCode::Enter), &mut term)
+                .await
+                .unwrap();
+            assert!(manager.has_mutation_dialog());
+            let mutation_method = if reset {
+                "config/delete"
+            } else {
+                "config/map-key-delete"
+            };
+            assert_eq!(
+                requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|request| request["method"] == mutation_method)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_confirmation_cancels_without_mutation_and_confirms_captured_target_once() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        let (mut manager, requests) = confirmation_manager(confirmation_response);
+        prepare_alias_confirmation(&mut manager);
+        let mut term = confirmation_term();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for cancel in [KeyCode::Esc, KeyCode::Tab] {
+            manager
+                .handle_key(key(KeyCode::Char('x')), &mut term)
+                .await
+                .unwrap();
+            assert!(manager.pending_mutation().is_some());
+            assert!(manager.pending_mutation().unwrap().preview.is_none());
+            manager.handle_key(key(cancel), &mut term).await.unwrap();
+            assert!(!manager.has_mutation_dialog());
+        }
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|request| request["method"] == "config/delete-plan")
+        );
+        manager
+            .handle_key(key(KeyCode::Char('x')), &mut term)
+            .await
+            .unwrap();
+        manager
+            .handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                    column: 1,
+                    row: 2,
+                    modifiers: KeyModifiers::NONE,
+                },
+                Rect::new(0, 0, 100, 30),
+                &mut term,
+            )
+            .await
+            .unwrap();
+        assert!(!manager.has_mutation_dialog());
+        assert!(matches!(manager.screen, Screen::AliasList { .. }));
+        manager
+            .handle_key(key(KeyCode::Char('x')), &mut term)
+            .await
+            .unwrap();
+        manager.alias_cursor = 1;
+        manager.filter = Some("unchanged".into());
+        manager.handle_paste("unsafe\n").await;
+        assert_eq!(manager.filter.as_deref(), Some("unchanged"));
+        draw_and_arm_mutation_dialog(&mut manager);
+        let mut repeat = key(KeyCode::Enter);
+        repeat.kind = KeyEventKind::Repeat;
+        manager.handle_key(repeat, &mut term).await.unwrap();
+        assert!(manager.pending_mutation().is_some());
+        manager
+            .handle_key(key(KeyCode::Enter), &mut term)
+            .await
+            .unwrap();
+        assert!(manager.pending_mutation().is_none());
+        let mutations: Vec<_> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"] == "config/map-key-delete")
+            .cloned()
+            .collect();
+        assert_eq!(mutations.len(), 1);
+        assert_eq!(
+            mutations[0]["params"],
+            serde_json::json!({"path": "providers.models.test", "key": "first"})
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_confirmation_reset_keeps_tab_and_cost_delete_uses_the_cost_map() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        let (mut manager, requests) = confirmation_manager(confirmation_response);
+        let mut term = confirmation_term();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        prepare_alias_confirmation(&mut manager);
+        manager.alias_tab = 1;
+        manager.cost_resources = vec!["priced-model".into()];
+        manager
+            .handle_key(key(KeyCode::Char('d')), &mut term)
+            .await
+            .unwrap();
+        assert!(!manager.has_mutation_dialog());
+        manager
+            .handle_key(key(KeyCode::Char('x')), &mut term)
+            .await
+            .unwrap();
+        draw_and_arm_mutation_dialog(&mut manager);
+        manager
+            .handle_key(key(KeyCode::Enter), &mut term)
+            .await
+            .unwrap();
+        assert_eq!(
+            requests.lock().unwrap()[1]["params"],
+            serde_json::json!({"path": "cost.rates.providers.models.test", "key": "priced-model"})
+        );
+        draw_and_arm_mutation_dialog(&mut manager);
+        manager
+            .handle_key(key(KeyCode::Enter), &mut term)
+            .await
+            .unwrap();
+        let mut first = field("a.first");
+        first.tab = ConfigTab::Connection;
+        let mut second = field("a.second");
+        second.tab = ConfigTab::Advanced;
+        manager.fields = vec![first, second];
+        manager.tab_names = vec![ConfigTab::Connection, ConfigTab::Advanced];
+        manager.active_tab = 1;
+        manager.field_cursor = 1;
+        manager.screen = Screen::FieldList {
+            section_idx: 0,
+            prefix: "a".into(),
+            breadcrumb: vec!["a".into()],
+        };
+        let before = requests.lock().unwrap().len();
+        let field_kind = manager.fields[1].kind;
+        manager.fields[1].kind = PropKind::SecretMap;
+        manager
+            .handle_key(key(KeyCode::Char('d')), &mut term)
+            .await
+            .unwrap();
+        assert!(!manager.has_mutation_dialog());
+        assert_eq!(requests.lock().unwrap().len(), before);
+        manager.fields[1].kind = field_kind;
+        manager
+            .handle_key(key(KeyCode::Char('d')), &mut term)
+            .await
+            .unwrap();
+        assert_eq!(requests.lock().unwrap().len(), before);
+        manager
+            .handle_key(key(KeyCode::Esc), &mut term)
+            .await
+            .unwrap();
+        assert_eq!(requests.lock().unwrap().len(), before);
+        manager
+            .handle_key(key(KeyCode::Char('d')), &mut term)
+            .await
+            .unwrap();
+        draw_and_arm_mutation_dialog(&mut manager);
+        manager
+            .handle_key(key(KeyCode::Enter), &mut term)
+            .await
+            .unwrap();
+        assert_eq!(manager.active_tab, 1);
+        assert_eq!(manager.field_cursor, 1);
+        assert_eq!(
+            requests.lock().unwrap()[before]["params"],
+            serde_json::json!({"prop": "a.second"})
+        );
+        assert_eq!(requests.lock().unwrap().len(), before + 2);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_confirmation_blockers_and_preview_errors_never_mutate() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        for denied_preview in [false, true] {
+            let (mut manager, requests) = confirmation_manager(move |request| {
+                assert_eq!(request["method"], "config/delete-plan");
+                if denied_preview {
+                    Err(crate::jsonrpc::JsonRpcError {
+                        code: -32001,
+                        message: "permission denied".into(),
+                        data: None,
+                    })
+                } else {
+                    Ok(
+                        serde_json::json!({"path": request["params"]["path"], "key": request["params"]["key"], "allowed": false,
+                        "blockers": [{"path": "agents.example.model_provider", "raw_value": "redacted"}], "scrubs": [], "cascades_owned_state": false}),
+                    )
+                }
+            });
+            prepare_alias_confirmation(&mut manager);
+            let mut term = confirmation_term();
+            manager
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                    &mut term,
+                )
+                .await
+                .unwrap();
+            draw_and_arm_mutation_dialog(&mut manager);
+            if denied_preview {
+                assert!(manager.pending_mutation().is_none());
+                assert!(
+                    matches!(&manager.mutation_dialog, Some(ConfigMutationDialog::Outcome { message, .. }) if message.contains("permission denied"))
+                );
+            } else {
+                manager
+                    .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+                    .await
+                    .unwrap();
+                assert!(manager.pending_mutation().is_some());
+            }
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_confirmation_reports_warnings_and_committed_refresh_failure_without_retry() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        let (mut manager, requests) = confirmation_manager(|request| {
+            match request["method"].as_str().unwrap() {
+                "config/map-key-delete" => Ok(
+                    serde_json::json!({"path": request["params"]["path"], "key": request["params"]["key"], "deleted": true, "warnings": ["workspace cleanup incomplete"]}),
+                ),
+                "config/map-keys" => Err(crate::jsonrpc::JsonRpcError {
+                    code: -32603,
+                    message: "refresh unavailable".into(),
+                    data: None,
+                }),
+                _ => confirmation_response(request),
+            }
+        });
+        prepare_alias_confirmation(&mut manager);
+        let mut term = confirmation_term();
+        manager
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                &mut term,
+            )
+            .await
+            .unwrap();
+        draw_and_arm_mutation_dialog(&mut manager);
+        manager
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+            .await
+            .unwrap();
+        // A queued second Enter cannot dismiss a result that has not appeared.
+        manager
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+            .await
+            .unwrap();
+        assert!(manager.pending_mutation().is_none());
+        let Some(ConfigMutationDialog::Outcome {
+            message: status, ..
+        }) = manager.mutation_dialog.as_ref()
+        else {
+            panic!("expected readable outcome");
+        };
+        assert!(status.contains("Deleted"));
+        assert!(status.contains("refresh unavailable"));
+        assert!(status.contains("workspace cleanup incomplete"));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| manager.draw_into(frame, frame.area()))
+            .unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("Config mutation result"));
+        assert!(rendered.contains("workspace cleanup incomplete"));
+        assert!(manager.aliases.is_empty());
+        assert!(manager.loaded_section.is_none());
+        // Rendering alone is not enough; buffered input must also be discarded.
+        manager
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+            .await
+            .unwrap();
+        assert!(manager.has_mutation_dialog());
+        manager.arm_mutation_dialog_after_draw(|| Ok(())).unwrap();
+        manager
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+            .await
+            .unwrap();
+        assert!(!manager.has_mutation_dialog());
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request["method"] == "config/map-key-delete")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn config_mutation_result_scroll_stops_at_the_last_line() {
+        let mut manager = test_manager();
+        manager.show_mutation_outcome("first\nsecond\nlast line".into());
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| manager.draw_mutation_confirmation(frame, frame.area()))
+            .unwrap();
+        let mut term = confirmation_term();
+        for _ in 0..40 {
+            manager
+                .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut term)
+                .await
+                .unwrap();
+        }
+        terminal
+            .draw(|frame| manager.draw_mutation_confirmation(frame, frame.area()))
+            .unwrap();
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("last line"));
+        // The stored offset is clamped too, so one Up scrolls back at once.
+        assert!(matches!(
+            manager.mutation_dialog,
+            Some(ConfigMutationDialog::Outcome { scroll: 0, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn config_mutation_wheel_scrolls_confirmations_and_results_until_click() {
+        for outcome in [false, true] {
+            let mut manager = test_manager();
+            if outcome {
+                manager.show_mutation_outcome("warning\n".repeat(30));
+            } else {
+                manager.show_mutation_dialog(ConfigMutationDialog::Confirm(
+                    PendingConfigMutation {
+                        action: ConfigMutation::Reset {
+                            prop: "long.configured.path.".repeat(30),
+                            prefix: "a".into(),
+                            tab: None,
+                        },
+                        preview: None,
+                        scroll: 0,
+                    },
+                ));
+            }
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, 10)).unwrap();
+            terminal
+                .draw(|frame| manager.draw_mutation_confirmation(frame, frame.area()))
+                .unwrap();
+            assert!(manager.mutation_scroll_max.get() > 0);
+            let mut term = confirmation_term();
+            let mouse = |kind| MouseEvent {
+                kind,
+                column: 1,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            };
+            let scroll = |manager: &App| match manager.mutation_dialog.as_ref().unwrap() {
+                ConfigMutationDialog::Confirm(pending) => pending.scroll,
+                ConfigMutationDialog::Outcome { scroll, .. } => *scroll,
+            };
+            for _ in 0..100 {
+                manager
+                    .handle_mouse(
+                        mouse(MouseEventKind::ScrollDown),
+                        Rect::default(),
+                        &mut term,
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(scroll(&manager), manager.mutation_scroll_max.get());
+            manager
+                .handle_mouse(mouse(MouseEventKind::ScrollUp), Rect::default(), &mut term)
+                .await
+                .unwrap();
+            assert_eq!(scroll(&manager), manager.mutation_scroll_max.get() - 1);
+            manager
+                .handle_mouse(
+                    mouse(MouseEventKind::Down(crossterm::event::MouseButton::Left)),
+                    Rect::default(),
+                    &mut term,
+                )
+                .await
+                .unwrap();
+            assert!(!manager.has_mutation_dialog());
+        }
+    }
+
+    #[tokio::test]
+    async fn config_reconnect_keeps_a_mutation_result_and_drops_a_pending_confirmation() {
+        let mut old = test_manager();
+        old.show_mutation_outcome("cleanup incomplete".into());
+        draw_and_arm_mutation_dialog(&mut old);
+        let mut next = test_manager();
+        old.hand_off_mutation_outcome(&mut next);
+        assert!(matches!(
+            next.mutation_dialog.as_ref(),
+            Some(ConfigMutationDialog::Outcome { message, .. }) if message == "cleanup incomplete"
+        ));
+
+        assert!(next.mutation_input.get() == MutationDialogInput::AwaitingDraw);
+
+        let mut old = test_manager();
+        old.show_mutation_dialog(ConfigMutationDialog::Confirm(PendingConfigMutation {
+            action: ConfigMutation::Reset {
+                prop: "cost.daily_limit_usd".into(),
+                prefix: "cost".into(),
+                tab: None,
+            },
+            preview: None,
+            scroll: 0,
+        }));
+        let mut next = test_manager();
+        old.hand_off_mutation_outcome(&mut next);
+        assert!(!next.has_mutation_dialog());
     }
 
     #[tokio::test]
