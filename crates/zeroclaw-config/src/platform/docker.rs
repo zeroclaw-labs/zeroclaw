@@ -2,7 +2,7 @@ use crate::schema::DockerRuntimeConfig;
 use anyhow::{Context, Result};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use zeroclaw_api::runtime_traits::{RuntimeAdapter, ShellDialect};
+use zeroclaw_api::runtime_traits::{RuntimeAdapter, ShellCommandCleanup, ShellDialect};
 
 /// Canonicalization failures that the runtime layer can present through
 /// localized tool diagnostics without parsing an English error chain.
@@ -152,6 +152,11 @@ impl DockerRuntime {
         let mut process = tokio::process::Command::new(docker);
         process
             .arg("run")
+            .arg("--name")
+            .arg(format!(
+                "{DOCKER_SHELL_CONTAINER_PREFIX}{}",
+                uuid::Uuid::new_v4()
+            ))
             .arg("--rm")
             .arg("--init")
             .arg("--interactive");
@@ -237,7 +242,150 @@ fn docker_env_key(key: &OsStr) -> Result<&str> {
     Ok(key)
 }
 
+const DOCKER_SHELL_CONTAINER_PREFIX: &str = "zeroclaw-shell-";
+
+fn is_runtime_owned_container_name(name: &str) -> bool {
+    name.strip_prefix(DOCKER_SHELL_CONTAINER_PREFIX)
+        .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
+}
+
+/// Outcome of probing/removing a runtime-owned Docker container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemovalOutcome {
+    Confirmed,
+    Absent,
+    Unconfirmed,
+}
+
+fn classify_removal_output(output: &std::process::Output, target: &str) -> RemovalOutcome {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout_trimmed = stdout.trim();
+    let stderr_trimmed = stderr.trim();
+
+    // Docker versions differ: forced absence may exit nonzero or zero with a
+    // target-scoped diagnostic, or exit zero silently. Neither proves removal
+    // while the run request can still create the container.
+    let target_not_found = format!("No such container: {target}");
+    if stdout_trimmed.is_empty()
+        && (stderr_trimmed.contains(&target_not_found)
+            || (output.status.success() && stderr_trimmed.is_empty()))
+    {
+        return RemovalOutcome::Absent;
+    }
+
+    if output.status.success() && stdout_trimmed == target && stderr_trimmed.is_empty() {
+        return RemovalOutcome::Confirmed;
+    }
+
+    RemovalOutcome::Unconfirmed
+}
+
+fn format_unconfirmed_removal_detail(output: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let parts: Vec<&str> = [stdout.trim(), stderr.trim()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        format!("exit status {}", output.status)
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn sync_launch_context(removal: &mut tokio::process::Command, process: &tokio::process::Command) {
+    // Use the same Docker context/host and credentials as the launcher,
+    // without inheriting additional variables from the daemon process.
+    removal.env_clear();
+    for (key, value) in process.as_std().get_envs() {
+        if let Some(value) = value {
+            removal.env(key, value);
+        }
+    }
+    if let Some(directory) = process.as_std().get_current_dir() {
+        removal.current_dir(directory);
+    }
+}
+
+/// A per-invocation removal operation derived from the built `docker run`.
+struct DockerShellCleanup {
+    target: String,
+    removal: tokio::process::Command,
+}
+
+#[async_trait::async_trait]
+impl ShellCommandCleanup for DockerShellCleanup {
+    async fn cleanup(
+        &mut self,
+        child: &mut tokio::process::Child,
+        process: &tokio::process::Command,
+    ) -> Result<()> {
+        sync_launch_context(&mut self.removal, process);
+
+        loop {
+            // Only an absence observed AFTER launcher exit is conclusive:
+            // it could create a container and exit while `rm` is in flight.
+            let launcher_finished = child.try_wait()?.is_some();
+            let output = self
+                .removal
+                .output()
+                .await
+                .context("Docker container cleanup failed")?;
+            match classify_removal_output(&output, &self.target) {
+                RemovalOutcome::Confirmed => return Ok(()),
+                RemovalOutcome::Absent if launcher_finished => {
+                    // --rm already removed it, or the launcher failed before
+                    // creation. A running launcher may still be pulling/creating;
+                    // keep it alive and retry rather than losing that race.
+                    return Ok(());
+                }
+                RemovalOutcome::Absent => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                RemovalOutcome::Unconfirmed => {
+                    anyhow::bail!(
+                        "Docker container cleanup failed: unconfirmed removal response: {}",
+                        format_unconfirmed_removal_detail(&output)
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl RuntimeAdapter for DockerRuntime {
+    fn shell_command_cleanup(
+        &self,
+        command: &tokio::process::Command,
+    ) -> Result<Option<Box<dyn ShellCommandCleanup>>> {
+        let mut args = command.as_std().get_args();
+        anyhow::ensure!(
+            args.next() == Some(OsStr::new("run")) && args.next() == Some(OsStr::new("--name")),
+            "Docker shell cleanup requires the runtime-built command"
+        );
+        let name = args
+            .next()
+            .context("Docker shell command is missing its container name")?;
+        let target = name
+            .to_str()
+            .filter(|value| is_runtime_owned_container_name(value))
+            .context("Docker cleanup target is not a valid runtime-owned name")?
+            .to_owned();
+        let mut removal = tokio::process::Command::new(command.as_std().get_program());
+        removal
+            .args([
+                OsStr::new("rm"),
+                OsStr::new("--force"),
+                OsStr::new("--"),
+                name,
+            ])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        Ok(Some(Box::new(DockerShellCleanup { target, removal })))
+    }
+
     fn name(&self) -> &str {
         "docker"
     }
@@ -342,6 +490,161 @@ mod tests {
     fn docker_reports_posix_shell_dialect() {
         let runtime = DockerRuntime::new(DockerRuntimeConfig::default());
         assert_eq!(runtime.shell_dialect(), ShellDialect::Posix);
+    }
+
+    #[test]
+    fn docker_shell_invocations_have_distinct_runtime_owned_names() {
+        let runtime = DockerRuntime::new(DockerRuntimeConfig::default());
+        let build = || {
+            runtime
+                .build_shell_command_with_launcher(
+                    "echo --name another-container",
+                    None,
+                    &[],
+                    Path::new("docker"),
+                )
+                .unwrap()
+        };
+        let first = build();
+        let second = build();
+        let name = |command: &tokio::process::Command| {
+            let args = command.as_std().get_args().collect::<Vec<_>>();
+            assert_eq!(args[0], "run");
+            assert_eq!(args[1], "--name");
+            assert_eq!(args[3], "--rm");
+            let name = args[2].to_str().unwrap();
+            assert!(name.starts_with("zeroclaw-shell-"));
+            assert_ne!(name, "another-container");
+            name.to_owned()
+        };
+        assert_ne!(name(&first), name(&second));
+    }
+
+    #[test]
+    fn docker_cleanup_refuses_commands_without_a_runtime_owned_name() {
+        let runtime = DockerRuntime::new(DockerRuntimeConfig::default());
+        for args in [
+            vec![],
+            vec!["start", "--name", "other"],
+            vec!["run"],
+            vec!["run", "--name"],
+            vec!["run", "--name", ""],
+            vec!["run", "--name", "other-container"],
+            vec!["run", "--name", "zeroclaw-shell-not-a-uuid"],
+            vec!["run", "--name", "--force"],
+            vec!["run", "--rm", "alpine", "sh", "-c", "echo --name other"],
+        ] {
+            let mut command = tokio::process::Command::new("docker");
+            command.args(&args);
+            assert!(runtime.shell_command_cleanup(&command).is_err(), "{args:?}");
+        }
+
+        let built = runtime
+            .build_shell_command_with_launcher("echo ok", None, &[], Path::new("docker"))
+            .unwrap();
+        assert!(runtime.shell_command_cleanup(&built).unwrap().is_some());
+    }
+
+    #[test]
+    fn classify_removal_output_distinguishes_confirmed_absent_and_unconfirmed() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        let status = |code: i32| {
+            #[cfg(unix)]
+            {
+                std::process::ExitStatus::from_raw(code << 8)
+            }
+            #[cfg(windows)]
+            {
+                std::process::ExitStatus::from_raw(code as u32)
+            }
+        };
+        let output = |code: i32, stdout: &str, stderr: &str| std::process::Output {
+            status: status(code),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+
+        let target = "zeroclaw-shell-abc";
+        assert_eq!(
+            classify_removal_output(&output(0, "zeroclaw-shell-abc\n", ""), target),
+            RemovalOutcome::Confirmed
+        );
+        assert_eq!(
+            classify_removal_output(
+                &output(
+                    1,
+                    "",
+                    "Error response from daemon: No such container: zeroclaw-shell-abc\n"
+                ),
+                target
+            ),
+            RemovalOutcome::Absent
+        );
+        assert_eq!(
+            classify_removal_output(
+                &output(
+                    0,
+                    "",
+                    "Error response from daemon: No such container: zeroclaw-shell-abc\n"
+                ),
+                target
+            ),
+            RemovalOutcome::Absent
+        );
+        assert_eq!(
+            classify_removal_output(&output(0, "", ""), target),
+            RemovalOutcome::Absent
+        );
+        assert_eq!(
+            classify_removal_output(
+                &output(
+                    1,
+                    "",
+                    "Error response from daemon: No such container: other-container\n"
+                ),
+                target
+            ),
+            RemovalOutcome::Unconfirmed
+        );
+        assert_eq!(
+            classify_removal_output(
+                &output(
+                    0,
+                    "unexpected\n",
+                    "Error response from daemon: No such container: zeroclaw-shell-abc\n"
+                ),
+                target
+            ),
+            RemovalOutcome::Unconfirmed
+        );
+        assert_eq!(
+            classify_removal_output(&output(0, "other-container\n", ""), target),
+            RemovalOutcome::Unconfirmed
+        );
+        assert_eq!(
+            classify_removal_output(&output(0, "zeroclaw-shell-abc\n", "warning"), target),
+            RemovalOutcome::Unconfirmed
+        );
+        assert_eq!(
+            classify_removal_output(&output(1, "", "daemon unavailable"), target),
+            RemovalOutcome::Unconfirmed
+        );
+        assert_eq!(
+            format_unconfirmed_removal_detail(&output(1, "", "daemon unavailable\n")),
+            "daemon unavailable"
+        );
+        assert_eq!(
+            format_unconfirmed_removal_detail(&output(1, "out\n", "err\n")),
+            "out; err"
+        );
+        assert!(
+            format_unconfirmed_removal_detail(&output(1, "", "")).starts_with("exit status "),
+            "empty non-zero output should report exit status"
+        );
     }
 
     #[test]
