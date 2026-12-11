@@ -2102,7 +2102,6 @@ impl WhatsAppWebChannel {
         );
 
         // Estimate duration from file size: Opus at ~32 kbps → bytes / 4000 ≈ seconds
-        #[allow(clippy::cast_possible_truncation)]
         let estimated_seconds = std::cmp::max(1, (upload.file_length / 4000) as u32);
 
         // UploadResponse cryptographic fields are `[u8; 32]`, and the
@@ -2235,7 +2234,6 @@ impl WhatsAppWebChannel {
                 ..Default::default()
             },
             WhatsAppMediaKind::Audio | WhatsAppMediaKind::Voice => {
-                #[allow(clippy::cast_possible_truncation)]
                 let estimated_seconds = std::cmp::max(1, (upload.file_length / 4000) as u32);
                 waproto::whatsapp::Message {
                     audio_message: waproto::whatsapp::message::AudioMessage {

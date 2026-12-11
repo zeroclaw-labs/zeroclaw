@@ -66,6 +66,7 @@ mod tests {
     const SERPLY_PROVIDER: &str = "serply";
     const KEENABLE_PROVIDER: &str = "keenable";
     const FIRECRAWL_PROVIDER: &str = "firecrawl";
+    const AUTOM_PROVIDER: &str = "autom";
 
     #[test]
     fn resolve_aliases_to_duckduckgo() {
@@ -193,6 +194,16 @@ mod tests {
             let resolved = resolve_web_search_provider(alias);
             assert_eq!(resolved.route, WebSearchProviderRoute::Firecrawl);
             assert_eq!(resolved.canonical_provider, FIRECRAWL_PROVIDER);
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
+    fn resolve_aliases_to_autom() {
+        for alias in ["autom", "autom-dev", "autom_dev", " Autom "] {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::Autom);
+            assert_eq!(resolved.canonical_provider, AUTOM_PROVIDER);
             assert!(!resolved.used_fallback);
         }
     }

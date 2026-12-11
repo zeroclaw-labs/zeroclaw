@@ -465,6 +465,10 @@ impl SqliteSessionBackend {
                 "principal_id",
                 "ALTER TABLE session_metadata ADD COLUMN principal_id TEXT",
             ),
+            (
+                "title",
+                "ALTER TABLE session_metadata ADD COLUMN title TEXT",
+            ),
         ] {
             Self::ensure_metadata_column(&tx, column, ddl)?;
         }
@@ -1612,10 +1616,14 @@ impl SessionBackend for SqliteSessionBackend {
                 params![session_key],
             )
             .map_err(std::io::Error::other)?;
-        transaction.execute(
-            "UPDATE session_metadata SET message_count = 0, last_activity = ?1, trim_breadcrumb = NULL, prompt_incarnation = lower(hex(randomblob(16))) WHERE session_key = ?2",
-            params![Utc::now().to_rfc3339(), session_key],
-        ).map_err(std::io::Error::other)?;
+        transaction
+            .execute(
+                "UPDATE session_metadata SET message_count = 0, last_activity = ?1,
+             trim_breadcrumb = NULL, title = NULL, prompt_incarnation = lower(hex(randomblob(16)))
+             WHERE session_key = ?2",
+                params![Utc::now().to_rfc3339(), session_key],
+            )
+            .map_err(std::io::Error::other)?;
         transaction.commit().map_err(std::io::Error::other)?;
         Ok(count)
     }
@@ -1909,7 +1917,7 @@ impl SessionBackend for SqliteSessionBackend {
     fn list_sessions_with_metadata(&self) -> Vec<SessionMetadata> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata ORDER BY last_activity DESC",
         ) {
             Ok(s) => s,
@@ -1927,6 +1935,7 @@ impl SessionBackend for SqliteSessionBackend {
             let room_id: Option<String> = row.get(7)?;
             let sender_id: Option<String> = row.get(8)?;
             let principal_id: Option<String> = row.get(9)?;
+            let title: Option<String> = row.get(10)?;
 
             let created = DateTime::parse_from_rfc3339(&created_str)
                 .map(|dt| dt.with_timezone(&Utc))
@@ -1938,6 +1947,7 @@ impl SessionBackend for SqliteSessionBackend {
             Ok(SessionMetadata {
                 key,
                 name,
+                title,
                 created_at: created,
                 last_activity: activity,
                 message_count: count as usize,
@@ -2001,9 +2011,10 @@ impl SessionBackend for SqliteSessionBackend {
         // Reset trim_breadcrumb to NULL (unrecorded) regardless of whether
         // any rows were deleted: a reset transcript has no synthetic marker,
         // and a stale recorded `true` on an already-empty session must not
-        // survive to misclassify the next first message.
+        // survive to misclassify the next first message. A generated title
+        // described the cleared transcript, so it goes too; a name stays.
         conn.execute(
-            "UPDATE session_metadata SET message_count = 0, last_activity = ?1, trim_breadcrumb = NULL WHERE session_key = ?2",
+            "UPDATE session_metadata SET message_count = 0, last_activity = ?1, trim_breadcrumb = NULL, title = NULL WHERE session_key = ?2",
             params![Utc::now().to_rfc3339(), session_key],
         )
         .map_err(std::io::Error::other)?;
@@ -2319,10 +2330,34 @@ impl SessionBackend for SqliteSessionBackend {
         .map_err(std::io::Error::other)
     }
 
+    fn stores_generated_titles(&self) -> bool {
+        true
+    }
+
+    fn set_generated_session_title(&self, session_key: &str, title: &str) -> std::io::Result<bool> {
+        if title.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock();
+        // One conditional UPDATE: a rename, an earlier title or a delete that
+        // reached the row first leaves it untouched, and a missing row is
+        // never created.
+        let changed = conn
+            .execute(
+                "UPDATE session_metadata SET title = ?1
+                 WHERE session_key = ?2
+                   AND (name IS NULL OR name = '')
+                   AND (title IS NULL OR title = '')",
+                params![title, session_key],
+            )
+            .map_err(std::io::Error::other)?;
+        Ok(changed > 0)
+    }
+
     fn get_session_metadata(&self, session_key: &str) -> Option<SessionMetadata> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata WHERE session_key = ?1",
             params![session_key],
             |row| {
@@ -2336,6 +2371,7 @@ impl SessionBackend for SqliteSessionBackend {
                 let room_id: Option<String> = row.get(7)?;
                 let sender_id: Option<String> = row.get(8)?;
                 let principal_id: Option<String> = row.get(9)?;
+                let title: Option<String> = row.get(10)?;
 
                 let created = DateTime::parse_from_rfc3339(&created_str)
                     .map(|dt| dt.with_timezone(&Utc))
@@ -2347,6 +2383,7 @@ impl SessionBackend for SqliteSessionBackend {
                 Ok(SessionMetadata {
                     key,
                     name,
+                    title,
                     created_at: created,
                     last_activity: activity,
                     message_count: count as usize,
@@ -2414,7 +2451,7 @@ impl SessionBackend for SqliteSessionBackend {
     fn list_running_sessions(&self) -> Vec<SessionMetadata> {
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata WHERE state = 'running' ORDER BY turn_started_at DESC",
         ) {
             Ok(s) => s,
@@ -2432,6 +2469,7 @@ impl SessionBackend for SqliteSessionBackend {
             let room_id: Option<String> = row.get(7)?;
             let sender_id: Option<String> = row.get(8)?;
             let principal_id: Option<String> = row.get(9)?;
+            let title: Option<String> = row.get(10)?;
             let created = DateTime::parse_from_rfc3339(&created_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
@@ -2441,6 +2479,7 @@ impl SessionBackend for SqliteSessionBackend {
             Ok(SessionMetadata {
                 key,
                 name,
+                title,
                 created_at: created,
                 last_activity: activity,
                 message_count: count as usize,
@@ -2462,7 +2501,7 @@ impl SessionBackend for SqliteSessionBackend {
         let conn = self.conn.lock();
         let cutoff = (Utc::now() - chrono::Duration::seconds(threshold_secs as i64)).to_rfc3339();
         let mut stmt = match conn.prepare(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
              FROM session_metadata
              WHERE state = 'running' AND turn_started_at < ?1
              ORDER BY turn_started_at ASC",
@@ -2482,6 +2521,7 @@ impl SessionBackend for SqliteSessionBackend {
             let room_id: Option<String> = row.get(7)?;
             let sender_id: Option<String> = row.get(8)?;
             let principal_id: Option<String> = row.get(9)?;
+            let title: Option<String> = row.get(10)?;
             let created = DateTime::parse_from_rfc3339(&created_str)
                 .map(|dt| dt.with_timezone(&Utc))
                 .unwrap_or_else(|_| Utc::now());
@@ -2491,6 +2531,7 @@ impl SessionBackend for SqliteSessionBackend {
             Ok(SessionMetadata {
                 key,
                 name,
+                title,
                 created_at: created,
                 last_activity: activity,
                 message_count: count as usize,
@@ -2543,7 +2584,7 @@ impl SessionBackend for SqliteSessionBackend {
         keys.iter()
             .filter_map(|key| {
                 conn.query_row(
-                    "SELECT created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id FROM session_metadata WHERE session_key = ?1",
+                    "SELECT created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title FROM session_metadata WHERE session_key = ?1",
                     params![key],
                     |row| {
                         let created_str: String = row.get(0)?;
@@ -2555,9 +2596,11 @@ impl SessionBackend for SqliteSessionBackend {
                         let room_id: Option<String> = row.get(6)?;
                         let sender_id: Option<String> = row.get(7)?;
                         let principal_id: Option<String> = row.get(8)?;
+                        let title: Option<String> = row.get(9)?;
                         Ok(SessionMetadata {
                             key: key.clone(),
                             name,
+                            title,
                             created_at: DateTime::parse_from_rfc3339(&created_str)
                                 .map(|dt| dt.with_timezone(&Utc))
                                 .unwrap_or_else(|_| Utc::now()),
@@ -3517,9 +3560,18 @@ mod tests {
         backend
             .set_session_prompt("reset", "task", "current task")
             .unwrap();
+        assert!(
+            backend
+                .set_generated_session_title("reset", "Old topic")
+                .unwrap()
+        );
+        backend.set_session_name("reset", "Kept").unwrap();
+
         assert_eq!(backend.reset_session("reset").unwrap(), 1);
         assert!(backend.list_session_prompts("reset").unwrap().is_empty());
-        assert!(backend.session_exists("reset"));
+        let meta = backend.get_session_metadata("reset").unwrap();
+        assert_eq!(meta.title, None);
+        assert_eq!(meta.name.as_deref(), Some("Kept"));
 
         backend
             .set_session_prompt("reset", "task", "new task")
@@ -3568,6 +3620,11 @@ mod tests {
         backend
             .set_session_trim_breadcrumb("session", true)
             .unwrap();
+        assert!(
+            backend
+                .set_generated_session_title("session", "Original topic")
+                .unwrap()
+        );
         {
             let conn = backend.conn.lock();
             conn.execute_batch(
@@ -3580,6 +3637,14 @@ mod tests {
         assert!(backend.reset_session("session").is_err());
         assert_eq!(backend.load("session").len(), 1);
         assert_eq!(backend.list_session_prompts("session").unwrap().len(), 1);
+        assert_eq!(
+            backend
+                .get_session_metadata("session")
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Original topic")
+        );
         assert_eq!(
             backend.get_session_trim_breadcrumb("session").unwrap(),
             Some(true)
@@ -5831,6 +5896,96 @@ mod tests {
                 .unwrap();
             assert!(present, "missing repaired column {column}");
         }
+    }
+
+    #[test]
+    fn generated_title_never_replaces_a_name_or_an_earlier_title() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert!(backend.stores_generated_titles());
+
+        // No row: nothing is created.
+        assert!(!backend.set_generated_session_title("missing", "T").unwrap());
+        assert!(!backend.session_exists("missing"));
+
+        backend.append("s1", &ChatMessage::user("hello")).unwrap();
+        assert!(!backend.set_generated_session_title("s1", "").unwrap());
+        assert!(backend.set_generated_session_title("s1", "First").unwrap());
+        assert!(!backend.set_generated_session_title("s1", "Second").unwrap());
+        let meta = backend.get_session_metadata("s1").unwrap();
+        assert_eq!(meta.title.as_deref(), Some("First"));
+        assert_eq!(meta.name, None);
+
+        backend.append("s2", &ChatMessage::user("hello")).unwrap();
+        backend.set_session_name("s2", "Named").unwrap();
+        assert!(
+            !backend
+                .set_generated_session_title("s2", "Generated")
+                .unwrap()
+        );
+        let meta = backend.get_session_metadata("s2").unwrap();
+        assert_eq!(meta.name.as_deref(), Some("Named"));
+        assert_eq!(meta.title, None);
+    }
+
+    #[test]
+    fn clearing_a_transcript_clears_its_generated_title_but_not_its_name() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("s1", &ChatMessage::user("hello")).unwrap();
+        assert!(
+            backend
+                .set_generated_session_title("s1", "Old topic")
+                .unwrap()
+        );
+        backend.append("s2", &ChatMessage::user("hello")).unwrap();
+        backend.set_session_name("s2", "Kept").unwrap();
+
+        backend.clear_messages("s1").unwrap();
+        backend.clear_messages("s2").unwrap();
+
+        assert_eq!(backend.get_session_metadata("s1").unwrap().title, None);
+        assert_eq!(
+            backend.get_session_metadata("s2").unwrap().name.as_deref(),
+            Some("Kept")
+        );
+        // The cleared session can be titled again.
+        assert!(
+            backend
+                .set_generated_session_title("s1", "New topic")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn schema_migration_adds_the_title_column_to_a_legacy_database() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let conn = Connection::open(sessions_dir.join("sessions.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_metadata (
+                session_key TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                last_activity TEXT NOT NULL,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                name TEXT
+            );
+            INSERT INTO session_metadata VALUES
+                ('legacy', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 0, 'Kept');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        let meta = backend.get_session_metadata("legacy").unwrap();
+        assert_eq!(meta.name.as_deref(), Some("Kept"));
+        assert_eq!(meta.title, None);
+        assert_eq!(
+            backend.list_sessions_with_metadata()[0].title,
+            None,
+            "listing reads the added column"
+        );
     }
 
     #[test]

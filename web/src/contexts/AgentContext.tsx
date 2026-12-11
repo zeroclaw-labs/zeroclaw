@@ -134,14 +134,19 @@ export interface AgentContextValue {
   sessionPersistence: boolean | null;
   /** Conversations another pane is showing; not selectable or deletable here. */
   reservedSessionIds: readonly string[];
-  /** Begin an additional conversation without discarding the current one. */
-  startNewSession: () => boolean;
+  /** Begin an additional conversation, optionally detaching from an active turn. */
+  startNewSession: (options?: { keepRunningTurn?: boolean }) => boolean;
   /** Resume a stored conversation; its transcript is rehydrated. */
   goToSession: (sessionId: string) => boolean;
   /** Delete a stored conversation, moving off it when it is the active one. */
   removeSession: (sessionId: string) => Promise<void>;
   /** Persist the operator's explicit conversation name. */
   renameConversation: (sessionId: string, name: string) => Promise<void>;
+  /**
+   * Bumped when the gateway reports that the active conversation's stored
+   * metadata changed (a generated title), so session lists read it again.
+   */
+  sessionListVersion: number;
   /**
    * Append a locally-generated info/system message to the transcript without
    * sending anything to the gateway. Used by web slash-command handlers
@@ -352,6 +357,7 @@ export function AgentProvider({
   const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [modelLoading, setModelLoading] = useState(false);
   const [modelInfoVersion, setModelInfoVersion] = useState(0);
+  const [sessionListVersion, setSessionListVersion] = useState(0);
   // Bumped to reload the transcript after a socket that closed mid-turn opens
   // again: the turn may have finished on the server while no socket listened.
   const [transcriptVersion, setTranscriptVersion] = useState(0);
@@ -1067,6 +1073,11 @@ export function AgentProvider({
         break;
       }
 
+      case 'session_title':
+        // The title itself is read from the session list, its one source.
+        setSessionListVersion((v) => v + 1);
+        break;
+
       case 'aborted': {
         // Gateway sends this after a cancelled turn; the parked approval (if
         // any) is no longer valid because its request_id belongs to the old
@@ -1714,11 +1725,13 @@ export function AgentProvider({
    * connection and reconnects with the new id, and the hydration effect pulls
    * that conversation's transcript — so nothing here touches either directly.
    *
-   * A turn streaming in the outgoing conversation is aborted first: the socket
-   * is going away regardless, and leaving it running would keep executing tools
-   * against a session the operator has navigated away from.
+   * Ordinary switches abort a turn streaming on this socket. A fresh chat link
+   * lets the gateway continue that turn after the socket detaches.
    */
-  const transitionToSession = useCallback((nextSessionId: string, force = false): boolean => {
+  const transitionToSession = useCallback((
+    nextSessionId: string,
+    { force = false, keepRunningTurn = false } = {},
+  ): boolean => {
     const currentSessionId = activeSessionIdRef.current;
     if (nextSessionId === currentSessionId) return false;
     // Unknown is deliberately denied alongside false. A failed or in-flight
@@ -1727,10 +1740,8 @@ export function AgentProvider({
     // conversation no longer exists, so staying put is not a valid fallback.
     if (!force && sessionPersistenceRef.current !== true) return false;
 
-    // A turn streaming on this page's socket is aborted. A detached turn the
-    // page only watches was never this page's to stop: it kept running when
-    // its socket went, and keeps running when the page moves on.
-    if (typingRef.current && !detachedTurnWatchRef.current) {
+    // A detached turn this page only watches belongs to the gateway.
+    if (!keepRunningTurn && typingRef.current && !detachedTurnWatchRef.current) {
       void abortSession(currentSessionId).catch(() => {
         // Best-effort: never block the switch on a failed abort.
       });
@@ -1765,16 +1776,16 @@ export function AgentProvider({
   ), [transitionToSession]);
 
   /** Start an additional conversation, leaving the current one intact. */
-  const startNewSession = useCallback((): boolean => {
+  const startNewSession = useCallback((options?: { keepRunningTurn?: boolean }): boolean => {
     // One conversation per socket: a new one is the next socket.
     if (perSocket) {
       clearAllMessages();
       return true;
     }
     // Do not even mint an unreachable id until the shared transition gate is
-    // open. goToSession rechecks the capability before mutating state.
+    // open. The transition rechecks the capability before mutating state.
     if (sessionPersistenceRef.current !== true) return false;
-    return transitionToSession(sessionRuntimeRef.current.mintId());
+    return transitionToSession(sessionRuntimeRef.current.mintId(), options);
   }, [transitionToSession, perSocket, clearAllMessages]);
 
   /**
@@ -1808,7 +1819,7 @@ export function AgentProvider({
     // conversation must be replaced even though its hydration capability is
     // currently unknown. Conversely, A -> B must leave B alone.
     if (targetSessionId === activeSessionIdRef.current) {
-      transitionToSession(sessionRuntimeRef.current.mintId(), true);
+      transitionToSession(sessionRuntimeRef.current.mintId(), { force: true });
     }
   }, [transitionToSession]);
 
@@ -1867,6 +1878,7 @@ export function AgentProvider({
     goToSession,
     removeSession,
     renameConversation,
+    sessionListVersion,
     addLocalMessage,
     abortSession: async () => {
       // Clear local approval state immediately — the in-flight request_id

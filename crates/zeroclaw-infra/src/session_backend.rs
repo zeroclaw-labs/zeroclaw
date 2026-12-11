@@ -86,7 +86,13 @@ pub struct SessionMetadata {
     /// Session key (e.g. `telegram_user123`).
     pub key: String,
     /// Optional human-readable name (e.g. `eyrie-commander-briefing`).
+    /// Set by an explicit rename, and always preferred over `title`.
     pub name: Option<String>,
+    /// Topic title generated from the conversation's opening turns, for
+    /// sessions nobody has named. Written at most once per session by
+    /// [`SessionBackend::set_generated_session_title`]; `None` until then
+    /// and for backends that don't store one.
+    pub title: Option<String>,
     /// When the session was first created.
     pub created_at: DateTime<Utc>,
     /// When the last message was appended.
@@ -494,6 +500,7 @@ pub trait SessionBackend: Send + Sync {
                 SessionMetadata {
                     key,
                     name: None,
+                    title: None,
                     created_at: Utc::now(),
                     last_activity: Utc::now(),
                     message_count: messages.len(),
@@ -593,6 +600,25 @@ pub trait SessionBackend: Send + Sync {
     /// Get the human-readable name for a session (if set).
     fn get_session_name(&self, _session_key: &str) -> std::io::Result<Option<String>> {
         Ok(None)
+    }
+
+    /// Whether [`Self::set_generated_session_title`] stores anything. A
+    /// caller checks this before spending a model call on a title.
+    fn stores_generated_titles(&self) -> bool {
+        false
+    }
+
+    /// Record a generated topic title for an existing session that has
+    /// neither a name nor a title yet, in one conditional write so a rename
+    /// or delete that lands first wins. Returns whether the title was stored.
+    /// Never creates a session row. Backends without title storage store
+    /// nothing and return `Ok(false)`.
+    fn set_generated_session_title(
+        &self,
+        _session_key: &str,
+        _title: &str,
+    ) -> std::io::Result<bool> {
+        Ok(false)
     }
 
     /// Record the agent alias that owns a session. Called on WebSocket
@@ -712,6 +738,7 @@ pub trait SessionBackend: Send + Sync {
         Some(SessionMetadata {
             key: session_key.to_string(),
             name: self.get_session_name(session_key).ok().flatten(),
+            title: None,
             created_at: Utc::now(),
             last_activity: Utc::now(),
             message_count: messages.len(),
@@ -851,6 +878,7 @@ mod tests {
         let meta = SessionMetadata {
             key: "test".into(),
             name: None,
+            title: None,
             created_at: Utc::now(),
             last_activity: Utc::now(),
             message_count: 5,

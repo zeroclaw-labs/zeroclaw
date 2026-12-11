@@ -16,6 +16,7 @@ zeroclaw-i18n.workspace = true
 zeroclaw-observability.workspace = true
 zeroclaw-security.workspace = true
 zeroclaw-service.workspace = true
+zeroclaw-tunnel.workspace = true
 zeroclaw-config.workspace = true
 zeroclaw-tls.workspace = true
 zeroclaw-relay-proto.workspace = true
@@ -38,9 +39,6 @@ chrono-tz = "0.10"
 chardetng = "0.1"
 console = "0.16"
 cron = "0.15"
-# Raw-mode terminal secret input (cli_input::SecretInput). Blocking
-# `event::read()` only — no EventStream, so default features suffice.
-crossterm = "0.29"
 dialoguer = { version = "0.12", features = ["fuzzy-select"] }
 directories = "6.0"
 encoding_rs = "0.8"

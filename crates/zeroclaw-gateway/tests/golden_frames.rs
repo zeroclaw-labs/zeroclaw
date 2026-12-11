@@ -273,6 +273,8 @@ fn fixture_config(root: &Path, provider_url: &str) -> Config {
     config.memory.backend = "none".to_string();
     config.memory.auto_save = false;
     config.memory.response_cache_enabled = false;
+    // A title request would take the next scripted reply.
+    config.gateway.session_titles = false;
     config.reliability.provider_retries = 0;
     config.reliability.provider_backoff_ms = 0;
     config.providers.models.custom.insert(
