@@ -18,6 +18,12 @@ use zeroclaw_api::channel::{
     ChannelApprovalResponse, ChannelMessage, SendMessage,
 };
 
+/// A parked approval and the policy marker needed when a response arrives.
+pub struct PendingApproval {
+    pub(crate) sender: oneshot::Sender<ChannelApprovalResponse>,
+    pub(crate) strict_session_prompt_approval: bool,
+}
+
 /// How long `send` waits for the socket loop to confirm the write.
 const WS_SEND_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -25,11 +31,57 @@ const NO_CHOICE_PROMPT: &str = "the web dashboard cannot show choice questions y
 
 /// Shared map keyed by `request_id`. Consumed by the receive loop to resolve
 /// the oneshot when an `approval_response` frame arrives.
-pub type PendingApprovals = Arc<Mutex<HashMap<String, oneshot::Sender<ChannelApprovalResponse>>>>;
+pub type PendingApprovals = Arc<Mutex<HashMap<String, PendingApproval>>>;
 
 /// Construct an empty pending-approvals registry for a fresh connection.
 pub fn new_pending_approvals() -> PendingApprovals {
     Arc::new(Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalResolution {
+    /// The request id is unknown or has already been retired.
+    Unknown,
+    /// A stale client requested the unsupported persistent action. The
+    /// one-shot request remains parked so the client can retry with `approve`.
+    RejectedPersistentAction,
+    /// The request was consumed and its response was delivered (or its
+    /// receiver had already gone away).
+    Resolved,
+}
+
+/// Resolve a WebSocket approval without consuming a strict session-prompt
+/// request when an old client submits the unsupported `always` action.
+pub(crate) fn resolve_pending_approval(
+    pending: &PendingApprovals,
+    request_id: &str,
+    response: ChannelApprovalResponse,
+) -> ApprovalResolution {
+    let mut map = pending.lock();
+    if map.get(request_id).is_some_and(|entry| {
+        entry.strict_session_prompt_approval
+            && matches!(response, ChannelApprovalResponse::AlwaysApprove)
+    }) {
+        return ApprovalResolution::RejectedPersistentAction;
+    }
+    let Some(entry) = map.remove(request_id) else {
+        return ApprovalResolution::Unknown;
+    };
+    let _ = entry.sender.send(response);
+    ApprovalResolution::Resolved
+}
+
+/// Whether the client may render the persistent `always` action for a parked
+/// request. The policy marker lives with the pending request, not with the
+/// tool name: `session_prompt_approval = "disabled"` deliberately keeps the
+/// ordinary approval affordance for the same tools. Missing registry state is
+/// fail-closed, because an approval frame without a binding must not invent a
+/// persistent action.
+pub(crate) fn allow_always(pending: &PendingApprovals, request_id: &str) -> bool {
+    pending
+        .lock()
+        .get(request_id)
+        .is_some_and(|entry| !entry.strict_session_prompt_approval)
 }
 
 /// A question waiting for its `ask_response` frame.
@@ -74,8 +126,9 @@ pub enum WsChannelEvent {
 }
 
 impl WsChannelEvent {
-    /// The frame to write to the client.
-    pub fn frame(&self) -> serde_json::Value {
+    /// The frame to write to the client. Approval actions use the policy
+    /// bound to the pending request in this connection's registry.
+    pub fn frame(&self, approvals: &PendingApprovals) -> serde_json::Value {
         match self {
             Self::Approval {
                 request_id,
@@ -89,6 +142,7 @@ impl WsChannelEvent {
                 arguments_summary,
                 arguments.clone(),
                 *timeout_secs,
+                allow_always(approvals, request_id),
             ),
             Self::Ask {
                 request_id,
@@ -439,7 +493,15 @@ impl Channel for WsApprovalChannel {
     ) -> anyhow::Result<Option<AttributedApprovalResponse>> {
         let request_id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().insert(request_id.clone(), tx);
+        let strict_session_prompt_approval =
+            zeroclaw_api::is_strict_session_prompt_approval(request);
+        self.pending.lock().insert(
+            request_id.clone(),
+            PendingApproval {
+                sender: tx,
+                strict_session_prompt_approval,
+            },
+        );
 
         let event = WsChannelEvent::Approval {
             request_id: request_id.clone(),
@@ -448,7 +510,11 @@ impl Channel for WsApprovalChannel {
             // The approver sees every value before answering. A `tool_call`
             // frame with the args follows only if the call is approved and
             // runs; a denied or timed-out call never sends one.
-            arguments: request.raw_arguments.as_ref().and_then(display_arguments),
+            arguments: if strict_session_prompt_approval {
+                None
+            } else {
+                request.raw_arguments.as_ref().and_then(display_arguments)
+            },
             timeout_secs: self.timeout.as_secs(),
         };
         if self.event_tx.send(event).await.is_err() {
@@ -633,6 +699,7 @@ mod tests {
                 "nested": [{"password": "p"}],
             })),
             position: None,
+            strict_session_prompt_approval: false,
         };
 
         let _ = channel
@@ -659,6 +726,7 @@ mod tests {
                 "content": "y".repeat(DISPLAY_ARGUMENTS_MAX_BYTES),
             })),
             position: None,
+            strict_session_prompt_approval: false,
         };
 
         let _ = channel
@@ -678,6 +746,7 @@ mod tests {
 
     #[test]
     fn approval_frame_carries_arguments_only_when_attached() {
+        let approvals = new_pending_approvals();
         let event = |arguments| WsChannelEvent::Approval {
             request_id: "r1".to_string(),
             tool_name: "file_write".to_string(),
@@ -685,10 +754,10 @@ mod tests {
             arguments,
             timeout_secs: 30,
         };
-        let with = event(Some(json!({"path": "a"}))).frame();
+        let with = event(Some(json!({"path": "a"}))).frame(&approvals);
         assert_eq!(with["type"], "approval_request");
         assert_eq!(with["arguments"]["path"], "a");
-        assert!(event(None).frame().get("arguments").is_none());
+        assert!(event(None).frame(&approvals).get("arguments").is_none());
     }
 
     fn approval_request() -> ChannelApprovalRequest {
@@ -697,7 +766,62 @@ mod tests {
             arguments_summary: "path=a.txt".to_string(),
             raw_arguments: None,
             position: None,
+            strict_session_prompt_approval: false,
         }
+    }
+
+    #[test]
+    fn websocket_action_visibility_uses_parked_policy_not_tool_name() {
+        let pending = new_pending_approvals();
+        let (strict_tx, _strict_rx) = tokio::sync::oneshot::channel();
+        let (ordinary_tx, _ordinary_rx) = tokio::sync::oneshot::channel();
+        pending.lock().insert(
+            "strict".to_string(),
+            PendingApproval {
+                sender: strict_tx,
+                strict_session_prompt_approval: true,
+            },
+        );
+        pending.lock().insert(
+            "ordinary".to_string(),
+            PendingApproval {
+                sender: ordinary_tx,
+                strict_session_prompt_approval: false,
+            },
+        );
+
+        let frame = |request_id: &str| {
+            WsChannelEvent::Approval {
+                request_id: request_id.to_string(),
+                tool_name: "session_prompt_set".to_string(),
+                arguments_summary: "Set session prompt".to_string(),
+                arguments: None,
+                timeout_secs: 30,
+            }
+            .frame(&pending)
+        };
+        assert_eq!(frame("strict")["allow_always"], false);
+        assert_eq!(frame("ordinary")["allow_always"], true);
+        assert_eq!(frame("missing")["allow_always"], false);
+    }
+
+    #[test]
+    fn stale_always_is_rejected_without_consuming_strict_request() {
+        let pending = new_pending_approvals();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        pending.lock().insert(
+            "strict".to_string(),
+            PendingApproval {
+                sender: tx,
+                strict_session_prompt_approval: true,
+            },
+        );
+
+        assert_eq!(
+            resolve_pending_approval(&pending, "strict", ChannelApprovalResponse::AlwaysApprove,),
+            ApprovalResolution::RejectedPersistentAction
+        );
+        assert!(pending.lock().contains_key("strict"));
     }
 
     /// The operator never taps anything and the prompt times out. The channel
@@ -824,7 +948,7 @@ mod tests {
             .await
             .expect("a question is emitted")
             .expect("the channel is alive");
-        let frame = event.frame();
+        let frame = event.frame(&new_pending_approvals());
         assert_eq!(frame["type"], "ask_request");
         frame
     }
@@ -1114,7 +1238,7 @@ mod tests {
 
         let event = events.recv().await.expect("a message is emitted");
         assert_eq!(
-            event.frame(),
+            event.frame(&new_pending_approvals()),
             json!({"type": "channel_message", "content": "hello"})
         );
         tokio::task::yield_now().await;
@@ -1178,7 +1302,7 @@ mod tests {
                 .await
         });
         let event = events.recv().await.expect("a prompt is emitted");
-        let frame = event.frame();
+        let frame = event.frame(&approvals);
         assert_eq!(
             frame,
             json!({
@@ -1187,6 +1311,7 @@ mod tests {
                 "tool": "file_write",
                 "arguments_summary": "path=a.txt",
                 "timeout_secs": 30,
+                "allow_always": true,
             })
         );
         event.discard(&approvals, &asks);
