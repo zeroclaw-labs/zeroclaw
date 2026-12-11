@@ -27,15 +27,17 @@ pub async fn handle_command(command: crate::MigrateCommands, config: &Config) ->
     match command {
         crate::MigrateCommands::Openclaw {
             source,
+            agent,
             dry_run,
             reindex,
-        } => migrate_openclaw_memory(config, source, dry_run, reindex).await,
+        } => migrate_openclaw_memory(config, source, agent, dry_run, reindex).await,
     }
 }
 
 pub async fn migrate_openclaw_memory(
     config: &Config,
     source_workspace: Option<PathBuf>,
+    agent: Option<String>,
     dry_run: bool,
     reindex: bool,
 ) -> Result<()> {
@@ -50,6 +52,8 @@ pub async fn migrate_openclaw_memory(
     if paths_equal(&source_workspace, &config.data_dir) {
         bail!("Source workspace matches current ZeroClaw workspace; refusing self-migration");
     }
+
+    let target_agent = resolve_target_agent(config, agent.as_deref())?;
 
     let mut stats = MigrationStats::default();
     let entries = collect_source_entries(&source_workspace, &mut stats)?;
@@ -67,6 +71,15 @@ pub async fn migrate_openclaw_memory(
         println!("🔎 Dry run: OpenClaw migration preview");
         println!("  Source: {}", source_workspace.display());
         println!("  Target: {}", config.data_dir.display());
+        if let Some(alias) = &target_agent {
+            println!(
+                "  {}",
+                zeroclaw_i18n::get_required_cli_string_with_args(
+                    "cli-migrate-openclaw-target-agent",
+                    &[("alias", alias.as_str())],
+                )
+            );
+        }
         println!("  Candidates: {}", entries.len());
         println!("    - from sqlite:   {}", stats.from_sqlite);
         println!("    - from markdown: {}", stats.from_markdown);
@@ -83,6 +96,13 @@ pub async fn migrate_openclaw_memory(
     }
 
     let memory = target_memory_backend(config)?;
+    // Rows written without an agent land on the backend's implicit
+    // `default` agent, which an agent with any other alias cannot read.
+    let agent_id = match &target_agent {
+        Some(alias) => Some(memory.ensure_agent_uuid(alias).await?),
+        None => None,
+    };
+    let agent_id = agent_id.as_deref();
 
     for (idx, entry) in entries.into_iter().enumerate() {
         let mut key = entry.key.trim().to_string();
@@ -90,19 +110,27 @@ pub async fn migrate_openclaw_memory(
             key = format!("openclaw_{idx}");
         }
 
-        if let Some(existing) = memory.get(&key).await? {
+        if let Some(existing) = get_target_entry(memory.as_ref(), &key, agent_id).await? {
             if existing.content.trim() == entry.content.trim() {
                 stats.skipped_unchanged += 1;
                 continue;
             }
 
-            let renamed = next_available_key(memory.as_ref(), &key).await?;
+            let renamed = next_available_key(memory.as_ref(), &key, agent_id).await?;
             key = renamed;
             stats.renamed_conflicts += 1;
         }
 
         memory
-            .store(&key, &entry.content, entry.category, None)
+            .store_with_agent(
+                &key,
+                &entry.content,
+                entry.category,
+                None,
+                None,
+                None,
+                agent_id,
+            )
             .await?;
         stats.imported += 1;
     }
@@ -110,6 +138,15 @@ pub async fn migrate_openclaw_memory(
     println!("✅ OpenClaw memory migration complete");
     println!("  Source: {}", source_workspace.display());
     println!("  Target: {}", config.data_dir.display());
+    if let Some(alias) = &target_agent {
+        println!(
+            "  {}",
+            zeroclaw_i18n::get_required_cli_string_with_args(
+                "cli-migrate-openclaw-target-agent",
+                &[("alias", alias.as_str())],
+            )
+        );
+    }
     println!("  Imported:         {}", stats.imported);
     println!("  Skipped unchanged:{}", stats.skipped_unchanged);
     println!("  Renamed conflicts:{}", stats.renamed_conflicts);
@@ -128,6 +165,59 @@ pub async fn migrate_openclaw_memory(
     }
 
     Ok(())
+}
+
+/// Pick the agent whose memory receives the imported rows.
+///
+/// Returns `None` for the Markdown backend, whose migration target is the
+/// install-wide workspace rather than an agent-owned store. For SQL-backed
+/// stores, `--agent` must name a configured agent; without it the only
+/// configured agent is used, and several agents require an explicit choice.
+/// An install with no configured agents keeps the implicit `default` owner.
+fn resolve_target_agent(config: &Config, requested: Option<&str>) -> Result<Option<String>> {
+    let backend = zeroclaw_memory::backend_kind_from_dotted(&config.memory.backend);
+    if zeroclaw_memory::classify_memory_backend(&backend)
+        == zeroclaw_memory::MemoryBackendKind::Markdown
+    {
+        if requested.is_some() {
+            bail!("--agent is not supported with the markdown memory backend");
+        }
+        return Ok(None);
+    }
+
+    let mut aliases: Vec<&str> = config.agents.keys().map(String::as_str).collect();
+    aliases.sort_unstable();
+
+    match requested {
+        Some(alias) if config.agents.contains_key(alias) => Ok(Some(alias.to_string())),
+        Some(alias) => bail!(
+            "Agent '{alias}' is not configured. Configured agents: {}",
+            if aliases.is_empty() {
+                "(none)".to_string()
+            } else {
+                aliases.join(", ")
+            }
+        ),
+        None => match aliases.as_slice() {
+            [] => Ok(Some("default".to_string())),
+            [only] => Ok(Some((*only).to_string())),
+            _ => bail!(
+                "Several agents are configured ({}); pass --agent <alias> to choose which one receives the imported memory",
+                aliases.join(", ")
+            ),
+        },
+    }
+}
+
+async fn get_target_entry(
+    memory: &dyn Memory,
+    key: &str,
+    agent_id: Option<&str>,
+) -> Result<Option<zeroclaw_memory::MemoryEntry>> {
+    match agent_id {
+        Some(agent_id) => memory.get_for_agent(key, agent_id).await,
+        None => memory.get(key).await,
+    }
 }
 
 fn target_memory_backend(config: &Config) -> Result<Box<dyn Memory>> {
@@ -356,10 +446,17 @@ fn normalize_key(key: &str, fallback_idx: usize) -> String {
     trimmed.to_string()
 }
 
-async fn next_available_key(memory: &dyn Memory, base: &str) -> Result<String> {
+async fn next_available_key(
+    memory: &dyn Memory,
+    base: &str,
+    agent_id: Option<&str>,
+) -> Result<String> {
     for i in 1..=10_000 {
         let candidate = format!("{base}__openclaw_{i}");
-        if memory.get(&candidate).await?.is_none() {
+        if get_target_entry(memory, &candidate, agent_id)
+            .await?
+            .is_none()
+        {
             return Ok(candidate);
         }
     }
@@ -549,15 +646,141 @@ mod tests {
         .unwrap();
 
         let config = test_config(target.path());
-        migrate_openclaw_memory(&config, Some(source.path().to_path_buf()), false, false)
-            .await
-            .unwrap();
+        migrate_openclaw_memory(
+            &config,
+            Some(source.path().to_path_buf()),
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
 
         let all = target_mem.list(None, None).await.unwrap();
         assert!(all.iter().any(|e| e.key == "k" && e.content == "new value"));
         assert!(
             all.iter()
                 .any(|e| e.key.starts_with("k__openclaw_") && e.content == "old value")
+        );
+    }
+
+    fn write_source_row(source: &Path, key: &str, content: &str) {
+        let source_db_dir = source.join("memory");
+        fs::create_dir_all(&source_db_dir).unwrap();
+        let conn = Connection::open(source_db_dir.join("brain.db")).unwrap();
+        conn.execute_batch("CREATE TABLE memories (key TEXT, content TEXT, category TEXT);")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO memories (key, content, category) VALUES (?1, ?2, ?3)",
+            params![key, content, "core"],
+        )
+        .unwrap();
+    }
+
+    fn config_with_agents(workspace: &Path, aliases: &[&str]) -> Config {
+        let mut config = test_config(workspace);
+        for alias in aliases {
+            config.agents.insert(
+                (*alias).to_string(),
+                zeroclaw_config::schema::AliasedAgentConfig::default(),
+            );
+        }
+        config
+    }
+
+    #[tokio::test]
+    async fn migration_imports_into_the_only_configured_agent() {
+        let source = TempDir::new().unwrap();
+        let target = TempDir::new().unwrap();
+        write_source_row(source.path(), "pref", "prefers terse output");
+
+        let config = config_with_agents(target.path(), &["alpha"]);
+        migrate_openclaw_memory(
+            &config,
+            Some(source.path().to_path_buf()),
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let target_mem = SqliteMemory::new("test", target.path()).unwrap();
+        let alpha = target_mem.ensure_agent_uuid("alpha").await.unwrap();
+        let entry = target_mem.get_for_agent("pref", &alpha).await.unwrap();
+        assert_eq!(
+            entry.map(|e| e.content).as_deref(),
+            Some("prefers terse output")
+        );
+        let recalled = target_mem
+            .recall_for_agents(&[alpha.as_str()], "terse", 10, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            recalled.len(),
+            1,
+            "the configured agent must be able to recall the import"
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_requires_agent_choice_when_several_are_configured() {
+        let source = TempDir::new().unwrap();
+        let target = TempDir::new().unwrap();
+        write_source_row(source.path(), "pref", "prefers terse output");
+        let config = config_with_agents(target.path(), &["beta", "alpha"]);
+
+        let err = migrate_openclaw_memory(
+            &config,
+            Some(source.path().to_path_buf()),
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--agent"), "{err}");
+        assert!(err.contains("alpha, beta"), "{err}");
+
+        let err = migrate_openclaw_memory(
+            &config,
+            Some(source.path().to_path_buf()),
+            Some("gamma".into()),
+            false,
+            false,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("'gamma' is not configured"), "{err}");
+
+        migrate_openclaw_memory(
+            &config,
+            Some(source.path().to_path_buf()),
+            Some("beta".into()),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let target_mem = SqliteMemory::new("test", target.path()).unwrap();
+        let alpha = target_mem.ensure_agent_uuid("alpha").await.unwrap();
+        let beta = target_mem.ensure_agent_uuid("beta").await.unwrap();
+        assert!(
+            target_mem
+                .get_for_agent("pref", &beta)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            target_mem
+                .get_for_agent("pref", &alpha)
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 
@@ -579,9 +802,15 @@ mod tests {
         .unwrap();
 
         let config = test_config(target.path());
-        migrate_openclaw_memory(&config, Some(source.path().to_path_buf()), true, false)
-            .await
-            .unwrap();
+        migrate_openclaw_memory(
+            &config,
+            Some(source.path().to_path_buf()),
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
 
         let target_mem = SqliteMemory::new("test", target.path()).unwrap();
         assert_eq!(target_mem.count().await.unwrap(), 0);
@@ -606,9 +835,15 @@ mod tests {
 
         let mut config = test_config(target.path());
         config.memory.backend = "sqlite.default".to_string();
-        migrate_openclaw_memory(&config, Some(source.path().to_path_buf()), false, true)
-            .await
-            .unwrap();
+        migrate_openclaw_memory(
+            &config,
+            Some(source.path().to_path_buf()),
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
 
         let target_mem = SqliteMemory::new("test", target.path()).unwrap();
         let results = target_mem
@@ -669,9 +904,15 @@ mod tests {
         config.memory.embedding_provider = format!("custom:http://{endpoint}");
         config.memory.embedding_model = "test-embedding-model".into();
         config.memory.embedding_dimensions = 2;
-        migrate_openclaw_memory(&config, Some(source.path().to_path_buf()), false, false)
-            .await
-            .unwrap();
+        migrate_openclaw_memory(
+            &config,
+            Some(source.path().to_path_buf()),
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
 
         stop_tx.send(()).unwrap();
         server.await.unwrap();
