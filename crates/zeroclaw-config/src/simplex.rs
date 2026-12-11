@@ -94,7 +94,8 @@ mod tests {
             "wss://example.org/stream"
         ));
         assert!(!live_transcription_url_allowed("wss://example.org/stream"));
-        assert!(!live_transcription_url_allowed("ws://0.0.0.0/stream"));
+        // A plaintext URL on a wildcard address must be rejected.
+        assert!(!live_transcription_url_allowed("ws://0.0.0.0/stream")); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
         assert!(live_transcription_url_allowed("ws://127.0.0.1/stream"));
         assert!(live_transcription_url_allowed("wss://[::1]/stream"));
     }
