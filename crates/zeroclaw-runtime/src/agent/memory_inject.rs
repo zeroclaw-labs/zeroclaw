@@ -49,7 +49,7 @@ pub const DEFAULT_MAX_TOTAL_CHARS: usize = 4_000;
 /// it from the agent's resolved memory config; the per-turn half (origin,
 /// session scope, spawn-site suppression) arrives via
 /// [`resolve_inject_policy`]'s arguments.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MemoryInjectConfig {
     /// Entries requested from each `recall` call.
     pub limit: usize,
@@ -74,6 +74,13 @@ pub struct MemoryInjectConfig {
     pub rerank: rerank::RerankConfig,
     /// Prefix each entry with its storage date (`[from YYYY-MM-DD]`).
     pub date_stamp: bool,
+    /// Rerank endpoint for the external strategy. Set only when the stage is
+    /// on, the strategy is `external` and an endpoint is configured; without
+    /// it the external strategy behaves as `none`.
+    pub external_rerank: Option<zeroclaw_memory::ExternalRerankSettings>,
+    /// Inject only entries first stored fewer than this many days before the
+    /// turn. `None` injects entries of any age.
+    pub max_age_days: Option<u32>,
 }
 
 impl Default for MemoryInjectConfig {
@@ -88,6 +95,8 @@ impl Default for MemoryInjectConfig {
             candidate_multiplier: 1,
             rerank: rerank::RerankConfig::disabled(DEFAULT_RECALL_LIMIT, 0.0),
             date_stamp: true,
+            external_rerank: None,
+            max_age_days: None,
         }
     }
 }
@@ -101,22 +110,55 @@ impl MemoryInjectConfig {
     /// reranking, so an unlimited setting (`usize::MAX`) or a configured value
     /// above the ceiling never reaches a memory backend as an unbounded or
     /// overflowing query limit.
+    ///
+    /// `nat64_prefixes` is the deployment's `security.nat64_prefixes`: the
+    /// external rerank endpoint is checked through the same translations as
+    /// every other egress path.
     #[must_use]
     pub fn from_memory_config(
         memory: &zeroclaw_config::schema::MemoryConfig,
         limit: usize,
+        nat64_prefixes: &[String],
     ) -> Self {
         let limit = rerank::bounded_final_limit(limit);
+        let rerank = build_rerank_config(memory, limit);
+        let external_rerank = (memory.rerank_enabled
+            && rerank.strategy == rerank::RerankStrategy::External)
+            .then(|| external_rerank_settings(&memory.external_rerank, nat64_prefixes))
+            .flatten();
         Self {
             limit,
             min_relevance_score: memory.min_relevance_score,
             rerank_enabled: memory.rerank_enabled,
             candidate_multiplier: memory.candidate_multiplier.max(1),
-            rerank: build_rerank_config(memory, limit),
+            rerank,
             date_stamp: memory.recall_date_stamp,
+            external_rerank,
+            max_age_days: memory.inject_max_age_days,
             ..Default::default()
         }
     }
+}
+
+fn external_rerank_settings(
+    external: &zeroclaw_config::schema::MemoryExternalRerankConfig,
+    nat64_prefixes: &[String],
+) -> Option<zeroclaw_memory::ExternalRerankSettings> {
+    let endpoint = external.endpoint.trim();
+    if endpoint.is_empty() {
+        return None;
+    }
+    Some(zeroclaw_memory::ExternalRerankSettings {
+        endpoint: endpoint.to_string(),
+        model: external.model.trim().to_string(),
+        timeout: std::time::Duration::from_millis(external.timeout_ms.max(1)),
+        max_candidates: external.max_candidates.max(1),
+        allow_private_endpoint: external.allow_private_endpoint,
+        nat64_prefixes: zeroclaw_memory::ExternalRerankSettings::parse_nat64_prefixes(
+            nat64_prefixes,
+        ),
+        min_score: external.min_score,
+    })
 }
 
 /// Materialize the rerank stage config from the canonical memory config.
@@ -130,6 +172,7 @@ fn build_rerank_config(
         "mmr" => rerank::RerankStrategy::Mmr {
             lambda: memory.mmr_lambda,
         },
+        "external" => rerank::RerankStrategy::External,
         "none" | "" => rerank::RerankStrategy::None,
         other => {
             static WARN_ONCE: std::sync::Once = std::sync::Once::new();
@@ -267,6 +310,66 @@ fn stored_on(timestamp: &str) -> Option<&str> {
     ok.then_some(date)
 }
 
+/// How long before `now` an entry with the backend's `timestamp` was stored.
+/// An RFC 3339 timestamp is aged to the instant; a Markdown daily note's
+/// date stem is aged in whole local days, so a note dated today is 0 days
+/// old. Any other timestamp has no age.
+fn stored_age(timestamp: &str, now: chrono::DateTime<chrono::Utc>) -> Option<chrono::Duration> {
+    if let Ok(stored) = chrono::DateTime::parse_from_rfc3339(timestamp) {
+        return Some(now.signed_duration_since(stored));
+    }
+    let stored = zeroclaw_memory::daily_note_date(timestamp)?;
+    Some(
+        now.with_timezone(&chrono::Local)
+            .date_naive()
+            .signed_duration_since(stored),
+    )
+}
+
+/// Whether an entry is younger than `max_age_days` at `now`. An entry with
+/// no age is not, so the gate never injects an entry it cannot date.
+fn stored_within(timestamp: &str, max_age_days: u32, now: chrono::DateTime<chrono::Utc>) -> bool {
+    stored_age(timestamp, now)
+        .is_some_and(|age| age < chrono::Duration::days(i64::from(max_age_days)))
+}
+
+/// Whole days an entry has been stored at `now`, when it has an age.
+fn age_in_days(timestamp: &str, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+    stored_age(timestamp, now).map(|age| age.num_days())
+}
+
+/// One record per injection: which keys this turn received, with the
+/// endpoint's score and their age, and how many candidates each gate
+/// dropped. Keys and counts only, never memory text, so a turn that
+/// injected nothing is told apart from one that never reached injection.
+fn record_injection(
+    turn: &TurnMeta<'_>,
+    sessions: &[Option<&str>],
+    recalled: usize,
+    too_old: usize,
+    below_score_floor: usize,
+    rerank_failure: Option<&'static str>,
+    injected: &[serde_json::Value],
+) {
+    let session_keys: Vec<&str> = sessions.iter().flatten().copied().collect();
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_category(::zeroclaw_log::EventCategory::Memory)
+            .with_attrs(::serde_json::json!({
+                "turn_id": turn.turn_id,
+                "channel": turn.channel_name,
+                "session_keys": session_keys,
+                "recalled": recalled,
+                "dropped_too_old": too_old,
+                "dropped_below_score_floor": below_score_floor,
+                "rerank_failure": rerank_failure,
+                "injected": injected,
+            })),
+        "memory injection recorded"
+    );
+}
+
 pub async fn render_memory_context(
     mem: &dyn Memory,
     observer: &dyn Observer,
@@ -333,6 +436,18 @@ pub async fn render_memory_context(
         turn_id: Some(turn.turn_id.to_string()),
     });
 
+    // Age gate, before the rerank so the endpoint scores only entries that
+    // could be injected.
+    let recalled = entries.len();
+    let now = chrono::Utc::now();
+    if let Some(max_age_days) = cfg.max_age_days {
+        entries.retain(|entry| stored_within(&entry.timestamp, max_age_days, now));
+    }
+    let too_old = recalled - entries.len();
+    let mut scores: Vec<(String, f64)> = Vec::new();
+    let mut below_score_floor = 0usize;
+    let mut rerank_failure: Option<&'static str> = None;
+
     if cfg.rerank_enabled {
         // Relevance plane: blend (retrieval + importance + recency), collapse
         // near-duplicates, optionally diversify via MMR, apply the floor, and
@@ -341,12 +456,24 @@ pub async fn render_memory_context(
         // caps the rendered block. The eligibility predicate mirrors the
         // renderer's skip set so ineligible rows are dropped before the trim,
         // not after, letting over-fetched candidates fill the freed slots.
-        entries = rerank::run(entries, &cfg.rerank, |entry| {
+        let is_eligible = |entry: &MemoryEntry| {
             if exclude_conversation && matches!(entry.category, MemoryCategory::Conversation) {
                 return false;
             }
             !should_skip_entry(&entry.key, &entry.content)
-        });
+        };
+        entries = match (&cfg.external_rerank, cfg.rerank.strategy) {
+            (Some(external), rerank::RerankStrategy::External) => {
+                let outcome = external
+                    .rerank_pool(entries, &cfg.rerank, is_eligible, user_msg, turn.turn_id)
+                    .await;
+                scores = outcome.scores;
+                below_score_floor = outcome.below_floor;
+                rerank_failure = outcome.failure.map(zeroclaw_memory::RerankFailure::reason);
+                outcome.entries
+            }
+            _ => rerank::run(entries, &cfg.rerank, is_eligible),
+        };
     } else {
         // Older non-Core memories score lower; Core is evergreen.
         decay::apply_time_decay(&mut entries, decay::DEFAULT_HALF_LIFE_DAYS);
@@ -355,6 +482,7 @@ pub async fn render_memory_context(
     let mut context = String::new();
     let mut included = 0usize;
     let mut used_chars = 0usize;
+    let mut injected: Vec<serde_json::Value> = Vec::new();
 
     for entry in entries.iter().filter(|e| match e.score {
         Some(score) => score >= cfg.min_relevance_score,
@@ -400,7 +528,25 @@ pub async fn render_memory_context(
         context.push_str(&line);
         used_chars += line_chars;
         included += 1;
+        injected.push(serde_json::json!({
+            "key": entry.key,
+            "score": scores
+                .iter()
+                .find(|(key, _)| *key == entry.key)
+                .map(|(_, score)| *score),
+            "age_days": age_in_days(&entry.timestamp, now),
+        }));
     }
+
+    record_injection(
+        &turn,
+        sessions,
+        recalled,
+        too_old,
+        below_score_floor,
+        rerank_failure,
+        &injected,
+    );
 
     if included > 0 {
         context.push_str(MEMORY_CONTEXT_CLOSE);
@@ -1247,6 +1393,140 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stored_within_counts_whole_days_and_refuses_an_unreadable_date() {
+        let now = chrono::Utc::now();
+        let at = |days: i64| (now - chrono::Duration::days(days)).to_rfc3339();
+        assert!(stored_within(&at(0), 14, now));
+        assert!(stored_within(&at(13), 14, now));
+        assert!(!stored_within(&at(14), 14, now));
+        assert!(!stored_within(&at(30), 14, now));
+        assert!(stored_within(&at(-1), 14, now), "a future date is not old");
+        assert!(!stored_within("not a date", 14, now));
+        assert!(!stored_within(&at(0), 0, now), "0 days injects nothing");
+    }
+
+    #[test]
+    fn stored_within_ages_a_markdown_daily_note_by_its_local_date() {
+        let now = chrono::Utc::now();
+        let today = now.with_timezone(&chrono::Local).date_naive();
+        let day = |days: i64| (today - chrono::Duration::days(days)).format("%Y-%m-%d");
+        assert!(stored_within(&day(0).to_string(), 14, now));
+        assert!(stored_within(&day(13).to_string(), 14, now));
+        assert!(!stored_within(&day(14).to_string(), 14, now));
+        assert!(stored_within(&format!("{}-0800", day(1)), 14, now));
+        assert!(stored_within(&format!("{}_notes", day(1)), 14, now));
+        assert!(!stored_within(&format!("{}_notes", day(30)), 14, now));
+        assert!(
+            !stored_within("MEMORY", 14, now),
+            "an undated stem is refused"
+        );
+        assert!(!stored_within(&format!("{}x", day(0)), 14, now));
+    }
+
+    #[test]
+    fn age_in_days_counts_whole_days_and_skips_an_unreadable_date() {
+        let now = chrono::Utc::now();
+        let stored = (now - chrono::Duration::hours(50)).to_rfc3339();
+        assert_eq!(age_in_days(&stored, now), Some(2));
+        assert_eq!(age_in_days(&now.to_rfc3339(), now), Some(0));
+        assert_eq!(age_in_days("not a date", now), None);
+        let today = now.with_timezone(&chrono::Local).date_naive();
+        let note = (today - chrono::Duration::days(3)).format("%Y-%m-%d");
+        assert_eq!(age_in_days(&format!("{note}_notes"), now), Some(3));
+    }
+
+    #[tokio::test]
+    async fn the_age_gate_drops_entries_stored_too_long_before_the_turn() {
+        let now = chrono::Utc::now();
+        let pool = vec![
+            scored_entry(
+                "fresh",
+                "fresh fact",
+                MemoryCategory::Core,
+                Some(0.9),
+                None,
+                now,
+            ),
+            scored_entry(
+                "old",
+                "old fact",
+                MemoryCategory::Core,
+                Some(0.9),
+                None,
+                now - chrono::Duration::days(20),
+            ),
+        ];
+        let render = |max_age_days: Option<u32>| {
+            let mem = FixtureMemory::with(pool.clone());
+            async move {
+                render_memory_context(
+                    &mem,
+                    &RecordingObserver::default(),
+                    "fact",
+                    &[],
+                    &MemoryInjectConfig {
+                        max_age_days,
+                        ..Default::default()
+                    },
+                    false,
+                    TurnMeta {
+                        parent_agent_alias: None,
+                        agent_alias: None,
+                        turn_id: "t",
+                        channel_name: "test",
+                    },
+                )
+                .await
+            }
+        };
+
+        let gated = render(Some(14)).await;
+        assert!(gated.contains("fresh: fresh fact"), "{gated}");
+        assert!(!gated.contains("old: old fact"), "{gated}");
+
+        let ungated = render(None).await;
+        assert!(ungated.contains("old: old fact"), "{ungated}");
+    }
+
+    #[tokio::test]
+    async fn the_age_gate_keeps_a_fresh_markdown_daily_note_and_drops_an_expired_one() {
+        let today = chrono::Local::now().date_naive();
+        let daily = |key: &str, content: &str, days: i64| MemoryEntry {
+            timestamp: (today - chrono::Duration::days(days))
+                .format("%Y-%m-%d")
+                .to_string(),
+            ..entry(key, content, MemoryCategory::Daily, Some(0.9))
+        };
+        let mem = FixtureMemory::with(vec![
+            daily("fresh_note", "fresh daily fact", 0),
+            daily("old_note", "old daily fact", 20),
+        ]);
+        let rendered = render_memory_context(
+            &mem,
+            &RecordingObserver::default(),
+            "fact",
+            &[],
+            &MemoryInjectConfig {
+                max_age_days: Some(14),
+                ..Default::default()
+            },
+            false,
+            TurnMeta {
+                parent_agent_alias: None,
+                agent_alias: None,
+                turn_id: "t",
+                channel_name: "test",
+            },
+        )
+        .await;
+        assert!(
+            rendered.contains("fresh_note: fresh daily fact"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("old_note: old daily fact"), "{rendered}");
+    }
+
     /// The golden fixture corpus: a near-duplicate pair (single-entry pools
     /// cannot distinguish the rerank arm), a Conversation entry, a stale
     /// scored entry old enough for time decay to drop it, and an autosave
@@ -1388,6 +1668,7 @@ mod tests {
         let flags_off = MemoryInjectConfig::from_memory_config(
             &zeroclaw_config::schema::MemoryConfig::default(),
             DEFAULT_RECALL_LIMIT,
+            &[],
         );
         let rerank_on = MemoryInjectConfig::from_memory_config(
             &zeroclaw_config::schema::MemoryConfig {
@@ -1396,6 +1677,7 @@ mod tests {
                 ..Default::default()
             },
             DEFAULT_RECALL_LIMIT,
+            &[],
         );
 
         let cases: Vec<(&str, TurnOrigin, bool, bool, MemoryInjectConfig, &str)> = vec![
@@ -1404,7 +1686,7 @@ mod tests {
                 TurnOrigin::Interactive,
                 true,
                 false,
-                flags_off,
+                flags_off.clone(),
                 GOLDEN_FULL,
             ),
             (
@@ -1412,7 +1694,7 @@ mod tests {
                 TurnOrigin::Channel,
                 false,
                 false,
-                flags_off,
+                flags_off.clone(),
                 GOLDEN_NO_CONVERSATION,
             ),
             (
@@ -1420,7 +1702,7 @@ mod tests {
                 TurnOrigin::Cron,
                 true,
                 false,
-                flags_off,
+                flags_off.clone(),
                 GOLDEN_NO_CONVERSATION,
             ),
             (
@@ -1428,7 +1710,7 @@ mod tests {
                 TurnOrigin::Daemon,
                 false,
                 false,
-                flags_off,
+                flags_off.clone(),
                 GOLDEN_NO_CONVERSATION,
             ),
             (
@@ -1436,7 +1718,7 @@ mod tests {
                 TurnOrigin::SubTurn,
                 true,
                 false,
-                flags_off,
+                flags_off.clone(),
                 "",
             ),
             // The cron `uses_memory = false` spawn-site opt-out arrives here
@@ -1446,7 +1728,7 @@ mod tests {
                 TurnOrigin::Cron,
                 true,
                 true,
-                flags_off,
+                flags_off.clone(),
                 "",
             ),
             (
@@ -1456,7 +1738,7 @@ mod tests {
                 false,
                 MemoryInjectConfig {
                     max_entries: 2,
-                    ..flags_off
+                    ..flags_off.clone()
                 },
                 GOLDEN_TIGHT_ENTRY_BUDGET,
             ),
@@ -1467,7 +1749,7 @@ mod tests {
                 false,
                 MemoryInjectConfig {
                     max_total_chars: 100,
-                    ..flags_off
+                    ..flags_off.clone()
                 },
                 GOLDEN_TIGHT_CHAR_BUDGET,
             ),
@@ -1476,7 +1758,7 @@ mod tests {
                 TurnOrigin::Interactive,
                 true,
                 false,
-                rerank_on,
+                rerank_on.clone(),
                 GOLDEN_RERANK,
             ),
             (
@@ -1484,7 +1766,7 @@ mod tests {
                 TurnOrigin::Cron,
                 true,
                 false,
-                rerank_on,
+                rerank_on.clone(),
                 GOLDEN_RERANK_NO_CONVERSATION,
             ),
         ];
@@ -1688,7 +1970,7 @@ mod tests {
             ..Default::default()
         };
         memory.rerank_strategy = "none".into();
-        let cfg = MemoryInjectConfig::from_memory_config(&memory, usize::MAX);
+        let cfg = MemoryInjectConfig::from_memory_config(&memory, usize::MAX, &[]);
 
         assert_eq!(cfg.limit, rerank::MAX_CANDIDATE_POOL);
         assert_eq!(cfg.rerank.final_limit, rerank::MAX_CANDIDATE_POOL);
@@ -1772,7 +2054,7 @@ mod tests {
     #[test]
     fn from_memory_config_threads_rerank_settings() {
         let mut memory = zeroclaw_config::schema::MemoryConfig::default();
-        let cfg = MemoryInjectConfig::from_memory_config(&memory, 7);
+        let cfg = MemoryInjectConfig::from_memory_config(&memory, 7, &[]);
         assert_eq!(cfg.limit, 7);
         assert!((cfg.min_relevance_score - memory.min_relevance_score).abs() < f64::EPSILON);
         assert!(!cfg.rerank_enabled);
@@ -1785,7 +2067,7 @@ mod tests {
         memory.rerank_enabled = true;
         memory.rerank_strategy = " MMR ".into();
         memory.mmr_lambda = 0.6;
-        let cfg = MemoryInjectConfig::from_memory_config(&memory, 5);
+        let cfg = MemoryInjectConfig::from_memory_config(&memory, 5, &[]);
         assert!(cfg.rerank_enabled);
         assert_eq!(
             cfg.rerank.strategy,
@@ -1794,12 +2076,12 @@ mod tests {
 
         // Unknown strategies fall back to no advanced rerank.
         memory.rerank_strategy = "llm_judge".into();
-        let cfg = MemoryInjectConfig::from_memory_config(&memory, 5);
+        let cfg = MemoryInjectConfig::from_memory_config(&memory, 5, &[]);
         assert_eq!(cfg.rerank.strategy, rerank::RerankStrategy::None);
 
         // A zero multiplier is clamped so over-fetch never zeroes recall.
         memory.candidate_multiplier = 0;
-        let cfg = MemoryInjectConfig::from_memory_config(&memory, 5);
+        let cfg = MemoryInjectConfig::from_memory_config(&memory, 5, &[]);
         assert_eq!(cfg.candidate_multiplier, 1);
     }
 
@@ -1808,14 +2090,14 @@ mod tests {
         let memory = zeroclaw_config::schema::MemoryConfig::default();
         assert!(!memory.rerank_enabled);
 
-        let unlimited = MemoryInjectConfig::from_memory_config(&memory, usize::MAX);
+        let unlimited = MemoryInjectConfig::from_memory_config(&memory, usize::MAX, &[]);
         assert_eq!(unlimited.limit, rerank::MAX_CANDIDATE_POOL);
         assert_eq!(unlimited.rerank.final_limit, rerank::MAX_CANDIDATE_POOL);
 
-        let above_ceiling = MemoryInjectConfig::from_memory_config(&memory, 2_000);
+        let above_ceiling = MemoryInjectConfig::from_memory_config(&memory, 2_000, &[]);
         assert_eq!(above_ceiling.limit, rerank::MAX_CANDIDATE_POOL);
 
-        let configured = MemoryInjectConfig::from_memory_config(&memory, 9);
+        let configured = MemoryInjectConfig::from_memory_config(&memory, 9, &[]);
         assert_eq!(configured.limit, 9);
     }
 
@@ -2030,7 +2312,7 @@ mod tests {
             min_relevance_score: 0.4,
             ..Default::default()
         };
-        let inject = MemoryInjectConfig::from_memory_config(&config, 5);
+        let inject = MemoryInjectConfig::from_memory_config(&config, 5, &[]);
         let context = render_memory_context(
             &memory,
             &RecordingObserver::default(),
@@ -2054,5 +2336,423 @@ mod tests {
             .find("supporting_match: ")
             .expect("the weaker relevant entry survives the configured floor");
         assert!(best < supporting, "BM25 relevance order survives blending");
+    }
+
+    // ── external rerank ───────────────────────────────────────────────────
+
+    mod external_rerank {
+        use super::*;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        fn meta() -> TurnMeta<'static> {
+            TurnMeta {
+                parent_agent_alias: None,
+                agent_alias: None,
+                turn_id: "t",
+                channel_name: "test",
+            }
+        }
+
+        /// Four eligible facts in falling score order, plus entries that must
+        /// never reach the endpoint: one under the floor, one Conversation
+        /// entry for a turn that excludes them, and one autosave key.
+        fn pool(now: chrono::DateTime<chrono::Utc>) -> Vec<MemoryEntry> {
+            vec![
+                scored_entry(
+                    "a",
+                    "alpha project budget",
+                    MemoryCategory::Daily,
+                    Some(0.9),
+                    None,
+                    now,
+                ),
+                scored_entry(
+                    "b",
+                    "bravo supplier invoice",
+                    MemoryCategory::Daily,
+                    Some(0.8),
+                    None,
+                    now,
+                ),
+                scored_entry(
+                    "c",
+                    "charlie travel booking",
+                    MemoryCategory::Daily,
+                    Some(0.7),
+                    None,
+                    now,
+                ),
+                scored_entry(
+                    "d",
+                    "delta webinar speakers",
+                    MemoryCategory::Daily,
+                    Some(0.6),
+                    None,
+                    now,
+                ),
+                scored_entry(
+                    "low",
+                    "echo below the floor",
+                    MemoryCategory::Daily,
+                    Some(0.05),
+                    None,
+                    now,
+                ),
+                scored_entry(
+                    "chat",
+                    "foxtrot conversation line",
+                    MemoryCategory::Conversation,
+                    Some(0.95),
+                    None,
+                    now,
+                ),
+                scored_entry(
+                    "user_msg_1",
+                    "golf raw autosave",
+                    MemoryCategory::Conversation,
+                    Some(0.99),
+                    None,
+                    now,
+                ),
+            ]
+        }
+
+        fn cfg(strategy: rerank::RerankStrategy, endpoint: Option<String>) -> MemoryInjectConfig {
+            MemoryInjectConfig {
+                limit: 2,
+                min_relevance_score: 0.3,
+                rerank_enabled: true,
+                candidate_multiplier: 4,
+                rerank: rerank::RerankConfig {
+                    strategy,
+                    threshold: 2,
+                    importance_weight: 0.2,
+                    recency_weight: 0.1,
+                    min_relevance_score: 0.3,
+                    final_limit: 2,
+                    candidate_pool_cap: 8,
+                },
+                external_rerank: endpoint.map(|endpoint| zeroclaw_memory::ExternalRerankSettings {
+                    endpoint,
+                    model: String::new(),
+                    timeout: std::time::Duration::from_millis(300),
+                    max_candidates: 16,
+                    allow_private_endpoint: true,
+                    nat64_prefixes: Ok(Vec::new()),
+                    min_score: None,
+                }),
+                ..Default::default()
+            }
+        }
+
+        async fn render(cfg: &MemoryInjectConfig) -> String {
+            let mem = FixtureMemory::with(pool(chrono::Utc::now()));
+            render_memory_context(
+                &mem,
+                &RecordingObserver::default(),
+                "which supplier sent the invoice",
+                &[],
+                cfg,
+                true,
+                meta(),
+            )
+            .await
+        }
+
+        /// The block the `none` strategy renders for the same pool: what every
+        /// failure must reproduce exactly.
+        async fn local_block() -> String {
+            render(&cfg(rerank::RerankStrategy::None, None)).await
+        }
+
+        fn reply(order: &[(usize, f64)]) -> serde_json::Value {
+            serde_json::json!({
+                "results": order
+                    .iter()
+                    .map(|(index, score)| serde_json::json!({"index": index, "relevance_score": score}))
+                    .collect::<Vec<_>>()
+            })
+        }
+
+        async fn server_answering(template: ResponseTemplate) -> MockServer {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/rerank"))
+                .respond_with(template)
+                .mount(&server)
+                .await;
+            server
+        }
+
+        fn sent_documents(server_requests: &[wiremock::Request]) -> Vec<String> {
+            assert_eq!(server_requests.len(), 1, "one rerank call per render");
+            let body: serde_json::Value =
+                serde_json::from_slice(&server_requests[0].body).expect("json request");
+            body["documents"]
+                .as_array()
+                .expect("documents array")
+                .iter()
+                .map(|doc| doc.as_str().unwrap().to_string())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn the_endpoint_order_decides_the_selection() {
+            let server = server_answering(ResponseTemplate::new(200).set_body_json(reply(&[
+                (3, 0.9),
+                (2, 0.7),
+                (0, 0.2),
+                (1, 0.1),
+            ])))
+            .await;
+            let context = render(&cfg(rerank::RerankStrategy::External, Some(server.uri()))).await;
+
+            let d = context
+                .find("] d: ")
+                .expect("endpoint's first pick renders");
+            let c = context
+                .find("] c: ")
+                .expect("endpoint's second pick renders");
+            assert!(d < c, "{context}");
+            assert!(
+                !context.contains("] a: ") && !context.contains("] b: "),
+                "{context}"
+            );
+            assert_ne!(context, local_block().await);
+        }
+
+        #[tokio::test]
+        async fn only_eligible_candidates_above_the_floor_are_sent() {
+            let server = server_answering(
+                ResponseTemplate::new(200).set_body_json(reply(&[(0, 0.9), (1, 0.8)])),
+            )
+            .await;
+            render(&cfg(rerank::RerankStrategy::External, Some(server.uri()))).await;
+
+            let requests = server.received_requests().await.expect("recorded");
+            let documents = sent_documents(&requests);
+            assert_eq!(
+                documents,
+                vec![
+                    "alpha project budget",
+                    "bravo supplier invoice",
+                    "charlie travel booking",
+                    "delta webinar speakers",
+                ]
+            );
+            let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+            assert_eq!(body["query"], "which supplier sent the invoice");
+            assert_eq!(body["top_n"], 4);
+            assert!(body.get("model").is_none(), "an empty model is omitted");
+        }
+
+        #[tokio::test]
+        async fn max_candidates_bounds_what_is_sent() {
+            let server = server_answering(
+                ResponseTemplate::new(200).set_body_json(reply(&[(1, 0.9), (0, 0.8)])),
+            )
+            .await;
+            let mut config = cfg(rerank::RerankStrategy::External, Some(server.uri()));
+            if let Some(external) = config.external_rerank.as_mut() {
+                external.max_candidates = 2;
+            }
+            let context = render(&config).await;
+
+            let requests = server.received_requests().await.expect("recorded");
+            assert_eq!(
+                sent_documents(&requests),
+                vec!["alpha project budget", "bravo supplier invoice"]
+            );
+            let b = context.find("] b: ").expect("reordered head renders");
+            let a = context.find("] a: ").expect("reordered head renders");
+            assert!(b < a, "{context}");
+        }
+
+        #[tokio::test]
+        async fn every_failure_renders_the_local_block() {
+            let local = local_block().await;
+            let failures = [
+                (
+                    "timeout",
+                    ResponseTemplate::new(200)
+                        .set_body_json(reply(&[(3, 0.9)]))
+                        .set_delay(std::time::Duration::from_millis(1_500)),
+                ),
+                ("server error", ResponseTemplate::new(500)),
+                (
+                    "malformed body",
+                    ResponseTemplate::new(200).set_body_string("not json"),
+                ),
+                (
+                    "wrong shape",
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})),
+                ),
+                (
+                    "out-of-range index",
+                    ResponseTemplate::new(200).set_body_json(reply(&[(3, 0.9), (9, 0.8)])),
+                ),
+                (
+                    "duplicate index",
+                    ResponseTemplate::new(200).set_body_json(reply(&[(3, 0.9), (3, 0.8)])),
+                ),
+            ];
+            for (name, template) in failures {
+                let server = server_answering(template).await;
+                let context =
+                    render(&cfg(rerank::RerankStrategy::External, Some(server.uri()))).await;
+                assert_eq!(context, local, "{name}");
+            }
+
+            // Transport: nothing listens on the address.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed = format!("http://{}", listener.local_addr().unwrap());
+            drop(listener);
+            let context = render(&cfg(rerank::RerankStrategy::External, Some(closed))).await;
+            assert_eq!(context, local, "transport error");
+        }
+
+        fn with_floor(endpoint: String, min_score: f64) -> MemoryInjectConfig {
+            let mut config = cfg(rerank::RerankStrategy::External, Some(endpoint));
+            if let Some(external) = config.external_rerank.as_mut() {
+                external.min_score = Some(min_score);
+            }
+            config
+        }
+
+        #[tokio::test]
+        async fn the_score_floor_keeps_only_candidates_scored_at_or_above_it() {
+            let server = server_answering(ResponseTemplate::new(200).set_body_json(reply(&[
+                (3, -1.0),
+                (2, -4.0),
+                (0, -4.5),
+                (1, -9.0),
+            ])))
+            .await;
+            let context = render(&with_floor(server.uri(), -4.0)).await;
+
+            assert!(context.contains("] d: "), "{context}");
+            assert!(
+                context.contains("] c: "),
+                "a score equal to the floor passes: {context}"
+            );
+            assert!(
+                !context.contains("] a: ") && !context.contains("] b: "),
+                "{context}"
+            );
+        }
+
+        #[tokio::test]
+        async fn with_a_score_floor_nothing_passing_renders_nothing() {
+            let server = server_answering(
+                ResponseTemplate::new(200).set_body_json(reply(&[(0, -5.0), (1, -6.0)])),
+            )
+            .await;
+            assert_eq!(render(&with_floor(server.uri(), -4.0)).await, "");
+        }
+
+        #[tokio::test]
+        async fn with_a_score_floor_every_failure_renders_nothing() {
+            for (name, template) in [
+                ("server error", ResponseTemplate::new(500)),
+                (
+                    "malformed body",
+                    ResponseTemplate::new(200).set_body_string("not json"),
+                ),
+            ] {
+                let server = server_answering(template).await;
+                assert_eq!(render(&with_floor(server.uri(), -4.0)).await, "", "{name}");
+            }
+
+            // Transport: nothing listens on the address.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed = format!("http://{}", listener.local_addr().unwrap());
+            drop(listener);
+            assert_eq!(
+                render(&with_floor(closed, -4.0)).await,
+                "",
+                "transport error"
+            );
+        }
+
+        #[tokio::test]
+        async fn with_a_score_floor_the_endpoint_is_asked_below_the_threshold() {
+            let server =
+                server_answering(ResponseTemplate::new(200).set_body_json(reply(&[(1, 2.0)])))
+                    .await;
+            let mut config = with_floor(server.uri(), -4.0);
+            // Without a floor a pool this small skips the endpoint.
+            config.rerank.threshold = 50;
+            let context = render(&config).await;
+
+            let requests = server.received_requests().await.expect("recorded");
+            assert_eq!(
+                requests.len(),
+                1,
+                "the floor needs a score for every candidate"
+            );
+            assert!(context.contains("] b: "), "{context}");
+            assert!(
+                !context.contains("] a: "),
+                "an unscored candidate cannot pass: {context}"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_external_strategy_without_an_endpoint_renders_the_local_block() {
+            let context = render(&cfg(rerank::RerankStrategy::External, None)).await;
+            assert_eq!(context, local_block().await);
+        }
+
+        #[test]
+        fn from_memory_config_builds_endpoint_settings_only_for_the_external_stage() {
+            let mut memory = zeroclaw_config::schema::MemoryConfig::default();
+            memory.external_rerank.endpoint = " http://127.0.0.1:8098 ".into();
+            memory.external_rerank.timeout_ms = 900;
+            memory.external_rerank.max_candidates = 12;
+            memory.external_rerank.allow_private_endpoint = true;
+            memory.external_rerank.min_score = Some(-4.0);
+
+            memory.rerank_strategy = "external".into();
+            let off = MemoryInjectConfig::from_memory_config(&memory, 5, &[]);
+            assert!(off.external_rerank.is_none(), "stage off sends nothing");
+
+            memory.rerank_enabled = true;
+            let on = MemoryInjectConfig::from_memory_config(&memory, 5, &[]);
+            assert_eq!(on.rerank.strategy, rerank::RerankStrategy::External);
+            let external = on.external_rerank.expect("settings for the external stage");
+            assert_eq!(external.endpoint, "http://127.0.0.1:8098");
+            assert_eq!(external.timeout, std::time::Duration::from_millis(900));
+            assert_eq!(external.max_candidates, 12);
+            assert!(external.allow_private_endpoint);
+            assert_eq!(external.min_score, Some(-4.0));
+
+            // The deployment's NAT64 prefixes reach the endpoint guard; a list
+            // that does not parse is kept as invalid, which refuses every call.
+            let prefixes = vec!["2001:67c:2b0:db32:0:1::/96".to_string()];
+            let with_prefixes = MemoryInjectConfig::from_memory_config(&memory, 5, &prefixes)
+                .external_rerank
+                .expect("settings for the external stage");
+            assert_eq!(
+                with_prefixes.nat64_prefixes,
+                zeroclaw_memory::ExternalRerankSettings::parse_nat64_prefixes(&prefixes)
+            );
+            assert_eq!(
+                with_prefixes.nat64_prefixes.map(|parsed| parsed.len()),
+                Ok(1)
+            );
+            let malformed =
+                MemoryInjectConfig::from_memory_config(&memory, 5, &["not-a-prefix".to_string()])
+                    .external_rerank
+                    .expect("settings for the external stage");
+            assert!(malformed.nat64_prefixes.is_err());
+
+            memory.rerank_strategy = "mmr".into();
+            let mmr = MemoryInjectConfig::from_memory_config(&memory, 5, &[]);
+            assert!(
+                mmr.external_rerank.is_none(),
+                "another strategy sends nothing"
+            );
+        }
     }
 }
