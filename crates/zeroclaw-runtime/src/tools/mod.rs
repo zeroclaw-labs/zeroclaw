@@ -3066,29 +3066,32 @@ fn all_tools_with_runtime_on_thread(
         ))
     );
 
+    #[cfg(feature = "session-messages")]
+    let register_session_message = select_tool!("sessions_message")
+        && root_config.grants_session_message(agent_alias, agent_alias);
+    #[cfg(not(feature = "session-messages"))]
+    let register_session_message = false;
     if [
         "sessions_current",
         "sessions_list",
         "sessions_history",
         "sessions_send",
-        #[cfg(feature = "session-messages")]
-        "sessions_message",
     ]
     .iter()
     .map(|name| select_tool!(name))
-    .fold(false, |selected, enabled| selected | enabled)
-        && let Ok(backend) =
-            zeroclaw_infra::make_session_backend(&config.data_dir, &config.channels.session_backend)
+    .fold(register_session_message, |selected, enabled| {
+        selected | enabled
+    }) && let Ok(backend) =
+        zeroclaw_infra::make_session_backend(&config.data_dir, &config.channels.session_backend)
     {
         #[cfg(feature = "session-messages")]
-        register_tool!(
-            "sessions_message",
-            Arc::new(SessionsMessageTool::new(
+        if register_session_message {
+            tool_arcs.push(Arc::new(SessionsMessageTool::new(
                 backend.clone(),
                 security.clone(),
                 Some(agent_alias.to_string()),
-            ))
-        );
+            )));
+        }
         if let Some(acp_sessions) = acp_sessions {
             register_tool!(
                 "sessions_current",
@@ -8442,7 +8445,10 @@ permissions = ["http_client"]
     /// Nothing reaches the network: tool construction only records endpoints and
     /// placeholder credentials, and the MCP registry is a test stub whose one
     /// server is never contacted.
-    async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<String> {
+    async fn maximal_registry_names(
+        tmp: &TempDir,
+        grant_session_messages: bool,
+    ) -> std::collections::BTreeSet<String> {
         use zeroclaw_config::schema::{
             DiscordConfig, McpBundleConfig, McpServerConfig, McpTransport, Microsoft365Config,
             OpenAIModelProviderConfig, SkillsPromptInjectionMode,
@@ -8561,6 +8567,11 @@ permissions = ["http_client"]
                 enabled: true,
                 model_provider: "openai.inventory".into(),
                 mcp_bundles: vec!["inventory".into()],
+                session_message_targets: if grant_session_messages {
+                    vec!["test-agent".into()]
+                } else {
+                    Vec::new()
+                },
                 ..Default::default()
             },
         );
@@ -8640,9 +8651,13 @@ permissions = ["http_client"]
     }
 
     #[tokio::test]
-    async fn session_message_registration_follows_feature() {
+    async fn session_message_registration_requires_feature_and_explicit_grant() {
         let tmp = TempDir::new().unwrap();
-        let registered = maximal_registry_names(&tmp).await;
+        let ungranted = maximal_registry_names(&tmp, false).await;
+        assert!(!ungranted.contains("sessions_message"));
+
+        let tmp = TempDir::new().unwrap();
+        let registered = maximal_registry_names(&tmp, true).await;
         assert_eq!(
             registered.contains("sessions_message"),
             cfg!(feature = "session-messages"),
@@ -8653,7 +8668,7 @@ permissions = ["http_client"]
     #[tokio::test]
     async fn every_registered_builtin_is_inventoried() {
         let tmp = TempDir::new().unwrap();
-        let registered = maximal_registry_names(&tmp).await;
+        let registered = maximal_registry_names(&tmp, true).await;
         assert!(
             registered.contains("shell"),
             "positive control: the maximal registry must be populated; got {registered:?}"
@@ -8699,7 +8714,7 @@ permissions = ["http_client"]
         }
 
         let tmp = TempDir::new().unwrap();
-        let registered = maximal_registry_names(&tmp).await;
+        let registered = maximal_registry_names(&tmp, true).await;
         let missing: Vec<&str> = zeroclaw_tools::inventory::BUILTIN_TOOLS
             .iter()
             .filter(|spec| spec.compiled())

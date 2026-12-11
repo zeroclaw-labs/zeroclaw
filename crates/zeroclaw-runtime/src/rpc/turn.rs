@@ -233,10 +233,10 @@ where
             });
         #[cfg(feature = "session-messages")]
         {
-            let enqueue = session_mail.as_ref().map(|mail| mail.enqueue.clone());
-            zeroclaw_tools::sessions::SESSION_MESSAGE_ENQUEUE
+            let sender = session_mail.as_ref().map(|mail| mail.sender.clone());
+            zeroclaw_tools::sessions::SESSION_MESSAGE_SENDER
                 .scope(
-                    enqueue,
+                    sender,
                     super::dispatch::session_mail::SESSION_MAIL.scope(session_mail, execution),
                 )
                 .await

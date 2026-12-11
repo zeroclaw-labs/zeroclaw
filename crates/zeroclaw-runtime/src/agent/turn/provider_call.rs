@@ -1383,7 +1383,10 @@ mod streaming_fallback_tests {
         let cancel = token.clone();
         let recorded = receipts.clone();
         let mail = SessionMailContext {
-            enqueue: Arc::new(|_| panic!("no tool invocation")),
+            sender: zeroclaw_tools::sessions::SessionMessageSender {
+                stored_key: "rpc_test".into(),
+                enqueue: Arc::new(|_| panic!("no tool invocation")),
+            },
             delivery: std::sync::Mutex::new(Box::new(move |commit| {
                 if commit {
                     if behavior == "write-failure" {

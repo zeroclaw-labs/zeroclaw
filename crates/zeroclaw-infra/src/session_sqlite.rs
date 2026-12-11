@@ -1712,50 +1712,54 @@ impl SessionBackend for SqliteSessionBackend {
         target_session_key: &str,
     ) -> std::io::Result<Option<zeroclaw_api::session_message::SessionMessage>> {
         let conn = self.conn.lock();
-        let row = conn
-            .query_row(
-                "SELECT delivery_id, source_session_key, body, accepted_at, \
-                 source_agent_alias, target_agent_alias, binding FROM session_messages \
-                 WHERE target_session_key = ?1 AND admitted_at IS NULL ORDER BY id LIMIT 1",
-                params![target_session_key],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                    ))
-                },
+        // Ignore outgoing mail from a deleted sender, even if its key has
+        // since been reused. Live authorization belongs to admission.
+        let mut pending = conn
+            .prepare(
+                "SELECT mail.delivery_id, mail.source_session_key, mail.body, mail.accepted_at, \
+                 mail.source_agent_alias, mail.target_agent_alias, mail.binding, sender.created_at \
+                 FROM session_messages AS mail \
+                 JOIN session_metadata AS sender ON sender.session_key = mail.source_session_key \
+                 WHERE mail.target_session_key = ?1 AND mail.admitted_at IS NULL ORDER BY mail.id",
             )
-            .optional()
             .map_err(std::io::Error::other)?;
-        let Some((delivery_id, source, body, accepted_at, source_alias, target_alias, binding)) =
-            row
-        else {
-            return Ok(None);
-        };
-        let accepted_at = DateTime::parse_from_rfc3339(&accepted_at)
-            .map(|at| at.with_timezone(&Utc))
+        let mut rows = pending
+            .query(params![target_session_key])
             .map_err(std::io::Error::other)?;
-        Ok(Some(zeroclaw_api::session_message::SessionMessage {
-            delivery_id,
-            source_session_key: source,
-            target_session_key: target_session_key.to_string(),
-            body,
-            accepted_at,
-            source_agent_alias: source_alias,
-            target_agent_alias: target_alias,
-            binding: binding
+        while let Some(row) = rows.next().map_err(std::io::Error::other)? {
+            let binding = row
+                .get::<_, Option<String>>(6)
+                .map_err(std::io::Error::other)?
                 .as_deref()
-                .map(serde_json::from_str)
+                .map(serde_json::from_str::<zeroclaw_api::session_message::SessionMessageBinding>)
                 .transpose()
-                .map_err(std::io::Error::other)?,
-            admitted: false,
-            admitted_at: None,
-        }))
+                .map_err(std::io::Error::other)?;
+            if let Some(binding) = &binding {
+                let sender_created_at: String = row.get(7).map_err(std::io::Error::other)?;
+                let sender_created_at = DateTime::parse_from_rfc3339(&sender_created_at)
+                    .map_err(std::io::Error::other)?;
+                if sender_created_at != binding.source_created_at {
+                    continue;
+                }
+            }
+            let accepted_at: String = row.get(3).map_err(std::io::Error::other)?;
+            let accepted_at = DateTime::parse_from_rfc3339(&accepted_at)
+                .map_err(std::io::Error::other)?
+                .with_timezone(&Utc);
+            return Ok(Some(zeroclaw_api::session_message::SessionMessage {
+                delivery_id: row.get(0).map_err(std::io::Error::other)?,
+                source_session_key: row.get(1).map_err(std::io::Error::other)?,
+                target_session_key: target_session_key.to_string(),
+                body: row.get(2).map_err(std::io::Error::other)?,
+                accepted_at,
+                source_agent_alias: row.get(4).map_err(std::io::Error::other)?,
+                target_agent_alias: row.get(5).map_err(std::io::Error::other)?,
+                binding,
+                admitted: false,
+                admitted_at: None,
+            }));
+        }
+        Ok(None)
     }
 
     #[cfg(feature = "session-messages")]
@@ -2824,13 +2828,12 @@ mod tests {
                 std::io::ErrorKind::PermissionDenied,
                 "{key}: {change}"
             );
-            assert_eq!(
-                backend
-                    .next_pending_session_message("target")
-                    .unwrap()
-                    .unwrap(),
-                message
-            );
+            let pending = backend.next_pending_session_message("target").unwrap();
+            if (key, change) == ("source_session", "created_at") {
+                assert!(pending.is_none(), "mail from a previous sender is skipped");
+            } else {
+                assert_eq!(pending, Some(message));
+            }
         }
     }
 

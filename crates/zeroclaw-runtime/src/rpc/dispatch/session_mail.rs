@@ -1,12 +1,12 @@
 //! Opt-in RPC Chat mailbox authority and dispatch boundary.
 use super::*;
 use zeroclaw_api::session_message::SessionMessage;
-use zeroclaw_tools::sessions::SessionMessageEnqueue;
+use zeroclaw_tools::sessions::SessionMessageSender;
 
 pub(crate) type Delivery = Box<dyn FnMut(bool) -> anyhow::Result<Option<ChatMessage>> + Send>;
 
 pub(crate) struct SessionMailContext {
-    pub enqueue: SessionMessageEnqueue,
+    pub sender: SessionMessageSender,
     pub delivery: std::sync::Mutex<Delivery>,
 }
 
@@ -53,6 +53,8 @@ impl RpcDispatcher {
     ) -> anyhow::Result<LiveSessionEffect<'a>> {
         let denied = || anyhow::Error::msg("Session message permission denied");
         let binding = message.binding.as_ref().ok_or_else(denied)?;
+        let source_alias = message.source_agent_alias.as_deref().ok_or_else(denied)?;
+        let target_alias = message.target_agent_alias.as_deref().ok_or_else(denied)?;
         let owner = self.owner_principal_id();
         let auth = self.auth.as_ref().ok_or_else(denied)?;
         if owner.is_none()
@@ -62,8 +64,8 @@ impl RpcDispatcher {
         }
         if binding.source_owner != owner
             || binding.target_owner != binding.source_owner
-            || message.source_agent_alias.as_deref() != Some(alias)
-            || message.target_agent_alias.as_deref() != Some(alias)
+            || source_alias != alias
+            || target_alias != alias
         {
             return Err(denied());
         }
@@ -87,7 +89,7 @@ impl RpcDispatcher {
         // Explicitly recheck that posture after any wait or policy publication.
         if !grants.admin
             || !grants.may_use_tool("sessions_message")
-            || !config.agent(alias).is_some_and(|agent| agent.enabled)
+            || !config.grants_session_message(source_alias, target_alias)
             || !config.tools.is_enabled("sessions_message")
         {
             return Err(denied());
@@ -118,7 +120,7 @@ impl RpcDispatcher {
 
     pub(super) fn session_mail_context(
         &self,
-        sid: &str,
+        stored_key: &str,
         alias: &str,
         workspace: &str,
         enabled: bool,
@@ -129,7 +131,7 @@ impl RpcDispatcher {
         let steering = Arc::new(steering);
         let sender_steering = steering.clone();
         let sender_cancel = cancel.clone();
-        let source_key = format!("rpc_{sid}");
+        let source_key = stored_key.to_owned();
         let sender = self.spawn_handle();
         let sender_alias = alias.to_string();
         let sender_workspace = workspace.to_string();
@@ -167,7 +169,7 @@ impl RpcDispatcher {
             })
         });
         let receiver = self.spawn_handle();
-        let recipient_key = format!("rpc_{sid}");
+        let recipient_key = stored_key.to_owned();
         let alias = alias.to_string();
         let workspace = workspace.to_string();
         let mut selected: Option<SessionMessage> = None;
@@ -240,7 +242,10 @@ impl RpcDispatcher {
             Ok(Some(ChatMessage::user(payload.to_string())))
         });
         Some(SessionMailContext {
-            enqueue,
+            sender: SessionMessageSender {
+                stored_key: stored_key.to_owned(),
+                enqueue,
+            },
             delivery: std::sync::Mutex::new(delivery),
         })
     }

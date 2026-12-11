@@ -7131,7 +7131,7 @@ impl RpcDispatcher {
         };
         #[cfg(feature = "session-messages")]
         let session_mail = self.session_mail_context(
-            sid,
+            &session_key,
             &agent_alias,
             workspace.as_deref().unwrap_or(""),
             persist_session_state,
@@ -34790,6 +34790,14 @@ mod tests {
         // The shared fixture selects a minimal built-in set; select
         // spawn_subagent so the operator control arm constructs it.
         config.tools.optional.push("spawn_subagent".into());
+        #[cfg(feature = "session-messages")]
+        {
+            config
+                .agents
+                .get_mut("test-agent")
+                .unwrap()
+                .session_message_targets = vec!["test-agent".into()];
+        }
         // Hold the coarse `tools:execute` grant so the wildcard tool selector
         // is in force instead of narrowing every tool away.
         config
@@ -34888,6 +34896,14 @@ mod tests {
         // The shared fixture selects a minimal built-in set; select
         // spawn_subagent so the administrator control arm constructs it.
         config.tools.optional.push("spawn_subagent".into());
+        #[cfg(feature = "session-messages")]
+        {
+            config
+                .agents
+                .get_mut("test-agent")
+                .unwrap()
+                .session_message_targets = vec!["test-agent".into()];
+        }
         config
             .risk_profiles
             .get_mut("test-profile")
@@ -54995,6 +55011,11 @@ mod tests {
                 .get_mut("test-profile")
                 .unwrap()
                 .delegation_policy = toml::from_str("mode = 'allow'").unwrap();
+            config
+                .agents
+                .get_mut("test-agent")
+                .unwrap()
+                .session_message_targets = vec!["test-agent".into()];
         });
         let source_key = "rpc_s-sender";
         backend
@@ -55082,6 +55103,73 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_from_a_deleted_sender_does_not_block_chat_or_later_mail() {
+        use zeroclaw_infra::session_backend::SessionBackend as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "s-peer-inbox";
+        let (ctx, backend, workspace) = steering_ctx(&tmp, |profile| profile.admin = true);
+        let handles = install_recording_session(
+            &ctx,
+            &backend,
+            sid,
+            "user:alice",
+            &workspace,
+            Vec::new(),
+            false,
+        )
+        .await;
+        let discarded = seed_bound_peer_mail(&ctx, &backend, sid, "deleted-sender-delivery");
+        let mut valid = discarded.clone();
+        valid.delivery_id = "live-sender-delivery".into();
+        valid.source_session_key = "rpc_other-sender".into();
+        valid.body = "the next build is green".into();
+        backend
+            .set_session_agent_alias(&valid.source_session_key, "test-agent")
+            .unwrap();
+        backend
+            .set_session_principal(&valid.source_session_key, "user:alice")
+            .unwrap();
+        valid.binding.as_mut().unwrap().source_created_at = backend
+            .get_session_metadata(&valid.source_session_key)
+            .unwrap()
+            .created_at;
+        backend.store_session_message(&valid).unwrap();
+        assert!(
+            backend
+                .delete_session(&discarded.source_session_key)
+                .unwrap()
+        );
+        let (alice, _alice_rx) = roster_peer(&ctx, 4242).await;
+
+        alice
+            .handle_session_prompt(&json!({"session_id": sid, "prompt": "first prompt"}))
+            .await
+            .expect("a deleted sender does not stop inference");
+        let calls = handles.calls().await;
+        let (text, _) = calls.last().expect("the first turn reached the provider");
+        assert!(text.contains("first prompt"), "{text}");
+        assert!(text.contains(&valid.delivery_id), "{text}");
+        assert!(!text.contains(&discarded.delivery_id), "{text}");
+
+        backend
+            .set_session_agent_alias(&discarded.source_session_key, "test-agent")
+            .unwrap();
+        backend
+            .set_session_principal(&discarded.source_session_key, "user:alice")
+            .unwrap();
+        alice
+            .handle_session_prompt(&json!({"session_id": sid, "prompt": "second prompt"}))
+            .await
+            .expect("reusing a sender key does not revive its old mail");
+        let calls = handles.calls().await;
+        let (text, _) = calls.last().expect("the second turn reached the provider");
+        assert!(text.contains("second prompt"), "{text}");
+        assert!(!text.contains(&discarded.delivery_id), "{text}");
+        assert!(!text.contains(&valid.delivery_id), "{text}");
+    }
+
     /// A turn cancelled while it waits for the Agent lock never reaches
     /// prepare, so its peer message stays pending for the next turn.
     #[cfg(feature = "session-messages")]
@@ -55153,6 +55241,8 @@ mod tests {
             "source-owner",
             "target-owner",
             "source-key",
+            "no-message-grant",
+            "malformed-message-grant",
             "grants",
             "delegation",
             "tool",
@@ -55175,7 +55265,7 @@ mod tests {
             let (alice, _rx) = roster_peer(&ctx, 4242).await;
             let mail = alice
                 .session_mail_context(
-                    "s-sender",
+                    "rpc_s-sender",
                     "test-agent",
                     workspace.to_str().unwrap(),
                     true,
@@ -55192,6 +55282,22 @@ mod tests {
                     .unwrap(),
                 "grants" => republish_session_scoped(&ctx, |profile| profile.admin = false),
                 "tool" => publish_test_config(&ctx, |config| config.tools.optional.clear()),
+                "no-message-grant" => publish_test_config(&ctx, |config| {
+                    config
+                        .agents
+                        .get_mut("test-agent")
+                        .unwrap()
+                        .session_message_targets
+                        .clear();
+                }),
+                "malformed-message-grant" => publish_test_config(&ctx, |config| {
+                    config
+                        .agents
+                        .get_mut("test-agent")
+                        .unwrap()
+                        .session_message_targets =
+                        vec!["test-agent".into(), "another-agent".into()];
+                }),
                 "delegation" => publish_test_config(&ctx, |config| {
                     config
                         .risk_profiles
@@ -55212,16 +55318,16 @@ mod tests {
                 ),
                 Some("test-agent".into()),
             );
-            let source = if change == "source-key" {
-                sid
-            } else {
-                "s-sender"
-            };
-            let result = zeroclaw_tools::sessions::SESSION_MESSAGE_ENQUEUE
+            let mut sender = mail.sender;
+            if change == "source-key" {
+                sender.stored_key = format!("rpc_{sid}");
+            }
+            let result = zeroclaw_tools::sessions::SESSION_MESSAGE_SENDER
                 .scope(
-                    Some(mail.enqueue),
+                    Some(sender),
+                    // Attribution can still carry the bare ID independently.
                     zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
-                        Some(source.into()),
+                        Some("s-sender".into()),
                         tool.execute(json!({"target_session_id": sid, "message": "new mail"})),
                     ),
                 )
@@ -55239,6 +55345,56 @@ mod tests {
                 assert_eq!(message.source_session_key, "rpc_s-sender");
             }
         }
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_revoked_after_staging_stays_pending() {
+        use zeroclaw_infra::session_backend::SessionBackend as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "s-mail-revoked";
+        let (ctx, backend, workspace) = steering_ctx(&tmp, |profile| profile.admin = true);
+        let _handles = install_recording_session(
+            &ctx,
+            &backend,
+            sid,
+            "user:alice",
+            &workspace,
+            Vec::new(),
+            false,
+        )
+        .await;
+        seed_bound_peer_mail(&ctx, &backend, sid, "d-revoked");
+        let (alice, _rx) = roster_peer(&ctx, 4242).await;
+        let recipient_key = format!("rpc_{sid}");
+        let mail = alice
+            .session_mail_context(
+                &recipient_key,
+                "test-agent",
+                workspace.to_str().unwrap(),
+                true,
+                None,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let mut delivery = mail.delivery.into_inner().unwrap();
+        assert!(delivery(false).unwrap().is_some());
+
+        publish_test_config(&ctx, |config| {
+            config
+                .agents
+                .get_mut("test-agent")
+                .unwrap()
+                .session_message_targets
+                .clear();
+        });
+
+        assert!(delivery(true).is_err());
+        let pending = backend
+            .next_pending_session_message(&recipient_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.delivery_id, "d-revoked");
     }
 
     #[cfg(feature = "session-messages")]
@@ -55288,6 +55444,9 @@ mod tests {
                 "source-alias" => mutate_backend.set_session_agent_alias("rpc_s-sender", "other-agent").unwrap(),
                 "grants" => republish_session_scoped(&ctx, |profile| profile.admin = false),
                 "tool" => publish_test_config(&ctx, |config| config.tools.optional.clear()),
+                "message-grant" => publish_test_config(&ctx, |config| {
+                    config.agents.get_mut("test-agent").unwrap().session_message_targets.clear();
+                }),
                 "delegation" => publish_test_config(&ctx, |config| {
                     config.risk_profiles.get_mut("test-profile").unwrap().delegation_policy = Default::default();
                 }),
@@ -55378,7 +55537,7 @@ mod tests {
     #[cfg(feature = "session-messages")]
     #[tokio::test]
     async fn peer_mail_rechecks_live_grants_and_delegation_after_preparation() {
-        for change in ["grants", "delegation", "tool"] {
+        for change in ["grants", "delegation", "tool", "message-grant"] {
             peer_mail_after_preparation(change).await;
         }
     }

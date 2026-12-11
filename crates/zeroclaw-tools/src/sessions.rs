@@ -180,19 +180,6 @@ fn validate_session_id(session_id: &str) -> Result<(), SessionValidationError> {
 #[cfg(feature = "session-messages")]
 const RPC_SESSION_KEY_PREFIX: &str = "rpc_";
 
-/// The key the backend stores a running session under: the tool-loop key
-/// itself, or its RPC transcript key when only that one has metadata.
-#[cfg(feature = "session-messages")]
-fn stored_session_key(backend: &dyn SessionBackend, loop_key: &str) -> String {
-    if backend.get_session_metadata(loop_key).is_none() {
-        let rpc_key = format!("{RPC_SESSION_KEY_PREFIX}{loop_key}");
-        if backend.get_session_metadata(&rpc_key).is_some() {
-            return rpc_key;
-        }
-    }
-    loop_key.to_string()
-}
-
 fn resolve_existing_session_key(backend: &dyn SessionBackend, session_id: &str) -> Option<String> {
     let requested = session_id.trim();
     let sessions = backend.list_sessions();
@@ -593,14 +580,21 @@ fn session_not_found(session_id: &str) -> ToolResult {
 
 // ── SessionsMessageTool ─────────────────────────────────────────────
 
-/// The executing RPC turn supplies this capability. A tool instance alone is
-/// never authority to send as the session named by the task-local key.
+/// The executing RPC turn supplies this capability.
 #[cfg(feature = "session-messages")]
 pub type SessionMessageEnqueue = Arc<dyn Fn(&SessionMessage) -> std::io::Result<()> + Send + Sync>;
 
+/// The exact stored sender key and enqueue authority travel together.
+#[cfg(feature = "session-messages")]
+#[derive(Clone)]
+pub struct SessionMessageSender {
+    pub stored_key: String,
+    pub enqueue: SessionMessageEnqueue,
+}
+
 #[cfg(feature = "session-messages")]
 tokio::task_local! {
-    pub static SESSION_MESSAGE_ENQUEUE: Option<SessionMessageEnqueue>;
+    pub static SESSION_MESSAGE_SENDER: Option<SessionMessageSender>;
 }
 
 #[cfg(feature = "session-messages")]
@@ -706,12 +700,12 @@ impl Tool for SessionsMessageTool {
             return Ok(Self::failure(error));
         }
 
-        let Some(source_session_key) = current_session_key() else {
+        let Some(sender) = SESSION_MESSAGE_SENDER.try_with(Clone::clone).ok().flatten() else {
             return Ok(Self::failure(tool_msg(
                 "tool-sessions-message-error-no-session-context",
             )));
         };
-        let source_session_key = stored_session_key(self.backend.as_ref(), &source_session_key);
+        let source_session_key = sender.stored_key;
 
         let Some(target_session_id) = args.get("target_session_id").and_then(|v| v.as_str()) else {
             return Ok(Self::failure(tool_msg_with_args(
@@ -805,16 +799,7 @@ impl Tool for SessionsMessageTool {
         )
         .with_binding(binding);
 
-        let enqueue = SESSION_MESSAGE_ENQUEUE
-            .try_with(Clone::clone)
-            .ok()
-            .flatten();
-        let Some(enqueue) = enqueue else {
-            return Ok(Self::failure(tool_msg(
-                "tool-sessions-message-error-unsupported",
-            )));
-        };
-        match enqueue(&message) {
+        match (sender.enqueue)(&message) {
             Ok(()) => Ok(ToolResult {
                 success: true,
                 output: tool_msg_with_args(
@@ -2735,6 +2720,15 @@ mod tests {
     }
 
     #[cfg(feature = "session-messages")]
+    fn test_sender(tool: &SessionsMessageTool, stored_key: &str) -> SessionMessageSender {
+        let backend = tool.backend.clone();
+        SessionMessageSender {
+            stored_key: stored_key.to_owned(),
+            enqueue: Arc::new(move |message| backend.store_session_message(message)),
+        }
+    }
+
+    #[cfg(feature = "session-messages")]
     #[tokio::test]
     async fn sessions_message_creates_durable_event() {
         let (_tmp, inner) = seeded_metadata_backend(vec![
@@ -2747,14 +2741,11 @@ mod tests {
         let tool =
             SessionsMessageTool::new(backend.clone(), test_security(), Some("agent1".into()));
 
-        let store = tool.backend.clone();
-        let enqueue: SessionMessageEnqueue =
-            Arc::new(move |message| store.store_session_message(message));
-        let result = SESSION_MESSAGE_ENQUEUE
+        let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
             .scope(
-                Some(enqueue),
-                zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
-                    Some("alice_session".into()),
+                Some("alice_session".into()),
+                SESSION_MESSAGE_SENDER.scope(
+                    Some(test_sender(&tool, "rpc_alice_session")),
                     tool.execute(json!({
                         "target_session_id": "bob_session",
                         "message": "Hello from Alice"
@@ -2793,6 +2784,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.success);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(tool_msg("tool-sessions-message-error-no-session-context").as_str())
+        );
         assert!(backend.captured_messages().is_empty());
     }
 
@@ -2806,9 +2801,9 @@ mod tests {
 
         let tool = SessionsMessageTool::new(backend, test_security(), Some("agent1".into()));
 
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let result = SESSION_MESSAGE_SENDER
             .scope(
-                Some("alice_session".into()),
+                Some(test_sender(&tool, "rpc_alice_session")),
                 tool.execute(json!({
                     "target_session_id": "bob_session",
                     "message": "Hello"
@@ -2840,9 +2835,9 @@ mod tests {
 
         let tool = SessionsMessageTool::new(backend, test_security(), Some("agent1".into()));
 
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let result = SESSION_MESSAGE_SENDER
             .scope(
-                Some("alice_session".into()),
+                Some(test_sender(&tool, "rpc_alice_session")),
                 tool.execute(json!({
                     "target_session_id": "bob_session",
                     "message": "Hello"
@@ -2872,9 +2867,9 @@ mod tests {
 
         let too_large = "a".repeat(MAX_MESSAGE_BODY_BYTES + 1);
 
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let result = SESSION_MESSAGE_SENDER
             .scope(
-                Some("alice_session".into()),
+                Some(test_sender(&tool, "rpc_alice_session")),
                 tool.execute(json!({
                     "target_session_id": "bob_session",
                     "message": too_large
@@ -2911,9 +2906,9 @@ mod tests {
 
         let tool = SessionsMessageTool::new(backend, test_security(), Some("agent1".into()));
 
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let result = SESSION_MESSAGE_SENDER
             .scope(
-                Some("alice_session".into()),
+                Some(test_sender(&tool, "alice_session")),
                 tool.execute(json!({
                     "target_session_id": "nonexistent",
                     "message": "Hello"
@@ -2979,9 +2974,9 @@ mod tests {
         let backend: Arc<dyn SessionBackend> = capturing_backend.clone();
         let tool = SessionsMessageTool::new(backend, test_security(), Some("agent1".into()));
 
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let result = SESSION_MESSAGE_SENDER
             .scope(
-                Some("alice_session".into()),
+                Some(test_sender(&tool, "rpc_alice_session")),
                 tool.execute(json!({
                     "target_session_id": "bob_session",
                     "message": "Hello"
@@ -3013,9 +3008,9 @@ mod tests {
         ]);
         let tool = SessionsMessageTool::new(backend, test_security(), Some("agent1".into()));
 
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let result = SESSION_MESSAGE_SENDER
             .scope(
-                Some("alice_session".into()),
+                Some(test_sender(&tool, "rpc_alice_session")),
                 tool.execute(json!({
                     "target_session_id": "bob_session",
                     "message": "Hello"
@@ -3042,9 +3037,9 @@ mod tests {
         let backend: Arc<dyn SessionBackend> = capturing_backend.clone();
         let tool = SessionsMessageTool::new(backend, test_security(), Some("agent1".into()));
 
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
+        let result = SESSION_MESSAGE_SENDER
             .scope(
-                Some("alice_session".into()),
+                Some(test_sender(&tool, "rpc_alice_session")),
                 tool.execute(json!({
                     "target_session_id": "gw_bob_session",
                     "message": "Hello"
@@ -3078,18 +3073,21 @@ mod tests {
             sqlite.append(key, &ChatMessage::user("hi")).unwrap();
             sqlite.set_session_agent_alias(key, "agent1").unwrap();
         }
+        sqlite
+            .append("alice", &ChatMessage::user("other surface"))
+            .unwrap();
+        sqlite
+            .set_session_agent_alias("alice", "other-agent")
+            .unwrap();
         let backend: Arc<dyn SessionBackend> = sqlite.clone();
         let tool = SessionsMessageTool::new(backend, test_security(), Some("agent1".into()));
 
         // RPC turns run under the bare session ID.
-        let store = tool.backend.clone();
-        let enqueue: SessionMessageEnqueue =
-            Arc::new(move |message| store.store_session_message(message));
-        let result = SESSION_MESSAGE_ENQUEUE
+        let result = zeroclaw_api::TOOL_LOOP_SESSION_KEY
             .scope(
-                Some(enqueue),
-                zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
-                    Some("alice".into()),
+                Some("alice".into()),
+                SESSION_MESSAGE_SENDER.scope(
+                    Some(test_sender(&tool, "rpc_alice")),
                     tool.execute(json!({"target_session_id": "bob", "message": "status?"})),
                 ),
             )
