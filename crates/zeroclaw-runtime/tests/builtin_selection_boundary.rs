@@ -267,6 +267,7 @@ fn full_chat_fixture_names() -> BTreeSet<String> {
         "sessions_current",
         "sessions_history",
         "sessions_list",
+        #[cfg(feature = "session-messages")]
         "sessions_message",
         "sessions_send",
         "shell",

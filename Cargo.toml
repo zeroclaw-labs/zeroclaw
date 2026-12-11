@@ -562,6 +562,7 @@ plugins-wasm-pulley       = ["plugins-wasm", "zeroclaw-plugins/plugins-wasm-pull
 # CI meta-feature
 ci-all = [
     "agent-runtime",
+    "session-messages",
     "channels-full",
     "channel-nostr", "channel-matrix", "whatsapp-web", "channel-wechat",
     "observability-prometheus", "observability-otel",
