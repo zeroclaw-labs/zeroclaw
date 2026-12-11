@@ -333,6 +333,43 @@ fn stored_within(timestamp: &str, max_age_days: u32, now: chrono::DateTime<chron
         .is_some_and(|age| age < chrono::Duration::days(i64::from(max_age_days)))
 }
 
+/// Whole days an entry has been stored at `now`, when it has an age.
+fn age_in_days(timestamp: &str, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+    stored_age(timestamp, now).map(|age| age.num_days())
+}
+
+/// One record per injection: which keys this turn received, with the
+/// endpoint's score and their age, and how many candidates each gate
+/// dropped. Keys and counts only, never memory text, so a turn that
+/// injected nothing is told apart from one that never reached injection.
+fn record_injection(
+    turn: &TurnMeta<'_>,
+    sessions: &[Option<&str>],
+    recalled: usize,
+    too_old: usize,
+    below_score_floor: usize,
+    rerank_failure: Option<&'static str>,
+    injected: &[serde_json::Value],
+) {
+    let session_keys: Vec<&str> = sessions.iter().flatten().copied().collect();
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_category(::zeroclaw_log::EventCategory::Memory)
+            .with_attrs(::serde_json::json!({
+                "turn_id": turn.turn_id,
+                "channel": turn.channel_name,
+                "session_keys": session_keys,
+                "recalled": recalled,
+                "dropped_too_old": too_old,
+                "dropped_below_score_floor": below_score_floor,
+                "rerank_failure": rerank_failure,
+                "injected": injected,
+            })),
+        "memory injection recorded"
+    );
+}
+
 pub async fn render_memory_context(
     mem: &dyn Memory,
     observer: &dyn Observer,
@@ -401,10 +438,15 @@ pub async fn render_memory_context(
 
     // Age gate, before the rerank so the endpoint scores only entries that
     // could be injected.
+    let recalled = entries.len();
+    let now = chrono::Utc::now();
     if let Some(max_age_days) = cfg.max_age_days {
-        let now = chrono::Utc::now();
         entries.retain(|entry| stored_within(&entry.timestamp, max_age_days, now));
     }
+    let too_old = recalled - entries.len();
+    let mut scores: Vec<(String, f64)> = Vec::new();
+    let mut below_score_floor = 0usize;
+    let mut rerank_failure: Option<&'static str> = None;
 
     if cfg.rerank_enabled {
         // Relevance plane: blend (retrieval + importance + recency), collapse
@@ -422,10 +464,13 @@ pub async fn render_memory_context(
         };
         entries = match (&cfg.external_rerank, cfg.rerank.strategy) {
             (Some(external), rerank::RerankStrategy::External) => {
-                external
+                let outcome = external
                     .rerank_pool(entries, &cfg.rerank, is_eligible, user_msg, turn.turn_id)
-                    .await
-                    .entries
+                    .await;
+                scores = outcome.scores;
+                below_score_floor = outcome.below_floor;
+                rerank_failure = outcome.failure.map(zeroclaw_memory::RerankFailure::reason);
+                outcome.entries
             }
             _ => rerank::run(entries, &cfg.rerank, is_eligible),
         };
@@ -437,6 +482,7 @@ pub async fn render_memory_context(
     let mut context = String::new();
     let mut included = 0usize;
     let mut used_chars = 0usize;
+    let mut injected: Vec<serde_json::Value> = Vec::new();
 
     for entry in entries.iter().filter(|e| match e.score {
         Some(score) => score >= cfg.min_relevance_score,
@@ -482,7 +528,25 @@ pub async fn render_memory_context(
         context.push_str(&line);
         used_chars += line_chars;
         included += 1;
+        injected.push(serde_json::json!({
+            "key": entry.key,
+            "score": scores
+                .iter()
+                .find(|(key, _)| *key == entry.key)
+                .map(|(_, score)| *score),
+            "age_days": age_in_days(&entry.timestamp, now),
+        }));
     }
+
+    record_injection(
+        &turn,
+        sessions,
+        recalled,
+        too_old,
+        below_score_floor,
+        rerank_failure,
+        &injected,
+    );
 
     if included > 0 {
         context.push_str(MEMORY_CONTEXT_CLOSE);
@@ -1358,6 +1422,18 @@ mod tests {
             "an undated stem is refused"
         );
         assert!(!stored_within(&format!("{}x", day(0)), 14, now));
+    }
+
+    #[test]
+    fn age_in_days_counts_whole_days_and_skips_an_unreadable_date() {
+        let now = chrono::Utc::now();
+        let stored = (now - chrono::Duration::hours(50)).to_rfc3339();
+        assert_eq!(age_in_days(&stored, now), Some(2));
+        assert_eq!(age_in_days(&now.to_rfc3339(), now), Some(0));
+        assert_eq!(age_in_days("not a date", now), None);
+        let today = now.with_timezone(&chrono::Local).date_naive();
+        let note = (today - chrono::Duration::days(3)).format("%Y-%m-%d");
+        assert_eq!(age_in_days(&format!("{note}_notes"), now), Some(3));
     }
 
     #[tokio::test]
