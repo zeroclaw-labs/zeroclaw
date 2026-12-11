@@ -5353,14 +5353,14 @@ impl Config {
 
     /// Whether an agent's skills include the ones built into ZeroClaw. The
     /// agent's runtime profile decides through `builtin_skills`; an agent
-    /// without a profile, or whose profile leaves it unset, keeps them. The
-    /// skill loader reads this directly, so it is not copied into
+    /// without a profile, or whose profile leaves it unset, goes without them.
+    /// The skill loader reads this directly, so it is not copied into
     /// [`ResolvedRuntime`].
     #[must_use]
     pub fn effective_builtin_skills(&self, agent_alias: &str) -> bool {
         self.runtime_profile_for_agent(agent_alias)
             .and_then(|p| p.builtin_skills)
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 
     /// Resolve an agent's `model_provider` reference (`"<type>.<alias>"`) to
@@ -16096,10 +16096,9 @@ pub struct RuntimeProfileConfig {
     /// consult so they always agree on the effective mode.
     pub prompt_injection_mode: Option<SkillsPromptInjectionMode>,
     /// Whether agents on this profile get the skills built into ZeroClaw
-    /// (today the `zeroclaw-docs` guide). `None` keeps them; `false` leaves
-    /// them out of the agent's skills, for agents that never operate ZeroClaw
-    /// itself, such as a coding agent limited to the shell. A workspace or
-    /// bundle skill with the same name still loads. Resolved through
+    /// (today the `zeroclaw-docs` guide). `true` adds them to the agent's
+    /// skills; `None` and `false` leave them out. A workspace or bundle skill
+    /// with the same name loads either way. Resolved through
     /// [`Config::effective_builtin_skills`].
     pub builtin_skills: Option<bool>,
     pub strict_tool_parsing: bool,
@@ -34274,12 +34273,18 @@ runtime_profile = "fast"
     }
 
     #[test]
-    async fn runtime_profile_builtin_skills_defaults_on_and_can_be_turned_off() {
+    async fn runtime_profile_builtin_skills_default_off_and_can_be_turned_on() {
         let raw = r#"
+[runtime_profiles.docs]
+builtin_skills = true
+
 [runtime_profiles.lean]
 builtin_skills = false
 
 [runtime_profiles.plain]
+
+[agents.admin]
+runtime_profile = "docs"
 
 [agents.coder]
 runtime_profile = "lean"
@@ -34291,15 +34296,16 @@ runtime_profile = "plain"
 "#;
         let mut parsed = parse_test_config(raw);
 
+        assert!(parsed.effective_builtin_skills("admin"));
         assert!(!parsed.effective_builtin_skills("coder"));
-        assert!(parsed.effective_builtin_skills("assistant"));
-        assert!(parsed.effective_builtin_skills("bare"));
-        assert!(parsed.effective_builtin_skills("missing"));
+        assert!(!parsed.effective_builtin_skills("assistant"));
+        assert!(!parsed.effective_builtin_skills("bare"));
+        assert!(!parsed.effective_builtin_skills("missing"));
 
         parsed
-            .set_prop("runtime_profiles.plain.builtin_skills", "false")
+            .set_prop("runtime_profiles.plain.builtin_skills", "true")
             .expect("builtin_skills is settable on a runtime profile");
-        assert!(!parsed.effective_builtin_skills("assistant"));
+        assert!(parsed.effective_builtin_skills("assistant"));
     }
 
     #[test]
