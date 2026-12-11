@@ -620,6 +620,18 @@ pub(crate) const NO_OWNER_MESSAGE: &str = "Cron job has no single owning agent; 
                                            enabled [agents.<x>].cron_jobs list must claim it";
 
 pub fn due_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
+    due_jobs_where(config, now, |_| true)
+}
+
+/// [`due_jobs`] with a filter applied before `max_tasks` truncates the list.
+/// A job that `keep` rejects neither counts toward `max_tasks` nor is claimed:
+/// the scheduler passes the emergency stop here, so jobs the stop refuses do
+/// not hold slots at the head of the queue and starve jobs it does not refuse.
+pub fn due_jobs_where(
+    config: &Config,
+    now: DateTime<Utc>,
+    keep: impl Fn(&CronJob) -> bool,
+) -> Result<Vec<CronJob>> {
     let lim = config.scheduler.max_tasks.max(1);
     let Some(jobs) = with_read_connection(config, |conn| {
         // Fetch all eligible rows without a SQL LIMIT: orphan filtering
@@ -668,6 +680,9 @@ pub fn due_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
                             .with_attrs(ownership_refusal_attrs(config, &job)),
                             NO_OWNER_MESSAGE
                         );
+                        continue;
+                    }
+                    if !keep(&job) {
                         continue;
                     }
                     resolve_declarative_shell_output_format(config, &mut job);

@@ -185,6 +185,11 @@ struct RecoveryBarrier {
     needed_epoch: std::sync::Mutex<Option<u64>>,
     /// Set once recovery has permanently failed; the connection is unusable.
     poisoned: std::sync::atomic::AtomicBool,
+    /// Set while the pending recovery is waiting for the emergency stop: the
+    /// stop refused the restart, so no new process was started. The next
+    /// writer takes the flag and tries the recovery again instead of waiting
+    /// for it.
+    deferred_by_stop: std::sync::atomic::AtomicBool,
     /// Pulsed whenever the recovery-needed state changes (cleared or poisoned)
     /// so writers waiting in `wait_ready` wake up.
     notify: tokio::sync::Notify,
@@ -195,6 +200,7 @@ impl RecoveryBarrier {
         Self {
             needed_epoch: std::sync::Mutex::new(None),
             poisoned: std::sync::atomic::AtomicBool::new(false),
+            deferred_by_stop: std::sync::atomic::AtomicBool::new(false),
             notify: tokio::sync::Notify::new(),
         }
     }
@@ -227,7 +233,36 @@ impl RecoveryBarrier {
                 *needed = None;
             }
         }
+        self.deferred_by_stop
+            .store(false, std::sync::atomic::Ordering::Release);
         self.notify.notify_waiters();
+    }
+
+    /// Leave the recovery pending because the emergency stop refused the
+    /// restart, and wake the writers waiting for it so they do not hang. A
+    /// refused restart with no recovery pending (one tried before a write)
+    /// leaves nothing to retry, so it sets nothing.
+    fn defer_for_stop(&self) {
+        {
+            let needed = self.needed_epoch();
+            if needed.is_some() {
+                self.deferred_by_stop
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn deferred_by_stop(&self) -> bool {
+        self.deferred_by_stop
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Claim the retry of a recovery the stop deferred. Only one writer gets
+    /// `true`; the others wait for the outcome of that retry.
+    fn take_deferred_by_stop(&self) -> bool {
+        self.deferred_by_stop
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
     /// Mark recovery as permanently failed. Subsequent writers fail closed.
@@ -576,10 +611,30 @@ impl McpServer {
             if !self.recovery.recovery_pending() {
                 return Ok(());
             }
+            let pending = *self.recovery.needed_epoch();
+            if let Some(epoch) = pending
+                && self.recovery.take_deferred_by_stop()
+            {
+                // The stop refused the restart earlier. Try the recovery again:
+                // if the stop has been lifted it restarts the server, and if
+                // not, this writer gets the refusal now instead of waiting.
+                // The retry runs as its own task, like any recovery, so a
+                // writer whose deadline ends mid-restart does not cancel the
+                // restart with it.
+                let retry = self.start_recovery(epoch, "retry after the emergency stop".into());
+                match retry.await {
+                    Ok(result) => result?,
+                    Err(join_error) => {
+                        return Err(anyhow::Error::new(join_error))
+                            .context("MCP recovery task failed after the emergency stop");
+                    }
+                }
+                continue;
+            }
             // Register for a wakeup *before* re-checking so we cannot miss a
-            // concurrent `finish`/`poison` pulse.
+            // concurrent `finish`/`poison`/`defer_for_stop` pulse.
             let notified = self.recovery.notify.notified();
-            if self.recovery.is_poisoned() {
+            if self.recovery.is_poisoned() || self.recovery.deferred_by_stop() {
                 continue;
             }
             if !self.recovery.recovery_pending() {
@@ -643,6 +698,20 @@ impl McpServer {
         let server_name = self.inner.lock().await.config.name.clone();
 
         if let Err(reset_error) = self.transport.reset().await {
+            if crate::mcp_transport::is_stop_refusal(&reset_error) {
+                // The emergency stop refused the restart. It is asked before the
+                // old process is reaped and again before the new one starts, so
+                // a stop engaged while the old process is reaped leaves no
+                // process. Either way the recovery stays pending and is tried
+                // again by the next writer, so the server comes back once the
+                // stop is lifted.
+                self.recovery.defer_for_stop();
+                return Err(reset_error).with_context(|| {
+                    format!(
+                        "MCP server `{server_name}` is waiting for the emergency stop to be lifted"
+                    )
+                });
+            }
             // A failed reset leaves the session unrecoverable: fail closed so
             // later writes do not proceed without a successful handshake.
             self.recovery.poison();
@@ -1655,6 +1724,64 @@ mod tests {
         }
     }
 
+    /// A stdio MCP server is a process the daemon starts, so the emergency
+    /// stop must refuse to start it, and nothing of it may run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refusing_dispatch_gate_starts_no_stdio_mcp_server() {
+        struct RefuseWork;
+        impl zeroclaw_api::dispatch_gate::DispatchGate for RefuseWork {
+            fn check_tool(
+                &self,
+                _tool_name: &str,
+            ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+                Ok(())
+            }
+            fn check_work(
+                &self,
+                what: &str,
+            ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+                Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(format!(
+                    "{what} refused by test gate"
+                )))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let config = || McpServerConfig {
+            name: "gated".to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                format!("touch {}; sleep 2", marker.display()),
+            ],
+            tool_timeout_secs: Some(3),
+            transport: McpTransport::Stdio,
+            ..Default::default()
+        };
+
+        let gate: std::sync::Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> =
+            std::sync::Arc::new(RefuseWork);
+        let refused = zeroclaw_api::dispatch_gate::with_scoped_gate(gate, async {
+            McpServer::connect(config()).await
+        })
+        .await;
+        let error = refused.err().expect("the stop refuses to start the server");
+        assert!(
+            format!("{error:#}").contains("MCP stdio server refused by test gate"),
+            "{error:#}"
+        );
+        assert!(
+            !marker.exists(),
+            "the refused server must not have been started"
+        );
+
+        // Control: with no gate in scope the same config does start the process
+        // (the handshake then fails, which is not what is asserted here).
+        let _ = McpServer::connect(config()).await;
+        assert!(marker.exists(), "without a refusal the server is started");
+    }
+
     #[test]
     fn tool_name_prefix_format() {
         let prefixed = format!("{}__{}", "filesystem", "read_file");
@@ -2161,6 +2288,161 @@ mod tests {
         let detail = format!("{error:#}");
         assert!(detail.contains("reset/reap failed"), "got: {detail}");
         assert!(detail.contains("cleanup failed"), "got: {detail}");
+    }
+
+    /// A transport whose restart the emergency stop refuses while `refuse` is
+    /// set, the way the stdio transport's `reset` does. The first `tools/call`
+    /// loses its outcome, which starts a recovery.
+    struct StopRefusesRestartTransport {
+        refuse: Arc<std::sync::atomic::AtomicBool>,
+        reset_attempts: Arc<std::sync::atomic::AtomicUsize>,
+        resets: Arc<std::sync::atomic::AtomicUsize>,
+        tool_calls: Arc<std::sync::atomic::AtomicUsize>,
+        /// How long the re-handshake after a restart takes.
+        handshake_delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl SharedMcpTransportConn for StopRefusesRestartTransport {
+        async fn send_and_recv(
+            &self,
+            request: &JsonRpcRequest,
+            lifecycle: &McpRequestLifecycle,
+        ) -> Result<crate::mcp_protocol::JsonRpcResponse> {
+            if request.method == "initialize" {
+                tokio::time::sleep(self.handshake_delay).await;
+            }
+            if request.method == "tools/call" && self.tool_calls.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                lifecycle.mark_outcome_unknown(0);
+                std::future::pending().await
+            }
+            Ok(crate::mcp_protocol::JsonRpcResponse {
+                jsonrpc: "2.0".into(),
+                id: request.id.clone(),
+                result: Some(json!({"ok": true})),
+                error: None,
+            })
+        }
+
+        async fn reset(&self) -> Result<()> {
+            self.reset_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err(anyhow::Error::new(
+                    zeroclaw_api::dispatch_gate::DispatchDenied::new("emergency stop engaged"),
+                ))
+                .context("not starting MCP server `stopped`");
+            }
+            self.resets.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_the_stop_refuses_is_retried_once_the_stop_is_lifted() {
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reset_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let transport: Arc<dyn SharedMcpTransportConn> = Arc::new(StopRefusesRestartTransport {
+            refuse: Arc::clone(&refuse),
+            reset_attempts: Arc::clone(&reset_attempts),
+            resets: Arc::clone(&resets),
+            tool_calls: Arc::clone(&tool_calls),
+            handshake_delay: Duration::ZERO,
+        });
+        let server = server_with_transport("stopped", transport, 1);
+
+        timeout(
+            Duration::from_secs(3),
+            server.call_tool("side_effect", json!({})),
+        )
+        .await
+        .expect("the timed-out call must return")
+        .expect_err("the first call loses its outcome");
+        timeout(Duration::from_secs(2), async {
+            while reset_attempts.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the recovery must try the restart");
+
+        // While the stop refuses the restart, a call is refused promptly
+        // instead of waiting for a recovery that cannot run.
+        let refused = timeout(Duration::from_secs(2), server.call_tool("probe", json!({})))
+            .await
+            .expect("a call must not hang while the restart is refused")
+            .expect_err("no call may write on the unrecovered session");
+        assert!(
+            format!("{refused:#}").contains("waiting for the emergency stop"),
+            "got: {refused:#}"
+        );
+        assert_eq!(resets.load(Ordering::SeqCst), 0);
+
+        // Once the stop is lifted, the next call recovers the server instead
+        // of finding it permanently unavailable.
+        refuse.store(false, Ordering::SeqCst);
+        let result = timeout(Duration::from_secs(2), server.call_tool("probe", json!({})))
+            .await
+            .expect("the call after the stop must not hang")
+            .expect("the server must recover once the stop is lifted");
+        assert_eq!(result, json!({"ok": true}));
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+    }
+
+    /// The retry after the stop is lifted is a recovery of its own: a call
+    /// whose deadline ends while the restarted server is still starting must
+    /// not cancel the restart, or a server slower to start than the tool
+    /// timeout would be restarted by every call and never come back.
+    #[tokio::test]
+    async fn a_retried_restart_outlives_the_call_that_started_it() {
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reset_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let transport: Arc<dyn SharedMcpTransportConn> = Arc::new(StopRefusesRestartTransport {
+            refuse: Arc::clone(&refuse),
+            reset_attempts: Arc::clone(&reset_attempts),
+            resets: Arc::clone(&resets),
+            tool_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            handshake_delay: Duration::from_millis(1500),
+        });
+        let server = server_with_transport("slow", transport, 1);
+
+        timeout(
+            Duration::from_secs(3),
+            server.call_tool("side_effect", json!({})),
+        )
+        .await
+        .expect("the timed-out call must return")
+        .expect_err("the first call loses its outcome");
+        timeout(Duration::from_secs(2), async {
+            while reset_attempts.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the recovery must try the restart");
+        refuse.store(false, Ordering::SeqCst);
+
+        // The restart takes longer than this call's one-second budget.
+        timeout(Duration::from_secs(3), server.call_tool("probe", json!({})))
+            .await
+            .expect("the call must return at its deadline")
+            .expect_err("the restart is not finished within the call's budget");
+
+        // The restart went on without that call; the next call waits for it
+        // instead of restarting the server again.
+        let result = timeout(Duration::from_secs(3), server.call_tool("probe", json!({})))
+            .await
+            .expect("the next call must not hang")
+            .expect("the server must be back once the restart finishes");
+        assert_eq!(result, json!({"ok": true}));
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
     }
 
     struct TimeoutThenRecoverTransport {

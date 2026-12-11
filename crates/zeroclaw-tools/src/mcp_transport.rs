@@ -599,6 +599,23 @@ impl StdioWriteTestHook {
     }
 }
 
+/// Ask the emergency stop whether a stdio MCP server may be started. The
+/// refusal keeps its `DispatchDenied` type under the context, so
+/// `is_stop_refusal` can find it.
+fn stdio_start_refusal(server_name: &str) -> Result<()> {
+    zeroclaw_api::dispatch_gate::check_work("MCP stdio server")
+        .map_err(anyhow::Error::new)
+        .with_context(|| format!("not starting MCP server `{server_name}`"))
+}
+
+/// Whether an error is the emergency stop refusing to start a server, as
+/// opposed to a start that was tried and failed.
+pub(crate) fn is_stop_refusal(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<zeroclaw_api::dispatch_gate::DispatchDenied>()
+        .is_some()
+}
+
 impl StdioTransport {
     pub fn new(config: &McpServerConfig) -> Result<Self> {
         let pending = Arc::new(ParkingMutex::new(HashMap::new()));
@@ -641,6 +658,12 @@ impl StdioTransport {
         active_generation: Arc<AtomicU64>,
         child_exited: Arc<AtomicBool>,
     ) -> Result<StdioConn> {
+        // Starting the server process is work of its own, not a tool call: the
+        // first start and every restart end here, so the emergency stop is
+        // asked here, before anything is started. The refusal stays a
+        // `DispatchDenied` under the context, so a recovery can tell it apart
+        // from a failed start.
+        stdio_start_refusal(&config.name)?;
         let mut cmd = Command::new(&config.command);
         cmd.args(&config.args).envs(&config.env);
         if let Some(dir) = config
@@ -1118,6 +1141,11 @@ impl SharedMcpTransportConn for StdioTransport {
             bail!("MCP stdio transport is closed");
         }
 
+        // Asked before the old process is reaped: a restart the stop refuses
+        // here leaves the current connection as it is, and the client retries
+        // the recovery once the stop is lifted. `spawn` asks again, so a stop
+        // engaged during the reap leaves no process until that retry.
+        stdio_start_refusal(&self.config.name)?;
         let old_generation = self.active_generation.fetch_add(1, Ordering::AcqRel);
         self.alive.store(false, Ordering::Release);
         drain_pending_generation(&self.pending, old_generation);
@@ -2656,6 +2684,65 @@ mod tests {
             "health_check kept reporting healthy after the direct child exited \
              (inherited stdout stayed open, so EOF alone is insufficient)"
         );
+
+        SharedMcpTransportConn::close(&transport)
+            .await
+            .expect("close transport");
+    }
+
+    /// A restart the emergency stop refuses must be told apart from a failed
+    /// restart, so the client waits for the stop instead of giving the server
+    /// up, and it must leave the running process alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restart_the_stop_refuses_keeps_the_running_server() {
+        struct RefuseWork;
+        impl zeroclaw_api::dispatch_gate::DispatchGate for RefuseWork {
+            fn check_tool(
+                &self,
+                _tool_name: &str,
+            ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+                Ok(())
+            }
+            fn check_work(
+                &self,
+                what: &str,
+            ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+                Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(format!(
+                    "{what} refused by test gate"
+                )))
+            }
+        }
+        let config = McpServerConfig {
+            name: "stdio-stop-restart".into(),
+            transport: McpTransport::Stdio,
+            command: "/bin/sh".into(),
+            args: vec!["-c".into(), "cat >/dev/null".into()],
+            ..Default::default()
+        };
+        let transport = StdioTransport::new(&config).expect("build transport");
+        let generation = transport.active_generation.load(Ordering::Acquire);
+
+        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(RefuseWork);
+        let refused = zeroclaw_api::dispatch_gate::with_scoped_gate(gate, async {
+            SharedMcpTransportConn::reset(&transport).await
+        })
+        .await
+        .expect_err("the stop refuses the restart");
+        assert!(is_stop_refusal(&refused), "got: {refused:#}");
+        assert_eq!(
+            transport.active_generation.load(Ordering::Acquire),
+            generation,
+            "a refused restart must not retire the running server"
+        );
+        assert!(
+            transport.state.lock().await.conn.is_some(),
+            "a refused restart must not reap the running server"
+        );
+
+        // Control: a failed restart is not a stop refusal.
+        let failed = anyhow::Error::msg("spawn failed").context("restarting");
+        assert!(!is_stop_refusal(&failed));
 
         SharedMcpTransportConn::close(&transport)
             .await

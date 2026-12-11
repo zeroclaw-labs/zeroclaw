@@ -43,6 +43,15 @@ schema-mirror form {{#env-var-name gateway.web_dist_dir}}, see
 [Web dashboard (web_dist_dir)](../gateway/web-dashboard.md) for the full
 setting reference.
 
+## Operator credential for local commands
+
+`zeroclaw estop` and the other commands that call the running daemon over its local socket present no credential by default: the socket admits them on the strength of the connecting user. When the daemon has a local user roster and the transport admits nobody (every connection on a Windows named pipe; on Unix, a user who is not in the roster once `security.trust_daemon_uid` no longer admits the daemon's own uid), it refuses that handshake, and the command repeats it once with a credential from the environment. The credential, and the one-time code of `zeroclaw estop resume`, are sent only to a server that runs as the same user as the command.
+
+| Variable | Meaning |
+|---|---|
+| `ZEROCLAW_AUTH_TOKEN` | A pairing token, or an OIDC access token (see [Authentication](../security/authentication.md)). Read only after the first handshake was refused. |
+| `ZEROCLAW_AUTH_PROVIDER` | The provider that verifies the token, such as `oidc.corp`; `native` when unset. |
+
 ## Persistence boundary
 
 Values applied via `ZEROCLAW_*` env vars land on the **in-memory** `Config` at load time and are **never** persisted to disk. `zeroclaw config save` masks env-overridden paths back to their disk-or-default values before encryption. A `WARN` log line is emitted whenever a secret-typed path (e.g. an API key) is env-overridden, so audit logs make the injection visible.

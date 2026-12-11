@@ -1100,6 +1100,16 @@ async fn drive_headless_run(
                     }
                     Err(e) => (Err(e), None),
                 };
+                // A step turn is a model call the daemon starts on its own, so
+                // the emergency stop is asked before it, as it is before a
+                // capability step. A refused step fails like any other failed
+                // step and goes through the SOP's own failure handling; it is
+                // recorded against no agent, because no agent ran it.
+                let resolved_agent = resolved_agent.and_then(|agent_alias| {
+                    zeroclaw_api::dispatch_gate::check_work("SOP agent step")
+                        .map(|()| agent_alias)
+                        .map_err(anyhow::Error::new)
+                });
                 // Attribution follows execution: a step that never ran — no
                 // owner, or an owner naming an unconfigured agent — is recorded
                 // against no agent at all, so a refusal can never read as an
@@ -2350,6 +2360,62 @@ mod tests {
             "the step must fail on the missing scope, not on a turn run without it; got: {}",
             result.output
         );
+    }
+
+    /// A step turn is a model call the daemon starts on its own: under a stop
+    /// that refuses work, the step fails on the refusal before its scope and
+    /// its model call are built, and it is recorded against no agent. The config is
+    /// the one above whose step scope cannot be built, so a step that got past
+    /// the stop would fail on the scope instead.
+    #[tokio::test]
+    async fn a_step_turn_the_stop_refuses_fails_the_step_before_the_turn() {
+        let mut sop = test_sop("stop-refuses-step");
+        sop.agent = Some("owner".to_string());
+        for step in &mut sop.steps {
+            step.agent = Some("owner".to_string());
+        }
+        let mut engine = SopEngine::new(SopConfig::default());
+        engine.set_sops_for_test(vec![sop]);
+        let action = engine
+            .start_run("stop-refuses-step", manual_event())
+            .unwrap();
+        let run_id = extract_run_id(&action);
+        let engine = Arc::new(Mutex::new(engine));
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: std::path::PathBuf::from("/tmp/zeroclaw-step-stop-refused-test"),
+            config_path: std::path::PathBuf::from(
+                "/tmp/zeroclaw-step-stop-refused-test/config.toml",
+            ),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        config.agents.insert(
+            "owner".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                risk_profile: "no-such-profile".into(),
+                ..zeroclaw_config::schema::AliasedAgentConfig::default()
+            },
+        );
+
+        zeroclaw_api::dispatch_gate::with_scoped_gate(
+            crate::test_gates::WorkDeniedAfter::all(),
+            drive_headless_run(config, Arc::clone(&engine), None, action, None, None),
+        )
+        .await;
+
+        let guard = engine.lock().unwrap();
+        let run = guard.get_run(&run_id).expect("run is still known");
+        let result = run
+            .step_results
+            .iter()
+            .find(|r| r.step_number == 1)
+            .expect("step 1 records a result");
+        assert_eq!(result.status, SopStepStatus::Failed);
+        assert!(
+            result.output.contains("SOP agent step"),
+            "the step must fail on the stop, before its scope is built; got: {}",
+            result.output
+        );
+        assert_eq!(result.effective_agent, None, "no agent ran the step");
     }
 
     /// `SecurityPolicy::for_agent` creates `agents/<alias>/workspace` under the
