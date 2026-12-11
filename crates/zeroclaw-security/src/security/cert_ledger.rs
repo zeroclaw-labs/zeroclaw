@@ -42,6 +42,7 @@ use super::auth_provider::enrollment::ClientAuthentication;
 use super::auth_provider::refresh_grant::{
     GrantBinding, RefreshBegin, SealedRefreshGrant, StoredRefreshGrant,
 };
+use zeroclaw_api::principal::PrincipalId;
 
 /// The `issued_certs.status` value for a row that is committed but whose
 /// issuance has not been recorded as complete in the audit trail.
@@ -222,6 +223,24 @@ impl CertStatus {
             _ => None,
         }
     }
+}
+
+/// Outcome of [`CertLedger::take_device_refresh_grant`].
+///
+/// Distinguishes a rejected request (invalid/expired/unknown presenting
+/// certificate or mismatched initialized principal) from an absent grant and
+/// from a deleted grant whose sealed material is returned.
+#[derive(Debug, Clone)]
+pub enum DeviceSignOut {
+    /// The presenting certificate is unknown, inactive, outside its validity
+    /// window, or the supplied initialized principal does not match the grant.
+    Denied,
+    /// The presenting certificate is valid and no grant exists for that device
+    /// and alias.
+    Absent,
+    /// The device's grant for that alias was deleted and its sealed record was
+    /// committed out of the ledger before release.
+    Taken(SealedRefreshGrant),
 }
 
 /// How an issuance was authorized; controls the audit `actor` semantics so the
@@ -1955,6 +1974,101 @@ impl CertLedger {
             )
             .context("delete refresh grant")?;
         Ok(deleted > 0)
+    }
+
+    /// Take and delete the refresh grant for `alias` bound to the device
+    /// presenting `fingerprint`.
+    ///
+    /// Evaluates certificate validity (`status = 'active'` and
+    /// `not_before <= now < not_after`) at the clock sampled inside the
+    /// `IMMEDIATE` transaction, derives `device_id` from that certificate,
+    /// checks an initialized `principal` against any existing grant before
+    /// deleting, and decodes and commits the `DELETE ... RETURNING` row before
+    /// releasing it to the caller.
+    pub fn take_device_refresh_grant(
+        &self,
+        fingerprint: &str,
+        alias: &str,
+        principal: Option<&PrincipalId>,
+    ) -> Result<DeviceSignOut> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .context("begin device refresh-grant sign-out")?;
+        let now = now_unix();
+        let device_id: Option<String> = tx
+            .query_row(
+                "SELECT device_id FROM issued_certs
+                 WHERE fingerprint = ?1
+                   AND status = 'active'
+                   AND not_before <= ?2
+                   AND ?2 < not_after",
+                params![fingerprint, now],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("lookup presenting certificate for sign-out")?;
+        let Some(device_id) = device_id else {
+            return Ok(DeviceSignOut::Denied);
+        };
+
+        if let Some(expected_principal) = principal {
+            let stored_principal: Option<String> = tx
+                .query_row(
+                    "SELECT principal FROM refresh_grants WHERE alias = ?1 AND device_id = ?2",
+                    params![alias, device_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .context("check refresh-grant principal before sign-out")?;
+            match stored_principal {
+                None => return Ok(DeviceSignOut::Absent),
+                Some(stored) if stored != expected_principal.as_str() => {
+                    return Ok(DeviceSignOut::Denied);
+                }
+                Some(_) => {}
+            }
+        }
+
+        let deleted = tx
+            .query_row(
+                "DELETE FROM refresh_grants
+                 WHERE alias = ?1 AND device_id = ?2
+                 RETURNING alias, issuer, client_id, principal, client_auth, refresh_token",
+                params![alias, device_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .context("delete device refresh grant")?;
+
+        let Some((alias, issuer, client_id, stored_principal, client_auth, sealed_token)) = deleted
+        else {
+            tx.commit().context("commit absent device sign-out")?;
+            return Ok(DeviceSignOut::Absent);
+        };
+
+        let grant = SealedRefreshGrant::from_stored(
+            GrantBinding {
+                alias,
+                issuer,
+                client_id,
+                principal: PrincipalId(stored_principal),
+            },
+            client_auth_from_db(&client_auth)?,
+            sealed_token,
+        );
+        tx.commit()
+            .context("commit device refresh-grant sign-out")?;
+        Ok(DeviceSignOut::Taken(grant))
     }
 
     /// Delete every refresh grant whose provider entry is gone or now names a
@@ -4310,14 +4424,26 @@ mod tests {
         }
     }
 
+    fn sealed_with_auth(
+        store: &SecretStore,
+        alias: &str,
+        sub: &str,
+        client_auth: ClientAuthentication,
+        token: &str,
+    ) -> SealedRefreshGrant {
+        PendingGrant::new(grant_binding(alias, sub), client_auth, token.into())
+            .seal(store)
+            .unwrap()
+    }
+
     fn sealed(store: &SecretStore, alias: &str, sub: &str, token: &str) -> SealedRefreshGrant {
-        PendingGrant::new(
-            grant_binding(alias, sub),
+        sealed_with_auth(
+            store,
+            alias,
+            sub,
             ClientAuthentication::ClientSecretPost,
-            token.into(),
+            token,
         )
-        .seal(store)
-        .unwrap()
     }
 
     fn grant_rows(led: &CertLedger) -> Vec<(String, String)> {
@@ -4570,6 +4696,200 @@ mod tests {
         assert_eq!(grant_rows(&led), vec![pair("corp", "dev_b")]);
         // Sign-out ends the grant, not the certificate.
         assert_eq!(led.status_of("fp1").unwrap(), Some(CertStatus::Active));
+    }
+
+    #[test]
+    fn take_device_refresh_grant_returns_exact_grant_for_presenting_device() {
+        let keys = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(keys.path(), true);
+        let led = CertLedger::open_in_memory(None).unwrap();
+        led.record_issued_with_refresh_grant(
+            &live_entry("fpL", "dev_laptop"),
+            &sealed_with_auth(
+                &store,
+                "corp",
+                "alice",
+                ClientAuthentication::ClientSecretBasic,
+                "rt-laptop",
+            ),
+        )
+        .unwrap();
+        led.record_issued_with_refresh_grant(
+            &live_entry("fpP", "dev_phone"),
+            &sealed_with_auth(
+                &store,
+                "corp",
+                "alice",
+                ClientAuthentication::ClientSecretPost,
+                "rt-phone",
+            ),
+        )
+        .unwrap();
+
+        let alice = PrincipalId::for_oidc("https://idp.example", "alice");
+        let taken = match led
+            .take_device_refresh_grant("fpL", "corp", Some(&alice))
+            .unwrap()
+        {
+            DeviceSignOut::Taken(grant) => grant,
+            other => panic!("expected Taken, got {other:?}"),
+        };
+        assert_eq!(taken.binding(), &grant_binding("corp", "alice"));
+        assert_eq!(taken.client_auth(), ClientAuthentication::ClientSecretBasic);
+        assert_eq!(taken.unseal(&store).unwrap().as_str(), "rt-laptop");
+
+        // Second take for the same device/alias is absent (idempotent), while
+        // the other device of the same principal keeps its own grant.
+        assert!(matches!(
+            led.take_device_refresh_grant("fpL", "corp", None).unwrap(),
+            DeviceSignOut::Absent
+        ));
+        assert_eq!(grant_rows(&led), vec![pair("corp", "dev_phone")]);
+        let phone = led.refresh_grant("corp", "dev_phone").unwrap().unwrap();
+        assert_eq!(phone.client_auth(), ClientAuthentication::ClientSecretPost);
+        assert_eq!(phone.unseal(&store).unwrap().as_str(), "rt-phone");
+        assert_eq!(led.status_of("fpL").unwrap(), Some(CertStatus::Active));
+    }
+
+    #[test]
+    fn take_device_refresh_grant_denies_wrong_principal_without_mutating() {
+        let keys = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(keys.path(), true);
+        let led = CertLedger::open_in_memory(None).unwrap();
+        led.record_issued_with_refresh_grant(
+            &live_entry("fpL", "dev_laptop"),
+            &sealed(&store, "corp", "alice", "rt-laptop"),
+        )
+        .unwrap();
+
+        let bob = PrincipalId::for_oidc("https://idp.example", "bob");
+        assert!(matches!(
+            led.take_device_refresh_grant("fpL", "corp", Some(&bob))
+                .unwrap(),
+            DeviceSignOut::Denied
+        ));
+        assert_eq!(grant_rows(&led), vec![pair("corp", "dev_laptop")]);
+        assert_eq!(
+            led.refresh_grant("corp", "dev_laptop")
+                .unwrap()
+                .unwrap()
+                .unseal(&store)
+                .unwrap()
+                .as_str(),
+            "rt-laptop"
+        );
+    }
+
+    #[test]
+    fn take_device_refresh_grant_distinguishes_absent_alias_with_principal() {
+        let keys = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(keys.path(), true);
+        let led = CertLedger::open_in_memory(None).unwrap();
+        led.record_issued_with_refresh_grant(
+            &live_entry("fpL", "dev_laptop"),
+            &sealed(&store, "corp", "alice", "rt-laptop"),
+        )
+        .unwrap();
+
+        let bob = PrincipalId::for_oidc("https://idp.example", "bob");
+        assert!(matches!(
+            led.take_device_refresh_grant("fpL", "other", Some(&bob))
+                .unwrap(),
+            DeviceSignOut::Absent
+        ));
+        assert_eq!(grant_rows(&led), vec![pair("corp", "dev_laptop")]);
+    }
+
+    #[test]
+    fn take_device_refresh_grant_denies_unknown_revoked_expired_or_not_yet_valid_cert() {
+        let keys = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(keys.path(), true);
+        let led = CertLedger::open_in_memory(None).unwrap();
+        led.record_issued_with_refresh_grant(
+            &live_entry("fpLive", "dev_a"),
+            &sealed(&store, "corp", "alice", "rt-a"),
+        )
+        .unwrap();
+
+        // Unknown fingerprint.
+        assert!(matches!(
+            led.take_device_refresh_grant("fpMissing", "corp", None)
+                .unwrap(),
+            DeviceSignOut::Denied
+        ));
+
+        // Expired presenting certificate on the same device, even though the
+        // device also holds a live certificate (`fpLive`).
+        let expired = LedgerEntry {
+            not_before: now_unix() - 7_200,
+            not_after: now_unix() - 60,
+            ..live_entry("fpExpired", "dev_a")
+        };
+        led.record_issued(&expired, true).unwrap();
+        assert!(matches!(
+            led.take_device_refresh_grant("fpExpired", "corp", None)
+                .unwrap(),
+            DeviceSignOut::Denied
+        ));
+
+        // Not-yet-valid presenting certificate on the same device, even though
+        // the device also holds a live certificate (`fpLive`).
+        let future = LedgerEntry {
+            not_before: now_unix() + 600,
+            not_after: now_unix() + 30 * 86_400,
+            ..live_entry("fpFuture", "dev_a")
+        };
+        led.record_issued(&future, true).unwrap();
+        assert!(matches!(
+            led.take_device_refresh_grant("fpFuture", "corp", None)
+                .unwrap(),
+            DeviceSignOut::Denied
+        ));
+
+        // Pending issuance is never accepted as a valid certificate.
+        led.conn
+            .lock()
+            .execute(
+                "INSERT INTO issued_certs
+                    (fingerprint, device_id, token_hash, not_before, not_after, status, issued_at, actor)
+                 VALUES ('fpPending', 'dev_a', 'abcdef0123456789', ?1, ?2, 'pending', ?3, 'enroll:abcdef01')",
+                params![now_unix() - 60, now_unix() + 86_400, now_unix()],
+            )
+            .unwrap();
+        assert!(matches!(
+            led.take_device_refresh_grant("fpPending", "corp", None)
+                .unwrap(),
+            DeviceSignOut::Denied
+        ));
+
+        // The device's grant was untouched by any of those denied requests.
+        assert_eq!(grant_rows(&led), vec![pair("corp", "dev_a")]);
+
+        // Revoked presenting certificate is also denied (on a device that still
+        // has a live cert).
+        led.record_issued_requiring(&live_entry("fpLive2", "dev_a"), true, Some("fpLive"))
+            .unwrap();
+        led.conn
+            .lock()
+            .execute(
+                "UPDATE issued_certs SET status = 'revoked' WHERE fingerprint = 'fpLive'",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            led.take_device_refresh_grant("fpLive", "corp", None)
+                .unwrap(),
+            DeviceSignOut::Denied
+        ));
+        assert_eq!(grant_rows(&led), vec![pair("corp", "dev_a")]);
+
+        // And the live certificate on that device can still take the grant.
+        assert!(matches!(
+            led.take_device_refresh_grant("fpLive2", "corp", None)
+                .unwrap(),
+            DeviceSignOut::Taken(_)
+        ));
+        assert!(grant_rows(&led).is_empty());
     }
 
     #[test]
