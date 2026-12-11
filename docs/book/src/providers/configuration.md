@@ -373,6 +373,48 @@ The setting requires an Anthropic account enrolled in the
 request. Set `display = "off"` (or remove the field) to return to the
 previous wire behavior.
 
+## Automatic thinking level
+
+Set `auto = true` in `[runtime_profiles.<profile>.thinking]` to pick each
+turn's thinking level from how hard the request looks, instead of always
+using `default_level`. Auto chooses `low`, `medium` or `high`; it never
+picks `off`, `minimal` or `max`, so use a `/think:<level>` directive for
+those. A `/think:<level>` directive and a channel `/thinking <level>`
+override still win; `/thinking auto` clears the override.
+
+Without a classifier, auto uses a local estimate based on the request's
+length, code blocks and reasoning keywords, at no model cost. To have a
+model rate the request instead, point the agent's `classifier_provider` at a
+small, fast model. Auto sends it the request text, capped at 4,000
+characters, and asks for `trivial`, `moderate` or `hard`, which map to
+`low`, `medium` and `high`:
+
+```toml
+[providers.models.openai.judge]
+model = "gpt-5-nano"
+
+[agents.default]
+classifier_provider = "openai.judge"
+runtime_profile = "auto"
+
+[runtime_profiles.auto.thinking]
+auto = true
+auto_timeout_secs = 5
+```
+
+That costs one extra model call per turn whose level auto picks. If the
+classifier fails, answers with anything else, or takes longer than
+`auto_timeout_secs`, auto falls back to the local estimate for that turn.
+When `effort_routing` is set, auto always uses the local estimate, so
+request text never reaches a provider outside the route that effort routing
+selected. The same `classifier_provider` also serves the channel
+reply-intent precheck.
+
+Auto applies wherever thinking levels already do: interactive and one-shot
+CLI runs, other callers of the shared message path, and channels. Gateway
+WebSocket chat and RPC sessions run on the structured agent, which does not
+apply thinking levels, so auto has no effect there.
+
 ## Prompt cache passthrough (chat-completions gateways)
 
 `cache_passthrough = true` on a chat-completions provider alias opts its
