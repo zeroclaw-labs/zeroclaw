@@ -5500,9 +5500,9 @@ mod builtin_skill_tests {
     #[test]
     fn zeroclaw_docs_is_loaded_from_the_embedded_source() {
         let workspace = TempDir::new().unwrap();
-        let config = config_for(workspace.path());
+        let config = config_with_builtin_skills(workspace.path(), true);
 
-        let skills = load_skills_for_agent(workspace.path(), &config, "default");
+        let skills = load_skills_for_agent(workspace.path(), &config, "coder");
         let skill = skills
             .iter()
             .find(|skill| skill.name == "zeroclaw-docs")
@@ -5529,9 +5529,9 @@ mod builtin_skill_tests {
             "---\nname: zeroclaw-docs\ndescription: Operator override\n---\n\n# Override\n",
         )
         .unwrap();
-        let config = config_for(workspace.path());
+        let config = config_with_builtin_skills(workspace.path(), true);
 
-        let matches: Vec<_> = load_skills_for_agent(workspace.path(), &config, "default")
+        let matches: Vec<_> = load_skills_for_agent(workspace.path(), &config, "coder")
             .into_iter()
             .filter(|skill| skill.name == "zeroclaw-docs")
             .collect();
@@ -5565,14 +5565,14 @@ mod builtin_skill_tests {
     }
 
     #[test]
-    fn runtime_profile_can_leave_builtin_skills_out() {
+    fn builtin_skills_load_only_when_a_runtime_profile_turns_them_on() {
         let workspace = TempDir::new().unwrap();
-        let config = config_with_builtin_skills(workspace.path(), false);
+        let config = config_for(workspace.path());
 
-        let skills = load_skills_for_agent(workspace.path(), &config, "coder");
+        let skills = load_skills_for_agent(workspace.path(), &config, "default");
         assert!(
             !skills.iter().any(is_builtin_skill),
-            "builtin_skills = false must leave the built-in skills out"
+            "agents without the setting must not get the built-in skills"
         );
         assert!(
             skills_to_prompt_with_mode(
@@ -5584,17 +5584,26 @@ mod builtin_skill_tests {
             "an agent with no skills must get no skills prompt section"
         );
 
-        let other = load_skills_for_agent(workspace.path(), &config, "default");
+        let off = config_with_builtin_skills(workspace.path(), false);
         assert!(
-            other.iter().any(is_builtin_skill),
-            "agents without the setting keep the built-in skills"
+            !load_skills_for_agent(workspace.path(), &off, "coder")
+                .iter()
+                .any(is_builtin_skill),
+            "builtin_skills = false must leave the built-in skills out"
         );
 
-        let kept = config_with_builtin_skills(workspace.path(), true);
+        let on = config_with_builtin_skills(workspace.path(), true);
         assert!(
-            load_skills_for_agent(workspace.path(), &kept, "coder")
+            load_skills_for_agent(workspace.path(), &on, "coder")
                 .iter()
-                .any(is_builtin_skill)
+                .any(is_builtin_skill),
+            "builtin_skills = true must add the built-in skills"
+        );
+        assert!(
+            !load_skills_for_agent(workspace.path(), &on, "default")
+                .iter()
+                .any(is_builtin_skill),
+            "the setting applies only to agents on that profile"
         );
     }
 
