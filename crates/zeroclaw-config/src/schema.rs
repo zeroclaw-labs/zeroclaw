@@ -24884,6 +24884,7 @@ impl Config {
         self.collect_dns_pinned_proxy_warnings(&mut warnings);
         self.collect_peer_groups_warnings(&mut warnings);
         self.collect_context_compression_ignored_warnings(&mut warnings);
+        self.collect_knowledge_bundles_ignored_warnings(&mut warnings);
         self.collect_verifiable_intent_warnings(&mut warnings);
         self.collect_cron_claim_warnings(&mut warnings);
         self.collect_compiled_out_tool_warnings(&mut warnings);
@@ -25301,6 +25302,41 @@ impl Config {
                     format!("runtime_profiles.{alias}.context_compression.{field}"),
                 ));
             }
+        }
+    }
+
+    fn collect_knowledge_bundles_ignored_warnings(
+        &self,
+        warnings: &mut Vec<crate::validation_warnings::ValidationWarning>,
+    ) {
+        use crate::validation_warnings::{KNOWLEDGE_BUNDLES_UNSUPPORTED, ValidationWarning};
+
+        let message = "ZeroClaw currently ignores knowledge_bundles at runtime, so the configured \
+                       sources have no effect.";
+
+        let mut bundle_aliases: Vec<_> = self.knowledge_bundles.keys().collect();
+        bundle_aliases.sort_unstable();
+        for alias in bundle_aliases {
+            warnings.push(ValidationWarning::new(
+                KNOWLEDGE_BUNDLES_UNSUPPORTED,
+                message,
+                format!("knowledge_bundles.{alias}"),
+            ));
+        }
+
+        let mut agent_aliases: Vec<_> = self
+            .agents
+            .iter()
+            .filter(|(_, agent)| !agent.knowledge_bundles.is_empty())
+            .map(|(alias, _)| alias)
+            .collect();
+        agent_aliases.sort_unstable();
+        for alias in agent_aliases {
+            warnings.push(ValidationWarning::new(
+                KNOWLEDGE_BUNDLES_UNSUPPORTED,
+                message,
+                format!("agents.{alias}.knowledge_bundles"),
+            ));
         }
     }
 
@@ -55712,6 +55748,68 @@ allowed_users = []
                 .iter()
                 .any(|w| w.code == "context_compression_unsupported"),
             "explicit default values must not flag context_compression_unsupported: {warnings:?}"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn collect_warnings_silent_for_default_and_empty_knowledge_bundles() {
+        use crate::validation_warnings::KNOWLEDGE_BUNDLES_UNSUPPORTED;
+
+        assert!(warnings_with_code(&Config::default(), KNOWLEDGE_BUNDLES_UNSUPPORTED).is_empty());
+        let config: Config = toml::from_str(
+            r#"
+            [knowledge_bundles]
+
+            [agents.idle]
+            knowledge_bundles = []
+            "#,
+        )
+        .unwrap();
+        assert!(warnings_with_code(&config, KNOWLEDGE_BUNDLES_UNSUPPORTED).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn collect_warnings_flags_knowledge_bundles_in_alias_order() {
+        let config: Config = toml::from_str(
+            r#"
+            [knowledge_bundles.notes]
+            sources = ["notes.md"]
+
+            [knowledge_bundles.archive]
+
+            [knowledge_bundles.guide]
+            sources = ["guide.md"]
+
+            [agents.writer]
+            knowledge_bundles = ["notes", "guide"]
+
+            [agents.researcher]
+            knowledge_bundles = ["guide"]
+
+            [agents.idle]
+            knowledge_bundles = []
+            "#,
+        )
+        .unwrap();
+        let warnings = warnings_with_code(&config, "knowledge_bundles_unsupported");
+        let paths: Vec<_> = warnings
+            .iter()
+            .map(|warning| warning.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "knowledge_bundles.archive",
+                "knowledge_bundles.guide",
+                "knowledge_bundles.notes",
+                "agents.researcher.knowledge_bundles",
+                "agents.writer.knowledge_bundles",
+            ]
+        );
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| warning.message.contains("sources have no effect"))
         );
     }
 
