@@ -153,6 +153,19 @@ const STATIC_INVOCATION_TRIGGERS: &[&str] = &[
 /// triggers. Compared by character count, not byte length.
 const MIN_DYNAMIC_TRIGGER_LEN: usize = 3;
 
+/// Returns `true` if the peer group's `channel` field covers `channel_key`.
+/// A bare type (`"telegram"`) covers every alias (`"telegram.default"`).
+pub fn peer_group_covers_channel(pg_channel: &str, channel_key: &str) -> bool {
+    if pg_channel == channel_key {
+        return true;
+    }
+    if !pg_channel.contains('.') {
+        channel_key.split('.').next() == Some(pg_channel)
+    } else {
+        false
+    }
+}
+
 /// Agent-callable tool for per-turn output routing and channel fanout.
 pub struct SendViaTool {
     security: Arc<SecurityPolicy>,
@@ -184,19 +197,6 @@ impl SendViaTool {
             security,
             channel_map,
             agent_peer_groups,
-        }
-    }
-
-    /// Returns `true` if the peer group's `channel` field covers `channel_key`.
-    /// A bare type (`"telegram"`) covers every alias (`"telegram.default"`).
-    fn peer_group_covers_channel(pg_channel: &str, channel_key: &str) -> bool {
-        if pg_channel == channel_key {
-            return true;
-        }
-        if !pg_channel.contains('.') {
-            channel_key.split('.').next() == Some(pg_channel)
-        } else {
-            false
         }
     }
 
@@ -259,7 +259,7 @@ impl SendViaTool {
 
         let mut matching: Vec<(&String, &PeerGroupConfig)> = agent_peer_groups
             .iter()
-            .filter(|(_, pg)| Self::peer_group_covers_channel(&pg.channel, &channel_key))
+            .filter(|(_, pg)| peer_group_covers_channel(&pg.channel, &channel_key))
             .collect();
 
         match matching.len() {
