@@ -91,9 +91,18 @@ connected, for example on a headless server where the daemon itself has the
 vars set.
 
 A skill's `shell` and `script` tools and scheduled shell jobs get Layer 1
-only: zerocode's snapshot is never overlaid on them. A variable they need from
-the daemon's environment, such as a proxy setting or a token, must be named in
-`shell_env_passthrough`.
+only: zerocode's snapshot is never overlaid on them. On the native runtime, a
+variable they need from the daemon's environment, such as a proxy setting or a
+token, must be named in `shell_env_passthrough`.
+
+Both layers describe the environment of the process the daemon starts. With
+`[runtime] kind = "docker"` or `sandbox_backend = "docker"`, that process is
+the host's `docker` client, and the daemon passes no `--env` to `docker run`
+for the shell tool, skill tools or scheduled jobs. Neither layer reaches the
+command inside the container, so naming a variable in `shell_env_passthrough`
+does not make it visible there; the container sees the environment its image
+and Docker provide. See
+[Sandboxing → Environment](../security/sandboxing.md#environment).
 
 Subagents cannot expand this list beyond what the parent policy allows: adding
 a var not present on the parent's list is rejected as a policy escalation.

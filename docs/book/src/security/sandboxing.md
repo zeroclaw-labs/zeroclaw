@@ -73,6 +73,8 @@ For `http_request`, private/local targets remain blocked by default. Use `[http_
 
 A command from the shell tool, from a skill's `shell` or `script` tool, or from a scheduled shell job starts with an empty environment. ZeroClaw adds back a fixed list of safe variables from its own environment (on Unix: `PATH`, `HOME`, `TERM`, `LANG`, `LC_ALL`, `LC_CTYPE`, `USER`, `SHELL` and `TMPDIR`; Windows has its own list) and the variables named in `[risk_profiles.<alias>].shell_env_passthrough`, plus `ZEROCLAW_SESSION_ID` when the command runs inside a session's turn. This happens whether or not a sandbox backend is active. Inherited secrets, such as provider keys, do not reach these commands unless passed explicitly. The shell tool also overlays the environment a local zerocode client forwards; see [Environment variable pass-through](../zerocode/environment.md).
 
+With the Docker runtime (`[runtime] kind = "docker"`) or the Docker sandbox backend (`sandbox_backend = "docker"`), the process ZeroClaw starts is the host's `docker` client, and the environment above is that client's. ZeroClaw passes no `--env` to `docker run` for these commands, so the command inside the container does not see the safe list, the `shell_env_passthrough` variables, `ZEROCLAW_SESSION_ID` or the zerocode overlay; it sees the environment the image and Docker give it.
+
 ### Process limits
 
 Per-tool wall-time timeouts live on the tool's own config block (`[shell_tool].timeout_secs`, etc.). Docker-specific limits (memory, CPU) live on `[runtime.docker]` when the agent's runtime kind is set to `docker`:
@@ -113,7 +115,16 @@ PowerShell policy accepts a bounded grammar: simple command invocations, plain o
 
 Cron shell jobs inherit the global runtime boundary at both validation and execution time. Native jobs use the configured native shell, while Docker jobs run through the configured image, mount, network, CPU, memory, and read-only-root settings. A cron row stores the command, not a copied runtime or dialect. After a daemon reload recreates the scheduler and tool registry, existing jobs therefore use the newly loaded `[runtime]` configuration on their next run. Scheduled cron runs are revalidated and are never pre-approved.
 
-A scheduled shell job, declarative `[cron]` jobs included, is spawned the way the shell tool spawns a command. It runs in the owning agent's workspace, not the data directory. Its path arguments are checked against that workspace, following symlinks inside it. It runs under the sandbox the agent's risk profile selects, and it gets the environment described under [Environment](#environment). A skill's `shell` or `script` tool is spawned the same way, under the same sandbox. `sandbox_enabled = false` on the agent's risk profile removes that sandbox for the agent's shell tool, skill tools and scheduled shell jobs together; there is no separate setting for jobs or skills.
+A scheduled shell job, declarative `[cron]` jobs included, is spawned the way the shell tool spawns a command. ZeroClaw asks the runtime to start it in the owning agent's workspace, not the data directory, and checks its path arguments against that workspace, following symlinks inside it. It runs under the sandbox the agent's risk profile selects, and it gets the environment described under [Environment](#environment). A skill's `shell` or `script` tool is spawned the same way, under the same sandbox. `sandbox_enabled = false` on the agent's risk profile removes that sandbox for the agent's shell tool, skill tools and scheduled shell jobs together; there is no separate setting for jobs or skills.
+
+On the native runtime with no sandbox, or with Landlock, Firejail or Seatbelt, the command starts in the workspace itself. Elsewhere, what the command finds depends on the runtime and backend, the same way for all three callers:
+
+- **Docker runtime**: with `[runtime.docker].mount_workspace = true` (the default), the workspace is mounted read-write at `/workspace` and the command starts there. With `mount_workspace = false`, nothing is mounted and the image chooses the working directory.
+- **Docker sandbox backend** (native runtime, `sandbox_backend = "docker"`): the workspace is mounted read-only at its host path and the command starts there, so the command cannot write to the workspace. The profile's other allowed roots are not mounted.
+- **Bubblewrap**: the namespace binds system directories and `/tmp`, but not the workspace, and the command is not started in the workspace. A job or skill tool cannot rely on reading or writing workspace files, or on relative paths resolving against the workspace. The shell tool already had this limit; scheduled jobs and skill tools share it now that they use its spawn path.
+- In both Docker cases, the environment from [Environment](#environment) stays with the host's `docker` client and does not reach the container.
+
+A manual run started by the model's `cron_run` tool uses the runtime adapter the agent's tools were built with. If a published configuration has changed `[runtime].kind` and the daemon has not been reloaded since, that adapter belongs to the old runtime kind while the job's sandbox would be chosen for the new one, so the run is refused with a `shell setup error` that names both kinds. Reload the daemon, then run the job again. Scheduled runs, and runs started from the web dashboard or zerocode, build the adapter from the current configuration and are not affected.
 
 Only applies to the native runtime kind. Docker uses its container's shell, and Android (always `/system/bin/sh`) ignores the setting and does not validate it.
 
@@ -131,6 +142,8 @@ Limitations:
 ### Bubblewrap (`bwrap`)
 
 User-namespace-based sandbox from Flatpak. Confines filesystem and runs without network access. Requires `bubblewrap` installed.
+
+Limitation: the namespace does not bind the agent's workspace or start the command in it, so commands from the shell tool, skill tools and scheduled shell jobs cannot rely on workspace files (see [Shell binary](#shell-binary)).
 
 <div class="os-tabs-src">
 
