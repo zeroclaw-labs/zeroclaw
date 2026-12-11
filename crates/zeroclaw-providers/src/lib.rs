@@ -2298,6 +2298,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("bf16", "bf16.ai", false),
             ("lowrefusal", "LowRefusal", false),
             ("obscurify", "Obscurify.ai", false),
+            ("inference_net", "Inference.net", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
             ("opencode", "OpenCode", false),
@@ -2690,6 +2691,24 @@ model = "{MODEL}"
         assert!(
             create_model_provider("obscurify", Some("provider-test-credential")).is_ok(),
             "Obscurify.ai should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[test]
+    fn inference_net_provider_is_listed_and_constructible() {
+        let providers = list_model_providers();
+        let inference_net = providers
+            .iter()
+            .find(|provider| provider.name == "inference_net")
+            .expect("Inference.net provider should be listed");
+        assert_eq!(inference_net.display_name, "Inference.net");
+        assert_eq!(
+            canonicalize_v2_model_provider_name("inference_net"),
+            "inference_net"
+        );
+        assert!(
+            create_model_provider("inference_net", Some("provider-test-credential")).is_ok(),
+            "Inference.net should construct through the OpenAI-compatible family factory"
         );
     }
 
