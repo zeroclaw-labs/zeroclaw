@@ -738,6 +738,12 @@ fn rewrite_agent_refs(cfg: &mut Config, old: &str, new: &str) -> Vec<String> {
                 touched = true;
             }
         }
+        for target in &mut agent.session_message_targets {
+            if target == old {
+                *target = new.to_string();
+                touched = true;
+            }
+        }
         // workspace.access map key (raw match) — re-key, preserving the AccessMode.
         if let Some(mode) = agent.workspace.access.remove(&AgentAlias::new(old)) {
             agent.workspace.access.insert(AgentAlias::new(new), mode);
@@ -2595,6 +2601,7 @@ mod tests {
         // The renamed agent itself self-delegates (must be rewritten too).
         let mut bot = AliasedAgentConfig {
             delegates: vec![DelegateTargetConfig::bounded("bot")],
+            session_message_targets: vec!["bot".into()],
             ..Default::default()
         };
         bot.workspace
@@ -2626,6 +2633,8 @@ mod tests {
         // entry moved
         assert!(!cfg.agents.contains_key("bot"));
         assert!(cfg.agents.contains_key("bot2"));
+        assert!(cfg.grants_session_message("bot2", "bot2"));
+        assert!(!cfg.grants_session_message("bot2", "bot"));
         // every ref now names bot2
         assert_eq!(cfg.heartbeat.agent, "bot2");
         assert_eq!(cfg.acp.default_agent.as_deref(), Some("bot2"));

@@ -1720,10 +1720,27 @@ pub(crate) fn run_tool_call_loop_with_guard<'a>(
     run_tool_call_loop_impl(p, None, None, repetition_guard)
 }
 
+#[cfg(not(feature = "session-messages"))]
 pub fn run_tool_call_loop(
     p: ToolLoop<'_>,
 ) -> impl std::future::Future<Output = Result<String>> + '_ {
     run_tool_call_loop_impl(p, None, None, None)
+}
+
+#[cfg(feature = "session-messages")]
+pub fn run_tool_call_loop(p: ToolLoop<'_>) -> futures_util::future::BoxFuture<'_, Result<String>> {
+    use crate::rpc::dispatch::session_mail::SESSION_MAIL;
+    use zeroclaw_tools::sessions::SESSION_MESSAGE_SENDER;
+
+    let nested_turn = p.ingress.origin == zeroclaw_api::ingress::TurnOrigin::SubTurn;
+    let turn = run_tool_call_loop_impl(p, None, None, None);
+    // Keep the tool-loop future off the caller's stack in either branch.
+    if nested_turn {
+        // Nested loops can run in the same task as the parent RPC Chat turn.
+        Box::pin(SESSION_MESSAGE_SENDER.scope(None, SESSION_MAIL.scope(None, turn)))
+    } else {
+        Box::pin(turn)
+    }
 }
 
 async fn run_tool_call_loop_impl<'a>(
@@ -9014,6 +9031,58 @@ mod sop_step_reassembly_tests {
             turn_id: &turn_id,
         })
         .await
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_is_unavailable_inside_a_nested_tool_loop() {
+        use crate::rpc::dispatch::session_mail::{SESSION_MAIL, SessionMailContext};
+        use zeroclaw_tools::sessions::{SESSION_MESSAGE_SENDER, SessionMessageSender};
+
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = CaptureProvider {
+            requests: requests.clone(),
+        };
+        let mail = SessionMailContext {
+            sender: SessionMessageSender {
+                stored_key: "rpc_parent".into(),
+                enqueue: Arc::new(|_| panic!("nested loop used the parent sender")),
+            },
+            delivery: std::sync::Mutex::new(Box::new(|commit| {
+                assert!(!commit, "nested loop admitted the parent's mail");
+                Ok(Some(ChatMessage::user("parent-only mail")))
+            })),
+        };
+        let sender = mail.sender.clone();
+        let mut history = vec![ChatMessage::user("do the step")];
+        let registry = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
+        SESSION_MESSAGE_SENDER
+            .scope(
+                Some(sender),
+                SESSION_MAIL.scope(Some(mail), async {
+                    run_budgeted_test_loop(
+                        &provider,
+                        &mut history,
+                        &registry,
+                        ExecutionTreeBudget::root(4),
+                        CancellationToken::new(),
+                        2,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(SESSION_MESSAGE_SENDER.with(|sender| sender.is_some()));
+                    assert!(SESSION_MAIL.with(|mail| mail.is_some()));
+                }),
+            )
+            .await;
+
+        let captured = requests.lock().unwrap();
+        assert!(!captured.is_empty());
+        assert!(captured.iter().all(|(messages, _, _)| {
+            messages
+                .iter()
+                .all(|message| message.content != "parent-only mail")
+        }));
     }
 
     /// The first parent request after a live SOP step: the step's prompt

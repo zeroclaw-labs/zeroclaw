@@ -81,6 +81,8 @@ use crate::report_template_tool::ReportTemplateTool;
 #[cfg(feature = "tools-external")]
 use crate::screenshot::ScreenshotTool;
 use crate::send_via::SendViaTool;
+#[cfg(feature = "session-messages")]
+use crate::sessions::SessionsMessageTool;
 use crate::sessions::{
     SessionDeleteTool, SessionResetTool, SessionsCurrentTool, SessionsHistoryTool,
     SessionsListTool, SessionsSendTool,
@@ -174,6 +176,8 @@ tool_attribution!(SessionResetTool, ToolKind::Plugin);
 tool_attribution!(SessionsCurrentTool, ToolKind::Plugin);
 tool_attribution!(SessionsHistoryTool, ToolKind::Plugin);
 tool_attribution!(SessionsListTool, ToolKind::Plugin);
+#[cfg(feature = "session-messages")]
+tool_attribution!(SessionsMessageTool, ToolKind::Plugin);
 tool_attribution!(SessionsSendTool, ToolKind::Plugin);
 #[cfg(feature = "tools-external")]
 tool_attribution!(TextBrowserTool, ToolKind::Plugin);

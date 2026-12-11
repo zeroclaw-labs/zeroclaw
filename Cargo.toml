@@ -432,6 +432,7 @@ tool-microsoft365 = ["zeroclaw-runtime/tool-microsoft365"]
 tool-project-intel = ["zeroclaw-runtime/tool-project-intel"]
 tool-claude-code = ["zeroclaw-runtime/tool-claude-code"]
 tool-claude-code-runner = ["zeroclaw-runtime/tool-claude-code-runner", "zeroclaw-gateway?/tool-claude-code-runner"]
+session-messages = ["agent-runtime", "zeroclaw-runtime/session-messages"]
 tool-codex-cli = ["zeroclaw-runtime/tool-codex-cli"]
 # Deprecated: the `gemini_cli` tool was removed because Google retired Gemini
 # CLI for consumer accounts. The feature is kept, empty, so existing build
@@ -561,6 +562,7 @@ plugins-wasm-pulley       = ["plugins-wasm", "zeroclaw-plugins/plugins-wasm-pull
 # CI meta-feature
 ci-all = [
     "agent-runtime",
+    "session-messages",
     "channels-full",
     "channel-nostr", "channel-matrix", "whatsapp-web", "channel-wechat",
     "observability-prometheus", "observability-otel",

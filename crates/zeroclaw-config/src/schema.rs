@@ -4693,6 +4693,13 @@ pub struct AliasedAgentConfig {
     #[serde(default)]
     pub delegates: Vec<DelegateTargetConfig>,
 
+    /// Explicit target aliases for asynchronous RPC Chat session messages.
+    /// Empty grants no delivery. The current same-alias rollout admits only
+    /// the agent's own alias, which permits messages between its sessions.
+    #[tab(General)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_message_targets: Vec<String>,
+
     // ── Resolved runtime tunables (populated by `resolved_agent_config`
     // from the runtime profile; not config-settable on the agent). ──
     #[serde(skip)]
@@ -4758,6 +4765,7 @@ impl Default for AliasedAgentConfig {
             summary_provider: crate::providers::ModelProviderRef::default(),
             delegate_same_risk_profile: true,
             delegates: Vec::new(),
+            session_message_targets: Vec::new(),
             resolved: ResolvedRuntime::default(),
             workspace: crate::multi_agent::AgentWorkspaceConfig::default(),
             memory: crate::multi_agent::AgentMemoryConfig::default(),
@@ -5712,6 +5720,16 @@ impl Config {
     #[must_use]
     pub fn agent(&self, agent_alias: &str) -> Option<&AliasedAgentConfig> {
         self.agents.get(agent_alias)
+    }
+
+    /// Whether an enabled source agent explicitly grants message delivery to
+    /// this target alias. Session and principal eligibility are checked by RPC.
+    #[must_use]
+    pub fn grants_session_message(&self, source: &str, target: &str) -> bool {
+        source == target
+            && self.agent(source).is_some_and(|agent| {
+                agent.enabled && agent.session_message_targets.as_slice() == [target]
+            })
     }
 
     /// Resolve the runtime-active agent alias the orchestrator binds
@@ -27337,6 +27355,16 @@ impl Config {
                         "agents.{alias}.delegates[{i}].agent = {target_str:?} duplicates an earlier delegate target",
                     );
                 }
+            }
+
+            if !agent.session_message_targets.is_empty()
+                && agent.session_message_targets.as_slice() != [alias.as_str()]
+            {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("agents.{alias}.session_message_targets"),
+                    "agents.{alias}.session_message_targets must be empty or list only {alias:?} once"
+                );
             }
 
             // workspace.access: keys must point at OTHER agents, never

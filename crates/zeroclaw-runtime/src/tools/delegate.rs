@@ -20921,6 +20921,7 @@ target = "spawn_subagent"
                     "sessions_list",
                     "sessions_history",
                     "sessions_send",
+                    "sessions_message",
                     "sessions_current",
                 ]
                 .map(String::from)
@@ -20953,6 +20954,7 @@ target = "spawn_subagent"
                 risk_profile: "target".into(),
                 runtime_profile: "agentic".into(),
                 model_provider: "ollama.target".into(),
+                session_message_targets: vec!["target".into()],
                 workspace: zeroclaw_config::multi_agent::AgentWorkspaceConfig {
                     path: Some(target_ws),
                     ..Default::default()
@@ -21335,6 +21337,7 @@ target = "sessions_history"
                     "sessions_list",
                     "sessions_history",
                     "sessions_send",
+                    "sessions_message",
                     "sessions_current",
                 ]
                 .map(String::from)
@@ -21367,6 +21370,7 @@ target = "sessions_history"
                 risk_profile: "target".into(),
                 runtime_profile: "agentic".into(),
                 model_provider: "ollama.target".into(),
+                session_message_targets: vec!["target".into()],
                 workspace: zeroclaw_config::multi_agent::AgentWorkspaceConfig {
                     path: Some(target_ws),
                     ..Default::default()

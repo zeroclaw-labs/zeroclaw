@@ -889,6 +889,9 @@ struct LiveSessionEffect<'a> {
 #[error("session effect refused: {0:?}")]
 struct SessionEffectDenied(JsonRpcError);
 
+#[cfg(feature = "session-messages")]
+pub(crate) mod session_mail;
+
 fn session_effect_io_error(error: anyhow::Error) -> std::io::Error {
     // Preserve the concrete refusal across the object-safe backend's io error
     // boundary; anyhow's boxed adapter does not retain std downcast identity.
@@ -7120,6 +7123,21 @@ impl RpcDispatcher {
         self.ctx.sessions.wait_test_prompt_execution_pause().await;
         let persist_session_state = !matches!(chat_mode, crate::rpc::types::ChatMode::Acp);
         let session_key = format!("rpc_{sid}");
+        #[cfg(feature = "session-messages")]
+        let mail_admission = if persist_session_state {
+            self.steering_admission(sid, admitted.as_ref()).await?
+        } else {
+            None
+        };
+        #[cfg(feature = "session-messages")]
+        let session_mail = self.session_mail_context(
+            &session_key,
+            &agent_alias,
+            workspace.as_deref().unwrap_or(""),
+            persist_session_state,
+            mail_admission,
+            cancel.clone(),
+        );
         let turn_id = uuid::Uuid::new_v4().to_string();
         let checkpoint_error = Arc::new(tokio::sync::Mutex::new(None::<String>));
         let checkpoint_turn_id = (!persist_session_state).then(|| uuid::Uuid::new_v4().to_string());
@@ -7234,7 +7252,7 @@ impl RpcDispatcher {
             }
             Ok(guard)
         };
-        let turn = crate::rpc::turn::execute_turn_prepared(
+        let turn = crate::rpc::turn::execute_turn_prepared_with_mail(
             agent,
             prompt.clone(),
             cancel.clone(),
@@ -7249,6 +7267,8 @@ impl RpcDispatcher {
             self.connection_activity.clone(),
             Some(steering_rx),
             None,
+            #[cfg(feature = "session-messages")]
+            session_mail,
             (prepare, move |event| {
                 let rpc = rpc.clone();
                 let sid = sid_owned.clone();
@@ -33775,6 +33795,7 @@ mod tests {
                     "sessions_history",
                     "sessions_current",
                     "sessions_send",
+                    "sessions_message",
                 ]
                 .into_iter()
                 .map(str::to_string)
@@ -34805,6 +34826,14 @@ mod tests {
         // The shared fixture selects a minimal built-in set; select
         // spawn_subagent so the operator control arm constructs it.
         config.tools.optional.push("spawn_subagent".into());
+        #[cfg(feature = "session-messages")]
+        {
+            config
+                .agents
+                .get_mut("test-agent")
+                .unwrap()
+                .session_message_targets = vec!["test-agent".into()];
+        }
         // Hold the coarse `tools:execute` grant so the wildcard tool selector
         // is in force instead of narrowing every tool away.
         config
@@ -34903,6 +34932,14 @@ mod tests {
         // The shared fixture selects a minimal built-in set; select
         // spawn_subagent so the administrator control arm constructs it.
         config.tools.optional.push("spawn_subagent".into());
+        #[cfg(feature = "session-messages")]
+        {
+            config
+                .agents
+                .get_mut("test-agent")
+                .unwrap()
+                .session_message_targets = vec!["test-agent".into()];
+        }
         config
             .risk_profiles
             .get_mut("test-profile")
@@ -54254,6 +54291,8 @@ mod tests {
         /// A provisional binding the session's prompts wait on.
         pending_generation: Option<Arc<tokio::sync::Notify>>,
         owner_tui_id: Option<String>,
+        #[cfg(feature = "session-messages")]
+        hooks: Option<Arc<crate::hooks::HookRunner>>,
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -54272,7 +54311,10 @@ mod tests {
         let memory = extras
             .auto_save_memory
             .unwrap_or_else(|| Arc::new(zeroclaw_memory::NoneMemory::new("none")));
-        let agent = crate::agent::agent::Agent::builder()
+        let builder = crate::agent::agent::Agent::builder();
+        #[cfg(feature = "session-messages")]
+        let builder = builder.hook_runner(extras.hooks);
+        let agent = builder
             .model_provider(Box::new(provider))
             .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
                 tools,
@@ -55012,6 +55054,564 @@ mod tests {
             json!("completed"),
             "Bob's turn is not cancelled: {done}"
         );
+    }
+
+    #[cfg(feature = "session-messages")]
+    fn seed_bound_peer_mail(
+        ctx: &Arc<RpcContext>,
+        backend: &Arc<zeroclaw_infra::session_sqlite::SqliteSessionBackend>,
+        sid: &str,
+        delivery: &str,
+    ) -> zeroclaw_api::session_message::SessionMessage {
+        use zeroclaw_api::session_message::{SessionMessage, SessionMessageBinding};
+        use zeroclaw_infra::session_backend::SessionBackend as _;
+        publish_test_config(ctx, |config| {
+            config
+                .risk_profiles
+                .get_mut("test-profile")
+                .unwrap()
+                .delegation_policy = toml::from_str("mode = 'allow'").unwrap();
+            config
+                .agents
+                .get_mut("test-agent")
+                .unwrap()
+                .session_message_targets = vec!["test-agent".into()];
+        });
+        let source_key = "rpc_s-sender";
+        backend
+            .append(source_key, &ChatMessage::user("sender"))
+            .unwrap();
+        backend
+            .set_session_agent_alias(source_key, "test-agent")
+            .unwrap();
+        backend
+            .set_session_principal(source_key, "user:alice")
+            .unwrap();
+        let source = backend.get_session_metadata(source_key).unwrap();
+        let target = backend.get_session_metadata(&format!("rpc_{sid}")).unwrap();
+        let message = SessionMessage::new(
+            delivery,
+            source_key,
+            format!("rpc_{sid}"),
+            "the build is green",
+            Some("test-agent".into()),
+            Some("test-agent".into()),
+        )
+        .with_binding(SessionMessageBinding {
+            source_owner: source.principal_id,
+            target_owner: target.principal_id,
+            source_created_at: source.created_at,
+            target_created_at: target.created_at,
+        });
+        backend.store_session_message(&message).unwrap();
+        message
+    }
+
+    /// A message another session stored for this one joins its next prompt,
+    /// attributed to the sender, and is admitted once.
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn a_pending_peer_message_joins_the_next_prompt_once() {
+        use zeroclaw_infra::session_backend::SessionBackend as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "s-peer-inbox";
+        let (ctx, backend, workspace) = steering_ctx(&tmp, |profile| profile.admin = true);
+        let handles = install_recording_session(
+            &ctx,
+            &backend,
+            sid,
+            "user:alice",
+            &workspace,
+            Vec::new(),
+            false,
+        )
+        .await;
+        seed_bound_peer_mail(&ctx, &backend, sid, "d-peer");
+        let (alice, _alice_rx) = roster_peer(&ctx, 4242).await;
+
+        alice
+            .handle_session_prompt(&json!({"session_id": sid, "prompt": "next step?"}))
+            .await
+            .expect("the prompt runs");
+        let calls = handles.calls().await;
+        let (text, _) = calls.last().expect("the turn reached the provider");
+        assert!(text.contains("untrusted-peer-context"), "{text}");
+        assert!(text.contains("the build is green"), "{text}");
+        assert!(text.contains("next step?"), "{text}");
+        assert!(!durable_holds(
+            &backend,
+            &format!("rpc_{sid}"),
+            "the build is green"
+        ));
+        assert!(
+            backend
+                .next_pending_session_message(&format!("rpc_{sid}"))
+                .unwrap()
+                .is_none(),
+            "the message is admitted"
+        );
+
+        alice
+            .handle_session_prompt(&json!({"session_id": sid, "prompt": "and now?"}))
+            .await
+            .expect("the second prompt runs");
+        let calls = handles.calls().await;
+        let (text, _) = calls.last().unwrap();
+        assert!(
+            !text.contains("d-peer"),
+            "mail is transient context and is not replayed: {text}"
+        );
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_from_a_deleted_sender_does_not_block_chat_or_later_mail() {
+        use zeroclaw_infra::session_backend::SessionBackend as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "s-peer-inbox";
+        let (ctx, backend, workspace) = steering_ctx(&tmp, |profile| profile.admin = true);
+        let handles = install_recording_session(
+            &ctx,
+            &backend,
+            sid,
+            "user:alice",
+            &workspace,
+            Vec::new(),
+            false,
+        )
+        .await;
+        let discarded = seed_bound_peer_mail(&ctx, &backend, sid, "deleted-sender-delivery");
+        let mut valid = discarded.clone();
+        valid.delivery_id = "live-sender-delivery".into();
+        valid.source_session_key = "rpc_other-sender".into();
+        valid.body = "the next build is green".into();
+        backend
+            .set_session_agent_alias(&valid.source_session_key, "test-agent")
+            .unwrap();
+        backend
+            .set_session_principal(&valid.source_session_key, "user:alice")
+            .unwrap();
+        valid.binding.as_mut().unwrap().source_created_at = backend
+            .get_session_metadata(&valid.source_session_key)
+            .unwrap()
+            .created_at;
+        backend.store_session_message(&valid).unwrap();
+        assert!(
+            backend
+                .delete_session(&discarded.source_session_key)
+                .unwrap()
+        );
+        let (alice, _alice_rx) = roster_peer(&ctx, 4242).await;
+
+        alice
+            .handle_session_prompt(&json!({"session_id": sid, "prompt": "first prompt"}))
+            .await
+            .expect("a deleted sender does not stop inference");
+        let calls = handles.calls().await;
+        let (text, _) = calls.last().expect("the first turn reached the provider");
+        assert!(text.contains("first prompt"), "{text}");
+        assert!(text.contains(&valid.delivery_id), "{text}");
+        assert!(!text.contains(&discarded.delivery_id), "{text}");
+
+        backend
+            .set_session_agent_alias(&discarded.source_session_key, "test-agent")
+            .unwrap();
+        backend
+            .set_session_principal(&discarded.source_session_key, "user:alice")
+            .unwrap();
+        alice
+            .handle_session_prompt(&json!({"session_id": sid, "prompt": "second prompt"}))
+            .await
+            .expect("reusing a sender key does not revive its old mail");
+        let calls = handles.calls().await;
+        let (text, _) = calls.last().expect("the second turn reached the provider");
+        assert!(text.contains("second prompt"), "{text}");
+        assert!(!text.contains(&discarded.delivery_id), "{text}");
+        assert!(!text.contains(&valid.delivery_id), "{text}");
+    }
+
+    /// A turn cancelled while it waits for the Agent lock never reaches
+    /// prepare, so its peer message stays pending for the next turn.
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn a_turn_cancelled_before_prepare_leaves_its_peer_message_pending() {
+        use zeroclaw_infra::session_backend::SessionBackend as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "s-peer-cancel";
+        let (ctx, backend, workspace) = steering_ctx(&tmp, |profile| profile.admin = true);
+        let _handles = install_recording_session(
+            &ctx,
+            &backend,
+            sid,
+            "user:alice",
+            &workspace,
+            Vec::new(),
+            false,
+        )
+        .await;
+        seed_bound_peer_mail(&ctx, &backend, sid, "d-cancel");
+        let (alice, _alice_rx) = roster_peer(&ctx, 4242).await;
+        let (entered, release) = ctx.sessions.set_test_prompt_execution_pause();
+        let task = zeroclaw_spawn::spawn!(async move {
+            alice
+                .handle_session_prompt(&json!({"session_id": sid, "prompt": "next step?"}))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the prompt passes its final check");
+        let held = ctx
+            .sessions
+            .get_agent(sid)
+            .await
+            .expect("the session has an agent")
+            .lock_owned()
+            .await;
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !ctx.sessions.cancel_session(sid) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the waiting turn is cancellable");
+        // Hold the lock past the cancel grace so the waiting turn is aborted
+        // before it can prepare; the prompt's cleanup then needs the lock.
+        tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+        drop(held);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), task)
+            .await
+            .expect("the cancelled prompt settles")
+            .expect("the prompt task does not panic");
+
+        let pending = backend
+            .next_pending_session_message(&format!("rpc_{sid}"))
+            .unwrap()
+            .expect("the unread message stays pending");
+        assert_eq!(pending.delivery_id, "d-cancel");
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_enqueue_binds_caller_both_owners_and_live_permissions() {
+        use zeroclaw_api::tool::Tool as _;
+        use zeroclaw_infra::session_backend::SessionBackend as _;
+        for change in [
+            "allowed",
+            "source-owner",
+            "target-owner",
+            "source-key",
+            "no-message-grant",
+            "malformed-message-grant",
+            "grants",
+            "delegation",
+            "tool",
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let sid = "s-enqueue-mail";
+            let (ctx, backend, workspace) = steering_ctx(&tmp, |profile| profile.admin = true);
+            let _handles = install_recording_session(
+                &ctx,
+                &backend,
+                sid,
+                "user:alice",
+                &workspace,
+                Vec::new(),
+                false,
+            )
+            .await;
+            seed_bound_peer_mail(&ctx, &backend, sid, "seed");
+            backend.mark_session_message_admitted("seed").unwrap();
+            let (alice, _rx) = roster_peer(&ctx, 4242).await;
+            let mail = alice
+                .session_mail_context(
+                    "rpc_s-sender",
+                    "test-agent",
+                    workspace.to_str().unwrap(),
+                    true,
+                    None,
+                    CancellationToken::new(),
+                )
+                .unwrap();
+            match change {
+                "source-owner" => backend
+                    .set_session_principal("rpc_s-sender", "user:bob")
+                    .unwrap(),
+                "target-owner" => backend
+                    .set_session_principal(&format!("rpc_{sid}"), "user:bob")
+                    .unwrap(),
+                "grants" => republish_session_scoped(&ctx, |profile| profile.admin = false),
+                "tool" => publish_test_config(&ctx, |config| config.tools.optional.clear()),
+                "no-message-grant" => publish_test_config(&ctx, |config| {
+                    config
+                        .agents
+                        .get_mut("test-agent")
+                        .unwrap()
+                        .session_message_targets
+                        .clear();
+                }),
+                "malformed-message-grant" => publish_test_config(&ctx, |config| {
+                    config
+                        .agents
+                        .get_mut("test-agent")
+                        .unwrap()
+                        .session_message_targets =
+                        vec!["test-agent".into(), "another-agent".into()];
+                }),
+                "delegation" => publish_test_config(&ctx, |config| {
+                    config
+                        .risk_profiles
+                        .get_mut("test-profile")
+                        .unwrap()
+                        .delegation_policy = Default::default();
+                }),
+                _ => {}
+            }
+            let tool = zeroclaw_tools::sessions::SessionsMessageTool::new(
+                backend.clone(),
+                Arc::new(
+                    zeroclaw_config::policy::SecurityPolicy::for_agent(
+                        &ctx.config.read(),
+                        "test-agent",
+                    )
+                    .unwrap(),
+                ),
+                Some("test-agent".into()),
+            );
+            let mut sender = mail.sender;
+            if change == "source-key" {
+                sender.stored_key = format!("rpc_{sid}");
+            }
+            let result = zeroclaw_tools::sessions::SESSION_MESSAGE_SENDER
+                .scope(
+                    Some(sender),
+                    // Attribution can still carry the bare ID independently.
+                    zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
+                        Some("s-sender".into()),
+                        tool.execute(json!({"target_session_id": sid, "message": "new mail"})),
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result.success, change == "allowed", "{change}: {result:?}");
+            let pending = backend
+                .next_pending_session_message(&format!("rpc_{sid}"))
+                .unwrap();
+            assert_eq!(pending.is_some(), change == "allowed", "{change}");
+            if let Some(message) = pending {
+                let binding = message.binding.unwrap();
+                assert_eq!(binding.source_owner.as_deref(), Some("user:alice"));
+                assert_eq!(binding.source_owner, binding.target_owner);
+                assert_eq!(message.source_session_key, "rpc_s-sender");
+            }
+        }
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_revoked_after_staging_stays_pending() {
+        use zeroclaw_infra::session_backend::SessionBackend as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "s-mail-revoked";
+        let (ctx, backend, workspace) = steering_ctx(&tmp, |profile| profile.admin = true);
+        let _handles = install_recording_session(
+            &ctx,
+            &backend,
+            sid,
+            "user:alice",
+            &workspace,
+            Vec::new(),
+            false,
+        )
+        .await;
+        seed_bound_peer_mail(&ctx, &backend, sid, "d-revoked");
+        let (alice, _rx) = roster_peer(&ctx, 4242).await;
+        let recipient_key = format!("rpc_{sid}");
+        let mail = alice
+            .session_mail_context(
+                &recipient_key,
+                "test-agent",
+                workspace.to_str().unwrap(),
+                true,
+                None,
+                CancellationToken::new(),
+            )
+            .unwrap();
+        let mut delivery = mail.delivery.into_inner().unwrap();
+        assert!(delivery(false).unwrap().is_some());
+
+        publish_test_config(&ctx, |config| {
+            config
+                .agents
+                .get_mut("test-agent")
+                .unwrap()
+                .session_message_targets
+                .clear();
+        });
+
+        assert!(delivery(true).is_err());
+        let pending = backend
+            .next_pending_session_message(&recipient_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.delivery_id, "d-revoked");
+    }
+
+    #[cfg(feature = "session-messages")]
+    type MailHook = Box<dyn Fn(&[ChatMessage]) + Send + Sync>;
+
+    #[cfg(feature = "session-messages")]
+    struct MailBeforeProvider(MailHook);
+
+    #[cfg(feature = "session-messages")]
+    #[async_trait]
+    impl crate::hooks::HookHandler for MailBeforeProvider {
+        fn name(&self) -> &str {
+            "mail-before-provider"
+        }
+        async fn before_llm_call(
+            &self,
+            messages: &mut Vec<ChatMessage>,
+            _model: &mut String,
+        ) -> crate::hooks::HookResult<()> {
+            (self.0)(messages);
+            crate::hooks::HookResult::Continue(())
+        }
+    }
+
+    /// The hook runs after durable turn preparation, before provider polling.
+    /// Ownership, grants and cancellation must be judged after that boundary.
+    #[cfg(feature = "session-messages")]
+    async fn peer_mail_after_preparation(change: &'static str) {
+        use zeroclaw_infra::session_backend::SessionBackend as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "s-mail-boundary";
+        let (ctx, backend, workspace) = steering_ctx(&tmp, |profile| profile.admin = true);
+        let weak_ctx = Arc::downgrade(&ctx);
+        let mutate_backend = backend.clone();
+        let mutated = std::sync::atomic::AtomicBool::new(false);
+        let mut hooks = crate::hooks::HookRunner::new();
+        hooks.register(Box::new(MailBeforeProvider(Box::new(move |messages| {
+            // Mail must not become part of the initiating user prompt, hook
+            // input or auto-save memory. It is provider-only untrusted context.
+            assert!(messages.iter().any(|m| m.role == "user" && m.content.contains("next step?")));
+            assert!(!messages.iter().any(|m| m.content.contains("the build is green")));
+            if mutated.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+            let ctx = weak_ctx.upgrade().unwrap();
+            match change {
+                "source-owner" => mutate_backend.set_session_principal("rpc_s-sender", "user:bob").unwrap(),
+                "target-owner" => mutate_backend.set_session_principal(&format!("rpc_{sid}"), "user:bob").unwrap(),
+                "source-alias" => mutate_backend.set_session_agent_alias("rpc_s-sender", "other-agent").unwrap(),
+                "grants" => republish_session_scoped(&ctx, |profile| profile.admin = false),
+                "tool" => publish_test_config(&ctx, |config| config.tools.optional.clear()),
+                "message-grant" => publish_test_config(&ctx, |config| {
+                    config.agents.get_mut("test-agent").unwrap().session_message_targets.clear();
+                }),
+                "delegation" => publish_test_config(&ctx, |config| {
+                    config.risk_profiles.get_mut("test-profile").unwrap().delegation_policy = Default::default();
+                }),
+                "cancel" => { assert!(ctx.sessions.cancel_session(sid)); },
+                "write" => {
+                    let conn = rusqlite::Connection::open(ctx.config.read().data_dir.join("sessions/sessions.db")).unwrap();
+                    conn.execute_batch("CREATE TRIGGER reject_mail_admission BEFORE UPDATE OF admitted_at ON session_messages BEGIN SELECT RAISE(FAIL, 'mail admission rejected'); END;").unwrap();
+                },
+                _ => panic!("unknown mutation"),
+            }
+        }))));
+        let handles = install_recording_session_with(
+            &ctx,
+            &backend,
+            sid,
+            "user:alice",
+            &workspace,
+            Vec::new(),
+            false,
+            SessionExtras {
+                hooks: Some(Arc::new(hooks)),
+                ..Default::default()
+            },
+        )
+        .await;
+        seed_bound_peer_mail(&ctx, &backend, sid, "d-boundary");
+        let (alice, _rx) = roster_peer(&ctx, 4242).await;
+        let result = alice
+            .handle_session_prompt(&json!({"session_id": sid, "prompt": "next step?"}))
+            .await;
+        let calls = handles.calls().await;
+        assert!(
+            !calls
+                .iter()
+                .any(|(text, _)| text.contains("the build is green")),
+            "{change}: {calls:?}"
+        );
+        if matches!(change, "cancel" | "write") {
+            assert!(calls.is_empty(), "{change}: provider must not be polled");
+        }
+        if change == "write" {
+            assert!(result.is_err(), "receipt failure must surface");
+        }
+        assert!(
+            backend
+                .next_pending_session_message(&format!("rpc_{sid}"))
+                .unwrap()
+                .is_some(),
+            "{change}: undelivered mail remains pending"
+        );
+        if matches!(change, "cancel" | "write") {
+            if change == "write" {
+                let conn = rusqlite::Connection::open(
+                    ctx.config.read().data_dir.join("sessions/sessions.db"),
+                )
+                .unwrap();
+                conn.execute_batch("DROP TRIGGER reject_mail_admission;")
+                    .unwrap();
+            }
+            alice
+                .handle_session_prompt(&json!({"session_id": sid, "prompt": "next step?"}))
+                .await
+                .unwrap();
+            let calls = handles.calls().await;
+            assert_eq!(
+                calls.len(),
+                1,
+                "only the later admitted turn reaches the provider"
+            );
+            assert!(calls[0].0.contains("the build is green"));
+            assert!(
+                backend
+                    .next_pending_session_message(&format!("rpc_{sid}"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_rechecks_owners_and_alias_after_preparation() {
+        for change in ["source-owner", "target-owner", "source-alias"] {
+            peer_mail_after_preparation(change).await;
+        }
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_rechecks_live_grants_and_delegation_after_preparation() {
+        for change in ["grants", "delegation", "tool", "message-grant"] {
+            peer_mail_after_preparation(change).await;
+        }
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_cancelled_after_preparation_stays_pending() {
+        peer_mail_after_preparation("cancel").await;
+    }
+
+    #[cfg(feature = "session-messages")]
+    #[tokio::test]
+    async fn peer_mail_admission_write_failure_prevents_provider_and_replay() {
+        peer_mail_after_preparation("write").await;
     }
 
     const QUEUED_PROMPT: &str = "summarize the incident";

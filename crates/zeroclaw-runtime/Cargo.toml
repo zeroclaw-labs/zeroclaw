@@ -100,6 +100,8 @@ process-wrap = { version = "=9.0.0", default-features = false, features = ["job-
 
 [features]
 default = ["observability-prometheus", "schema-export"]
+# Durable, receiver-discretionary session messaging is opt-in.
+session-messages = ["zeroclaw-tools/session-messages", "zeroclaw-infra/session-messages"]
 observability-prometheus = ["zeroclaw-observability/observability-prometheus"]
 observability-otel = ["zeroclaw-observability/observability-otel"]
 sandbox-landlock = ["zeroclaw-security/sandbox-landlock"]

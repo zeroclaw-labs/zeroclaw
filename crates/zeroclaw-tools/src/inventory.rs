@@ -60,6 +60,8 @@ pub enum BuiltinToolCompilation {
     Always,
     /// Native adapters compiled by `tools-external`.
     External,
+    /// Durable peer session messaging, disabled in default builds.
+    SessionMessages,
     /// An existing SaaS or coding-CLI compilation group.
     OptIn(OptInTool),
 }
@@ -70,6 +72,7 @@ impl BuiltinToolCompilation {
         match self {
             Self::Always => true,
             Self::External => cfg!(feature = "tools-external"),
+            Self::SessionMessages => cfg!(feature = "session-messages"),
             Self::OptIn(tool) => {
                 // A consumer can enable config features without compiling the concrete owner.
                 let owner_compiled = match tool {
@@ -306,6 +309,11 @@ pub const BUILTIN_TOOLS: &[BuiltinToolSpec] = &[
         name: "sessions_send",
         tier: ToolTier::Host,
         compilation: BuiltinToolCompilation::Always,
+    },
+    BuiltinToolSpec {
+        name: "sessions_message",
+        tier: ToolTier::Host,
+        compilation: BuiltinToolCompilation::SessionMessages,
     },
     // SOP.
     BuiltinToolSpec {
@@ -762,6 +770,16 @@ mod tests {
                 spec.name
             );
         }
+    }
+
+    #[test]
+    fn session_message_inventory_follows_feature() {
+        let message = builtin_tool("sessions_message").expect("session messaging inventory row");
+        assert_eq!(message.compiled(), cfg!(feature = "session-messages"));
+        assert_eq!(
+            reserved_builtin_tool_names(&Config::default()).contains("sessions_message"),
+            cfg!(feature = "session-messages"),
+        );
     }
 
     #[test]
