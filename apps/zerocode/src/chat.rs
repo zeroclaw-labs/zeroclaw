@@ -30973,7 +30973,10 @@ mod tests {
 
     // Key overrides are process-global; keep default bindings stable while
     // exercising the production asynchronous key dispatcher.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn approval_scroll_keys_preserve_ordinary_transcript_navigation() {
         use crossterm::event::KeyCode;
