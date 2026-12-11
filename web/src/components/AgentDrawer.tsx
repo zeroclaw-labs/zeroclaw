@@ -120,6 +120,20 @@ export default function AgentDrawer({
     agent.defaultMemoryBackend,
     t('agent.memory_backend_inherited'),
   );
+  const memoryBackendTitle: string = (() => {
+    switch (memoryBackend.state) {
+      case 'override':
+        return `${t('agent.memory_backend_title_prefix')} ${memoryBackend.effective}`;
+      case 'inert':
+        return t('agent.memory_backend_inert_title')
+          .replace('{selector}', memoryBackend.selector)
+          .replace('{backend}', memoryBackend.effective);
+      case 'unknown':
+        return t('agent.memory_backend_unknown_title');
+      case 'inherit':
+        return `${t('agent.memory_backend_default_title')} ${memoryBackend.effective}`;
+    }
+  })();
 
   return (
     <div
@@ -241,13 +255,7 @@ export default function AgentDrawer({
               kind="memory-backend"
               id=""
               className="inline-flex items-center gap-1 hover:text-pc-text hover:underline"
-              title={
-                memoryBackend.owns
-                  ? `${t('agent.memory_backend_title_prefix')} ${memoryBackend.effective}`
-                  : memoryBackend.effective
-                    ? `${t('agent.memory_backend_default_title')} ${memoryBackend.effective}`
-                    : t('agent.memory_backend_default_title')
-              }
+              title={memoryBackendTitle}
             >
               <Database className="h-3 w-3 flex-shrink-0" />
               {memoryBackend.label}
