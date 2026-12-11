@@ -20,7 +20,12 @@ impl ProxyConfigTool {
     }
 
     fn load_config_without_env(&self) -> anyhow::Result<Config> {
-        let contents = fs::read_to_string(&self.config.config_path).map_err(|error| {
+        let contents = self.read_config_text()?;
+        self.parse_config_text(&contents)
+    }
+
+    fn read_config_text(&self) -> anyhow::Result<String> {
+        fs::read_to_string(&self.config.config_path).map_err(|error| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -35,13 +40,16 @@ impl ProxyConfigTool {
                 "Failed to read config file {}: {error}",
                 self.config.config_path.display()
             ))
-        })?;
+        })
+    }
 
-        // Strict, not salvaging: `set` and `disable` save the whole value
-        // back, and saving a load that skipped a broken section would write
-        // that section's defaults over the operator's file.
+    /// The strict load of `contents`, the text of `config.toml`.
+    fn parse_config_text(&self, contents: &str) -> anyhow::Result<Config> {
+        // Strict, not salvaging: `set` and `disable` act on what they read,
+        // and a load that skipped a broken section holds that section's
+        // defaults in its place.
         let mut parsed =
-            zeroclaw_config::migration::migrate_to_current(&contents).map_err(|error| {
+            zeroclaw_config::migration::migrate_to_current(contents).map_err(|error| {
                 ::zeroclaw_log::record!(
                     ERROR,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -63,6 +71,49 @@ impl ProxyConfigTool {
         // save-over provenance for the guard in `Config::save`.
         parsed.loaded_from = Some(parsed.config_path.clone());
         Ok(parsed)
+    }
+
+    /// Mark the `[proxy]` paths to save to take the file from `before` to
+    /// `cfg.proxy`, and nothing else, so `save_dirty` leaves every other byte
+    /// of the file as it is. A full save would rewrite the file from the
+    /// typed config and drop each key the schema does not know.
+    ///
+    /// `contents` is the file `before` was loaded from. When the change
+    /// leaves only defaults and the file's `[proxy]` holds nothing but the
+    /// keys being reset, the table itself is removed, as a full save removes
+    /// it; otherwise its header and any other key in it stay.
+    fn mark_proxy_changes(
+        cfg: &mut Config,
+        before: &ProxyConfig,
+        contents: &str,
+    ) -> anyhow::Result<()> {
+        let before = toml::Value::try_from(before)?;
+        let after = toml::Value::try_from(&cfg.proxy)?;
+        let default = toml::Value::try_from(ProxyConfig::default())?;
+        let (Some(before), Some(after)) = (before.as_table(), after.as_table()) else {
+            anyhow::bail!("proxy settings do not serialize as a TOML table");
+        };
+        let changed: std::collections::BTreeSet<&String> = before
+            .keys()
+            .chain(after.keys())
+            .filter(|key| before.get(*key) != after.get(*key))
+            .collect();
+        let all_defaults = default.as_table() == Some(after);
+        let on_disk = toml::from_str::<toml::Table>(contents)
+            .ok()
+            .and_then(|mut file| file.remove("proxy"));
+        let only_reset_keys_on_disk = on_disk
+            .as_ref()
+            .and_then(toml::Value::as_table)
+            .is_some_and(|proxy| proxy.keys().all(|key| changed.contains(key)));
+        if !changed.is_empty() && all_defaults && only_reset_keys_on_disk {
+            cfg.mark_dirty("proxy");
+            return Ok(());
+        }
+        for key in changed {
+            cfg.mark_dirty(&format!("proxy.{key}"));
+        }
+        Ok(())
     }
 
     fn require_write_access(&self) -> Option<ToolResult> {
@@ -249,7 +300,8 @@ impl ProxyConfigTool {
     }
 
     async fn handle_set(&self, args: &Value) -> anyhow::Result<ToolResult> {
-        let mut cfg = self.load_config_without_env()?;
+        let contents = self.read_config_text()?;
+        let mut cfg = self.parse_config_text(&contents)?;
         let previous_scope = cfg.proxy.scope;
         let mut proxy = cfg.proxy.clone();
         let mut touched_proxy_url = false;
@@ -347,9 +399,10 @@ impl ProxyConfigTool {
         proxy.services = proxy.normalized_services();
         proxy.validate()?;
 
-        cfg.proxy = proxy.clone();
+        let before = std::mem::replace(&mut cfg.proxy, proxy.clone());
         let warnings = Self::dns_pinned_tool_warnings(&cfg);
-        cfg.save().await?;
+        Self::mark_proxy_changes(&mut cfg, &before, &contents)?;
+        cfg.save_dirty().await?;
         set_runtime_proxy_config(proxy.clone());
 
         let env_restart_required = (proxy.enabled && proxy.scope == ProxyScope::Environment)
@@ -375,10 +428,13 @@ impl ProxyConfigTool {
     }
 
     async fn handle_disable(&self, args: &Value) -> anyhow::Result<ToolResult> {
-        let mut cfg = self.load_config_without_env()?;
+        let contents = self.read_config_text()?;
+        let mut cfg = self.parse_config_text(&contents)?;
         let clear_env_default = cfg.proxy.scope == ProxyScope::Environment;
+        let before = cfg.proxy.clone();
         cfg.proxy.enabled = false;
-        cfg.save().await?;
+        Self::mark_proxy_changes(&mut cfg, &before, &contents)?;
+        cfg.save_dirty().await?;
 
         set_runtime_proxy_config(cfg.proxy.clone());
 
@@ -626,6 +682,219 @@ services = ["tool.browser"]
             "{result:?}"
         );
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), raw);
+        let siblings: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            siblings,
+            ["config.toml"],
+            "a refused action writes no sibling"
+        );
+    }
+
+    fn tool_over_file(tmp: &TempDir, contents: &str) -> (std::path::PathBuf, ProxyConfigTool) {
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, contents).unwrap();
+        let config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: config_path.clone(),
+            ..Config::default()
+        };
+        (
+            config_path,
+            ProxyConfigTool::new(Arc::new(config), test_security()),
+        )
+    }
+
+    fn proxy_on_disk(config_path: &std::path::Path) -> ProxyConfig {
+        let contents = std::fs::read_to_string(config_path).unwrap();
+        zeroclaw_config::migration::migrate_to_current(&contents)
+            .unwrap()
+            .proxy
+    }
+
+    /// `disable` writes the proxy field it changes and nothing else. A table
+    /// the schema does not know survives on every schema version, including
+    /// schema 1 and 2 files, which the save first migrates; a full save of
+    /// the typed config deleted it.
+    #[tokio::test]
+    async fn disable_keeps_a_table_the_schema_does_not_know() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        const UNKNOWN_AND_PROXY: &str =
+            "[review_extension]\nmarker = \"keep\"\n\n[proxy]\nenabled = true\n";
+        for prefix in [
+            "schema_version = 1\n\n[channels_config.discord]\nenabled = true\n\
+             bot_token = \"fixture\"\nguild_id = \"123\"\n\n",
+            "schema_version = 2\n\n[channels.discord]\nenabled = true\n\
+             bot_token = \"fixture\"\nguild_id = \"123\"\n\n",
+            "schema_version = 3\n\n",
+            "schema_version = 4\n\n",
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let (config_path, tool) = tool_over_file(&tmp, &format!("{prefix}{UNKNOWN_AND_PROXY}"));
+
+            let result = tool.execute(json!({"action": "disable"})).await.unwrap();
+            assert!(result.success, "{prefix}{result:?}");
+            let after = std::fs::read_to_string(&config_path).unwrap();
+            let table = toml::from_str::<toml::Table>(&after).unwrap();
+            assert_eq!(
+                table
+                    .get("review_extension")
+                    .and_then(|extension| extension.get("marker"))
+                    .and_then(toml::Value::as_str),
+                Some("keep"),
+                "{prefix}the unknown table is gone:\n{after}"
+            );
+            assert!(!proxy_on_disk(&config_path).enabled, "{after}");
+        }
+    }
+
+    /// On a current file everything but the proxy fields the action changed
+    /// keeps its bytes, comments and keys the schema does not know included.
+    /// (Every save, full or incremental, puts a blank line before a section
+    /// header that lacks one; this file already has them.)
+    #[tokio::test]
+    async fn set_and_disable_leave_the_rest_of_a_current_file_byte_identical() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let tmp = TempDir::new().unwrap();
+        let rest = "schema_version = 4\n\n[review_extension]\n# operator note\n\
+                    marker = 'keep' # trailing\n\n[tools]\noptional = [\"*\"]\n";
+        let (config_path, tool) = tool_over_file(
+            &tmp,
+            &format!(
+                "{rest}\n[proxy]\nenabled = true\nhttp_proxy = \"http://old.example:8080\"\n\
+                 review_key = \"keep\"\n"
+            ),
+        );
+
+        let result = tool
+            .execute(json!({"action": "set", "http_proxy": "http://new.example:3128"}))
+            .await
+            .unwrap();
+        assert!(result.success, "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            format!(
+                "{rest}\n[proxy]\nenabled = true\nhttp_proxy = \"http://new.example:3128\"\n\
+                 review_key = \"keep\"\n"
+            )
+        );
+
+        let result = tool.execute(json!({"action": "disable"})).await.unwrap();
+        assert!(result.success, "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            format!(
+                "{rest}\n[proxy]\nhttp_proxy = \"http://new.example:3128\"\nreview_key = \"keep\"\n"
+            )
+        );
+    }
+
+    /// For a current-schema file with no unknown key, in the form a full
+    /// save writes it, what `set` and `disable` write is byte for byte what
+    /// the full save they replaced wrote, including the removal of a
+    /// `[proxy]` table left holding only defaults.
+    #[tokio::test]
+    async fn set_and_disable_write_what_a_full_save_wrote_on_a_current_file() {
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        let files = [
+            "schema_version = 4\n",
+            "schema_version = 4\n\n[proxy]\nenabled = true\n",
+            "schema_version = 4\n\n# operator note\n[gateway]\nport = 9000\n\n\
+             [proxy]\nenabled = true\nhttp_proxy = \"http://proxy.example:8080\"\n",
+            "schema_version = 4\n\n[proxy]\nenabled = true\nscope = \"services\"\n\
+             https_proxy = \"http://proxy.example:8443\"\nservices = [\"tool.browser\"]\n\
+             no_proxy = [\"localhost\"]\n\n[providers.models.openai.trial]\nmodel = \"m\"\n",
+            "schema_version = 4\n\n[proxy]\nall_proxy = \"socks5h://proxy.example:1080\"\n\n\
+             [runtime.docker]\ncpu_limit = 2.5\n",
+            "schema_version = 4\n\n[web_search]\nprovider = \"brave\"\n\n\
+             [proxy]\nenabled = true\nscope = \"environment\"\n",
+        ];
+        let actions = [
+            json!({"action": "disable"}),
+            json!({"action": "set", "http_proxy": "http://new.example:3128"}),
+            json!({"action": "set", "http_proxy": null, "https_proxy": null, "all_proxy": null}),
+            json!({"action": "set", "no_proxy": "internal.example"}),
+            json!({"action": "set", "enabled": false}),
+        ];
+        let (mut identical, mut unordered) = (0, 0);
+        for file in files {
+            let staging = TempDir::new().unwrap();
+            let (staged, _) = tool_over_file(&staging, file);
+            let mut normalized = zeroclaw_config::migration::migrate_to_current(file).unwrap();
+            normalized.config_path = staged.clone();
+            normalized.loaded_from = Some(staged.clone());
+            normalized.save().await.unwrap();
+            let file = std::fs::read_to_string(&staged).unwrap();
+
+            for action in &actions {
+                let tmp = TempDir::new().unwrap();
+                let (config_path, tool) = tool_over_file(&tmp, &file);
+                let result = tool.execute(action.clone()).await.unwrap();
+                if !result.success {
+                    // `set` validates the proxy it would write; a refusal
+                    // writes nothing.
+                    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), file);
+                    continue;
+                }
+                let written = std::fs::read_to_string(&config_path).unwrap();
+                let proxy = proxy_on_disk(&config_path);
+                if action["action"] == "disable" {
+                    assert!(!proxy.enabled);
+                }
+                if action.get("http_proxy").is_some_and(Value::is_string) {
+                    assert_eq!(proxy.http_proxy.as_deref(), Some("http://new.example:3128"));
+                }
+
+                // What the full save wrote: the strict load of the same file
+                // with the same resulting proxy, saved whole.
+                let full = TempDir::new().unwrap();
+                let (full_path, _) = tool_over_file(&full, &file);
+                let mut cfg = zeroclaw_config::migration::migrate_to_current(&file).unwrap();
+                cfg.config_path = full_path.clone();
+                cfg.loaded_from = Some(full_path.clone());
+                cfg.proxy = proxy;
+                cfg.save().await.unwrap();
+                let saved_whole = std::fs::read_to_string(&full_path).unwrap();
+
+                // The incremental saver adds keys new to a table in an
+                // unspecified order, the full save in key order. Where an
+                // action adds two or more, only the content is compared.
+                let proxy_keys = |text: &str| -> Vec<String> {
+                    toml::from_str::<toml::Table>(text)
+                        .unwrap()
+                        .get("proxy")
+                        .and_then(toml::Value::as_table)
+                        .map(|proxy| proxy.keys().cloned().collect())
+                        .unwrap_or_default()
+                };
+                let before_keys = proxy_keys(&file);
+                let added = proxy_keys(&written)
+                    .into_iter()
+                    .filter(|key| !before_keys.contains(key))
+                    .count();
+                if added >= 2 {
+                    assert_eq!(
+                        toml::from_str::<toml::Table>(&written).unwrap(),
+                        toml::from_str::<toml::Table>(&saved_whole).unwrap(),
+                        "{action} on\n{file}"
+                    );
+                    unordered += 1;
+                } else {
+                    assert_eq!(
+                        written, saved_whole,
+                        "{action} on\n{file}\nincremental:\n{written}\nfull save:\n{saved_whole}"
+                    );
+                    identical += 1;
+                }
+            }
+        }
+        assert_eq!(
+            (identical, unordered),
+            (27, 3),
+            "(byte-identical, compared by content)"
+        );
     }
 
     #[test]
