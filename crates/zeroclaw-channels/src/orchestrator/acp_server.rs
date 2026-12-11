@@ -5453,7 +5453,6 @@ mod tests {
         );
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn session_new_agent_init_failure_log_is_attributed_and_redacted() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();

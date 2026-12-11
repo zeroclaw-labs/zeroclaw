@@ -18401,7 +18401,10 @@ mod tests {
         respond_ok(rpc, &final_state, serde_json::json!({"state": after}));
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn session_refresh_yields_to_typing_composer_bindings_and_modals() {
         use crate::keymap::{ChatTabAction, Chord, InputBarAction, overrides};
@@ -18461,7 +18464,10 @@ mod tests {
         overrides::reset();
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn session_refresh_action_imports_external_turn_without_touching_local_owners() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -28055,7 +28061,10 @@ mod tests {
         );
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn saved_sessions_distinguish_list_errors_from_an_empty_store() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -28121,9 +28130,10 @@ mod tests {
         }
     }
 
-    // This test intentionally holds the process-global keymap test guard while
-    // async dispatch runs so override-mutating tests cannot race it.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn rtg_9739_composer_enter_and_modifier_enter_dispatch_without_approval() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -32208,8 +32218,10 @@ mod tests {
             .join("\n")
     }
 
-    // Keep process-global overrides stable across rendering and async dispatch.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn paused_queue_hints_follow_resolved_bindings_in_rendered_input_bar() {
         use crate::keymap::{ChatTabAction, Chord, InputBarAction as KeymapInputAction, overrides};
@@ -35601,7 +35613,10 @@ mod tests {
         assert!(!s.queue_paused());
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn full_queue_rejects_the_send_without_consuming_the_draft() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -36518,9 +36533,10 @@ mod tests {
         .unwrap()
     }
 
-    // Keymap overrides are process-global; hold the test lock across the
-    // key dispatch so another test cannot remap Enter mid-test.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn elicitation_question_choices_and_answer_are_recorded() {
         let _guard = crate::keymap::overrides::TEST_GUARD
@@ -36581,7 +36597,10 @@ mod tests {
     /// streams in after it, a parallel tool call finishes, and the user
     /// presses Esc. The question appears once, inside the agent's turn, and
     /// no outcome line is added next to the card.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn elicitation_with_a_card_adds_no_outcome_line() {
         let _guard = crate::keymap::overrides::TEST_GUARD
@@ -37815,7 +37834,10 @@ mod tests {
 
     // Up/Down are also chat browse chords. While the slash-command popup is
     // open they must move its highlight, not scroll the transcript.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn arrow_keys_move_the_slash_command_highlight_in_chat_and_code() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -37866,7 +37888,10 @@ mod tests {
     /// is in the transcript and nothing is queued. Refused (no active turn on
     /// the daemon, or a daemon without the method): it lands in the queue as
     /// before, so nothing typed is lost.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn submit_during_a_running_turn_steers_and_falls_back_to_the_queue() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -37966,7 +37991,10 @@ mod tests {
 
     /// A steer that times out may still have reached the turn, so it is not
     /// queued (that could send it twice); the text goes back to the input.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test(start_paused = true)]
     async fn an_unanswered_steer_returns_the_text_to_the_input_instead_of_queueing() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -38078,9 +38106,10 @@ mod tests {
         }
     }
 
-    // Keymap overrides are process-global; retain the existing test lock across
-    // async dispatch so another override test cannot change the routing basis.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn composer_editing_precedes_queue_and_cancel_in_chat_and_code() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -38157,7 +38186,10 @@ mod tests {
         }
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn composer_vertical_navigation_precedes_transcript_in_chat_and_code() {
         use crate::keymap::{Chord, InputBarAction as A, overrides};
