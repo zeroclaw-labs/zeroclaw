@@ -116,8 +116,8 @@ impl SqliteMemory {
     }
 
     /// Let session-scoped recall without a live vector stage return durable
-    /// global rows (see [`Self::is_durable_global_row`]) alongside the
-    /// session's own rows. Off by default: keyword matching alone admits
+    /// global rows (`core` and `daily` rows saved without a session) alongside
+    /// the session's own rows. Off by default: keyword matching alone admits
     /// loosely related global rows, so callers that turn this on should pair
     /// it with a relevance gate on what they inject.
     #[must_use]
