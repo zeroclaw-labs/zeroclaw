@@ -29275,26 +29275,62 @@ fn take_post_replace_sync_failure(config_path: &Path) -> bool {
     }
 }
 
-/// Atomic write shared by `save()`, `save_dirty()` and
-/// `comment_writer::apply_comments`: every write of config.toml goes through
-/// here.
+/// Where the atomic writer keeps its copy of the file it replaces, from just
+/// before the rename until the replacement is durable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollbackCopy {
+    /// `<file>.bak`, the copy value saves have always made: it replaces a
+    /// `<file>.bak` already there and is removed once the save is durable.
+    SharedBak,
+    /// A name this write alone uses, beside its temporary file and under its
+    /// `.<file>.tmp-` prefix, which the runtime file-tool policy already
+    /// protects. `<file>.bak` is also the user's recovery copy from the
+    /// gateway migrator and from an earlier save, and a write that only
+    /// annotates the file must leave it as it is. Since nobody else relies on
+    /// this copy, a failure before the rename removes it too.
+    OwnName,
+}
+
+/// Atomic write shared by `save()` and `save_dirty()`. With
+/// [`write_config_atomically_keeping_bak`], every write of config.toml goes
+/// through here.
 pub(crate) async fn write_config_atomically(config_path: &Path, toml_str: &str) -> Result<()> {
+    replace_config_file(config_path, toml_str, RollbackCopy::SharedBak).await
+}
+
+/// [`write_config_atomically`] that leaves `<file>.bak` alone: its rollback
+/// copy has a name of its own. `comment_writer::apply_comments` writes
+/// through here.
+pub(crate) async fn write_config_atomically_keeping_bak(
+    config_path: &Path,
+    toml_str: &str,
+) -> Result<()> {
+    replace_config_file(config_path, toml_str, RollbackCopy::OwnName).await
+}
+
+async fn replace_config_file(
+    config_path: &Path,
+    toml_str: &str,
+    rollback: RollbackCopy,
+) -> Result<()> {
     #[cfg(any(test, feature = "test-helpers"))]
     if take_post_replace_sync_failure(config_path) {
         return write_config_atomically_with_sync(
             config_path,
             toml_str,
             PostReplaceSync::FailForTest,
+            rollback,
         )
         .await;
     }
-    write_config_atomically_with_sync(config_path, toml_str, PostReplaceSync::Real).await
+    write_config_atomically_with_sync(config_path, toml_str, PostReplaceSync::Real, rollback).await
 }
 
 async fn write_config_atomically_with_sync(
     config_path: &Path,
     toml_str: &str,
     post_replace_sync: PostReplaceSync,
+    rollback: RollbackCopy,
 ) -> Result<()> {
     let parent_dir = config_path
         .parent()
@@ -29316,8 +29352,12 @@ async fn write_config_atomically_with_sync(
         .file_name()
         .and_then(|v| v.to_str())
         .unwrap_or("config.toml");
-    let temp_path = parent_dir.join(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
-    let backup_path = parent_dir.join(format!("{file_name}.bak"));
+    let temp_name = format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4());
+    let temp_path = parent_dir.join(&temp_name);
+    let backup_path = match rollback {
+        RollbackCopy::SharedBak => parent_dir.join(format!("{file_name}.bak")),
+        RollbackCopy::OwnName => parent_dir.join(format!("{temp_name}.rollback")),
+    };
 
     let mut temp_opts = OpenOptions::new();
     temp_opts.create_new(true).write(true);
@@ -29329,38 +29369,52 @@ async fn write_config_atomically_with_sync(
             temp_path.display()
         )
     })?;
-    temp_file
-        .write_all(toml_str.as_bytes())
-        .await
-        .context("Failed to write temporary config contents")?;
-    temp_file
-        .sync_all()
-        .await
-        .context("Failed to fsync temporary config file")?;
-    drop(temp_file);
+    // From here until the rename, a failure finds the temporary file, a whole
+    // copy of the new config, on disk. Every such failure removes it before
+    // returning, so repeated failures leave no copies of the config behind.
+    let staged: Result<bool> = async {
+        temp_file
+            .write_all(toml_str.as_bytes())
+            .await
+            .context("Failed to write temporary config contents")?;
+        temp_file
+            .sync_all()
+            .await
+            .context("Failed to fsync temporary config file")?;
+        drop(temp_file);
 
-    let had_existing_config = config_path.exists();
-    if had_existing_config {
-        let source = config_path.to_owned();
-        let backup = backup_path.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::migration::replace_private_backup(&source, &backup)
-        })
-        .await
-        .context("Config backup task failed")?
-        .with_context(|| {
-            format!(
-                "Failed to create config backup before atomic replace: {}",
-                backup_path.display()
-            )
-        })?;
-        // Preserve the Windows-aware directory durability check after publishing
-        // the backup entry and before replacing the canonical config file.
-        if let Err(err) = sync_backup_directory(parent_dir, post_replace_sync).await {
+        let had_existing_config = config_path.exists();
+        if had_existing_config {
+            let source = config_path.to_owned();
+            let backup = backup_path.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::migration::replace_private_backup(&source, &backup)
+            })
+            .await
+            .context("Config backup task failed")?
+            .with_context(|| {
+                format!(
+                    "Failed to create config backup before atomic replace: {}",
+                    backup_path.display()
+                )
+            })?;
+            // Preserve the Windows-aware directory durability check after publishing
+            // the backup entry and before replacing the canonical config file.
+            sync_backup_directory(parent_dir, post_replace_sync).await?;
+        }
+        Ok(had_existing_config)
+    }
+    .await;
+    let had_existing_config = match staged {
+        Ok(had_existing_config) => had_existing_config,
+        Err(err) => {
             let _ = fs::remove_file(&temp_path).await;
+            if rollback == RollbackCopy::OwnName {
+                let _ = fs::remove_file(&backup_path).await;
+            }
             return Err(err);
         }
-    }
+    };
 
     if let Err(e) = fs::rename(&temp_path, config_path).await {
         let _ = fs::remove_file(&temp_path).await;
@@ -29368,6 +29422,9 @@ async fn write_config_atomically_with_sync(
             fs::copy(&backup_path, config_path)
                 .await
                 .context("Failed to restore config backup")?;
+            if rollback == RollbackCopy::OwnName {
+                let _ = fs::remove_file(&backup_path).await;
+            }
         }
         anyhow::bail!("Failed to atomically replace config file: {e}");
     }
@@ -38831,6 +38888,7 @@ default_temperature = 0.7
             &config_path,
             "schema_version = 2\n",
             PostReplaceSync::FailForTest,
+            RollbackCopy::SharedBak,
         )
         .await;
 
@@ -38892,6 +38950,7 @@ default_temperature = 0.7
             &config_path,
             "schema_version = 2\n",
             PostReplaceSync::Real,
+            RollbackCopy::SharedBak,
         )
         .await;
 
@@ -38929,6 +38988,7 @@ default_temperature = 0.7
             &config_path,
             "schema_version = 2\n",
             PostReplaceSync::FailBackupDirForTest,
+            RollbackCopy::SharedBak,
         )
         .await
         .expect_err("directory sync failure after backup rename must propagate");
@@ -38948,6 +39008,91 @@ default_temperature = 0.7
         );
 
         let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    /// A write that keeps `config.toml.bak` makes its rollback copy under a
+    /// name of its own. When the write fails before the rename, that copy
+    /// goes with the temporary file, and `config.toml.bak` is left as it was.
+    #[tokio::test]
+    async fn own_rollback_copy_goes_when_the_write_fails_before_the_rename() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let backup_path = tmp.path().join("config.toml.bak");
+        std::fs::write(&config_path, "schema_version = 1\n").unwrap();
+        std::fs::write(&backup_path, "previous recovery copy").unwrap();
+
+        let err = write_config_atomically_with_sync(
+            &config_path,
+            "schema_version = 2\n",
+            PostReplaceSync::FailBackupDirForTest,
+            RollbackCopy::OwnName,
+        )
+        .await
+        .expect_err("directory sync failure after the rollback copy must propagate");
+        assert!(
+            err.to_string().contains("backup-directory sync failure"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            "schema_version = 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&backup_path).unwrap(),
+            "previous recovery copy"
+        );
+        assert_eq!(
+            names_in_dir(tmp.path()),
+            vec!["config.toml", "config.toml.bak"],
+            "neither the temporary file nor the rollback copy is left behind"
+        );
+    }
+
+    /// The names in `dir`, sorted.
+    fn names_in_dir(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A value save that fails after its temporary file is complete and
+    /// before the rename removes that file, which is a whole copy of the
+    /// config, secrets included; every failed attempt used to leave one more.
+    /// Here the old file cannot be copied to `config.toml.bak` because a
+    /// directory holds that name.
+    #[tokio::test]
+    async fn a_value_save_that_fails_before_the_rename_leaves_no_temporary_copy() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let original = format!(
+            "schema_version = {}\n\n[gateway]\nport = 4242\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        std::fs::write(&config_path, &original).unwrap();
+        std::fs::create_dir(tmp.path().join("config.toml.bak")).unwrap();
+        let mut config = crate::migration::migrate_to_current(&original).unwrap();
+        config.config_path = config_path.clone();
+        config.secrets.encrypt = false;
+        config.set_prop_persistent("gateway.port", "4243").unwrap();
+
+        let err = config
+            .save_dirty()
+            .await
+            .expect_err("the backup cannot be published over a directory");
+        assert!(
+            format!("{err:#}").contains("Failed to create config backup before atomic replace"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert!(tmp.path().join("config.toml.bak").is_dir());
+        assert_eq!(
+            names_in_dir(tmp.path()),
+            vec!["config.toml", "config.toml.bak"],
+            "no copy of the config is left behind"
+        );
     }
 
     // Upgrade compatibility and durable selector persistence.

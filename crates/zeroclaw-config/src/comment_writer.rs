@@ -4,7 +4,7 @@
 //! flow. Walks a `toml_edit::DocumentMut` to a leaf key by dotted path and
 //! decorates its leading whitespace with `# {comment}\n`. Empty comment string
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Read config.toml, decorate `annotations`, and write it back.
 ///
@@ -13,6 +13,10 @@ use std::path::Path;
 /// lock that serializes the save it follows (the gateway and RPC callers run
 /// it inside their config commit). A caller without such a lock writes the
 /// comment with its value through `Config::save_dirty_with_comments`.
+///
+/// When config.toml is a symbolic link, the file it points at is annotated
+/// and the link stays. When no byte would change, nothing is written.
+/// `config.toml.bak`, a recovery copy other writers leave, is never touched.
 pub async fn apply_comments(
     config_path: &Path,
     annotations: &[(String, String)],
@@ -20,7 +24,8 @@ pub async fn apply_comments(
     if annotations.is_empty() {
         return Ok(());
     }
-    let raw = tokio::fs::read_to_string(config_path).await?;
+    let target = annotation_target(config_path).await?;
+    let raw = tokio::fs::read_to_string(&target).await?;
     #[cfg(any(test, feature = "test-helpers"))]
     test_post_read_pause::pause(config_path).await;
     let mut doc: toml_edit::DocumentMut = match raw.parse() {
@@ -28,11 +33,42 @@ pub async fn apply_comments(
         Err(_) => return Ok(()), // unparseable; bail without touching file
     };
     decorate_keys(doc.as_table_mut(), annotations);
+    let decorated = doc.to_string();
+    if decorated == raw {
+        // No key to annotate, or the comment is already there: leave the
+        // file and everything beside it as they are.
+        return Ok(());
+    }
     // Replace the file as every save does, never truncate and rewrite it in
-    // place: a crash between the two would leave it empty or partial.
-    crate::schema::write_config_atomically(config_path, &doc.to_string())
+    // place: a crash between the two would leave it empty or partial. The
+    // replacement keeps its own rollback copy, so `config.toml.bak`, which
+    // the gateway migrator and an earlier save leave as a recovery copy, is
+    // neither replaced nor removed by a comment.
+    crate::schema::write_config_atomically_keeping_bak(&target, &decorated)
         .await
         .map_err(|err| std::io::Error::other(format!("{err:#}")))
+}
+
+/// The file an annotation of `config_path` replaces: `config_path` itself, or,
+/// when it is a symbolic link (a config kept in a dotfiles repository), the
+/// file the link resolves to. Replacing the link itself would leave a
+/// separate regular file in its place and the file it pointed at without the
+/// comment, so the two would silently diverge. A link that resolves to
+/// nothing is an error, and nothing is written.
+async fn annotation_target(config_path: &Path) -> std::io::Result<PathBuf> {
+    let metadata = tokio::fs::symlink_metadata(config_path).await?;
+    if !metadata.file_type().is_symlink() {
+        return Ok(config_path.to_path_buf());
+    }
+    tokio::fs::canonicalize(config_path).await.map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            format!(
+                "{} is a symbolic link that does not resolve to a file: {err}",
+                config_path.display()
+            ),
+        )
+    })
 }
 
 /// Path-scoped coordination for whole-file annotation overlap regressions.
@@ -242,6 +278,261 @@ mod tests {
             .collect();
         leftovers.sort();
         assert_eq!(leftovers, vec!["config.toml".to_string()]);
+    }
+
+    const PLAIN: &str = "[gateway]\nport = 4242\n";
+    const ANNOTATED: &str = "[gateway]\n# why\nport = 4242\n";
+    const RECOVERY_COPY: &str = "previous recovery copy";
+
+    fn why() -> Vec<(String, String)> {
+        annotation("gateway.port", "why")
+    }
+
+    /// The names in `dir`, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A config.toml kept elsewhere (a dotfiles repository) and linked into
+    /// place is annotated where it points: the link stays a link to the same
+    /// file, and that file carries the comment. Replacing the path itself
+    /// turned the link into a separate regular file and left the file it
+    /// pointed at without the comment, so the two silently diverged.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_comment_on_a_linked_config_annotates_the_file_it_points_at() {
+        let root = tempfile::TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let dotfiles = root.path().join("dotfiles");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::write(dotfiles.join("zeroclaw.toml"), PLAIN).unwrap();
+        let link = home.join("config.toml");
+        std::os::unix::fs::symlink("../dotfiles/zeroclaw.toml", &link).unwrap();
+
+        apply_comments(&link, &why()).await.unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "config.toml is still the link"
+        );
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            Path::new("../dotfiles/zeroclaw.toml")
+        );
+        assert_eq!(
+            std::fs::read_to_string(dotfiles.join("zeroclaw.toml")).unwrap(),
+            ANNOTATED,
+            "the file the link points at carries the comment"
+        );
+        assert_eq!(names_in(&home), vec!["config.toml"]);
+        assert_eq!(names_in(&dotfiles), vec!["zeroclaw.toml"]);
+    }
+
+    /// A link that points at nothing is an error, and nothing is written: no
+    /// file appears where it points or beside it, and the link stays as it is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_comment_through_a_dangling_link_fails_and_writes_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink("missing/zeroclaw.toml", &link).unwrap();
+
+        apply_comments(&link, &why())
+            .await
+            .expect_err("a link to nothing has nothing to annotate");
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            Path::new("missing/zeroclaw.toml")
+        );
+        assert_eq!(names_in(dir.path()), vec!["config.toml"]);
+    }
+
+    /// The temporary file goes beside the file the link points at. When that
+    /// directory cannot take one, the annotation fails and leaves the link,
+    /// the file and both directories as they were.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_comment_through_a_link_into_a_read_only_directory_fails_and_writes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let dotfiles = root.path().join("dotfiles");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::write(dotfiles.join("zeroclaw.toml"), PLAIN).unwrap();
+        let link = home.join("config.toml");
+        std::os::unix::fs::symlink("../dotfiles/zeroclaw.toml", &link).unwrap();
+        std::fs::set_permissions(&dotfiles, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // A process that may write anyway (root) cannot show this failure.
+        let probe = dotfiles.join("probe");
+        let writable = std::fs::write(&probe, "").is_ok();
+        let _ = std::fs::remove_file(&probe);
+
+        let result = apply_comments(&link, &why()).await;
+        std::fs::set_permissions(&dotfiles, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if writable {
+            eprintln!("skipped: this process can write into a mode-0555 directory");
+            return;
+        }
+
+        result.expect_err("the target's directory cannot take a temporary file");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "config.toml is still the link"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dotfiles.join("zeroclaw.toml")).unwrap(),
+            PLAIN
+        );
+        assert_eq!(names_in(&home), vec!["config.toml"]);
+        assert_eq!(names_in(&dotfiles), vec!["zeroclaw.toml"]);
+    }
+
+    /// `config.toml.bak` is also the recovery copy the gateway migrator and an
+    /// earlier save leave behind. An annotation leaves it exactly as it is,
+    /// even when a directory holds that name and no copy could replace it.
+    #[tokio::test]
+    async fn a_comment_leaves_an_existing_recovery_copy_as_it_is() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let bak = dir.path().join("config.toml.bak");
+        std::fs::write(&path, PLAIN).unwrap();
+        std::fs::write(&bak, RECOVERY_COPY).unwrap();
+
+        apply_comments(&path, &why()).await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), ANNOTATED);
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), RECOVERY_COPY);
+        assert_eq!(names_in(dir.path()), vec!["config.toml", "config.toml.bak"]);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, PLAIN).unwrap();
+        std::fs::create_dir(dir.path().join("config.toml.bak")).unwrap();
+
+        apply_comments(&path, &why()).await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), ANNOTATED);
+        assert!(dir.path().join("config.toml.bak").is_dir());
+        assert_eq!(names_in(dir.path()), vec!["config.toml", "config.toml.bak"]);
+    }
+
+    /// An annotation that changes no byte (its key is not in the file) writes
+    /// nothing: the file is not replaced, and nothing beside it is created,
+    /// replaced or removed. A linked config stays linked.
+    #[tokio::test]
+    async fn a_comment_that_changes_nothing_writes_nothing() {
+        let missing = annotation("gateway.no_such", "unused");
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let bak = dir.path().join("config.toml.bak");
+        std::fs::write(&path, PLAIN).unwrap();
+        std::fs::write(&bak, RECOVERY_COPY).unwrap();
+        #[cfg(unix)]
+        let before = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap());
+
+        apply_comments(&path, &missing).await.unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), PLAIN);
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), RECOVERY_COPY);
+        assert_eq!(names_in(dir.path()), vec!["config.toml", "config.toml.bak"]);
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&path).unwrap()),
+            before,
+            "config.toml was replaced although no byte changed"
+        );
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::fs::write(dir.path().join("zeroclaw.toml"), PLAIN).unwrap();
+            let link = dir.path().join("config.toml");
+            std::os::unix::fs::symlink("zeroclaw.toml", &link).unwrap();
+            std::fs::write(dir.path().join("config.toml.bak"), RECOVERY_COPY).unwrap();
+
+            apply_comments(&link, &missing).await.unwrap();
+
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("zeroclaw.toml")).unwrap(),
+                PLAIN
+            );
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("config.toml.bak")).unwrap(),
+                RECOVERY_COPY
+            );
+            assert_eq!(
+                names_in(dir.path()),
+                vec!["config.toml", "config.toml.bak", "zeroclaw.toml"]
+            );
+        }
+    }
+
+    /// A write that fails after its temporary file is complete and before the
+    /// rename removes that file: it is a whole copy of the config, secrets
+    /// included, and every failed attempt used to leave one more. The failure
+    /// is real: config.toml stops being readable between the annotation's
+    /// read and the writer's copy of the file it is about to replace.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_comment_write_that_fails_before_the_rename_leaves_no_copy_behind() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let bak = dir.path().join("config.toml.bak");
+        std::fs::write(&path, PLAIN).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&bak, RECOVERY_COPY).unwrap();
+
+        let mut gate = test_post_read_pause::arm(path.clone());
+        let task = {
+            let path = path.clone();
+            ::zeroclaw_spawn::spawn!(async move { apply_comments(&path, &why()).await })
+        };
+        gate.wait_paused().await;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        let unreadable = std::fs::File::open(&path).is_err();
+        gate.release();
+        let result = task.await.unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if !unreadable {
+            eprintln!("skipped: this process can read a mode-0200 file");
+            return;
+        }
+
+        result.expect_err("the file to replace could not be copied");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), PLAIN);
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), RECOVERY_COPY);
+        assert_eq!(
+            names_in(dir.path()),
+            vec!["config.toml", "config.toml.bak"],
+            "no copy of the config is left behind"
+        );
     }
 
     fn current_config(body: &str) -> String {
