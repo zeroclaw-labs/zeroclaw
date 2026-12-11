@@ -1,13 +1,52 @@
+use anyhow::Context;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::RwLock;
+use tokio::time::{self, Instant as TokioInstant};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
-use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
+use zeroclaw_api::channel::{Channel, ChannelMessage, ListenerHealth, SendMessage};
+use zeroclaw_config::schema::ProxiedWsStream;
 
 const DINGTALK_BOT_CALLBACK_TOPIC: &str = "/v1.0/im/bot/messages/get";
+
+#[cfg(not(test))]
+const STREAM_PING_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const STREAM_PING_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(not(test))]
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(180);
+#[cfg(test)]
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_millis(200);
+
+enum StreamLiveness {
+    Pending,
+    ReceivingUntil(TokioInstant),
+    Unhealthy,
+}
+
+struct StreamLivenessGuard<'a>(&'a Mutex<StreamLiveness>);
+
+impl Drop for StreamLivenessGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock() = StreamLiveness::Unhealthy;
+    }
+}
+
+async fn send_stream_frame(
+    stream: &mut ProxiedWsStream,
+    frame: Message,
+    stall_deadline: TokioInstant,
+) -> anyhow::Result<()> {
+    time::timeout_at(stall_deadline, stream.send(frame))
+        .await
+        .context("DingTalk WebSocket write timed out")?
+        .context("DingTalk WebSocket write failed")
+}
 
 /// DingTalk channel — connects via Stream Mode WebSocket for real-time messages.
 /// Replies are sent through per-message session webhook URLs.
@@ -18,13 +57,17 @@ pub struct DingTalkChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Per-chat session webhooks for sending replies (chatID -> webhook URL).
     /// DingTalk provides a unique webhook URL with each incoming message.
     session_webhooks: Arc<RwLock<HashMap<String, String>>>,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
+    /// Tracks receive deadlines and exits of this handle's supervised listener.
+    stream_liveness: Mutex<StreamLiveness>,
+    #[cfg(test)]
+    gateway_url: Option<String>,
 }
 
 /// Response from DingTalk gateway connection registration.
@@ -48,6 +91,9 @@ impl DingTalkChannel {
             peer_resolver,
             session_webhooks: Arc::new(RwLock::new(HashMap::new())),
             proxy_url: None,
+            stream_liveness: Mutex::new(StreamLiveness::Pending),
+            #[cfg(test)]
+            gateway_url: None,
         }
     }
 
@@ -106,6 +152,9 @@ impl DingTalkChannel {
 
     /// Register a connection with DingTalk's gateway to get a WebSocket endpoint.
     async fn register_connection(&self) -> anyhow::Result<GatewayResponse> {
+        let gateway_url = "https://api.dingtalk.com/v1.0/gateway/connections/open";
+        #[cfg(test)]
+        let gateway_url = self.gateway_url.as_deref().unwrap_or(gateway_url);
         let body = serde_json::json!({
             "clientId": self.client_id,
             "clientSecret": self.client_secret,
@@ -119,7 +168,7 @@ impl DingTalkChannel {
 
         let resp = self
             .http_client()
-            .post("https://api.dingtalk.com/v1.0/gateway/connections/open")
+            .post(gateway_url)
             .json(&body)
             .send()
             .await?;
@@ -190,13 +239,17 @@ impl Channel for DingTalkChannel {
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
+        let _liveness_guard = StreamLivenessGuard(&self.stream_liveness);
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
             "registering gateway connection..."
         );
 
-        let gw = self.register_connection().await?;
+        let connect_deadline = TokioInstant::now() + STREAM_STALL_TIMEOUT;
+        let gw = time::timeout_at(connect_deadline, self.register_connection())
+            .await
+            .context("DingTalk gateway registration timed out")??;
         let ws_url = format!("{}?ticket={}", gw.endpoint, gw.ticket);
 
         ::zeroclaw_log::record!(
@@ -204,13 +257,16 @@ impl Channel for DingTalkChannel {
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
             "connecting to stream WebSocket..."
         );
-        let (ws_stream, _) = zeroclaw_config::schema::ws_connect_with_proxy(
+        let connect = zeroclaw_config::schema::ws_connect_with_proxy(
             &ws_url,
             "channel.dingtalk",
             self.proxy_url.as_deref(),
-        )
-        .await?;
-        let (mut write, mut read) = ws_stream.split();
+        );
+        let (mut ws_stream, _) = time::timeout_at(connect_deadline, connect)
+            .await
+            .context("DingTalk WebSocket connection timed out")??;
+        let connected_at = TokioInstant::now();
+        let mut next_ping = connected_at + STREAM_PING_INTERVAL;
 
         ::zeroclaw_log::record!(
             INFO,
@@ -218,9 +274,26 @@ impl Channel for DingTalkChannel {
             "connected and listening for messages..."
         );
 
-        while let Some(msg) = read.next().await {
+        loop {
+            let stall_deadline = match *self.stream_liveness.lock() {
+                StreamLiveness::ReceivingUntil(deadline) => deadline,
+                _ => connected_at + STREAM_STALL_TIMEOUT,
+            };
+            let msg = tokio::select! {
+                biased;
+                () = time::sleep_until(stall_deadline) => {
+                    anyhow::bail!("DingTalk WebSocket stalled waiting for inbound frames");
+                }
+                msg = ws_stream.next() => msg,
+                () = time::sleep_until(next_ping) => {
+                    send_stream_frame(&mut ws_stream, Message::Ping(Default::default()), stall_deadline).await?;
+                    next_ping = TokioInstant::now() + STREAM_PING_INTERVAL;
+                    continue;
+                }
+            };
+
+            let Some(msg) = msg else { break };
             let msg = match msg {
-                Ok(Message::Text(t)) => t,
                 Ok(Message::Close(_)) => break,
                 Err(e) => {
                     ::zeroclaw_log::record!(
@@ -230,12 +303,28 @@ impl Channel for DingTalkChannel {
                             .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                         "WebSocket error"
                     );
-                    break;
+                    return Err(e.into());
+                }
+                Ok(Message::Frame(_)) => continue,
+                Ok(msg) => msg,
+            };
+
+            let received_at = TokioInstant::now();
+            let stall_deadline = received_at + STREAM_STALL_TIMEOUT;
+            next_ping = received_at + STREAM_PING_INTERVAL;
+            *self.stream_liveness.lock() = StreamLiveness::ReceivingUntil(stall_deadline);
+
+            let text = match msg {
+                Message::Text(text) => text,
+                Message::Ping(payload) => {
+                    send_stream_frame(&mut ws_stream, Message::Pong(payload), stall_deadline)
+                        .await?;
+                    continue;
                 }
                 _ => continue,
             };
 
-            let frame: serde_json::Value = match serde_json::from_str(msg.as_ref()) {
+            let frame: serde_json::Value = match serde_json::from_str(text.as_ref()) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
@@ -261,7 +350,8 @@ impl Channel for DingTalkChannel {
                         "data": "",
                     });
 
-                    if let Err(e) = write.send(Message::Text(pong.to_string().into())).await {
+                    let pong = Message::Text(pong.to_string().into());
+                    if let Err(e) = send_stream_frame(&mut ws_stream, pong, stall_deadline).await {
                         ::zeroclaw_log::record!(
                             WARN,
                             ::zeroclaw_log::Event::new(
@@ -272,7 +362,7 @@ impl Channel for DingTalkChannel {
                             .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "failed to send pong"
                         );
-                        break;
+                        return Err(e);
                     }
                 }
                 "EVENT" | "CALLBACK" => {
@@ -329,11 +419,20 @@ impl Channel for DingTalkChannel {
                     // Store session webhook for later replies
                     if let Some(webhook) = data.get("sessionWebhook").and_then(|w| w.as_str()) {
                         let webhook = webhook.to_string();
-                        let mut webhooks = self.session_webhooks.write().await;
+                        let mut webhooks =
+                            time::timeout_at(stall_deadline, self.session_webhooks.write())
+                                .await
+                                .context("DingTalk session webhook update timed out")?;
                         // Use both keys so reply routing works for both group and private flows.
                         webhooks.insert(chat_id.clone(), webhook.clone());
                         webhooks.insert(sender_id.to_string(), webhook);
                     }
+
+                    // Secure dispatch capacity before acknowledging delivery to DingTalk.
+                    let permit = time::timeout_at(stall_deadline, tx.reserve())
+                        .await
+                        .context("DingTalk message dispatch timed out")?
+                        .context("DingTalk message channel closed")?;
 
                     // Acknowledge the event
                     let message_id = frame
@@ -351,7 +450,8 @@ impl Channel for DingTalkChannel {
                         "message": "OK",
                         "data": "",
                     });
-                    let _ = write.send(Message::Text(ack.to_string().into())).await;
+                    let ack = Message::Text(ack.to_string().into());
+                    send_stream_frame(&mut ws_stream, ack, stall_deadline).await?;
 
                     let channel_msg = ChannelMessage {
                         id: Uuid::new_v4().to_string(),
@@ -372,24 +472,23 @@ impl Channel for DingTalkChannel {
                         ..Default::default()
                     };
 
-                    if tx.send(channel_msg).await.is_err() {
-                        ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Note
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                            "message channel closed"
-                        );
-                        break;
-                    }
+                    permit.send(channel_msg);
                 }
                 _ => {}
             }
         }
 
         anyhow::bail!("WebSocket stream ended")
+    }
+
+    fn listener_health(&self) -> Option<ListenerHealth> {
+        Some(match *self.stream_liveness.lock() {
+            StreamLiveness::Pending => ListenerHealth::Pending,
+            StreamLiveness::ReceivingUntil(deadline) if TokioInstant::now() < deadline => {
+                ListenerHealth::Healthy
+            }
+            _ => ListenerHealth::Unhealthy,
+        })
     }
 
     async fn health_check(&self) -> bool {
@@ -409,6 +508,102 @@ impl Channel for DingTalkChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::accept_async;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn mock_stream_gateway() -> (DingTalkChannel, MockServer, TcpListener) {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}/stream", socket.local_addr().unwrap()); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+        let gateway = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "endpoint": endpoint,
+                "ticket": "test-ticket",
+            })))
+            .mount(&gateway)
+            .await;
+
+        let mut channel =
+            DingTalkChannel::new("id".into(), "secret".into(), "test", Arc::new(Vec::new));
+        channel.gateway_url = Some(gateway.uri());
+        (channel, gateway, socket)
+    }
+
+    #[tokio::test]
+    async fn listener_replies_to_server_ping_and_reports_health() {
+        time::timeout(TEST_TIMEOUT, async {
+            let (channel, _gateway, socket) = mock_stream_gateway().await;
+            let (tx, _rx) = mpsc::channel(1);
+            let peer = async {
+                let (stream, _) = socket.accept().await.unwrap();
+                let mut stream = accept_async(stream).await.unwrap();
+                let payload = b"server ping";
+                stream.send(Message::Ping(payload.as_slice().into())).await.unwrap();
+                loop {
+                    match stream.next().await {
+                        Some(Ok(Message::Pong(reply))) => {
+                            assert_eq!(reply.as_ref(), payload);
+                            break;
+                        }
+                        Some(Ok(Message::Ping(_))) => continue,
+                        other => panic!("expected Pong, got {other:?}"),
+                    }
+                }
+                assert_eq!(channel.listener_health(), Some(ListenerHealth::Healthy));
+            };
+            tokio::select! {
+                () = peer => {}
+                result = channel.listen(tx) => panic!("listener exited before replying: {result:?}"),
+            }
+            assert_eq!(channel.listener_health(), Some(ListenerHealth::Unhealthy));
+        })
+        .await
+        .expect("Ping/Pong exchange timed out");
+    }
+
+    #[tokio::test]
+    async fn listener_pings_then_exits_when_the_peer_stays_silent() {
+        time::timeout(TEST_TIMEOUT, async {
+            let (channel, _gateway, socket) = mock_stream_gateway().await;
+            let (tx, _rx) = mpsc::channel(1);
+            let silent_peer = async {
+                let (stream, _) = socket.accept().await.unwrap();
+                let mut stream = accept_async(stream).await.unwrap();
+                let message = stream.next().await;
+                assert!(matches!(message, Some(Ok(Message::Ping(_)))), "{message:?}");
+                assert_eq!(channel.listener_health(), Some(ListenerHealth::Pending));
+                // Keep the socket open without polling it again to avoid flushing its automatic Pong.
+                stream
+            };
+            let (result, _open_socket) = tokio::join!(channel.listen(tx), silent_peer);
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("stalled"), "{error:#}");
+            assert_eq!(channel.listener_health(), Some(ListenerHealth::Unhealthy));
+        })
+        .await
+        .expect("silent listener did not exit");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn listener_health_expires_at_the_receive_deadline() {
+        time::timeout(TEST_TIMEOUT, async {
+            let channel =
+                DingTalkChannel::new("id".into(), "secret".into(), "test", Arc::new(Vec::new));
+            assert_eq!(channel.listener_health(), Some(ListenerHealth::Pending));
+            *channel.stream_liveness.lock() =
+                StreamLiveness::ReceivingUntil(TokioInstant::now() + STREAM_STALL_TIMEOUT);
+            time::advance(STREAM_STALL_TIMEOUT - Duration::from_millis(1)).await;
+            assert_eq!(channel.listener_health(), Some(ListenerHealth::Healthy));
+            time::advance(Duration::from_millis(1)).await;
+            assert_eq!(channel.listener_health(), Some(ListenerHealth::Unhealthy));
+        })
+        .await
+        .expect("listener health transitions timed out");
+    }
 
     #[test]
     fn test_name() {

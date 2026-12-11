@@ -81,7 +81,7 @@ Outbound messages go back through the same channel adapter. Adapters with multi-
 
 - Agent loop: `crates/zeroclaw-runtime/src/agent/turn/` (`run_tool_call_loop`), with entry points in `crates/zeroclaw-runtime/src/agent/loop_.rs` (`process_message`, `run`)
 - Memory-context injection: `crates/zeroclaw-runtime/src/agent/memory_inject.rs` (`resolve_inject_policy`, `render_memory_context`), keyed on `TurnOrigin` from `zeroclaw-api`'s ingress types and invoked by the turn engine
-- Tool-call access checks: `crates/zeroclaw-runtime/src/security/` (`iam_policy.rs` `evaluate_tool_access`)
+- Tool-call access checks: `crates/zeroclaw-security/src/security/` (`iam_policy.rs` `evaluate_tool_access`)
 - Channel orchestration: `crates/zeroclaw-channels/src/orchestrator/`
 - Provider streaming: `crates/zeroclaw-api/src/model_provider.rs` (`StreamEvent` enum, re-exported from `zeroclaw-providers`), `compatible.rs` (SSE parser)
 

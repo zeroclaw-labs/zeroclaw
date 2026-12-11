@@ -42,7 +42,7 @@
           - "src/cli_input.rs"
           - "src/memory/cli.rs"
           - "crates/zeroclaw-commands/**"
-          - "crates/zeroclaw-runtime/src/cli_input.rs"
+          - "crates/zeroclaw-infra/src/cli_input.rs"
 
 "agent":
   - changed-files:
@@ -253,7 +253,7 @@
 "health":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/health/**"
+          - "crates/zeroclaw-infra/src/health.rs"
 
 "heartbeat":
   - changed-files:
@@ -264,7 +264,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/integrations/**"
-          - "crates/zeroclaw-runtime/src/integrations/**"
+          - "crates/zeroclaw-providers/src/integrations/**"
 
 "memory":
   - changed-files:
@@ -288,27 +288,27 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/security/**"
-          - "crates/zeroclaw-runtime/src/security/**"
+          - "crates/zeroclaw-security/src/security/**"
 
 "security:bubblewrap":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/security/bubblewrap.rs"
+          - "crates/zeroclaw-security/src/security/bubblewrap.rs"
 
 "security:docker":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/security/docker.rs"
+          - "crates/zeroclaw-security/src/security/docker.rs"
 
 "security:leak-detector":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/security/leak_detector.rs"
+          - "crates/zeroclaw-security/src/security/leak_detector.rs"
 
 "security:pairing":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/security/pairing.rs"
+          - "crates/zeroclaw-security/src/security/pairing.rs"
           - "crates/zeroclaw-gateway/src/api_pairing.rs"
           - "apps/tauri/src/commands/pairing.rs"
           - "web/src/pages/Pairing.tsx"
@@ -316,19 +316,19 @@
 "security:policy":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/security/policy.rs"
+          - "crates/zeroclaw-security/src/security/policy.rs"
           - "crates/zeroclaw-config/src/policy.rs"
 
 "security:secrets":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/security/secrets.rs"
+          - "crates/zeroclaw-security/src/security/secrets.rs"
           - "crates/zeroclaw-config/src/secrets.rs"
 
 "security:traits":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/security/traits.rs"
+          - "crates/zeroclaw-security/src/security/traits.rs"
 
 "runtime":
   - changed-files:
@@ -338,7 +338,6 @@
 "runtime:wasm":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/platform/wasm.rs"
           - "crates/zeroclaw-plugins/src/wasm_tool.rs"
           - "crates/zeroclaw-plugins/src/wasm_channel.rs"
 
@@ -400,8 +399,6 @@
       - any-glob-to-any-file:
           - "crates/zeroclaw-tools/src/claude_code.rs"
           - "crates/zeroclaw-tools/src/claude_code_runner.rs"
-          - "src/tools/claude_code.rs"
-          - "src/tools/claude_code_runner.rs"
 
 "provider:compatible":
   - changed-files:
@@ -417,11 +414,6 @@
   - changed-files:
       - any-glob-to-any-file:
           - "crates/zeroclaw-providers/src/gemini.rs"
-
-"provider:glm":
-  - changed-files:
-      - any-glob-to-any-file:
-          - "crates/zeroclaw-providers/src/glm.rs"
 
 "provider:kilocli":
   - changed-files:
@@ -463,7 +455,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/service/**"
-          - "crates/zeroclaw-runtime/src/service/**"
+          - "crates/zeroclaw-service/**"
 
 "skills":
   - changed-files:
@@ -480,11 +472,6 @@
 "tool:browser":
   - changed-files:
       - any-glob-to-any-file:
-          - "src/tools/browser.rs"
-          - "src/tools/browser_delegate.rs"
-          - "src/tools/browser_open.rs"
-          - "src/tools/text_browser.rs"
-          - "src/tools/screenshot.rs"
           - "crates/zeroclaw-tools/src/browser.rs"
           - "crates/zeroclaw-tools/src/browser_delegate.rs"
           - "crates/zeroclaw-tools/src/browser_open.rs"
@@ -494,7 +481,6 @@
 "tool:composio":
   - changed-files:
       - any-glob-to-any-file:
-          - "src/tools/composio.rs"
           - "crates/zeroclaw-tools/src/composio.rs"
 
 "tool:cron":
@@ -516,10 +502,6 @@
 "tool:file":
   - changed-files:
       - any-glob-to-any-file:
-          - "src/tools/file_edit.rs"
-          - "src/tools/file_write.rs"
-          - "src/tools/glob_search.rs"
-          - "src/tools/content_search.rs"
           - "crates/zeroclaw-tools/src/file_edit.rs"
           - "crates/zeroclaw-runtime/src/tools/file_read.rs"
           - "crates/zeroclaw-tools/src/file_write.rs"
@@ -529,23 +511,16 @@
 "tool:google-workspace":
   - changed-files:
       - any-glob-to-any-file:
-          - "src/tools/google_workspace.rs"
           - "crates/zeroclaw-tools/src/google_workspace.rs"
 
 "tool:pushover":
   - changed-files:
       - any-glob-to-any-file:
-          - "src/tools/pushover.rs"
           - "crates/zeroclaw-tools/src/pushover.rs"
 
 "tool:mcp":
   - changed-files:
       - any-glob-to-any-file:
-          - "src/tools/mcp_client.rs"
-          - "src/tools/mcp_deferred.rs"
-          - "src/tools/mcp_protocol.rs"
-          - "src/tools/mcp_tool.rs"
-          - "src/tools/mcp_transport.rs"
           - "crates/zeroclaw-tools/src/mcp_client.rs"
           - "crates/zeroclaw-tools/src/mcp_deferred.rs"
           - "crates/zeroclaw-tools/src/mcp_protocol.rs"
@@ -555,9 +530,6 @@
 "tool:memory":
   - changed-files:
       - any-glob-to-any-file:
-          - "src/tools/memory_forget.rs"
-          - "src/tools/memory_recall.rs"
-          - "src/tools/memory_store.rs"
           - "crates/zeroclaw-tools/src/memory_forget.rs"
           - "crates/zeroclaw-tools/src/memory_recall.rs"
           - "crates/zeroclaw-tools/src/memory_store.rs"
@@ -570,7 +542,6 @@
 "tool:shell":
   - changed-files:
       - any-glob-to-any-file:
-          - "src/tools/cli_discovery.rs"
           - "crates/zeroclaw-runtime/src/tools/shell.rs"
           - "crates/zeroclaw-gateway/src/node_tool.rs"
           - "crates/zeroclaw-tools/src/cli_discovery.rs"
@@ -587,12 +558,9 @@
 "tool:web":
   - changed-files:
       - any-glob-to-any-file:
-          - "src/tools/web_fetch.rs"
-          - "src/tools/web_search_tool.rs"
-          - "src/tools/web_search_provider_routing.rs"
-          - "src/tools/http_request.rs"
           - "crates/zeroclaw-tools/src/web_fetch.rs"
           - "crates/zeroclaw-tools/src/web_search_tool.rs"
+          - "crates/zeroclaw-tools/src/web_search_tool/**"
           - "crates/zeroclaw-tools/src/web_search_provider_routing.rs"
           - "crates/zeroclaw-tools/src/http_request.rs"
 
@@ -600,13 +568,12 @@
   - changed-files:
       - any-glob-to-any-file:
           - "crates/zeroclaw-runtime/src/tools/security_ops.rs"
-          - "crates/zeroclaw-runtime/src/tools/verifiable_intent.rs"
+          - "crates/zeroclaw-tools/src/verifiable_intent_tool.rs"
+          - "crates/zeroclaw-tools/src/verifiable_intent/**"
 
 "tool:cloud":
   - changed-files:
       - any-glob-to-any-file:
-          - "src/tools/cloud_ops.rs"
-          - "src/tools/cloud_patterns.rs"
           - "crates/zeroclaw-tools/src/cloud_ops.rs"
           - "crates/zeroclaw-tools/src/cloud_patterns.rs"
 
@@ -614,30 +581,30 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/tunnel/**"
-          - "crates/zeroclaw-runtime/src/tunnel/**"
+          - "crates/zeroclaw-tunnel/**"
 
 "observability":
   - changed-files:
       - any-glob-to-any-file:
           - "src/observability/**"
-          - "crates/zeroclaw-runtime/src/observability/**"
+          - "crates/zeroclaw-observability/src/observability/**"
 
 "observability:log":
   - changed-files:
       - any-glob-to-any-file:
           - "crates/zeroclaw-log/src/**"
-          - "crates/zeroclaw-runtime/src/observability/log.rs"
+          - "crates/zeroclaw-observability/src/observability/log.rs"
 
 "observability:otel":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/observability/otel.rs"
+          - "crates/zeroclaw-observability/src/observability/otel.rs"
           - "tests/component/otel_dependency_feature_regression.rs"
 
 "observability:prometheus":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/observability/prometheus.rs"
+          - "crates/zeroclaw-observability/src/observability/prometheus.rs"
 
 "tests":
   - changed-files:

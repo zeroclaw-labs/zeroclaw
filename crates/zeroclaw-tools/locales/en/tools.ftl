@@ -1,4 +1,4 @@
-# GENERATED from crates/zeroclaw-runtime/locales/en/tools.ftl by
+# GENERATED from crates/zeroclaw-i18n/locales/en/tools.ftl by
 # `cargo generate installers` - do not edit by hand. Edit the runtime catalogue
 # instead, then regenerate. CI fails on drift via `cargo generate installers --check`.
 
@@ -11,6 +11,8 @@
 
 # Keep the DISMISSED status marker literal when translating the surrounding text.
 tool-ask-user-result-dismissed = DISMISSED: the question was closed without a choice.
+# Keep the DISMISSED status marker literal when translating the surrounding text.
+tool-escalate-result-dismissed = DISMISSED: the escalation was closed without a reply.
 
 tool-backup = Create, list, verify, and restore shared data directory backups
 
@@ -67,7 +69,7 @@ tool-cron-update = Patch an existing cron job (schedule, command, prompt, enable
 
 tool-data-management = Shared data directory retention preview and storage statistics
 
-tool-delegate = Delegate a subtask to a specialized agent. Use when: a task benefits from a different model (e.g. fast summarization, deep reasoning, code generation). The sub-agent runs a single prompt by default; with agentic=true it can iterate with a filtered tool-call loop.
+tool-delegate = Delegate a subtask to a specialized agent. Use when: a task benefits from a different model (e.g. fast summarization, deep reasoning, code generation). The sub-agent runs a single prompt by default; a target whose runtime profile is agentic can iterate with a filtered tool-call loop.
 
 tool-file-edit = Edit a file by replacing an exact string match with new content
 
@@ -250,12 +252,15 @@ tool-web-fetch = Fetch a web page and return its content as clean plain text. HT
 
 tool-web-search-tool = Search the web for information. Returns relevant search results with titles, URLs, and descriptions. Use this to find current information, news, or research topics.
 tool-web-search-tool-error-duckduckgo-blocked = DuckDuckGo is rate-limiting this machine. Do not retry or rephrase the search; wait a few minutes, fetch known URLs directly with web_fetch, or configure SearXNG, Brave, or Tavily as the web_search provider.
+tool-web-search-tool-error-rate-limited = The search provider is rate-limiting these searches. Do not retry or rephrase the search in this turn; answer from the results you already have, or fetch known URLs directly with web_fetch.
 tool-web-search-tool-error-searxng-not-configured = SearXNG instance URL not configured. Set [web_search] searxng_instance_url in config.toml, or override it with the ZEROCLAW_web_search__searxng_instance_url environment variable.
 tool-web-search-tool-note-truncated-results = (further results omitted)
 tool-web-search-tool-error-anysearch-config-parse = Failed to parse config file { $path } for AnySearch API key ({ $error_code }{ $location })
 tool-web-search-tool-error-anysearch-config-parse-line = , line { $line }
 tool-web-search-tool-error-anysearch-config-read = Failed to read config file { $path } for AnySearch API key: { $error }
 tool-web-search-tool-error-anysearch-response-too-large = AnySearch response exceeds the { $limit } byte size limit
+tool-web-search-tool-error-parallel-invalid-response = Parallel returned invalid web search results.
+tool-web-search-tool-error-parallel-timeout = Parallel web search timed out (search_status=unavailable, transport=timeout).
 tool-web-search-tool-error-anysearch-invalid-response = Invalid AnySearch API response
 tool-web-search-tool-error-anysearch-api = AnySearch returned error (code { $code }): { $message }
 tool-web-search-tool-anysearch-no-title = No title
@@ -269,6 +274,15 @@ tool-web-search-tool-error-firecrawl-invalid-response = Invalid Firecrawl API re
 tool-web-search-tool-error-firecrawl-api = Firecrawl search returned an error: { $message }
 tool-web-search-tool-firecrawl-no-title = No title
 tool-web-search-tool-firecrawl-no-error-details = (no message)
+tool-web-search-tool-error-autom-api-key-not-configured = Autom API key not configured. Set [web_search] autom_api_key in config.toml (or ZEROCLAW_web_search__autom_api_key). Obtain one at https://autom.dev
+tool-web-search-tool-error-autom-api-key-decrypted-empty = Autom API key not configured (decrypted value is empty)
+tool-web-search-tool-error-autom-config-read = Failed to read config file { $path } for Autom API key: { $error }
+tool-web-search-tool-error-autom-config-parse = Failed to parse config file { $path } for Autom API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-autom-config-parse-line = , line={ $line }
+tool-web-search-tool-error-autom-unknown-engine = Unknown Autom engine '{ $engine }' in [web_search] autom_engine. Use one of: { $engines }
+tool-web-search-tool-error-autom-invalid-response = Invalid Autom API response
+tool-web-search-tool-error-autom-api = Autom returned an error: { $message }
+tool-web-search-tool-autom-no-title = No title
 
 tool-workspace = Manage multi-client workspaces. Subcommands: list, switch, create, info, export. Each workspace provides isolated memory, audit, secrets, and tool restrictions.
 

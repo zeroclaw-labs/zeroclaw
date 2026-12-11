@@ -29,11 +29,11 @@ Composite job with multiple matrix legs:
 - **test-cli-only**: the CLI-only build, which is the standard distribution without the dashboard and web gateway (`cargo generate features --selection cli-only`, resolved from `cli_excluded_features` in the root `Cargo.toml`). Runs clippy with `-D warnings` and the root crate's library, binary, component, integration, system and architecture tests on that feature set, then `scripts/ci/cli_only_ratchet.sh` against a dev build. The ratchet fails when the build links `zeroclaw-gateway` or `include_dir`, when `axum` is reached through anything but the channel listeners kept in the core, or when the binary contains `zeroclaw_gateway` symbols
 - **memory-postgres-test**: `cargo nextest run --locked -p zeroclaw-memory --features memory-postgres`, followed by the crate's serial ignored acceptance tests against an ephemeral PostgreSQL 17 service
 - **parallel-runtime-test**: repeated same-process runtime/channel tests from `scripts/ci/parallel_runtime_test_gate.sh`, run in parallel with the main test job for relevant PR paths and unconditionally on `master` pushes and merge queue runs
-- **security**: `cargo deny check`
+- **security**: `cargo deny check bans licenses sources` on every run, then `scripts/ci/advisory_diff_gate.py`, which fails only on advisories and yanked releases the change introduces. When `Cargo.lock`, a `Cargo.toml`, `deny.toml`, `.cargo/audit.toml` or `.cargo/config.toml` differs from the first parent, it runs `cargo deny check advisories` and `cargo audit` on both trees and compares them; otherwise it skips both scans. Findings that already stand on the base are printed as warnings and left to the Daily Advisory Scan
 - **nix-eval**: evaluates the NixOS module assertions (`nixos-module-eval` flake check)
 - **docs-style**: markdown lint, em-dash prose check, and changed-line link gate via `scripts/ci/docs_quality_gate.sh` and `scripts/ci/docs_links_gate.sh`
 
-Linux jobs in the required gate run on Blacksmith except for the kernel-dependent Landlock check: the compile-heavy fleet on `blacksmith-8vcpu-ubuntu-2404`, and the housekeeping set (`fmt`, the change detectors, repository guards, docs and policy gates, the Nix checks, the container smoke, `security`, `web-permission-tests`, and the `gate` aggregator itself) on `blacksmith-4vcpu-ubuntu-2404`. The one deliberate Linux exception is `test-landlock`, which stays on GitHub-hosted `ubuntu-latest` because the Landlock LSM check depends on the hosted kernel. Windows task-owner recovery uses `blacksmith-8vcpu-windows-2025`; macOS and the other Windows jobs keep their GitHub-hosted platform runners. This split exists because GitHub's hosted-runner assignment stalled org-wide on 2026-09-14 while Blacksmith kept serving: with the housekeeping jobs moved, a hosted outage costs only the platform-specific checks instead of the whole required gate. All jobs name their runner labels and cache-provider inputs directly; `tests/architecture/ci_runner_labels.rs` checks the Linux inventories (compile fleet, housekeeping fleet, and the hosted-Linux allowlist) plus the recovery-only Windows runner and cache-writer contract. Work jobs do not wait on `fmt`; the deliberate trade-off is extra runner work on PRs that fail formatting. `CI Required Gate` still needs `fmt` directly and aggregates required results, so formatting errors still block merge. The separately label-gated advisory Windows workflow remains outside that gate. Its Linux selector also runs on the Blacksmith 4vcpu class. Branch protection pins the composite gate job. The `master` push run keeps the same quality signal while seeding trusted Rust caches for later PR runs.
+Linux jobs in the required gate run on Blacksmith except for the kernel-dependent Landlock check: the compile-heavy fleet on `blacksmith-8vcpu-ubuntu-2404`, and the housekeeping set (`fmt`, the change detectors, repository guards, docs and policy gates, the Nix checks, the container smoke, `security`, `web-permission-tests`, and the `gate` aggregator itself) on `blacksmith-4vcpu-ubuntu-2404`. The one deliberate Linux exception is `test-landlock`, which stays on GitHub-hosted `ubuntu-24.04` because the Landlock LSM check depends on the hosted kernel. Ubuntu 26.04 runner image `20261207.23.1` refreshed apt successfully but could not locate `mold`, so the image is pinned while the package setup is repaired. Revisit the pin before the 24.04 image retires: validate linker installation and actual Landlock test execution on the replacement image, then update the workflow and its exact architecture assertion together. Do not skip the suite or weaken its failure behavior to unpin it. Windows task-owner recovery uses `blacksmith-8vcpu-windows-2025`; macOS and the other Windows jobs keep their GitHub-hosted platform runners. This split exists because GitHub's hosted-runner assignment stalled org-wide on 2026-09-14 while Blacksmith kept serving: with the housekeeping jobs moved, a hosted outage costs only the platform-specific checks instead of the whole required gate. All jobs name their runner labels and cache-provider inputs directly; `tests/architecture/ci_runner_labels.rs` checks the Linux inventories (compile fleet, housekeeping fleet, and the hosted-Linux allowlist) plus the recovery-only Windows runner and cache-writer contract. Work jobs do not wait on `fmt`; the deliberate trade-off is extra runner work on PRs that fail formatting. `CI Required Gate` still needs `fmt` directly and aggregates required results, so formatting errors still block merge. The separately label-gated advisory Windows workflow remains outside that gate. Its Linux selector also runs on the Blacksmith 4vcpu class. Branch protection pins the composite gate job. The `master` push run keeps the same quality signal while seeding trusted Rust caches for later PR runs.
 
 Pull requests and merge-queue entries that change `[workspace.package] version` to a stable `X.Y.Z` also run `crates-preflight`, which calls `pub-crates.yml` with `stage: preflight`, no secret, and the compile fleet's runner label. `crates-preflight-changes` decides this with `scripts/ci/crates_preflight_trigger.sh`; every other change skips both, and a skipped job does not fail the gate. Because the job is a reusable-workflow call with no `runs-on`, `tests/architecture/ci_runner_labels.rs` inventories it separately and requires it to pass the fleet label.
 
@@ -65,6 +65,18 @@ Recovery calls the pinned `Swatinem/rust-cache` action directly with `shared-key
 
 Runs Semgrep on pull requests to `master` and pushes to `master`, then uploads SARIF. The job configures Docker to check Google's public `mirror.gcr.io` cache first, preserving existing daemon settings and other mirrors. The Semgrep image keeps its canonical Docker Hub name and pinned digest; Docker falls back to Docker Hub on a cache miss. No registry credentials or Google account are required, including for fork PRs. A cache miss can still encounter Docker Hub's pull limits.
 
+### Mutation Report (`ci-mutants.yml`)
+
+Add the `ci:mutants` label to a pull request targeting `master` to opt in. Adding the label starts the workflow for the current revision, and pushes run it again while the label remains, the same way `ci:windows` works. The label is a compute-cost switch, not a security approval.
+
+`scripts/ci/mutants_report.py` asks [cargo-mutants](https://mutants.rs/) for the mutants inside the pull request's own diff, applies them one at a time, and reruns the tests of the crate each one is in. The job summary lists every mutant that all tests still pass with: an edit to the changed code that no test pins down.
+
+It is a report. It uses the read-only `pull_request` event, does not feed `CI Required Gate`, and passes whatever the tests catch; it fails only when cargo-mutants itself cannot run. A change with more than 40 mutants is sampled with one shard, and the run stops after 40 minutes; the summary says how many mutants were tried. `mutants.out` is uploaded as an artifact for 14 days.
+
+Configuration lives in `.cargo/mutants.toml`, which local runs share. To reproduce a report, install `cargo-mutants` and `cargo-nextest`, then run `python3 scripts/ci/mutants_report.py --base <base commit>` from the repository root.
+
+Known limit: a mutant in code behind a feature that the crate's default test build leaves out is never compiled, so it is listed as not caught.
+
 ### Label-gated Advisory Windows Tests (`windows-tests.yml`)
 
 Use `ci:windows` when executing tests on Windows can close a material gap left by compilation. Typical cases include process or service lifecycle changes, PowerShell execution, filesystem and path handling, encoding, native dependencies, and changes to Windows CI selection or execution. It is not a default label for every Rust PR, a docs-only change, or an unrelated Linux test failure.
@@ -85,13 +97,9 @@ For `scoped`, the Windows job passes explicit `-p` arguments to `cargo nextest`;
 
 ### Scheduled Platform Tests (`platform-tests.yml`)
 
-Runs `cargo nextest run --locked --workspace --exclude zeroclaw-desktop --no-fail-fast` on `macos-15` and `windows-latest` after a cheap Linux formatting check. This nightly full-workspace run is the backstop for label-selected Windows coverage and inventories failures with `--no-fail-fast`. The matrix runs for:
+Runs `cargo nextest run --locked --workspace --exclude zeroclaw-desktop --no-fail-fast` on `macos-15` and `windows-latest` after a cheap Linux formatting check. This full-workspace run is the backstop for label-selected Windows coverage. The matrix runs nightly at 03:17 UTC, on manual dispatch, and for pull requests that match the [workflow's path filters](https://github.com/zeroclaw-labs/zeroclaw/blob/master/.github/workflows/platform-tests.yml).
 
-- pull requests that change `platform-tests.yml` itself;
-- manual dispatches; and
-- the nightly 03:17 UTC schedule.
-
-The jobs use `continue-on-error` and do not feed `CI Required Gate`. They are portability evidence, not merge requirements. Ordinary code PRs do not launch this full matrix automatically; maintainers can manually dispatch it against a branch when full platform proof is useful. The workflow does not run for ordinary `push` or `merge_group` events. Nightly and manually dispatched runs on `master` can write trusted caches; pull-request runs cannot. `--no-fail-fast` keeps every platform failure visible in a single run.
+A macOS test failure makes the workflow fail. The Windows leg uses `continue-on-error` because of a [cron workspace path mismatch](https://github.com/zeroclaw-labs/zeroclaw/issues/10561). Inspect its `Run tests` step to confirm the result. This workflow supplies portability evidence outside `CI Required Gate`. For pull requests outside the path filter, maintainers can dispatch the workflow against the branch when full platform proof is useful. Cache writes are reserved for runs on `master`.
 
 ### Desktop App Check (`desktop-check.yml`)
 
@@ -99,7 +107,7 @@ Runs `cargo clippy -p zeroclaw-desktop --all-targets -- -D warnings` and then `c
 
 ### Daily Advisory Scan (`daily-audit.yml`)
 
-Runs `cargo deny check advisories` and `cargo audit` daily at 09:00 UTC against `master`, with the same pinned cargo-deny and cargo-audit builds as the `Security` job in `ci.yml`. It only reports: on findings the run fails and opens one `security` issue for each distinct set of advisory IDs. A run that finds the same set as an open issue links that issue instead of opening another, and a new advisory gets its own issue even while an older one, such as a tracking issue for an accepted advisory, is still open.
+Runs `cargo deny check advisories` and `cargo audit` daily at 09:00 UTC against `master`, with the same pinned cargo-deny and cargo-audit builds as the `Security` job in `ci.yml`. It is the only check that fails on an advisory already present on `master`, because the `Security` job judges each change against its base. It only reports: on findings the run fails and opens one `security` issue for each distinct set of advisory IDs. A run that finds the same set as an open issue links that issue instead of opening another, and a new advisory gets its own issue even while an older one, such as a tracking issue for an accepted advisory, is still open.
 
 ### Daily npm Audit (`daily-npm-audit.yml`)
 
@@ -136,11 +144,20 @@ The `checkver` and `autoupdate` blocks are already load-bearing for the planned 
 
 ### PR Path Labeler (`pr-path-labeler.yml`)
 
-Auto-applies path and scope labels based on changed files. It runs on PR open, reopen, and every pushed update to the PR branch. Because `sync-labels: true` is enabled, labels defined in `.github/labeler.yml` are recalculated from the current PR file set.
+Auto-applies path and scope labels based on changed files. It runs on PR open, reopen, and every pushed update to the PR branch, for PRs that target `master`. Because `sync-labels: true` is enabled, labels defined in `.github/labeler.yml` are recalculated from the current PR file set.
 
 This workflow does not apply `risk:*`, `size:*`, `type:*`, contributor-tier, status, resolution, stale, or pickup labels. If a PR is missing a path/scope label, check whether the paths in `.github/labeler.yml` cover the changes.
 
 Dependabot has separate label configuration in `.github/dependabot.yml` for its own PRs. Cargo update PRs start with `dependencies`; GitHub Actions and Docker update PRs start with `ci` and `dependencies`.
+
+### Actions policies for the PR labelers
+
+GitHub blocks `pull_request_target` on public repositories unless an Actions policy allows it. Two repository Actions policies (Settings → Actions → Policies) allow it for the three PR labelers only, by exact workflow path:
+
+- "Allow pull_request_target: PR path and size labelers" targets `.github/workflows/pr-path-labeler.yml` and `.github/workflows/pr-size-labeler.yml` and allows `pull_request_target`.
+- "Allow pull_request_target: PR risk report" targets `.github/workflows/pr-risk-labeler.yml` and allows `pull_request_target` and `workflow_dispatch`.
+
+Every other workflow stays under GitHub's default block. A new workflow that needs `pull_request_target` must be added to a policy deliberately, after review. If a labeler run ends in `startup_failure` with "GitHub restricts `pull_request_target`", check that its path is still listed in these policies.
 
 ### PR Size Labeler (`pr-size-labeler.yml`)
 
@@ -150,7 +167,7 @@ This workflow runs in `pull_request_target` so it can write labels on fork PRs, 
 
 ### PR Risk Report (`pr-risk-labeler.yml`)
 
-Runs on PR updates and risk/security label changes through `pull_request_target`, plus manual dispatch for one PR. It fetches the classifier and JSON-compatible policy from the trusted workflow revision, reads PR metadata, changed files, labels, and API source text only when the #9530 test-only proof needs it, and writes a human-readable step summary plus JSON evidence. It never checks out, builds, imports, sources, or executes pull-request code.
+Runs on PR updates and risk/security label changes through `pull_request_target`, plus manual dispatch for one PR. It resolves the trusted revision to one commit and fetches the classifier and JSON-compatible policy from that commit, reads PR metadata, changed files, labels, and API source text only when the #9530 test-only proof needs it, and writes a human-readable step summary plus JSON evidence. It never checks out, builds, imports, sources, or executes pull-request code.
 
 Phase 2 is report-only: the workflow has `contents: read` and `pull-requests: read` permissions, does not add, remove, or replace labels, does not create commit statuses, does not enforce approval counts, and does not require a repository ruleset. `risk:manual` is reported as a hard freeze for future mutation, while `domain:security` is reported independently from the proposed `risk:*` result.
 
@@ -285,7 +302,7 @@ Required Linux Clippy, advisory cross-platform Clippy, and targeted Windows Clip
 
 ### Release Stable (`release-stable-manual.yml`)
 
-Manual trigger for the full release pipeline. Builds all targets, creates the GitHub Release, pushes the prebuilt `latest`, versioned, and `debian` Docker images to GHCR, calls the generated Docker variant matrix at the release tag, triggers the website redeploy, and invokes the distribution sub-workflows (Scoop, AUR, Discord, tweet). Homebrew Core detects new releases through its own autobump service. Two environment gates require maintainer approval mid-run: `github-releases` (the `publish` job) and `docker`.
+Manual trigger for the full release pipeline. Builds all targets, creates the GitHub Release, pushes the prebuilt `latest`, versioned, and `debian` Docker images to GHCR, calls the generated Docker variant matrix at the release tag, triggers the website redeploy, and invokes the distribution sub-workflows (Scoop, AUR, Discord, tweet). Homebrew Core detects new releases through its own autobump service. Three environment gates require maintainer approval mid-run: `github-releases` (the `publish` job), `docker` (the `docker` job), and `crates-io` (the crates.io upload in `pub-crates.yml`).
 
 Downloadable assets use GitHub-hosted Build Level 2 attestations. Offline
 bundles and trusted-root material ship inside one verification archive, and

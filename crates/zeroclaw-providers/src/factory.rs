@@ -329,7 +329,9 @@ pub fn apply_compat_options(
     // The configured `[multimodal]` policy. Without this the provider boundary
     // would re-normalize already-prepared messages under defaults and could
     // trim images the runtime had accepted under the operator's settings.
-    b = b.multimodal(opts.multimodal.clone());
+    b = b
+        .multimodal(opts.multimodal.clone())
+        .nat64_prefixes(opts.nat64_prefixes.clone());
     if opts.cache_passthrough {
         b = b.with_cache_passthrough();
     }
@@ -563,30 +565,32 @@ use zeroclaw_config::schema::{
     AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
     AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtomicChatModelProviderConfig,
     AuthMode, AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
-    BasetenModelProviderConfig, BedrockModelProviderConfig, CerebrasModelProviderConfig,
-    CheaperInferenceModelProviderConfig, CloudflareModelProviderConfig, CohereModelProviderConfig,
-    CopilotModelProviderConfig, CrusoeModelProviderConfig, CustomModelProviderConfig,
-    DeepinfraModelProviderConfig, DeepmystModelProviderConfig, DeepseekModelProviderConfig,
-    DoubaoModelProviderConfig, FeatherlessModelProviderConfig, FireworksModelProviderConfig,
-    FriendliModelProviderConfig, GeminiCliModelProviderConfig, GeminiModelProviderConfig,
-    GithubModelsModelProviderConfig, GlmModelProviderConfig, GrokCliModelProviderConfig,
-    GroqModelProviderConfig, HAILO_OLLAMA_DEFAULT_URI, HailoOllamaEndpoint,
-    HailoOllamaModelProviderConfig, HuggingfaceModelProviderConfig, HunyuanModelProviderConfig,
-    HyperbolicModelProviderConfig, InceptionModelProviderConfig, KiloCliModelProviderConfig,
-    KiloModelProviderConfig, LambdaAiModelProviderConfig, LeptonModelProviderConfig,
-    LitellmModelProviderConfig, LlamacppModelProviderConfig, LmstudioModelProviderConfig,
+    BasetenModelProviderConfig, BedrockModelProviderConfig, Bf16ModelProviderConfig,
+    CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
+    CloudflareModelProviderConfig, CohereModelProviderConfig, CopilotModelProviderConfig,
+    CrusoeModelProviderConfig, CustomModelProviderConfig, DeepinfraModelProviderConfig,
+    DeepmystModelProviderConfig, DeepseekModelProviderConfig, DoubaoModelProviderConfig,
+    FeatherlessModelProviderConfig, FireworksModelProviderConfig, FriendliModelProviderConfig,
+    GeminiCliModelProviderConfig, GeminiModelProviderConfig, GithubModelsModelProviderConfig,
+    GlmModelProviderConfig, GrokCliModelProviderConfig, GroqModelProviderConfig,
+    HAILO_OLLAMA_DEFAULT_URI, HailoOllamaEndpoint, HailoOllamaModelProviderConfig,
+    HuggingfaceModelProviderConfig, HunyuanModelProviderConfig, HyperbolicModelProviderConfig,
+    InceptionModelProviderConfig, KiloCliModelProviderConfig, KiloModelProviderConfig,
+    LambdaAiModelProviderConfig, LeptonModelProviderConfig, LitellmModelProviderConfig,
+    LlamacppModelProviderConfig, LmstudioModelProviderConfig, LowRefusalModelProviderConfig,
     ManifestModelProviderConfig, MinimaxModelProviderConfig, MistralModelProviderConfig,
     MoonshotEndpoint, MoonshotModelProviderConfig, MorphModelProviderConfig,
     NearaiModelProviderConfig, NebiusModelProviderConfig, NovitaModelProviderConfig,
-    NscaleModelProviderConfig, NvidiaModelProviderConfig, OllamaModelProviderConfig,
-    OpenAIModelProviderConfig, OpenRouterModelProviderConfig, OpencodeModelProviderConfig,
-    OsaurusModelProviderConfig, OvhModelProviderConfig, PerplexityModelProviderConfig,
-    QianfanModelProviderConfig, QwenModelProviderConfig, RekaModelProviderConfig,
-    SambanovaModelProviderConfig, SglangModelProviderConfig, SiliconflowModelProviderConfig,
-    StepfunModelProviderConfig, SyntheticModelProviderConfig, TelnyxModelProviderConfig,
-    TogetherModelProviderConfig, UpstageModelProviderConfig, VeniceModelProviderConfig,
-    VercelModelProviderConfig, VllmModelProviderConfig, XaiModelProviderConfig,
-    YiModelProviderConfig, ZaiModelProviderConfig, ZerorouterModelProviderConfig,
+    NscaleModelProviderConfig, NvidiaModelProviderConfig, ObscurifyModelProviderConfig,
+    OllamaModelProviderConfig, OpenAIModelProviderConfig, OpenRouterModelProviderConfig,
+    OpencodeModelProviderConfig, OsaurusModelProviderConfig, OvhModelProviderConfig,
+    PerplexityModelProviderConfig, QianfanModelProviderConfig, QwenModelProviderConfig,
+    RekaModelProviderConfig, SambanovaModelProviderConfig, SglangModelProviderConfig,
+    SiliconflowModelProviderConfig, StepfunModelProviderConfig, SyntheticModelProviderConfig,
+    TelnyxModelProviderConfig, TogetherModelProviderConfig, UpstageModelProviderConfig,
+    VeniceModelProviderConfig, VercelModelProviderConfig, VllmModelProviderConfig,
+    XaiModelProviderConfig, YiModelProviderConfig, ZaiModelProviderConfig,
+    ZerorouterModelProviderConfig,
 };
 
 #[must_use]
@@ -667,6 +671,25 @@ impl CompatFamilySpec for CheaperInferenceModelProviderConfig {
     const DEFAULT_URL: &'static str =
         zeroclaw_config::schema::CheaperInferenceEndpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
+}
+impl CompatFamilySpec for Bf16ModelProviderConfig {
+    const DISPLAY: &'static str = "bf16.ai";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::Bf16Endpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for LowRefusalModelProviderConfig {
+    const DISPLAY: &'static str = "LowRefusal";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::LOWREFUSAL_DEFAULT_URL;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for ObscurifyModelProviderConfig {
+    const DISPLAY: &'static str = "Obscurify.ai";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::ObscurifyEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    // `GET /v1/models` is served without a key.
+    const PUBLIC_MODEL_LISTING: bool = true;
 }
 impl CompatFamilySpec for ZerorouterModelProviderConfig {
     const DISPLAY: &'static str = "ZeroRouter";
@@ -753,12 +776,14 @@ impl CompatFamilySpec for SglangModelProviderConfig {
     const DEFAULT_URL: &'static str = "http://localhost:30000/v1";
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const FALLBACK_ALLOWS_MISSING_API_KEY: bool = true;
+    const PUBLIC_MODEL_LISTING: bool = true;
 }
 impl CompatFamilySpec for VllmModelProviderConfig {
     const DISPLAY: &'static str = "vLLM";
     const DEFAULT_URL: &'static str = "http://localhost:8000/v1";
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const FALLBACK_ALLOWS_MISSING_API_KEY: bool = true;
+    const PUBLIC_MODEL_LISTING: bool = true;
 }
 impl CompatFamilySpec for AstraiModelProviderConfig {
     const DISPLAY: &'static str = "Astrai";
@@ -782,6 +807,7 @@ impl CompatFamilySpec for LitellmModelProviderConfig {
     const DEFAULT_URL: &'static str = "http://localhost:4000/v1";
     const AUTH: AuthStyle = AuthStyle::Bearer;
     const FALLBACK_ALLOWS_MISSING_API_KEY: bool = true;
+    const PUBLIC_MODEL_LISTING: bool = true;
 }
 impl CompatFamilySpec for CerebrasModelProviderConfig {
     const DISPLAY: &'static str = "Cerebras";
@@ -1491,17 +1517,19 @@ impl FamilyProviderFactory for GeminiModelProviderConfig {
             )
         });
         let auth_service = crate::auth::AuthService::new(&state_dir, opts.secrets_encrypt);
-        Ok(Box::new(
-            crate::gemini::GeminiModelProvider::builder(alias)
-                .api_key(key)
-                .managed_auth(auth_service, opts.auth_profile_override.clone())
-                .oauth_project_seed(self.oauth_project.clone())
-                .oauth_client(
-                    self.oauth_client_id.clone(),
-                    self.oauth_client_secret.clone(),
-                )
-                .build(),
-        ))
+        let mut b = crate::gemini::GeminiModelProvider::builder(alias)
+            .api_key(key)
+            .max_tokens(opts.provider_max_tokens)
+            .managed_auth(auth_service, opts.auth_profile_override.clone())
+            .oauth_project_seed(self.oauth_project.clone())
+            .oauth_client(
+                self.oauth_client_id.clone(),
+                self.oauth_client_secret.clone(),
+            );
+        if let Some(t) = opts.provider_timeout_secs {
+            b = b.timeout_secs(t);
+        }
+        Ok(Box::new(b.build()))
     }
 
     fn fallback_auth_ready(&self, key: Option<&str>, _opts: &ModelProviderRuntimeOptions) -> bool {
@@ -1517,13 +1545,15 @@ impl FamilyProviderFactory for TelnyxModelProviderConfig {
         alias: &str,
         key: Option<&str>,
         _api_url: Option<&str>,
-        _opts: &ModelProviderRuntimeOptions,
+        opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
-        Ok(Box::new(
-            crate::telnyx::TelnyxModelProvider::builder(alias)
-                .api_key(key)
-                .build(),
-        ))
+        let mut b = crate::telnyx::TelnyxModelProvider::builder(alias)
+            .api_key(key)
+            .max_tokens(opts.provider_max_tokens);
+        if let Some(t) = opts.provider_timeout_secs {
+            b = b.timeout_secs(t);
+        }
+        Ok(Box::new(b.build()))
     }
 }
 
@@ -1582,6 +1612,7 @@ impl FamilyProviderFactory for AzureModelProviderConfig {
                 .credential(key)
                 .api_version(api_version)
                 .reasoning_effort(opts.reasoning_effort.clone())
+                .max_tokens(opts.provider_max_tokens)
                 .build(),
         ))
     }
@@ -2012,16 +2043,26 @@ impl FamilyProviderFactory for OvhModelProviderConfig {
         &self,
         alias: &str,
         key: Option<&str>,
-        _api_url: Option<&str>,
-        _opts: &ModelProviderRuntimeOptions,
+        api_url: Option<&str>,
+        opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
-        Ok(Box::new(
-            crate::openai::OpenAiModelProvider::builder(alias)
-                .credential(key)
-                .base_url(fixed_family_endpoint::<Self>())
-                .canonical_base_url(fixed_family_endpoint::<Self>())
-                .build(),
-        ))
+        let default_url = fixed_family_endpoint::<Self>();
+        let base_url = api_url
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .unwrap_or(default_url);
+        let mut builder = crate::openai::OpenAiModelProvider::builder(alias)
+            .credential(key)
+            .base_url(base_url)
+            .canonical_base_url(default_url)
+            .max_tokens(
+                opts.provider_max_tokens
+                    .filter(|&max_tokens| max_tokens > 0),
+            );
+        if let Some(timeout_secs) = opts.provider_timeout_secs {
+            builder = builder.timeout_secs(timeout_secs);
+        }
+        Ok(Box::new(builder.build()))
     }
 }
 
@@ -2067,6 +2108,7 @@ impl FamilyProviderFactory for CustomModelProviderConfig {
             .base_url(base_url)
             .credential(key)
             .auth_style(AuthStyle::Bearer)
+            .public_model_listing()
             .vision(true);
         if opts.native_tools != Some(true) {
             b = b.without_native_tools();
@@ -2633,7 +2675,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "the test still pins the deprecated get_default_url shim"
+    )]
     fn atlascloud_default_url_matches_schema_endpoint() {
         use zeroclaw_config::schema::{AtlasCloudEndpoint, ModelEndpoint};
         assert_eq!(
@@ -2644,6 +2689,30 @@ mod tests {
         assert_eq!(
             get_default_url("atlascloud"),
             Some("https://api.atlascloud.ai/v1")
+        );
+    }
+
+    #[test]
+    fn bf16_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{Bf16Endpoint, ModelEndpoint};
+        assert_eq!(
+            <Bf16ModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            Bf16Endpoint::default().uri(),
+            "schema Bf16Endpoint and factory DEFAULT_URL disagree"
+        );
+    }
+
+    #[test]
+    fn obscurify_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{ModelEndpoint, ObscurifyEndpoint};
+        assert_eq!(
+            <ObscurifyModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            ObscurifyEndpoint::default().uri(),
+            "schema ObscurifyEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            ObscurifyEndpoint::default().uri(),
+            "https://obscurify.ai/v1"
         );
     }
 
@@ -3066,6 +3135,242 @@ mod tests {
             elapsed < Duration::from_secs(3),
             "request waited for the server response instead of using configured timeout: {elapsed:?}"
         );
+    }
+
+    async fn serve_ovh_fixture(
+        app: axum::Router,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::task::JoinHandle<()>,
+        crate::RuntimeProxyTestGuard,
+    ) {
+        use zeroclaw_config::schema::{ProxyConfig, ProxyScope, set_runtime_proxy_config};
+
+        let proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        // Reject HTTPS tunnels locally so a request to the OVH default stays on loopback.
+        set_runtime_proxy_config(ProxyConfig {
+            enabled: true,
+            https_proxy: Some(format!("http://{addr}")),
+            scope: ProxyScope::Services,
+            services: vec!["model_provider.openai".to_string()],
+            ..Default::default()
+        });
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+        (addr, server, proxy_guard)
+    }
+
+    #[tokio::test]
+    async fn ovh_factory_forwards_custom_endpoint_and_max_tokens() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+
+        let (capture, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<Value>| async move {
+                capture.send(body).expect("capture chat request");
+                Json(json!({"choices": [{"message": {"content": "ok"}}]}))
+            }),
+        );
+        let (addr, server, _proxy_guard) = serve_ovh_fixture(app).await;
+        let cfg = OvhModelProviderConfig::default();
+        let api_url = format!("  http://{addr}/  ");
+
+        for (provider_max_tokens, expected) in
+            [(Some(321), Some(json!(321))), (None, None), (Some(0), None)]
+        {
+            let provider = cfg
+                .create_provider(
+                    "ovh-test",
+                    Some("test-key"),
+                    Some(&api_url),
+                    &ModelProviderRuntimeOptions {
+                        provider_max_tokens,
+                        ..Default::default()
+                    },
+                )
+                .expect("OVH provider should build");
+            assert_eq!(provider.default_base_url(), Some(OVH_DEFAULT_URL));
+            assert_eq!(
+                provider
+                    .chat_with_system(None, "hello", "ovh-model", None)
+                    .await
+                    .expect("OVH chat should use the custom endpoint"),
+                "ok"
+            );
+            let body = requests.try_recv().expect("capture chat request body");
+            assert_eq!(body.get("max_tokens"), expected.as_ref());
+        }
+
+        let default_chat_url = format!("{OVH_DEFAULT_URL}/chat/completions");
+        for api_url in [None, Some("   ")] {
+            let provider = cfg
+                .create_provider(
+                    "ovh-test",
+                    Some("test-key"),
+                    api_url,
+                    &ModelProviderRuntimeOptions::default(),
+                )
+                .expect("OVH provider should build");
+            let error = provider
+                .chat_with_system(None, "hello", "ovh-model", None)
+                .await
+                .expect_err("local proxy should reject the HTTPS tunnel")
+                .downcast::<reqwest::Error>()
+                .expect("expected an HTTP client error");
+            assert_eq!(
+                error.url().map(reqwest::Url::as_str),
+                Some(default_chat_url.as_str()),
+                "a missing or blank URL should use the OVH default endpoint"
+            );
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ovh_factory_forwards_provider_timeout_secs() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::json;
+        use tokio::time::{Duration, sleep, timeout};
+
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                sleep(Duration::from_secs(3)).await;
+                Json(json!({"choices": [{"message": {"content": "too late"}}]}))
+            }),
+        );
+        let (addr, server, _proxy_guard) = serve_ovh_fixture(app).await;
+        let api_url = format!("http://{addr}");
+        let provider = OvhModelProviderConfig::default()
+            .create_provider(
+                "ovh-test",
+                Some("test-key"),
+                Some(&api_url),
+                &ModelProviderRuntimeOptions {
+                    provider_timeout_secs: Some(1),
+                    ..Default::default()
+                },
+            )
+            .expect("OVH provider should build");
+
+        let result = timeout(
+            Duration::from_secs(5),
+            provider.chat_with_system(None, "hello", "ovh-model", None),
+        )
+        .await;
+        server.abort();
+
+        let error = result
+            .expect("chat request should finish within 5 seconds")
+            .expect_err("slow OVH response should exceed the configured timeout")
+            .downcast::<reqwest::Error>()
+            .expect("expected an HTTP client error");
+        let chat_url = format!("{api_url}/chat/completions");
+        assert_eq!(
+            error.url().map(reqwest::Url::as_str),
+            Some(chat_url.as_str())
+        );
+        assert!(
+            error.is_timeout(),
+            "expected an HTTP timeout, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn telnyx_factory_forwards_timeout_and_filters_zero_max_tokens() -> anyhow::Result<()> {
+        use serde_json::{Value, json};
+        use std::time::Duration;
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        for (model, delay) in [("fast", Duration::ZERO), ("slow", Duration::from_secs(3))] {
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .and(body_partial_json(json!({"model": model})))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                        .set_delay(delay),
+                )
+                .mount(&server)
+                .await;
+        }
+
+        let config = TelnyxModelProviderConfig::default();
+        let create_provider = |cap| {
+            let opts = ModelProviderRuntimeOptions {
+                provider_timeout_secs: Some(1),
+                provider_max_tokens: Some(cap),
+                ..Default::default()
+            };
+            crate::telnyx::TEST_BASE_URL.sync_scope(server.uri(), || {
+                config.create_provider("test", Some("test-key"), None, &opts)
+            })
+        };
+        let capped = create_provider(256)?;
+        assert_eq!(capped.simple_chat("hello", "fast", None).await?, "ok");
+        let uncapped = create_provider(0)?;
+        assert_eq!(uncapped.simple_chat("hello", "fast", None).await?, "ok");
+        let error = capped
+            .simple_chat("hello", "slow", None)
+            .await
+            .expect_err("factory should forward the one-second timeout");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected request timeout, got {error:#}"
+        );
+
+        let requests = server.received_requests().await.expect("recorded requests");
+        let [capped, uncapped, _slow] = requests.as_slice() else {
+            panic!("expected three requests, got {}", requests.len());
+        };
+        assert_eq!(capped.body_json::<Value>()?["max_tokens"], 256);
+        assert!(uncapped.body_json::<Value>()?.get("max_tokens").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn gemini_factory_forwards_timeout_secs() {
+        use crate::gemini::tests::{TEST_BASE_URL, delayed_generate_content_server};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = delayed_generate_content_server(2).await;
+        let chat = |secs| async move {
+            let opts = ModelProviderRuntimeOptions {
+                provider_timeout_secs: Some(secs),
+                ..Default::default()
+            };
+            let provider = GeminiModelProviderConfig::default()
+                .create_provider("test", Some("test-key"), None, &opts)
+                .expect("Gemini provider should build");
+            provider
+                .chat_with_system(None, "hello", "test-model", None)
+                .await
+        };
+        let (configured, zero) = TEST_BASE_URL
+            .scope(server.uri(), async { tokio::join!(chat(1), chat(0)) })
+            .await;
+
+        let error = configured.expect_err("configured 1s timeout should reject a slow response");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected an HTTP timeout, got {error:#}"
+        );
+        assert_eq!(zero.expect("zero should keep the default timeout"), "ok");
     }
 
     #[tokio::test]

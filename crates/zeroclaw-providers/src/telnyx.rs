@@ -4,17 +4,24 @@ use crate::traits::{ChatMessage, ModelProvider};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
+use zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS;
 
 /// Telnyx Inference Engine public endpoint.
 pub(crate) const BASE_URL: &str = "https://api.telnyx.com/v2/ai";
+
+// Scope the loopback endpoint to one provider construction.
+#[cfg(test)]
+tokio::task_local! { pub(crate) static TEST_BASE_URL: String; }
 
 pub struct TelnyxModelProvider {
     /// `[providers.models.telnyx.<alias>]` config-key alias.
     alias: String,
     /// Telnyx API key
     api_key: Option<String>,
-    /// HTTP client for API requests
-    client: Client,
+    max_tokens: Option<u32>,
+    timeout_secs: u64,
+    #[cfg(test)]
+    test_base_url: Option<String>,
 }
 
 /// Typed builder for [`TelnyxModelProvider`].
@@ -25,6 +32,8 @@ pub struct TelnyxModelProvider {
 pub struct TelnyxBuilder {
     alias: String,
     api_key: Option<String>,
+    max_tokens: Option<u32>,
+    timeout_secs: Option<u64>,
 }
 
 impl TelnyxBuilder {
@@ -35,15 +44,28 @@ impl TelnyxBuilder {
         self
     }
 
+    /// Optional cap on generated tokens.
+    pub fn max_tokens(mut self, max_tokens: Option<u32>) -> Self {
+        self.max_tokens = max_tokens.filter(|&limit| limit > 0);
+        self
+    }
+
+    /// Override the HTTP request timeout in seconds. Zero is ignored.
+    pub fn timeout_secs(mut self, secs: u64) -> Self {
+        if secs > 0 {
+            self.timeout_secs = Some(secs);
+        }
+        self
+    }
+
     pub fn build(self) -> TelnyxModelProvider {
         TelnyxModelProvider {
             alias: self.alias,
             api_key: resolve_telnyx_api_key(self.api_key.as_deref()),
-            client: Client::builder()
-                .timeout(std::time::Duration::from_secs(120))
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .build()
-                .unwrap_or_else(|_| Client::new()),
+            max_tokens: self.max_tokens,
+            timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
+            #[cfg(test)]
+            test_base_url: TEST_BASE_URL.try_with(Clone::clone).ok(),
         }
     }
 }
@@ -55,6 +77,8 @@ impl TelnyxModelProvider {
         TelnyxBuilder {
             alias: alias.to_string(),
             api_key: None,
+            max_tokens: None,
+            timeout_secs: None,
         }
     }
 
@@ -73,8 +97,8 @@ impl TelnyxModelProvider {
         })?;
 
         let response = self
-            .client
-            .get(format!("{}/models", BASE_URL))
+            .http_client()
+            .get(self.endpoint_url("models"))
             .header("Authorization", format!("Bearer {}", api_key))
             .send()
             .await?;
@@ -88,9 +112,20 @@ impl TelnyxModelProvider {
         Ok(models_response.data.into_iter().map(|m| m.id).collect())
     }
 
-    /// Build the chat completions URL
-    fn chat_url(&self) -> String {
-        format!("{}/chat/completions", BASE_URL)
+    fn http_client(&self) -> Client {
+        zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
+            "model_provider.telnyx",
+            self.timeout_secs,
+            10,
+        )
+    }
+
+    fn endpoint_url(&self, path: &str) -> String {
+        #[cfg(test)]
+        if let Some(base_url) = &self.test_base_url {
+            return format!("{base_url}/{path}");
+        }
+        format!("{BASE_URL}/{path}")
     }
 }
 
@@ -119,6 +154,8 @@ struct ChatRequest {
     messages: Vec<Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -188,11 +225,12 @@ impl ModelProvider for TelnyxModelProvider {
             model: model.to_string(),
             messages,
             temperature,
+            max_tokens: self.max_tokens,
         };
 
         let response = self
-            .client
-            .post(self.chat_url())
+            .http_client()
+            .post(self.endpoint_url("chat/completions"))
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
             .json(&request)
@@ -255,11 +293,12 @@ impl ModelProvider for TelnyxModelProvider {
             model: model.to_string(),
             messages: api_messages,
             temperature,
+            max_tokens: self.max_tokens,
         };
 
         let response = self
-            .client
-            .post(self.chat_url())
+            .http_client()
+            .post(self.endpoint_url("chat/completions"))
             .header("Authorization", format!("Bearer {}", api_key))
             .header("Content-Type", "application/json")
             .json(&request)
@@ -293,7 +332,11 @@ impl ModelProvider for TelnyxModelProvider {
 
     async fn warmup(&self) -> anyhow::Result<()> {
         // Pre-warm the connection pool
-        let _ = self.client.get(format!("{}/models", BASE_URL)).send().await;
+        let _ = self
+            .http_client()
+            .get(self.endpoint_url("models"))
+            .send()
+            .await;
         Ok(())
     }
 }
@@ -350,6 +393,25 @@ mod tests {
     }
 
     #[test]
+    fn builder_accepts_positive_timeouts_and_ignores_zero() {
+        let builder = || TelnyxModelProvider::builder("test");
+        assert_eq!(builder().build().timeout_secs, BASELINE_TIMEOUT_SECS);
+        assert_eq!(
+            builder().timeout_secs(0).build().timeout_secs,
+            BASELINE_TIMEOUT_SECS
+        );
+        assert_eq!(builder().timeout_secs(45).build().timeout_secs, 45);
+        assert_eq!(
+            builder()
+                .timeout_secs(45)
+                .timeout_secs(0)
+                .build()
+                .timeout_secs,
+            45
+        );
+    }
+
+    #[test]
     fn model_constants_are_valid() {
         assert!(models::GPT_4O.starts_with("openai/"));
         assert!(models::CLAUDE_3_5_SONNET.starts_with("anthropic/"));
@@ -398,6 +460,7 @@ mod tests {
                 },
             ],
             temperature: Some(0.7),
+            max_tokens: None,
         };
 
         let json = serde_json::to_string(&req).unwrap();
@@ -411,5 +474,149 @@ mod tests {
         let json = r#"{"choices":[{"message":{"content":"Hello from Telnyx!"}}]}"#;
         let resp: ChatResponse = serde_json::from_str(json).unwrap();
         assert_eq!(resp.choices[0].message.content, "Hello from Telnyx!");
+    }
+
+    #[tokio::test]
+    async fn sends_configured_token_cap_on_both_chat_paths() -> anyhow::Result<()> {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({"choices": [{"message": {"content": body.to_string()}}]}))
+            }),
+        );
+        let server = zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await });
+        let _server_guard = scopeguard::guard(server, |server| server.abort());
+
+        for (cap, expected) in [(Some(256), Some(256)), (None, None), (Some(0), None)] {
+            let provider = TEST_BASE_URL.sync_scope(base_url.clone(), || {
+                TelnyxModelProvider::builder("test")
+                    .api_key(Some("test-key"))
+                    .max_tokens(cap)
+                    .build()
+            });
+
+            let model = "test-model";
+            let direct = provider
+                .chat_with_system(None, "hello", model, None)
+                .await?;
+            let history = provider
+                .chat_with_history(&[ChatMessage::user("hello")], model, None)
+                .await?;
+            for echo in [direct, history] {
+                let body: Value = serde_json::from_str(&echo)?;
+                assert_eq!(body.get("max_tokens"), expected.map(Value::from).as_ref());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chat_obeys_configured_timeout() {
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = TEST_BASE_URL.sync_scope(server.uri(), || {
+            TelnyxModelProvider::builder("test")
+                .api_key(Some("test-key"))
+                .timeout_secs(1)
+                .build()
+        });
+        let error = provider
+            .simple_chat("hello", "test-model", None)
+            .await
+            .expect_err("one-second timeout should fire before the mock response");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected request timeout, got {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_provider_uses_reloaded_proxy_for_chat_and_list_models() -> anyhow::Result<()>
+    {
+        use crate::traits::ChatRequest as ProviderChatRequest;
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::schema::{ProxyConfig, ProxyScope, set_runtime_proxy_config};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let origin = MockServer::start().await;
+        let proxy = MockServer::start().await;
+        for (server, value) in [(&origin, "direct"), (&proxy, "proxied")] {
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{"message": {"content": value}}]
+                })))
+                .mount(server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/models"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "data": [{"id": value}]
+                })))
+                .mount(server)
+                .await;
+        }
+        let provider = TEST_BASE_URL.sync_scope(origin.uri(), || {
+            TelnyxModelProvider::builder("test")
+                .api_key(Some("test-key"))
+                .build()
+        });
+        let model = "test-model";
+        assert_eq!(provider.simple_chat("hello", model, None).await?, "direct");
+
+        let mut proxy_config = ProxyConfig {
+            enabled: true,
+            http_proxy: Some(proxy.uri()),
+            scope: ProxyScope::Services,
+            services: vec!["model_provider.*".into()],
+            ..Default::default()
+        };
+        // Check the config-file selector without applying it to other providers' tests.
+        proxy_config.validate()?;
+        assert!(proxy_config.should_apply_to_service("model_provider.telnyx"));
+        proxy_config.services = vec!["model_provider.telnyx".into()];
+        set_runtime_proxy_config(proxy_config);
+
+        assert_eq!(provider.simple_chat("hello", model, None).await?, "proxied");
+        let chat = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &[ChatMessage::user("hello")],
+                    tools: None,
+                    thinking: None,
+                },
+                model,
+                None,
+            )
+            .await?;
+        assert_eq!(chat.text.as_deref(), Some("proxied"));
+        assert_eq!(provider.list_models().await?, ["proxied"]);
+        Ok(())
     }
 }
