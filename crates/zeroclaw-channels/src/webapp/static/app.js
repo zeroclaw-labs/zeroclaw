@@ -653,6 +653,35 @@ function b64urlToBytes(s) {
   return Uint8Array.from(bin, (c) => c.charCodeAt(0));
 }
 
+/** True when on iOS outside standalone mode, where Web Push cannot run. */
+function iosNeedsHomeScreen() {
+  const iOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const standalone =
+    navigator.standalone === true ||
+    window.matchMedia("(display-mode: standalone)").matches;
+  return iOS && !standalone;
+}
+
+/**
+ * Subscribe with the app's VAPID key and store the subscription server-side.
+ * The store upserts per device, so re-running this is safe. Shared by the
+ * user-initiated flow and the silent boot re-sync so both use identical
+ * options.
+ */
+async function pushSubscribeAndStore() {
+  const registration = await navigator.serviceWorker.ready;
+  const me = await (await api("api/me")).json();
+  const subscription = await registration.pushManager.subscribe({
+    userVisibleOnly: true,
+    applicationServerKey: b64urlToBytes(me.vapid_public_key),
+  });
+  const res = await api("api/push/subscription", {
+    method: "POST",
+    body: subscription.toJSON(),
+  });
+  if (!res.ok) throw new Error("subscription refused: HTTP " + res.status);
+}
+
 /**
  * iOS requires the app to be installed (standalone) for Web Push; elsewhere
  * ask for permission, subscribe, and store the subscription server-side.
@@ -672,11 +701,7 @@ async function enableNotifications(errorTarget) {
     fail(STRINGS.notificationFailed);
     return;
   }
-  const iOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
-  const standalone =
-    navigator.standalone === true ||
-    window.matchMedia("(display-mode: standalone)").matches;
-  if (iOS && !standalone) {
+  if (iosNeedsHomeScreen()) {
     fail(STRINGS.addToHomeFirst);
     return;
   }
@@ -686,17 +711,7 @@ async function enableNotifications(errorTarget) {
     return;
   }
   try {
-    const registration = await navigator.serviceWorker.ready;
-    const me = await (await api("/api/me")).json();
-    const subscription = await registration.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: b64urlToBytes(me.vapid_public_key),
-    });
-    const res = await api("api/push/subscription", {
-      method: "POST",
-      body: subscription.toJSON(),
-    });
-    if (!res.ok) throw new Error("subscription refused: HTTP " + res.status);
+    await pushSubscribeAndStore();
     return true;
   } catch (err) {
     console.warn("notifications:", err);
@@ -721,6 +736,75 @@ async function notificationStatus() {
   }
 }
 
+// Whether the last silent boot re-sync confirmed the server-side row. While
+// false the menu keeps the enable button reachable even when a local
+// subscription exists: that one may be dead (the push service can expire an
+// endpoint and the server then drops the row, silently).
+let pushHealOk = false;
+
+// The open chat menu's notification UI ({ line, enable }), null when closed.
+let notifMenu = null;
+
+/**
+ * Boot-time self-heal. The server deletes a stored subscription when the
+ * push service answers 404/410 Gone, but the browser may still hand out the
+ * dead object via getSubscription(). Re-running subscribe() with the same
+ * options returns the live subscription or mints a new one (no prompt:
+ * permission is already granted), and the idempotent POST refreshes the
+ * server row. Silent on failure — the menu shows the enable button instead.
+ */
+async function healPushSubscription() {
+  // Pairing screen has no session; an unauthenticated api/me would 401 and
+  // rebuild the pairing form, wiping a half-typed code.
+  if (!token) return false;
+  pushHealOk = false;
+  if (
+    !("serviceWorker" in navigator) ||
+    !("PushManager" in window) ||
+    typeof Notification === "undefined"
+  ) {
+    return false;
+  }
+  if (Notification.permission !== "granted") return false;
+  if (iosNeedsHomeScreen()) return false; // home-screen install needed first
+  try {
+    await pushSubscribeAndStore();
+    pushHealOk = true;
+    return true;
+  } catch (err) {
+    console.warn("push re-sync:", err);
+    return false;
+  }
+}
+
+/**
+ * Refresh the open menu's status line and enable-button visibility. The
+ * button appears whenever permission is missing, no local subscription
+ * exists, or the silent re-sync has not confirmed the server row.
+ */
+async function syncNotifMenu() {
+  if (!notifMenu) return;
+  const { line, enable } = notifMenu;
+  void notificationStatus().then((text) => {
+    if (notifMenu) line.textContent = STRINGS.statusNotifications + ": " + text;
+  });
+  let subscribed = false;
+  try {
+    const registration = await navigator.serviceWorker.ready;
+    subscribed = !!(await registration.pushManager.getSubscription());
+  } catch {
+    // No service worker ready yet: offer the button anyway.
+  }
+  const granted =
+    typeof Notification !== "undefined" && Notification.permission === "granted";
+  // Menu may have closed (or been reopened) while awaiting: only write if
+  // this menu's button is still the live one. (.menu button sets
+  // display:block, which would beat the hidden attribute.)
+  if (notifMenu && notifMenu.enable === enable) {
+    enable.style.display = granted && subscribed && pushHealOk ? "none" : "";
+  }
+}
+
 function renderChat() {
   const session = ++sessionGeneration;
   const live = () => session === sessionGeneration;
@@ -740,6 +824,7 @@ function renderChat() {
     if (menu) {
       menu.remove();
       menu = null;
+      notifMenu = null;
       return;
     }
     menu = el("div", "menu");
@@ -855,42 +940,34 @@ function renderChat() {
       el("div", null, STRINGS.statusLive + ": " + (liveText[streamState] || streamState))
     );
     menu.append(status);
-    void notificationStatus().then((text) => {
-      notifLine.textContent = STRINGS.statusNotifications + ": " + text;
-    });
-    // Offer "Enable notifications" unless permission is granted and a
-    // subscription already exists.
-    void (async () => {
-      let subscribed = false;
-      try {
-        const registration = await navigator.serviceWorker.ready;
-        subscribed = !!(await registration.pushManager.getSubscription());
-      } catch {
-        // No service worker ready yet: offer the button anyway.
+    // The enable button always exists but is shown only when a re-subscribe
+    // might help (syncNotifMenu): a local subscription alone is not proof
+    // the server still holds it.
+    const enable = el("button", null, STRINGS.enableNotifications);
+    enable.style.display = "none";
+    enable.addEventListener("click", async () => {
+      enable.disabled = true;
+      const ok = await enableNotifications(notifError);
+      enable.disabled = false;
+      if (ok) {
+        pushHealOk = true; // just subscribed and stored
+        enable.style.display = "none";
+        notifError.className = "ok";
+        notifError.textContent = STRINGS.notificationsEnabled;
+        notifLine.textContent = STRINGS.statusNotifications + ": " + STRINGS.notifOn;
       }
-      if (Notification.permission === "granted" && subscribed) return;
-      if (!menu) return; // the menu was closed while checking
-      const enable = el("button", null, STRINGS.enableNotifications);
-      enable.addEventListener("click", async () => {
-        enable.disabled = true;
-        const ok = await enableNotifications(notifError);
-        enable.disabled = false;
-        if (ok) {
-          enable.remove();
-          notifError.className = "ok";
-          notifError.textContent = STRINGS.notificationsEnabled;
-          notifLine.textContent = STRINGS.statusNotifications + ": " + STRINGS.notifOn;
-        }
-      });
-      menu.insertBefore(enable, notifError);
-    })();
+    });
     menu.append(notifError);
+    menu.insertBefore(enable, notifError);
+    notifMenu = { line: notifLine, enable };
+    void syncNotifMenu();
     const signOut = el("button", null, STRINGS.signOut);
 
     signOut.addEventListener("click", async () => {
       menu.remove();
       menu = null;
       sessionGeneration++;
+      notifMenu = null;
       stopStream();
       try {
         await api("api/logout", { method: "POST" });
@@ -1000,9 +1077,25 @@ function startChat() {
       if (Number.isFinite(hours) && hours > 0) retentionHoursCache = hours;
     })
     .catch(() => {});
+  // Self-heal a stale push subscription; refresh the menu if it is open.
+  void healPushSubscription().then(() => syncNotifMenu());
 }
 
 // ── boot ─────────────────────────────────────────────────────────
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+  // Endpoint rotation or expiry can change the subscription outside any
+  // user action: keep the menu honest and re-sync the server row.
+  navigator.serviceWorker.ready
+    .then((reg) => {
+      reg.pushManager.addEventListener("pushchange", () => {
+        void syncNotifMenu();
+        void healPushSubscription().then(() => syncNotifMenu());
+      });
+    })
+    .catch(() => {});
+}
 
 if (token) startChat();
 else renderPairing();
