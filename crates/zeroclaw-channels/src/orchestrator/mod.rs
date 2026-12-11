@@ -49164,6 +49164,22 @@ api_key = "other-key"
         config.skills.open_skills_enabled = false;
         config.skills.prompt_injection_mode =
             zeroclaw_config::schema::SkillsPromptInjectionMode::Compact;
+        // The guide's on-demand and inline forms are checked below, so this
+        // agent's runtime profile turns the built-in skills on.
+        config.runtime_profiles.insert(
+            "docs".into(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                builtin_skills: Some(true),
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "test-agent".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                runtime_profile: "docs".into(),
+                ..Default::default()
+            },
+        );
 
         let initial_skills =
             zeroclaw_runtime::skills::load_skills_with_config(workspace.path(), &config);

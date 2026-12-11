@@ -194,6 +194,12 @@ preview() {
   )
 }
 
+capture_preview() {
+  local output="$1" prefix="$2" cwd="$3"
+  shift 3
+  preview "$prefix" "$cwd" "$@" >"$output" 2>&1
+}
+
 # A real local origin exercises clone and fast-forward without a network call.
 git init -q -b master "$fixture/origin"
 cp "$fixture/source/Cargo.toml" "$fixture/origin/Cargo.toml"
@@ -215,13 +221,45 @@ preview "$fixture/fresh-prefix" "$fixture/source" --cli-only
 preview "$fixture/fresh-prefix" "$fixture/source" --preset full
 preview "$preview_prefix" "$fixture/preview-cwd" --uninstall
 
+control_code=0
+capture_preview "$fixture/control-invalid.log" "$fixture/control-prefix" "$fixture/source" \
+  --source --features bogus || control_code=$?
+preset_code=0
+capture_preview "$fixture/preset-invalid.log" "$fixture/preset-prefix" "$fixture/source" \
+  --source --preset full --features bogus || preset_code=$?
+outside_code=0
+capture_preview "$fixture/outside-invalid.log" "$fixture/outside-prefix" "$fixture/preview-cwd" \
+  --source --features bogus || outside_code=$?
+
 preview_status=0
+if [[ $control_code -ne 1 ]]; then
+  cat "$fixture/control-invalid.log" >&2
+  echo "FAIL: checkout preview without a preset exited $control_code for an unknown feature" >&2
+  preview_status=1
+fi
+if [[ $preset_code -ne 1 ]]; then
+  cat "$fixture/preset-invalid.log" >&2
+  echo "FAIL: full-preset preview exited $preset_code for an unknown feature" >&2
+  preview_status=1
+fi
+if [[ $outside_code -ne 0 ]]; then
+  cat "$fixture/outside-invalid.log" >&2
+  echo 'FAIL: outside-checkout preview failed instead of reporting skipped validation' >&2
+  preview_status=1
+fi
+assert_output "$fixture/control-invalid.log" "Unknown feature 'bogus'"
+assert_output "$fixture/preset-invalid.log" "Unknown feature 'bogus'"
+assert_output "$fixture/outside-invalid.log" 'Feature validation was skipped because the source checkout is unavailable; user-provided features will be validated during an actual run.'
 if [[ $(git -C "$preview_checkout" rev-parse HEAD) != "$initial_head" ]]; then
   echo 'FAIL: source preview updated the existing checkout' >&2
   preview_status=1
 fi
 if [[ -e "$fixture/fresh-prefix" ]]; then
   echo 'FAIL: source preview created a checkout' >&2
+  preview_status=1
+fi
+if [[ -e "$fixture/control-prefix" || -e "$fixture/preset-prefix" || -e "$fixture/outside-prefix" ]]; then
+  echo 'FAIL: feature-validation previews created install locations' >&2
   preview_status=1
 fi
 if [[ -e "$fixture/cargo-runs" ]]; then
