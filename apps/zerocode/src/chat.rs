@@ -4967,6 +4967,11 @@ impl Chat {
                     self.note_session_replaced(&old_sid);
                     return false;
                 }
+                InputBarAction::ReloadContext => {
+                    let rpc = self.rpc.clone();
+                    Self::reload_session_context(&rpc, state).await;
+                    return false;
+                }
                 InputBarAction::ChangeDirectory => {
                     self.begin_change_directory();
                     return false;
@@ -5447,6 +5452,26 @@ impl Chat {
                 )));
             }
         }
+        state.mark_dirty_full();
+    }
+
+    /// `/reload-context`: the daemon re-reads this session's personality
+    /// files. A change alters the prompt prefix, so say which happened.
+    async fn reload_session_context(rpc: &RpcClient, state: &mut ChatState) {
+        let message = match rpc.session_reload_context(&state.session_id).await {
+            Ok(result) if result.changed => {
+                crate::widgets::InfoMessage::note(crate::i18n::t("zc-reload-context-changed"))
+            }
+            Ok(result) if result.live => {
+                crate::widgets::InfoMessage::note(crate::i18n::t("zc-reload-context-unchanged"))
+            }
+            Ok(_) => crate::widgets::InfoMessage::note(crate::i18n::t("zc-reload-context-idle")),
+            Err(e) => crate::widgets::InfoMessage::error(crate::i18n::t_args(
+                "zc-reload-context-failed",
+                &[("error", &e.to_string())],
+            )),
+        };
+        state.info_message = Some(message);
         state.mark_dirty_full();
     }
 
@@ -7602,6 +7627,7 @@ fn render_tool_entry(
     name: &str,
     input_json: &str,
     result: Option<&str>,
+    waiting: bool,
     is_selected: bool,
     disclosure: ToolDisclosure,
 ) -> Option<usize> {
@@ -7919,7 +7945,13 @@ fn render_tool_entry(
     }
 
     if let Some(input) = subagent_input.as_ref() {
-        let missing = crate::i18n::t("zc-chat-tool-result-not-recorded");
+        // Only a call this pane saw start in the running turn may say it is
+        // waiting; restored history cannot know, so it stays neutral.
+        let missing = crate::i18n::t(if waiting {
+            "zc-chat-tool-waiting-for-response"
+        } else {
+            "zc-chat-tool-result-not-recorded"
+        });
         let res = result.unwrap_or(&missing);
         let (response, details) = if name == "delegate" {
             delegate_response_parts(input, res)
@@ -8005,12 +8037,74 @@ fn render_tool_entry(
 
 /// Render a single committed entry into `lines`.
 /// The transcript layout owner uses this renderer in every rebuild mode.
+/// The child tool calls under a delegate card: one summary line, and the
+/// call list when the card is open.
+fn render_delegate_activity(
+    lines: &mut Vec<Line<'static>>,
+    log: &DelegateActivityLog,
+    in_flight: bool,
+    is_selected: bool,
+    disclosure: ToolDisclosure,
+) {
+    if log.calls.is_empty() {
+        return;
+    }
+    let sel_mod = if is_selected {
+        Modifier::REVERSED
+    } else {
+        Modifier::empty()
+    };
+    let safe = |text: &str, max: usize| terminal_safe_tool_text_limited(text, max, 1).0;
+    let total = (log.calls.len() + log.dropped).to_string();
+    let mut summary = crate::i18n::t_args("zc-chat-tool-child-calls", &[("count", &total)]);
+    if in_flight && let Some(call) = log.running() {
+        summary.push_str(" · ");
+        summary.push_str(&crate::i18n::t_args(
+            "zc-chat-tool-child-now",
+            &[("tool", &safe(&call.tool_name, 64))],
+        ));
+    }
+    lines.push(Line::from(Span::styled(
+        format!("  {summary}"),
+        theme::tool_label_style().add_modifier(sel_mod),
+    )));
+    if !disclosure.is_open() {
+        return;
+    }
+    for call in &log.calls {
+        let mark = match call.success {
+            None if in_flight => "…",
+            None => "·",
+            Some(true) => "✓",
+            Some(false) => "✗",
+        };
+        let indent = "  ".repeat(call.depth.min(4) as usize);
+        let mut text = format!(
+            "    {indent}{mark} {}: {}",
+            safe(&call.agent, 40),
+            safe(&call.tool_name, 64)
+        );
+        if !call.arguments_summary.is_empty() {
+            text.push_str(&format!(" ({})", safe(&call.arguments_summary, 100)));
+        }
+        if call.success.is_none() && !in_flight {
+            text.push_str(" · ");
+            text.push_str(&crate::i18n::t("zc-chat-tool-result-not-recorded"));
+        }
+        lines.push(Line::from(Span::styled(
+            text,
+            theme::dim_style().add_modifier(sel_mod),
+        )));
+    }
+}
+
 fn render_entry_into(
     entry: &ChatEntry,
     is_selected: bool,
     show_thoughts: bool,
     tool_disclosure: ToolDisclosure,
     width: u16,
+    waiting: bool,
     lines: &mut Vec<Line<'static>>,
 ) -> Option<usize> {
     let sel_mod = if is_selected {
@@ -8080,16 +8174,28 @@ fn render_entry_into(
             name,
             input_json,
             result,
+            delegate_activity,
             ..
         } => {
-            return render_tool_entry(
+            let footer = render_tool_entry(
                 lines,
                 name.as_ref(),
                 input_json.as_ref(),
                 result.as_deref().map(|s| s as &str),
+                waiting && result.is_none(),
                 is_selected,
                 tool_disclosure,
             );
+            if let Some(log) = delegate_activity.as_deref() {
+                render_delegate_activity(
+                    lines,
+                    log,
+                    waiting && result.is_none(),
+                    is_selected,
+                    tool_disclosure,
+                );
+            }
+            return footer;
         }
     }
     None
@@ -10463,7 +10569,68 @@ pub enum ChatEntry {
         /// Tool output. `None` while the call is in flight,
         /// `Some(Arc<str>)` once the result arrives.
         result: Option<Arc<str>>,
+        /// Live tool calls of the delegate this call ran. `None` for
+        /// ordinary tools and for restored history.
+        delegate_activity: Option<Box<DelegateActivityLog>>,
     },
+}
+
+/// Child tool calls reported for one parent `delegate` call, newest last.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct DelegateActivityLog {
+    pub calls: Vec<DelegateChildCall>,
+    /// Calls dropped from the front once the per-card limit is reached.
+    pub dropped: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DelegateChildCall {
+    pub agent: String,
+    pub depth: u32,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub arguments_summary: String,
+    /// `None` while running, else whether it succeeded.
+    pub success: Option<bool>,
+}
+
+/// Child calls kept per delegate card.
+const DELEGATE_ACTIVITY_LIMIT: usize = 50;
+
+impl DelegateActivityLog {
+    fn apply(&mut self, activity: zeroclaw_api::agent::DelegateActivity) {
+        use zeroclaw_api::agent::DelegateActivityPhase;
+        match activity.phase {
+            DelegateActivityPhase::Started { arguments_summary } => {
+                self.calls.push(DelegateChildCall {
+                    agent: activity.agent,
+                    depth: activity.depth,
+                    tool_call_id: activity.tool_call_id,
+                    tool_name: activity.tool_name,
+                    arguments_summary,
+                    success: None,
+                });
+                if self.calls.len() > DELEGATE_ACTIVITY_LIMIT {
+                    self.calls.remove(0);
+                    self.dropped += 1;
+                }
+            }
+            DelegateActivityPhase::Finished { success, .. } => {
+                if let Some(call) = self.calls.iter_mut().rev().find(|call| {
+                    call.tool_call_id == activity.tool_call_id
+                        && call.agent == activity.agent
+                        && call.depth == activity.depth
+                        && call.success.is_none()
+                }) {
+                    call.success = Some(success);
+                }
+            }
+        }
+    }
+
+    fn running(&self) -> Option<&DelegateChildCall> {
+        self.calls.iter().rev().find(|call| call.success.is_none())
+    }
 }
 
 impl ChatEntry {
@@ -10531,6 +10698,9 @@ impl ChatEntry {
             (Self::AgentMessageContinuation(old), Self::AgentMessage(new)) => {
                 old.as_str() == new.as_ref()
             }
+            (Self::Tool { .. }, Self::Tool { .. }) => {
+                self.without_delegate_activity() == canonical.without_delegate_activity()
+            }
             _ => self == canonical,
         }
     }
@@ -10553,7 +10723,49 @@ impl ChatEntry {
             Self::AgentMessageContinuation(text) => {
                 Some(Self::AgentMessage(Arc::from(text.as_str())))
             }
+            Self::Tool { .. } => Some(self.without_delegate_activity()),
             _ => Some(self.clone()),
+        }
+    }
+
+    /// Keep what this client knows that the store does not: the
+    /// already-rendered form of an unchanged user row, and a delegate
+    /// card's live child calls, which history never carries.
+    fn carry_into_refreshed(&self, refreshed: &mut Self) {
+        match (self, refreshed) {
+            (Self::UserMessage { .. }, refreshed) => *refreshed = self.clone(),
+            (
+                Self::Tool {
+                    delegate_activity: Some(activity),
+                    ..
+                },
+                Self::Tool {
+                    delegate_activity: slot @ None,
+                    ..
+                },
+            ) => *slot = Some(activity.clone()),
+            _ => {}
+        }
+    }
+
+    /// A tool row without its live delegate activity, which history never
+    /// carries, so a live card and its stored row compare equal.
+    fn without_delegate_activity(&self) -> Self {
+        match self {
+            Self::Tool {
+                tool_call_id,
+                name,
+                input_json,
+                result,
+                ..
+            } => Self::Tool {
+                tool_call_id: tool_call_id.clone(),
+                name: name.clone(),
+                input_json: input_json.clone(),
+                result: result.clone(),
+                delegate_activity: None,
+            },
+            other => other.clone(),
         }
     }
 }
@@ -10832,6 +11044,9 @@ pub struct ChatState {
     tool_footer_rects: Vec<(usize, ratatui::layout::Rect)>,
     /// Per-tool disclosure overrides; file tools otherwise default to preview.
     tool_disclosures: BTreeMap<Arc<str>, ToolDisclosure>,
+    /// Tool calls this pane saw start in the turn still running. Only these
+    /// may claim to be waiting; restored or abandoned calls stay neutral.
+    live_tool_calls: HashSet<Arc<str>>,
     /// Clickable `[Copy]` labels from the last draw.
     copy_hit_regions: Vec<CopyHitRegion>,
     /// URL hit segments projected from the complete wrapped transcript into
@@ -10962,6 +11177,7 @@ impl ChatState {
             tool_header_rects: Vec::new(),
             tool_footer_rects: Vec::new(),
             tool_disclosures: BTreeMap::new(),
+            live_tool_calls: HashSet::new(),
             copy_hit_regions: Vec::new(),
             url_hit_regions: Vec::new(),
             pending_url_activation: None,
@@ -11994,6 +12210,7 @@ impl ChatState {
         let browse_cursor = self.browse_cursor;
         let browse_multi = &self.browse_multi;
         let tool_disclosures = &self.tool_disclosures;
+        let live_tool_calls = &self.live_tool_calls;
         let entries = &self.entries;
         let marks = entry_time::time_marks_in(
             |index| self.entry_starts_turn(index),
@@ -12001,40 +12218,43 @@ impl ChatState {
             &self.entry_times,
             range.clone(),
         );
-        let inputs =
-            self.entries[range.clone()]
-                .iter()
-                .enumerate()
-                .map(|(relative_index, entry)| {
-                    let index = range.start + relative_index;
-                    let highlighted = browse_multi.contains(&index)
-                        || browse_range.is_some_and(|(lo, hi)| index >= lo && index <= hi)
-                        || browse_cursor == Some(index);
-                    let disclosure = match entry {
-                        ChatEntry::Tool {
-                            tool_call_id,
-                            name,
-                            input_json,
-                            ..
-                        } => tool_disclosures
-                            .get(tool_call_id)
-                            .copied()
-                            .unwrap_or_else(|| default_tool_disclosure(name, input_json)),
-                        _ => ToolDisclosure::Collapsed,
-                    };
-                    EntryLayoutInput {
-                        index,
-                        entry,
-                        divider: marks[relative_index]
-                            .divider
-                            .map(|at| entry_time::divider_label(&at, today)),
-                        footer: marks[relative_index]
-                            .footer
-                            .map(|(start, end)| entry_time::footer_label(&start, &end, today)),
-                        highlighted,
-                        disclosure,
-                    }
-                });
+        let inputs = self.entries[range.clone()].iter().enumerate().map(
+            |(relative_index, entry)| {
+                let index = range.start + relative_index;
+                let highlighted = browse_multi.contains(&index)
+                    || browse_range.is_some_and(|(lo, hi)| index >= lo && index <= hi)
+                    || browse_cursor == Some(index);
+                let disclosure = match entry {
+                    ChatEntry::Tool {
+                        tool_call_id,
+                        name,
+                        input_json,
+                        ..
+                    } => tool_disclosures
+                        .get(tool_call_id)
+                        .copied()
+                        .unwrap_or_else(|| default_tool_disclosure(name, input_json)),
+                    _ => ToolDisclosure::Collapsed,
+                };
+                let waiting = matches!(
+                    entry,
+                    ChatEntry::Tool { tool_call_id, .. } if live_tool_calls.contains(tool_call_id)
+                );
+                EntryLayoutInput {
+                    index,
+                    entry,
+                    divider: marks[relative_index]
+                        .divider
+                        .map(|at| entry_time::divider_label(&at, today)),
+                    footer: marks[relative_index]
+                        .footer
+                        .map(|(start, end)| entry_time::footer_label(&start, &end, today)),
+                    highlighted,
+                    disclosure,
+                    waiting,
+                }
+            },
+        );
         self.transcript_layout.rebuild(
             width,
             range.clone(),
@@ -12715,6 +12935,7 @@ impl ChatState {
             | SessionUpdate::HistoryTrimmed { session_id, .. }
             | SessionUpdate::TurnComplete { session_id, .. }
             | SessionUpdate::Plan { session_id, .. }
+            | SessionUpdate::DelegateActivity { session_id, .. }
             | SessionUpdate::BudgetWarning { session_id, .. } => session_id.as_str(),
         };
         if update_sid != self.session_id {
@@ -12767,13 +12988,18 @@ impl ChatState {
                 self.flush_streaming_thought();
                 self.turn_had_tool_calls = true;
                 self.set_turn_activity(TurnStatus::CallingTool(name.clone()));
+                let tool_call_id = Arc::<str>::from(tool_call_id);
+                if self.turn_in_flight {
+                    self.live_tool_calls.insert(Arc::clone(&tool_call_id));
+                }
                 self.push_entry(ChatEntry::Tool {
-                    tool_call_id: Arc::<str>::from(tool_call_id),
+                    tool_call_id,
                     name: Arc::<str>::from(name),
                     input_json: Arc::<str>::from(
                         serde_json::to_string(&raw_input).unwrap_or_default(),
                     ),
                     result: None,
+                    delegate_activity: None,
                 });
                 self.mark_dirty_append();
             }
@@ -12805,6 +13031,25 @@ impl ChatState {
                 }
                 if self.turn_in_flight && matches!(self.turn_status, TurnStatus::CallingTool(_)) {
                     self.turn_status = TurnStatus::Working;
+                }
+            }
+            SessionUpdate::DelegateActivity { activity, .. } => {
+                let parent = activity.parent_tool_call_id.clone();
+                for entry in self.entries.iter_mut().rev() {
+                    if let ChatEntry::Tool {
+                        tool_call_id,
+                        result: None,
+                        delegate_activity,
+                        ..
+                    } = entry
+                        && tool_call_id.as_ref() == parent.as_str()
+                    {
+                        delegate_activity
+                            .get_or_insert_with(Default::default)
+                            .apply(activity);
+                        self.mark_dirty_full();
+                        break;
+                    }
                 }
             }
             SessionUpdate::ApprovalRequest {
@@ -13123,6 +13368,10 @@ impl ChatState {
             }
         }
         self.turn_in_flight = false;
+        if !self.live_tool_calls.is_empty() {
+            self.live_tool_calls.clear();
+            self.mark_dirty_full();
+        }
         self.optimistic_user_message = None;
         self.turn_status = TurnStatus::Idle;
         self.cancel_started_at = None;
@@ -13695,6 +13944,7 @@ impl ChatState {
         self.streaming_text.clear();
         self.streaming_thought.clear();
         self.turn_in_flight = false;
+        self.live_tool_calls.clear();
         self.optimistic_user_message = None;
         self.turn_had_streaming_text = false;
         self.turn_took_accepted_steer = false;
@@ -13897,9 +14147,7 @@ impl ChatState {
         if append_only {
             for (index, old) in self.entries.iter().enumerate() {
                 mapped[index] = Some(index);
-                if matches!(old, ChatEntry::UserMessage { .. }) {
-                    entries[index] = old.clone();
-                }
+                old.carry_into_refreshed(&mut entries[index]);
             }
         } else {
             let mut by_identity: HashMap<ChatEntry, VecDeque<usize>> = HashMap::new();
@@ -13931,10 +14179,7 @@ impl ChatState {
                 if let Some(index) = exact.into_iter().chain(attachment_match).min() {
                     mapped[old_index] = Some(index);
                     next = index + 1;
-                    // Keep the already-rendered form of this unchanged user row.
-                    if matches!(old, ChatEntry::UserMessage { .. }) {
-                        entries[index] = old.clone();
-                    }
+                    old.carry_into_refreshed(&mut entries[index]);
                 }
             }
         }
@@ -14179,6 +14424,7 @@ impl ChatState {
                             ),
                             input_json: Arc::<str>::from(input_json),
                             result: m.tool_output.map(bounded_tool_output).map(Arc::<str>::from),
+                            delegate_activity: None,
                         },
                     );
                     continue;
@@ -14209,6 +14455,7 @@ impl ChatState {
                                 ),
                                 input_json: Arc::<str>::from("null"),
                                 result: Some(Arc::<str>::from(output)),
+                                delegate_activity: None,
                             },
                         );
                     }
@@ -14290,6 +14537,7 @@ impl ChatState {
         self.tool_header_rects.clear();
         self.tool_footer_rects.clear();
         self.tool_disclosures.clear();
+        self.live_tool_calls.clear();
         self.copy_hit_regions.clear();
         self.url_hit_regions.clear();
         self.pending_url_activation = None;
@@ -15025,6 +15273,7 @@ mod tests {
             false,
             ToolDisclosure::Collapsed,
             80,
+            false,
             &mut lines,
         );
         let url_span = lines[0]
@@ -18650,7 +18899,10 @@ mod tests {
         respond_ok(rpc, &final_state, serde_json::json!({"state": after}));
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn session_refresh_yields_to_typing_composer_bindings_and_modals() {
         use crate::keymap::{ChatTabAction, Chord, InputBarAction, overrides};
@@ -18710,7 +18962,10 @@ mod tests {
         overrides::reset();
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn session_refresh_action_imports_external_turn_without_touching_local_owners() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -26994,6 +27249,78 @@ mod tests {
         assert_sibling_capture_refusal_is_rendered(PaneKind::Acp, non_utf8_launch_dir);
     }
 
+    /// `/reload-context` typed and submitted in the Code pane, answered by
+    /// the daemon, and drawn through the app frame: each outcome lands on
+    /// the notice row users see.
+    #[tokio::test]
+    async fn app_frame_shows_each_reload_context_outcome() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let _lock = env_test_lock_async().await;
+        let busy = "a turn is running; reload the context after it finishes";
+        let cases: [(&str, Result<serde_json::Value, &str>, String); 4] = [
+            (
+                "changed",
+                Ok(serde_json::json!({"session_id": "sess-code", "live": true, "changed": true})),
+                crate::i18n::t("zc-reload-context-changed"),
+            ),
+            (
+                "unchanged",
+                Ok(serde_json::json!({"session_id": "sess-code", "live": true, "changed": false})),
+                crate::i18n::t("zc-reload-context-unchanged"),
+            ),
+            (
+                "idle",
+                Ok(serde_json::json!({"session_id": "sess-code", "live": false, "changed": false})),
+                crate::i18n::t("zc-reload-context-idle"),
+            ),
+            ("busy", Err(busy), busy.to_string()),
+        ];
+        for (label, reply, expected) in cases {
+            let (tx, mut rx) = mpsc::channel::<String>(16);
+            let rpc = Arc::new(RpcOutbound::new(tx));
+            let mut code = local_code_chat_with_session(&rpc, "sess-code", "/code/project");
+            let mut chat = local_code_chat_with_session(&rpc, "sess-chat", "/chat/project");
+            chat.pane_kind = PaneKind::Chat;
+            active_state(&mut code)
+                .input_bar
+                .insert_text("/reload-context");
+            let mut term = key_term();
+            let answer = async {
+                let request = next_rpc_request(&mut rx, "reload request expected").await;
+                assert_eq!(request["method"], "session/reload_context", "{label}");
+                assert_eq!(request["params"]["session_id"], "sess-code", "{label}");
+                match &reply {
+                    Ok(result) => respond_ok(&rpc, &request, result.clone()),
+                    Err(message) => respond_err(
+                        &rpc,
+                        &request,
+                        crate::jsonrpc::error_codes::SESSION_BUSY,
+                        message,
+                    ),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    code.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term),
+                    answer,
+                )
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{label}: the reload completes"));
+
+            let mut code = crate::acp::Acp::from_chat_for_test(code);
+            let (rows, content) =
+                draw_app_notice_frame(crate::app::Mode::Acp, &mut chat, &mut code);
+            assert_eq!(content.bottom(), 48, "{label}: the notice has its own row");
+            assert!(
+                rows[48].contains(&expected),
+                "{label}: notice row shows {expected:?}: {:?}",
+                rows[48]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn app_frame_notice_follows_active_pane_and_expires_from_canonical_state() {
         let _guard = crate::test_support::env_test_lock();
@@ -28343,7 +28670,10 @@ mod tests {
         );
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn saved_sessions_distinguish_list_errors_from_an_empty_store() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -28409,9 +28739,10 @@ mod tests {
         }
     }
 
-    // This test intentionally holds the process-global keymap test guard while
-    // async dispatch runs so override-mutating tests cannot race it.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn rtg_9739_composer_enter_and_modifier_enter_dispatch_without_approval() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -29183,6 +29514,7 @@ mod tests {
                 "path": "fixture.txt", "content": "a line that wraps at narrow widths\n".repeat(10)
             }).to_string()),
             result: None,
+            delegate_activity: None,
         });
         s.mark_dirty_append();
         s.rebuild_lines(40);
@@ -30763,6 +31095,291 @@ mod tests {
     }
 
     #[test]
+    fn delegate_activity_finishes_match_agent_and_depth_for_reused_provider_ids() {
+        use zeroclaw_api::agent::{DelegateActivity, DelegateActivityPhase};
+        let mut log = DelegateActivityLog::default();
+        let activity = |agent: &str, depth, phase| DelegateActivity {
+            parent_tool_call_id: "parent".into(),
+            agent: agent.into(),
+            depth,
+            tool_call_id: "call_1".into(),
+            tool_name: "shell".into(),
+            phase,
+        };
+        for (agent, depth) in [("researcher", 0), ("researcher", 1), ("helper", 0)] {
+            log.apply(activity(
+                agent,
+                depth,
+                DelegateActivityPhase::Started {
+                    arguments_summary: String::new(),
+                },
+            ));
+        }
+        log.apply(activity(
+            "researcher",
+            0,
+            DelegateActivityPhase::Finished {
+                success: false,
+                output_preview: String::new(),
+            },
+        ));
+        assert_eq!(log.calls[0].success, Some(false));
+        assert_eq!(log.calls[1].success, None);
+        assert_eq!(log.calls[2].success, None);
+        log.apply(activity(
+            "researcher",
+            1,
+            DelegateActivityPhase::Finished {
+                success: true,
+                output_preview: String::new(),
+            },
+        ));
+        assert_eq!(log.calls[1].success, Some(true));
+        assert_eq!(log.calls[2].success, None);
+    }
+
+    /// A refresh replaces rows with stored history, which has no delegate
+    /// activity; the live card keeps its child calls on the appended and
+    /// the remapped path alike.
+    #[test]
+    fn delegate_activity_survives_session_refresh() {
+        use crate::client::{MessageEntry, MessageEntryKind};
+        let input = serde_json::json!({"agent": "researcher", "prompt": "look"});
+        let mut log = DelegateActivityLog::default();
+        log.calls.push(DelegateChildCall {
+            agent: "researcher".into(),
+            depth: 1,
+            tool_call_id: "child_1".into(),
+            tool_name: "shell".into(),
+            arguments_summary: "ls".into(),
+            success: Some(true),
+        });
+        let mut s = state();
+        s.entries = vec![
+            ChatEntry::UserMessage {
+                text: Some(Arc::from("go")),
+                attachments: vec![],
+            },
+            ChatEntry::Tool {
+                tool_call_id: Arc::from("delegate_1"),
+                name: Arc::from("delegate"),
+                input_json: Arc::from(input.to_string()),
+                result: Some(Arc::from("done")),
+                delegate_activity: Some(Box::new(log.clone())),
+            },
+        ];
+        let message = |role: &str, content: &str| MessageEntry {
+            role: role.into(),
+            content: content.into(),
+            ..Default::default()
+        };
+        let mut messages = vec![
+            message("user", "go"),
+            MessageEntry {
+                role: "assistant".into(),
+                kind: MessageEntryKind::ToolCall,
+                tool_call_id: Some("delegate_1".into()),
+                tool_name: Some("delegate".into()),
+                tool_input: Some(input.clone()),
+                tool_output: Some("done".into()),
+                ..Default::default()
+            },
+            message("assistant", "external answer"),
+        ];
+        let activity_at = |s: &ChatState, index: usize| match &s.entries[index] {
+            ChatEntry::Tool {
+                delegate_activity, ..
+            } => delegate_activity.as_deref().cloned(),
+            other => panic!("row {index} is not a tool: {other:?}"),
+        };
+
+        s.refresh_history(messages.clone(), false).unwrap();
+        assert_eq!(s.entries.len(), 3);
+        assert_eq!(activity_at(&s, 1), Some(log.clone()));
+
+        // Another client's earlier prompt shifts every row.
+        messages.insert(0, message("user", "earlier prompt"));
+        s.refresh_history(messages, false).unwrap();
+        assert_eq!(s.entries.len(), 4);
+        assert_eq!(activity_at(&s, 2), Some(log));
+    }
+
+    #[test]
+    fn delegate_activity_finishes_skip_settled_calls_with_reused_provider_ids() {
+        use zeroclaw_api::agent::{DelegateActivity, DelegateActivityPhase};
+        let mut log = DelegateActivityLog::default();
+        let activity = |phase| DelegateActivity {
+            parent_tool_call_id: "parent".into(),
+            agent: "researcher".into(),
+            depth: 0,
+            tool_call_id: "call_1".into(),
+            tool_name: "shell".into(),
+            phase,
+        };
+        for _ in 0..2 {
+            log.apply(activity(DelegateActivityPhase::Started {
+                arguments_summary: String::new(),
+            }));
+        }
+        for success in [false, true, false] {
+            log.apply(activity(DelegateActivityPhase::Finished {
+                success,
+                output_preview: String::new(),
+            }));
+        }
+        assert_eq!(log.calls[0].success, Some(true));
+        assert_eq!(log.calls[1].success, Some(false));
+    }
+
+    #[test]
+    fn delegate_card_shows_child_activity_while_running_and_keeps_it_after() {
+        use zeroclaw_api::agent::{DelegateActivity, DelegateActivityPhase};
+        let mut s = state();
+        s.apply_update(SessionUpdate::ToolCall {
+            session_id: "sess-1".into(),
+            tool_call_id: "parent".into(),
+            name: "delegate".into(),
+            raw_input: serde_json::json!({"agent": "researcher", "prompt": "Look it up"}),
+        });
+        let activity = |id: &str, phase| SessionUpdate::DelegateActivity {
+            session_id: "sess-1".into(),
+            activity: DelegateActivity {
+                parent_tool_call_id: "parent".into(),
+                agent: "researcher".into(),
+                depth: 0,
+                tool_call_id: id.into(),
+                tool_name: "web_fetch".into(),
+                phase,
+            },
+        };
+        s.apply_update(activity(
+            "c1",
+            DelegateActivityPhase::Started {
+                arguments_summary: "url: https://example.com".into(),
+            },
+        ));
+        let render = |s: &ChatState, disclosure| {
+            let mut lines = Vec::new();
+            render_entry_into(
+                &s.entries()[0],
+                false,
+                false,
+                disclosure,
+                120,
+                true,
+                &mut lines,
+            );
+            rendered_text(&lines)
+        };
+        let running = render(&s, ToolDisclosure::Collapsed);
+        assert!(
+            running.contains("1 child tool calls · now: web_fetch"),
+            "{running}"
+        );
+
+        s.apply_update(activity(
+            "c1",
+            DelegateActivityPhase::Finished {
+                success: true,
+                output_preview: "page".into(),
+            },
+        ));
+        s.apply_update(SessionUpdate::ToolResult {
+            session_id: "sess-1".into(),
+            tool_call_id: "parent".into(),
+            raw_output: "found it".into(),
+        });
+        let done = render(&s, ToolDisclosure::Full);
+        assert!(done.contains("1 child tool calls"), "{done}");
+        assert!(!done.contains("now:"), "{done}");
+        assert!(
+            done.contains("researcher: web_fetch (url: https://example.com)"),
+            "{done}"
+        );
+
+        // Activity for a call that is not a running tool card is ignored.
+        s.apply_update(activity(
+            "c2",
+            DelegateActivityPhase::Started {
+                arguments_summary: String::new(),
+            },
+        ));
+        assert!(!render(&s, ToolDisclosure::Full).contains("2 child tool calls"));
+    }
+
+    #[test]
+    fn cancelled_delegate_card_stops_naming_a_running_child_tool() {
+        use zeroclaw_api::agent::{DelegateActivity, DelegateActivityPhase};
+        let mut s = state();
+        s.turn_in_flight = true;
+        s.apply_update(SessionUpdate::ToolCall {
+            session_id: "sess-1".into(),
+            tool_call_id: "parent".into(),
+            name: "delegate".into(),
+            raw_input: serde_json::json!({"agent": "researcher", "prompt": "Look it up"}),
+        });
+        s.apply_update(SessionUpdate::DelegateActivity {
+            session_id: "sess-1".into(),
+            activity: DelegateActivity {
+                parent_tool_call_id: "parent".into(),
+                agent: "researcher".into(),
+                depth: 0,
+                tool_call_id: "c1".into(),
+                tool_name: "web_fetch".into(),
+                phase: DelegateActivityPhase::Started {
+                    arguments_summary: String::new(),
+                },
+            },
+        });
+        s.tool_disclosures
+            .insert(Arc::from("parent"), ToolDisclosure::Full);
+        let render = |s: &mut ChatState| {
+            s.rebuild_lines(120);
+            rendered_text(&s.transcript_layout.view().cached_lines)
+        };
+        let running = render(&mut s);
+        assert!(running.contains("now: web_fetch"), "{running}");
+        assert!(running.contains("… researcher: web_fetch"), "{running}");
+
+        // Cancelled: no parent result, no child finish.
+        s.settle_turn_lifecycle(false, QueuePauseReason::Generic, true);
+        let settled = render(&mut s);
+        assert!(settled.contains("1 child tool calls"), "{settled}");
+        assert!(!settled.contains("now:"), "{settled}");
+        assert!(
+            settled.contains("· researcher: web_fetch · Result not recorded"),
+            "{settled}"
+        );
+        assert!(!settled.contains("… researcher: web_fetch"), "{settled}");
+    }
+
+    #[test]
+    fn subagent_card_says_waiting_only_while_its_turn_runs() {
+        let mut s = state();
+        s.turn_in_flight = true;
+        s.apply_update(SessionUpdate::ToolCall {
+            session_id: "sess-1".into(),
+            tool_call_id: "child".into(),
+            name: "delegate".into(),
+            raw_input: serde_json::json!({"agent": "reviewer", "prompt": "Inspect the parser"}),
+        });
+        let render = |s: &mut ChatState| {
+            s.rebuild_lines(120);
+            rendered_text(&s.transcript_layout.view().cached_lines)
+        };
+        assert!(render(&mut s).contains("Response:\n    Waiting for response"));
+
+        // The turn ends without a result (cancelled, failed): neutral again.
+        s.settle_turn_lifecycle(false, QueuePauseReason::Generic, true);
+        let settled = render(&mut s);
+        assert!(
+            settled.contains("Response:\n    Result not recorded"),
+            "{settled}"
+        );
+        assert!(!settled.contains("Waiting"));
+    }
+
+    #[test]
     fn subagent_card_live_results_stay_with_the_call_not_the_prompt() {
         let mut s = state();
         for id in ["child-a", "child-b"] {
@@ -30785,7 +31402,15 @@ mod tests {
             .iter()
             .map(|entry| {
                 let mut lines = Vec::new();
-                render_entry_into(entry, false, false, ToolDisclosure::Full, 80, &mut lines);
+                render_entry_into(
+                    entry,
+                    false,
+                    false,
+                    ToolDisclosure::Full,
+                    80,
+                    false,
+                    &mut lines,
+                );
                 rendered_text(&lines)
             })
             .collect::<Vec<_>>();
@@ -30826,6 +31451,7 @@ mod tests {
             false,
             ToolDisclosure::Full,
             80,
+            false,
             &mut lines,
         );
         let text = rendered_text(&lines);
@@ -30854,6 +31480,7 @@ mod tests {
             &input,
             Some(output),
             false,
+            false,
             ToolDisclosure::Full,
         );
         let text = rendered_text(&lines);
@@ -30879,6 +31506,7 @@ mod tests {
                 "delegate",
                 &input.to_string(),
                 Some("Task started"),
+                false,
                 false,
                 ToolDisclosure::Full,
             );
@@ -30906,6 +31534,7 @@ mod tests {
             &input,
             Some(&result),
             false,
+            false,
             ToolDisclosure::Collapsed,
         );
         let collapsed = rendered_text(&collapsed);
@@ -30918,6 +31547,7 @@ mod tests {
             "delegate",
             &input,
             Some(&result),
+            false,
             false,
             ToolDisclosure::Full,
         );
@@ -30935,6 +31565,7 @@ mod tests {
             name: Arc::from("delegate"),
             input_json: Arc::from(input),
             result: Some(Arc::from(result)),
+            delegate_activity: None,
         };
         let copied = clipboard_text(&entry);
         assert!(copied.contains("task-tail"));
@@ -30954,6 +31585,7 @@ mod tests {
                 "spawn_subagent",
                 &input,
                 None,
+                false,
                 false,
                 ToolDisclosure::Full,
             );
@@ -30976,6 +31608,7 @@ mod tests {
                 input,
                 Some(result),
                 false,
+                false,
                 disclosure,
             );
             let text = rendered_text(&lines);
@@ -30995,6 +31628,7 @@ mod tests {
             name: Arc::from("delegate"),
             input_json: Arc::from(input),
             result: Some(Arc::from(result)),
+            delegate_activity: None,
         };
         assert!(clipboard_text(&entry).contains(result));
         for raw in [
@@ -31014,6 +31648,7 @@ mod tests {
                 "delegate",
                 input,
                 Some(raw),
+                false,
                 false,
                 ToolDisclosure::Full,
             );
@@ -31045,6 +31680,7 @@ mod tests {
             &input,
             Some(&result),
             false,
+            false,
             ToolDisclosure::Collapsed,
         );
         let collapsed_text = rendered_text(&collapsed);
@@ -31060,6 +31696,7 @@ mod tests {
             "shell",
             &input,
             Some(&result),
+            false,
             false,
             ToolDisclosure::Full,
         );
@@ -31087,6 +31724,7 @@ mod tests {
             &input,
             Some(&result),
             false,
+            false,
             ToolDisclosure::Full,
         );
 
@@ -31101,6 +31739,7 @@ mod tests {
             name: Arc::from("shell"),
             input_json: Arc::from(input),
             result: Some(Arc::from(result)),
+            delegate_activity: None,
         };
         let copied = clipboard_text(&entry);
         assert!(copied.contains(input_tail));
@@ -31121,6 +31760,7 @@ mod tests {
             "file_edit",
             &edit_input,
             Some("done"),
+            false,
             false,
             ToolDisclosure::Collapsed,
         );
@@ -31147,6 +31787,7 @@ mod tests {
             "file_write",
             &write_input,
             Some(&result),
+            false,
             false,
             ToolDisclosure::Preview,
         );
@@ -31178,6 +31819,7 @@ mod tests {
             &write_input,
             Some(&result),
             false,
+            false,
             ToolDisclosure::Full,
         );
         let full_text = rendered_text(&full_lines);
@@ -31205,6 +31847,7 @@ mod tests {
             &base64_input,
             None,
             false,
+            false,
             ToolDisclosure::Preview,
         );
         let base64_text = rendered_text(&base64_lines);
@@ -31220,6 +31863,7 @@ mod tests {
             "file_write",
             malformed,
             None,
+            false,
             false,
             ToolDisclosure::Preview,
         );
@@ -31273,6 +31917,7 @@ mod tests {
             name: Arc::<str>::from("file_write"),
             input_json: Arc::<str>::from(r#"{"path":"a.txt","content":"raw"}"#),
             result: Some(Arc::<str>::from("written")),
+            delegate_activity: None,
         };
         let copied = clipboard_text(&entry);
         assert!(copied.contains(r#""content":"raw""#));
@@ -31302,6 +31947,7 @@ mod tests {
                     serde_json::json!({"path": path, "content": content.clone()}).to_string(),
                 ),
                 result: Some(Arc::<str>::from("written")),
+                delegate_activity: None,
             });
         }
         state.mark_dirty_full();
@@ -32024,8 +32670,10 @@ mod tests {
             .join("\n")
     }
 
-    // Keep process-global overrides stable across rendering and async dispatch.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn paused_queue_hints_follow_resolved_bindings_in_rendered_input_bar() {
         use crate::keymap::{ChatTabAction, Chord, InputBarAction as KeymapInputAction, overrides};
@@ -35417,7 +36065,10 @@ mod tests {
         assert!(!s.queue_paused());
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn full_queue_rejects_the_send_without_consuming_the_draft() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -36196,6 +36847,7 @@ mod tests {
                     &input,
                     Some(&result),
                     false,
+                    false,
                     ToolDisclosure::Collapsed
                 )
                 .is_some()
@@ -36211,6 +36863,7 @@ mod tests {
                 name,
                 &input,
                 Some(&result),
+                false,
                 false,
                 ToolDisclosure::Full,
             );
@@ -36337,9 +36990,10 @@ mod tests {
         .unwrap()
     }
 
-    // Keymap overrides are process-global; hold the test lock across the
-    // key dispatch so another test cannot remap Enter mid-test.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn elicitation_question_choices_and_answer_are_recorded() {
         let _guard = crate::keymap::overrides::TEST_GUARD
@@ -36400,7 +37054,10 @@ mod tests {
     /// streams in after it, a parallel tool call finishes, and the user
     /// presses Esc. The question appears once, inside the agent's turn, and
     /// no outcome line is added next to the card.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn elicitation_with_a_card_adds_no_outcome_line() {
         let _guard = crate::keymap::overrides::TEST_GUARD
@@ -36516,6 +37173,7 @@ mod tests {
             &input,
             Some("Only A and C now, B waits for the dogfood rebase"),
             false,
+            false,
             ToolDisclosure::Collapsed,
         );
         let text = rendered_text(&lines);
@@ -36546,6 +37204,7 @@ mod tests {
             &input,
             None,
             false,
+            false,
             ToolDisclosure::Full,
         );
         let text = rendered_text(&lines);
@@ -36560,6 +37219,7 @@ mod tests {
             "ask_user",
             &input,
             None,
+            false,
             false,
             ToolDisclosure::Collapsed,
         );
@@ -36582,6 +37242,7 @@ mod tests {
             "poll",
             &serde_json::json!({ "options": choices, "question": "Pick" }).to_string(),
             None,
+            false,
             false,
             ToolDisclosure::Full,
         );
@@ -37690,7 +38351,10 @@ mod tests {
 
     // Up/Down are also chat browse chords. While the slash-command popup is
     // open they must move its highlight, not scroll the transcript.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn arrow_keys_move_the_slash_command_highlight_in_chat_and_code() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -37741,7 +38405,10 @@ mod tests {
     /// is in the transcript and nothing is queued. Refused (no active turn on
     /// the daemon, or a daemon without the method): it lands in the queue as
     /// before, so nothing typed is lost.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn submit_during_a_running_turn_steers_and_falls_back_to_the_queue() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -37841,7 +38508,10 @@ mod tests {
 
     /// A steer that times out may still have reached the turn, so it is not
     /// queued (that could send it twice); the text goes back to the input.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test(start_paused = true)]
     async fn an_unanswered_steer_returns_the_text_to_the_input_instead_of_queueing() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -37953,9 +38623,10 @@ mod tests {
         }
     }
 
-    // Keymap overrides are process-global; retain the existing test lock across
-    // async dispatch so another override test cannot change the routing basis.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn composer_editing_precedes_queue_and_cancel_in_chat_and_code() {
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -38032,7 +38703,10 @@ mod tests {
         }
     }
 
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     #[tokio::test]
     async fn composer_vertical_navigation_precedes_transcript_in_chat_and_code() {
         use crate::keymap::{Chord, InputBarAction as A, overrides};

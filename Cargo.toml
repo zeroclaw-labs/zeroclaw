@@ -8,6 +8,8 @@ members = [
   "crates/zeroclaw-infra",
   "crates/zeroclaw-observability",
   "crates/zeroclaw-security",
+  "crates/zeroclaw-service",
+  "crates/zeroclaw-tunnel",
   "crates/zeroclaw-i18n",
   "crates/zeroclaw-config",
   "crates/zeroclaw-dist",
@@ -68,6 +70,8 @@ zeroclaw-infra = { path = "crates/zeroclaw-infra", version = "0.9.0" }
 zeroclaw-i18n = { path = "crates/zeroclaw-i18n", version = "0.9.0" }
 zeroclaw-observability = { path = "crates/zeroclaw-observability", version = "0.9.0" }
 zeroclaw-security = { path = "crates/zeroclaw-security", version = "0.9.0" }
+zeroclaw-service = { path = "crates/zeroclaw-service", version = "0.9.0" }
+zeroclaw-tunnel = { path = "crates/zeroclaw-tunnel", version = "0.9.0" }
 zeroclaw-config = { path = "crates/zeroclaw-config", version = "0.9.0", default-features = false }
 zeroclaw-dist = { path = "crates/zeroclaw-dist", version = "0.9.0" }
 zeroclaw-log = { path = "crates/zeroclaw-log", version = "0.9.0" }
@@ -237,6 +241,9 @@ crossterm = { version = "0.29", optional = true }
 
 # Binary discovery (init system detection)
 which = { version = "8.0", optional = true }
+# Pattern matching for routines event matcher (behind agent-runtime)
+glob = { version = "0.3", optional = true }
+regex = { version = "1.10", optional = true }
 
 # WebSocket client channels (Discord/Lark/DingTalk/Nostr)
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"], optional = true }
@@ -361,6 +368,8 @@ agent-runtime = [
     "dep:zeroclaw-runtime", "dep:zeroclaw-eval", "dep:zeroclaw-channels", "dep:zeroclaw-tools",
     "dep:rusqlite",
     "dep:which",
+    "dep:glob",
+    "dep:regex",
     "dep:crossterm",
     "dep:tokio-tungstenite",
     "dep:rustls",
