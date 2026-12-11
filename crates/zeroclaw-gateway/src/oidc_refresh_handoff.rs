@@ -74,8 +74,8 @@ impl RefreshHandoff {
             })
     }
 
-    // Until #12707's per-provider opt-in is implemented, production never
-    // stages or seals a grant. In particular, secrets encryption is not opt-in.
+    // Production retention requires explicit per-provider opt-in.
+    // Enabling secrets encryption alone does not authorize it.
     fn provider_opted_in(&self, _alias: &str) -> bool {
         #[cfg(test)]
         if self.eligible_alias.as_deref() == Some(_alias) {
