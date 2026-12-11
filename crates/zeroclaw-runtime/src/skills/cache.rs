@@ -475,11 +475,12 @@ mod tests {
         // Rewrite with same byte length, then forcibly restore the original mtime
         // so length + mtime are byte-for-byte identical to the cached state.
         std::fs::write(&skill_md, "BBBB\n").unwrap();
-        std::fs::set_times(
-            &skill_md,
-            std::fs::FileTimes::new().set_modified(original_mtime),
-        )
-        .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&skill_md)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(original_mtime))
+            .unwrap();
         let after = std::fs::metadata(&skill_md).unwrap().modified().unwrap();
         assert_eq!(after, original_mtime, "test precondition: mtime restored");
         assert_eq!(

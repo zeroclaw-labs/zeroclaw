@@ -1,7 +1,6 @@
 //! Render Markdown for SimpleX's small native text formatting language.
 //!
-//! The JavaScript bridge remains authoritative for this derived view. This
-//! module mirrors its token handling, including the bounded-message fallback.
+//! Rendering is local to the adapter, including the bounded-message fallback.
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 use std::ops::Range;

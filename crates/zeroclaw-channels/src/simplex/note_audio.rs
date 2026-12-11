@@ -55,7 +55,7 @@
 //! [`inspect_audio`] decodes only enough information to count playable frames
 //! and stop at the duration bound. [`encode_voice_note`] performs the complete
 //! provider-format -> AAC-LC -> finalized M4A pipeline and verifies the result.
-//! [`decode_playback`] decodes and downmixes provider audio to bounded mono
+//! `decode_playback` (with `simplex-native-call`) decodes and downmixes provider audio to bounded mono
 //! 48 kHz PCM for the native call audio graph.
 //! These functions are synchronous and CPU-bound, so an async caller should run
 //! them in `tokio::task::spawn_blocking`.

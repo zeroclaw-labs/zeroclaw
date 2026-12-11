@@ -24,8 +24,6 @@ jobs:
         include:
           - name: Web
             directory: web
-          - name: SimpleX bridge
-            directory: contrib/simplex
     env:
       AUDIT_DIRECTORY: ${{ matrix.directory }}
     steps:

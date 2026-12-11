@@ -739,7 +739,12 @@ mod tests {
 
         std::fs::write(crl.path(), format!("{fp}\n")).unwrap();
         let times = std::fs::FileTimes::new().set_modified(fixed_mtime);
-        std::fs::set_times(crl.path(), times).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(crl.path())
+            .unwrap()
+            .set_times(times)
+            .unwrap();
         let err = verifier
             .verify_client_cert(&leaf_der, &[], now)
             .unwrap_err()
