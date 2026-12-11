@@ -56,7 +56,7 @@ pub use backend::{
     memory_backend_profile, selectable_memory_backends,
 };
 pub use lucid::LucidMemory;
-pub use markdown::MarkdownMemory;
+pub use markdown::{MarkdownMemory, daily_note_date};
 pub use none::NoneMemory;
 pub use policy::PolicyEnforcer;
 #[cfg(feature = "memory-postgres")]

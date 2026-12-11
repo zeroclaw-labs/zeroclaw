@@ -310,13 +310,27 @@ fn stored_on(timestamp: &str) -> Option<&str> {
     ok.then_some(date)
 }
 
-/// Whether an entry stored at `timestamp` (RFC 3339) is younger than
-/// `max_age_days` at `now`. A timestamp that does not parse is not, so the
-/// gate never injects an entry it cannot date.
+/// How long before `now` an entry with the backend's `timestamp` was stored.
+/// An RFC 3339 timestamp is aged to the instant; a Markdown daily note's
+/// date stem is aged in whole local days, so a note dated today is 0 days
+/// old. Any other timestamp has no age.
+fn stored_age(timestamp: &str, now: chrono::DateTime<chrono::Utc>) -> Option<chrono::Duration> {
+    if let Ok(stored) = chrono::DateTime::parse_from_rfc3339(timestamp) {
+        return Some(now.signed_duration_since(stored));
+    }
+    let stored = zeroclaw_memory::daily_note_date(timestamp)?;
+    Some(
+        now.with_timezone(&chrono::Local)
+            .date_naive()
+            .signed_duration_since(stored),
+    )
+}
+
+/// Whether an entry is younger than `max_age_days` at `now`. An entry with
+/// no age is not, so the gate never injects an entry it cannot date.
 fn stored_within(timestamp: &str, max_age_days: u32, now: chrono::DateTime<chrono::Utc>) -> bool {
-    chrono::DateTime::parse_from_rfc3339(timestamp).is_ok_and(|stored| {
-        now.signed_duration_since(stored) < chrono::Duration::days(i64::from(max_age_days))
-    })
+    stored_age(timestamp, now)
+        .is_some_and(|age| age < chrono::Duration::days(i64::from(max_age_days)))
 }
 
 pub async fn render_memory_context(
@@ -1328,6 +1342,24 @@ mod tests {
         assert!(!stored_within(&at(0), 0, now), "0 days injects nothing");
     }
 
+    #[test]
+    fn stored_within_ages_a_markdown_daily_note_by_its_local_date() {
+        let now = chrono::Utc::now();
+        let today = now.with_timezone(&chrono::Local).date_naive();
+        let day = |days: i64| (today - chrono::Duration::days(days)).format("%Y-%m-%d");
+        assert!(stored_within(&day(0).to_string(), 14, now));
+        assert!(stored_within(&day(13).to_string(), 14, now));
+        assert!(!stored_within(&day(14).to_string(), 14, now));
+        assert!(stored_within(&format!("{}-0800", day(1)), 14, now));
+        assert!(stored_within(&format!("{}_notes", day(1)), 14, now));
+        assert!(!stored_within(&format!("{}_notes", day(30)), 14, now));
+        assert!(
+            !stored_within("MEMORY", 14, now),
+            "an undated stem is refused"
+        );
+        assert!(!stored_within(&format!("{}x", day(0)), 14, now));
+    }
+
     #[tokio::test]
     async fn the_age_gate_drops_entries_stored_too_long_before_the_turn() {
         let now = chrono::Utc::now();
@@ -1379,6 +1411,44 @@ mod tests {
 
         let ungated = render(None).await;
         assert!(ungated.contains("old: old fact"), "{ungated}");
+    }
+
+    #[tokio::test]
+    async fn the_age_gate_keeps_a_fresh_markdown_daily_note_and_drops_an_expired_one() {
+        let today = chrono::Local::now().date_naive();
+        let daily = |key: &str, content: &str, days: i64| MemoryEntry {
+            timestamp: (today - chrono::Duration::days(days))
+                .format("%Y-%m-%d")
+                .to_string(),
+            ..entry(key, content, MemoryCategory::Daily, Some(0.9))
+        };
+        let mem = FixtureMemory::with(vec![
+            daily("fresh_note", "fresh daily fact", 0),
+            daily("old_note", "old daily fact", 20),
+        ]);
+        let rendered = render_memory_context(
+            &mem,
+            &RecordingObserver::default(),
+            "fact",
+            &[],
+            &MemoryInjectConfig {
+                max_age_days: Some(14),
+                ..Default::default()
+            },
+            false,
+            TurnMeta {
+                parent_agent_alias: None,
+                agent_alias: None,
+                turn_id: "t",
+                channel_name: "test",
+            },
+        )
+        .await;
+        assert!(
+            rendered.contains("fresh_note: fresh daily fact"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("old_note: old daily fact"), "{rendered}");
     }
 
     /// The golden fixture corpus: a near-duplicate pair (single-entry pools

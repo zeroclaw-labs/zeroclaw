@@ -24,10 +24,7 @@ fn entry_in_window(
         }
         return true;
     }
-    // Daily logs can have a suffix, such as `2026-01-02-0800` or `2026-01-02_notes`.
-    if let Ok((date, suffix)) = NaiveDate::parse_and_remainder(timestamp, "%Y-%m-%d")
-        && (suffix.is_empty() || suffix.starts_with(['-', '_']))
-    {
+    if let Some(date) = daily_note_date(timestamp) {
         if let Some(s) = since
             && date < s.date_naive()
         {
@@ -42,6 +39,15 @@ fn entry_in_window(
     }
     // Non-date stems (e.g. MEMORY.md) are evergreen; never window-filtered.
     true
+}
+
+/// The date of a daily note from its file stem, which is also the timestamp
+/// this backend returns for the note's entries. Daily notes can have a
+/// suffix, such as `2026-01-02-0800` or `2026-01-02_notes`. Other stems
+/// (`MEMORY`) have no date.
+pub fn daily_note_date(stem: &str) -> Option<NaiveDate> {
+    let (date, suffix) = NaiveDate::parse_and_remainder(stem, "%Y-%m-%d").ok()?;
+    (suffix.is_empty() || suffix.starts_with(['-', '_'])).then_some(date)
 }
 
 pub struct MarkdownMemory {

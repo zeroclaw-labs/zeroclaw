@@ -13668,11 +13668,13 @@ pub struct MemoryConfig {
     /// live turn it is prepended to.
     #[serde(default = "default_true")]
     pub recall_date_stamp: bool,
-    /// Inject a recalled memory into a turn only if it was first stored fewer
-    /// than this many days before the turn. Unset (the default) injects
-    /// memories of any age. Age counts from when the memory was first stored:
-    /// re-saving it under the same key does not make it younger. A memory
-    /// whose stored date cannot be read is not injected while this is set.
+    /// Inject a recalled memory into a turn only if the timestamp its backend
+    /// returns is fewer than this many days before the turn. Unset (the
+    /// default) injects memories of any age. What the timestamp means depends
+    /// on the backend: SQLite keeps the first-stored time when a key is saved
+    /// again, Qdrant replaces it, and Markdown daily notes carry their date.
+    /// A memory whose timestamp cannot be read as a date is not injected
+    /// while this is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inject_max_age_days: Option<u32>,
 
