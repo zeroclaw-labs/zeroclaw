@@ -58,4 +58,20 @@ tokio::task_local! {
     /// Native extended thinking parameters, set by the outer orchestration
     /// functions and read by `run_tool_call_loop` when building `ChatRequest`.
     pub static NATIVE_THINKING_OVERRIDE: Option<crate::model_provider::NativeThinkingParams>;
+
+    /// Reasoning effort (`minimal` through `xhigh`) for the current turn,
+    /// derived from its thinking level and scoped beside
+    /// `NATIVE_THINKING_OVERRIDE`. OpenAI-style providers send it in place of
+    /// their configured `reasoning_effort`, under the same model eligibility
+    /// rules.
+    pub static REASONING_EFFORT_OVERRIDE: Option<&'static str>;
+}
+
+/// The current turn's [`REASONING_EFFORT_OVERRIDE`]; `None` outside a scope.
+/// Read it before spawning: task-locals do not cross `spawn!`.
+pub fn reasoning_effort_override() -> Option<&'static str> {
+    REASONING_EFFORT_OVERRIDE
+        .try_with(|effort| *effort)
+        .ok()
+        .flatten()
 }

@@ -103,7 +103,9 @@ impl ThinkingDisplayMode {
 pub struct ThinkingConfig {
     #[serde(default)]
     pub default_level: ThinkingLevel,
-    /// Enables provider-native thinking parameters when the selected level has a budget.
+    /// Enables provider-native thinking parameters: a thinking budget when
+    /// the selected level has a budget, and for OpenAI-style providers a
+    /// per-turn `reasoning_effort` when the level differs from `default_level`.
     #[serde(default)]
     pub native_thinking: bool,
     #[serde(default)]
@@ -135,6 +137,22 @@ impl ThinkingConfig {
                 .copied()
                 .unwrap_or(default),
         )
+    }
+
+    /// Per-turn `reasoning_effort` for OpenAI-style providers. Set only with
+    /// `native_thinking` and for a level other than `default_level`, whose
+    /// turns keep `runtime.reasoning_effort` or the provider's default.
+    pub fn reasoning_effort_for(&self, level: ThinkingLevel) -> Option<&'static str> {
+        if !self.native_thinking || level == self.default_level {
+            return None;
+        }
+        Some(match level {
+            ThinkingLevel::Off | ThinkingLevel::Minimal => "minimal",
+            ThinkingLevel::Low => "low",
+            ThinkingLevel::Medium => "medium",
+            ThinkingLevel::High => "high",
+            ThinkingLevel::Max => "xhigh",
+        })
     }
 
     pub fn warn_unknown_budget_keys(&self) {
@@ -1110,5 +1128,42 @@ mod tests {
     #[test]
     fn thinking_level_default_is_medium() {
         assert_eq!(ThinkingLevel::default(), ThinkingLevel::Medium);
+    }
+
+    #[test]
+    fn reasoning_effort_for_maps_levels_only_with_native_thinking() {
+        let config = ThinkingConfig {
+            default_level: ThinkingLevel::High,
+            native_thinking: true,
+            ..ThinkingConfig::default()
+        };
+        assert_eq!(
+            config.reasoning_effort_for(ThinkingLevel::Off),
+            Some("minimal")
+        );
+        assert_eq!(
+            config.reasoning_effort_for(ThinkingLevel::Minimal),
+            Some("minimal")
+        );
+        assert_eq!(config.reasoning_effort_for(ThinkingLevel::Low), Some("low"));
+        assert_eq!(
+            config.reasoning_effort_for(ThinkingLevel::Medium),
+            Some("medium")
+        );
+        assert_eq!(
+            config.reasoning_effort_for(ThinkingLevel::High),
+            None,
+            "the default level keeps the provider's configured effort"
+        );
+        assert_eq!(
+            config.reasoning_effort_for(ThinkingLevel::Max),
+            Some("xhigh")
+        );
+
+        let prompt_only = ThinkingConfig {
+            native_thinking: false,
+            ..config
+        };
+        assert_eq!(prompt_only.reasoning_effort_for(ThinkingLevel::Max), None);
     }
 }

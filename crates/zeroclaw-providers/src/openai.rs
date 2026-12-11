@@ -1160,6 +1160,19 @@ impl OpenAiResponsesModelProvider {
         }
     }
 
+    /// `reasoning.effort` for `model`: this turn's effort fitted to a
+    /// reasoning model, else the configured one.
+    fn reasoning_effort_for_model(
+        &self,
+        model: &str,
+        turn_effort: Option<&'static str>,
+    ) -> Option<String> {
+        turn_effort
+            .filter(|_| super::is_openai_reasoning_model(model))
+            .map(|effort| super::turn_reasoning_effort_for_model(model, effort).to_string())
+            .or_else(|| self.reasoning_effort.clone())
+    }
+
     fn build_request(
         &self,
         instructions: Option<String>,
@@ -1171,11 +1184,8 @@ impl OpenAiResponsesModelProvider {
     ) -> ResponsesApiRequest {
         let has_tools = has_responses_tools(tools.as_deref());
         let reasoning = self
-            .reasoning_effort
-            .as_deref()
-            .map(|effort| ResponsesApiReasoning {
-                effort: effort.to_string(),
-            });
+            .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override())
+            .map(|effort| ResponsesApiReasoning { effort });
         ResponsesApiRequest {
             model: model.to_string(),
             input,
@@ -1543,7 +1553,8 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         // not task-locals, so the conversation scope is unreadable inside.
         let opencode_session = self.opencode_session_value();
         let count_tokens = options.count_tokens;
-        let reasoning_effort = self.reasoning_effort.clone();
+        let reasoning_effort =
+            self.reasoning_effort_for_model(&model, zeroclaw_api::reasoning_effort_override());
         let max_tokens = self.max_tokens;
         let client = self.streaming_client();
         let idle_timeout = super::stream_idle_timeout(self.timeout_secs);
@@ -1556,11 +1567,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             let tools = convert_tools(tools_owned.as_deref());
             let tools_count = tools.as_ref().map_or(0, Vec::len);
             let has_tools = has_responses_tools(tools.as_deref());
-            let reasoning = reasoning_effort
-                .as_deref()
-                .map(|effort| ResponsesApiReasoning {
-                    effort: effort.to_string(),
-                });
+            let reasoning = reasoning_effort.map(|effort| ResponsesApiReasoning { effort });
             let req = ResponsesApiRequest {
                 model,
                 input,
@@ -3738,6 +3745,42 @@ mod tests {
             Some("high"),
             ".reasoning_effort(Some(\"high\")) must surface as reasoning.effort = \"high\" on the wire body"
         );
+    }
+
+    #[tokio::test]
+    async fn responses_request_prefers_turn_reasoning_effort_for_reasoning_models() {
+        let provider = OpenAiResponsesModelProvider::builder("openai")
+            .credential(None)
+            .reasoning_effort(Some("low".to_string()))
+            .build();
+        let effort = |model: &'static str| {
+            let req = provider.build_request(
+                None,
+                vec![serde_json::json!({"role": "user", "content": "hi"})],
+                None,
+                model,
+                None,
+                false,
+            );
+            serde_json::to_value(&req)
+                .expect("ResponsesApiRequest must serialize")
+                .pointer("/reasoning/effort")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        };
+
+        zeroclaw_api::REASONING_EFFORT_OVERRIDE
+            .scope(Some("xhigh"), async {
+                assert_eq!(effort("gpt-5.2").as_deref(), Some("xhigh"));
+                assert_eq!(effort("o3").as_deref(), Some("high"));
+                assert_eq!(
+                    effort("gpt-4o").as_deref(),
+                    Some("low"),
+                    "non-reasoning models keep the configured effort"
+                );
+            })
+            .await;
+        assert_eq!(effort("o3").as_deref(), Some("low"));
     }
 
     #[test]

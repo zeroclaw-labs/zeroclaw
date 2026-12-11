@@ -1319,8 +1319,16 @@ impl OpenAiCompatibleModelProvider {
         self.merge_system_into_user || Self::model_requires_system_merge(model)
     }
 
-    fn reasoning_effort_for_model(&self, model: &str) -> Option<String> {
-        let effort = self.reasoning_effort.as_ref()?;
+    /// The `reasoning_effort` to send for `model`: this turn's effort fitted
+    /// to the model, else the configured one.
+    fn reasoning_effort_for_model(
+        &self,
+        model: &str,
+        turn_effort: Option<&'static str>,
+    ) -> Option<String> {
+        let effort = turn_effort
+            .map(|effort| super::turn_reasoning_effort_for_model(model, effort))
+            .or(self.reasoning_effort.as_deref())?;
         // The name filter below exists because some OpenAI-compatible
         // backends reject unknown request params (HTTP 400 for
         // `reasoning_effort` on models they do not treat as reasoners).
@@ -1328,7 +1336,7 @@ impl OpenAiCompatibleModelProvider {
         // GLM/Kimi/DeepSeek/Qwen-style reasoners behind OpenAI-compatible
         // gateways commonly do — can bypass the filter per provider.
         if self.reasoning_effort_passthrough {
-            return Some(effort.clone());
+            return Some(effort.to_string());
         }
         if self.name == "MiniMax" && model.eq_ignore_ascii_case("MiniMax-M4") {
             return matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
@@ -1339,21 +1347,10 @@ impl OpenAiCompatibleModelProvider {
             .next()
             .unwrap_or(model)
             .to_ascii_lowercase();
-        // gpt-5*-chat-latest (gpt-5-chat-latest, gpt-5.1-chat-latest, ...) are
-        // OpenAI's non-reasoning chat-router models; the Chat Completions API
-        // rejects reasoning_effort for them. Treat them as a distinct family, the
-        // same way the native openai.rs provider already special-cases them.
-        let is_gpt5_chat_latest = id.starts_with("gpt-5") && id.ends_with("-chat-latest");
-        let is_openai_reasoning_model = id == "o1"
-            || id.starts_with("o1-")
-            || id == "o3"
-            || id.starts_with("o3-")
-            || id == "o4"
-            || id.starts_with("o4-")
-            || (id.starts_with("gpt-5") && !is_gpt5_chat_latest);
         let is_likely_codex_supported = id.contains("codex") && id.starts_with("gpt-");
 
-        (is_openai_reasoning_model || is_likely_codex_supported).then(|| effort.clone())
+        (super::is_openai_reasoning_model(model) || is_likely_codex_supported)
+            .then(|| effort.to_string())
     }
 
     async fn resolve_credential(&self) -> anyhow::Result<Option<String>> {
@@ -1555,7 +1552,8 @@ impl OpenAiCompatibleModelProvider {
             temperature: shape.temperature,
             stream: Some(false),
             stream_options: None,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             tool_stream: None,
             tools: None,
             tool_choice: None,
@@ -3242,7 +3240,8 @@ impl OpenAiCompatibleModelProvider {
             // Non-streaming path; `usage` is on the final response body, not
             // gated on `stream_options.include_usage`.
             stream_options: None,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             tool_stream: self.tool_stream_for_tools(has_tool_entries),
             tools,
             tool_choice,
@@ -3273,7 +3272,8 @@ impl OpenAiCompatibleModelProvider {
             temperature: shape.temperature,
             stream: Some(false),
             stream_options: None,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             tool_stream: self.tool_stream_for_tools(has_tool_entries),
             tools,
             tool_choice: has_tool_entries.then(|| "auto".to_string()),
@@ -3313,6 +3313,7 @@ impl OpenAiCompatibleModelProvider {
         merge: bool,
         system_merged: bool,
         thinking: Option<zeroclaw_api::model_provider::NativeThinkingParams>,
+        turn_effort: Option<&'static str>,
     ) -> NativeChatRequest {
         // Guard on the converted tools being non-empty (not just the raw
         // input being non-empty): convert_tool_specs_for_model can sanitize
@@ -3347,7 +3348,7 @@ impl OpenAiCompatibleModelProvider {
             model: model.to_string(),
             messages,
             temperature: shape.temperature,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self.reasoning_effort_for_model(model, turn_effort),
             tool_stream: if options_enabled {
                 self.tool_stream_for_tools(true)
             } else {
@@ -4449,7 +4450,8 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             temperature,
             stream: Some(false),
             stream_options: None,
-            reasoning_effort: self.reasoning_effort_for_model(model),
+            reasoning_effort: self
+                .reasoning_effort_for_model(model, zeroclaw_api::reasoning_effort_override()),
             tool_stream: None,
             tools: None,
             tool_choice: None,
@@ -4685,8 +4687,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             .get("tools")
             .and_then(serde_json::Value::as_array)
             .map_or(0, Vec::len);
-        let reasoning_effort_omitted =
-            self.reasoning_effort.is_some() && payload.get("reasoning_effort").is_none();
+        let reasoning_effort_omitted = (self.reasoning_effort.is_some()
+            || zeroclaw_api::reasoning_effort_override().is_some())
+            && payload.get("reasoning_effort").is_none();
         let reasoning_effort_omission_reason =
             reasoning_effort_omitted.then_some("model_ineligible");
         if ::zeroclaw_log::debug_enabled() {
@@ -4835,9 +4838,10 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
         let provider = self.clone();
         // Resolved here, not in the spawned task: `spawn!` propagates the
-        // tracing span but not task-locals, so the conversation scope is
-        // unreadable past this point.
+        // tracing span but not task-locals, so the conversation and
+        // reasoning-effort scopes are unreadable past this point.
         let opencode_session = self.opencode_session_value();
+        let turn_effort = zeroclaw_api::reasoning_effort_override();
         let messages_owned: Vec<ChatMessage> = request.messages.to_vec();
         let tools_owned: Option<Vec<zeroclaw_api::tool::ToolSpec>> =
             request.tools.map(<[zeroclaw_api::tool::ToolSpec]>::to_vec);
@@ -4872,9 +4876,10 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             let tools = provider.convert_tool_specs_for_model(tools_owned.as_deref(), &model);
             let tools_count = tools.as_ref().map_or(0, Vec::len);
             let has_tools = tools_count > 0;
-            let reasoning_effort = provider.reasoning_effort_for_model(&model);
-            let reasoning_effort_omitted =
-                provider.reasoning_effort.is_some() && reasoning_effort.is_none();
+            let reasoning_effort = provider.reasoning_effort_for_model(&model, turn_effort);
+            let reasoning_effort_omitted = (provider.reasoning_effort.is_some()
+                || turn_effort.is_some())
+                && reasoning_effort.is_none();
             let reasoning_effort_omission_reason =
                 reasoning_effort_omitted.then_some("model_ineligible");
 
@@ -4888,6 +4893,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     merge,
                     system_merged,
                     thinking_owned,
+                    turn_effort,
                 ))
             } else {
                 let mut messages: Vec<Message> = effective_messages
@@ -5088,9 +5094,10 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
     ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
         let provider = self.clone();
         // Resolved here, not in the spawned task: `spawn!` propagates the
-        // tracing span but not task-locals, so the conversation scope is
-        // unreadable past this point.
+        // tracing span but not task-locals, so the conversation and
+        // reasoning-effort scopes are unreadable past this point.
         let opencode_session = self.opencode_session_value();
+        let turn_effort = zeroclaw_api::reasoning_effort_override();
         let system_prompt_owned: Option<String> = system_prompt.map(str::to_string);
         let message_owned = message.to_string();
         let model = model.to_string();
@@ -5157,7 +5164,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 stream_options: options_enabled.then_some(StreamOptionsBody {
                     include_usage: true,
                 }),
-                reasoning_effort: provider.reasoning_effort_for_model(&model),
+                reasoning_effort: provider.reasoning_effort_for_model(&model, turn_effort),
                 tool_stream: None,
                 tools: None,
                 tool_choice: None,
@@ -5266,9 +5273,10 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
     ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
         let provider = self.clone();
         // Resolved here, not in the spawned task: `spawn!` propagates the
-        // tracing span but not task-locals, so the conversation scope is
-        // unreadable past this point.
+        // tracing span but not task-locals, so the conversation and
+        // reasoning-effort scopes are unreadable past this point.
         let opencode_session = self.opencode_session_value();
+        let turn_effort = zeroclaw_api::reasoning_effort_override();
         let messages_owned: Vec<ChatMessage> = messages.to_vec();
         let model = model.to_string();
         let count_tokens = options.count_tokens;
@@ -5311,7 +5319,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                 stream_options: options_enabled.then_some(StreamOptionsBody {
                     include_usage: true,
                 }),
-                reasoning_effort: provider.reasoning_effort_for_model(&model),
+                reasoning_effort: provider.reasoning_effort_for_model(&model, turn_effort),
                 tool_stream: None,
                 tools: None,
                 tool_choice: None,
@@ -6926,6 +6934,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         ))
         .unwrap();
 
@@ -6958,6 +6967,7 @@ mod tests {
             true,
             false,
             false,
+            None,
             None,
         ))
         .unwrap();
@@ -7117,6 +7127,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert!(
@@ -7151,6 +7162,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert!(with_tools.get("thinking").is_none());
@@ -7165,6 +7177,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert!(
@@ -8133,6 +8146,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8155,6 +8169,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8548,6 +8563,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -8576,6 +8592,7 @@ mod tests {
             false,
             false,
             Some(params),
+            None,
         ))
         .unwrap();
         assert_eq!(
@@ -13395,52 +13412,150 @@ mod tests {
             .build();
 
         assert_eq!(
-            model_provider.reasoning_effort_for_model("o1-preview"),
+            model_provider.reasoning_effort_for_model("o1-preview", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("openai/o3-mini"),
+            model_provider.reasoning_effort_for_model("openai/o3-mini", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("o4-mini"),
+            model_provider.reasoning_effort_for_model("o4-mini", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("gpt-5"),
+            model_provider.reasoning_effort_for_model("gpt-5", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("gpt-5.3-codex"),
+            model_provider.reasoning_effort_for_model("gpt-5.3-codex", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("openai/gpt-5"),
+            model_provider.reasoning_effort_for_model("openai/gpt-5", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("gpt-5-chat-latest"),
+            model_provider.reasoning_effort_for_model("gpt-5-chat-latest", None),
             None,
             "gpt-5*-chat-latest are non-reasoning chat-router models and must not receive reasoning_effort",
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("gpt-5.1-chat-latest"),
+            model_provider.reasoning_effort_for_model("gpt-5.1-chat-latest", None),
             None,
             "gpt-5*-chat-latest are non-reasoning chat-router models and must not receive reasoning_effort",
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("gpt-4-codex"),
+            model_provider.reasoning_effort_for_model("gpt-4-codex", None),
             Some("high".to_string())
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("llama-3-codex"),
+            model_provider.reasoning_effort_for_model("llama-3-codex", None),
             None,
             "generic codex-like model names must not receive OpenAI-only reasoning_effort",
         );
         assert_eq!(
-            model_provider.reasoning_effort_for_model("llama-3.3-70b"),
+            model_provider.reasoning_effort_for_model("llama-3.3-70b", None),
             None
         );
+    }
+
+    #[test]
+    fn turn_reasoning_effort_wins_over_configured_and_fits_the_model() {
+        let configured = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url("https://example.com")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .reasoning_effort(Some("low".to_string()))
+            .build();
+        let unconfigured = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url("https://example.com")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .build();
+        let passthrough = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url("https://example.com")
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .with_reasoning_effort_passthrough()
+            .build();
+
+        assert_eq!(
+            configured.reasoning_effort_for_model("gpt-5", Some("high")),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            unconfigured.reasoning_effort_for_model("o4-mini", Some("medium")),
+            Some("medium".to_string())
+        );
+        assert_eq!(
+            unconfigured.reasoning_effort_for_model("o4-mini", Some("xhigh")),
+            Some("high".to_string()),
+            "xhigh is clamped for models that reject it"
+        );
+        assert_eq!(
+            unconfigured.reasoning_effort_for_model("gpt-5.2", Some("xhigh")),
+            Some("xhigh".to_string())
+        );
+        assert_eq!(
+            unconfigured.reasoning_effort_for_model("llama-3.3-70b", Some("high")),
+            None,
+            "the model filter applies to the turn effort too"
+        );
+        assert_eq!(
+            passthrough.reasoning_effort_for_model("glm-4.6", Some("high")),
+            Some("high".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_request_carries_turn_reasoning_effort() {
+        use futures_util::StreamExt as _;
+
+        let (addr, bodies, server) = spawn_reasoning_rejecting_endpoint(true).await;
+        let provider = OpenAiCompatibleModelProvider::builder("test")
+            .display_name("test")
+            .base_url(&format!("http://{addr}"))
+            .credential(None)
+            .auth_style(AuthStyle::Bearer)
+            .reasoning_effort(Some("low".to_string()))
+            .build();
+        let messages = vec![ChatMessage::user("hello")];
+
+        let events = zeroclaw_api::REASONING_EFFORT_OVERRIDE
+            .scope(Some("high"), async {
+                provider
+                    .stream_chat(
+                        crate::traits::ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                            thinking: None,
+                        },
+                        "gpt-5",
+                        None,
+                        StreamOptions {
+                            enabled: true,
+                            count_tokens: false,
+                        },
+                    )
+                    .collect::<Vec<_>>()
+                    .await
+            })
+            .await;
+        assert!(events.iter().all(Result::is_ok));
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(
+            bodies[0]
+                .get("reasoning_effort")
+                .and_then(serde_json::Value::as_str),
+            Some("high")
+        );
+        server.abort();
     }
 
     #[tokio::test]

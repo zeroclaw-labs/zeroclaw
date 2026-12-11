@@ -2452,9 +2452,8 @@ async fn run_inner(
                         runtime.shell_profile().as_ref(),
                     )?;
                 }
-                match zeroclaw_api::NATIVE_THINKING_OVERRIDE
+                match thinking_params
                     .scope(
-                        thinking_params.native_thinking,
                         TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                             cost_tracking_context.clone(),
                             run_tool_call_loop(ToolLoop {
@@ -3117,9 +3116,8 @@ async fn run_inner(
                             runtime.shell_profile().as_ref(),
                         )?;
                     }
-                    match zeroclaw_api::NATIVE_THINKING_OVERRIDE
+                    match thinking_params
                         .scope(
-                            thinking_params.native_thinking,
                             TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                                 cost_tracking_context.clone(),
                                 run_tool_call_loop(ToolLoop {
@@ -4409,73 +4407,70 @@ async fn process_message_inner(
             .as_ref()
             .map(|c| c as &dyn zeroclaw_api::channel::Channel);
 
-        zeroclaw_api::NATIVE_THINKING_OVERRIDE
-            .scope(
-                thinking_params.native_thinking,
-                agent_turn_with_sop_reassembly(
-                    Some(&config),
-                    model_provider.as_ref(),
-                    &mut history,
-                    &mut history_has_trim_breadcrumb,
-                    &mut None,
-                    &tools_registry,
-                    observer.as_ref(),
-                    &model_provider_ref,
-                    &model_name,
-                    effective_temperature,
-                    true,
-                    "daemon",
-                    None,
-                    &config.multimodal,
-                    agent.resolved.max_tool_iterations,
-                    Some(&approval_manager),
-                    // The same policy Arc that assembled this turn's scoped
-                    // tools, so the no-vision image-marker gate reads the
-                    // exact ledger the file tools enforce.
-                    Some(&security),
-                    effort_provider_refs.clone(),
-                    &excluded_tools,
-                    &agent.resolved.tool_call_dedup_exempt,
-                    activated_handle_pm.as_ref(),
-                    None,
-                    agent.resolved.strict_tool_parsing,
-                    agent.resolved.parallel_tools,
-                    agent.resolved.max_tool_result_chars,
-                    agent.resolved.keep_tool_context_turns,
-                    config
-                        .resolved_context_limits_for_route(
-                            agent_alias,
-                            &model_provider_ref,
-                            &model_name,
-                        )
-                        .context_token_budget,
-                    // Cross-channel HITL: a route-only approval bridge when the
-                    // profile sets `approval_route` and channels are live, else
-                    // `None` (today's channel-less auto-deny). See above.
-                    routed_approval_channel_ref,
-                    origin,
-                    internal_principal,
-                    Some(crate::agent::memory_inject::TurnMemory {
-                        handle: mem.as_ref(),
-                        query: effective_message.clone(),
-                        sessions: vec![session_id.map(str::to_string)],
-                        suppress: false,
-                        cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
-                            &config.memory,
-                            config.effective_memory_recall_limit(agent_alias),
-                        ),
-                    }),
-                    Some(agent_alias),
-                    Some(&turn_id),
-                    Some(SopStepReassembly {
-                        config: &config,
-                        capabilities: Some(&bound_capabilities),
-                        live_config,
-                        memory_owner: mem.principal_scope(),
-                    }),
-                    Some(&bound_capabilities),
-                ),
-            )
+        thinking_params
+            .scope(agent_turn_with_sop_reassembly(
+                Some(&config),
+                model_provider.as_ref(),
+                &mut history,
+                &mut history_has_trim_breadcrumb,
+                &mut None,
+                &tools_registry,
+                observer.as_ref(),
+                &model_provider_ref,
+                &model_name,
+                effective_temperature,
+                true,
+                "daemon",
+                None,
+                &config.multimodal,
+                agent.resolved.max_tool_iterations,
+                Some(&approval_manager),
+                // The same policy Arc that assembled this turn's scoped
+                // tools, so the no-vision image-marker gate reads the
+                // exact ledger the file tools enforce.
+                Some(&security),
+                effort_provider_refs.clone(),
+                &excluded_tools,
+                &agent.resolved.tool_call_dedup_exempt,
+                activated_handle_pm.as_ref(),
+                None,
+                agent.resolved.strict_tool_parsing,
+                agent.resolved.parallel_tools,
+                agent.resolved.max_tool_result_chars,
+                agent.resolved.keep_tool_context_turns,
+                config
+                    .resolved_context_limits_for_route(
+                        agent_alias,
+                        &model_provider_ref,
+                        &model_name,
+                    )
+                    .context_token_budget,
+                // Cross-channel HITL: a route-only approval bridge when the
+                // profile sets `approval_route` and channels are live, else
+                // `None` (today's channel-less auto-deny). See above.
+                routed_approval_channel_ref,
+                origin,
+                internal_principal,
+                Some(crate::agent::memory_inject::TurnMemory {
+                    handle: mem.as_ref(),
+                    query: effective_message.clone(),
+                    sessions: vec![session_id.map(str::to_string)],
+                    suppress: false,
+                    cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
+                        &config.memory,
+                        config.effective_memory_recall_limit(agent_alias),
+                    ),
+                }),
+                Some(agent_alias),
+                Some(&turn_id),
+                Some(SopStepReassembly {
+                    config: &config,
+                    capabilities: Some(&bound_capabilities),
+                    live_config,
+                    memory_owner: mem.principal_scope(),
+                }),
+                Some(&bound_capabilities),
+            ))
             .await
     };
     __zc_body
