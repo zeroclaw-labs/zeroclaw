@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use chrono::Utc;
 use reqwest::header::HeaderValue;
@@ -37,7 +37,7 @@ impl AccessToken {
             "Azure returned an invalid access token"
         );
         let mut header = HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| anyhow!("Azure returned an invalid access token"))?;
+            .map_err(|_| anyhow::Error::msg("Azure returned an invalid access token"))?;
         header.set_sensitive(true);
         // IMDS can return the same token during the early-refresh window.
         let remaining = expires_at - now;
@@ -195,7 +195,7 @@ impl TokenSource for Identity {
                 match (endpoint.as_deref(), header.as_deref()) {
                     (Some(endpoint), Some(header)) => {
                         let mut header = HeaderValue::from_str(header)
-                            .map_err(|_| anyhow!("Invalid IDENTITY_HEADER"))?;
+                            .map_err(|_| anyhow::Error::msg("Invalid IDENTITY_HEADER"))?;
                         header.set_sensitive(true);
                         managed_token(
                             endpoint,
@@ -232,7 +232,9 @@ impl TokenSource for Identity {
                     SERVICE,
                 )?
                 .build()
-                .map_err(|_| anyhow!("Could not build Azure workload identity HTTP client"))?;
+                .map_err(|_| {
+                    anyhow::Error::msg("Could not build Azure workload identity HTTP client")
+                })?;
                 workload_token(&client, url, &client_id, Path::new(&token_file)).await
             }
             Self::Cli => {
@@ -261,7 +263,8 @@ fn identity_env(name: &str) -> Result<Option<String>> {
 }
 
 fn required_identity_env(name: &str) -> Result<String> {
-    identity_env(name)?.ok_or_else(|| anyhow!("Azure workload identity requires {name}"))
+    identity_env(name)?
+        .ok_or_else(|| anyhow::Error::msg(format!("Azure workload identity requires {name}")))
 }
 
 fn token_client() -> reqwest::ClientBuilder {
@@ -271,7 +274,7 @@ fn token_client() -> reqwest::ClientBuilder {
 }
 
 fn managed_endpoint(endpoint: &str) -> Result<Url> {
-    let url = Url::parse(endpoint).map_err(|_| anyhow!("Invalid IDENTITY_ENDPOINT"))?;
+    let url = Url::parse(endpoint).map_err(|_| anyhow::Error::msg("Invalid IDENTITY_ENDPOINT"))?;
     let host = url
         .host_str()
         .context("IDENTITY_ENDPOINT must have a host")?;
@@ -310,7 +313,7 @@ async fn managed_token(
             ],
         )
         .build()
-        .map_err(|_| anyhow!("Could not build Azure managed identity HTTP client"))?;
+        .map_err(|_| anyhow::Error::msg("Could not build Azure managed identity HTTP client"))?;
     let mut request = client
         .get(endpoint)
         .query(&[("api-version", version), ("resource", RESOURCE)])
@@ -358,7 +361,7 @@ fn workload_url(authority: Option<&str>, tenant: &str) -> Result<Url> {
         "Invalid AZURE_TENANT_ID"
     );
     let mut url = Url::parse(authority.unwrap_or("https://login.microsoftonline.com"))
-        .map_err(|_| anyhow!("Invalid AZURE_AUTHORITY_HOST"))?;
+        .map_err(|_| anyhow::Error::msg("Invalid AZURE_AUTHORITY_HOST"))?;
     ensure!(
         url.scheme() == "https"
             && url.host_str().is_some()
@@ -381,7 +384,7 @@ async fn workload_token(
 ) -> Result<AccessToken> {
     let assertion = tokio::fs::read_to_string(file)
         .await
-        .map_err(|_| anyhow!("Could not read AZURE_FEDERATED_TOKEN_FILE"))?;
+        .map_err(|_| anyhow::Error::msg("Could not read AZURE_FEDERATED_TOKEN_FILE"))?;
     ensure!(
         !assertion.trim().is_empty(),
         "AZURE_FEDERATED_TOKEN_FILE is empty"
@@ -433,7 +436,9 @@ async fn cli_token(binary: &Path, timeout: Duration) -> Result<AccessToken> {
         output.status
     );
     let token: CliResponse = serde_json::from_slice(&output.stdout).map_err(|_| {
-        anyhow!("Invalid Azure CLI token response. Azure CLI 2.54.0 or later is required.")
+        anyhow::Error::msg(
+            "Invalid Azure CLI token response. Azure CLI 2.54.0 or later is required.",
+        )
     })?;
     AccessToken::new(&token.access_token, token.expires_on)
 }
@@ -458,7 +463,7 @@ async fn token_response<T: serde::de::DeserializeOwned>(
             anyhow::Error::new(error.without_url())
                 .context(format!("Azure {source} token response timed out"))
         } else {
-            anyhow!("Invalid Azure {source} token response")
+            anyhow::Error::msg(format!("Invalid Azure {source} token response"))
         }
     })
 }

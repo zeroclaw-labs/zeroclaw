@@ -41115,7 +41115,7 @@ model = "primary-model"
     }
 
     #[test]
-    fn azure_identity_aliases_validate_without_persisted_credentials() {
+    async fn azure_identity_aliases_validate_without_persisted_credentials() {
         let raw = r#"
 schema_version = 4
 [providers.models.azure.work]

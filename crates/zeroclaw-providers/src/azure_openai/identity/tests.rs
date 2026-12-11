@@ -299,10 +299,10 @@ async fn a_slow_refresh_does_not_block_callers_with_an_unexpired_token() -> Resu
     assert_eq!(cache.header().await?, "Bearer synthetic-token-1");
     cache.cached().as_mut().unwrap().refresh_at = Utc::now().timestamp() - 1;
 
-    let refreshing = tokio::spawn({
+    let refreshing = {
         let cache = Arc::clone(&cache);
-        async move { cache.header().await }
-    });
+        ::zeroclaw_spawn::spawn!(async move { cache.header().await })
+    };
     while source.calls.load(Ordering::Relaxed) < 2 {
         tokio::task::yield_now().await;
     }

@@ -612,7 +612,7 @@ impl AzureOpenAiModelProvider {
         match &self.auth {
             Auth::ApiKey(Some(credential)) => {
                 let mut value = HeaderValue::from_str(credential)
-                    .map_err(|_| anyhow::anyhow!("Invalid Azure OpenAI API key header"))?;
+                    .map_err(|_| anyhow::Error::msg("Invalid Azure OpenAI API key header"))?;
                 value.set_sensitive(true);
                 headers.insert("api-key", value);
             }
