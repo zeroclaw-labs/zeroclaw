@@ -52,10 +52,13 @@ Outside headless SOP steps, approving a tool does not approve the command it car
 
 A cron job created or edited through `cron_add` or `cron_update` with `delivery = { mode = "announce", channel, to }` can only reach what the agent could reach with `send_via`. `to` must be either:
 
-- the conversation the turn is running in (the default when a channel turn omits `delivery.to`), or
+- the conversation on the exact channel instance serving the turn, using its configured key such as `telegram.work`, or
 - an `external_peers` entry of a `[peer_groups.*]` group that lists the agent in `agents` and covers `channel`, unless the same group lists it under `ignore`.
 
 A group scoped to a bare channel type (`channel = "email"`) covers every alias of that type, and a dotted group (`channel = "email.work"`) covers only that alias. Recipients match case-insensitively and ignore a leading `@`. Any other `to` is refused with an error that names the recipient and channel, and no job is stored or changed.
+
+When `cron_add` creates an agent job from a supported channel turn, omitted delivery defaults to that conversation.
+For a webhook reply, use the originating sender as `to` and the originating conversation ID as `thread_id`.
 
 The check applies to agent-authored jobs only. Jobs created from the CLI, the gateway API, or declarative `[cron.*]` config are operator decisions and are not scoped to an agent's peer groups. Jobs that already exist are not re-checked when they run, so after upgrading, review any stored job whose `delivery.to` is not a conversation or peer group recipient, using `zeroclaw cron list`, and remove or recreate it.
 

@@ -195,12 +195,12 @@ pub fn validate_delivery_config(delivery: Option<&DeliveryConfig>) -> Result<()>
 /// `to` is a reply target (chat or channel id), not an `external_peers` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryOrigin {
-    /// Channel type, e.g. `telegram`. Any alias of the type matches: the
-    /// default delivery names the turn's instance, and a reply target is
-    /// only meaningful on its own type.
-    pub channel_type: String,
+    /// Registry key of the channel instance serving the turn.
+    pub channel: String,
     /// The conversation's reply target.
     pub to: String,
+    /// Webhook delivery carries the conversation ID separately from the recipient.
+    pub thread_id: Option<String>,
 }
 
 tokio::task_local! {
@@ -263,7 +263,12 @@ pub(crate) fn validate_agent_delivery_scope(
     };
 
     if origin.is_some_and(|origin| {
-        origin.to == to && channel.split('.').next() == Some(origin.channel_type.as_str())
+        origin.to == to
+            && origin.channel == channel
+            && origin
+                .thread_id
+                .as_deref()
+                .is_none_or(|thread| delivery.thread_id.as_deref() == Some(thread))
     }) {
         return Ok(());
     }
@@ -886,30 +891,36 @@ mod delivery_scope_tests {
     #[test]
     fn originating_conversation_is_allowed_without_a_peer_group_entry() {
         let origin = DeliveryOrigin {
-            channel_type: "telegram".into(),
+            channel: "telegram.work".into(),
             to: "-100123".into(),
+            thread_id: None,
         };
         let delivery = announce("telegram.work", "-100123");
         check(&HashMap::new(), Some(&origin), &delivery)
             .expect("the conversation the turn serves is the default target");
+        let unaliased = DeliveryOrigin {
+            channel: "telegram".into(),
+            ..origin
+        };
         check(
             &HashMap::new(),
-            Some(&origin),
+            Some(&unaliased),
             &announce("telegram", "-100123"),
         )
-        .expect("bare type of the originating channel");
+        .expect("an unaliased channel uses its bare registry key");
     }
 
     #[test]
     fn origin_does_not_widen_to_another_recipient_or_channel_type() {
         let origin = DeliveryOrigin {
-            channel_type: "telegram".into(),
+            channel: "telegram.work".into(),
             to: "-100123".into(),
+            thread_id: None,
         };
         check(
             &HashMap::new(),
             Some(&origin),
-            &announce("telegram", "-100999"),
+            &announce("telegram.work", "-100999"),
         )
         .expect_err("a different recipient is not the origin");
         check(
@@ -918,6 +929,26 @@ mod delivery_scope_tests {
             &announce("discord", "-100123"),
         )
         .expect_err("the same id on another channel type is not the origin");
+    }
+
+    #[test]
+    fn webhook_origin_requires_the_same_instance_sender_and_thread() {
+        let origin = DeliveryOrigin {
+            channel: "webhook.work".into(),
+            to: "alice".into(),
+            thread_id: Some("thread-1".into()),
+        };
+        let delivery = DeliveryConfig {
+            thread_id: origin.thread_id.clone(),
+            ..announce("webhook.work", "alice")
+        };
+        let groups = HashMap::new();
+        check(&groups, Some(&origin), &delivery).expect("same webhook conversation");
+        let other_thread = DeliveryConfig {
+            thread_id: Some("thread-2".into()),
+            ..delivery
+        };
+        check(&groups, Some(&origin), &other_thread).expect_err("different webhook thread");
     }
 
     #[test]
@@ -941,8 +972,9 @@ mod delivery_scope_tests {
     async fn delivery_origin_is_visible_only_inside_its_scope() {
         assert_eq!(current_delivery_origin(), None);
         let origin = DeliveryOrigin {
-            channel_type: "slack".into(),
+            channel: "slack".into(),
             to: "C0123".into(),
+            thread_id: None,
         };
         let seen = TURN_DELIVERY_ORIGIN
             .scope(Some(origin.clone()), async { current_delivery_origin() })

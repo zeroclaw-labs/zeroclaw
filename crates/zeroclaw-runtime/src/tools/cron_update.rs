@@ -1008,9 +1008,24 @@ mod tests {
         let job = cron::add_job(&cfg, TEST_AGENT, "*/5 * * * *", "echo ok").unwrap();
         let tool = CronUpdateTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
         let origin = cron::DeliveryOrigin {
-            channel_type: "telegram".into(),
+            channel: "telegram.work".into(),
             to: "-100123".into(),
+            thread_id: None,
         };
+
+        let result = cron::TURN_DELIVERY_ORIGIN
+            .scope(
+                Some(origin.clone()),
+                tool.execute(delivery_patch(&job.id, "telegram.personal", "-100123")),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !result.success,
+            "another alias must be authorized separately"
+        );
+        assert_eq!(cron::get_job(&cfg, &job.id).unwrap().delivery.mode, "none");
 
         let result = cron::TURN_DELIVERY_ORIGIN
             .scope(
@@ -1021,6 +1036,9 @@ mod tests {
             .unwrap();
 
         assert!(result.success, "{:?}", result.error);
+        let stored = cron::get_job(&cfg, &job.id).unwrap();
+        assert_eq!(stored.delivery.channel.as_deref(), Some("telegram.work"));
+        assert_eq!(stored.delivery.to.as_deref(), Some("-100123"));
     }
 
     #[tokio::test]

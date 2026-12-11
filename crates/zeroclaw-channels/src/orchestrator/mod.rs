@@ -2419,6 +2419,7 @@ fn build_channel_turn_context_preamble(
 
     let now = chrono::Local::now();
     let channel_name = msg.channel.as_str();
+    let channel_key = composite_channel_key(channel_name, msg.channel_alias.as_deref());
     let reply_target = msg.reply_target.as_str();
     let sender = msg.sender.as_str();
     let message_id = msg.id.as_str();
@@ -2429,12 +2430,12 @@ fn build_channel_turn_context_preamble(
     // context and the receiver would discard the reply.
     let delivery_hint = if channel_name.eq_ignore_ascii_case("webhook") {
         format!(
-            "delivery={{\"mode\":\"announce\",\"channel\":\"{channel_name}\",\
+            "delivery={{\"mode\":\"announce\",\"channel\":\"{channel_key}\",\
              \"to\":\"{sender}\",\"thread_id\":\"{reply_target}\"}}"
         )
     } else {
         format!(
-            "delivery={{\"mode\":\"announce\",\"channel\":\"{channel_name}\",\
+            "delivery={{\"mode\":\"announce\",\"channel\":\"{channel_key}\",\
              \"to\":\"{reply_target}\"}}"
         )
     };
@@ -10720,10 +10721,17 @@ async fn process_channel_message_body(
             );
             // Lets `cron_add` / `cron_update` tell the default "announce back
             // to this conversation" from a recipient the model chose.
+            let reply_target = msg.reply_target.trim();
+            let (to, thread_id) = if msg.channel == "webhook" {
+                (msg.sender.trim(), Some(reply_target.to_string()))
+            } else {
+                (reply_target, None)
+            };
             let tool_loop = zeroclaw_runtime::cron::TURN_DELIVERY_ORIGIN.scope(
                 Some(zeroclaw_runtime::cron::DeliveryOrigin {
-                    channel_type: msg.channel.to_string(),
-                    to: msg.reply_target.trim().to_string(),
+                    channel: composite_channel_key(&msg.channel, msg.channel_alias.as_deref()),
+                    to: to.to_string(),
+                    thread_id,
                 }),
                 tool_loop,
             );
@@ -58971,6 +58979,7 @@ Done."#;
         // splits or rewords it fails loudly.
         let msg = zeroclaw_api::channel::ChannelMessage {
             channel: "telegram".into(),
+            channel_alias: Some("work".into()),
             reply_target: "chat:42".into(),
             sender: "alice".into(),
             id: "msg-xyz789".into(),
@@ -59003,8 +59012,8 @@ Done."#;
             "preamble must carry message_id (for the reaction tool): {preamble}"
         );
         assert!(
-            preamble.contains("\"to\":\"chat:42\""),
-            "preamble must carry the cron_add delivery hint with reply_target as `to`: {preamble}"
+            preamble.contains("\"channel\":\"telegram.work\",\"to\":\"chat:42\""),
+            "preamble must point cron_add to the current channel instance and reply target: {preamble}"
         );
         assert!(
             !preamble.contains("\"thread_id\""),
@@ -59059,6 +59068,7 @@ Done."#;
     fn build_channel_turn_context_preamble_webhook_cron_hint_carries_thread_id() {
         let msg = zeroclaw_api::channel::ChannelMessage {
             channel: "webhook".into(),
+            channel_alias: Some("work".into()),
             reply_target: "agent-chat:agent-1:thread-7".into(),
             sender: "user:abc".into(),
             id: "msg-1".into(),
@@ -59066,8 +59076,8 @@ Done."#;
         };
         let preamble = build_channel_turn_context_preamble(&msg, None);
         assert!(
-            preamble.contains("\"to\":\"user:abc\""),
-            "webhook cron hint must use sender as `to`: {preamble}"
+            preamble.contains("\"channel\":\"webhook.work\",\"to\":\"user:abc\""),
+            "webhook cron hint must use the originating instance and sender: {preamble}"
         );
         assert!(
             preamble.contains("\"thread_id\":\"agent-chat:agent-1:thread-7\""),

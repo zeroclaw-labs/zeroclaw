@@ -1456,9 +1456,24 @@ mod tests {
         let cfg = test_config(&tmp).await;
         let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
         let origin = cron::DeliveryOrigin {
-            channel_type: "telegram".into(),
+            channel: "telegram.work".into(),
             to: "-100123".into(),
+            thread_id: None,
         };
+
+        let result = cron::TURN_DELIVERY_ORIGIN
+            .scope(
+                Some(origin.clone()),
+                tool.execute(announce_args("agent", "telegram.personal", "-100123")),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !result.success,
+            "another alias must be authorized separately"
+        );
+        assert!(cron::list_jobs(&cfg).unwrap().is_empty());
 
         let result = cron::TURN_DELIVERY_ORIGIN
             .scope(
@@ -1470,6 +1485,7 @@ mod tests {
 
         assert!(result.success, "{:?}", result.error);
         let jobs = cron::list_jobs(&cfg).unwrap();
+        assert_eq!(jobs[0].delivery.channel.as_deref(), Some("telegram.work"));
         assert_eq!(jobs[0].delivery.to.as_deref(), Some("-100123"));
     }
 
@@ -1479,8 +1495,9 @@ mod tests {
         let cfg = test_config(&tmp).await;
         let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
         let origin = cron::DeliveryOrigin {
-            channel_type: "telegram".into(),
+            channel: "telegram.work".into(),
             to: "-100123".into(),
+            thread_id: None,
         };
 
         let result = cron::TURN_DELIVERY_ORIGIN

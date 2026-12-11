@@ -91,15 +91,17 @@ pub(crate) fn maybe_inject_channel_delivery_defaults(
         return;
     }
 
-    // Delivery resolves `<type>.<alias>`; the bare type is registered only
-    // while that type has one configured instance (`configured_channel_map`).
-    let delivery_channel = match channel_alias
-        .map(str::trim)
-        .filter(|alias| !alias.is_empty())
-    {
-        Some(alias) => format!("{channel_name}.{alias}"),
-        None => channel_name.to_string(),
-    };
+    // A routed approval handle can name a different channel than the turn.
+    let delivery_channel = crate::cron::current_delivery_origin().map_or_else(
+        || match channel_alias
+            .map(str::trim)
+            .filter(|alias| !alias.is_empty())
+        {
+            Some(alias) => format!("{channel_name}.{alias}"),
+            None => channel_name.to_string(),
+        },
+        |origin| origin.channel,
+    );
 
     let default_delivery = || {
         serde_json::json!({
@@ -212,6 +214,30 @@ mod tests {
                 "to": "chat-42",
             })
         );
+    }
+
+    #[tokio::test]
+    async fn approval_route_does_not_change_the_originating_delivery_channel() {
+        let mut args = serde_json::json!({"job_type": "agent", "prompt": "check the inbox"});
+        let origin = crate::cron::DeliveryOrigin {
+            channel: "telegram.work".into(),
+            to: "chat-42".into(),
+            thread_id: None,
+        };
+        crate::cron::TURN_DELIVERY_ORIGIN
+            .scope(Some(origin), async {
+                maybe_inject_channel_delivery_defaults(
+                    "cron_add",
+                    &mut args,
+                    "telegram",
+                    Some("approval-route"),
+                    Some("chat-42"),
+                );
+            })
+            .await;
+
+        assert_eq!(args["delivery"]["channel"], "telegram.work");
+        assert_eq!(args["delivery"]["to"], "chat-42");
     }
 
     #[test]
