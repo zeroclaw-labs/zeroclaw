@@ -129,9 +129,19 @@ pub(crate) fn approval_button_binding(
 /// makes a click resolvable (an unregistered id resolves to nothing).
 pub(crate) fn build_approval_row(
     token: &str,
+    cost_override: bool,
 ) -> (DiscordActionRow, Vec<(CustomId, ApprovalDecision)>) {
     let bindings: Vec<(CustomId, ApprovalDecision)> = APPROVAL_BUTTONS
         .iter()
+        .filter(|d| {
+            !cost_override
+                || matches!(
+                    **d,
+                    ApprovalDecision::AllowOnce
+                        | ApprovalDecision::AllowAlways
+                        | ApprovalDecision::Deny
+                )
+        })
         .map(|d| approval_button_binding(token, *d))
         .collect();
     let buttons = bindings
@@ -147,6 +157,15 @@ pub(crate) fn build_approval_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cost_override_row_registers_always() {
+        let (_, bindings) = build_approval_row("abc123", true);
+        assert_eq!(bindings.len(), 3);
+        assert_eq!(bindings[0].1, ApprovalDecision::AllowOnce);
+        assert_eq!(bindings[1].1, ApprovalDecision::AllowAlways);
+        assert_eq!(bindings[2].1, ApprovalDecision::Deny);
+    }
 
     #[test]
     fn each_decision_maps_to_the_right_wire_response() {
@@ -170,7 +189,7 @@ mod tests {
 
     #[test]
     fn row_has_four_buttons_with_unique_ids_carrying_the_token() {
-        let (row, bindings) = build_approval_row("abc123");
+        let (row, bindings) = build_approval_row("abc123", false);
         assert_eq!(row.components.len(), 4, "four approval buttons");
         assert_eq!(bindings.len(), 4);
 
@@ -188,7 +207,7 @@ mod tests {
 
     #[test]
     fn bindings_cover_every_decision_exactly_once() {
-        let (_, bindings) = build_approval_row("tok");
+        let (_, bindings) = build_approval_row("tok", false);
         let decisions: Vec<ApprovalDecision> = bindings.iter().map(|(_, d)| *d).collect();
         assert!(decisions.contains(&ApprovalDecision::AllowOnce));
         assert!(decisions.contains(&ApprovalDecision::AllowSession));

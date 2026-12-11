@@ -279,7 +279,7 @@ mod allowlist {
 // ─── approval ──────────────────────────────────────────────────────────────
 mod approval {
     use rand::{Rng, RngExt};
-    use zeroclaw_api::channel::{ChannelApprovalResponse, SendMessage};
+    use zeroclaw_api::channel::{AttributedApprovalResponse, ChannelApprovalResponse, SendMessage};
 
     use std::collections::{HashMap, VecDeque};
     use std::sync::Arc;
@@ -291,7 +291,7 @@ mod approval {
     pub(super) const RETIRED_TOKEN_CAP: usize = 64;
 
     pub(super) struct Pending {
-        pub sender: tokio::sync::oneshot::Sender<ChannelApprovalResponse>,
+        pub sender: tokio::sync::oneshot::Sender<AttributedApprovalResponse>,
         pub destination: String,
         pub registration: Arc<()>,
         pub message_id: Option<String>,
@@ -306,7 +306,7 @@ mod approval {
     impl State {
         pub(super) fn register(
             &mut self,
-            sender: tokio::sync::oneshot::Sender<ChannelApprovalResponse>,
+            sender: tokio::sync::oneshot::Sender<AttributedApprovalResponse>,
             destination: String,
             registration: Arc<()>,
             mut generate: impl FnMut() -> String,
@@ -367,7 +367,7 @@ mod approval {
         pub(super) fn resolve(
             &mut self,
             token: &str,
-            response: ChannelApprovalResponse,
+            response: impl Into<AttributedApprovalResponse>,
             responder_allowed: bool,
             destination: &str,
         ) -> PendingApprovalResolution {
@@ -381,7 +381,7 @@ mod approval {
                 return PendingApprovalResolution::NotFound;
             };
             self.remember_retired(token.to_string());
-            if pending.sender.send(response).is_ok() {
+            if pending.sender.send(response.into()).is_ok() {
                 PendingApprovalResolution::Resolved
             } else {
                 PendingApprovalResolution::ReceiverClosed
@@ -391,7 +391,7 @@ mod approval {
         pub(super) fn resolve_reply(
             &mut self,
             token: &str,
-            response: ChannelApprovalResponse,
+            response: impl Into<AttributedApprovalResponse>,
             responder_allowed: bool,
             destination: &str,
         ) -> bool {
@@ -405,7 +405,7 @@ mod approval {
         pub(super) fn resolve_reaction(
             &mut self,
             event_id: &str,
-            response: ChannelApprovalResponse,
+            response: impl Into<AttributedApprovalResponse>,
             responder_allowed: bool,
             destination: &str,
         ) -> PendingApprovalResolution {
@@ -540,7 +540,7 @@ mod approval {
         };
         let outcome = policy.pending.lock().await.resolve_reaction(
             event_id.as_str(),
-            response,
+            AttributedApprovalResponse::operator(response).with_user(Some(sender.to_string())),
             reason.is_none(),
             room_id,
         );
@@ -2956,7 +2956,8 @@ mod inbound {
         if let Some((token, response)) = approval::parse_reply(&body)
             && ctx.pending_approvals.lock().await.resolve_reply(
                 &token,
-                response,
+                zeroclaw_api::channel::AttributedApprovalResponse::operator(response)
+                    .with_user(Some(sender.to_string())),
                 sender_allowed && room_allowed,
                 room_id,
             )
@@ -6331,9 +6332,7 @@ impl Channel for MatrixChannel {
         match result {
             Ok(Ok(resp)) => {
                 guard.disarm();
-                Ok(Some(
-                    zeroclaw_api::channel::AttributedApprovalResponse::operator(resp),
-                ))
+                Ok(Some(resp))
             }
             Ok(Err(_)) => {
                 guard.remove().await;
@@ -8580,7 +8579,10 @@ mod tests {
                     JoinedRoomBuilder::new(test_room()).add_timeline_event(timeline_raw(&event)),
                 )
                 .await;
-            assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Deny);
+            assert_eq!(
+                receiver.await.unwrap().response,
+                ChannelApprovalResponse::Deny
+            );
             assert!(ctx.pending_approvals.lock().await.pending.is_empty());
             assert!(messages.try_recv().is_err());
 
@@ -8798,12 +8800,18 @@ mod tests {
                 )
                 .await;
 
+            let approved = tokio::time::timeout(Duration::from_secs(5), approved_rx)
+                .await
+                .expect("sync ingress should resolve the authorized approval")
+                .expect("sync ingress should resolve the authorized approval");
+            assert_eq!(approved.response, ChannelApprovalResponse::Approve);
             assert_eq!(
-                tokio::time::timeout(Duration::from_secs(5), approved_rx)
-                    .await
-                    .expect("sync ingress should resolve the authorized approval")
-                    .expect("sync ingress should resolve the authorized approval"),
-                ChannelApprovalResponse::Approve
+                approved.source,
+                zeroclaw_api::channel::ApprovalSource::Operator
+            );
+            assert_eq!(
+                approved.decided_by_user.as_deref(),
+                Some("@operator:localhost")
             );
             assert!(
                 tokio::time::timeout(Duration::from_millis(200), inbound_rx.recv())
@@ -9347,7 +9355,7 @@ mod tests {
                 assert!(
                     try_resolve_reaction(&pending, &event, Some(bot), &peers, &rooms, room).await
                 );
-                assert_eq!(rx.await.unwrap(), expected);
+                assert_eq!(rx.await.unwrap().response, expected);
                 assert!(pending.lock().await.pending.is_empty());
                 assert!(
                     !try_resolve_reaction(&pending, &event, Some(bot), &peers, &rooms, room).await
@@ -9427,7 +9435,12 @@ mod tests {
             (workspace, channel)
         }
 
-        async fn preexisting_reaction(sender: &str, expected: ChannelApprovalResponse) {
+        async fn preexisting_reaction(
+            sender: &str,
+            key: &str,
+            tool_name: &str,
+            expected: ChannelApprovalResponse,
+        ) {
             use matrix_sdk::{ruma::room_id, test_utils::mocks::MatrixMockServer};
             use std::time::Duration;
             use wiremock::{
@@ -9473,7 +9486,7 @@ mod tests {
             let early = serde_json::json!({
                 "type":"m.reaction", "event_id":"$early:localhost", "sender":sender,
                 "origin_server_ts":1, "room_id":"!room:localhost",
-                "content":{"m.relates_to":{"rel_type":"m.annotation", "event_id":"$prompt:localhost", "key":"✅"}}
+                "content":{"m.relates_to":{"rel_type":"m.annotation", "event_id":"$prompt:localhost", "key":key}}
             });
             Mock::given(method("GET"))
                 .and(path_regex("/relations/"))
@@ -9485,7 +9498,8 @@ mod tests {
                 .mount(matrix.server())
                 .await;
             let (_workspace, channel) = mock_approval_channel(&matrix, client.clone());
-            let request = approval_request();
+            let mut request = approval_request();
+            request.tool_name = tool_name.to_string();
             let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(
                     channel.request_approval_attributed(room.room_id().as_str(), &request),
@@ -9508,7 +9522,7 @@ mod tests {
                         assert!(
                             !try_resolve_reaction(
                                 &channel.pending_approvals,
-                                &reaction(sender, "$prompt:localhost", "✅"),
+                                &reaction(sender, "$prompt:localhost", key),
                                 client.user_id(),
                                 &(channel.peer_resolver)(),
                                 &[],
@@ -9525,23 +9539,50 @@ mod tests {
             assert_eq!(result.response, expected);
             assert_eq!(
                 result.source,
-                if expected == ChannelApprovalResponse::Approve {
+                if expected != ChannelApprovalResponse::Deny {
                     ApprovalSource::Operator
                 } else {
                     ApprovalSource::TimedOut
                 }
+            );
+            assert_eq!(
+                result.decided_by_user.as_deref(),
+                (expected != ChannelApprovalResponse::Deny).then_some(sender),
             );
             assert!(channel.pending_approvals.lock().await.pending.is_empty());
         }
 
         #[tokio::test]
         async fn preexisting_operator_reaction_resolves_after_prompt_binding() {
-            preexisting_reaction("@operator:localhost", ChannelApprovalResponse::Approve).await;
+            preexisting_reaction(
+                "@operator:localhost",
+                "✅",
+                "shell",
+                ChannelApprovalResponse::Approve,
+            )
+            .await;
         }
 
         #[tokio::test]
         async fn preexisting_unauthorized_reaction_does_not_resolve() {
-            preexisting_reaction("@intruder:localhost", ChannelApprovalResponse::Deny).await;
+            preexisting_reaction(
+                "@intruder:localhost",
+                "✅",
+                "shell",
+                ChannelApprovalResponse::Deny,
+            )
+            .await;
+        }
+
+        #[tokio::test]
+        async fn cost_override_always_reaction_preserves_operator_attribution() {
+            preexisting_reaction(
+                "@operator:localhost",
+                "🔁",
+                zeroclaw_api::channel::COST_LIMIT_OVERRIDE_APPROVAL,
+                ChannelApprovalResponse::AlwaysApprove,
+            )
+            .await;
         }
 
         #[tokio::test]
@@ -10111,7 +10152,10 @@ mod tests {
                 ),
                 crate::util::PendingApprovalResolution::Resolved,
             );
-            assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::AlwaysApprove);
+            assert_eq!(
+                rx.await.unwrap().response,
+                ChannelApprovalResponse::AlwaysApprove
+            );
 
             let (approve_tx, approve_rx) = tokio::sync::oneshot::channel();
             pending.lock().await.pending.insert(
@@ -10135,7 +10179,10 @@ mod tests {
                 ),
                 crate::util::PendingApprovalResolution::Resolved,
             );
-            assert_eq!(approve_rx.await.unwrap(), ChannelApprovalResponse::Approve);
+            assert_eq!(
+                approve_rx.await.unwrap().response,
+                ChannelApprovalResponse::Approve
+            );
         }
 
         #[tokio::test]
@@ -10178,7 +10225,10 @@ mod tests {
                 ),
                 PendingApprovalResolution::Resolved
             );
-            assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+            assert_eq!(
+                receiver.await.unwrap().response,
+                ChannelApprovalResponse::Approve
+            );
         }
 
         #[tokio::test]
@@ -10207,7 +10257,10 @@ mod tests {
                     true,
                     "!room:example.invalid"
                 ));
-                assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+                assert_eq!(
+                    receiver.await.unwrap().response,
+                    ChannelApprovalResponse::Approve
+                );
                 // Let this token age out of the bounded race buffer, then reuse
                 // it while its original cancellation guard is still alive.
                 for index in 0..RETIRED_TOKEN_CAP {
@@ -10272,7 +10325,10 @@ mod tests {
                     true,
                     "!room:example.invalid"
                 ));
-                assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Deny);
+                assert_eq!(
+                    receiver.await.unwrap().response,
+                    ChannelApprovalResponse::Deny
+                );
             }
         }
 
@@ -10293,7 +10349,10 @@ mod tests {
                 true,
                 "!room:example.invalid"
             ));
-            assert_eq!(receiver.await.unwrap(), ChannelApprovalResponse::Approve);
+            assert_eq!(
+                receiver.await.unwrap().response,
+                ChannelApprovalResponse::Approve
+            );
             let (sender, _receiver) = tokio::sync::oneshot::channel();
             state
                 .register(sender, "!room:example.invalid".into(), Arc::new(()), || {

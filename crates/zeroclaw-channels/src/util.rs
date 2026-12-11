@@ -778,7 +778,8 @@ pub(crate) fn build_approval_prompt_header(
     test
 ))]
 pub(crate) struct PendingApproval {
-    pub(crate) sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ChannelApprovalResponse>,
+    pub(crate) sender:
+        tokio::sync::oneshot::Sender<zeroclaw_api::channel::AttributedApprovalResponse>,
     pub(crate) destination: String,
     pub(crate) tool_name: String,
 }
@@ -814,12 +815,7 @@ impl PendingApprovalResolution {
     }
 }
 
-#[cfg(any(
-    feature = "channel-discord",
-    feature = "channel-signal",
-    feature = "channel-slack",
-    test
-))]
+#[cfg(test)]
 pub(crate) async fn resolve_pending_approval(
     pending_approvals: &tokio::sync::Mutex<std::collections::HashMap<String, PendingApproval>>,
     token: &str,
@@ -838,6 +834,24 @@ pub(crate) async fn resolve_pending_approval(
     .0
 }
 
+#[cfg(test)]
+pub(crate) async fn resolve_pending_approval_with_tool(
+    pending_approvals: &tokio::sync::Mutex<std::collections::HashMap<String, PendingApproval>>,
+    token: &str,
+    response: zeroclaw_api::channel::ChannelApprovalResponse,
+    responder_allowed: bool,
+    destination: &str,
+) -> (PendingApprovalResolution, Option<String>) {
+    resolve_pending_approval_attributed_with_tool(
+        pending_approvals,
+        token,
+        zeroclaw_api::channel::AttributedApprovalResponse::operator(response),
+        responder_allowed,
+        destination,
+    )
+    .await
+}
+
 #[cfg(any(
     feature = "channel-discord",
     feature = "channel-signal",
@@ -845,10 +859,10 @@ pub(crate) async fn resolve_pending_approval(
     feature = "channel-telegram",
     test
 ))]
-pub(crate) async fn resolve_pending_approval_with_tool(
+pub(crate) async fn resolve_pending_approval_attributed_with_tool(
     pending_approvals: &tokio::sync::Mutex<std::collections::HashMap<String, PendingApproval>>,
     token: &str,
-    response: zeroclaw_api::channel::ChannelApprovalResponse,
+    response: zeroclaw_api::channel::AttributedApprovalResponse,
     responder_allowed: bool,
     destination: &str,
 ) -> (PendingApprovalResolution, Option<String>) {
@@ -917,6 +931,50 @@ pub(crate) async fn ensure_success(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cost_override_text_prompts_offer_always() {
+        let tool = zeroclaw_api::channel::COST_LIMIT_OVERRIDE_APPROVAL;
+        let yesno = super::build_yesno_approval_prompt("ab12cd", tool, "limit reached", None);
+        let approve_deny =
+            super::build_approve_deny_approval_prompt("ab12cd", tool, "limit reached", None);
+        assert!(yesno.contains("ab12cd always"));
+        assert!(approve_deny.contains("ab12cd always"));
+        assert!(yesno.contains("ab12cd yes") && yesno.contains("ab12cd no"));
+        assert!(approve_deny.contains("ab12cd approve") && approve_deny.contains("ab12cd deny"));
+    }
+
+    #[tokio::test]
+    async fn cost_override_accepts_always_and_consumes_the_prompt() {
+        use super::{PendingApproval, PendingApprovalResolution};
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+        let pending = tokio::sync::Mutex::new(std::collections::HashMap::new());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        pending.lock().await.insert(
+            "ab12cd".to_string(),
+            PendingApproval {
+                sender: tx,
+                destination: "chat".to_string(),
+                tool_name: zeroclaw_api::channel::COST_LIMIT_OVERRIDE_APPROVAL.to_string(),
+            },
+        );
+        assert_eq!(
+            super::resolve_pending_approval(
+                &pending,
+                "ab12cd",
+                ChannelApprovalResponse::AlwaysApprove,
+                true,
+                "chat"
+            )
+            .await,
+            PendingApprovalResolution::Resolved
+        );
+        assert!(pending.lock().await.is_empty());
+        assert_eq!(
+            rx.await.unwrap().response,
+            ChannelApprovalResponse::AlwaysApprove
+        );
+    }
 
     #[cfg(feature = "channel-qq")]
     #[tokio::test]
@@ -1824,7 +1882,10 @@ mod tests {
         .await;
         assert_eq!(resolved, PendingApprovalResolution::Resolved);
         assert!(resolved.suppresses_message());
-        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::AlwaysApprove);
+        assert_eq!(
+            rx.await.unwrap().response,
+            ChannelApprovalResponse::AlwaysApprove
+        );
         assert!(pending.lock().await.is_empty());
 
         let not_found = resolve_pending_approval(
