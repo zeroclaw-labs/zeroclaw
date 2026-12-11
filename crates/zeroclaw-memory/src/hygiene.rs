@@ -551,7 +551,12 @@ mod tests {
     fn set_old_mtime(path: &Path, days_old: i64) {
         let old = (SystemTime::now() - StdDuration::from_secs(days_old as u64 * 24 * 60 * 60))
             .max(SystemTime::UNIX_EPOCH);
-        std::fs::set_times(path, std::fs::FileTimes::new().set_modified(old)).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
     }
 
     #[test]
