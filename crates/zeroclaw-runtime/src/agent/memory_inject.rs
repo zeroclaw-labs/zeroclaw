@@ -152,6 +152,7 @@ fn external_rerank_settings(
         nat64_prefixes: zeroclaw_memory::ExternalRerankSettings::parse_nat64_prefixes(
             nat64_prefixes,
         ),
+        min_score: external.min_score,
     })
 }
 
@@ -389,6 +390,7 @@ pub async fn render_memory_context(
                 external
                     .rerank_pool(entries, &cfg.rerank, is_eligible, user_msg, turn.turn_id)
                     .await
+                    .entries
             }
             _ => rerank::run(entries, &cfg.rerank, is_eligible),
         };
@@ -2205,6 +2207,7 @@ mod tests {
                     max_candidates: 16,
                     allow_private_endpoint: true,
                     nat64_prefixes: Ok(Vec::new()),
+                    min_score: None,
                 }),
                 ..Default::default()
             }
@@ -2376,6 +2379,92 @@ mod tests {
             assert_eq!(context, local, "transport error");
         }
 
+        fn with_floor(endpoint: String, min_score: f64) -> MemoryInjectConfig {
+            let mut config = cfg(rerank::RerankStrategy::External, Some(endpoint));
+            if let Some(external) = config.external_rerank.as_mut() {
+                external.min_score = Some(min_score);
+            }
+            config
+        }
+
+        #[tokio::test]
+        async fn the_score_floor_keeps_only_candidates_scored_at_or_above_it() {
+            let server = server_answering(ResponseTemplate::new(200).set_body_json(reply(&[
+                (3, -1.0),
+                (2, -4.0),
+                (0, -4.5),
+                (1, -9.0),
+            ])))
+            .await;
+            let context = render(&with_floor(server.uri(), -4.0)).await;
+
+            assert!(context.contains("] d: "), "{context}");
+            assert!(
+                context.contains("] c: "),
+                "a score equal to the floor passes: {context}"
+            );
+            assert!(
+                !context.contains("] a: ") && !context.contains("] b: "),
+                "{context}"
+            );
+        }
+
+        #[tokio::test]
+        async fn with_a_score_floor_nothing_passing_renders_nothing() {
+            let server = server_answering(
+                ResponseTemplate::new(200).set_body_json(reply(&[(0, -5.0), (1, -6.0)])),
+            )
+            .await;
+            assert_eq!(render(&with_floor(server.uri(), -4.0)).await, "");
+        }
+
+        #[tokio::test]
+        async fn with_a_score_floor_every_failure_renders_nothing() {
+            for (name, template) in [
+                ("server error", ResponseTemplate::new(500)),
+                (
+                    "malformed body",
+                    ResponseTemplate::new(200).set_body_string("not json"),
+                ),
+            ] {
+                let server = server_answering(template).await;
+                assert_eq!(render(&with_floor(server.uri(), -4.0)).await, "", "{name}");
+            }
+
+            // Transport: nothing listens on the address.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let closed = format!("http://{}", listener.local_addr().unwrap());
+            drop(listener);
+            assert_eq!(
+                render(&with_floor(closed, -4.0)).await,
+                "",
+                "transport error"
+            );
+        }
+
+        #[tokio::test]
+        async fn with_a_score_floor_the_endpoint_is_asked_below_the_threshold() {
+            let server =
+                server_answering(ResponseTemplate::new(200).set_body_json(reply(&[(1, 2.0)])))
+                    .await;
+            let mut config = with_floor(server.uri(), -4.0);
+            // Without a floor a pool this small skips the endpoint.
+            config.rerank.threshold = 50;
+            let context = render(&config).await;
+
+            let requests = server.received_requests().await.expect("recorded");
+            assert_eq!(
+                requests.len(),
+                1,
+                "the floor needs a score for every candidate"
+            );
+            assert!(context.contains("] b: "), "{context}");
+            assert!(
+                !context.contains("] a: "),
+                "an unscored candidate cannot pass: {context}"
+            );
+        }
+
         #[tokio::test]
         async fn the_external_strategy_without_an_endpoint_renders_the_local_block() {
             let context = render(&cfg(rerank::RerankStrategy::External, None)).await;
@@ -2389,6 +2478,7 @@ mod tests {
             memory.external_rerank.timeout_ms = 900;
             memory.external_rerank.max_candidates = 12;
             memory.external_rerank.allow_private_endpoint = true;
+            memory.external_rerank.min_score = Some(-4.0);
 
             memory.rerank_strategy = "external".into();
             let off = MemoryInjectConfig::from_memory_config(&memory, 5, &[]);
@@ -2402,6 +2492,7 @@ mod tests {
             assert_eq!(external.timeout, std::time::Duration::from_millis(900));
             assert_eq!(external.max_candidates, 12);
             assert!(external.allow_private_endpoint);
+            assert_eq!(external.min_score, Some(-4.0));
 
             // The deployment's NAT64 prefixes reach the endpoint guard; a list
             // that does not parse is kept as invalid, which refuses every call.

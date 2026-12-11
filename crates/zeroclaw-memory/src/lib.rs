@@ -64,7 +64,9 @@ pub use postgres::PostgresMemory;
 pub use principal_plane::PrincipalPlaneMemory;
 pub use qdrant::QdrantMemory;
 pub use rerank::{RerankConfig, RerankStrategy};
-pub use rerank_external::{ExternalRerankSettings, InvalidNat64Prefixes, RerankFailure};
+pub use rerank_external::{
+    ExternalRerankOutcome, ExternalRerankSettings, InvalidNat64Prefixes, RerankFailure,
+};
 pub use response_cache::ResponseCache;
 pub use retrieval::{RetrievalConfig, RetrievalPipeline};
 pub use scanned::ScannedMemory;

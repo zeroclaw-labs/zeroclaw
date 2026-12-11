@@ -35,7 +35,7 @@ pub const MAX_RERANK_TEXT_CHARS: usize = 1_500;
 const MAX_RESPONSE_BYTES: usize = 1 << 20;
 
 /// Resolved settings for one rerank endpoint.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExternalRerankSettings {
     /// Base URL, or the full URL of the rerank route.
     pub endpoint: String,
@@ -54,6 +54,25 @@ pub struct ExternalRerankSettings {
     /// configured list did not parse: every call is then refused, so a typo
     /// cannot quietly turn the translation check off.
     pub nat64_prefixes: Result<Vec<Nat64Prefix>, InvalidNat64Prefixes>,
+    /// Keep only candidates the endpoint scores at or above this, in the
+    /// endpoint's own units. `Some` also makes a failed call keep nothing
+    /// instead of the local order. See `memory.external_rerank.min_score`.
+    pub min_score: Option<f64>,
+}
+
+/// What the external stage did for one turn.
+#[derive(Debug, Clone, Default)]
+pub struct ExternalRerankOutcome {
+    /// The candidates to inject, most relevant first, trimmed to the final
+    /// limit.
+    pub entries: Vec<MemoryEntry>,
+    /// The endpoint's score for each kept entry it scored, by entry key.
+    pub scores: Vec<(String, f64)>,
+    /// Prepared candidates the score floor left out: scored below it, left
+    /// out of the reply, or past the most the endpoint is sent.
+    pub below_floor: usize,
+    /// Why the call failed, when it did.
+    pub failure: Option<RerankFailure>,
 }
 
 /// The configured `security.nat64_prefixes` list did not parse.
@@ -144,9 +163,11 @@ impl ExternalRerankSettings {
 
     /// The external strategy over a recall pool: prepare it as
     /// [`rerank::run`] does (floor included), send the head to the endpoint,
-    /// and select from the returned order. Any failure keeps the prepared
-    /// order, which is what the `none` strategy returns. The record names the
-    /// reason and the candidate count, never memory text.
+    /// and select from the returned order. Without [`Self::min_score`], any
+    /// failure keeps the prepared order, which is what the `none` strategy
+    /// returns. With it, only candidates scored at or above the floor are
+    /// kept, and a failure keeps nothing. The record names the reason and the
+    /// candidate count, never memory text.
     pub async fn rerank_pool(
         &self,
         pool: Vec<MemoryEntry>,
@@ -154,13 +175,20 @@ impl ExternalRerankSettings {
         is_eligible: impl Fn(&MemoryEntry) -> bool,
         query: &str,
         turn_id: &str,
-    ) -> Vec<MemoryEntry> {
+    ) -> ExternalRerankOutcome {
         let prepared = rerank::prepare_for_external(pool, config, is_eligible);
-        // Nothing to order with fewer than two candidates, and the strategy
-        // runs only once the pool reaches the configured threshold, as `run`
-        // does.
-        if prepared.len() < 2 || prepared.len() < config.threshold {
-            return rerank::finish(prepared, config);
+        if prepared.is_empty() {
+            return ExternalRerankOutcome::default();
+        }
+        // Without a floor there is nothing to order with fewer than two
+        // candidates, and the strategy runs only once the pool reaches the
+        // configured threshold, as `run` does. With a floor every candidate
+        // needs a score before it may be kept.
+        if self.min_score.is_none() && (prepared.len() < 2 || prepared.len() < config.threshold) {
+            return ExternalRerankOutcome {
+                entries: rerank::finish(prepared, config),
+                ..ExternalRerankOutcome::default()
+            };
         }
         let sent = prepared
             .len()
@@ -174,9 +202,29 @@ impl ExternalRerankSettings {
             .map(|entry| entry.content.as_str())
             .collect();
 
+        let head_keys: Vec<String> = prepared[..sent]
+            .iter()
+            .map(|entry| entry.key.clone())
+            .collect();
+
         let started = Instant::now();
         match self.rerank(query, &documents).await {
-            Ok(order) => {
+            Ok(scored) => {
+                let outcome = match self.min_score {
+                    None => {
+                        let order: Vec<usize> = scored.iter().map(|(index, _)| *index).collect();
+                        let entries = rerank::finish(
+                            rerank::apply_external_order(prepared, sent, &order),
+                            config,
+                        );
+                        ExternalRerankOutcome {
+                            scores: kept_scores(&entries, &head_keys, &scored),
+                            entries,
+                            ..ExternalRerankOutcome::default()
+                        }
+                    }
+                    Some(min_score) => keep_at_or_above(prepared, &scored, min_score, config),
+                };
                 ::zeroclaw_log::record!(
                     DEBUG,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -184,46 +232,68 @@ impl ExternalRerankSettings {
                         .with_outcome(::zeroclaw_log::EventOutcome::Success)
                         .with_attrs(::serde_json::json!({
                             "candidates": sent,
-                            "ranked": order.len(),
+                            "ranked": scored.len(),
+                            "below_floor": outcome.below_floor,
                             "elapsed_ms": started.elapsed().as_millis(),
                             "turn_id": turn_id,
                         })),
                     "memory external rerank applied"
                 );
-                rerank::finish(rerank::apply_external_order(prepared, sent, &order), config)
+                outcome
             }
             Err(failure) => {
                 let status = match failure {
                     RerankFailure::Status(code) => Some(code),
                     _ => None,
                 };
-                ::zeroclaw_log::record!(
-                    WARN,
+                let attrs = ::serde_json::json!({
+                    "reason": failure.reason(),
+                    "status": status,
+                    "candidates": sent,
+                    "elapsed_ms": started.elapsed().as_millis(),
+                    "turn_id": turn_id,
+                });
+                let event =
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_category(::zeroclaw_log::EventCategory::Memory)
                         .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({
-                            "reason": failure.reason(),
-                            "status": status,
-                            "candidates": sent,
-                            "elapsed_ms": started.elapsed().as_millis(),
-                            "turn_id": turn_id,
-                        })),
-                    "memory external rerank failed; kept the local order"
-                );
-                rerank::finish(prepared, config)
+                        .with_attrs(attrs);
+                if self.min_score.is_some() {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        event,
+                        "memory external rerank failed; kept nothing because min_score is set"
+                    );
+                    ExternalRerankOutcome {
+                        below_floor: prepared.len(),
+                        failure: Some(failure),
+                        ..ExternalRerankOutcome::default()
+                    }
+                } else {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        event,
+                        "memory external rerank failed; kept the local order"
+                    );
+                    ExternalRerankOutcome {
+                        entries: rerank::finish(prepared, config),
+                        failure: Some(failure),
+                        ..ExternalRerankOutcome::default()
+                    }
+                }
             }
         }
     }
 
-    /// Ask the endpoint to order `documents` for `query`. Returns positions
-    /// into `documents`, most relevant first. The caller sends at most
-    /// `max_candidates` documents; this method does not trim them.
+    /// Ask the endpoint to score `documents` for `query`. Returns positions
+    /// into `documents` with the endpoint's score, most relevant first. The
+    /// caller sends at most `max_candidates` documents; this method does not
+    /// trim them.
     pub async fn rerank(
         &self,
         query: &str,
         documents: &[&str],
-    ) -> Result<Vec<usize>, RerankFailure> {
+    ) -> Result<Vec<(usize, f64)>, RerankFailure> {
         if documents.is_empty() {
             return Ok(Vec::new());
         }
@@ -266,7 +336,7 @@ impl ExternalRerankSettings {
             }
             bytes.extend_from_slice(&chunk);
         }
-        parse_order(&bytes, documents.len())
+        parse_scores(&bytes, documents.len())
     }
 
     /// A client that can reach only the endpoint's checked addresses: the
@@ -329,6 +399,57 @@ impl ExternalRerankSettings {
     }
 }
 
+/// The endpoint's score for each kept entry it scored, by key. `head_keys`
+/// are the keys of the candidates sent, in the order sent.
+fn kept_scores(
+    entries: &[MemoryEntry],
+    head_keys: &[String],
+    scored: &[(usize, f64)],
+) -> Vec<(String, f64)> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            scored
+                .iter()
+                .find(|(index, _)| head_keys.get(*index) == Some(&entry.key))
+                .map(|(_, score)| (entry.key.clone(), *score))
+        })
+        .collect()
+}
+
+/// Keep the candidates scored at or above `min_score`, most relevant first,
+/// trimmed to the final limit. `scored` is sorted by score, highest first.
+/// Candidates without a score cannot pass the floor.
+fn keep_at_or_above(
+    prepared: Vec<MemoryEntry>,
+    scored: &[(usize, f64)],
+    min_score: f64,
+    config: &RerankConfig,
+) -> ExternalRerankOutcome {
+    let total = prepared.len();
+    let mut slots: Vec<Option<MemoryEntry>> = prepared.into_iter().map(Some).collect();
+    let mut entries = Vec::new();
+    let mut scores = Vec::new();
+    for &(index, score) in scored {
+        if score < min_score {
+            break;
+        }
+        if let Some(entry) = slots.get_mut(index).and_then(Option::take) {
+            scores.push((entry.key.clone(), score));
+            entries.push(entry);
+        }
+    }
+    let below_floor = total - entries.len();
+    let entries = rerank::finish(entries, config);
+    scores.truncate(entries.len());
+    ExternalRerankOutcome {
+        entries,
+        scores,
+        below_floor,
+        failure: None,
+    }
+}
+
 fn classify_error(error: reqwest::Error) -> RerankFailure {
     if error.is_timeout() {
         RerankFailure::Timeout
@@ -344,10 +465,11 @@ fn clip(text: &str) -> &str {
     }
 }
 
-/// Read a rerank reply into positions, most relevant first. Every index must
-/// be below `sent` and appear once, and every score must be a finite number;
-/// otherwise the whole reply is refused. Ties keep the reply's order.
-pub fn parse_order(body: &[u8], sent: usize) -> Result<Vec<usize>, RerankFailure> {
+/// Read a rerank reply into positions with their scores, most relevant
+/// first. Every index must be below `sent` and appear once, and every score
+/// must be a finite number; otherwise the whole reply is refused. Ties keep
+/// the reply's order.
+pub fn parse_scores(body: &[u8], sent: usize) -> Result<Vec<(usize, f64)>, RerankFailure> {
     let value: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| RerankFailure::Malformed)?;
     let results = value
@@ -380,7 +502,7 @@ pub fn parse_order(body: &[u8], sent: usize) -> Result<Vec<usize>, RerankFailure
             .partial_cmp(&left.1)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    Ok(scored.into_iter().map(|(index, _)| index).collect())
+    Ok(scored)
 }
 
 #[cfg(test)]
@@ -396,7 +518,13 @@ mod tests {
             // The mock servers below listen on loopback.
             allow_private_endpoint: true,
             nat64_prefixes: Ok(Vec::new()),
+            min_score: None,
         }
+    }
+
+    /// The positions of a reply, without their scores.
+    fn order(reply: Result<Vec<(usize, f64)>, RerankFailure>) -> Result<Vec<usize>, RerankFailure> {
+        reply.map(|scored| scored.into_iter().map(|(index, _)| index).collect())
     }
 
     /// The network-specific prefix the guard's own documentation uses.
@@ -545,7 +673,7 @@ mod tests {
         let result = settings(&format!("http://localhost.:{port}"))
             .rerank("query", &["one", "two"])
             .await;
-        assert_eq!(result, Ok(vec![1, 0]));
+        assert_eq!(order(result), Ok(vec![1, 0]));
         assert_eq!(
             server.join().unwrap().as_deref(),
             Some(format!("localhost:{port}").as_str())
@@ -647,20 +775,20 @@ mod tests {
     #[test]
     fn a_reply_is_ordered_by_score_whatever_its_own_order() {
         let body = br#"{"results":[{"index":0,"relevance_score":0.1},{"index":2,"relevance_score":0.9},{"index":1,"relevance_score":0.5}]}"#;
-        assert_eq!(parse_order(body, 3), Ok(vec![2, 1, 0]));
+        assert_eq!(order(parse_scores(body, 3)), Ok(vec![2, 1, 0]));
     }
 
     #[test]
     fn a_partial_reply_is_accepted() {
         let body = br#"{"results":[{"index":3,"relevance_score":2.5}]}"#;
-        assert_eq!(parse_order(body, 4), Ok(vec![3]));
+        assert_eq!(order(parse_scores(body, 4)), Ok(vec![3]));
     }
 
     #[test]
     fn ties_keep_the_reply_order() {
         let body =
             br#"{"results":[{"index":1,"relevance_score":0.5},{"index":0,"relevance_score":0.5}]}"#;
-        assert_eq!(parse_order(body, 2), Ok(vec![1, 0]));
+        assert_eq!(order(parse_scores(body, 2)), Ok(vec![1, 0]));
     }
 
     #[test]
@@ -668,12 +796,15 @@ mod tests {
         let out_of_range =
             br#"{"results":[{"index":0,"relevance_score":0.2},{"index":5,"relevance_score":0.9}]}"#;
         assert_eq!(
-            parse_order(out_of_range, 3),
+            order(parse_scores(out_of_range, 3)),
             Err(RerankFailure::InvalidIndex)
         );
         let repeated =
             br#"{"results":[{"index":1,"relevance_score":0.2},{"index":1,"relevance_score":0.9}]}"#;
-        assert_eq!(parse_order(repeated, 3), Err(RerankFailure::InvalidIndex));
+        assert_eq!(
+            order(parse_scores(repeated, 3)),
+            Err(RerankFailure::InvalidIndex)
+        );
     }
 
     #[test]
@@ -687,12 +818,84 @@ mod tests {
             br#"{"results":[{"index":0,"relevance_score":"high"}]}"#,
         ] {
             assert_eq!(
-                parse_order(body, 3),
+                order(parse_scores(body, 3)),
                 Err(RerankFailure::Malformed),
                 "{}",
                 String::from_utf8_lossy(body)
             );
         }
+    }
+
+    fn candidate(key: &str) -> MemoryEntry {
+        MemoryEntry {
+            principal_id: None,
+            id: key.into(),
+            key: key.into(),
+            content: format!("{key} text"),
+            category: crate::traits::MemoryCategory::Daily,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            session_id: None,
+            score: Some(0.9),
+            namespace: "default".into(),
+            importance: None,
+            superseded_by: None,
+            kind: None,
+            pinned: false,
+            tenant_id: None,
+            agent_alias: None,
+            agent_id: None,
+        }
+    }
+
+    fn final_limit(limit: usize) -> RerankConfig {
+        RerankConfig {
+            strategy: rerank::RerankStrategy::External,
+            threshold: 2,
+            importance_weight: 0.0,
+            recency_weight: 0.0,
+            min_relevance_score: 0.0,
+            final_limit: limit,
+            candidate_pool_cap: 64,
+        }
+    }
+
+    #[test]
+    fn the_floor_keeps_scored_candidates_at_or_above_it_in_score_order() {
+        let prepared = ["a", "b", "c", "d", "unsent"].map(candidate).to_vec();
+        let scored = [(2, 3.0), (0, -4.0), (3, -4.5), (1, -8.0)];
+        let outcome = keep_at_or_above(prepared, &scored, -4.0, &final_limit(10));
+
+        let keys: Vec<&str> = outcome.entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, vec!["c", "a"]);
+        assert_eq!(
+            outcome.scores,
+            vec![("c".to_string(), 3.0), ("a".to_string(), -4.0)]
+        );
+        // b and d scored below; the unsent candidate has no score.
+        assert_eq!(outcome.below_floor, 3);
+        assert_eq!(outcome.failure, None);
+    }
+
+    #[test]
+    fn the_floor_result_is_trimmed_to_the_final_limit() {
+        let prepared = ["a", "b", "c"].map(candidate).to_vec();
+        let scored = [(1, 5.0), (2, 4.0), (0, 3.0)];
+        let outcome = keep_at_or_above(prepared, &scored, -4.0, &final_limit(2));
+
+        let keys: Vec<&str> = outcome.entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, vec!["b", "c"]);
+        assert_eq!(outcome.scores.len(), 2);
+        assert_eq!(outcome.below_floor, 0);
+    }
+
+    #[test]
+    fn kept_scores_name_each_kept_entry_by_key() {
+        let entries = ["b", "a"].map(candidate).to_vec();
+        let head = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(
+            kept_scores(&entries, &head, &[(1, 0.7), (0, 0.2)]),
+            vec![("b".to_string(), 0.7), ("a".to_string(), 0.2)]
+        );
     }
 
     #[test]

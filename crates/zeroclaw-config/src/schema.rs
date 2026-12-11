@@ -13794,6 +13794,15 @@ pub struct MemoryExternalRerankConfig {
     /// `security.nat64_prefixes` translation.
     #[serde(default)]
     pub allow_private_endpoint: bool,
+    /// Keep only candidates the endpoint scores at or above this, in the
+    /// endpoint's own score units (a bge reranker returns raw logits, so
+    /// `-4.0` is a plausible floor there). When set, the endpoint is asked
+    /// even about a single candidate, and when it fails or answers in an
+    /// unexpected shape nothing is injected for that turn. Unset (the default)
+    /// keeps every candidate in the endpoint's order and falls back to the
+    /// local order on failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_score: Option<f64>,
 }
 
 impl Default for MemoryExternalRerankConfig {
@@ -13804,6 +13813,7 @@ impl Default for MemoryExternalRerankConfig {
             timeout_ms: default_external_rerank_timeout_ms(),
             max_candidates: default_external_rerank_max_candidates(),
             allow_private_endpoint: false,
+            min_score: None,
         }
     }
 }
@@ -14008,6 +14018,11 @@ fn validate_external_rerank_config(
             "memory.external_rerank.max_candidates must be in 1..={MAX_EXTERNAL_RERANK_CANDIDATES} (got {})",
             external.max_candidates
         );
+    }
+    if let Some(min_score) = external.min_score
+        && !min_score.is_finite()
+    {
+        anyhow::bail!("memory.external_rerank.min_score must be a finite number (got {min_score})");
     }
     zeroclaw_infra::net_guard::parse_nat64_prefixes(nat64_prefixes, "security.nat64_prefixes")
         .map_err(|error| {
