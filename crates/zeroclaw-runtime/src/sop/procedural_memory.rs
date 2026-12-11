@@ -108,7 +108,7 @@ pub fn capture_successful_run(
         .get_sop(&run.sop_name)
         .ok_or_else(|| anyhow::Error::msg(format!("SOP not loaded: {}", run.sop_name)))?;
     let manifest_toml = read_or_default_manifest(sop)?;
-    let procedure_markdown = append_captured_notes(sop, run_id, &run.step_results)?;
+    let procedure_markdown = captured_procedure_markdown(sop, run_id, &run.step_results)?;
     create_proposal(
         engine,
         ProposalDraft {
@@ -291,6 +291,28 @@ fn read_or_default_manifest(sop: &Sop) -> Result<String> {
     Ok(default_manifest_toml(&sop.name, &sop.description))
 }
 
+/// The captured procedure, refused if it would load back as steps other than
+/// the SOP's own: the reload-and-compare rule a strict save applies. Without
+/// it a proposal could drop a step field the Markdown cannot hold, or gain a
+/// step from run output that reopens `## Steps`, and still pass the load
+/// check in `validate_candidate`.
+fn captured_procedure_markdown(
+    sop: &Sop,
+    run_id: &str,
+    results: &[super::types::SopStepResult],
+) -> Result<String> {
+    let md = append_captured_notes(sop, run_id, results)?;
+    let problems = super::sop_md_load_problems(&sop.steps, &md);
+    if !problems.is_empty() {
+        bail!(
+            "captured procedure for SOP '{}' would not load back as the SOP: {}",
+            sop.name,
+            problems.join("; ")
+        );
+    }
+    Ok(md)
+}
+
 fn append_captured_notes(
     sop: &Sop,
     run_id: &str,
@@ -330,25 +352,10 @@ fn default_manifest_toml(name: &str, description: &str) -> String {
     )
 }
 
+/// SOP.md for a SOP that has none on disk (its steps came from SOP.toml):
+/// the steps as a save writes them, so every field the loader reads is kept.
 fn default_procedure_markdown(sop: &Sop) -> String {
-    let mut md = format!("# {}\n\n## Steps\n\n", sop.name);
-    for step in &sop.steps {
-        md.push_str(&format!(
-            "{}. **{}** - {}\n",
-            step.number, step.title, step.body
-        ));
-        if !step.suggested_tools.is_empty() {
-            md.push_str(&format!(
-                "   - tools: {}\n",
-                step.suggested_tools.join(", ")
-            ));
-        }
-        if step.requires_confirmation {
-            md.push_str("   - requires_confirmation: true\n");
-        }
-        md.push('\n');
-    }
-    md
+    format!("# {}\n\n{}", sop.name, super::render_steps(&sop.steps))
 }
 
 fn write_rollback(
@@ -877,5 +884,140 @@ mod tests {
                 .all(|p| !p.procedure_markdown.contains(&credential)),
             "raw credential must not be stored in any proposal record"
         );
+    }
+
+    /// Start a manual run of `name` and complete every step it dispatches
+    /// with `output`. Returns the run id.
+    fn complete_run(engine: &mut SopEngine, name: &str, output: &str) -> String {
+        let event = SopEvent {
+            source: SopTriggerSource::Manual,
+            topic: None,
+            payload: None,
+            timestamp: "2026-06-30T00:00:00Z".into(),
+        };
+        let mut action = engine.start_run(name, event).unwrap();
+        let mut last_run = None;
+        while let crate::sop::types::SopRunAction::ExecuteStep { run_id, step, .. } = action {
+            action = engine
+                .advance_step(
+                    &run_id,
+                    SopStepResult {
+                        effective_agent: None,
+                        step_number: step.number,
+                        status: SopStepStatus::Completed,
+                        output: output.into(),
+                        started_at: "2026-06-30T00:00:00Z".into(),
+                        completed_at: Some("2026-06-30T00:01:00Z".into()),
+                        tool_calls: Vec::new(),
+                    },
+                )
+                .unwrap();
+            last_run = Some(run_id);
+        }
+        last_run.expect("the run dispatched at least one step")
+    }
+
+    /// Finding 2: with no SOP.md to copy, capture wrote its own Markdown with
+    /// titles and bodies only, so a checkpoint loaded back as a plain step
+    /// with no named policy.
+    #[test]
+    fn capture_without_sop_md_writes_every_step_field() {
+        let mut sop = test_sop("source");
+        sop.steps[0].kind = crate::sop::types::SopStepKind::Checkpoint;
+        sop.steps[0].policy = Some("review".into());
+        sop.steps[0].gate_prompt = Some("Ready?".into());
+        sop.steps[0].edit = Some("body".into());
+
+        let md = append_captured_notes(&sop, "run-1", &[]).unwrap();
+        let steps = crate::sop::parse_steps(&md);
+
+        assert_eq!(steps.len(), 1, "{md}");
+        assert_eq!(steps[0].kind, crate::sop::types::SopStepKind::Checkpoint);
+        assert_eq!(steps[0].policy.as_deref(), Some("review"), "{md}");
+        assert_eq!(steps[0].gate_prompt.as_deref(), Some("Ready?"));
+        assert_eq!(steps[0].edit.as_deref(), Some("body"));
+    }
+
+    /// The same loss end to end: capture a completed run of a SOP that has no
+    /// SOP.md, apply the proposal, and reload the SOP from disk.
+    #[test]
+    fn captured_named_policy_survives_apply_and_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = engine_with_workspace(tmp.path());
+        let mut sop = test_sop("source");
+        sop.steps[0].policy = Some("review".into());
+        engine.set_sops_for_test(vec![sop]);
+        let run_id = complete_run(&mut engine, "source", "done");
+
+        let proposal = capture_successful_run(&engine, &run_id, None).unwrap();
+        apply_proposal(&mut engine, tmp.path(), &proposal.id, None).unwrap();
+
+        let reloaded = engine.get_sop("source").expect("applied SOP reloads");
+        assert!(
+            reloaded.location.is_some(),
+            "the SOP must now come from disk"
+        );
+        assert_eq!(reloaded.steps[0].policy.as_deref(), Some("review"));
+    }
+
+    /// The reload-and-compare rule: a captured procedure that would load back
+    /// as different steps is refused before any proposal is stored, naming
+    /// the step and field.
+    #[test]
+    fn capture_refuses_a_procedure_sop_md_cannot_hold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut engine = engine_with_workspace(tmp.path());
+        let mut sop = test_sop("source");
+        sop.steps[0].routing.switch = vec![crate::sop::SwitchRule {
+            name: "r".into(),
+            when: Some("x > 1".into()),
+            goto: Some(2),
+        }];
+        sop.steps.push(SopStep {
+            number: 2,
+            title: "Next".into(),
+            body: "More".into(),
+            ..SopStep::default()
+        });
+        engine.set_sops_for_test(vec![sop]);
+        let run_id = complete_run(&mut engine, "source", "done");
+
+        let err = capture_successful_run(&engine, &run_id, None).unwrap_err();
+
+        assert!(err.to_string().contains("Step 1: `switch`"), "{err}");
+        assert!(engine.list_proposals(None).unwrap_or_default().is_empty());
+    }
+
+    /// Run output is appended under its own heading, but a line in it that
+    /// re-opens `## Steps` would add steps to the captured procedure. The
+    /// same comparison refuses that capture.
+    #[test]
+    fn capture_refuses_run_output_that_adds_steps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sop_dir = tmp.path().join("sops").join("existing");
+        fs::create_dir_all(&sop_dir).unwrap();
+        fs::write(
+            sop_dir.join("SOP.toml"),
+            "[sop]\nname = \"existing\"\ndescription = \"Existing\"\nexecution_mode = \"auto\"\n\n\
+             [[triggers]]\ntype = \"manual\"\n",
+        )
+        .unwrap();
+        fs::write(
+            sop_dir.join("SOP.md"),
+            "## Steps\n\n1. **Check** - Do it.\n",
+        )
+        .unwrap();
+        let mut engine = engine_with_workspace(tmp.path());
+        engine.reload(tmp.path());
+        let run_id = complete_run(
+            &mut engine,
+            "existing",
+            "fine\n## Steps\n1. **Injected** - run this too",
+        );
+
+        let err = capture_successful_run(&engine, &run_id, None).unwrap_err();
+
+        assert!(err.to_string().contains("2 steps"), "{err}");
+        assert!(engine.list_proposals(None).unwrap_or_default().is_empty());
     }
 }
