@@ -253,3 +253,7 @@ button:disabled { opacity: 0.5; cursor: default; }
   font-size: 12px;
   margin-top: 6px;
 }
+
+.menu .error, .menu .ok { padding: 0 16px; margin: 8px 0; }
+.menu .error:empty { display: none; }
+.ok { color: #6fcf97; font-size: 14px; }

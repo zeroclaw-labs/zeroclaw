@@ -43,7 +43,12 @@ const STRINGS = {
   notificationsBlocked: "Notifications are blocked. Enable them in the browser settings for this site.",
   addToHomeFirst: "Add to Home Screen first, then open the app again.",
   notificationFailed: "Could not enable notifications.",
-
+  notificationsEnabled: "Notifications are on for this device.",
+  statusNotifications: "Notifications",
+  notifOn: "on",
+  notifOff: "off",
+  notifBlocked: "blocked in browser settings",
+  notifUnsupported: "not supported here",
 };
 
 // Two instances mounted under different paths on one origin must not share
@@ -658,6 +663,7 @@ async function enableNotifications(errorTarget) {
   const fail = (text) => {
     if (errorTarget) errorTarget.textContent = text;
   };
+  if (errorTarget) errorTarget.textContent = "";
   if (
     !("serviceWorker" in navigator) ||
     !("PushManager" in window) ||
@@ -686,12 +692,32 @@ async function enableNotifications(errorTarget) {
       userVisibleOnly: true,
       applicationServerKey: b64urlToBytes(me.vapid_public_key),
     });
-    await api("/api/push/subscription", {
+    const res = await api("api/push/subscription", {
       method: "POST",
       body: subscription.toJSON(),
     });
-  } catch {
+    if (!res.ok) throw new Error("subscription refused: HTTP " + res.status);
+    return true;
+  } catch (err) {
+    console.warn("notifications:", err);
     fail(STRINGS.notificationFailed);
+  }
+  return false;
+}
+
+/** What the menu's status block shows for notifications. */
+async function notificationStatus() {
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) ||
+      typeof Notification === "undefined") {
+    return STRINGS.notifUnsupported;
+  }
+  if (Notification.permission === "denied") return STRINGS.notifBlocked;
+  try {
+    const registration = await navigator.serviceWorker.ready;
+    const sub = await registration.pushManager.getSubscription();
+    return Notification.permission === "granted" && sub ? STRINGS.notifOn : STRINGS.notifOff;
+  } catch {
+    return STRINGS.notifOff;
   }
 }
 
@@ -717,20 +743,6 @@ function renderChat() {
       return;
     }
     menu = el("div", "menu");
-    // Status block: who this device is and whether live updates work — the
-    // first thing to check when something seems off.
-    const status = el("div", "status");
-    const liveText = {
-      connected: STRINGS.liveConnected,
-      reconnecting: STRINGS.liveReconnecting,
-      stopped: STRINGS.liveStopped,
-    };
-    status.append(
-      el("div", "status-heading", STRINGS.statusHeading),
-      el("div", null, STRINGS.statusSignedIn + " " + (user || "?")),
-      el("div", null, STRINGS.statusLive + ": " + (liveText[streamState] || streamState))
-    );
-    menu.append(status);
     // Retention preset: how long the server keeps a message once some
     // device has received it. The control hides itself when the server
     // binary predates the endpoint (GET answers 404), so the rest of the
@@ -827,6 +839,25 @@ function renderChat() {
     });
     menu.append(clearBtn);
     const notifError = el("div", "error");
+    // Status block: who this device is, and whether notifications and live
+    // updates work — the first thing to check when something seems off.
+    const status = el("div", "status");
+    const liveText = {
+      connected: STRINGS.liveConnected,
+      reconnecting: STRINGS.liveReconnecting,
+      stopped: STRINGS.liveStopped,
+    };
+    const notifLine = el("div", null, STRINGS.statusNotifications + ": …");
+    status.append(
+      el("div", "status-heading", STRINGS.statusHeading),
+      el("div", null, STRINGS.statusSignedIn + " " + (user || "?")),
+      notifLine,
+      el("div", null, STRINGS.statusLive + ": " + (liveText[streamState] || streamState))
+    );
+    menu.append(status);
+    void notificationStatus().then((text) => {
+      notifLine.textContent = STRINGS.statusNotifications + ": " + text;
+    });
     // Offer "Enable notifications" unless permission is granted and a
     // subscription already exists.
     void (async () => {
@@ -840,10 +871,18 @@ function renderChat() {
       if (Notification.permission === "granted" && subscribed) return;
       if (!menu) return; // the menu was closed while checking
       const enable = el("button", null, STRINGS.enableNotifications);
-      enable.addEventListener("click", () => {
-        void enableNotifications(notifError);
+      enable.addEventListener("click", async () => {
+        enable.disabled = true;
+        const ok = await enableNotifications(notifError);
+        enable.disabled = false;
+        if (ok) {
+          enable.remove();
+          notifError.className = "ok";
+          notifError.textContent = STRINGS.notificationsEnabled;
+          notifLine.textContent = STRINGS.statusNotifications + ": " + STRINGS.notifOn;
+        }
       });
-      menu.append(enable);
+      menu.insertBefore(enable, notifError);
     })();
     menu.append(notifError);
     const signOut = el("button", null, STRINGS.signOut);
