@@ -9563,6 +9563,14 @@ permissions = ["http_client"]
                 ..Default::default()
             },
         );
+        // `git_forge` is registered only when some git channel is enabled.
+        cfg.channels.git.insert(
+            "completeness".to_string(),
+            zeroclaw_config::schema::GitConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
 
         let browser = BrowserConfig {
             enabled: true,
