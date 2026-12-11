@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_MCP_TOOL_DESCRIPTION_CHARS"],"fn":["build_pinned_resource_blocks","build_pinned_resources_section","render_pinned_resources_section","render_prompt_messages","sanitize_mcp_tool_description_text","unwrap_mcp_tool_description_for_display","wrap_mcp_tool_description","wrap_resource_contents"],"struct":["PinnedResourceBlock"]};

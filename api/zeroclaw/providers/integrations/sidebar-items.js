@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["IntegrationCategory","IntegrationStatus"],"mod":["platform","registry"],"struct":["IntegrationEntry"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["InitSystem","SystemdUserLinger"],"fn":["homebrew_var_dir_from_exe","install","is_running","linux_systemd_runtime_present","logs","restart","run_capture","run_desktop_daemon","run_launchd_daemon","run_openrc_log_writer","run_windows_daemon","start","status","stop","systemd_user_linger_status","uninstall","xml_escape"]};

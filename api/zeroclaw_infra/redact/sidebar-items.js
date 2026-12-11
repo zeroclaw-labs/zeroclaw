@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["KEY_PREFIX_MODEL_PROVIDERS"],"fn":["is_credential_key","looks_like_secret_key","scrub_credentials","scrub_credentials_value","scrub_for_export","scrub_secret_patterns"],"static":["IMAGE_DATA_URI_REGEX","SENSITIVE_KEY_REGEX","SENSITIVE_KV_REGEX"]};

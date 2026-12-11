@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["build_channel_transcription_manager","extension_for_audio_mime","manager_from_snapshot","mime_for_audio"],"mod":["live"],"struct":["AssemblyAiProvider","DeepgramProvider","GoogleSttProvider","GroqProvider","LocalWhisperProvider","OpenAiWhisperProvider","TranscriptionManager"]};

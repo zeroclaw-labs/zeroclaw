@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_PENDING_GRANTS","MAX_PENDING_GRANT_LIFETIME"],"enum":["RefreshAttempt"],"fn":["pending_lifetime"],"struct":["GrantBinding","GrantRefresher","PendingGrant","PendingGrants","RefreshGrantError","RefreshedAccess","SealedRefreshGrant"],"trait":["RefreshExchange","RefreshedAccessCheck"]};
