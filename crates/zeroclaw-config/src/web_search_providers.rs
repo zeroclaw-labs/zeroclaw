@@ -20,11 +20,12 @@ pub enum WebSearchProvider {
     Parallel,
     Firecrawl,
     Autom,
+    Sofya,
 }
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::DuckDuckGo,
         Self::Brave,
         Self::Tavily,
@@ -37,6 +38,7 @@ impl WebSearchProvider {
         Self::Keenable,
         Self::Firecrawl,
         Self::Autom,
+        Self::Sofya,
     ];
 
     /// The provider an empty or `default` setting selects.
@@ -57,6 +59,7 @@ impl WebSearchProvider {
             Self::Parallel => "parallel",
             Self::Firecrawl => "firecrawl",
             Self::Autom => "autom",
+            Self::Sofya => "sofya",
         }
     }
 
@@ -84,6 +87,7 @@ impl WebSearchProvider {
             "parallel" => Self::Parallel,
             "firecrawl" | "firecrawl-search" | "firecrawl_search" => Self::Firecrawl,
             "autom" | "autom-dev" | "autom_dev" => Self::Autom,
+            "sofya" | "sofya-search" | "sofya_search" => Self::Sofya,
             _ => return None,
         };
         Some(provider)
