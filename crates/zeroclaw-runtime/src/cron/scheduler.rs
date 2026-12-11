@@ -21,7 +21,7 @@ use std::sync::Arc;
 use tokio::time::{self, Duration};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::runtime_traits::RuntimeAdapter;
-use zeroclaw_config::schema::Config;
+use zeroclaw_config::schema::{Config, RuntimeKind};
 use zeroclaw_config::schema::{CronJobDecl, CronScheduleDecl, CronShellOutputFormat};
 use zeroclaw_log::Instrument;
 
@@ -281,12 +281,22 @@ pub async fn run_manual_job_with_selection(
     .await
 }
 
+/// A runtime adapter an entry point already holds, with the runtime kind of
+/// the configuration it was built from. A shell job's sandbox is chosen for
+/// the runtime kind of the configuration admitted for the run, so a job is
+/// only handed to an adapter built for that same kind.
+#[derive(Clone, Copy)]
+pub(crate) struct HeldRuntime<'a> {
+    pub(crate) adapter: &'a dyn RuntimeAdapter,
+    pub(crate) built_for: RuntimeKind,
+}
+
 pub(crate) async fn run_manual_job_with_runtime_and_selection(
     config: &Config,
     job: &CronJob,
     context: CronDeliveryContext,
     event_tx: &EventBroadcast,
-    runtime: &dyn RuntimeAdapter,
+    runtime: HeldRuntime<'_>,
     approved: bool,
     execution_selection: Option<AgentExecutionSelection>,
 ) -> ManualCronRunResult {
@@ -311,7 +321,7 @@ pub(crate) async fn run_manual_job_with_capabilities(
     job: &CronJob,
     context: CronDeliveryContext,
     event_tx: &EventBroadcast,
-    runtime: &dyn RuntimeAdapter,
+    runtime: HeldRuntime<'_>,
     approved: bool,
     capabilities: &crate::composition::RuntimeCapabilities,
     execution_selection: Option<AgentExecutionSelection>,
@@ -334,7 +344,7 @@ async fn run_manual_job_inner(
     job: &CronJob,
     context: CronDeliveryContext,
     event_tx: &EventBroadcast,
-    runtime: Option<&dyn RuntimeAdapter>,
+    runtime: Option<HeldRuntime<'_>>,
     approved: bool,
     capabilities: Option<&crate::composition::RuntimeCapabilities>,
     execution_selection: Option<AgentExecutionSelection>,
@@ -792,7 +802,7 @@ pub async fn execute_job_now(config: &Config, job: &CronJob) -> (bool, String) {
 async fn execute_job_now_with_runtime(
     config: &Config,
     job: &CronJob,
-    runtime: Option<&dyn RuntimeAdapter>,
+    runtime: Option<HeldRuntime<'_>>,
     approved: bool,
     capabilities: Option<&crate::composition::RuntimeCapabilities>,
     execution_admission: Option<AgentExecutionAdmission>,
@@ -877,7 +887,7 @@ async fn execute_job_with_retry(
     security: &SecurityPolicy,
     agent_alias: &str,
     job: &CronJob,
-    runtime: Option<&dyn RuntimeAdapter>,
+    runtime: Option<HeldRuntime<'_>>,
     approved: bool,
     capabilities: Option<&crate::composition::RuntimeCapabilities>,
     execution_admission: Option<AgentExecutionAdmission>,
@@ -887,6 +897,28 @@ async fn execute_job_with_retry(
     {
         return (false, format!("cron target admission failed: {error}"));
     }
+    // The job's sandbox is chosen below for `config.runtime.kind`. A held
+    // adapter built for another kind (a published `runtime.kind` change the
+    // holder's registry has not been rebuilt for) would pair that sandbox
+    // with a runtime it was not chosen for: a native adapter would run the
+    // job with no sandbox at all once the Docker runtime is credited with
+    // the container boundary. Refuse before anything is built.
+    if matches!(job.job_type, JobType::Shell)
+        && let Some(held) = runtime
+        && held.built_for != config.runtime.kind
+    {
+        return (
+            false,
+            format!(
+                "shell setup error: this run's runtime adapter was built for runtime.kind = {built:?}, \
+                 but the configuration admitted for the run sets {configured:?}, so the job's \
+                 sandbox would not match the runtime that starts it; reload the daemon to rebuild \
+                 the agent's tools, then run the job again",
+                built = held.built_for.as_wire(),
+                configured = config.runtime.kind.as_wire(),
+            ),
+        );
+    }
     let owned_runtime = if matches!(job.job_type, JobType::Shell) && runtime.is_none() {
         match crate::platform::create_runtime(&config.runtime) {
             Ok(runtime) => Some(runtime),
@@ -895,7 +927,9 @@ async fn execute_job_with_retry(
     } else {
         None
     };
-    let runtime = runtime.or(owned_runtime.as_deref());
+    let runtime = runtime
+        .map(|held| held.adapter)
+        .or(owned_runtime.as_deref());
     let shell_sandbox = if matches!(job.job_type, JobType::Shell) {
         match shell_job_sandbox(config, security, agent_alias) {
             Ok(sandbox) => Some(sandbox),

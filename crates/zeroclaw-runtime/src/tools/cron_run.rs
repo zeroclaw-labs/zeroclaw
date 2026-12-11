@@ -6,7 +6,7 @@ use serde_json::json;
 use std::sync::Arc;
 use zeroclaw_api::runtime_traits::RuntimeAdapter;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
-use zeroclaw_config::schema::Config;
+use zeroclaw_config::schema::{Config, RuntimeKind};
 
 pub struct CronRunTool {
     config: Arc<Config>,
@@ -14,6 +14,10 @@ pub struct CronRunTool {
     /// Owning agent — another agent's job cannot be triggered from here.
     agent_alias: String,
     runtime: Arc<dyn RuntimeAdapter>,
+    /// The runtime kind `runtime` was built for: that of `config`, the
+    /// configuration this tool's registry was built from. A manual shell run
+    /// is refused when the configuration admitted for it sets another kind.
+    runtime_kind: RuntimeKind,
     /// The owning entry point binds its construction sources here. A bound
     /// manual child uses them rather than constructing a config-backed set.
     capabilities: crate::composition::CapabilitySlot,
@@ -83,6 +87,8 @@ impl CronRunTool {
         Self::new_with_runtime_and_capability(config, security, agent_alias, runtime, None)
     }
 
+    /// `runtime` must be the adapter built from `config.runtime`, as the tool
+    /// factory builds it.
     pub fn new_with_runtime_and_capability(
         config: Arc<Config>,
         security: Arc<SecurityPolicy>,
@@ -90,11 +96,13 @@ impl CronRunTool {
         runtime: Arc<dyn RuntimeAdapter>,
         execution_capability: Option<AgentExecutionCapability>,
     ) -> Self {
+        let runtime_kind = config.runtime.kind;
         Self {
             config,
             security,
             agent_alias: agent_alias.into(),
             runtime,
+            runtime_kind,
             capabilities: Arc::new(std::sync::OnceLock::new()),
             execution_capability,
         }
@@ -261,6 +269,10 @@ impl Tool for CronRunTool {
             self.agent_alias.clone(),
             lock_token,
         );
+        let runtime = cron::scheduler::HeldRuntime {
+            adapter: self.runtime.as_ref(),
+            built_for: self.runtime_kind,
+        };
         let result = match self.capabilities.get() {
             Some(bound) => {
                 cron::scheduler::run_manual_job_with_capabilities(
@@ -268,7 +280,7 @@ impl Tool for CronRunTool {
                     &job,
                     cron::scheduler::CronDeliveryContext::ToolManual,
                     &None,
-                    self.runtime.as_ref(),
+                    runtime,
                     approved,
                     &bound.capabilities,
                     selection,
@@ -281,7 +293,7 @@ impl Tool for CronRunTool {
                     &job,
                     cron::scheduler::CronDeliveryContext::ToolManual,
                     &None,
-                    self.runtime.as_ref(),
+                    runtime,
                     approved,
                     selection,
                 )
@@ -785,6 +797,120 @@ mod tests {
             "a cancelled manual run must not leave its job locked"
         );
         cron::release_job(&cfg, &job.id).unwrap();
+    }
+
+    /// A runtime that counts the commands it is asked to build and launches
+    /// none: every build fails, so a run that reaches it stops there.
+    #[derive(Default)]
+    struct RecordingRuntime {
+        builds: std::sync::atomic::AtomicUsize,
+    }
+
+    const RECORDING_RUNTIME_REFUSAL: &str = "recording runtime launches nothing";
+
+    impl RecordingRuntime {
+        fn builds(&self) -> usize {
+            self.builds.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl RuntimeAdapter for RecordingRuntime {
+        fn name(&self) -> &str {
+            "recording-test-runtime"
+        }
+
+        fn has_filesystem_access(&self) -> bool {
+            true
+        }
+
+        fn storage_path(&self) -> std::path::PathBuf {
+            std::env::temp_dir()
+        }
+
+        fn supports_long_running(&self) -> bool {
+            true
+        }
+
+        fn shell_dialect(&self) -> ShellDialect {
+            ShellDialect::Posix
+        }
+
+        fn build_shell_command(
+            &self,
+            _command: &str,
+            _workspace_dir: &std::path::Path,
+        ) -> anyhow::Result<tokio::process::Command> {
+            self.builds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::bail!(RECORDING_RUNTIME_REFUSAL)
+        }
+    }
+
+    /// The model's `cron_run` hands a shell job to the adapter its tool
+    /// registry was built with, while the job's sandbox is chosen for the
+    /// runtime kind of the configuration admitted for the run. Publishing a
+    /// new `runtime.kind` does not rebuild the registry, so the two can
+    /// disagree: a sandbox chosen for the Docker runtime credits a container
+    /// with isolation the retained native adapter does not supply. Such a run
+    /// is refused before the adapter builds anything; once the kinds agree
+    /// again, the same adapter runs the job.
+    #[tokio::test]
+    async fn manual_run_refuses_an_adapter_built_for_another_runtime_kind() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        seed_test_agent(&mut config);
+        config.reliability.scheduler_retries = 0;
+        tokio::fs::create_dir_all(&config.data_dir).await.unwrap();
+        let job = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo stale-adapter").unwrap();
+        config
+            .agents
+            .get_mut(TEST_AGENT)
+            .unwrap()
+            .cron_jobs
+            .push(job.id.clone());
+        assert_eq!(config.runtime.kind, RuntimeKind::Native, "test premise");
+        let authority = crate::LiveConfigAuthority::for_tests(config.clone());
+        let cfg = Arc::new(config.clone());
+        let runtime = Arc::new(RecordingRuntime::default());
+        let tool = CronRunTool::new_with_runtime_and_capability(
+            cfg.clone(),
+            test_security(&cfg),
+            TEST_AGENT,
+            runtime.clone(),
+            Some(authority.execution_capability()),
+        );
+
+        // Published but not applied: the registry still holds its adapter.
+        let mut published = config.clone();
+        published.runtime.kind = RuntimeKind::Docker;
+        authority.publish_for_test(published);
+        let result = tool.execute(json!({ "job_id": job.id })).await.unwrap();
+        assert!(!result.success, "{result:?}");
+        assert_eq!(
+            runtime.builds(),
+            0,
+            "an adapter built for another runtime kind must not build the job: {result:?}"
+        );
+        assert!(
+            result.output.contains("\\\"native\\\"") && result.output.contains("\\\"docker\\\""),
+            "the refusal names both runtime kinds: {result:?}"
+        );
+
+        authority.publish_for_test(config);
+        let result = tool.execute(json!({ "job_id": job.id })).await.unwrap();
+        assert_eq!(
+            runtime.builds(),
+            1,
+            "matching kinds use the adapter: {result:?}"
+        );
+        assert!(
+            result.output.contains(RECORDING_RUNTIME_REFUSAL),
+            "{result:?}"
+        );
     }
 
     #[test]
