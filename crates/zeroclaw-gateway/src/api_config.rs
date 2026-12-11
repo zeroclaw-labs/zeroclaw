@@ -771,11 +771,25 @@ pub struct ChannelBindBody {
     pub identity: String,
 }
 
+/// The path a `POST /api/channels/bind` persists for `group`, and the verb its
+/// authorization pins. A bind that creates the group writes the whole entry
+/// (`channel`, `external_peers` and the rest), authorized as a creation; a
+/// bind into an existing group writes only its peer list, classified by its
+/// effect.
+fn channel_bind_write(group: &str, creates_group: bool) -> (String, Option<Verb>) {
+    if creates_group {
+        (format!("peer_groups.{group}"), Some(Verb::Create))
+    } else {
+        (format!("peer_groups.{group}.external_peers"), None)
+    }
+}
+
 /// POST /api/channels/bind — add an inbound identity to a pairing channel's
 /// allowlist. Shares the exact bind core the CLI uses
-/// (`bind_channel_identity_into`), writes ONLY to
-/// `peer_groups.<type>_<alias>.external_peers`, and is gated by the same
-/// bearer auth as every other config write. Publishes the shared config,
+/// (`bind_channel_identity_into`), writes ONLY the target group's
+/// `external_peers`, or the whole group when the bind creates it (see
+/// [`channel_bind_write`]), and is gated by the same bearer auth as every
+/// other config write. Publishes the shared config,
 /// drains the supervised channel generation and schedules daemon reload
 /// without requiring an in-chat `/bind` message.
 pub async fn handle_api_channel_bind(
@@ -830,6 +844,8 @@ pub async fn handle_api_channel_bind(
         ));
     }
 
+    let groups_before: std::collections::HashSet<String> =
+        working.peer_groups.keys().cloned().collect();
     let target = match zeroclaw_channels::orchestrator::bind_channel_identity_into(
         &mut working,
         channel_type,
@@ -881,20 +897,25 @@ pub async fn handle_api_channel_bind(
     // dirty-tracked, so the explicit `mark_dirty` is what makes `save_dirty`
     // write it at all, and it materializes a brand-new table the same way.
     // Then swap the shared in-memory config so the channel authorizes live.
-    // The bind writes exactly one path; a peer group that did not exist
-    // before is the creation it is. Authorized before the save below.
+    // The bind writes exactly one path. Into a group that exists, that is
+    // its peer list. A group the bind creates is written whole: written as
+    // its peer list alone it reached the file without `channel`, so after a
+    // reload it admitted nobody while this handler reported it saved. The
+    // creation is authorized as one, so a principal whose selectors reach
+    // only a group's peer list cannot create the group. Authorized before
+    // the save below.
+    let (write_path, pinned_verb) = channel_bind_write(&group, !groups_before.contains(&group));
     let before = state.config.read().clone();
-    let external_peers = format!("peer_groups.{group}.external_peers");
-    let authorization = match authorize_config_write(
-        &principal,
-        ConfigWriteSet::by_effect(&before, &working, [external_peers.as_str()]),
-        &_cfg_guard,
-    ) {
+    let mut writes = ConfigWriteSet::by_effect(&before, &working, [write_path.as_str()]);
+    if let Some(verb) = pinned_verb {
+        writes = writes.with(write_path.clone(), verb);
+    }
+    let authorization = match authorize_config_write(&principal, writes, &_cfg_guard) {
         Ok(authorization) => authorization,
         Err(denied) => return denied.into_response(),
     };
 
-    working.mark_dirty(&external_peers);
+    working.mark_dirty(&write_path);
     if let Err(error) = persist_and_swap(&state, authorization, working, _cfg_guard).await {
         return error;
     }
@@ -7395,6 +7416,223 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed)
         );
         assert_eq!(std::fs::read(&blocked_parent).unwrap(), b"preserve");
+    }
+
+    /// Discord (allowlist `111`, `222`) and Telegram in a file of `schema`,
+    /// Telegram with or without an allowlist (`333`) of its own. A V1 or V2
+    /// file keeps its allowlists on the channels; a current file holds the
+    /// groups the migration derives from them, and a second Telegram
+    /// instance.
+    fn bind_fixture(schema: u32, telegram_peers: bool) -> String {
+        let telegram_allow = if telegram_peers {
+            "allowed_users = ['333']\n"
+        } else {
+            ""
+        };
+        match schema {
+            1 => format!(
+                "schema_version = 1\n\n[channels_config.discord]\nenabled = true\n\
+                 bot_token = 'demo'\nguild_id = '123'\nallowed_users = ['111', '222']\n\n\
+                 [channels_config.telegram]\nenabled = true\nbot_token = 'demo'\n{telegram_allow}"
+            ),
+            2 => format!(
+                "schema_version = 2\n\n[channels.discord]\nenabled = true\n\
+                 bot_token = 'demo'\nguild_id = '123'\nallowed_users = ['111', '222']\n\n\
+                 [channels.telegram]\nenabled = true\nbot_token = 'demo'\n{telegram_allow}"
+            ),
+            _ => {
+                let mut raw = format!(
+                    "schema_version = {}\n\n[channels.discord.default]\nenabled = true\n\
+                     bot_token = 'demo'\nguild_ids = ['123']\n\n\
+                     [channels.telegram.default]\nenabled = true\nbot_token = 'demo'\n\n\
+                     [channels.telegram.work]\nenabled = true\nbot_token = 'demo'\n\n\
+                     [peer_groups.discord_default]\nchannel = 'discord'\n\
+                     agents = ['default']\nexternal_peers = ['111', '222']\n",
+                    zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+                );
+                if telegram_peers {
+                    raw.push_str(
+                        "\n[peer_groups.telegram_default]\nchannel = 'telegram'\n\
+                         agents = ['default']\nexternal_peers = ['333']\n",
+                    );
+                }
+                raw
+            }
+        }
+    }
+
+    /// The configuration `raw` loads as, without the peer group `group`.
+    fn loaded_without_group(raw: &str, group: &str) -> toml::Value {
+        let mut config = zeroclaw_config::migration::migrate_to_current(raw)
+            .unwrap_or_else(|err| panic!("the file loads: {err:#}\n{raw}"));
+        config.peer_groups.remove(group);
+        toml::Value::try_from(&config).unwrap()
+    }
+
+    /// `raw` with the leaf `peer_groups.<group>.external_peers` removed.
+    fn without_peer_list(raw: &str, group: &str) -> String {
+        let mut doc: toml_edit::DocumentMut = raw.parse().unwrap();
+        doc["peer_groups"][group]
+            .as_table_mut()
+            .expect("the group is a table")
+            .remove("external_peers");
+        doc.to_string()
+    }
+
+    /// `POST /api/channels/bind` through the real route group, in process.
+    /// The bind that creates a group must persist the whole new entry: written
+    /// as its peer list alone, the group reached the file without `channel`,
+    /// the reply was 200 `saved: true`, and after a reload the peer was not
+    /// admitted anywhere. A bind into a group that exists writes only the peer
+    /// list, as before. After each bind the written file is loaded again and
+    /// every channel instance must admit exactly the expected peers, with
+    /// every other setting as it was.
+    #[tokio::test]
+    async fn channel_bind_persists_a_created_group_whole_and_only_the_peer_list_after() {
+        use tower::ServiceExt;
+        let current = zeroclaw_config::migration::CURRENT_SCHEMA_VERSION;
+        for schema in [1, 2, current] {
+            for telegram_peers in [false, true] {
+                let case = format!("schema {schema}, Telegram allowlist {telegram_peers}");
+                let tmp = tempfile::tempdir().unwrap();
+                let raw = bind_fixture(schema, telegram_peers);
+                let mut config = temp_config(&tmp);
+                std::fs::write(&config.config_path, &raw).unwrap();
+                let loaded = zeroclaw_config::migration::migrate_to_current(&raw)
+                    .unwrap_or_else(|err| panic!("{case}: the fixture loads: {err:#}"));
+                config = zeroclaw_config::schema::Config {
+                    config_path: config.config_path.clone(),
+                    data_dir: config.data_dir.clone(),
+                    loaded_from: Some(config.config_path.clone()),
+                    ..loaded
+                };
+                config.secrets.encrypt = false;
+                let config_path = config.config_path.clone();
+                let state = test_state(config.clone());
+                let auth = Arc::new(
+                    crate::principal_gate::GatewayInboundAuth::from_config(
+                        &config,
+                        Arc::clone(&state.pairing),
+                    )
+                    .unwrap(),
+                );
+                let router = crate::config_admin_router(
+                    crate::principal_gate::ConfigRouteAuth::new(&auth, &state.config),
+                )
+                .with_state(state.clone());
+
+                let type_wide: Vec<String> = if telegram_peers {
+                    vec!["333".to_string()]
+                } else {
+                    Vec::new()
+                };
+                let mut telegram_default = type_wide.clone();
+                let mut previous: Option<(String, String)> = None;
+                for peer in ["444", "555"] {
+                    let response = router
+                        .clone()
+                        .oneshot(
+                            axum::http::Request::builder()
+                                .method("POST")
+                                .uri("/api/channels/bind")
+                                .header("content-type", "application/json")
+                                .body(axum::body::Body::from(
+                                    serde_json::json!({
+                                        "channel_type": "telegram",
+                                        "alias": "default",
+                                        "identity": peer,
+                                    })
+                                    .to_string(),
+                                ))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let (status, json) = response_json(response).await;
+                    assert_eq!(status, StatusCode::OK, "{case}, bind {peer}: {json}");
+                    assert_eq!(json["saved"], true, "{case}, bind {peer}: {json}");
+                    let group = json["group"].as_str().unwrap().to_string();
+                    telegram_default.push(peer.to_string());
+
+                    let written = std::fs::read_to_string(&config_path).unwrap();
+                    let reloaded = zeroclaw_config::migration::migrate_to_current(&written)
+                        .unwrap_or_else(|err| {
+                            panic!("{case}: the file reloads after {peer}: {err:#}\n{written}")
+                        });
+                    assert_eq!(
+                        reloaded.channel_external_peers("telegram", "default"),
+                        telegram_default,
+                        "{case}, after {peer}: telegram.default\n{written}"
+                    );
+                    assert_eq!(
+                        reloaded.channel_external_peers("discord", "default"),
+                        vec!["111", "222"],
+                        "{case}, after {peer}: discord.default\n{written}"
+                    );
+                    if schema == current {
+                        assert_eq!(
+                            reloaded.channel_external_peers("telegram", "work"),
+                            type_wide,
+                            "{case}, after {peer}: telegram.work\n{written}"
+                        );
+                    }
+                    assert_eq!(
+                        loaded_without_group(&written, &group),
+                        loaded_without_group(&raw, &group),
+                        "{case}, after {peer}: a setting outside [peer_groups.{group}] changed\n{written}"
+                    );
+                    if let Some((previous_group, previous_written)) = &previous {
+                        assert_eq!(&group, previous_group, "{case}: the second peer joins");
+                        assert_eq!(
+                            without_peer_list(&written, &group),
+                            without_peer_list(previous_written, &group),
+                            "{case}: the second bind wrote more than the peer list\n{written}"
+                        );
+                    } else {
+                        // The entry the pairing caller writes for a new group.
+                        let on_disk: toml::Table = toml::from_str(&written).unwrap();
+                        let expected: toml::Table = toml::from_str(
+                            "admin_for_agent_scope = false\nchannel = \"telegram.default\"\n\
+                             external_peers = [\"444\"]\noutput_modality = \"mirror\"\n",
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            on_disk["peer_groups"][group.as_str()],
+                            toml::Value::Table(expected),
+                            "{case}: the created group\n{written}"
+                        );
+                    }
+                    previous = Some((group, written));
+                }
+            }
+        }
+    }
+
+    /// The bind's write set: a bind that creates its group writes the whole
+    /// entry and is authorized as a creation; a bind into an existing group
+    /// writes only the peer list, classified by its effect. A principal whose
+    /// selectors reach only a group's peer list cannot create the group.
+    #[test]
+    fn channel_bind_authorizes_a_new_group_as_the_creation_of_the_entry() {
+        assert_eq!(
+            channel_bind_write("paired_telegram_default", true),
+            (
+                "peer_groups.paired_telegram_default".to_string(),
+                Some(Verb::Create)
+            )
+        );
+        assert_eq!(
+            channel_bind_write("ops", false),
+            ("peer_groups.ops.external_peers".to_string(), None)
+        );
+
+        let mut leaf_only = zeroclaw_api::grants::ResolvedGrants::default();
+        leaf_only.config_write_paths =
+            vec!["peer_groups.paired_telegram_default.external_peers".into()];
+        assert!(leaf_only.may_write_config("peer_groups.paired_telegram_default.external_peers"));
+        assert!(
+            !leaf_only.may_write_config(&channel_bind_write("paired_telegram_default", true).0)
+        );
     }
 
     #[tokio::test]
