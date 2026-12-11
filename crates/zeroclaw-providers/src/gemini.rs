@@ -1,30 +1,39 @@
 //! Google Gemini model_provider with support for:
 //! - Direct API key (`x-goog-api-key`) or managed/CLI OAuth tokens
 //! - Native function calling (with Gemini 3/4 `thoughtSignature` round-tripping)
+//! - Native SSE streaming (`:streamGenerateContent?alt=sse`)
 //! - Extended thinking (`thinkingConfig`: `thinkingLevel`, `thinkingBudget`, `includeThoughts`)
 //! - Implicit prompt caching usage accounting (`cachedContentTokenCount`)
 //! - Runtime options (`base_url`, `timeout_secs`, `extra_headers`, `provider_extra`, `vision`, `native_tools`)
 
+pub(crate) mod sse;
+
 use crate::auth::AuthService;
+use crate::gemini::sse::SseParser;
+use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
-    ModelProvider, TokenUsage, ToolCall as ProviderToolCall, ToolsPayload,
+    ModelProvider, StreamChunk, StreamError, StreamEvent, StreamOptions, StreamResult, TokenUsage,
+    ToolCall as ProviderToolCall, ToolsPayload,
 };
 use async_trait::async_trait;
 use base64::Engine;
 use directories::UserDirs;
+use futures_util::{StreamExt, stream};
 use reqwest::{Client, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use zeroclaw_api::model_provider::{BASELINE_TIMEOUT_SECS, NativeThinkingParams, ThinkingDisplay};
 use zeroclaw_api::schema::{CleaningStrategy, SchemaCleanCache};
 use zeroclaw_api::tool::ToolSpec;
 
 const GOOGLE_API_KEY_HEADER: &str = "x-goog-api-key";
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
+const MIN_STREAM_IDLE_TIMEOUT_SECS: u64 = 120;
 
 /// Canonical durable encoding of Gemini signed thought blocks stored inside
 /// `ChatResponse::reasoning_content` for lossless multi-turn replay.
@@ -1328,30 +1337,43 @@ impl GeminiModelProvider {
 
     #[cfg(test)]
     fn build_generate_content_url(model: &str, auth: &GeminiAuth) -> String {
-        Self::build_generate_content_url_with_base(BASE_URL, model, auth)
+        Self::build_generate_content_url_with_base(BASE_URL, model, auth, false)
     }
 
     fn build_generate_content_url_with_base(
         base_url: &str,
         model: &str,
         auth: &GeminiAuth,
+        stream: bool,
     ) -> String {
         match auth {
             GeminiAuth::OAuthToken(_) | GeminiAuth::ManagedOAuth => {
                 // OAuth tokens are scoped for the internal Code Assist API.
                 // The model is passed in the request body, not the URL path.
-                format!("{CLOUDCODE_PA_ENDPOINT}:generateContent")
+                if stream {
+                    format!("{CLOUDCODE_PA_ENDPOINT}:streamGenerateContent?alt=sse")
+                } else {
+                    format!("{CLOUDCODE_PA_ENDPOINT}:generateContent")
+                }
             }
             _ => {
                 let base = base_url.trim_end_matches('/');
                 let model_name = Self::format_model_name(model);
                 #[cfg(test)]
-                if let Ok(url) = tests::TEST_BASE_URL
-                    .try_with(|test_base| format!("{test_base}/{model_name}:generateContent"))
-                {
+                if let Ok(url) = tests::TEST_BASE_URL.try_with(|test_base| {
+                    if stream {
+                        format!("{test_base}/{model_name}:streamGenerateContent?alt=sse")
+                    } else {
+                        format!("{test_base}/{model_name}:generateContent")
+                    }
+                }) {
                     return url;
                 }
-                format!("{base}/{model_name}:generateContent")
+                if stream {
+                    format!("{base}/{model_name}:streamGenerateContent?alt=sse")
+                } else {
+                    format!("{base}/{model_name}:generateContent")
+                }
             }
         }
     }
@@ -1360,6 +1382,14 @@ impl GeminiModelProvider {
         zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
             "model_provider.gemini",
             self.timeout_secs,
+            10,
+        )
+    }
+
+    fn stream_http_client(&self) -> Client {
+        zeroclaw_config::schema::build_runtime_proxy_client_with_read_timeout(
+            "model_provider.gemini",
+            self.timeout_secs.max(MIN_STREAM_IDLE_TIMEOUT_SECS),
             10,
         )
     }
@@ -1588,7 +1618,7 @@ impl GeminiModelProvider {
         }
     }
 
-    /// Build the HTTP request for generateContent.
+    /// Build the HTTP request for generateContent / streamGenerateContent.
     /// For OAuth, pass the resolved `oauth_token` and `project`.
     /// For API key, both are `None`.
     fn build_generate_content_request(
@@ -1601,7 +1631,29 @@ impl GeminiModelProvider {
         project: Option<&str>,
         oauth_token: Option<&str>,
     ) -> anyhow::Result<reqwest::RequestBuilder> {
-        let client = self.http_client();
+        self.build_generate_content_request_with_client(
+            &self.http_client(),
+            auth,
+            url,
+            request,
+            model,
+            include_generation_config,
+            project,
+            oauth_token,
+        )
+    }
+
+    fn build_generate_content_request_with_client(
+        &self,
+        client: &Client,
+        auth: &GeminiAuth,
+        url: &str,
+        request: &GenerateContentRequest,
+        model: &str,
+        include_generation_config: bool,
+        project: Option<&str>,
+        oauth_token: Option<&str>,
+    ) -> anyhow::Result<reqwest::RequestBuilder> {
         let builder = match auth {
             GeminiAuth::ExplicitKey(key) => {
                 let mut payload = serde_json::to_value(request)?;
@@ -2090,7 +2142,7 @@ impl GeminiModelProvider {
             thinking_config,
         );
 
-        let url = Self::build_generate_content_url_with_base(&self.base_url, model, auth);
+        let url = Self::build_generate_content_url_with_base(&self.base_url, model, auth, false);
 
         let mut response = self
             .build_generate_content_request(
@@ -2286,6 +2338,488 @@ impl GeminiModelProvider {
             }
         }
     }
+
+    /// Snapshot an immutable copy of provider configuration for background SSE
+    /// streaming tasks.
+    fn clone_for_stream(&self) -> Self {
+        let auth = self.auth.as_ref().map(|a| match a {
+            GeminiAuth::ExplicitKey(k) => GeminiAuth::ExplicitKey(k.clone()),
+            GeminiAuth::OAuthToken(s) => GeminiAuth::OAuthToken(Arc::clone(s)),
+            GeminiAuth::ManagedOAuth => GeminiAuth::ManagedOAuth,
+        });
+        Self {
+            alias: self.alias.clone(),
+            base_url: self.base_url.clone(),
+            max_output_tokens: self.max_output_tokens,
+            timeout_secs: self.timeout_secs,
+            extra_headers: self.extra_headers.clone(),
+            provider_extra: self.provider_extra.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            think: self.think,
+            vision_enabled: self.vision_enabled,
+            native_tools_enabled: self.native_tools_enabled,
+            replay_assistant_reasoning: self.replay_assistant_reasoning,
+            schema_cache: Arc::clone(&self.schema_cache),
+            auth,
+            oauth_project: Arc::clone(&self.oauth_project),
+            oauth_project_seed: self.oauth_project_seed.clone(),
+            oauth_cred_paths: self.oauth_cred_paths.clone(),
+            oauth_index: Arc::clone(&self.oauth_index),
+            auth_service: self.auth_service.clone(),
+            auth_profile_override: self.auth_profile_override.clone(),
+            oauth_client_id: self.oauth_client_id.clone(),
+            oauth_client_secret: self.oauth_client_secret.clone(),
+        }
+    }
+
+    async fn pump_stream_events(
+        self,
+        messages: Vec<ChatMessage>,
+        tools: Option<Vec<ToolSpec>>,
+        thinking: Option<NativeThinkingParams>,
+        model: String,
+        temperature: Option<f64>,
+        options: StreamOptions,
+        tx: tokio::sync::mpsc::Sender<StreamResult<StreamEvent>>,
+    ) {
+        let Some(auth) = self.auth.as_ref() else {
+            let _ = tx
+                .send(Err(StreamError::ModelProvider(
+                    Self::no_auth_error().to_string(),
+                )))
+                .await;
+            return;
+        };
+
+        let client = self.stream_http_client();
+        let idle_timeout = Duration::from_secs(self.timeout_secs.max(MIN_STREAM_IDLE_TIMEOUT_SECS));
+
+        let (oauth_token, project) = match auth {
+            GeminiAuth::OAuthToken(state) => match Self::get_valid_oauth_token(state).await {
+                Ok(token) => match self.resolve_oauth_project(&token).await {
+                    Ok(proj) => (Some(token), Some(proj)),
+                    Err(err) => {
+                        let _ = tx
+                            .send(Err(StreamError::ModelProvider(err.to_string())))
+                            .await;
+                        return;
+                    }
+                },
+                Err(err) => {
+                    let _ = tx
+                        .send(Err(StreamError::ModelProvider(err.to_string())))
+                        .await;
+                    return;
+                }
+            },
+            GeminiAuth::ManagedOAuth => {
+                let Some(auth_service) = self.auth_service.as_ref() else {
+                    let _ = tx
+                        .send(Err(StreamError::ModelProvider(
+                            "ManagedOAuth requires auth_service".into(),
+                        )))
+                        .await;
+                    return;
+                };
+                let token = match auth_service
+                    .get_valid_gemini_access_token(
+                        self.auth_profile_override.as_deref(),
+                        self.oauth_client_id.as_deref().unwrap_or(""),
+                        self.oauth_client_secret.as_deref().unwrap_or(""),
+                    )
+                    .await
+                {
+                    Ok(Some(t)) => t,
+                    Ok(None) => {
+                        let _ = tx
+                            .send(Err(StreamError::ModelProvider(
+                                "Gemini auth profile not found. Run `zeroclaw auth login --model-provider gemini`.".into(),
+                            )))
+                            .await;
+                        return;
+                    }
+                    Err(err) => {
+                        let _ = tx
+                            .send(Err(StreamError::ModelProvider(err.to_string())))
+                            .await;
+                        return;
+                    }
+                };
+                match self.resolve_oauth_project(&token).await {
+                    Ok(proj) => (Some(token), Some(proj)),
+                    Err(err) => {
+                        let _ = tx
+                            .send(Err(StreamError::ModelProvider(err.to_string())))
+                            .await;
+                        return;
+                    }
+                }
+            }
+            GeminiAuth::ExplicitKey(_) => (None, None),
+        };
+
+        let tool_instructions = if let Some(ref tool_specs) = tools
+            && !tool_specs.is_empty()
+            && !self.native_tools_enabled
+        {
+            match self.convert_tools(tool_specs) {
+                ToolsPayload::PromptGuided { instructions } => Some(instructions),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let (contents, system_instruction) = match Self::build_chat_contents_with_options(
+            &messages,
+            tool_instructions.as_deref(),
+            self.replay_assistant_reasoning,
+        ) {
+            Ok(built) => built,
+            Err(err) => {
+                let _ = tx
+                    .send(Err(StreamError::ModelProvider(err.to_string())))
+                    .await;
+                return;
+            }
+        };
+
+        let native_tools = if self.native_tools_enabled {
+            self.build_native_gemini_tools(tools.as_deref())
+        } else {
+            None
+        };
+        let tool_config = native_tools.as_ref().map(|_| GeminiToolConfig {
+            function_calling_config: GeminiFunctionCallingConfig { mode: "AUTO" },
+        });
+        let thinking_config = self.resolve_thinking_for_generate_content(&model, thinking);
+        let body = self.generate_content_body_full(
+            contents,
+            system_instruction,
+            native_tools,
+            tool_config,
+            temperature,
+            thinking_config,
+        );
+        let url = Self::build_generate_content_url_with_base(&self.base_url, &model, auth, true);
+        let req = match self.build_generate_content_request_with_client(
+            &client,
+            auth,
+            &url,
+            &body,
+            &model,
+            true,
+            project.as_deref(),
+            oauth_token.as_deref(),
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = tx
+                    .send(Err(StreamError::ModelProvider(err.to_string())))
+                    .await;
+                return;
+            }
+        };
+
+        let mut response = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                let _ = tx
+                    .send(Err(classify_reqwest_stream_error(err.into())))
+                    .await;
+                return;
+            }
+        };
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let message = response.text().await.unwrap_or_default();
+            let is_oauth = matches!(auth, GeminiAuth::OAuthToken(_) | GeminiAuth::ManagedOAuth);
+            if is_oauth && Self::should_retry_oauth_without_generation_config(status, &message) {
+                let retry_req = match self.build_generate_content_request_with_client(
+                    &client,
+                    auth,
+                    &url,
+                    &body,
+                    &model,
+                    false,
+                    project.as_deref(),
+                    oauth_token.as_deref(),
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let _ = tx
+                            .send(Err(StreamError::ModelProvider(err.to_string())))
+                            .await;
+                        return;
+                    }
+                };
+                response = match retry_req.send().await {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        let _ = tx
+                            .send(Err(classify_reqwest_stream_error(err.into())))
+                            .await;
+                        return;
+                    }
+                };
+                if !response.status().is_success() {
+                    let retry_status = response.status().as_u16();
+                    let retry_message = response.text().await.unwrap_or_default();
+                    let _ = tx
+                        .send(Err(StreamError::HttpStatus {
+                            status: retry_status,
+                            message: retry_message,
+                        }))
+                        .await;
+                    return;
+                }
+            } else {
+                let _ = tx
+                    .send(Err(StreamError::HttpStatus {
+                        status: status.as_u16(),
+                        message,
+                    }))
+                    .await;
+                return;
+            }
+        }
+
+        let mut byte_stream = response.bytes_stream();
+        let mut parser = SseParser::new();
+        let mut state = GenerateContentStreamState::default();
+
+        loop {
+            let next_chunk = tokio::time::timeout(idle_timeout, byte_stream.next()).await;
+            let chunk_opt = match next_chunk {
+                Ok(opt) => opt,
+                Err(_) => {
+                    let _ = tx
+                        .send(Err(StreamError::Http(format!(
+                            "Gemini SSE stream idle for >{}s",
+                            idle_timeout.as_secs()
+                        ))))
+                        .await;
+                    return;
+                }
+            };
+            let Some(chunk_res) = chunk_opt else {
+                break;
+            };
+            let bytes = match chunk_res {
+                Ok(b) => b,
+                Err(err) => {
+                    let _ = tx.send(Err(StreamError::Http(err.to_string()))).await;
+                    return;
+                }
+            };
+            for frame in parser.push_bytes(&bytes) {
+                if !state
+                    .process_frame(&frame.data, options.count_tokens, &tx)
+                    .await
+                {
+                    return;
+                }
+            }
+        }
+
+        for frame in parser.finish() {
+            if !state
+                .process_frame(&frame.data, options.count_tokens, &tx)
+                .await
+            {
+                return;
+            }
+        }
+
+        if !state.flush_thought(&tx).await {
+            return;
+        }
+
+        if let Some(usage) = state.last_usage
+            && tx.send(Ok(StreamEvent::Usage(usage))).await.is_err()
+        {
+            return;
+        }
+
+        let _ = tx.send(Ok(StreamEvent::Final)).await;
+    }
+}
+
+fn classify_reqwest_stream_error(err: anyhow::Error) -> StreamError {
+    if let Some(req_err) = err.downcast_ref::<reqwest::Error>()
+        && req_err.is_connect()
+    {
+        return StreamError::ConnectFailed(req_err.to_string());
+    }
+    StreamError::Http(err.to_string())
+}
+
+#[derive(Default)]
+struct GenerateContentStreamState {
+    last_usage: Option<TokenUsage>,
+    last_thought_signature: Option<String>,
+    pending_thought_text: String,
+    pending_thought_sig: Option<String>,
+    emitted_reasoning: bool,
+    seen_tool_call_ids: HashSet<String>,
+}
+
+impl GenerateContentStreamState {
+    async fn flush_thought(
+        &mut self,
+        tx: &tokio::sync::mpsc::Sender<StreamResult<StreamEvent>>,
+    ) -> bool {
+        if self.pending_thought_text.is_empty() && self.pending_thought_sig.is_none() {
+            return true;
+        }
+        let block = ReplayThoughtBlock {
+            text: (!self.pending_thought_text.is_empty())
+                .then(|| std::mem::take(&mut self.pending_thought_text)),
+            signature: self.pending_thought_sig.take(),
+        };
+        if let Some(encoded) = encode_replay_thoughts(&[block]) {
+            let payload = if self.emitted_reasoning {
+                format!("\n{encoded}")
+            } else {
+                self.emitted_reasoning = true;
+                encoded
+            };
+            return tx
+                .send(Ok(StreamEvent::ReasoningFinalized(payload)))
+                .await
+                .is_ok();
+        }
+        true
+    }
+
+    async fn process_frame(
+        &mut self,
+        data: &str,
+        count_tokens: bool,
+        tx: &tokio::sync::mpsc::Sender<StreamResult<StreamEvent>>,
+    ) -> bool {
+        let trimmed = data.trim();
+        if trimmed.is_empty() || trimmed == "[DONE]" {
+            return true;
+        }
+        let parsed: GenerateContentResponse = match serde_json::from_str(trimmed) {
+            Ok(resp) => resp,
+            Err(err) => {
+                let _ = tx.send(Err(StreamError::Json(err))).await;
+                return false;
+            }
+        };
+        if let Some(err) = parsed.error {
+            let _ = tx.send(Err(StreamError::ModelProvider(err.message))).await;
+            return false;
+        }
+        let effective = parsed.into_effective_response();
+        if let Some(err) = effective.error {
+            let _ = tx.send(Err(StreamError::ModelProvider(err.message))).await;
+            return false;
+        }
+
+        if let Some(usage) = effective
+            .usage_metadata
+            .and_then(GeminiModelProvider::token_usage_from_metadata)
+        {
+            self.last_usage = Some(usage);
+        }
+
+        let Some(parts) = effective
+            .candidates
+            .and_then(|c| c.into_iter().next())
+            .and_then(|c| c.content)
+            .map(|c| c.parts)
+        else {
+            return true;
+        };
+
+        for part in parts {
+            let part_sig = part
+                .thought_signature
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            if let Some(fc) = part.function_call {
+                if !self.flush_thought(tx).await {
+                    return false;
+                }
+                let sig = part_sig.or_else(|| self.last_thought_signature.clone());
+                let id = fc
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                if self.seen_tool_call_ids.insert(id.clone()) {
+                    let args = fc.args.unwrap_or_else(|| Value::Object(Map::new()));
+                    let arguments = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
+                    if tx
+                        .send(Ok(StreamEvent::ToolCall(ProviderToolCall {
+                            id,
+                            name: fc.name,
+                            arguments,
+                            extra_content: wrap_tool_thought_signature(sig),
+                        })))
+                        .await
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                continue;
+            }
+
+            if part.thought {
+                if self.pending_thought_sig.is_some() && !self.flush_thought(tx).await {
+                    return false;
+                }
+                if let Some(sig) = part_sig {
+                    self.last_thought_signature = Some(sig.clone());
+                    self.pending_thought_sig = Some(sig);
+                }
+                if let Some(text) = part.text
+                    && !text.is_empty()
+                {
+                    self.pending_thought_text.push_str(&text);
+                    if tx.send(Ok(StreamEvent::ThinkingDelta(text))).await.is_err() {
+                        return false;
+                    }
+                }
+                continue;
+            }
+
+            if let Some(sig) = part_sig {
+                if self.pending_thought_sig.is_some() && !self.flush_thought(tx).await {
+                    return false;
+                }
+                self.last_thought_signature = Some(sig.clone());
+                self.pending_thought_sig = Some(sig);
+            }
+
+            if let Some(text) = part.text
+                && !text.is_empty()
+            {
+                if !self.flush_thought(tx).await {
+                    return false;
+                }
+                let mut chunk = StreamChunk::delta(text);
+                if count_tokens {
+                    chunk = chunk.with_token_estimate();
+                }
+                if tx.send(Ok(StreamEvent::TextDelta(chunk))).await.is_err() {
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
 }
 
 #[async_trait]
@@ -2309,6 +2843,14 @@ impl ModelProvider for GeminiModelProvider {
     }
 
     fn supports_native_tools(&self) -> bool {
+        self.native_tools_enabled
+    }
+
+    fn supports_streaming(&self) -> bool {
+        true
+    }
+
+    fn supports_streaming_tool_events(&self) -> bool {
         self.native_tools_enabled
     }
 
@@ -2413,6 +2955,91 @@ impl ModelProvider for GeminiModelProvider {
             thinking_config,
         )
         .await
+    }
+
+    fn stream_chat(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        if !options.enabled {
+            return stream::once(async { Ok(StreamEvent::Final) }).boxed();
+        }
+        if self.auth.is_none() {
+            let err = StreamError::ModelProvider(Self::no_auth_error().to_string());
+            return stream::once(async move { Err(err) }).boxed();
+        }
+
+        let provider = self.clone_for_stream();
+        let messages = request.messages.to_vec();
+        let tools = request.tools.map(<[ToolSpec]>::to_vec);
+        let thinking = request.thinking;
+        let model = model.to_string();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let handle = ::zeroclaw_spawn::spawn!(async move {
+            provider
+                .pump_stream_events(messages, tools, thinking, model, temperature, options, tx)
+                .await;
+        });
+
+        let guard = AbortOnDrop::new(handle.abort_handle());
+        stream::unfold((rx, guard), |(mut rx, guard)| async move {
+            rx.recv().await.map(|event| (event, (rx, guard)))
+        })
+        .boxed()
+    }
+
+    fn stream_chat_with_system(
+        &self,
+        system_prompt: Option<&str>,
+        message: &str,
+        model: &str,
+        temperature: Option<f64>,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
+        let mut messages = Vec::with_capacity(2);
+        if let Some(sys) = system_prompt {
+            messages.push(ChatMessage::system(sys));
+        }
+        messages.push(ChatMessage::user(message));
+        self.stream_chat_with_history(&messages, model, temperature, options)
+    }
+
+    fn stream_chat_with_history(
+        &self,
+        messages: &[ChatMessage],
+        model: &str,
+        temperature: Option<f64>,
+        options: StreamOptions,
+    ) -> stream::BoxStream<'static, StreamResult<StreamChunk>> {
+        let event_stream = self.stream_chat(
+            ProviderChatRequest::new(messages),
+            model,
+            temperature,
+            options,
+        );
+        event_stream
+            .filter_map(|event| async move {
+                match event {
+                    Ok(StreamEvent::TextDelta(chunk)) => Some(Ok(chunk)),
+                    Ok(StreamEvent::ThinkingDelta(thought)) => {
+                        Some(Ok(StreamChunk::reasoning(thought)))
+                    }
+                    Ok(StreamEvent::Final) => Some(Ok(StreamChunk::final_chunk())),
+                    Ok(
+                        StreamEvent::ReasoningFinalized(_)
+                        | StreamEvent::ToolCall(_)
+                        | StreamEvent::PreExecutedToolCall { .. }
+                        | StreamEvent::PreExecutedToolResult { .. }
+                        | StreamEvent::Usage(_),
+                    ) => None,
+                    Err(err) => Some(Err(err)),
+                }
+            })
+            .boxed()
     }
 
     async fn warmup(&self) -> anyhow::Result<()> {
@@ -4583,5 +5210,171 @@ pub(crate) mod tests {
                 ..
             } if sig == "sig-tool-required"
         )));
+    }
+
+    #[tokio::test]
+    async fn generate_content_sse_streaming_emits_thoughts_text_tools_and_usage() {
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"Thinking...\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello \"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"world!\"},{\"functionCall\":{\"id\":\"fc_1\",\"name\":\"ping\",\"args\":{}},\"thoughtSignature\":\"sig-stream\"}]}}],\"usageMetadata\":{\"promptTokenCount\":40,\"candidatesTokenCount\":12,\"cachedContentTokenCount\":10}}\n\n",
+        );
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1beta/models/gemini-4-hydrogen:streamGenerateContent",
+            ))
+            .and(query_param("alt", "sse"))
+            .and(header("x-goog-api-key", "stream-key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body),
+            )
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1beta", server.uri());
+        let provider = GeminiModelProvider::builder("default")
+            .base_url(Some(&base_url))
+            .api_key(Some("stream-key"))
+            .build();
+
+        assert!(provider.supports_streaming());
+        assert!(provider.supports_streaming_tool_events());
+
+        let messages = vec![ChatMessage::user("Say hello and ping")];
+        let mut stream = provider.stream_chat(
+            ProviderChatRequest::new(&messages),
+            "gemini-4-hydrogen",
+            None,
+            StreamOptions::new(true),
+        );
+
+        let mut events = Vec::new();
+        while let Some(item) = stream.next().await {
+            events.push(item.expect("stream event should succeed"));
+        }
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::ThinkingDelta(t) if t == "Thinking..."))
+        );
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::TextDelta(c) => Some(c.delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Hello world!");
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::ToolCall(tc)
+                if tc.id == "fc_1"
+                    && tc.name == "ping"
+                    && extract_tool_thought_signature(tc.extra_content.as_ref()).as_deref()
+                        == Some("sig-stream")
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            StreamEvent::Usage(u) if u.input_tokens == Some(40) && u.cached_input_tokens == Some(10)
+        )));
+        assert!(matches!(events.last(), Some(StreamEvent::Final)));
+    }
+
+    #[tokio::test]
+    async fn generate_content_sse_preserves_back_to_back_signed_thoughts_and_history_stream() {
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"Step 1\",\"thoughtSignature\":\"sig-1\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"Step 2\",\"thoughtSignature\":\"sig-2\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Done\"}]}}]}\n\n",
+        );
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1beta/models/gemini-4-hydrogen:streamGenerateContent",
+            ))
+            .and(query_param("alt", "sse"))
+            .and(header("x-goog-api-key", "stream-key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body),
+            )
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1beta", server.uri());
+        let provider = GeminiModelProvider::builder("default")
+            .base_url(Some(&base_url))
+            .api_key(Some("stream-key"))
+            .build();
+
+        let messages = vec![ChatMessage::user("Solve it")];
+
+        // Disabled streaming returns Final immediately without hitting the server.
+        let disabled: Vec<_> = provider
+            .stream_chat(
+                ProviderChatRequest::new(&messages),
+                "gemini-4-hydrogen",
+                None,
+                StreamOptions::new(false),
+            )
+            .collect()
+            .await;
+        assert_eq!(disabled.len(), 1);
+        assert!(matches!(disabled[0], Ok(StreamEvent::Final)));
+
+        // Enabled stream preserves both signed thought blocks in ReasoningFinalized.
+        let mut reasoning_payload = String::new();
+        let mut event_stream = provider.stream_chat(
+            ProviderChatRequest::new(&messages),
+            "gemini-4-hydrogen",
+            None,
+            StreamOptions::new(true),
+        );
+        while let Some(item) = event_stream.next().await {
+            if let StreamEvent::ReasoningFinalized(payload) = item.expect("event should succeed") {
+                reasoning_payload.push_str(&payload);
+            }
+        }
+        let blocks = decode_replay_thoughts(&reasoning_payload);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].text.as_deref(), Some("Step 1"));
+        assert_eq!(blocks[0].signature.as_deref(), Some("sig-1"));
+        assert_eq!(blocks[1].text.as_deref(), Some("Step 2"));
+        assert_eq!(blocks[1].signature.as_deref(), Some("sig-2"));
+
+        // stream_chat_with_history forwards reasoning chunks, text chunks, and final marker.
+        let chunks: Vec<_> = provider
+            .stream_chat_with_history(
+                &messages,
+                "gemini-4-hydrogen",
+                None,
+                StreamOptions::new(true),
+            )
+            .collect()
+            .await;
+        let chunks: Vec<_> = chunks
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("chunk stream should succeed");
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.reasoning.as_deref() == Some("Step 1"))
+        );
+        assert!(chunks.iter().any(|c| c.delta == "Done"));
+        assert!(chunks.last().is_some_and(|c| c.is_final));
     }
 }
