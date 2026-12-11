@@ -3825,6 +3825,70 @@ mod tests {
     }
 
     #[test]
+    fn a_generated_title_for_a_cleared_transcript_is_not_stored() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("s1", &ChatMessage::user("hello")).unwrap();
+        backend.append("s2", &ChatMessage::user("hello")).unwrap();
+        let requested = backend.transcript_token("s1");
+        assert!(requested.is_some());
+
+        // Appending and rewriting the transcript, as every turn does, keep it.
+        backend.append("s1", &ChatMessage::assistant("hi")).unwrap();
+        let turn = [ChatMessage::user("hello"), ChatMessage::assistant("hi")];
+        assert!(
+            backend
+                .replace_conversation_state_if_exists("s1", &turn, false)
+                .unwrap()
+        );
+        assert_eq!(backend.transcript_token("s1"), requested);
+
+        // Clearing it replaces it, even when the next message follows at once.
+        backend.clear_messages("s1").unwrap();
+        backend.append("s1", &ChatMessage::user("new")).unwrap();
+        assert_ne!(backend.transcript_token("s1"), requested);
+        assert!(
+            !backend
+                .set_generated_session_title("s1", "Stale", requested)
+                .unwrap()
+        );
+        assert_eq!(backend.get_session_metadata("s1").unwrap().title, None);
+        assert!(
+            backend
+                .set_generated_session_title("s1", "Fresh", backend.transcript_token("s1"))
+                .unwrap()
+        );
+        // Another session's reset does not change this one's token.
+        let before = backend.transcript_token("s2");
+        backend.clear_messages("s1").unwrap();
+        assert_eq!(backend.transcript_token("s2"), before);
+    }
+
+    #[test]
+    fn schema_migration_adds_the_transcript_generation_column() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let conn = Connection::open(sessions_dir.join("sessions.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_metadata (
+                session_key TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                last_activity TEXT NOT NULL,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                name TEXT
+            );
+            INSERT INTO session_metadata VALUES
+                ('legacy', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 0, NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert_eq!(backend.transcript_token("legacy"), Some(0));
+    }
+
+    #[test]
     fn schema_migration_adds_the_title_column_to_a_legacy_database() {
         let tmp = TempDir::new().unwrap();
         let sessions_dir = tmp.path().join("sessions");
