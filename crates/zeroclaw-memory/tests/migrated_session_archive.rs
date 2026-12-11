@@ -9,7 +9,12 @@ use zeroclaw_memory::hygiene::run_if_due;
 fn write_dated(path: &Path, text: &str, age_days: u64) {
     fs::write(path, text).unwrap();
     let time = SystemTime::now() - Duration::from_secs(age_days * 86_400);
-    fs::set_times(path, fs::FileTimes::new().set_modified(time)).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(time))
+        .unwrap();
 }
 
 #[test]
