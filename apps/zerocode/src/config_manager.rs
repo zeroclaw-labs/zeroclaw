@@ -10911,7 +10911,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(
+    #[expect(
         clippy::await_holding_lock,
         reason = "serialize process-wide keymap overrides during asynchronous handler tests"
     )]
@@ -10982,7 +10982,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(
+    #[expect(
         clippy::await_holding_lock,
         reason = "serialize process-wide keymap overrides during asynchronous handler tests"
     )]
@@ -11107,7 +11107,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(
+    #[expect(
         clippy::await_holding_lock,
         reason = "serialize process-wide keymap overrides during asynchronous handler tests"
     )]
@@ -11161,7 +11161,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(
+    #[expect(
         clippy::await_holding_lock,
         reason = "serialize process-wide keymap overrides during asynchronous handler tests"
     )]
@@ -11259,7 +11259,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(
+    #[expect(
         clippy::await_holding_lock,
         reason = "serialize process-wide keymap overrides during asynchronous handler tests"
     )]
@@ -11341,7 +11341,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(
+    #[expect(
         clippy::await_holding_lock,
         reason = "serialize process-wide keymap overrides during asynchronous handler tests"
     )]
@@ -11431,7 +11431,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(
+    #[expect(
         clippy::await_holding_lock,
         reason = "serialize process-wide keymap overrides during asynchronous handler tests"
     )]
@@ -11483,7 +11483,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(
+    #[expect(
         clippy::await_holding_lock,
         reason = "serialize process-wide keymap overrides during asynchronous handler tests"
     )]
