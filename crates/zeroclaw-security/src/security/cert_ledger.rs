@@ -1884,11 +1884,13 @@ impl CertLedger {
     }
 
     /// Store the refresh token this attempt will keep, and clear the attempt,
-    /// only if the grant is still at `version`.
+    /// only if the grant is still at `version` and the device has a live
+    /// certificate.
     ///
     /// Returns the version after the commit. A rotated token must already be
     /// sealed; this writes that ciphertext before the caller releases the
-    /// access token. `None` means deletion won.
+    /// access token. `None` means deletion, a CAS mismatch, or certificate
+    /// lapse won.
     pub(crate) fn commit_refresh_attempt(
         &self,
         alias: &str,
@@ -1897,16 +1899,34 @@ impl CertLedger {
         version: i64,
         sealed_refresh_token: &str,
     ) -> Result<Option<i64>> {
-        let changed = self
-            .conn
-            .lock()
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .context("begin refresh-grant commit")?;
+        // BEGIN IMMEDIATE obtains the writer before the wall-clock sample, so
+        // the certificate check and grant CAS share one serialized transaction.
+        let now = now_unix();
+        let changed = tx
             .execute(
                 "UPDATE refresh_grants
                  SET refresh_token = ?5, version = version + 1, in_flight = 0, uncertain = 0
-                 WHERE alias = ?1 AND device_id = ?2 AND grant_id = ?3 AND version = ?4",
-                params![alias, device_id, grant_id, version, sealed_refresh_token],
+                 WHERE alias = ?1 AND device_id = ?2 AND grant_id = ?3 AND version = ?4
+                   AND EXISTS (
+                       SELECT 1 FROM issued_certs
+                       WHERE device_id = ?2 AND status = 'active'
+                         AND not_before <= ?6 AND ?6 < not_after
+                   )",
+                params![
+                    alias,
+                    device_id,
+                    grant_id,
+                    version,
+                    sealed_refresh_token,
+                    now
+                ],
             )
             .context("commit refresh grant")?;
+        tx.commit().context("finish refresh-grant commit")?;
         if changed == 0 {
             return Ok(None);
         }
@@ -5148,6 +5168,105 @@ mod tests {
         assert_eq!(version, 1);
         assert_eq!(in_flight, 0);
         assert_eq!(uncertain, 0);
+    }
+
+    #[test]
+    fn refresh_commit_requires_a_live_device_certificate() {
+        let keys = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(keys.path(), true);
+        let led = CertLedger::open_in_memory(None).unwrap();
+        let original = sealed(&store, "corp", "alice", "rt-original");
+        led.record_issued_with_refresh_grant(&live_entry("fp1", "dev_a"), &original)
+            .unwrap();
+        let started = led.load_refresh_grant("corp", "dev_a").unwrap().unwrap();
+        let attempt = led
+            .begin_refresh_attempt(
+                "corp",
+                "dev_a",
+                started.grant_id(),
+                started.version(),
+                RefreshBegin::Fresh,
+            )
+            .unwrap()
+            .unwrap();
+
+        let changed = led
+            .conn
+            .lock()
+            .execute(
+                "UPDATE issued_certs SET not_after = ?2 WHERE fingerprint = ?1",
+                params!["fp1", now_unix() - 1],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "the fixture certificate must lapse");
+
+        let committed = led
+            .commit_refresh_attempt("corp", "dev_a", started.grant_id(), attempt, "enc2:rotated")
+            .unwrap();
+        assert!(
+            committed.is_none(),
+            "a lapsed device certificate must prevent the rotated token from committing"
+        );
+        let stored: String = led
+            .conn
+            .lock()
+            .query_row(
+                "SELECT refresh_token FROM refresh_grants WHERE alias = ?1 AND device_id = ?2",
+                params!["corp", "dev_a"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored,
+            original.sealed_refresh_token(),
+            "the rejected rotated token must not replace the original grant"
+        );
+    }
+
+    #[test]
+    fn refresh_commit_succeeds_while_the_device_certificate_is_live() {
+        let keys = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(keys.path(), true);
+        let led = CertLedger::open_in_memory(None).unwrap();
+        led.record_issued_with_refresh_grant(
+            &live_entry("fp1", "dev_a"),
+            &sealed(&store, "corp", "alice", "rt-original"),
+        )
+        .unwrap();
+        let started = led.load_refresh_grant("corp", "dev_a").unwrap().unwrap();
+        let attempt = led
+            .begin_refresh_attempt(
+                "corp",
+                "dev_a",
+                started.grant_id(),
+                started.version(),
+                RefreshBegin::Fresh,
+            )
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            led.commit_refresh_attempt(
+                "corp",
+                "dev_a",
+                started.grant_id(),
+                attempt,
+                "enc2:rotated",
+            )
+            .unwrap(),
+            Some(attempt.saturating_add(1)),
+            "a live device certificate must still allow a successful rotation"
+        );
+        let stored: String = led
+            .conn
+            .lock()
+            .query_row(
+                "SELECT refresh_token FROM refresh_grants WHERE alias = ?1 AND device_id = ?2",
+                params!["corp", "dev_a"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "enc2:rotated");
     }
 
     #[test]
