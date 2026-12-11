@@ -271,9 +271,19 @@ impl LostEvents {
 /// `WriterShared::stalled_at` when no stall has been declared.
 const NOT_STALLED: u64 = u64::MAX;
 
+/// Source of the numbers that tell one writer, or one reload, from the next
+/// across a producer's attempts. Unlike an address, a number is never reused.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
 /// What the producers and the worker of one writer both read: how far the
 /// worker has got, and what could not be written.
 struct WriterShared {
+    /// Which writer this is, for a producer that waits across attempts.
+    generation: u64,
     /// Units of work the worker has finished: jobs taken off the queue, and
     /// rows of the batch it was started with. A producer waiting on a full
     /// queue watches it to tell a busy worker from a stalled one.
@@ -291,6 +301,7 @@ struct WriterShared {
 impl WriterShared {
     fn new() -> Self {
         Self {
+            generation: next_generation(),
             progress: AtomicU64::new(0),
             stalled_at: AtomicU64::new(NOT_STALLED),
             lost: LostEvents::new(),
@@ -361,6 +372,10 @@ static CARRIED_LOST: LostEvents = LostEvents::new();
 /// was full; cleared when a reload completes. While it is set, producers that
 /// find the reload buffer full do not wait.
 static RELOAD_STALLED: AtomicBool = AtomicBool::new(false);
+
+/// Which reload the hand-off buffer belongs to. Set, under the hand-off
+/// lock, when a reload creates the buffer.
+static RELOAD_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// True on a thread that is reloading the writer. It is the thread that
@@ -465,7 +480,11 @@ fn init_from_config_with_migration_and_shutdown_warning<F>(
     // Route writes emitted during reload into a temporary buffer. Taking this
     // lock before removing the old writer closes the race with producers that
     // are about to clone its sender.
-    *handoff_buffer().lock() = Some(Vec::new());
+    {
+        let mut handoff = handoff_buffer().lock();
+        RELOAD_GENERATION.store(next_generation(), Ordering::Release);
+        *handoff = Some(Vec::new());
+    }
 
     shutdown_current_writer(shutdown_warn_after);
 
@@ -669,6 +688,8 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>, initial: Vec<Va
         writes_since_sync += write_and_account(&state, value, &mut check_tail);
         // A producer waiting on the queue sees the worker moving.
         state.shared.progress.fetch_add(1, Ordering::AcqRel);
+        // A long batch is synced as it goes, like the queue behind it.
+        sync_if_due(&state, &mut writes_since_sync, &mut last_sync);
     }
     drop(initial);
 
@@ -690,8 +711,9 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>, initial: Vec<Va
                 WriterJob::Flush(ack) => {
                     // A flush leaves nothing unwritten or unreported behind
                     // it. The sync below covers both.
-                    write_own_rows(&state, &mut check_tail);
+                    write_all_own_rows(&state, &mut check_tail);
                     report_lost_events(&state, &mut check_tail);
+                    write_all_own_rows(&state, &mut check_tail);
                     last_lost_report = Some(Instant::now());
                     let result = sync_active_file(&state);
                     if let Err(err) = &result {
@@ -728,26 +750,15 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>, initial: Vec<Va
             writes_since_sync += report_lost_events(&state, &mut check_tail);
         }
 
-        if writes_since_sync > 0
-            && (writes_since_sync >= SYNC_EVERY_N_WRITES || last_sync.elapsed() >= SYNC_INTERVAL)
-        {
-            if let Err(err) = sync_active_file(&state) {
-                tracing::warn!(
-                    target: "zeroclaw_log_internal",
-                    error = ?err,
-                    "log: worker periodic sync_all failed"
-                );
-            }
-            writes_since_sync = 0;
-            last_sync = Instant::now();
-        }
+        sync_if_due(&state, &mut writes_since_sync, &mut last_sync);
     }
 
     // Channel closed or an ordered shutdown was requested. Write what this
     // thread still holds, report what was lost, then a final sync so any
     // writes pulled from the queue land on disk before exit is acknowledged.
-    write_own_rows(&state, &mut check_tail);
+    write_all_own_rows(&state, &mut check_tail);
     report_lost_events(&state, &mut check_tail);
+    write_all_own_rows(&state, &mut check_tail);
     let _ = sync_active_file(&state);
     WORKER_ROWS.set(None);
     state.worker_dead.store(true, Ordering::Release);
@@ -807,6 +818,25 @@ fn write_landed(state: &Arc<WorkerState>, value: &Value, check_tail: &mut bool) 
     }
 }
 
+/// Sync the active file if enough writes have landed, or enough time has
+/// passed, since the last sync.
+fn sync_if_due(state: &Arc<WorkerState>, writes_since_sync: &mut u64, last_sync: &mut Instant) {
+    if *writes_since_sync == 0
+        || (*writes_since_sync < SYNC_EVERY_N_WRITES && last_sync.elapsed() < SYNC_INTERVAL)
+    {
+        return;
+    }
+    if let Err(err) = sync_active_file(state) {
+        tracing::warn!(
+            target: "zeroclaw_log_internal",
+            error = ?err,
+            "log: worker periodic sync_all failed"
+        );
+    }
+    *writes_since_sync = 0;
+    *last_sync = Instant::now();
+}
+
 /// Write the events this worker thread recorded itself since the last call.
 /// Returns how many reached the file. Rows it records while writing these
 /// wait for the next call, so one failing row cannot keep the worker here.
@@ -818,10 +848,38 @@ fn write_own_rows(state: &Arc<WorkerState>, check_tail: &mut bool) -> u64 {
     for _ in 0..own.overflowed {
         state.shared.lost.add(LostReason::WriterStalled);
     }
-    own.rows
-        .iter()
-        .map(|value| write_and_account(state, value, check_tail))
-        .sum()
+    let mut landed = 0;
+    for value in &own.rows {
+        landed += write_and_account(state, value, check_tail);
+        // Each is a step forward, as a queued job is: a producer waiting on
+        // the queue must not take a long run of these for a stall.
+        state.shared.progress.fetch_add(1, Ordering::AcqRel);
+    }
+    landed
+}
+
+/// How many times `write_all_own_rows` goes back for rows that writing the
+/// previous ones produced.
+const OWN_ROW_PASSES: usize = 4;
+
+/// `write_own_rows` until nothing is left, for the points after which the
+/// worker may not get another turn: a flush, and its exit. Writing a row can
+/// set off a trim or rotation whose warning is itself captured, so one pass
+/// can leave rows behind; the passes are bounded in case each keeps doing so.
+fn write_all_own_rows(state: &Arc<WorkerState>, check_tail: &mut bool) -> u64 {
+    let mut landed = 0;
+    for _ in 0..OWN_ROW_PASSES {
+        let pending = WORKER_ROWS.with(|own| {
+            own.borrow()
+                .as_ref()
+                .is_some_and(|own| !own.rows.is_empty() || own.overflowed > 0)
+        });
+        if !pending {
+            break;
+        }
+        landed += write_own_rows(state, check_tail);
+    }
+    landed
 }
 
 /// Write one row that says how many events did not reach the file and why,
@@ -949,14 +1007,15 @@ fn append_row(state: &Arc<WorkerState>, value: &Value, check_tail: bool) -> Resu
     } else {
         false
     };
-    let mut writer = BufWriter::new(&mut file);
+    // Encoded first and written in one call, with nothing buffered behind
+    // it: when this fails, no later flush can land the row after all.
+    let mut row = Vec::new();
     if needs_separator {
-        writer
-            .write_all(b"\n")
-            .context("terminating the last log row before append")?;
+        row.push(b'\n');
     }
-    write_jsonl_line(&mut writer, value)?;
-    writer.flush()?;
+    write_jsonl_line(&mut row, value)?;
+    file.write_all(&row)
+        .with_context(|| format!("appending to log file {}", state.policy.path.display()))?;
     Ok(())
 }
 
@@ -1152,6 +1211,9 @@ pub fn record_event(event: LogEvent) {
 enum Offer {
     /// Handed over, counted as lost, or there is nowhere it should go.
     Done,
+    /// Counted as lost, and this attempt is the one that declared the writer
+    /// stalled: the caller says so once it holds no lock.
+    DeclaredStall,
     /// No room yet. The event comes back for another attempt.
     Wait(Value),
 }
@@ -1159,11 +1221,21 @@ enum Offer {
 /// What a producer waiting on a full queue last saw of the worker.
 struct QueueWait {
     /// Which writer it is waiting for: a reload can replace it meanwhile.
-    writer: *const WriterShared,
+    writer: u64,
     /// When the worker's progress count was last seen to change.
     since: Instant,
     /// That count.
     seen: u64,
+}
+
+/// How one pass through the hand-off lock ended.
+enum Handed {
+    Done,
+    /// The writer at this path was declared stalled.
+    WriterStalled(PathBuf),
+    ReloadStalled,
+    /// No room yet. The event comes back for another attempt.
+    TryAgain(Value),
 }
 
 /// Give one serialized event to the persistence side: the reload buffer
@@ -1171,65 +1243,110 @@ struct QueueWait {
 ///
 /// When there is no room the caller waits and tries again. It waits without
 /// the hand-off lock, so other producers, a reload, and the worker are never
-/// held up behind it; every decision to stop waiting is made under the lock,
-/// so it is made about the reload or the writer that is there at that
+/// held up behind it; every decision to stop waiting is made under the lock
+/// (`hand_over_once`), about the reload or the writer that is there at that
 /// moment. Waiting ends without the event being handed over only as
-/// `offer_to_queue` and the reload arm below describe, and the event is then
+/// `offer_to_queue` and `hand_over_once` describe, and the event is then
 /// counted as lost.
+///
+/// Waiters are not served in order of arrival: a producer that arrives while
+/// another sleeps can take the slot that frees up.
 fn hand_to_writer(value: Value, stall_after: Duration) {
     let Some(mut value) = keep_for_worker(value) else {
         return;
     };
     let mut queue_wait: Option<QueueWait> = None;
-    let mut reload_wait: Option<Instant> = None;
+    // The reload being waited for, and since when.
+    let mut reload_wait: Option<(u64, Instant)> = None;
     loop {
-        {
-            // Serialize persistence handoff with re-init. Once reload begins,
-            // events are buffered until the old worker has drained and the
-            // replacement is installed, so migration cannot replace a file
-            // that is still receiving accepted writes.
-            let mut handoff = handoff_buffer().lock();
-            match handoff.as_mut() {
-                None => {
-                    reload_wait = None;
-                    let Some(state) = current_state() else {
-                        return;
-                    };
-                    match offer_to_queue(&state, value, &mut queue_wait, stall_after) {
-                        Offer::Done => return,
-                        Offer::Wait(back) => value = back,
-                    }
-                }
-                Some(buffer) if buffer.len() < QUEUE_CAPACITY => {
-                    buffer.push(value);
-                    return;
-                }
-                Some(_) => {
-                    // The reload buffer is full, and only the reload ending
-                    // makes room. The reloading thread cannot wait for that,
-                    // and nobody waits for a reload already known to be stuck.
-                    queue_wait = None;
-                    if NEVER_WAITS.get() || RELOAD_STALLED.load(Ordering::Acquire) {
-                        CARRIED_LOST.add(LostReason::ReloadStalled);
-                        return;
-                    }
-                    let since = *reload_wait.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= stall_after {
-                        // Still under the lock, so this is the reload that
-                        // was waited for, and it clears the mark when it ends.
-                        RELOAD_STALLED.store(true, Ordering::Release);
-                        CARRIED_LOST.add(LostReason::ReloadStalled);
-                        tracing::warn!(
-                            target: "zeroclaw_log_internal",
-                            waited = ?stall_after,
-                            "log: reload did not finish; events are counted, not buffered, until it does"
-                        );
-                        return;
-                    }
-                }
+        // What follows a pass is said and done without the lock: a warning
+        // can block on stderr.
+        match hand_over_once(value, &mut queue_wait, &mut reload_wait, stall_after) {
+            Handed::Done => return,
+            Handed::WriterStalled(path) => {
+                tracing::warn!(
+                    target: "zeroclaw_log_internal",
+                    path = %path.display(),
+                    waited = ?stall_after,
+                    "log: writer did not move with its queue full; events are counted, not queued, until it does"
+                );
+                return;
+            }
+            Handed::ReloadStalled => {
+                tracing::warn!(
+                    target: "zeroclaw_log_internal",
+                    waited = ?stall_after,
+                    "log: reload did not finish; events are counted, not buffered, until it does"
+                );
+                return;
+            }
+            Handed::TryAgain(back) => {
+                value = back;
+                thread::sleep(QUEUE_WAIT_STEP);
             }
         }
-        thread::sleep(QUEUE_WAIT_STEP);
+    }
+}
+
+/// One pass through the hand-off lock: hand the event over if there is room,
+/// and otherwise decide, about the reload or the writer that is there now,
+/// whether the caller goes on waiting.
+fn hand_over_once(
+    value: Value,
+    queue_wait: &mut Option<QueueWait>,
+    reload_wait: &mut Option<(u64, Instant)>,
+    stall_after: Duration,
+) -> Handed {
+    // Serialize persistence handoff with re-init. Once reload begins, events
+    // are buffered until the old worker has drained and the replacement is
+    // installed, so migration cannot replace a file that is still receiving
+    // accepted writes.
+    let mut handoff = handoff_buffer().lock();
+    match handoff.as_mut() {
+        None => {
+            *reload_wait = None;
+            let Some(state) = current_state() else {
+                return Handed::Done;
+            };
+            match offer_to_queue(&state, value, queue_wait, stall_after) {
+                Offer::Done => Handed::Done,
+                Offer::DeclaredStall => Handed::WriterStalled(state.policy.path.clone()),
+                Offer::Wait(back) => Handed::TryAgain(back),
+            }
+        }
+        Some(buffer) if buffer.len() < QUEUE_CAPACITY => {
+            buffer.push(value);
+            Handed::Done
+        }
+        Some(_) => {
+            // The reload buffer is full, and only the reload ending makes
+            // room. The reloading thread cannot wait for that, and nobody
+            // waits for a reload already known to be stuck.
+            *queue_wait = None;
+            if NEVER_WAITS.get() || RELOAD_STALLED.load(Ordering::Acquire) {
+                CARRIED_LOST.add(LostReason::ReloadStalled);
+                return Handed::Done;
+            }
+            let reload = RELOAD_GENERATION.load(Ordering::Acquire);
+            let since = match *reload_wait {
+                Some((waited_for, since)) if waited_for == reload => since,
+                // First attempt, or a different reload from the one waited
+                // for so far: its clock starts now.
+                _ => {
+                    let now = Instant::now();
+                    *reload_wait = Some((reload, now));
+                    now
+                }
+            };
+            if since.elapsed() < stall_after {
+                return Handed::TryAgain(value);
+            }
+            // Still under the lock, so this is the reload that was waited
+            // for, and it clears the mark when it ends.
+            RELOAD_STALLED.store(true, Ordering::Release);
+            CARRIED_LOST.add(LostReason::ReloadStalled);
+            Handed::ReloadStalled
+        }
     }
 }
 
@@ -1270,29 +1387,22 @@ fn offer_to_queue(
         shared.lost.add(LostReason::WriterStalled);
         return Offer::Done;
     }
-    let writer = Arc::as_ptr(shared);
     let progress = shared.progress.load(Ordering::Acquire);
     match wait {
-        Some(waited) if waited.writer == writer && waited.seen == progress => {
+        Some(waited) if waited.writer == shared.generation && waited.seen == progress => {
             if waited.since.elapsed() >= stall_after {
                 // Marked against the count that did not change, so a step the
                 // worker takes at this very moment already ends the stall.
                 shared.stalled_at.store(progress, Ordering::Release);
                 shared.lost.add(LostReason::WriterStalled);
-                tracing::warn!(
-                    target: "zeroclaw_log_internal",
-                    path = %state.policy.path.display(),
-                    waited = ?stall_after,
-                    "log: writer did not move with its queue full; events are counted, not queued, until it does"
-                );
-                return Offer::Done;
+                return Offer::DeclaredStall;
             }
         }
         // First attempt, a new writer, or the worker moved: the clock starts
         // again.
         _ => {
             *wait = Some(QueueWait {
-                writer,
+                writer: shared.generation,
                 since: Instant::now(),
                 seen: progress,
             });
@@ -1308,7 +1418,7 @@ fn persist_within(state: &WriterState, value: Value, stall_after: Duration) {
     let mut value = value;
     loop {
         match offer_to_queue(state, value, &mut wait, stall_after) {
-            Offer::Done => return,
+            Offer::Done | Offer::DeclaredStall => return,
             Offer::Wait(back) => value = back,
         }
         thread::sleep(QUEUE_WAIT_STEP);
@@ -4424,6 +4534,54 @@ mod tests {
             "the event that waited was not queued: {queued:?}"
         );
         slot().write().take();
+    }
+
+    #[test]
+    fn time_spent_waiting_for_one_reload_is_not_charged_to_the_next() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        shutdown_current_writer(SHUTDOWN_WARN_AFTER);
+        RELOAD_STALLED.store(false, Ordering::Release);
+        CARRIED_LOST.take();
+        // A reload in progress whose buffer is already full.
+        {
+            let mut handoff = handoff_buffer().lock();
+            RELOAD_GENERATION.store(next_generation(), Ordering::Release);
+            *handoff = Some(vec![Value::Null; QUEUE_CAPACITY]);
+        }
+
+        let stall_after = Duration::from_secs(2);
+        let (done_tx, done_rx) = sync_channel(1);
+        let producer = thread::spawn(move || {
+            hand_to_writer(event_value("patient"), stall_after);
+            done_tx.send(()).unwrap();
+        });
+
+        // Half the limit goes by, then that reload ends and another begins,
+        // its buffer full at once.
+        thread::sleep(stall_after / 2);
+        {
+            let mut handoff = handoff_buffer().lock();
+            RELOAD_GENERATION.store(next_generation(), Ordering::Release);
+            *handoff = Some(vec![Value::Null; QUEUE_CAPACITY]);
+        }
+        // The second reload has had three quarters of the limit when this
+        // runs out. A producer still counting from the first gave up a
+        // quarter of the limit ago.
+        assert!(
+            done_rx.recv_timeout(stall_after * 3 / 4).is_err(),
+            "the producer charged the new reload for time spent on the old one"
+        );
+        assert!(!RELOAD_STALLED.load(Ordering::Acquire));
+
+        done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the producer gives up once the second reload has used the limit");
+        producer.join().unwrap();
+        assert!(RELOAD_STALLED.load(Ordering::Acquire));
+
+        handoff_buffer().lock().take();
+        RELOAD_STALLED.store(false, Ordering::Release);
+        CARRIED_LOST.take();
     }
 
     #[test]
