@@ -808,10 +808,6 @@ zc-config-footer-action-back-to-skills = back to skills
 zc-config-footer-action-help = help
 zc-config-footer-action-new-line = new line
 
-## Inline hint shown on the selected config field row. The { $keys } placeholder
-## is resolved from the current keybinding for ConfigTabAction::Enter.
-zc-config-field-edit-hint = { $keys } → press to edit
-
 zc-doctor-log-path = log: { $path }
 
 zc-oidc-enroll-visit = To sign in, visit { $uri } and enter code { $code }
@@ -953,6 +949,17 @@ zc-zerocode-tracker-panel-title = Todo tracker ([todotracker])
 zc-zerocode-footer-context = ZeroCode { $level }/{ $page }
 zc-zerocode-context-sections = Sections
 zc-zerocode-context-detail = Detail
+
+# Config field details use schema-owned descriptions and values.
+zc-config-footer-action-field-details = field details
+zc-config-field-path = Path: { $path }
+zc-config-field-current-value = Current value:
+zc-config-field-unset = <unset>
+zc-config-field-secret-set = Set (hidden)
+zc-config-field-value-unavailable = Unavailable
+zc-config-field-environment-override = Environment override is active.
+zc-config-field-precheck-timeout-secs-label = Precheck timeout (seconds)
+zc-config-field-max-cost-per-day-cents-label = Maximum cost per day (cents)
 
 # Config setup guidance. Requirements arrive from the daemon's typed schema.
 zc-config-setup-model-providers = A model profile stores connection and model settings. Authentication may use an API key, an external login, or a local server.
