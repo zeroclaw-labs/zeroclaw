@@ -102,6 +102,11 @@ impl MemoryInjectConfig {
     /// plus the effective recall limit. Threads the relevance floor and the
     /// rerank stage settings; budgets stay at the renderer defaults.
     ///
+    /// The limit is clamped to `rerank::MAX_CANDIDATE_POOL` with or without
+    /// reranking, so an unlimited setting (`usize::MAX`) or a configured value
+    /// above the ceiling never reaches a memory backend as an unbounded or
+    /// overflowing query limit.
+    ///
     /// `nat64_prefixes` is the deployment's `security.nat64_prefixes`: the
     /// external rerank endpoint is checked through the same translations as
     /// every other egress path.
@@ -111,11 +116,7 @@ impl MemoryInjectConfig {
         limit: usize,
         nat64_prefixes: &[String],
     ) -> Self {
-        let limit = if memory.rerank_enabled {
-            rerank::bounded_final_limit(limit)
-        } else {
-            limit
-        };
+        let limit = rerank::bounded_final_limit(limit);
         let rerank = build_rerank_config(memory, limit);
         let external_rerank = (memory.rerank_enabled
             && rerank.strategy == rerank::RerankStrategy::External)
@@ -1847,6 +1848,22 @@ mod tests {
         memory.candidate_multiplier = 0;
         let cfg = MemoryInjectConfig::from_memory_config(&memory, 5, &[]);
         assert_eq!(cfg.candidate_multiplier, 1);
+    }
+
+    #[test]
+    fn from_memory_config_bounds_recall_without_rerank() {
+        let memory = zeroclaw_config::schema::MemoryConfig::default();
+        assert!(!memory.rerank_enabled);
+
+        let unlimited = MemoryInjectConfig::from_memory_config(&memory, usize::MAX, &[]);
+        assert_eq!(unlimited.limit, rerank::MAX_CANDIDATE_POOL);
+        assert_eq!(unlimited.rerank.final_limit, rerank::MAX_CANDIDATE_POOL);
+
+        let above_ceiling = MemoryInjectConfig::from_memory_config(&memory, 2_000, &[]);
+        assert_eq!(above_ceiling.limit, rerank::MAX_CANDIDATE_POOL);
+
+        let configured = MemoryInjectConfig::from_memory_config(&memory, 9, &[]);
+        assert_eq!(configured.limit, 9);
     }
 
     #[test]

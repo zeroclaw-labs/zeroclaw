@@ -595,7 +595,6 @@ const OPENRC_STATUS_ARGS: [&str; 2] = ["zeroclaw", "status"];
 const OPENRC_RESTART_ARGS: [&str; 2] = ["zeroclaw", "restart"];
 
 #[derive(Clone, Copy)]
-#[allow(clippy::struct_excessive_bools)]
 struct InterruptOnNewMessageConfig {
     telegram: bool,
     slack: bool,
@@ -2040,16 +2039,21 @@ pub(crate) fn strip_tool_call_tags(message: &str) -> String {
 
     fn tool_structure_runs_to_end(inner: &str) -> bool {
         let mut rest = inner.trim_start();
+        // Consume a run of `<...>` tags (and whitespace between them).
         while rest.starts_with('<') {
             match rest.find('>') {
                 Some(gt) => rest = rest[gt + 1..].trim_start(),
+                // Cut off mid-tag (no closing '>') — a classic truncation.
                 None => return true,
             }
         }
         let tail = rest.trim();
         if tail.is_empty() {
+            // Tags ran cleanly to the end → truncation.
             return true;
         }
+        // Non-empty tail: prose ⇒ inline example (keep); otherwise it's a
+        // truncated tag/param value (drop).
         !looks_like_prose(tail)
     }
 
@@ -4415,17 +4419,72 @@ impl zeroclaw_api::conversation_binding::ConversationBindingOwner for ChannelCon
 /// transcript must store the clean raw content instead, so a restart or
 /// reload never surfaces per-message routing metadata or recalled memory
 /// to a later turn.
+///
+/// `composed_current_turn_content` is the exact preamble-enriched content the
+/// current turn was sent with. When given, the row that carries it is the one
+/// restored, wherever it sits: the tool loop can append user-role rows of its
+/// own after the current turn (the max-iteration summary prompt, tool-call
+/// parse feedback), and overwriting the last user-role row would then persist
+/// the real turn WITH its preamble and the raw text a second time in place of
+/// the synthetic row.
 fn strip_volatile_preamble_before_persist(
     retained_turns: &[ChatMessage],
     raw_current_turn_content: Option<&str>,
+    composed_current_turn_content: Option<&str>,
 ) -> Vec<ChatMessage> {
     let mut cleaned = retained_turns.to_vec();
-    if let Some(raw) = raw_current_turn_content
-        && let Some(last) = cleaned.last_mut()
-    {
-        last.content = raw.to_string();
+    if let Some(raw) = raw_current_turn_content {
+        let target = composed_current_turn_content
+            .filter(|composed| !composed.is_empty())
+            .and_then(|composed| {
+                cleaned
+                    .iter()
+                    .rposition(|m| m.role == "user" && m.content.ends_with(composed))
+            })
+            .or_else(|| cleaned.len().checked_sub(1));
+        if let Some(index) = target {
+            cleaned[index].content = raw.to_string();
+        }
     }
     cleaned
+}
+
+/// Remove the synthetic summary prompt(s) the max-iteration exit appended
+/// after the current turn's user row. That prompt is loop scaffolding, not
+/// something the sender said. Left in place, it is the last user-role row of
+/// the turn: the post-loop resync would persist it, and the preamble strip
+/// would restore the raw text onto it while the real row kept its
+/// `[turn-context]` preamble. Rows up to and including the current turn are
+/// never touched, so a sender who pastes the prompt text keeps their message.
+fn drop_max_iteration_summary_prompts(
+    history: &mut Vec<ChatMessage>,
+    composed_current_turn_content: Option<&str>,
+) {
+    let is_summary_prompt = |m: &ChatMessage| {
+        m.role == "user"
+            && zeroclaw_runtime::agent::history_trim::is_max_iteration_summary_prompt(&m.content)
+    };
+    let current = composed_current_turn_content
+        .filter(|composed| !composed.is_empty())
+        .and_then(|composed| {
+            history
+                .iter()
+                .rposition(|m| m.role == "user" && m.content.ends_with(composed))
+        })
+        .or_else(|| {
+            history
+                .iter()
+                .rposition(|m| m.role == "user" && !is_summary_prompt(m))
+        });
+    let Some(current) = current else {
+        return;
+    };
+    let mut index = 0usize;
+    history.retain(|m| {
+        let keep = index <= current || !is_summary_prompt(m);
+        index += 1;
+        keep
+    });
 }
 
 /// Return the suffix of `live` that was appended after `known_prefix` was
@@ -4615,7 +4674,6 @@ fn resync_sender_history_after_trim(
 /// entry for `sender_key`, so a caller that appended anyway would just
 /// recreate an unreconciled entry from its own working buffer instead of
 /// letting the next turn reload from the backend.
-#[allow(clippy::too_many_arguments)]
 fn resync_history_after_trim_or_evict_cache(
     ctx: &ChannelRuntimeContext,
     sender_key: &str,
@@ -4625,6 +4683,7 @@ fn resync_history_after_trim_or_evict_cache(
     prior_turns_len_before_loop: usize,
     known_prefix: &[ChatMessage],
     outgoing_user_turn_raw_content: Option<&str>,
+    outgoing_user_turn_composed_content: Option<&str>,
 ) -> bool {
     let last_user_idx = history.iter().rposition(|m| m.role == "user").unwrap_or(0);
     let retained_prior_turns = if last_user_idx >= 1 {
@@ -4678,6 +4737,7 @@ fn resync_history_after_trim_or_evict_cache(
     let clean_retained_turns = strip_volatile_preamble_before_persist(
         retained_prior_turns,
         outgoing_user_turn_raw_content,
+        outgoing_user_turn_composed_content,
     );
     let reconciled = resync_sender_history_after_trim(
         ctx,
@@ -6580,7 +6640,10 @@ async fn run_draft_updater(
 
 /// Retain the visible frame for MultiMessage finalization while applying the
 /// channel's outbound policy to both drafts and permanent narration flushes.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the spawned draft task owns the turn's channel, target, stream state and outbound policy"
+)]
 async fn run_draft_updater_with_leak_detection(
     channel: Arc<dyn Channel>,
     reply_target: String,
@@ -6967,7 +7030,6 @@ async fn apply_multi_message_narration_policy(
 /// and lets the approval barrier merely acknowledge a turn already owned rather
 /// than repeating the operation. When the barrier is the first to observe new
 /// narration (no preceding `Status`), it still flushes it — once.
-#[allow(clippy::too_many_arguments)]
 async fn flush_completed_narration_turn(
     channel: &Arc<dyn Channel>,
     hooks: Option<&zeroclaw_runtime::hooks::HookRunner>,
@@ -10040,12 +10102,16 @@ async fn process_channel_message_body(
     // clean content before persisting; the durable transcript must never
     // carry the volatile preamble (see the resync call below).
     let mut outgoing_user_turn_raw_content: Option<String> = None;
+    // The exact enriched content, so the post-loop strip finds this turn's
+    // row even when the loop appended user-role rows after it.
+    let mut outgoing_user_turn_composed_content: Option<String> = None;
     let preamble = build_channel_turn_context_preamble(&msg, target_channel.as_ref());
     if let Some(last_turn) = history.last_mut()
         && last_turn.role == "user"
     {
         let raw_content = last_turn.content.clone();
         last_turn.content = compose_outgoing_user_turn_with_context(&preamble, &raw_content);
+        outgoing_user_turn_composed_content = Some(last_turn.content.clone());
         outgoing_user_turn_raw_content = Some(raw_content);
     }
 
@@ -10571,7 +10637,6 @@ async fn process_channel_message_body(
         .with_agent_alias(state.agent_alias.as_str())
     });
     let llm_call_start = Instant::now();
-    #[allow(clippy::cast_possible_truncation)]
     let elapsed_before_llm_ms = started_at.elapsed().as_millis() as u64;
     ::zeroclaw_log::record!(
         INFO,
@@ -10721,13 +10786,16 @@ async fn process_channel_message_body(
                     query: msg.content.clone(),
                     sessions: memory_sessions.clone(),
                     suppress: false,
-                    // The relevance floor stays the context's resolved copy;
-                    // the rerank stage settings thread from the live config.
+                    // The relevance floor stays the context's resolved copy, and
+                    // the rerank stage settings come from the startup config. The
+                    // recall limit comes from this turn's config snapshot, which
+                    // includes an accepted reload.
                     cfg: zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig {
                         min_relevance_score: ctx.min_relevance_score,
                         ..zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                             &ctx.prompt_config.memory,
-                            ctx.prompt_config
+                            runtime_defaults
+                                .config
                                 .effective_memory_recall_limit(&ctx.agent_alias),
                             &ctx.prompt_config.security.nat64_prefixes,
                         )
@@ -10922,6 +10990,13 @@ async fn process_channel_message_body(
             .await;
     }
 
+    // A turn stopped at the iteration cap leaves the loop's synthetic summary
+    // prompt after this turn's user row; it must not reach the transcript.
+    drop_max_iteration_summary_prompts(
+        &mut history,
+        outgoing_user_turn_composed_content.as_deref(),
+    );
+
     // Attribute the closing event to the final route and attach aggregate
     // usage. Explicit completion records the normal duration; the guard's
     // `Drop` path supplies the same matched end on panic or early unwind.
@@ -10934,6 +11009,7 @@ async fn process_channel_message_body(
         prior_turns_len_before_loop,
         &known_prefix,
         outgoing_user_turn_raw_content.as_deref(),
+        outgoing_user_turn_composed_content.as_deref(),
     );
 
     let turn_tokens_used = cost_tracking_context.as_ref().and_then(|ctx| {
@@ -10976,9 +11052,7 @@ async fn process_channel_message_body(
         let _ = handle.await;
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     let llm_call_ms = llm_call_start.elapsed().as_millis() as u64;
-    #[allow(clippy::cast_possible_truncation)]
     let total_ms = started_at.elapsed().as_millis() as u64;
     ::zeroclaw_log::record!(
         INFO,
@@ -13582,7 +13656,36 @@ fn build_channel_by_id(
         feature = "channel-line"
     ))]
     let authority = zeroclaw_runtime::LiveConfigAuthority::new(config_arc.snapshot());
-    #[allow(unused_variables)]
+    #[cfg_attr(
+        not(any(
+            feature = "channel-dingtalk",
+            feature = "channel-discord",
+            feature = "channel-email",
+            feature = "channel-git",
+            feature = "channel-imessage",
+            feature = "channel-lark",
+            feature = "channel-line",
+            feature = "channel-linq",
+            feature = "channel-matrix",
+            feature = "channel-mattermost",
+            feature = "channel-mochat",
+            feature = "channel-nextcloud",
+            feature = "channel-qq",
+            feature = "channel-signal",
+            feature = "channel-slack",
+            feature = "channel-telegram",
+            feature = "channel-twitter",
+            feature = "channel-voice-call",
+            feature = "channel-wechat",
+            feature = "channel-wecom",
+            feature = "channel-wecom-ws",
+            feature = "whatsapp-web"
+        )),
+        expect(
+            unused_variables,
+            reason = "only the feature-gated match arms read the config guard"
+        )
+    )]
     let config = config_arc.read();
     match channel_id {
         #[cfg(feature = "channel-telegram")]
@@ -15128,7 +15231,44 @@ fn collect_configured_channels_with_authority(
     let _ = tool_specs;
     #[cfg(not(feature = "channel-amqp"))]
     let _ = (&sop_engine, &sop_audit, &sop_driver_sink);
-    #[allow(unused_mut)]
+    #[cfg_attr(
+        not(any(
+            feature = "channel-amqp",
+            feature = "channel-bluesky",
+            feature = "channel-clawdtalk",
+            feature = "channel-dingtalk",
+            feature = "channel-discord",
+            feature = "channel-email",
+            feature = "channel-git",
+            feature = "channel-imessage",
+            feature = "channel-lark",
+            feature = "channel-line",
+            feature = "channel-linq",
+            feature = "channel-matrix",
+            feature = "channel-mattermost",
+            feature = "channel-mochat",
+            feature = "channel-nextcloud",
+            feature = "channel-notion",
+            feature = "channel-qq",
+            feature = "channel-reddit",
+            feature = "channel-signal",
+            feature = "channel-slack",
+            feature = "channel-telegram",
+            feature = "channel-twitter",
+            feature = "channel-voice-call",
+            feature = "channel-webhook",
+            feature = "channel-wechat",
+            feature = "channel-wecom",
+            feature = "channel-wecom-ws",
+            feature = "channel-whatsapp-cloud",
+            feature = "voice-wake",
+            feature = "whatsapp-web"
+        )),
+        expect(
+            unused_mut,
+            reason = "every push onto the list sits behind a channel feature"
+        )
+    )]
     let mut channels = Vec::new();
 
     // Shadow `config` with a read guard so the existing body keeps
@@ -16669,7 +16809,6 @@ fn peer_group_dangling_warning_lines(config: &Config) -> Vec<String> {
 /// Run health checks for configured channels.
 pub async fn doctor_channels(config: Config) -> Result<()> {
     let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
-    #[allow(unused_mut)]
     let mut channels =
         collect_configured_channels(&config_arc, "health check", &[], None, None, None);
 
@@ -17259,7 +17398,6 @@ pub async fn start_channels(
 
 /// Start all configured channels with the live config authority owned by the
 /// current daemon generation.
-#[allow(clippy::too_many_lines)]
 pub async fn start_channels_with_authority(
     authority: zeroclaw_runtime::LiveConfigAuthority,
     canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
@@ -17282,7 +17420,6 @@ pub async fn start_channels_with_authority(
 
 /// Start supervised channels with an owned config snapshot and the daemon
 /// generation's plugin-webhook route registry.
-#[allow(clippy::too_many_lines)]
 pub async fn start_channels_with_plugin_webhooks(
     config: Config,
     canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
@@ -17340,7 +17477,6 @@ fn build_channel_text_tool_instructions(
 
 /// Start supervised channels with the shared live-config authority and the
 /// daemon generation's plugin-webhook route registry.
-#[allow(clippy::too_many_lines)]
 pub async fn start_channels_with_authority_and_plugin_webhooks(
     authority: zeroclaw_runtime::LiveConfigAuthority,
     canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
@@ -17746,7 +17882,6 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                 );
             }
 
-            #[allow(unused_mut)]
             let mut configured_channels: Vec<ConfiguredChannel> =
                 collect_configured_channels_with_authority(
                     &config_arc,
@@ -18301,7 +18436,6 @@ pub async fn deliver_announcement(
     })?;
     let channel_type = raw_type.to_ascii_lowercase();
     refuse_disabled_channel_instance(config, &channel_type, alias)?;
-    #[allow(unused_variables)]
     let not_configured = || {
         ::zeroclaw_log::record!(
             ERROR,
@@ -18599,7 +18733,24 @@ pub async fn deliver_announcement(
         }
         other => anyhow::bail!("unsupported delivery channel: {other}"),
     }
-    #[allow(unreachable_code)]
+    #[cfg_attr(
+        not(any(
+            feature = "channel-discord",
+            feature = "channel-email",
+            feature = "channel-lark",
+            feature = "channel-qq",
+            feature = "channel-signal",
+            feature = "channel-slack",
+            feature = "channel-telegram",
+            feature = "channel-webhook",
+            feature = "channel-wechat",
+            feature = "whatsapp-web"
+        )),
+        expect(
+            unreachable_code,
+            reason = "with none of these channels compiled in, every match arm returns early"
+        )
+    )]
     Ok(())
 }
 
@@ -18806,7 +18957,7 @@ fn strip_volatile_preamble_before_persist_restores_clean_content() {
     let retained = vec![old_turn.clone(), enriched_current_turn];
 
     let cleaned =
-        strip_volatile_preamble_before_persist(&retained, Some("what's the weather like?"));
+        strip_volatile_preamble_before_persist(&retained, Some("what's the weather like?"), None);
 
     assert_eq!(cleaned[0].content, old_turn.content);
     assert_eq!(
@@ -18822,7 +18973,7 @@ fn strip_volatile_preamble_before_persist_is_a_no_op_without_raw_content() {
     use zeroclaw_providers::ChatMessage;
 
     let retained = vec![ChatMessage::user("no preamble was injected this turn")];
-    let cleaned = strip_volatile_preamble_before_persist(&retained, None);
+    let cleaned = strip_volatile_preamble_before_persist(&retained, None, None);
 
     assert_eq!(cleaned[0].content, retained[0].content);
 }
@@ -19564,6 +19715,7 @@ fn caller_evicts_cache_and_does_not_guess_flag_when_trim_resync_fails() {
         1,     // prior_turns_len_before_loop
         &known_prefix,
         None,
+        None,
     );
 
     assert!(
@@ -19759,6 +19911,7 @@ fn stale_no_trim_completion_does_not_overwrite_a_newer_trims_flag() {
         false, // crumb_present_before_loop (worker A's stale snapshot)
         prior_len_a,
         &known_prefix_a,
+        None,
         None,
     );
     assert!(
@@ -20657,6 +20810,8 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    mod max_iteration_history;
 
     #[test]
     fn non_native_channel_prompt_keeps_send_via_routing_without_faking_a_turn() {
@@ -21638,7 +21793,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn matrix_context_window_failure_is_delivered_and_logged_before_provider_dispatch() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -27505,7 +27659,6 @@ api_key = "anthropic-key"
     /// Test context with executable tools. The explicit Full profile keeps the
     /// lifecycle test focused on the real post-tool transition rather than an
     /// approval-path short circuit.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn test_runtime_ctx_with_observer_and_tools(
         channel: Arc<dyn Channel>,
         model_provider: Arc<dyn ModelProvider>,
@@ -28407,7 +28560,6 @@ runtime_profile = "hinted"
         ) && event.pointer("/event/outcome").and_then(|v| v.as_str()) == Some("success")
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn process_channel_message_delivery_logs_wait_for_confirmed_delivery() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -28510,7 +28662,6 @@ runtime_profile = "hinted"
         }
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn process_channel_message_delivery_logs_cover_fallback_and_suppressed_delivery() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -28938,7 +29089,6 @@ runtime_profile = "hinted"
         );
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn provider_query_secret_is_absent_from_channel_error_log_and_reply() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -30996,7 +31146,6 @@ BTC is currently around $65,000 based on latest tool output."#
         );
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn assemble_channel_agent_tools_attributes_assembly_logs_to_agent_and_model() {
         use zeroclaw_config::schema::{
@@ -35512,7 +35661,6 @@ api_key = "other-key"
         );
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn process_channel_message_precheck_log_uses_span_attribution_not_attrs() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -42733,7 +42881,13 @@ api_key = "other-key"
     }
 
     #[tokio::test]
-    #[cfg_attr(feature = "channel-telegram", allow(clippy::await_holding_lock))]
+    #[cfg_attr(
+        feature = "channel-telegram",
+        expect(
+            clippy::await_holding_lock,
+            reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+        )
+    )]
     async fn queued_channel_turn_rejects_reused_alias_generation() {
         #[cfg(feature = "channel-telegram")]
         let _registry_guard = crate::model_picker_delivery::registry_test_lock();
@@ -46913,7 +47067,10 @@ api_key = "other-key"
     /// reported failure.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn message_dispatch_late_revoked_model_picker_selection_stays_inert() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -47106,7 +47263,10 @@ api_key = "other-key"
     /// revoked registration instead of retaining it until daemon teardown.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn message_dispatch_unowned_selection_reclaims_revoked_registration() {
         let _registry_guard = crate::model_picker_delivery::registry_test_lock();
         let selection = picker_selection_message("telegram_model_picker_selection_unowned_revoked");
@@ -47140,7 +47300,10 @@ api_key = "other-key"
     /// nothing reported as handled.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn message_dispatch_hook_cancel_reclaims_revoked_model_picker_selection() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -47191,7 +47354,10 @@ api_key = "other-key"
     /// registered.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn message_dispatch_hook_cancel_releases_waiting_model_picker_callback() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -47238,7 +47404,10 @@ api_key = "other-key"
     /// leaves both the registry and route untouched.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn conversation_lane_cancelled_while_waiting_for_previous_turn_settles_model_picker_selection()
      {
         // Serialize on the crate-wide registry test lock: the picker
@@ -47332,7 +47501,10 @@ api_key = "other-key"
     /// timed-out selection must therefore stay revoked across that rewrite.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn message_dispatch_hook_id_rewrite_preserves_picker_revocation() {
         let _registry_guard = crate::model_picker_delivery::registry_test_lock();
         let tmp = tempfile::TempDir::new().unwrap();
@@ -47375,7 +47547,10 @@ api_key = "other-key"
     /// past the early gate, so the gate cannot mask a missing late check.
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn runtime_command_late_revoked_model_picker_selection_does_not_mutate_route() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -47437,7 +47612,10 @@ api_key = "other-key"
 
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn runtime_command_late_revoked_model_picker_auto_does_not_mutate_route() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -47497,7 +47675,10 @@ api_key = "other-key"
 
     #[cfg(feature = "channel-telegram")]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the guard serializes tests on the process-global picker registry; no awaited task takes it"
+    )]
     async fn telegram_model_picker_username_change_updates_only_current_sender_session() {
         // Serialize on the crate-wide registry test lock: the picker
         // delivery-ack registry is process-global (see
@@ -48940,6 +49121,22 @@ api_key = "other-key"
         config.skills.open_skills_enabled = false;
         config.skills.prompt_injection_mode =
             zeroclaw_config::schema::SkillsPromptInjectionMode::Compact;
+        // The guide's on-demand and inline forms are checked below, so this
+        // agent's runtime profile turns the built-in skills on.
+        config.runtime_profiles.insert(
+            "docs".into(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                builtin_skills: Some(true),
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "test-agent".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                runtime_profile: "docs".into(),
+                ..Default::default()
+            },
+        );
 
         let initial_skills =
             zeroclaw_runtime::skills::load_skills_with_config(workspace.path(), &config);
@@ -60007,7 +60204,7 @@ Done."#;
             .split_once("match channel_type.as_str() {")
             .expect("announcement dispatch match must exist")
             .1
-            .split_once("\n    #[allow(unreachable_code)]")
+            .split_once("\n    #[cfg_attr(")
             .expect("announcement dispatch boundary must remain identifiable")
             .0;
         let intentionally_unsupported = HashSet::from([
@@ -60917,6 +61114,40 @@ Done."#;
             active_run_status(&engine, &run_id),
             Some(zeroclaw_runtime::sop::types::SopRunStatus::WaitingApproval),
             "a sender admitted only through trusted_groups must not resolve the gate"
+        );
+    }
+
+    #[tokio::test]
+    async fn sop_gate_text_reply_from_trusted_topic_requires_peer_authorization() {
+        let (router, engine, run_id) =
+            parked_channel_gate_router(Some("prod"), Some("telegram.home:-100200300:42"));
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.telegram.insert(
+            "home".to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                trusted_groups: vec!["-100200300:42".to_string()],
+                ..Default::default()
+            },
+        );
+        let msg = ChannelMessage {
+            channel: "telegram".to_string(),
+            channel_alias: Some("home".to_string()),
+            sender: "stranger".to_string(),
+            platform_sender_id: Some("777".to_string()),
+            reply_target: "-100200300:42".to_string(),
+            content: format!("approve {run_id}"),
+            internal_sop_event: None,
+            ..ChannelMessage::new("1", "stranger", "-100200300:42", "", "telegram", 0)
+        };
+
+        assert!(
+            dispatch_test_channel_sop_gate_with_config(&router, &msg, &config).await,
+            "a trusted-topic text reply must be consumed, not become an agent turn"
+        );
+        assert_eq!(
+            active_run_status(&engine, &run_id),
+            Some(zeroclaw_runtime::sop::types::SopRunStatus::WaitingApproval),
+            "a sender admitted only through a trusted topic must not resolve the gate"
         );
     }
 
