@@ -431,7 +431,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                                 display_value: if value.is_empty() {
                                     crate::config::UNSET_DISPLAY.to_string()
                                 } else {
-                                    "****".to_string()
+                                    crate::config::SECRET_MASK.to_string()
                                 },
                                 type_hint: "String",
                                 kind: crate::config::PropKind::String,
@@ -461,7 +461,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                         if let Some(map) = #map_expr
                             && map.contains_key(key)
                         {
-                            return Ok("****".to_string());
+                            return Ok(crate::config::SECRET_MASK.to_string());
                         }
                     }
                 });

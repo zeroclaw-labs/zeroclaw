@@ -27929,8 +27929,14 @@ impl Config {
         )
     }
 
+    /// Set a property and mark it for the next `save_dirty`. A secret
+    /// property refuses the text a read shows in its place, so a value sent
+    /// back unchanged from a read cannot replace the secret.
     pub fn set_prop_persistent(&mut self, name: &str, value_str: &str) -> Result<()> {
         self.reject_ambiguous_persistent_map_key_path(name)?;
+        if Self::prop_is_secret(name) {
+            crate::helpers::refuse_secret_placeholder(name, value_str)?;
+        }
         self.set_prop(name, value_str)?;
         self.mark_dirty(name);
         Ok(())
@@ -27938,6 +27944,7 @@ impl Config {
 
     pub fn set_secret_persistent(&mut self, name: &str, value: String) -> Result<()> {
         self.reject_ambiguous_persistent_map_key_path(name)?;
+        crate::helpers::refuse_secret_placeholder(name, &value)?;
         self.set_secret(name, value)?;
         self.mark_dirty(name);
         Ok(())
@@ -42176,6 +42183,141 @@ default_model = "legacy-model"
             unsafe { std::env::remove_var("HOME") };
         }
         let _ = fs::remove_dir_all(temp_home).await;
+    }
+
+    /// One secret of each kind, with the value it holds: a plain secret and
+    /// a secret inside a per-alias table.
+    const PLACEHOLDER_REPLAY_SECRETS: &[(&str, &str)] = &[
+        ("gateway.webhook_secret", "replay-plain-secret"),
+        (
+            "channels.gmail_push.review.webhook_secret",
+            "replay-alias-secret",
+        ),
+    ];
+
+    fn config_with_placeholder_replay_secrets() -> Config {
+        let mut config = Config::default();
+        config
+            .create_map_key("channels.gmail_push", "review")
+            .unwrap();
+        for (path, value) in PLACEHOLDER_REPLAY_SECRETS {
+            config.set_prop(path, value).unwrap();
+        }
+        config
+    }
+
+    /// The value stored at a dotted config path, read from the serialized
+    /// config rather than through a getter, which would mask it.
+    fn stored_config_value(config: &Config, path: &str) -> Option<toml::Value> {
+        let mut node = toml::Value::try_from(config).ok()?;
+        for segment in path.split('.') {
+            node = node.as_table()?.get(segment)?.clone();
+        }
+        Some(node)
+    }
+
+    /// The text each read shows in place of the secret at `path`: the
+    /// single-property read (`get_prop`, which RPC `config/get` returns),
+    /// the property row (`config list`), and the whole-config snapshot the
+    /// config API and RPC serve.
+    fn secret_read_replies(config: &Config, path: &str) -> Vec<(&'static str, String)> {
+        let row = config
+            .prop_fields()
+            .into_iter()
+            .find(|field| field.name == path)
+            .unwrap_or_else(|| panic!("{path} must be a property"));
+        let mut masked = config.clone();
+        crate::traits::MaskSecrets::mask_secrets(&mut masked);
+        let mut snapshot = serde_json::to_value(&masked).unwrap();
+        for segment in path.split('.') {
+            snapshot = snapshot[segment].clone();
+        }
+        vec![
+            ("single-property read", config.get_prop(path).unwrap()),
+            ("property row", row.display_value),
+            (
+                "whole-config snapshot",
+                snapshot
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{path} must be a string in the snapshot"))
+                    .to_string(),
+            ),
+        ]
+    }
+
+    /// A client that sends back what a read showed for a secret must not
+    /// store that text as the secret. `set_prop_persistent` is the writer
+    /// behind `zeroclaw config set` and `config patch`, and behind the RPC
+    /// and HTTP writers after their own check; it refuses every read's
+    /// placeholder for a secret and leaves the stored value as it was.
+    #[test]
+    async fn set_prop_persistent_refuses_every_read_placeholder_for_a_secret() {
+        let config = config_with_placeholder_replay_secrets();
+        for (path, _) in PLACEHOLDER_REPLAY_SECRETS {
+            let before = stored_config_value(&config, path);
+            assert!(before.is_some(), "{path} must hold a value before replay");
+            for (read, reply) in secret_read_replies(&config, path) {
+                let mut working = config.clone();
+                let result = working.set_prop_persistent(path, &reply);
+                let refusal = result.err().map(|error| error.to_string());
+                assert!(
+                    refusal
+                        .as_deref()
+                        .is_some_and(|message| message.contains("placeholder")),
+                    "{path}: writing back the {read} reply ({} bytes) must be refused as a placeholder",
+                    reply.len()
+                );
+                assert!(
+                    stored_config_value(&working, path) == before,
+                    "{path}: writing back the {read} reply ({} bytes) changed the stored secret",
+                    reply.len()
+                );
+            }
+        }
+    }
+
+    /// `set_secret_persistent` refuses a read placeholder as
+    /// `set_prop_persistent` does, and takes a real value.
+    #[test]
+    async fn set_secret_persistent_refuses_a_read_placeholder() {
+        let path = "gateway.webhook_secret";
+        let mut config = config_with_placeholder_replay_secrets();
+        let before = stored_config_value(&config, path);
+        let reply = config.get_prop(path).unwrap();
+        assert!(
+            config.set_secret_persistent(path, reply).is_err(),
+            "{path}: the single-property read reply must be refused"
+        );
+        assert!(
+            stored_config_value(&config, path) == before,
+            "{path}: a refused placeholder changed the stored secret"
+        );
+        assert!(
+            config
+                .set_secret_persistent(path, "rotated-plain-secret".into())
+                .is_ok()
+        );
+    }
+
+    /// The placeholder refusal matches whole placeholders only: a secret
+    /// that contains asterisks among other characters is a secret.
+    #[test]
+    async fn set_prop_persistent_accepts_a_secret_that_contains_asterisks() {
+        for (path, _) in PLACEHOLDER_REPLAY_SECRETS {
+            for value in ["***", "*****", "****x", "x****", "a****b", "[****x]"] {
+                let mut config = config_with_placeholder_replay_secrets();
+                assert!(
+                    config.set_prop_persistent(path, value).is_ok(),
+                    "{path}: a {}-byte value with asterisks must be accepted",
+                    value.len()
+                );
+                assert!(
+                    stored_config_value(&config, path) == Some(toml::Value::String(value.into())),
+                    "{path}: a {}-byte value with asterisks must be stored as sent",
+                    value.len()
+                );
+            }
+        }
     }
 
     #[test]

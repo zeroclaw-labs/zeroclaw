@@ -748,13 +748,9 @@ fn reject_masked_secret_value(
     value: &str,
 ) -> Result<(), ConfigApiError> {
     if is_sensitive
-        && (value == zeroclaw_config::traits::MASKED_SECRET || value == "****" || value.is_empty())
+        && let Some(refusal) = zeroclaw_config::helpers::secret_api_write_refusal(path, value)
     {
-        return Err(ConfigApiError::new(
-            ConfigApiCode::ValidationFailed,
-            format!("Refusing to overwrite secret `{path}` with a masked or empty value"),
-        )
-        .with_path(path));
+        return Err(ConfigApiError::new(ConfigApiCode::ValidationFailed, refusal).with_path(path));
     }
     Ok(())
 }
@@ -4355,6 +4351,164 @@ mod tests {
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(!state.config.read().agents.contains_key("recreated"));
+    }
+
+    /// One secret of each kind, with the value it holds: a plain secret and
+    /// a secret inside a per-alias table.
+    const HTTP_REPLAY_SECRETS: &[(&str, &str)] = &[
+        ("gateway.webhook_secret", "http-replay-plain-secret"),
+        (
+            "channels.gmail_push.review.webhook_secret",
+            "http-replay-alias-secret",
+        ),
+    ];
+
+    /// The value stored at a dotted config path, read from the serialized
+    /// config rather than through a getter, which would mask it.
+    fn stored_config_value(
+        config: &zeroclaw_config::schema::Config,
+        path: &str,
+    ) -> Option<toml::Value> {
+        let mut node = toml::Value::try_from(config).ok()?;
+        for segment in path.split('.') {
+            node = node.as_table()?.get(segment)?.clone();
+        }
+        Some(node)
+    }
+
+    /// Whether a config API error body is the placeholder refusal.
+    fn is_placeholder_refusal(status: StatusCode, body: &serde_json::Value) -> bool {
+        status == StatusCode::BAD_REQUEST
+            && body["code"] == "validation_failed"
+            && body["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("placeholder"))
+    }
+
+    /// A client that sends back what a read showed for a secret must not
+    /// store that text as the secret. The property GET shows no value; the
+    /// whole-config GET, the single-property RPC read (`get_prop`) and the
+    /// property row (`config list`) each show a placeholder. Replayed
+    /// through a property PUT and a PATCH `replace`, for one secret of each
+    /// kind, each is refused as a placeholder and neither the live config
+    /// nor the file changes.
+    #[tokio::test]
+    async fn prop_put_and_patch_refuse_the_reply_of_each_read_for_each_kind_of_secret() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config
+            .create_map_key("channels.gmail_push", "review")
+            .unwrap();
+        for (path, value) in HTTP_REPLAY_SECRETS {
+            config.set_prop(path, value).unwrap();
+        }
+        config.save().await.unwrap();
+        let config_path = config.config_path.clone();
+        let disk_before = tokio::fs::read(&config_path).await.unwrap();
+        let before: Vec<Option<toml::Value>> = HTTP_REPLAY_SECRETS
+            .iter()
+            .map(|(path, _)| stored_config_value(&config, path))
+            .collect();
+        assert!(before.iter().all(Option::is_some));
+        let state = test_state(config);
+        let mut override_drift = HeaderMap::new();
+        override_drift.insert(
+            "x-zeroclaw-override-drift",
+            axum::http::HeaderValue::from_static("true"),
+        );
+
+        let (status, whole) = response_json(handle_config_get(State(state.clone())).await).await;
+        assert_eq!(status, StatusCode::OK);
+        for (path, _) in HTTP_REPLAY_SECRETS {
+            let (status, prop) = response_json(
+                handle_prop_get(
+                    State(state.clone()),
+                    Query(PropQuery {
+                        path: path.to_string(),
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                prop.get("value").is_none(),
+                "{path}: the property GET shows no value"
+            );
+            assert_eq!(prop["populated"], true);
+
+            let live = state.config.read().clone();
+            let row = live
+                .prop_fields()
+                .into_iter()
+                .find(|field| field.name == *path)
+                .map(|field| field.display_value)
+                .unwrap_or_default();
+            let mut snapshot_leaf = whole.clone();
+            for segment in path.split('.') {
+                snapshot_leaf = snapshot_leaf[segment].clone();
+            }
+            for (read, reply) in [
+                ("whole-config GET", snapshot_leaf),
+                (
+                    "single-property RPC read",
+                    serde_json::json!(live.get_prop(path).unwrap()),
+                ),
+                ("property row", serde_json::json!(row)),
+            ] {
+                let reply_len = reply.as_str().map_or(0, str::len);
+                assert!(reply_len > 0, "{path}: the {read} reply must be a string");
+
+                let (status, body) = response_json(
+                    handle_prop_put(
+                        State(state.clone()),
+                        None,
+                        axum::Json(PropPutBody {
+                            path: path.to_string(),
+                            value: reply.clone(),
+                            comment: None,
+                        }),
+                    )
+                    .await,
+                )
+                .await;
+                assert!(
+                    is_placeholder_refusal(status, &body),
+                    "{path}: PUT must refuse the {read} reply ({reply_len} bytes) as a placeholder"
+                );
+
+                let (status, body) = response_json(
+                    handle_patch(
+                        State(state.clone()),
+                        None,
+                        override_drift.clone(),
+                        axum::Json(serde_json::json!([{
+                            "op": "replace",
+                            "path": format!("/{}", path.replace('.', "/")),
+                            "value": reply,
+                        }])),
+                    )
+                    .await,
+                )
+                .await;
+                assert!(
+                    is_placeholder_refusal(status, &body),
+                    "{path}: PATCH must refuse the {read} reply ({reply_len} bytes) as a placeholder"
+                );
+            }
+        }
+
+        let live_after = state.config.read().clone();
+        for ((path, _), before) in HTTP_REPLAY_SECRETS.iter().zip(&before) {
+            assert!(
+                stored_config_value(&live_after, path) == *before,
+                "{path}: replaying a read reply changed the live secret"
+            );
+        }
+        assert!(
+            tokio::fs::read(&config_path).await.unwrap() == disk_before,
+            "replaying a read reply changed config.toml"
+        );
     }
 
     #[tokio::test]
