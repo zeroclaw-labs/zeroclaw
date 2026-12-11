@@ -881,6 +881,39 @@ mod tests {
     }
 
     #[test]
+    fn cli_once_with_a_fire_time_the_store_could_not_read_back_is_an_error() {
+        use chrono::TimeZone;
+
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        // The store's RFC 3339 text reads back up to the end of year 9999.
+        // Whole days rounded up land on 1 or 2 January 10000.
+        let first_unreadable = chrono::Utc.with_ymd_and_hms(10000, 1, 1, 0, 0, 0).unwrap();
+        let days = (first_unreadable - chrono::Utc::now()).num_days() + 1;
+
+        for prompt in [true, false] {
+            let error = handle_command(
+                crate::CronCommands::Once {
+                    delay: format!("{days}d"),
+                    agent_alias: "test-agent".into(),
+                    prompt,
+                    allowed_tools: vec![],
+                    uses_memory: None,
+                    delivery: crate::CronDeliveryArgs::default(),
+                    command: "echo hi".into(),
+                },
+                &config,
+            )
+            .expect_err("a fire time the store cannot read back must be rejected");
+            assert!(
+                error.to_string().contains("too large"),
+                "prompt={prompt}: unexpected error {error}"
+            );
+        }
+        assert!(list_jobs(&config).unwrap().is_empty());
+    }
+
+    #[test]
     fn cli_add_persists_delivery_config() {
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp);

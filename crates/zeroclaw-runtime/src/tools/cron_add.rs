@@ -1063,6 +1063,67 @@ mod tests {
         assert!(cron::list_jobs(&cfg).unwrap().is_empty());
     }
 
+    /// The first fire time whose stored RFC 3339 text the cron store cannot
+    /// read back; everything before it reads back.
+    fn first_unreadable_fire_time() -> chrono::DateTime<Utc> {
+        use chrono::TimeZone;
+        Utc.with_ymd_and_hms(10000, 1, 1, 0, 0, 0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rejects_after_schedule_the_store_could_not_read_back() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+        // At least one second past it, however the clock moves meanwhile.
+        let after_seconds =
+            u64::try_from((first_unreadable_fire_time() - Utc::now()).num_seconds() + 1).unwrap();
+
+        for (job_type, body) in [("shell", "command"), ("agent", "prompt")] {
+            let result = tool
+                .execute(json!({
+                    "schedule": { "kind": "after", "after_seconds": after_seconds },
+                    "job_type": job_type,
+                    body: "echo ok"
+                }))
+                .await
+                .unwrap();
+
+            assert!(!result.success, "{job_type}");
+            let error = result.error.unwrap_or_default();
+            assert!(error.contains("too large"), "{job_type}: {error}");
+        }
+        assert!(cron::list_jobs(&cfg).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn accepts_after_schedule_up_to_the_last_fire_time_the_store_reads_back() {
+        use chrono::Datelike;
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+        // An hour before the last readable second.
+        let after_seconds =
+            u64::try_from((first_unreadable_fire_time() - Utc::now()).num_seconds() - 3600)
+                .unwrap();
+
+        for (job_type, body) in [("shell", "command"), ("agent", "prompt")] {
+            let result = tool
+                .execute(json!({
+                    "schedule": { "kind": "after", "after_seconds": after_seconds },
+                    "job_type": job_type,
+                    body: "echo ok"
+                }))
+                .await
+                .unwrap();
+            assert!(result.success, "{job_type}: {:?}", result.error);
+        }
+        let jobs = cron::list_jobs(&cfg).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|job| job.next_run.year() == 9999));
+    }
+
     #[tokio::test]
     async fn accepts_stringified_schedule_with_timezone() {
         let tmp = TempDir::new().unwrap();
