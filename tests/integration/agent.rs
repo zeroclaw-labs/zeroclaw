@@ -21,7 +21,7 @@ async fn e2e_simple_text_response() {
     let mut agent = build_agent(model_provider, vec![Box::new(EchoTool)]);
 
     let response = agent.turn("hi").await.unwrap();
-    assert!(!response.is_empty(), "Expected non-empty text response");
+    assert_eq!(response, "Hello from mock model_provider");
 }
 
 #[tokio::test]
