@@ -342,7 +342,7 @@ Archive discovery rejects symlinks. Matching the writer's filename shape is not 
 | Policy | Active-file behavior | Retention owner |
 |---|---|---|
 | `none` | No new JSONL writes. | None. |
-| `rolling` | After each append past `max_entries`, rewrite the retained tail entries to a temporary file and rename it over the active file. A trim that fails before the rename removes its temporary file and leaves the active file unchanged. | The writer keeps the configured active-window size. It creates no archives and leaves archives from an earlier `rotating` configuration unmanaged. |
+| `rolling` | After an append takes the file more than a quarter past `max_entries`, rewrite the newest `max_entries` entries to a temporary file and rename it over the active file. A trim that fails before the rename removes its temporary file and leaves the active file unchanged. | The writer keeps the newest `max_entries` entries, plus up to a quarter as many older ones between trims. It creates no archives and leaves archives from an earlier `rotating` configuration unmanaged. |
 | `full` | Append without writer-managed trim or rotation. | The operator owns file growth and any external rotation. |
 | `rotating` | Before a new UTC day's first append, or after an append reaches the byte or entry-count threshold, rename the active file to a timestamped archive. | After each successful rotation, the writer prunes matching archives by age and then count. Removal is best-effort and never fails the enclosing append. |
 
@@ -351,6 +351,10 @@ Age and count retention run only after rotation. They do not sweep continuously,
 Only `rotating` lists the log directory to seed the archive sequence when the writer starts: it needs the highest archive number already on disk to keep that sequence increasing. The other policies create no archives, so the writer skips that listing for them. The writer's background sweep of orphaned temp files, described next, does not list the log directory: it opens only the staging directory, and it runs under every policy except `none`.
 
 Both entry caps count undecodable rows as nonblank. Rolling trim copies the raw bytes of retained rows, so an undecodable row ages out with its neighbors while the configured window is enforced.
+
+A rolling trim rewrites the whole retained window, so the writer does not run one per append. It lets the active file grow to `max_entries` plus a quarter, then cuts it back to exactly `max_entries`. A cap of 200 holds between 200 and 250 entries once it has filled; a cap under four has no slack and trims on every append past it. While one process writes the log, the newest `max_entries` entries are always on disk.
+
+The active file is the source of truth for the entry count. The worker reads it on its first append, on the first append after each trim, and after a failed write, and counts its own appends in between. An entry that another process appends in that stretch is not in the worker's count, so the file can pass the threshold by that many entries until a worker next reads it. A writer with no trim of its own, such as a second process using `full` on the same path, can grow the file until this worker's own appends pass the threshold.
 
 ## Orphaned temp files are swept when the writer starts
 
@@ -388,6 +392,8 @@ The sweep does not run under `none`.
 ## Schema migration is an active-file rewrite
 
 When persistence is enabled and the active path exists, `writer::init_from_config` runs `migrate::migrate_legacy_jsonl_in_place` before starting the disk worker. The migrator scans until it finds a row with string `timestamp` and `event_type` fields and no `@timestamp` field. A legacy row can appear after current, blank, or malformed rows. If the scan finds no legacy row, the file stays untouched.
+
+The scan runs each time the writer is initialized, at process start and on a config reload, and reads to the end of a file that holds no legacy row, so it parses as few rows as it can. A row is parsed only if it contains the bytes `event_type` or `\u`: the legacy shape needs a top-level `event_type` key, and JSON can spell that key only with those literal bytes or with `\u` escapes. Every other row is skipped unparsed.
 
 When it finds a legacy row, the migrator streams the active file through a temporary file and converts every recognized legacy row. It copies blank, current, and malformed rows as written and warns about malformed JSON during the rewrite. It adds a newline at the end if needed for the next append, syncs the temporary file, and atomically renames it over the active path.
 

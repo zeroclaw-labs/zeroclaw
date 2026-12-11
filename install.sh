@@ -150,6 +150,20 @@ validate_feature() {
   die "Unknown feature '$1'. Run: $0 --list-features"
 }
 
+# Normalize delimiters, deduplicate, and validate the selected features.
+validate_user_features() {
+  [ -n "$USER_FEATURES" ] || return 0
+  USER_FEATURES=$(printf '%s' "$USER_FEATURES" | tr ',[:space:]' '\n' | grep -v '^$' | sort -u | paste -sd, - || true)
+  [ -n "$USER_FEATURES" ] || return 0
+
+  OLD_IFS="$IFS"
+  IFS=','
+  for feat in $USER_FEATURES; do
+    [ -n "$feat" ] && validate_feature "$feat"
+  done
+  IFS="$OLD_IFS"
+}
+
 selected_feature_enabled() {
   case ",$USER_FEATURES," in
   *",$1,"*) return 0 ;;
@@ -349,7 +363,9 @@ install_prebuilt() {
   if [ "$DRY_RUN" = true ]; then
     info "[dry-run] Would download $asset_url"
     info "[dry-run] Would install to $CARGO_HOME/bin/zeroclaw"
-    info "[dry-run] Would install $TUI_BIN_NAME to $CARGO_HOME/bin/$TUI_BIN_NAME (if in tarball)"
+    if [ "$WITHOUT_TUI" != true ]; then
+      info "[dry-run] Would install $TUI_BIN_NAME to $CARGO_HOME/bin/$TUI_BIN_NAME (if in tarball)"
+    fi
     info "[dry-run] Would install web dashboard to $web_data_dir"
     return 0
   fi
@@ -406,7 +422,7 @@ install_prebuilt() {
   tar -xzf "$tmp_dir/$asset_name" -C "$tmp_dir" || die "Could not extract the release archive $asset_name"
   mkdir -p "$CARGO_HOME/bin" || die "Could not create the binary install directory $CARGO_HOME/bin"
   install -m 755 "$tmp_dir/zeroclaw" "$CARGO_HOME/bin/zeroclaw" || die "Could not install zeroclaw to $CARGO_HOME/bin"
-  if [ -f "$tmp_dir/$TUI_BIN_NAME" ]; then
+  if [ "$WITHOUT_TUI" != true ] && [ -f "$tmp_dir/$TUI_BIN_NAME" ]; then
     install -m 755 "$tmp_dir/$TUI_BIN_NAME" "$CARGO_HOME/bin/$TUI_BIN_NAME" || die "Could not install $TUI_BIN_NAME to $CARGO_HOME/bin"
   fi
 
@@ -446,7 +462,7 @@ Options:
   --apps X,Y           Select apps to install (e.g. zerocode); "none" to skip all
   --with-gateway       Force the gateway feature on (overrides preset/feature default)
   --without-gateway    Force the gateway feature off (overrides preset/feature default)
-  --without-tui        Skip building the TUI ($TUI_BIN_NAME) [alias for --apps without it]
+  --without-tui        Skip installing the TUI ($TUI_BIN_NAME) from the default app set
   --list-features      Print all available features and exit
   --prefix PATH        Install everything under PATH (default: \$HOME)
                        Sets CARGO_HOME, RUSTUP_HOME, source checkout, config
@@ -999,7 +1015,7 @@ fi
     fi
   fi
   TUI_BIN="$CARGO_HOME/bin/$TUI_BIN_NAME"
-  if [ -f "$TUI_BIN" ]; then
+  if [ "$WITHOUT_TUI" != true ] && [ -f "$TUI_BIN" ]; then
     TUI_SIZE=$(du -h "$TUI_BIN" | awk '{print $1}')
     info "Installed: $TUI_BIN ($TUI_SIZE)"
   fi
@@ -1034,6 +1050,9 @@ if [ "${PREBUILT_OK:-false}" != true ]; then
     fi
     cd "$INSTALL_DIR"
   elif [ "$DRY_RUN" = true ]; then
+    if [ -n "$USER_FEATURES" ]; then
+      warn "[dry-run] Feature validation was skipped because the source checkout is unavailable; user-provided features will be validated during an actual run."
+    fi
     info "[dry-run] Would clone $REPO_URL into $INSTALL_DIR"
     info "[dry-run] Would build from that checkout and install to $CARGO_HOME/bin"
     exit 0
@@ -1120,6 +1139,7 @@ if [ "${PREBUILT_OK:-false}" != true ]; then
 
   # Resolving these presets through Cargo can compile the registry tool.
   if [ "$DRY_RUN" = true ] && { [ "$PRESET" = "full" ] || [ "$PRESET" = "cli-only" ]; }; then
+    validate_user_features
     info "[dry-run] Would resolve the $PRESET feature preset before building and installing to $CARGO_HOME/bin"
     exit 0
   fi
@@ -1192,17 +1212,8 @@ if [ "${PREBUILT_OK:-false}" != true ]; then
   fi
 
   if [ -n "$USER_FEATURES" ]; then
-    # Normalize: treat commas, spaces, tabs as delimiters; deduplicate; trim empty
-    USER_FEATURES=$(printf '%s' "$USER_FEATURES" | tr ',[:space:]' '\n' | grep -v '^$' | sort -u | paste -sd, - || true)
-
+    validate_user_features
     if [ -n "$USER_FEATURES" ]; then
-      # Validate each feature
-      OLD_IFS="$IFS"
-      IFS=','
-      for feat in $USER_FEATURES; do
-        [ -n "$feat" ] && validate_feature "$feat"
-      done
-      IFS="$OLD_IFS"
       CARGO_FLAGS="$CARGO_FLAGS --features $USER_FEATURES"
     fi
   fi

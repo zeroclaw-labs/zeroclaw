@@ -18,6 +18,7 @@ cap-fs-ext = "4"
 cap-std = "4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 log = "0.4"
+memchr = "2.7"
 parking_lot = "0.12"
 serde = { version = "1.0", default-features = false, features = ["derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }

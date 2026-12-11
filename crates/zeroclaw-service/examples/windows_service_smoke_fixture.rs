@@ -20,7 +20,7 @@ async fn main() -> anyhow::Result<()> {
     use std::process::{Command, Stdio};
     use std::time::Duration;
     use zeroclaw_config::schema::Config;
-    use zeroclaw_runtime::service::{
+    use zeroclaw_service::{
         InitSystem, install, logs, run_windows_daemon, start, status, stop, uninstall,
     };
 
