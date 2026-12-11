@@ -190,14 +190,23 @@ struct Unsettled {
     /// What the most recent of them failed with.
     last_failure: parking_lot::Mutex<Option<String>>,
     /// The active file of a writer that exited with writes on it that its
-    /// last sync did not cover. The next writer syncs it.
+    /// last sync did not cover. The next writer of that file syncs it.
     unsynced_at_exit: parking_lot::Mutex<Option<PathBuf>>,
 }
 
 impl Unsettled {
-    fn write_failed(&self, err: &anyhow::Error) {
-        *self.last_failure.lock() = Some(format!("{err:#}"));
+    fn write_failed(&self, cause: String) {
+        *self.last_failure.lock() = Some(cause);
         self.failed_writes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// For a test that installs a writer: what an earlier test left in the
+    /// process's ledger is not this one's to report.
+    #[cfg(test)]
+    fn clear(&self) {
+        self.failed_writes.store(0, Ordering::Release);
+        *self.last_failure.lock() = None;
+        *self.unsynced_at_exit.lock() = None;
     }
 
     /// What a caller is told while `failed` writes are outstanding.
@@ -407,20 +416,17 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
     // record without its line terminator.
     let mut check_tail = true;
 
-    // A writer that exited with writes its last sync did not cover leaves
-    // that sync to this one.
-    let left_unsynced = state.unsettled.unsynced_at_exit.lock().take();
-    if let Some(left) = left_unsynced {
-        if left == state.policy.path {
-            // This worker's own file: unsynced, as after a failed sync.
+    // A writer that exited with writes on this file that its last sync did
+    // not cover leaves that sync to this one. A different file stays noted
+    // for a writer of that file: syncing it from here would make this
+    // file's events wait on the other one's disk.
+    {
+        let mut left = state.unsettled.unsynced_at_exit.lock();
+        if left.as_ref() == Some(&state.policy.path) {
+            *left = None;
+            // Unsynced, as after a failed sync.
             writes_since_sync = 1;
             last_sync_failed = true;
-        } else if let Err(err) = sync_file_left_behind(&left) {
-            tracing::warn!(
-                target: "zeroclaw_log_internal",
-                error = ?err,
-                "log: a file the previous writer left unsynced could not be synced"
-            );
         }
     }
 
@@ -446,7 +452,11 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
                             path = %state.policy.path.display(),
                             "log: worker write failed"
                         );
-                        state.unsettled.write_failed(&err);
+                        state.unsettled.write_failed(format!("{err:#}"));
+                        // The row may be in the file all the same: the
+                        // failure can come from the trim or rotation that
+                        // follows the append. It counts as unsynced.
+                        writes_since_sync += 1;
                     } else {
                         check_tail = false;
                         writes_since_sync += 1;
@@ -646,21 +656,6 @@ fn sync_active_file(state: &Arc<WorkerState>) -> Result<()> {
     Ok(())
 }
 
-/// Sync a file that a previous writer left unsynced and that is not this
-/// writer's active file. It is not created: one that is gone has nothing
-/// left to sync.
-fn sync_file_left_behind(path: &Path) -> Result<()> {
-    let file = match OpenOptions::new().append(true).open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(err).with_context(|| format!("opening log file {}", path.display()));
-        }
-    };
-    file.sync_all()
-        .with_context(|| format!("syncing log file {}", path.display()))
-}
-
 /// Open or create the active log file in append mode with Unix mode 0o600.
 fn open_active_file(state: &Arc<WorkerState>) -> Result<File> {
     if let Some(parent) = state.policy.path.parent() {
@@ -777,7 +772,8 @@ pub fn flush_for_test() -> Result<()> {
 /// When the limit passes it returns an error and the caller decides what to
 /// do; it cannot hang on a disk that has stalled.
 ///
-/// Disabled persistence is a no-op.
+/// Disabled persistence is a no-op: it answers `Ok`, and what a writer left
+/// unreported before persistence was turned off stays as it is.
 pub fn drain_within(limit: Duration) -> Result<()> {
     barrier_within(limit, false)
 }
@@ -791,7 +787,8 @@ pub fn drain_within(limit: Duration) -> Result<()> {
 /// moved aside since its last sync is not synced by this, as it is not by
 /// the periodic sync. A failed sync is an error, and the next call tries
 /// again; so does the writer a reload puts in this one's place, when it
-/// writes to the same file.
+/// writes to the same file. When it writes to another, the old file stays
+/// unsynced.
 pub fn flush_within(limit: Duration) -> Result<()> {
     barrier_within(limit, true)
 }
@@ -1537,6 +1534,9 @@ mod tests {
             ..LogConfig::default()
         };
         init_from_config(&cfg, dir);
+        // The writer this replaced has exited by now, so nothing more is
+        // added to what it left.
+        process_unsettled().clear();
     }
 
     fn detached_enabled_policy(dir: &Path) -> ResolvedPolicy {
@@ -2012,14 +2012,30 @@ mod tests {
     }
 
     #[test]
-    fn a_file_left_behind_that_is_gone_has_nothing_to_sync() {
+    fn a_writer_of_another_file_does_not_take_over_the_sync() {
+        let _guard = WRITER_TEST_LOCK.lock();
         let tmp = tempfile::tempdir().unwrap();
-        let gone = tmp.path().join("rotated-away.jsonl");
-        sync_file_left_behind(&gone).unwrap();
-        assert!(!gone.exists(), "the file was created to be synced");
+        let other = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 100);
+        state.no_periodic_sync.store(true, Ordering::Release);
+        // A writer of some other file exited with it unsynced.
+        let elsewhere = other.path().join("elsewhere.jsonl");
+        *state.unsettled.unsynced_at_exit.lock() = Some(elsewhere.clone());
 
-        fs::write(&gone, "{}\n").unwrap();
-        sync_file_left_behind(&gone).unwrap();
+        let (tx, worker, drain) = draining_worker(&state);
+        drain().unwrap();
+        // This writer has nothing of its own to sync and does not touch the
+        // other file. The note stays for a writer of that file.
+        assert_eq!(state.sync_attempts.load(Ordering::Acquire), 0);
+        assert!(!elsewhere.exists());
+        assert_eq!(
+            state.unsettled.unsynced_at_exit.lock().clone(),
+            Some(elsewhere)
+        );
+
+        drop(drain);
+        drop(tx);
+        worker.join().unwrap();
     }
 
     #[test]

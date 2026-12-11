@@ -263,7 +263,9 @@ A daemon's exit also syncs the active file, within the same 5 seconds,
 so that its last events survive the machine going down. Other commands
 do not sync: what they wrote outlives the process, and a sync on every
 exit would cost each command a disk flush. A segment that rotation
-moved aside since its last sync is not covered by that sync.
+moved aside since its last sync is not covered by that sync. A daemon
+that restarts itself after an upgrade also writes its backlog, within
+5 seconds more, before it starts its successor.
 
 The 5 seconds come out of the time a supervisor allows a stopping
 daemon: 10 seconds under the launchd service wrapper, 600 under the

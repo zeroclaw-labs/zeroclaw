@@ -9370,7 +9370,7 @@ fn async_main(command: clap::Command) -> Result<()> {
 /// `zeroclaw-service`), so that teardown and this wait both fit in that.
 const LOG_FLUSH_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Set by a command that runs until it is stopped. Its last events should
+/// Set for a command that runs until it is stopped. Its last events should
 /// also survive the machine going down, so its exit syncs the log as well as
 /// writing what is queued.
 static SYNC_LOG_AT_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -9379,7 +9379,8 @@ static SYNC_LOG_AT_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// writer is a detached thread: without this, a process that returns from
 /// `main` or calls `std::process::exit` ends with those events unwritten.
 /// Each way out of the process makes this one call, so `LOG_FLUSH_AT_EXIT`
-/// is all the time an exit spends on the log.
+/// is all the time an exit spends on the log. The exception is a daemon
+/// that restarts itself, which also drains before it starts its successor.
 fn settle_log_before_exit() -> Result<()> {
     if SYNC_LOG_AT_EXIT.load(std::sync::atomic::Ordering::Relaxed) {
         zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT)
@@ -9397,8 +9398,12 @@ fn flush_log_before_exit() {
 }
 
 fn warn_log_incomplete(err: &anyhow::Error) {
+    use std::io::Write as _;
     let error = format!("{err:#}");
-    eprintln!(
+    // Best effort: `eprintln!` panics when stderr is closed, and this runs
+    // on the way to an exit whose status must stay what was asked for.
+    let _ = writeln!(
+        std::io::stderr(),
         "{}",
         ta(
             "cli-log-flush-at-exit-failed",
@@ -9949,6 +9954,12 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
         && config_dir.trim().is_empty()
     {
         bail!("--config-dir cannot be empty");
+    }
+
+    // Marked before anything can be logged, so that a daemon that fails
+    // while it is still starting up syncs its log on the way out too.
+    if matches!(&cli.command, Commands::Daemon { .. }) {
+        SYNC_LOG_AT_EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cfg(target_os = "macos")]
@@ -10898,8 +10909,6 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             ephemeral,
             allow_degraded_security,
         } => {
-            // However this command ends, its exit syncs the log.
-            SYNC_LOG_AT_EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
             // Fail closed before any setup work: refuse to serve with a
             // degraded security posture unless explicitly allowed. This branch
             // never spawns the nag (the `!allow` path only bails); the nag is
@@ -11933,6 +11942,14 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             // gateway listener is released), so launch the upgraded binary as a
             // detached child before we exit. No-op unless an in-app upgrade
             // requested a self-respawn.
+            if zeroclaw_runtime::restart::respawn_requested() {
+                // The successor writes to the same log. This process's
+                // backlog goes in before it starts, so that the two are not
+                // both appending and trimming for as long as that takes.
+                if let Err(err) = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT) {
+                    warn_log_incomplete(&err);
+                }
+            }
             zeroclaw_runtime::restart::respawn_if_requested();
             Ok(())
         }
@@ -14055,13 +14072,24 @@ Add pricing to the active provider profile or supply a catalog entry."
                     // that the answer below is about the notice.
                     let earlier = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT);
                     warn_verifiable_intent_withheld(&config);
-                    zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT).context(t(
+                    let notice = zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT);
+                    let outcome = match (earlier, notice) {
+                        (Ok(()), notice) => notice,
+                        (Err(earlier), Ok(())) => {
+                            warn_log_incomplete(&earlier);
+                            Ok(())
+                        }
+                        // Both are said. When the first drain did not get
+                        // its answer, the second may include what the first
+                        // was there to settle.
+                        (Err(earlier), Err(notice)) => Err(anyhow::Error::msg(format!(
+                            "{notice:#}; and before the notice: {earlier:#}"
+                        ))),
+                    };
+                    outcome.context(t(
                         "cli-config-patch-notice-flush-failed",
                         "Config patch was saved, but its notice could not be flushed",
                     ))?;
-                    if let Err(err) = earlier {
-                        warn_log_incomplete(&err);
-                    }
                 }
 
                 if json {
