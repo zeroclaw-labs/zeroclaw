@@ -477,6 +477,106 @@ async fn device_poll_keeps_the_access_token_when_verification_refuses_staging() 
 }
 
 #[tokio::test]
+async fn pending_device_grant_expires_with_verified_token_even_without_expires_in() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let f = Fixture::new(true, false).await;
+    let handoff = RefreshHandoff::for_test(f.inbound.clone(), "corp");
+    let binding = zeroclaw_runtime::rpc::auth::OidcBinding::of(&f.state.config.read().oidc["corp"]);
+    let expiry = chrono::Utc::now().timestamp() as u64 + 3;
+    Mock::given(method("POST"))
+        .and(path("/introspect"))
+        .and(body_string_contains("token=synthetic-access-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "active": true, "token_type": "Bearer", "iss": f._idp.uri(),
+            "aud": "zeroclaw", "client_id": "desktop", "sub": "new-user",
+            "groups": ["users"], "exp": expiry,
+        })))
+        .with_priority(1)
+        .mount(&f._idp)
+        .await;
+    let mut token = serde_json::from_value(serde_json::json!({
+        "access_token": "synthetic-access-token", "token_type": "Bearer",
+        "refresh_token": "synthetic-refresh-token",
+    }))
+    .unwrap();
+    handoff
+        .stage(
+            &f.state,
+            "corp",
+            &binding,
+            &mut token,
+            ClientAuthentication::DEVICE_GRANT,
+            std::time::Instant::now() + Duration::from_secs(600),
+        )
+        .await;
+    assert_eq!(handoff.pending.len(), 1, "verified grant initially stages");
+
+    let expiry = UNIX_EPOCH + Duration::from_secs(expiry);
+    tokio::time::sleep(expiry.duration_since(SystemTime::now()).unwrap_or_default()).await;
+    // Claim at the store boundary: the HTTP route would already refuse the
+    // expired bearer and would not exercise the pending-grant lifetime.
+    assert!(
+        handoff
+            .pending
+            .claim(
+                &token.access_token,
+                &GrantBinding {
+                    alias: "corp".into(),
+                    principal: zeroclaw_api::principal::PrincipalId::for_oidc(
+                        &binding.issuer,
+                        "new-user"
+                    ),
+                    issuer: binding.issuer,
+                    client_id: binding.client_id,
+                },
+            )
+            .is_none(),
+        "grant expires with the verified token, not the flow"
+    );
+}
+
+#[tokio::test]
+async fn profile_unmapped_after_token_verification_cannot_stage_a_grant() {
+    use crate::oidc_refresh_handoff::STAGING_VERIFIED;
+
+    let f = Fixture::new(true, false).await;
+    f.mount_enrollment().await;
+    let handoff = Arc::new(RefreshHandoff::for_test(f.inbound.clone(), "corp"));
+    let router =
+        crate::oidc_enrollment_routes(&f.inbound, Some(f.audit.clone()), Some(handoff.clone()))
+            .with_state(f.state.clone());
+    device_start(&router).await;
+    let writer = f.state.begin_config_commit().await.unwrap();
+    let verified = Arc::new(tokio::sync::Notify::new());
+    let publish = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), verified.notified())
+            .await
+            .expect("poll verified its access token before waiting for the config writer");
+        let mut next = writer.current_config();
+        // Leave the alias, its issuer/client and encryption unchanged. The
+        // existing group no longer maps to a profile; eligibility alone is
+        // not enough to detect this authorization change.
+        let provider = next.oidc.get_mut("corp").unwrap();
+        let profile = provider.profile_map.remove("users").unwrap();
+        provider.profile_map.insert("other-group".into(), profile);
+        writer
+            .publish(writer.next_revision().unwrap(), next.clone())
+            .unwrap();
+        f.inbound.publish_persisted(&next).unwrap();
+        drop(writer);
+    };
+    tokio::join!(
+        STAGING_VERIFIED.scope(Arc::clone(&verified), device_poll(&router)),
+        publish
+    );
+    assert!(
+        handoff.pending.is_empty(),
+        "the stale authorization must not stage a grant"
+    );
+}
+
+#[tokio::test]
 async fn dashboard_sign_in_does_not_stage_a_grant_for_an_eligible_provider() {
     use crate::dashboard_session::{DashboardAuth, DashboardSessions};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};

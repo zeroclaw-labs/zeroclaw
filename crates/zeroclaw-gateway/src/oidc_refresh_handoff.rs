@@ -38,6 +38,12 @@ use zeroize::Zeroizing;
 
 use crate::{AppState, principal_gate::GatewayInboundAuth};
 
+#[cfg(test)]
+tokio::task_local! {
+    // Witness the gap between completed verification and acquiring the writer.
+    pub(crate) static STAGING_VERIFIED: Arc<tokio::sync::Notify>;
+}
+
 pub(crate) struct RefreshHandoff {
     inbound: Arc<GatewayInboundAuth>,
     pub(crate) pending: PendingGrants,
@@ -114,6 +120,8 @@ impl RefreshHandoff {
         {
             return;
         }
+        #[cfg(test)]
+        let _ = STAGING_VERIFIED.try_with(|verified| verified.notify_one());
         // Serialize admission with configuration publication just as certificate
         // issuance does. Never hold either guard across provider verification.
         let Ok(_commit) = state.begin_config_commit().await else {
@@ -470,6 +478,26 @@ mod tests {
         assert_eq!(
             deadlines.take_at("corp", &bound, "ages-out", None, || deadline),
             None
+        );
+    }
+
+    #[test]
+    fn an_old_poll_cannot_spend_a_reissued_device_codes_deadline() {
+        let deadlines = DeviceDeadlines::default();
+        let now = base();
+        let bound = binding("https://idp.example", "gateway");
+        let first = now + Duration::from_secs(5);
+        let replacement = first + Duration::from_secs(30);
+        deadlines.remember_at("corp", &bound, "device-code", first, || now);
+        deadlines.remember_at("corp", &bound, "device-code", replacement, || first);
+
+        assert_eq!(
+            deadlines.take_at("corp", &bound, "device-code", Some(first), || first),
+            None
+        );
+        assert_eq!(
+            deadlines.take_at("corp", &bound, "device-code", Some(replacement), || first),
+            Some(replacement)
         );
     }
 
