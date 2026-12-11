@@ -534,6 +534,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_title_still_lands_when_a_later_turn_rewrites_the_transcript() {
+        let (_tmp, backend) = backend_with_turn();
+        let pending = request(&backend);
+        let later_turn = [
+            ChatMessage::user(OPENING),
+            ChatMessage::assistant("Start with a dry run."),
+            ChatMessage::user("And the rollback plan?"),
+            ChatMessage::assistant("Keep the old cluster for a week."),
+        ];
+        assert!(
+            backend
+                .replace_conversation_state_if_exists(KEY, &later_turn, false)
+                .unwrap()
+        );
+
+        let outcome = pending
+            .run_with(&answering("Postgres migration"), "test-model", None)
+            .await;
+
+        assert_eq!(outcome, TitleOutcome::Stored("Postgres migration".into()));
+        assert_eq!(
+            listed_title(&backend).as_deref(),
+            Some("Postgres migration")
+        );
+    }
+
+    #[tokio::test]
     async fn a_session_deleted_during_the_request_is_not_recreated() {
         let (_tmp, backend) = backend_with_turn();
         let pending = request(&backend);
