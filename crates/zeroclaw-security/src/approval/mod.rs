@@ -214,6 +214,16 @@ impl ApprovalManager {
         self.propagate_runtime_command_approval
     }
 
+    /// Whether `tool_name` proceeds without a prompt only because the profile
+    /// lists it in `auto_approve`. That lets the tool itself run, but nobody
+    /// approved the command it carries, so callers must not forward it as a
+    /// runtime command approval.
+    pub fn is_auto_approved_by_policy(&self, tool_name: &str) -> bool {
+        self.autonomy_level != AutonomyLevel::Full
+            && self.approval_requirement(tool_name) == ApprovalRequirement::Approved
+            && (self.auto_approve.contains("*") || self.auto_approve.contains(tool_name))
+    }
+
     /// The autonomy level this manager enforces. Prompt rendering reads the
     /// same policy the execution gate consults so the two cannot diverge.
     pub fn autonomy_level(&self) -> AutonomyLevel {
