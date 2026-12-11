@@ -62,13 +62,7 @@ const ICON_PNG: &[u8] = include_bytes!("static/icon.png");
 
 /// The fixed list of served file names: nothing outside this list is ever
 /// looked up, so a crafted path cannot escape the embedded set.
-const STATIC_FILES: [&str; 5] = [
-    "index.html",
-    "app.js",
-    "style.css",
-    "sw.js",
-    "icon.png",
-];
+const STATIC_FILES: [&str; 5] = ["index.html", "app.js", "style.css", "sw.js", "icon.png"];
 
 fn content_type(name: &str) -> &'static str {
     match name {
@@ -107,6 +101,37 @@ pub(crate) fn static_asset(name: &str) -> Option<Response> {
     builder.body(Body::from(body)).ok()
 }
 
+/// Generate the PWA manifest with the configured title. The manifest is
+/// derived from config — `notification_title` is the single source for the
+/// push-notification title and the PWA chrome — so it is templated here
+/// rather than served from the embedded copy or an override dir. Field set
+/// mirrors `static/manifest.webmanifest`.
+pub(crate) fn manifest_response(title: &str) -> Response {
+    let body = ::serde_json::json!({
+        "name": title,
+        "short_name": title,
+        "start_url": ".",
+        "scope": ".",
+        "display": "standalone",
+        "background_color": "#111418",
+        "theme_color": "#111418",
+        "icons": [
+            {
+                "src": "icon.png",
+                "sizes": "256x256",
+                "type": "image/png",
+                "purpose": "any"
+            }
+        ],
+    });
+    Response::builder()
+        .header(
+            axum::http::header::CONTENT_TYPE,
+            "application/manifest+json",
+        )
+        .body(Body::from(body.to_string()))
+        .expect("manifest response builds")
+}
 // ── The channel ──────────────────────────────────────────────────
 
 /// One `[channels.webapp.<alias>]` instance: its own listener, its own
@@ -254,6 +279,7 @@ impl Channel for WebAppChannel {
         spawn_retention_sweep(self.data_dir.clone(), self.alias.clone(), cancel.clone());
         let state = http::AppState {
             alias: self.alias.clone(),
+            title: self.notification_title.clone(),
             store: Arc::new(tokio::sync::Mutex::new(store)),
             tx: Some(tx),
             peer_resolver: self.peer_resolver.clone(),
