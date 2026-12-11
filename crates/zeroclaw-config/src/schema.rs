@@ -23366,19 +23366,386 @@ const SAVE_PRESERVE_KEYS: &[&str] = &["schema_version"];
 /// instead of running every section header directly after the
 /// previous line (`toml::to_string_pretty` doesn't gap between a
 /// trailing scalar and the next section header).
+///
+/// A line that begins inside a multi-line string is part of that string's
+/// value, however much it looks like a header, so it gets no gap, and a line
+/// break inside such a string keeps its `\r\n` if it has one. Every other
+/// line ends in `\n`.
 pub(crate) fn ensure_blank_line_before_sections(toml: &str) -> String {
     let mut out = String::with_capacity(toml.len() + 64);
     let mut prev_line_blank = true; // start of file counts as blank
-    for line in toml.lines() {
-        let is_section_header = line.starts_with('[');
+    let mut open = None;
+    // The lines `str::lines` yields, each with the line break it had.
+    for piece in toml.split_inclusive('\n') {
+        let (line, crlf) = match piece.strip_suffix('\n') {
+            Some(rest) => match rest.strip_suffix('\r') {
+                Some(line) => (line, true),
+                None => (rest, false),
+            },
+            None => (piece, false),
+        };
+        let is_section_header = open.is_none() && line.starts_with('[');
         if is_section_header && !prev_line_blank {
             out.push('\n');
         }
         out.push_str(line);
-        out.push('\n');
+        open = multi_line_string_open_after(line, open);
+        out.push_str(if open.is_some() && crlf { "\r\n" } else { "\n" });
         prev_line_blank = line.trim().is_empty();
     }
     out
+}
+
+/// The kind of a TOML multi-line string by its delimiter: `"""` (basic, with
+/// escapes) or `'''` (literal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultiLineString {
+    Basic,
+    Literal,
+}
+
+/// Which multi-line string is still open at the end of `line`, given the one
+/// open at its start. Outside a string, `#` starts a comment and a quote
+/// starts a string; a single-line string ends on its line. Inside a
+/// multi-line string, a run of three or more of its quotes closes it (TOML
+/// lets up to two more belong to the value), and in a basic one a backslash
+/// escapes the character after it.
+fn multi_line_string_open_after(
+    line: &str,
+    mut open: Option<MultiLineString>,
+) -> Option<MultiLineString> {
+    // Every delimiter is ASCII, and no byte of a multi-byte UTF-8 character
+    // is, so scanning bytes cannot split a character that matters.
+    let bytes = line.as_bytes();
+    let quote_run = |at: usize, quote: u8| bytes[at..].iter().take_while(|b| **b == quote).count();
+    let mut at = 0;
+    while at < bytes.len() {
+        match (open, bytes[at]) {
+            (Some(MultiLineString::Basic), b'\\') => at += 2,
+            (Some(MultiLineString::Basic), b'"') | (Some(MultiLineString::Literal), b'\'') => {
+                let run = quote_run(at, bytes[at]);
+                if run >= 3 {
+                    open = None;
+                }
+                at += run;
+            }
+            (Some(_), _) => at += 1,
+            (None, b'#') => break,
+            (None, quote @ (b'"' | b'\'')) => {
+                if bytes[at..].starts_with(&[quote; 3]) {
+                    open = Some(if quote == b'"' {
+                        MultiLineString::Basic
+                    } else {
+                        MultiLineString::Literal
+                    });
+                    at += 3;
+                } else {
+                    // A single-line string: to its closing quote, past any
+                    // escaped character in a basic one.
+                    at += 1;
+                    while at < bytes.len() && bytes[at] != quote {
+                        at += if quote == b'"' && bytes[at] == b'\\' {
+                            2
+                        } else {
+                            1
+                        };
+                    }
+                    at += 1;
+                }
+            }
+            (None, _) => at += 1,
+        }
+    }
+    open
+}
+
+#[cfg(test)]
+mod blank_line_formatter_tests {
+    use super::ensure_blank_line_before_sections;
+    use proptest::prelude::*;
+
+    /// A multi-line string whose lines read as headers, comments or keys
+    /// outside a string is written back unchanged, while headers outside
+    /// strings still get their gap.
+    #[test]
+    fn ensure_blank_line_before_sections_leaves_multi_line_strings_alone() {
+        for raw in [
+            "[gateway]\nport = 'bad'\nhost = '''one\n[two]\nthree'''\n",
+            "[future]\nnotes = \"\"\"\none\n[two]\n# three\nkey = 1\n[[four]]\n\"\"\"\n",
+            "a = [ '''x\n[y]\n''', 1 ]\nb = { s = \"\"\"\n[z]\n\"\"\" }\n",
+            "q = \"\"\"\\\"\"\"\n[still.inside]\n\"\"\"\"\"\n",
+            "c = \"has ''' and # inside\" # and ''' here\n\n[t]\nk = 1\n",
+        ] {
+            assert_eq!(ensure_blank_line_before_sections(raw), raw, "{raw:?}");
+        }
+        assert_eq!(
+            ensure_blank_line_before_sections("a = '''x\n'''\n[t]\nk = 1\n[u]\n"),
+            "a = '''x\n'''\n\n[t]\nk = 1\n\n[u]\n"
+        );
+        // A line break inside a string is part of its value, so a CRLF one
+        // stays CRLF; the rest of the file is written with LF, as before.
+        assert_eq!(
+            ensure_blank_line_before_sections("a = '''x\r\n[y]\r\n'''\r\n[t]\r\n"),
+            "a = '''x\r\n[y]\r\n'''\n\n[t]\n"
+        );
+    }
+
+    /// Lines a multi-line basic string may hold as written. Most would read
+    /// as TOML structure outside a string; the rest exercise its quoting.
+    const BASIC_LINES: &[&str] = &[
+        "[two]",
+        "[[three]]",
+        "[t0]",
+        "  [indented]",
+        "# not a comment",
+        "key = \"v\"",
+        "",
+        "\"",
+        "\"\"",
+        "'''",
+        "\\\"\"\"",
+        "a\\\\b",
+        "[x] # y",
+        "tail \\",
+    ];
+    /// Lines a multi-line literal string may hold as written.
+    const LITERAL_LINES: &[&str] = &[
+        "[two]",
+        "[[three]]",
+        "[t0]",
+        "  [indented]",
+        "# not a comment",
+        "key = 'v'",
+        "",
+        "'",
+        "''",
+        "\"\"\"",
+        "\\",
+        "[x] # y",
+    ];
+    /// Single-line basic and literal string contents and comments holding
+    /// the other kind of delimiter.
+    const SINGLE_BASIC: &[&str] = &[
+        "'''",
+        "\\\"\\\"\\\"",
+        "# not a comment",
+        "[two]",
+        "it's",
+        "a\\\\b",
+        "\\\"",
+    ];
+    const SINGLE_LITERAL: &[&str] = &["\"\"\"", "# not a comment", "[two]", "\\", "a\"b"];
+    const COMMENTS: &[&str] = &[
+        "# has ''' in it",
+        "# has \"\"\" in it",
+        "# [not] a header",
+        "# '",
+    ];
+
+    #[derive(Debug, Clone)]
+    enum Value {
+        Int(u8),
+        SingleBasic(usize),
+        SingleLiteral(usize),
+        /// A multi-line string: basic or literal, an optional first line on
+        /// the opening line, further lines, whether the closing delimiter
+        /// has a line of its own, and where it sits (0 a plain value, 1 in
+        /// an array, 2 in an inline table).
+        Multi {
+            basic: bool,
+            first: Option<usize>,
+            lines: Vec<usize>,
+            close_own_line: bool,
+            place: u8,
+        },
+    }
+
+    #[derive(Debug, Clone)]
+    struct Entry {
+        key_style: u8,
+        value: Value,
+        comment: Option<usize>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Block {
+        header: u8,
+        gap: u8,
+        entries: Vec<Entry>,
+    }
+
+    fn value() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            1 => any::<u8>().prop_map(Value::Int),
+            1 => (0usize..16).prop_map(Value::SingleBasic),
+            1 => (0usize..16).prop_map(Value::SingleLiteral),
+            4 => (
+                any::<bool>(),
+                proptest::option::of(0usize..16),
+                proptest::collection::vec(0usize..16, 0..5),
+                any::<bool>(),
+                0u8..3,
+            )
+                .prop_map(|(basic, first, lines, close_own_line, place)| Value::Multi {
+                    basic,
+                    first,
+                    lines,
+                    close_own_line,
+                    place,
+                }),
+        ]
+    }
+
+    fn entry() -> impl Strategy<Value = Entry> {
+        (0u8..3, value(), proptest::option::of(0usize..16)).prop_map(
+            |(key_style, value, comment)| Entry {
+                key_style,
+                value,
+                comment,
+            },
+        )
+    }
+
+    fn block() -> impl Strategy<Value = Block> {
+        (0u8..4, 0u8..3, proptest::collection::vec(entry(), 0..4)).prop_map(
+            |(header, gap, entries)| Block {
+                header,
+                gap,
+                entries,
+            },
+        )
+    }
+
+    fn pick<'a>(pool: &[&'a str], index: usize) -> &'a str {
+        pool[index % pool.len()]
+    }
+
+    /// The text of a multi-line string as written.
+    fn multi_line_text(
+        basic: bool,
+        first: Option<usize>,
+        lines: &[usize],
+        close_own_line: bool,
+    ) -> String {
+        let (delimiter, pool) = if basic {
+            ("\"\"\"", BASIC_LINES)
+        } else {
+            ("'''", LITERAL_LINES)
+        };
+        let mut text = delimiter.to_string();
+        if let Some(first) = first {
+            text.push_str(pick(pool, first));
+        }
+        for line in lines {
+            text.push('\n');
+            text.push_str(pick(pool, *line));
+        }
+        // A basic string's backslash would escape a delimiter right after it.
+        if close_own_line || (basic && text.ends_with('\\')) {
+            text.push('\n');
+        }
+        text.push_str(delimiter);
+        text
+    }
+
+    /// Each line of the entries in `blocks`, and whether it begins inside a
+    /// multi-line string. Every table name is unique, so the document is
+    /// valid TOML.
+    fn document_lines(root: &[Entry], blocks: &[Block]) -> Vec<(String, bool)> {
+        fn push_entries(out: &mut Vec<(String, bool)>, entries: &[Entry]) {
+            for (index, entry) in entries.iter().enumerate() {
+                let key = match entry.key_style {
+                    0 => format!("k{index}"),
+                    1 => format!("\"k.{index}\""),
+                    _ => format!("'k {index}'"),
+                };
+                let value = match &entry.value {
+                    Value::Int(n) => n.to_string(),
+                    Value::SingleBasic(i) => format!("\"{}\"", pick(SINGLE_BASIC, *i)),
+                    Value::SingleLiteral(i) => format!("'{}'", pick(SINGLE_LITERAL, *i)),
+                    Value::Multi {
+                        basic,
+                        first,
+                        lines,
+                        close_own_line,
+                        place,
+                    } => {
+                        let text = multi_line_text(*basic, *first, lines, *close_own_line);
+                        match place {
+                            0 => text,
+                            1 => format!("[ {text}, 1 ]"),
+                            _ => format!("{{ s = {text} }}"),
+                        }
+                    }
+                };
+                let comment = entry
+                    .comment
+                    .map(|i| format!(" {}", pick(COMMENTS, i)))
+                    .unwrap_or_default();
+                let text = format!("{key} = {value}{comment}");
+                for (n, line) in text.split('\n').enumerate() {
+                    out.push((line.to_string(), n > 0));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        push_entries(&mut out, root);
+        for (index, block) in blocks.iter().enumerate() {
+            match block.gap {
+                0 => {}
+                1 => out.push((String::new(), false)),
+                _ => out.push((pick(COMMENTS, index).to_string(), false)),
+            }
+            let header = match block.header {
+                0 => format!("[t{index}]"),
+                1 => format!("[\"h'''{index}\"]"),
+                2 => format!("['h\"\"\"{index}']"),
+                _ => "[[arr]]".to_string(),
+            };
+            out.push((header, false));
+            push_entries(&mut out, &block.entries);
+        }
+        out
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// Over generated documents: the formatter adds a blank line before
+        /// each header line outside a string that does not follow one, as it
+        /// always has, adds nothing inside a multi-line string, keeps each
+        /// line break inside one as written, and so leaves every value as it
+        /// was.
+        #[test]
+        fn ensure_blank_line_before_sections_spaces_tables_and_keeps_strings(
+            root in proptest::collection::vec(entry(), 0..3),
+            blocks in proptest::collection::vec(block(), 0..5),
+            crlf in any::<bool>(),
+        ) {
+            let lines = document_lines(&root, &blocks);
+            let ending = if crlf { "\r\n" } else { "\n" };
+            let mut raw = String::new();
+            let mut expected = String::new();
+            let mut prev_blank = true;
+            for (index, (line, inside)) in lines.iter().enumerate() {
+                raw.push_str(line);
+                raw.push_str(ending);
+                if !inside && line.starts_with('[') && !prev_blank {
+                    expected.push('\n');
+                }
+                expected.push_str(line);
+                let next_inside = lines.get(index + 1).is_some_and(|(_, inside)| *inside);
+                expected.push_str(if next_inside { ending } else { "\n" });
+                prev_blank = line.trim().is_empty();
+            }
+            let before: toml::Table = toml::from_str(&raw)
+                .unwrap_or_else(|e| panic!("generated an invalid document {raw:?}: {e}"));
+            let formatted = ensure_blank_line_before_sections(&raw);
+            prop_assert_eq!(&formatted, &expected, "input {:?}", raw);
+            let after: toml::Table = toml::from_str(&formatted).unwrap();
+            prop_assert_eq!(after, before);
+        }
+    }
 }
 
 /// Walk `actual` and drop every key whose value matches the same
