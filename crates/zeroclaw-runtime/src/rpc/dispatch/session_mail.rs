@@ -51,7 +51,7 @@ impl RpcDispatcher {
         alias: &str,
         workspace: &str,
     ) -> anyhow::Result<LiveSessionEffect<'a>> {
-        let denied = || anyhow::anyhow!("Session message permission denied");
+        let denied = || anyhow::Error::msg("Session message permission denied");
         let binding = message.binding.as_ref().ok_or_else(denied)?;
         let owner = self.owner_principal_id();
         let auth = self.auth.as_ref().ok_or_else(denied)?;
@@ -72,9 +72,9 @@ impl RpcDispatcher {
         let config = self.ctx.config.read();
         let authority = self
             .session_effect_lease(Method::SessionSteer, owner.as_deref())
-            .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+            .map_err(|e| anyhow::Error::msg(e.message))?;
         let grants = current_authority_under(&authority, auth, Method::SessionSteer)
-            .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+            .map_err(|e| anyhow::Error::msg(e.message))?;
         self.authorize_live_session_binding(
             Method::SessionSteer,
             Some(&grants),
@@ -82,7 +82,7 @@ impl RpcDispatcher {
             alias,
             workspace,
         )
-        .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+        .map_err(|e| anyhow::Error::msg(e.message))?;
         // This tool remains withheld from non-admin registries, as before.
         // Explicitly recheck that posture after any wait or policy publication.
         if !grants.admin

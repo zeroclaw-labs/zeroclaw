@@ -55242,7 +55242,10 @@ mod tests {
     }
 
     #[cfg(feature = "session-messages")]
-    struct MailBeforeProvider(Box<dyn Fn(&[ChatMessage]) + Send + Sync>);
+    type MailHook = Box<dyn Fn(&[ChatMessage]) + Send + Sync>;
+
+    #[cfg(feature = "session-messages")]
+    struct MailBeforeProvider(MailHook);
 
     #[cfg(feature = "session-messages")]
     #[async_trait]
