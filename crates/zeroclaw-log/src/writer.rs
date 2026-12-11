@@ -797,24 +797,25 @@ pub fn flush_within(limit: Duration) -> Result<()> {
     barrier_within(limit, true)
 }
 
-/// The error [`drain_within`] and [`flush_within`] return when the limit
-/// passed before the writer answered. Whatever the writer had to report is
-/// then still unreported, and a later call is the one that hears it. A
-/// caller that needs to tell this from the writer's own answer can
-/// `downcast_ref` to it.
+/// The error [`drain_within`] and [`flush_within`] return when they cannot
+/// say whether the events queued before the call were written: the limit
+/// passed before the writer answered. A write the writer had failed and not
+/// yet reported stays unreported, for a later call to hear. A caller that
+/// needs to tell this from an answer about those events can `downcast_ref`
+/// to it.
 #[derive(Debug)]
-pub struct NotAnswered(String);
+pub struct Unconfirmed(pub String);
 
-impl std::fmt::Display for NotAnswered {
+impl std::fmt::Display for Unconfirmed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for NotAnswered {}
+impl std::error::Error for Unconfirmed {}
 
-fn not_answered(what: String) -> anyhow::Error {
-    anyhow::Error::new(NotAnswered(what))
+fn unconfirmed(what: String) -> anyhow::Error {
+    anyhow::Error::new(Unconfirmed(what))
 }
 
 fn barrier_within(limit: Duration, sync: bool) -> Result<()> {
@@ -823,7 +824,7 @@ fn barrier_within(limit: Duration, sync: bool) -> Result<()> {
     // the events recorded meanwhile. Asking now would find no writer, or put
     // the request ahead of those events.
     let Some(_no_reload) = REINIT_LOCK.try_lock_until(deadline) else {
-        return Err(not_answered(format!(
+        return Err(unconfirmed(format!(
             "a reload of the log writer had not finished after {limit:?}"
         )));
     };
@@ -846,7 +847,7 @@ fn barrier_within(limit: Duration, sync: bool) -> Result<()> {
                 thread::sleep(Duration::from_millis(1));
             }
             Err(TrySendError::Full(_)) => {
-                return Err(not_answered(format!(
+                return Err(unconfirmed(format!(
                     "log writer queue was still full after {limit:?}"
                 )));
             }
@@ -857,7 +858,7 @@ fn barrier_within(limit: Duration, sync: bool) -> Result<()> {
     }
     match ack_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(not_answered(format!(
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(unconfirmed(format!(
             "log writer had not written its queue after {limit:?}"
         ))),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1786,7 +1787,7 @@ mod tests {
         let limit = Duration::from_millis(150);
         let started = Instant::now();
         let err = flush_within(limit).unwrap_err();
-        assert!(err.downcast_ref::<NotAnswered>().is_some(), "{err:#}");
+        assert!(err.downcast_ref::<Unconfirmed>().is_some(), "{err:#}");
         assert!(started.elapsed() >= limit, "gave up before the limit");
         assert_eq!(
             err.to_string(),
@@ -1812,7 +1813,7 @@ mod tests {
         let limit = Duration::from_millis(150);
         let started = Instant::now();
         let err = flush_within(limit).unwrap_err();
-        assert!(err.downcast_ref::<NotAnswered>().is_some(), "{err:#}");
+        assert!(err.downcast_ref::<Unconfirmed>().is_some(), "{err:#}");
         assert!(started.elapsed() >= limit, "gave up before the limit");
         assert_eq!(
             err.to_string(),
@@ -2132,7 +2133,7 @@ mod tests {
         let limit = Duration::from_millis(150);
         let started = Instant::now();
         let err = flush_within(limit).unwrap_err();
-        assert!(err.downcast_ref::<NotAnswered>().is_some(), "{err:#}");
+        assert!(err.downcast_ref::<Unconfirmed>().is_some(), "{err:#}");
         assert!(started.elapsed() >= limit, "gave up before the limit");
         assert_eq!(
             err.to_string(),
