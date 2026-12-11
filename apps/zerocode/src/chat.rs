@@ -1371,7 +1371,11 @@ impl Chat {
         };
         let old_sid = entry.session_id.clone();
         let agent_alias = entry.agent_alias.clone();
-        let mut fresh = Self::new(self.rpc.clone(), self.pane_kind);
+        let mut fresh = Self::new_with_max_tracked_sessions(
+            self.rpc.clone(),
+            self.pane_kind,
+            self.max_tracked_sessions_per_pane,
+        );
         fresh.launch_dir = self.launch_dir;
         match fresh.start_session(&agent_alias, None).await {
             SessionStartOutcome::Started => {
