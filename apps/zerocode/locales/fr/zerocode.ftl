@@ -445,6 +445,9 @@ zc-chat-elicitation-outcome-note = { $outcome } (Question : { $question })
 zc-chat-session-restarted = Nouvelle session démarrée.
 zc-chat-session-cap = Limite de sessions de ce panneau atteinte ({ $max }). Fermez d'abord une session depuis la barre latérale.
 zc-chat-resume-dropped = { $count } session(s) précédente(s) n'ont pas pu être rattachées et ont été conservées pour une nouvelle tentative.
+zc-app-restore-sessions-dropped = { $count } session(s) enregistrée(s) n'existe(nt) plus et n'ont pas été rouvertes.
+zc-app-restore-sessions-save-failed = Impossible d'enregistrer la liste des sessions ouvertes : { $error }
+zc-app-restore-sessions-other-window = { $count } session(s) enregistrée(s) sont ouvertes dans une autre fenêtre zerocode et n'ont pas été rouvertes ici.
 zc-chat-reconnect-interrupted = La connexion a été rétablie et les messages en file ont été conservés. Attente de l'arrêt du tour précédent avant de recharger la conversation persistante.
 zc-chat-resyncing = Des mises à jour en direct ont été manquées. Rechargement de cette session avant l’envoi des messages en file…
 zc-chat-resynced = Des mises à jour en direct ont été manquées ; la conversation persistante a donc été rechargée. Toute approbation ou question en cours a été annulée.
@@ -630,7 +633,6 @@ zc-config-footer-action-back-to-files = retour aux fichiers
 zc-config-footer-action-back-to-skills = retour aux compétences
 zc-config-footer-action-help = aide
 zc-config-footer-action-new-line = nouvelle ligne
-zc-config-field-edit-hint = { $keys } → appuyez pour modifier
 zc-doctor-log-path = log : { $path }
 
 zc-oidc-enroll-visit = Pour vous connecter, ouvrez { $uri } et saisissez le code { $code }
@@ -739,4 +741,19 @@ zc-zerocode-tracker-panel-title = Suivi des tâches ([todotracker])
 zc-zerocode-footer-context = ZeroCode { $level }/{ $page }
 zc-zerocode-context-sections = Sections
 zc-zerocode-context-detail = Détail
+
+# Config field details use schema-owned descriptions and values.
+zc-config-footer-action-field-details = détails du champ
+zc-config-field-path = Chemin : { $path }
+zc-config-field-current-value = Valeur actuelle :
+zc-config-field-unset = <non défini>
+zc-config-field-secret-set = Défini (masqué)
+zc-config-field-value-unavailable = Indisponible
+zc-config-field-environment-override = Une variable d'environnement remplace la valeur configurée.
+zc-config-field-precheck-timeout-secs-label = Délai de la vérification préalable (secondes)
+zc-config-field-max-cost-per-day-cents-label = Coût maximal par jour (centimes)
+
+zc-chat-restore-environment-refused = Cette session enregistrée ne peut pas être rattachée depuis l’environnement de ce terminal. Le démon conserve l’ancienne conversation. Démarrer une nouvelle conversation remplacera cet onglet par une conversation vide.
+zc-chat-restore-start-new = Appuyez sur { $key } pour démarrer une nouvelle conversation.
+zc-chat-restore-new-conversation = Démarrer une nouvelle conversation
 zc-chat-tool-question = question

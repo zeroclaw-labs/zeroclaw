@@ -12,7 +12,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use tokio::sync::mpsc;
 
@@ -747,6 +747,48 @@ pub struct CrossReconnectState {
 }
 
 pub type SharedReconnectState = Arc<Mutex<CrossReconnectState>>;
+
+/// Whether this launch reopens the saved sidebar list and keeps it current.
+/// `save` is the `[sidebar] restore_sessions` setting; `restore` is that and
+/// not `--fresh`. A `--fresh` launch still saves, so the next ordinary launch
+/// reopens what this one had open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenSessionsLaunch {
+    pub save: bool,
+    pub restore: bool,
+}
+
+impl OpenSessionsLaunch {
+    pub fn new(setting: bool, fresh: bool) -> Self {
+        Self {
+            save: setting,
+            restore: setting && !fresh,
+        }
+    }
+}
+
+fn restore_status(outcome: &crate::open_sessions::Restore) -> Option<String> {
+    let mut notices = Vec::new();
+    if outcome.elsewhere > 0 {
+        notices.push(crate::i18n::t_args(
+            "zc-app-restore-sessions-other-window",
+            &[("count", &outcome.elsewhere.to_string())],
+        ));
+    }
+    if outcome.dropped > 0 {
+        notices.push(crate::i18n::t_args(
+            "zc-app-restore-sessions-dropped",
+            &[("count", &outcome.dropped.to_string())],
+        ));
+    }
+    if let Some(error) = &outcome.publish_error {
+        notices.push(crate::i18n::t_args(
+            "zc-app-restore-sessions-save-failed",
+            &[("error", &format!("{error:#}"))],
+        ));
+    }
+    (!notices.is_empty()).then(|| notices.join("\n"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuickstartChatDrain {
@@ -1698,6 +1740,7 @@ pub async fn run(
     target: &crate::ConnectTarget,
     mut owned_daemon_pid: Option<u32>,
     initial_leg: crate::ActiveLeg,
+    open_sessions: OpenSessionsLaunch,
 ) -> Result<()> {
     let mut mode = Mode::Dashboard;
     theme::set_agent_overrides(resolve_agent_overrides(config_dir));
@@ -1781,6 +1824,35 @@ pub async fn run(
     // daemon turn, so an elicitation may arrive while the panes are still
     // reattaching and must already have one app-level receiver waiting.
     let mut inbound_router = InboundRequestRouter::new(rpc.clone())?;
+
+    // The sidebar list saved by the last launch against this daemon. Pruned
+    // against the daemon first, then fed to the same resume path a reconnect
+    // rebuild uses.
+    let mut open_sessions_store = None;
+    if open_sessions.save {
+        match crate::open_sessions::Store::for_launch(config_dir, connect_label, rpc.transport()) {
+            Ok(store) => open_sessions_store = store,
+            Err(error) => {
+                reload_status = Some(crate::i18n::t_args(
+                    "zc-app-restore-sessions-save-failed",
+                    &[("error", &format!("{error:#}"))],
+                ));
+            }
+        }
+    }
+    let mut restored = None;
+    if let Some(store) = open_sessions_store.as_mut() {
+        let outcome = store.start(&rpc, open_sessions.restore).await;
+        reload_status = restore_status(&outcome);
+        restored = outcome.snapshot;
+    }
+    let (resume_chat, resume_acp) = restored
+        .as_ref()
+        .map(|snapshot| snapshot.resume_entries(chat::MAX_TRACKED_SESSIONS_PER_PANE))
+        .unwrap_or_default();
+    if let Some(snapshot) = &restored {
+        sidebar.restore_order(snapshot.sidebar_order());
+    }
     let (
         mut dashboard_pane,
         mut config_app,
@@ -1790,7 +1862,28 @@ pub async fn run(
         mut logs_pane,
         mut quickstart,
         mut sop_pane,
-    ) = build_panes!(Vec::new(), Vec::new())?;
+    ) = build_panes!(resume_chat, resume_acp)?;
+    // Open on the pane the user left, unless a Quickstart handoff already
+    // picked Chat.
+    if mode == Mode::Dashboard {
+        match restored
+            .as_ref()
+            .and_then(crate::open_sessions::Snapshot::start_pane)
+        {
+            Some(chat::PaneKind::Acp) => mode = Mode::Acp,
+            Some(chat::PaneKind::Chat) => mode = Mode::Chat,
+            None => {}
+        }
+    }
+    // The last chat-like pane on screen, saved so the next launch opens there
+    // even if the user quits from another pane.
+    let mut last_session_pane = match mode {
+        Mode::Acp => Some(chat::PaneKind::Acp),
+        Mode::Chat => Some(chat::PaneKind::Chat),
+        _ => restored
+            .as_ref()
+            .and_then(crate::open_sessions::Snapshot::start_pane),
+    };
 
     // Route one sidebar event: switch to the owning pane's mode and call
     // into it. A macro (like `build_panes!`) because the routing needs the
@@ -2016,10 +2109,45 @@ pub async fn run(
             theme::set_active(t);
         }
 
-        // Sidebar rows: Code group first, then Chat, matching the mode bar
-        // order. Derived fresh each frame — the panes own the state.
-        let mut sidebar_rows = acp_pane.session_summaries();
-        sidebar_rows.extend(chat_pane.session_summaries());
+        for (old, new) in acp_pane.take_session_replacements() {
+            sidebar.replace_session_id(chat::PaneKind::Acp, &old, new);
+        }
+        for (old, new) in chat_pane.take_session_replacements() {
+            sidebar.replace_session_id(chat::PaneKind::Chat, &old, new);
+        }
+        // The panes own membership; the sidebar owns display order, including
+        // Code/Chat interleaving from dragging or a restored snapshot.
+        let sidebar_rows = session_summaries_in_sidebar_order(
+            &sidebar,
+            acp_pane.session_summaries(),
+            chat_pane.session_summaries(),
+        );
+        match mode {
+            Mode::Acp => last_session_pane = Some(chat::PaneKind::Acp),
+            Mode::Chat => last_session_pane = Some(chat::PaneKind::Chat),
+            _ => {}
+        }
+        // Save only while connected: a dropped socket is not the user closing
+        // sessions, and the rebuild that follows carries the same list.
+        if let Some(store) = open_sessions_store.as_mut()
+            && !matches!(conn_state, ConnectionState::Disconnected { .. })
+        {
+            let snapshot =
+                crate::open_sessions::Snapshot::from_rows(&sidebar_rows, last_session_pane);
+            if let Err(error) = store.save_if_changed(&snapshot) {
+                let message = crate::i18n::t_args(
+                    "zc-app-restore-sessions-save-failed",
+                    &[("error", &format!("{error:#}"))],
+                );
+                match reload_status.as_mut() {
+                    Some(status) => {
+                        status.push('\n');
+                        status.push_str(&message);
+                    }
+                    None => reload_status = Some(message),
+                }
+            }
+        }
         let plan_visible = match mode {
             Mode::Acp => acp_pane.plan_visible(),
             Mode::Chat => chat_pane.plan_visible(),
@@ -2135,7 +2263,6 @@ pub async fn run(
 
             // Help modal overlay (drawn last so it sits on top).
             if let Some(state) = help_overlay.as_mut() {
-                let mut node = HelpNode::entries(global_help_entries());
                 let pane_node = match mode {
                     Mode::Dashboard => dashboard_pane.help_context(),
                     Mode::Config => config_app.help_context(),
@@ -2146,7 +2273,7 @@ pub async fn run(
                     Mode::Quickstart => quickstart.help_context(),
                     Mode::Sop => sop_pane.help_context(),
                 };
-                node.children.push(pane_node);
+                let node = help_node_for_pane(mode, pane_node);
                 draw_help_modal(frame, frame.area(), &node, state);
             }
 
@@ -3442,6 +3569,15 @@ fn format_bytes(bytes: u64) -> String {
 
 // ── Help modal ───────────────────────────────────────────────────
 
+fn help_node_for_pane(mode: Mode, mut pane: HelpNode) -> HelpNode {
+    let mut node = HelpNode::entries(global_help_entries());
+    if mode == Mode::Config {
+        node.description = pane.description.take();
+    }
+    node.children.push(pane);
+    node
+}
+
 /// Flatten a `HelpNode` tree into renderable lines, depth-first.
 /// Returns `(key_string, action)` pairs; both empty = spacer; action empty +
 /// key non-empty = section header; key == "\x01" = dim rule separator.
@@ -3453,7 +3589,7 @@ fn flatten_help_node(node: &HelpNode, out: &mut Vec<(String, String)>, inner_wid
 
     // Description prose → soft-wrapped plain lines, no key column.
     if let Some(desc) = &node.description {
-        let wrap_at = inner_width.saturating_sub(2).max(20);
+        let wrap_at = inner_width.saturating_sub(2).max(1);
         for line in soft_wrap(desc, wrap_at) {
             out.push(("".into(), line));
         }
@@ -3473,28 +3609,13 @@ fn flatten_help_node(node: &HelpNode, out: &mut Vec<(String, String)>, inner_wid
     }
 }
 
-/// Naive soft-wrap: split `text` into lines no longer than `width`.
-/// Breaks on word boundaries where possible.
+/// Wrap prose using the same terminal-cell and long-token rules as text input.
 fn soft_wrap(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
-        let mut current = String::new();
-        for word in paragraph.split_whitespace() {
-            if current.is_empty() {
-                current.push_str(word);
-            } else if current.len() + 1 + word.len() <= width {
-                current.push(' ');
-                current.push_str(word);
-            } else {
-                lines.push(current.clone());
-                current = word.to_string();
-            }
-        }
-        if !current.is_empty() {
-            lines.push(current);
-        }
-    }
-    lines
+    let width = width.min(u16::MAX as usize) as u16;
+    crate::input_bar::wrap_visual_lines(text, width)
+        .into_iter()
+        .map(|line| text[line.start..line.end].to_string())
+        .collect()
 }
 
 fn filter_help_node(node: &HelpNode, query: &str) -> Option<HelpNode> {
@@ -3503,17 +3624,21 @@ fn filter_help_node(node: &HelpNode, query: &str) -> Option<HelpNode> {
         return Some(node.clone());
     }
 
-    let node_matches = node
+    if node
         .title
         .as_deref()
         .is_some_and(|title| title.to_lowercase().contains(&needle))
-        || node
-            .description
-            .as_deref()
-            .is_some_and(|description| description.to_lowercase().contains(&needle));
-    if node_matches {
+    {
         return Some(node.clone());
     }
+    // A matching description keeps only the prose; sibling entries and
+    // children are still filtered, so the root's field details don't pull
+    // every global shortcut into the results.
+    let description = node
+        .description
+        .as_ref()
+        .filter(|description| description.to_lowercase().contains(&needle))
+        .cloned();
 
     let entries: Vec<HelpEntry> = node
         .entries
@@ -3530,13 +3655,13 @@ fn filter_help_node(node: &HelpNode, query: &str) -> Option<HelpNode> {
         .filter_map(|child| filter_help_node(child, &needle))
         .collect();
 
-    if entries.is_empty() && children.is_empty() {
+    if description.is_none() && entries.is_empty() && children.is_empty() {
         return None;
     }
 
     Some(HelpNode {
         title: node.title.clone(),
-        description: None,
+        description,
         entries,
         children,
     })
@@ -3562,7 +3687,7 @@ fn draw_help_modal(
 ) {
     // We need inner_width to soft-wrap descriptions. Use a generous default
     // first pass, then clamp to terminal width.
-    let max_inner_w = (area.width as usize).saturating_sub(6).max(30);
+    let max_inner_w = (area.width as usize).saturating_sub(6).max(1);
 
     let mut all_flat: Vec<(String, String)> = Vec::new();
     flatten_help_node(node, &mut all_flat, max_inner_w);
@@ -3871,8 +3996,19 @@ fn chords_for<ActionType: PartialEq>(
 
 fn draw_reload_status_toast(frame: &mut ratatui::Frame, area: Rect, msg: &str) {
     let text = format!(" {msg} ");
-    let box_w = (text.chars().count() as u16 + 2).min(area.width);
-    let box_h = 3u16.min(area.height);
+    let text_width = text
+        .lines()
+        .map(unicode_width::UnicodeWidthStr::width)
+        .max()
+        .unwrap_or(0);
+    let box_w = text_width.saturating_add(2).min(usize::from(area.width)) as u16;
+    let paragraph = Paragraph::new(text.as_str())
+        .style(theme::fill_style())
+        .wrap(Wrap { trim: false });
+    let box_h = paragraph
+        .line_count(box_w.saturating_sub(2))
+        .saturating_add(2)
+        .min(usize::from(area.height)) as u16;
     let x = area.x + area.width.saturating_sub(box_w) / 2;
     let y = area.y + area.height.saturating_sub(box_h).saturating_sub(1);
     let rect = Rect::new(x, y, box_w, box_h);
@@ -3884,10 +4020,7 @@ fn draw_reload_status_toast(frame: &mut ratatui::Frame, area: Rect, msg: &str) {
         .style(theme::fill_style());
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    frame.render_widget(
-        Paragraph::new(Span::styled(text, theme::body_style())).style(theme::fill_style()),
-        inner,
-    );
+    frame.render_widget(paragraph, inner);
 }
 
 #[cfg(test)]
@@ -6030,6 +6163,16 @@ pub(crate) mod tests {
         let chat = vec![summary(chat::PaneKind::Chat, "chat-1")];
         let mut rows = acp.clone();
         rows.extend(chat.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::open_sessions::Store::for_launch(
+            dir.path(),
+            "local:/run/order-test.sock",
+            crate::client::Transport::Local,
+        )
+        .unwrap()
+        .unwrap();
+        let before_drag = crate::open_sessions::Snapshot::from_rows(&rows, None);
+        assert!(store.save_if_changed(&before_drag).unwrap());
         let mut sidebar = crate::agent_sidebar::AgentSidebar::new();
         let area = Rect::new(0, 0, 30, 10);
         let ctx = crate::agent_sidebar::SidebarCtx {
@@ -6055,6 +6198,12 @@ pub(crate) mod tests {
             .unwrap();
 
         let sessions = session_summaries_in_sidebar_order(&sidebar, acp, chat);
+        let after_drag = crate::open_sessions::Snapshot::from_rows(&sessions, None);
+        assert!(
+            store.save_if_changed(&after_drag).unwrap(),
+            "dragging across panes must change the persisted snapshot"
+        );
+        assert_eq!(store.load().unwrap(), after_drag);
         let target = |action| {
             session_shortcut_event(session_shortcut_ordinal(Some(action)).unwrap(), &sessions)
         };
@@ -6328,6 +6477,76 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn restore_status_keeps_all_launch_notices() {
+        assert!(restore_status(&crate::open_sessions::Restore::default()).is_none());
+        let outcome = crate::open_sessions::Restore {
+            elsewhere: 2,
+            dropped: 3,
+            publish_error: Some(anyhow::Error::msg("disk full")),
+            ..Default::default()
+        };
+        let status = restore_status(&outcome).unwrap();
+        assert_eq!(
+            status.lines().collect::<Vec<_>>(),
+            vec![
+                crate::i18n::t_args("zc-app-restore-sessions-other-window", &[("count", "2")]),
+                crate::i18n::t_args("zc-app-restore-sessions-dropped", &[("count", "3")]),
+                crate::i18n::t_args(
+                    "zc-app-restore-sessions-save-failed",
+                    &[("error", "disk full")],
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn reload_status_toast_wraps_multiple_notices() {
+        let message = "Saved sessions are open in another window.\nDeleted sessions were skipped.\nCould not save the session list.";
+        for width in [24, 60] {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 20)).unwrap();
+            term.draw(|frame| draw_reload_status_toast(frame, frame.area(), message))
+                .unwrap();
+            let buffer = term.backend().buffer();
+            let rendered: String = (0..20)
+                .flat_map(|y| (0..width).map(move |x| buffer[(x, y)].symbol()))
+                .flat_map(str::chars)
+                .filter(char::is_ascii_alphanumeric)
+                .collect();
+            let expected: String = message
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .collect();
+            assert_eq!(rendered, expected, "width {width}");
+        }
+    }
+
+    #[test]
+    fn fresh_skips_restore_but_keeps_saving() {
+        assert_eq!(
+            OpenSessionsLaunch::new(true, false),
+            OpenSessionsLaunch {
+                save: true,
+                restore: true
+            }
+        );
+        assert_eq!(
+            OpenSessionsLaunch::new(true, true),
+            OpenSessionsLaunch {
+                save: true,
+                restore: false
+            }
+        );
+        assert_eq!(
+            OpenSessionsLaunch::new(false, false),
+            OpenSessionsLaunch {
+                save: false,
+                restore: false
+            }
+        );
+    }
+
+    #[test]
     fn input_wait_returns_early_for_pending_transport_events() {
         // Pending transport work ends the wait after one slice, not the tick.
         let polls = std::cell::RefCell::new(Vec::new());
@@ -6460,6 +6679,89 @@ pub(crate) mod tests {
         })
         .await
         .expect("aborted connection task should drop its state");
+    }
+
+    #[test]
+    fn help_search_matching_field_details_drops_unrelated_shortcuts() {
+        let pane = HelpNode {
+            description: Some("Path: agents.demo.precheck.timeout_secs".into()),
+            ..Default::default()
+        };
+        let node = help_node_for_pane(Mode::Config, pane);
+        assert!(!node.entries.is_empty(), "root carries global shortcuts");
+        let filtered = filter_help_node(&node, "precheck").expect("details should match");
+        assert!(
+            filtered
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("precheck.timeout_secs"))
+        );
+        assert!(filtered.entries.is_empty());
+        assert!(filtered.children.is_empty());
+    }
+
+    #[test]
+    fn help_details_wrap_complete_long_tokens_and_unicode_and_scroll_to_the_end() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let token = format!("/{}", "界🔧config_path_".repeat(35));
+        for (width, height) in [(60, 24), (120, 40)] {
+            let description = format!(
+                "Path: {token}\n{}\nEND-OF-FIELD",
+                "full description\n".repeat(45)
+            );
+            let node = HelpNode {
+                description: Some(description),
+                ..Default::default()
+            };
+            let node = help_node_for_pane(Mode::Config, node);
+            let mut flat = Vec::new();
+            flatten_help_node(&node, &mut flat, width as usize - 6);
+            assert!(
+                flat.iter().all(
+                    |(_, text)| crate::display_width::display_width(text) <= width as usize - 8
+                )
+            );
+            let joined: String = flat.iter().map(|(_, text)| text.as_str()).collect();
+            assert!(
+                joined.contains(&token),
+                "wrapped tokens must retain every grapheme"
+            );
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut state = HelpOverlayState::default();
+            terminal
+                .draw(|frame| draw_help_modal(frame, frame.area(), &node, &mut state))
+                .unwrap();
+            let first: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(!first.contains("END-OF-FIELD"));
+            assert!(
+                first.contains("Path:"),
+                "field details should appear before global bindings"
+            );
+            state.scroll = flat
+                .iter()
+                .position(|(_, text)| text.contains("END-OF-FIELD"))
+                .unwrap();
+            terminal
+                .draw(|frame| draw_help_modal(frame, frame.area(), &node, &mut state))
+                .unwrap();
+            let last: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(
+                last.contains("END-OF-FIELD"),
+                "the full description must be reachable by scrolling"
+            );
+        }
     }
 
     #[test]

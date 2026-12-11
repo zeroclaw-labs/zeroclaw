@@ -529,6 +529,9 @@ zc-chat-load-session-not-found = No saved session matches "{ $query }".
 zc-chat-load-session-list-error = Failed to list saved sessions: { $error }
 zc-chat-load-session-already-active = That session is already open in this pane.
 zc-chat-resume-dropped = { $count } prior session(s) could not be re-attached and were retained for retry.
+zc-app-restore-sessions-dropped = { $count } saved session(s) no longer exist and were not reopened.
+zc-app-restore-sessions-save-failed = Could not save the open-session list: { $error }
+zc-app-restore-sessions-other-window = { $count } saved session(s) are open in another zerocode window and were not reopened here.
 zc-chat-reconnect-interrupted = The connection was rebuilt and queued messages were preserved. Waiting for the prior turn to stop before reloading the durable transcript.
 zc-chat-resyncing = Some live updates were missed. Reloading this session before sending queued messages…
 zc-chat-resynced = Live updates were missed, so the durable transcript was reloaded. Any in-progress approval or question was cancelled.
@@ -808,10 +811,6 @@ zc-config-footer-action-back-to-skills = back to skills
 zc-config-footer-action-help = help
 zc-config-footer-action-new-line = new line
 
-## Inline hint shown on the selected config field row. The { $keys } placeholder
-## is resolved from the current keybinding for ConfigTabAction::Enter.
-zc-config-field-edit-hint = { $keys } → press to edit
-
 zc-doctor-log-path = log: { $path }
 
 zc-oidc-enroll-visit = To sign in, visit { $uri } and enter code { $code }
@@ -954,6 +953,17 @@ zc-zerocode-footer-context = ZeroCode { $level }/{ $page }
 zc-zerocode-context-sections = Sections
 zc-zerocode-context-detail = Detail
 
+# Config field details use schema-owned descriptions and values.
+zc-config-footer-action-field-details = field details
+zc-config-field-path = Path: { $path }
+zc-config-field-current-value = Current value:
+zc-config-field-unset = <unset>
+zc-config-field-secret-set = Set (hidden)
+zc-config-field-value-unavailable = Unavailable
+zc-config-field-environment-override = Environment override is active.
+zc-config-field-precheck-timeout-secs-label = Precheck timeout (seconds)
+zc-config-field-max-cost-per-day-cents-label = Maximum cost per day (cents)
+
 # Config setup guidance. Requirements arrive from the daemon's typed schema.
 zc-config-setup-model-providers = A model profile stores connection and model settings. Authentication may use an API key, an external login, or a local server.
 zc-config-setup-tts-providers = Text-to-speech is optional. Add an alias to use spoken output. Cloud backends require credentials; local backends need their executable or server.
@@ -965,6 +975,9 @@ zc-config-setup-required = required
 zc-config-setup-required-missing = missing
 zc-config-setup-no-filter-matches = No matches. Clear filter.
 
+zc-chat-restore-environment-refused = This saved session cannot be reattached from this terminal environment. The daemon still keeps the old conversation. Starting a new conversation will replace this tab with an empty conversation.
+zc-chat-restore-start-new = Press { $key } to start a new conversation.
+zc-chat-restore-new-conversation = Start a new conversation
 zc-chat-tool-question = question
 
 # URL-scoped remote OIDC login
