@@ -26,6 +26,7 @@ pub const MAX_ITERATION_SUMMARY_PROMPT_SUFFIX: &str = ". Please provide your bes
 const MAX_ITERATION_SUMMARY_PROMPT_OPENINGS: &[&str] = &[
     "Agent exceeded maximum tool iterations (",
     "Agent exhausted the execution-tree iteration budget",
+    "Repeated tool calls were stopped by the loop detector",
 ];
 
 /// Whether `content` is the synthetic summary prompt the max-iteration exit
