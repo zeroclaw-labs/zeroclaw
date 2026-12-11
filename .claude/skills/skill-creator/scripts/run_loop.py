@@ -97,6 +97,8 @@ def run_loop(
             trigger_threshold=trigger_threshold,
             model=model,
         )
+        if all_results["summary"]["errored"]:
+            raise RuntimeError("trigger evaluation encountered execution errors; cannot rank this iteration")
         eval_elapsed = time.time() - t0
 
         # Split results back into train/test by matching queries

@@ -5,7 +5,7 @@ use parking_lot::RwLock;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
-use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
+use zeroclaw_api::channel::{AskOutcome, Channel, ChannelMessage, SendMessage};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::policy::ToolOperation;
@@ -44,6 +44,47 @@ fn format_question(question: &str, choices: Option<&[String]>) -> String {
     }
 
     lines.join("\n")
+}
+
+/// Ask through [`Channel::request_answer`] and report the outcome as a tool
+/// result. `ask_user` and `escalate_to_human` share this mapping; each passes
+/// its own text for a dismissal.
+pub(crate) async fn answer_through_request(
+    channel: &dyn Channel,
+    channel_name: &str,
+    question: &str,
+    choices: &[String],
+    timeout_secs: u64,
+    dismissed: String,
+) -> ToolResult {
+    let timeout = std::time::Duration::from_secs(timeout_secs);
+    let answer = match channel.request_answer(question, choices, timeout).await {
+        Ok(AskOutcome::Answered(text)) => text,
+        Ok(AskOutcome::Dismissed) => dismissed,
+        Err(e) if e.is::<tokio::time::error::Elapsed>() => {
+            return ToolResult {
+                success: false,
+                output: "TIMEOUT".to_string().into(),
+                error: Some(format!(
+                    "No response received within {timeout_secs} seconds"
+                )),
+            };
+        }
+        Err(e) => {
+            return ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(format!(
+                    "Failed to ask question on channel '{channel_name}': {e}"
+                )),
+            };
+        }
+    };
+    ToolResult {
+        success: true,
+        output: answer.into(),
+        error: None,
+    }
 }
 
 #[async_trait]
@@ -178,6 +219,18 @@ impl Tool for AskUserTool {
             }
         };
 
+        if channel.supports_request_answer() {
+            return Ok(answer_through_request(
+                channel.as_ref(),
+                &channel_name,
+                &question,
+                choices.as_deref().unwrap_or_default(),
+                timeout_secs,
+                crate::i18n::get_required_tool_string("tool-ask-user-result-dismissed"),
+            )
+            .await);
+        }
+
         let timeout = std::time::Duration::from_secs(timeout_secs);
 
         // Prefer the channel's native structured-choice flow when choices are
@@ -188,9 +241,16 @@ impl Tool for AskUserTool {
         //   - default impl / no native UI → "caller should fall back to send+listen"
         //   - ACP/RPC after Decline|Cancel → also `Ok(None)`
         // Only free-form-capable channels may take the send+listen fallback.
-        // Structured-only channels (ACP, RPC Code tab, WS approval) must fail
-        // fast: their `listen` never delivers a reply, so fallthrough either
-        // hangs until timeout or returns a misleading "channel closed" error.
+        // Structured-only channels (ACP, RPC Code tab) must return at once:
+        // their `listen` never delivers a reply, so fallthrough either hangs
+        // until timeout or returns a misleading "channel closed" error. There
+        // `Ok(None)` means the prompt was shown and then closed without a
+        // choice (the user dismissed it, or the client withdrew it), which is
+        // an answer, not a tool failure: report it as a successful "no answer"
+        // so the card does not show an error and the agent is not told to
+        // retry. A structured-only channel that cannot draw a choice prompt at
+        // all (the web dashboard, for now) must return `Err` instead, so a
+        // question nobody saw is never reported as dismissed.
         if let Some(ref choices_vec) = choices
             && !choices_vec.is_empty()
         {
@@ -210,14 +270,12 @@ impl Tool for AskUserTool {
                 }
                 Ok(None) => {
                     return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(format!(
-                            "Channel '{channel_name}' did not complete the structured choice \
-                             (user cancelled/declined, or the channel has no free-form fallback). \
-                             Retry ask_user; free-form questions on this channel await ACP \
-                             elicitation Phase 2."
-                        )),
+                        success: true,
+                        output: crate::i18n::get_required_tool_string(
+                            "tool-ask-user-result-dismissed",
+                        )
+                        .into(),
+                        error: None,
                     });
                 }
                 Err(e) => {
@@ -284,6 +342,103 @@ impl Tool for AskUserTool {
                     "No response received within {timeout_secs} seconds"
                 )),
             }),
+        }
+    }
+}
+
+/// Channel stub for the `request_answer` path, shared with the escalate tests.
+#[cfg(test)]
+pub(crate) mod answer_stub {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    pub(crate) enum Script {
+        Answer(&'static str),
+        Dismiss,
+        TimeOut,
+        Fail(&'static str),
+    }
+
+    /// Records every call in `log` as `<name>:<method>`, in order.
+    pub(crate) struct AnswerChannel {
+        pub(crate) name: &'static str,
+        pub(crate) script: Script,
+        pub(crate) log: Arc<RwLock<Vec<String>>>,
+    }
+
+    impl AnswerChannel {
+        fn record(&self, call: &str) {
+            self.log.write().push(format!("{}:{call}", self.name));
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for AnswerChannel {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Channel(
+                ::zeroclaw_api::attribution::ChannelKind::Webhook,
+            )
+        }
+        fn alias(&self) -> &str {
+            "test"
+        }
+    }
+
+    #[async_trait]
+    impl Channel for AnswerChannel {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        async fn send(&self, _message: &SendMessage) -> anyhow::Result<()> {
+            self.record("send");
+            Ok(())
+        }
+
+        async fn listen(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            self.record("listen");
+            Ok(())
+        }
+
+        async fn request_choice(
+            &self,
+            _question: &str,
+            _choices: &[String],
+            _timeout: std::time::Duration,
+        ) -> anyhow::Result<Option<String>> {
+            self.record("request_choice");
+            Ok(None)
+        }
+
+        fn supports_request_answer(&self) -> bool {
+            true
+        }
+
+        async fn request_answer(
+            &self,
+            question: &str,
+            choices: &[String],
+            timeout: std::time::Duration,
+        ) -> anyhow::Result<AskOutcome> {
+            self.record(&format!(
+                "ask[{question}][{}][{}]",
+                choices.join(","),
+                timeout.as_secs()
+            ));
+            match self.script {
+                Script::Answer(text) => Ok(AskOutcome::Answered(text.to_string())),
+                Script::Dismiss => Ok(AskOutcome::Dismissed),
+                Script::TimeOut => Err(tokio::time::timeout(
+                    std::time::Duration::ZERO,
+                    std::future::pending::<()>(),
+                )
+                .await
+                .expect_err("a pending future always elapses")
+                .into()),
+                Script::Fail(reason) => Err(anyhow::Error::msg(reason)),
+            }
         }
     }
 }
@@ -675,11 +830,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_choice_none_on_structured_only_channel_fails_fast() {
+    async fn request_choice_some_on_structured_only_channel_returns_selected_answer() {
+        let ch = Arc::new(StructuredOnlyChannel::new("rpc", Ok(Some("Yes".into()))));
+        let tool = make_tool_with_channels(vec![("rpc", Arc::clone(&ch) as Arc<dyn Channel>)]);
+
+        let result = tool
+            .execute(json!({
+                "question": "Continue?",
+                "choices": ["Yes", "No"]
+            }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "error: {:?}", result.error);
+        assert!(result.error.is_none());
+        assert_eq!(result.output, "Yes");
+        assert!(!*ch.listen_called.lock());
+    }
+
+    #[tokio::test]
+    async fn request_choice_error_on_structured_only_channel_remains_failure() {
+        let ch = Arc::new(StructuredOnlyChannel::new(
+            "rpc",
+            Err("RPC elicitation/create timed out".into()),
+        ));
+        let tool = make_tool_with_channels(vec![("rpc", Arc::clone(&ch) as Arc<dyn Channel>)]);
+
+        let result = tool
+            .execute(json!({
+                "question": "Continue?",
+                "choices": ["Yes", "No"]
+            }))
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        assert_eq!(result.output, "");
+        assert_eq!(
+            result.error.as_deref(),
+            Some("Failed to ask question on channel 'rpc': RPC elicitation/create timed out")
+        );
+        assert!(!*ch.listen_called.lock());
+    }
+
+    #[tokio::test]
+    async fn request_choice_none_on_structured_only_channel_returns_dismissed_at_once() {
         // Regression: Ok(None) from request_choice used to fall through to
         // send+listen. On ACP/RPC channels listen never delivers a reply, so
         // the tool hung until timeout (default 300s) and the session had to
-        // be cancelled manually.
+        // be cancelled manually. Then it returned a tool error telling the
+        // agent to retry; a dismissal is the user's answer, not a failure.
         let ch = Arc::new(StructuredOnlyChannel::new("rpc", Ok(None)));
         let tool = make_tool_with_channels(vec![("rpc", Arc::clone(&ch) as Arc<dyn Channel>)]);
 
@@ -696,26 +896,114 @@ mod tests {
 
         assert!(
             elapsed < std::time::Duration::from_secs(2),
-            "must fail fast, not wait on listen; elapsed={elapsed:?}"
+            "must return at once, not wait on listen; elapsed={elapsed:?}"
         );
         assert!(
-            !result.success,
-            "expected failure, got success: {:?}",
-            result.output
+            result.success,
+            "a dismissal is not a tool failure: {:?}",
+            result.error
         );
-        let err = result.error.as_deref().unwrap_or("");
-        assert!(
-            err.contains("rpc")
-                || err.contains("choices")
-                || err.contains("free-form")
-                || err.contains("declined")
-                || err.contains("cancelled")
-                || err.contains("cancel"),
-            "error should explain structured-only failure; got: {err}"
+        assert!(result.error.is_none());
+        assert_eq!(
+            result.output,
+            "DISMISSED: the question was closed without a choice."
         );
         assert!(
             !*ch.listen_called.lock(),
             "must not fall through to listen on a structured-only channel"
+        );
+    }
+
+    // ── request_answer channels ──
+
+    async fn ask_through_stub(
+        script: answer_stub::Script,
+        args: serde_json::Value,
+    ) -> (ToolResult, Vec<String>) {
+        let log = Arc::new(RwLock::new(Vec::new()));
+        let channel: Arc<dyn Channel> = Arc::new(answer_stub::AnswerChannel {
+            name: "wss",
+            script,
+            log: Arc::clone(&log),
+        });
+        let tool = make_tool_with_channels(vec![("wss", channel)]);
+        let result = tool.execute(args).await.unwrap();
+        let calls = log.read().clone();
+        (result, calls)
+    }
+
+    #[tokio::test]
+    async fn request_answer_handles_free_form_questions() {
+        let (result, calls) = ask_through_stub(
+            answer_stub::Script::Answer("blue"),
+            json!({"question": "Colour?", "timeout_secs": 7}),
+        )
+        .await;
+
+        assert!(result.success, "error: {:?}", result.error);
+        assert_eq!(result.output, "blue");
+        assert_eq!(
+            calls,
+            ["wss:ask[Colour?][][7]"],
+            "no send, listen or choice"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_answer_handles_choice_questions() {
+        let (result, calls) = ask_through_stub(
+            answer_stub::Script::Answer("No"),
+            json!({"question": "Continue?", "choices": ["Yes", "No"]}),
+        )
+        .await;
+
+        assert!(result.success, "error: {:?}", result.error);
+        assert_eq!(result.output, "No");
+        assert_eq!(calls, ["wss:ask[Continue?][Yes,No][300]"]);
+    }
+
+    #[tokio::test]
+    async fn request_answer_dismissal_is_a_successful_result() {
+        let (result, _) =
+            ask_through_stub(answer_stub::Script::Dismiss, json!({"question": "Colour?"})).await;
+
+        assert!(result.success, "error: {:?}", result.error);
+        assert!(result.error.is_none());
+        assert_eq!(
+            result.output,
+            "DISMISSED: the question was closed without a choice."
+        );
+    }
+
+    #[tokio::test]
+    async fn request_answer_timeout_keeps_the_timeout_output() {
+        let (result, _) = ask_through_stub(
+            answer_stub::Script::TimeOut,
+            json!({"question": "Colour?", "timeout_secs": 9}),
+        )
+        .await;
+
+        assert!(!result.success);
+        assert_eq!(result.output, "TIMEOUT");
+        assert_eq!(
+            result.error.as_deref(),
+            Some("No response received within 9 seconds")
+        );
+    }
+
+    #[tokio::test]
+    async fn request_answer_error_names_the_channel() {
+        let (result, _) = ask_through_stub(
+            answer_stub::Script::Fail("the client went away"),
+            json!({"question": "Colour?"}),
+        )
+        .await;
+
+        assert!(!result.success);
+        assert_eq!(result.output, "");
+        assert_eq!(
+            result.error.as_deref(),
+            Some("Failed to ask question on channel 'wss': the client went away")
         );
     }
 }

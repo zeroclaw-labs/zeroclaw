@@ -34,6 +34,7 @@ nanohtml2text = "0.2"
 parking_lot = "0.12"
 probe-rs = { version = "0.32", optional = true }
 regex = "1.10"
+ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider", "__rustls-ring", "multipart", "stream"] }
 # Response-body decompression is done in `http_decode` for `web_fetch` and
 # `http_request` only — NOT via reqwest's gzip/brotli/deflate features, which
@@ -90,7 +91,6 @@ tool-project-intel = ["zeroclaw-config/tool-project-intel"]
 tool-claude-code = ["zeroclaw-config/tool-claude-code"]
 tool-claude-code-runner = ["zeroclaw-config/tool-claude-code-runner"]
 tool-codex-cli = ["zeroclaw-config/tool-codex-cli"]
-tool-gemini-cli = ["zeroclaw-config/tool-gemini-cli"]
 tool-opencode-cli = ["zeroclaw-config/tool-opencode-cli"]
 # Exposes cross-crate test-only constructors (e.g.
 # `McpRegistry::for_test_with_server_count`) so downstream test
@@ -108,7 +108,13 @@ tempfile = "3.26"
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
 wiremock = "0.6"
 scopeguard = "1.2"
+strum = "0.28"
+strum_macros = "0.28"
 tokio-test = "0.4"
 serial_test = "3"
 # flate2 / brotli are regular dependencies (see `http_decode`); the tests reuse
 # them to produce deterministic gzip/deflate/brotli fixtures.
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

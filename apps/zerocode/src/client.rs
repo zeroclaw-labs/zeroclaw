@@ -115,10 +115,12 @@ pub mod method {
     // Session
     pub const SESSION_NEW: &str = "session/new";
     pub const SESSION_PROMPT: &str = "session/prompt";
+    pub const SESSION_STEER: &str = "session/steer";
     pub const SESSION_CONFIGURE: &str = "session/configure";
     pub const SESSION_CANCEL: &str = "session/cancel";
     pub const SESSION_STATE: &str = "session/state";
     pub const SESSION_GIT_BRANCH: &str = "session/git_branch";
+    pub const SESSION_RELOAD_CONTEXT: &str = "session/reload_context";
     pub const SESSION_APPROVE: &str = "session/approve";
     pub const SESSION_CLOSE: &str = "session/close";
     pub const SESSION_KILL: &str = "session/kill";
@@ -1146,7 +1148,7 @@ pub(crate) fn persist_relay_pin(path: &std::path::Path, pin: &str) {
 /// its leaf certificate fingerprint (it is not yet trusted/pinned), so the
 /// operator can confirm it interactively before it is remembered. Returns the
 /// SHA-256 pin the relay would be pinned to. The outer TLS is a metadata boundary;
-/// the inner mutual TLS to the daemon is unaffected (A2).
+/// the inner mutual TLS to the daemon is unaffected.
 ///
 /// The probe runs under the same absolute setup budget as a real dial: it is
 /// the FIRST thing an interactive relay session does, and an unreachable or
@@ -1254,7 +1256,7 @@ fn relay_outer_connector(
     // inner mTLS to the daemon). Precedence: insecure (dev) > configured CA > a
     // leaf pin (explicit, enrollment-delivered, or remembered) > opt-in TOFU >
     // the public roots (`None`). The outer TLS is a metadata boundary, not the
-    // RPC boundary (A2).
+    // RPC boundary.
     let builder = || {
         rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -2301,7 +2303,6 @@ impl RpcClient {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn disconnect_for_test(&self, reason: &str) {
         disconnect_rpc(&self.rpc, &self.connection_state, reason.to_string());
     }
@@ -2890,6 +2891,21 @@ impl RpcClient {
         .await
     }
 
+    /// Offer `content` to the session's running turn (`session/steer`).
+    /// `accepted` confirms enqueueing, not consumption. Explicit refusals
+    /// leave the caller owning the text; a timeout leaves delivery unknown.
+    pub async fn session_steer(
+        &self,
+        session_id: &str,
+        content: &str,
+    ) -> Result<SessionSteerResult> {
+        self.call(
+            method::SESSION_STEER,
+            serde_json::json!({ "session_id": session_id, "content": content }),
+        )
+        .await
+    }
+
     pub async fn session_cancel(&self, session_id: &str) -> Result<SessionCancelResult> {
         self.call(
             method::SESSION_CANCEL,
@@ -2918,6 +2934,17 @@ impl RpcClient {
         self.call(
             method::SESSION_CONFIGURE,
             serde_json::json!({ "session_id": session_id, "overrides": overrides }),
+        )
+        .await
+    }
+
+    pub async fn session_reload_context(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionReloadContextResult> {
+        self.call(
+            method::SESSION_RELOAD_CONTEXT,
+            serde_json::json!({ "session_id": session_id }),
         )
         .await
     }
@@ -4210,8 +4237,8 @@ impl StepFailure {
     }
 }
 
-/// Mirror of runtime `PlannedToolCall`; drift is caught by the
-/// `draft_wire_shape` tests on both sides.
+/// Mirror of runtime `PlannedToolCall`; the
+/// `step_calls_serialize_to_canonical_wire` test pins the client's expected wire shape.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PlannedToolCall {
     pub tool: String,
@@ -4499,6 +4526,12 @@ pub struct SessionCancelResult {}
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub struct SessionSteerResult {
+    pub accepted: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub struct SessionStateResult {
     pub state: String,
     #[serde(default)]
@@ -4528,6 +4561,15 @@ pub struct SessionOverrides {
 pub struct SessionConfigureResult {
     #[serde(default)]
     pub overrides: SessionOverrides,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SessionReloadContextResult {
+    #[serde(default)]
+    pub live: bool,
+    #[serde(default)]
+    pub changed: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -5424,6 +5466,32 @@ mod session_method_tests {
             .expect("client.session_new_acp must resolve")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_steer_sends_content_and_reads_accepted() {
+        let (rpc, mut write_rx) = make_rpc();
+        let client = RpcClient::with_rpc(rpc.clone());
+
+        let task = tokio::spawn(async move { client.session_steer("s1", "also X").await });
+
+        let line = tokio::time::timeout(std::time::Duration::from_secs(2), write_rx.recv())
+            .await
+            .expect("client.session_steer must send a wire request")
+            .unwrap();
+        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["method"], "session/steer");
+        assert_eq!(req["params"]["session_id"], "s1");
+        assert_eq!(req["params"]["content"], "also X");
+
+        let id = req["id"].as_str().unwrap().to_string();
+        rpc.dispatch_response(&id, Some(json!({"session_id":"s1","accepted":true})), None);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("client.session_steer must resolve")
+            .unwrap()
+            .unwrap();
+        assert!(result.accepted);
     }
 
     #[tokio::test]
@@ -7034,11 +7102,13 @@ mod relay_transport_tests {
     }
 
     /// Echo the relay subprotocol back so the client's handshake completes.
-    ///
-    /// The error type is tungstenite's `ErrorResponse`, which carries a whole
-    /// HTTP response and so trips the large-error lint; the signature is the
-    /// library's, not ours, and this handshake never takes the error path.
-    #[allow(clippy::result_large_err)]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::result_large_err,
+            reason = "tungstenite's Callback fixes Err to ErrorResponse, a whole HTTP response"
+        )
+    )]
     fn echo_subprotocol(
         req: &tokio_tungstenite::tungstenite::handshake::server::Request,
         mut resp: tokio_tungstenite::tungstenite::handshake::server::Response,

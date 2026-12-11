@@ -23,6 +23,41 @@ Local-bound by default. Over-the-network access requires TLS termination at
 the gateway or in front of it; the per-property and PATCH endpoints are not
 safe to expose unauthenticated regardless of TLS posture.
 
+## Generic webhook request timeout
+
+`POST /webhook` without SSE streaming waits for the agent's final JSON answer.
+It uses `gateway.long_running_request_timeout_secs` (default 600 seconds), the
+same request budget as manual cron runs and A2A tasks. Ordinary gateway routes
+use `gateway.request_timeout_secs` (default 30 seconds).
+
+The longer deadline covers the entire `/webhook` request until response creation,
+including body extraction and the SOP-first and SSE branches. It does not set a
+total lifetime for the SSE response body or change cancellation on disconnect.
+Separate channel, plugin and `/sop/*` webhook admission routes retain their own
+timeout behavior. Authentication, rate limits, body limits and idempotency are
+unchanged.
+
+Previously, `/webhook` used the ordinary request timeout. Existing deployments
+that relied on that deadline must set the long-running timeout accordingly;
+that setting also affects manual cron and A2A task routes. Timeout middleware is
+configured when the gateway starts, so apply timeout changes through daemon
+reload or standalone gateway restart.
+
+Longer deadlines allow connections, including incomplete request bodies, to
+remain open longer. Client and reverse-proxy timeouts are independent and may
+expire first. A timeout does not prove that external tool effects were rolled
+back, and an idempotency reservation does not retrieve a completed answer.
+
+The duplicate-marker lifetime is independently controlled by
+`gateway.idempotency_ttl_secs` (default 300 seconds). It is not extended while
+an agent turn is active. Consequently, the default 600-second request budget
+can outlast its duplicate marker: retrying the same key after expiry can start
+another turn while the original is still running. Choose a marker lifetime
+covering the expected request and retry window, and avoid automatic retries
+of actions with uncertain outcomes. Markers are also bounded and held in
+memory, so this configuration does not guarantee exactly-once processing or
+survival across restarts. Rate limits do not cap concurrent turns.
+
 ## Channel-plugin webhook ingress
 
 Builds with WASM plugin support expose `GET` and `POST /plugin/{path}` when a running,
@@ -175,6 +210,57 @@ If the Scalar bundle can't load from the CDN (offline / air-gapped install),
 the page degrades gracefully and points you at the raw spec at
 `/api/openapi.json` so you can use any compatible viewer
 (Insomnia, Postman, Swagger UI, etc.).
+
+## Chat WebSocket: questions and messages
+
+A client of `/ws/chat` can let the agent ask it questions and send it messages.
+It opts in with the `ask_user` capability in the `connect` frame, which must be
+the first frame on the socket:
+
+```json
+{ "type": "connect", "capabilities": ["ask_user"] }
+```
+
+With the capability, `ask_user` (with choices or free-form) and
+`escalate_to_human` (with or without `wait_for_response`) work on the
+conversation. Without it, the socket behaves as if these frames did not exist:
+the tools fail there, and an `ask_response` frame is answered with
+`UNKNOWN_MESSAGE_TYPE`. The `poll` tool is not supported on this socket either
+way.
+
+The gateway sends a question as `ask_request`. An empty `choices` list means a
+free-form question. `timeout_secs` is how long the tool waits.
+
+```json
+{ "type": "ask_request", "request_id": "<uuid>", "question": "Deploy now?", "choices": ["Yes", "No"], "timeout_secs": 300 }
+```
+
+The client replies with either an answer or a dismissal:
+
+```json
+{ "type": "ask_response", "request_id": "<uuid>", "answer": "Yes" }
+{ "type": "ask_response", "request_id": "<uuid>", "dismissed": true }
+```
+
+A response carries exactly one of `answer` or `dismissed: true`. An `answer`
+must be a non-empty string, and for a question with choices it must equal one of
+them. An invalid response gets an `error` frame with the code
+`INVALID_ASK_RESPONSE` and the question stays pending. A response for an unknown
+or expired `request_id` is ignored.
+
+A message that needs no reply, such as an escalation sent without waiting,
+arrives as `channel_message`:
+
+```json
+{ "type": "channel_message", "content": "..." }
+```
+
+`ask_request` and `channel_message` can arrive before the `tool_call` or `chunk`
+frames that precede them in the turn. A question does not survive a reconnect:
+closing the socket, or aborting the turn, fails the waiting tool at once.
+
+A dashboard sign-in session that is not an administrator session chats through
+the daemon core instead. The capability has no effect on that path.
 
 ## Event stream contract
 

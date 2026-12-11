@@ -5,21 +5,32 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use chrono::Utc;
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 // Re-export for external use (used by main.rs)
-#[allow(unused_imports)]
 pub use crate::auth::oauth_common::{PkceState, generate_pkce_state};
 
+pub const OPENAI_OAUTH_ISSUER: &str = "https://auth.openai.com";
 pub const OPENAI_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const OPENAI_OAUTH_AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
 pub const OPENAI_OAUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
-pub const OPENAI_OAUTH_DEVICE_CODE_URL: &str = "https://auth.openai.com/oauth/device/code";
+/// OpenAI Codex device-code initiation endpoint (`POST` JSON `{"client_id": ...}`).
+pub const OPENAI_OAUTH_DEVICE_CODE_URL: &str =
+    "https://auth.openai.com/api/accounts/deviceauth/usercode";
+/// OpenAI Codex device-code polling endpoint (`POST` JSON `{"device_auth_id", "user_code"}`).
+pub const OPENAI_OAUTH_DEVICE_TOKEN_URL: &str =
+    "https://auth.openai.com/api/accounts/deviceauth/token";
+/// Browser verification page where users enter the one-time Codex device code.
+pub const OPENAI_OAUTH_DEVICE_VERIFICATION_URL: &str = "https://auth.openai.com/codex/device";
+/// Redirect URI required when exchanging the device-flow `authorization_code` at `/oauth/token`.
+pub const OPENAI_OAUTH_DEVICE_CALLBACK_URI: &str = "https://auth.openai.com/deviceauth/callback";
 pub const OPENAI_OAUTH_REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
+const OPENAI_DEVICE_CODE_DEFAULT_EXPIRES_IN_SECS: u64 = 15 * 60;
+const OPENAI_DEVICE_CODE_DEFAULT_INTERVAL_SECS: u64 = 5;
 
 #[derive(Debug, Clone)]
 pub struct DeviceCodeStart {
@@ -47,25 +58,96 @@ struct TokenResponse {
     scope: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct DeviceUserCodeRequest<'a> {
+    client_id: &'a str,
+}
+
 #[derive(Debug, Deserialize)]
-struct DeviceCodeResponse {
-    device_code: String,
+struct DeviceUserCodeResponse {
+    device_auth_id: String,
+    #[serde(alias = "usercode")]
     user_code: String,
-    verification_uri: String,
-    #[serde(default)]
-    verification_uri_complete: Option<String>,
-    expires_in: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_u64_or_string")]
     interval: Option<u64>,
+    #[serde(default)]
+    expires_at: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_u64_or_string")]
+    expires_in: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct DeviceTokenPollRequest<'a> {
+    device_auth_id: &'a str,
+    user_code: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeviceAuthCodeSuccess {
+    authorization_code: String,
+    code_verifier: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeviceAuthErrorEnvelope {
+    error: DeviceAuthErrorDetail,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeviceAuthErrorDetail {
+    #[serde(default)]
+    code: Option<String>,
     #[serde(default)]
     message: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct OAuthErrorResponse {
-    error: String,
-    #[serde(default)]
-    error_description: Option<String>,
+fn deserialize_optional_u64_or_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrU64 {
+        Num(u64),
+        Str(String),
+    }
+
+    match Option::<StringOrU64>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(StringOrU64::Num(n)) => Ok(Some(n)),
+        Some(StringOrU64::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed
+                .parse::<u64>()
+                .map(Some)
+                .map_err(serde::de::Error::custom)
+        }
+    }
+}
+
+fn compute_device_expires_in_secs(expires_in: Option<u64>, expires_at: Option<&str>) -> u64 {
+    if let Some(secs) = expires_in
+        && secs > 0
+    {
+        return secs;
+    }
+    if let Some(raw) = expires_at
+        && let Ok(ts) = chrono::DateTime::parse_from_rfc3339(raw.trim())
+    {
+        let remaining = ts
+            .with_timezone(&Utc)
+            .signed_duration_since(Utc::now())
+            .num_seconds();
+        if remaining > 0 {
+            return u64::try_from(remaining).unwrap_or(OPENAI_DEVICE_CODE_DEFAULT_EXPIRES_IN_SECS);
+        }
+    }
+    OPENAI_DEVICE_CODE_DEFAULT_EXPIRES_IN_SECS
 }
 
 pub fn build_authorize_url(pkce: &PkceState) -> String {
@@ -93,16 +175,33 @@ pub async fn exchange_code_for_tokens(
     code: &str,
     pkce: &PkceState,
 ) -> Result<TokenSet> {
+    exchange_authorization_code_at(
+        client,
+        OPENAI_OAUTH_TOKEN_URL,
+        OPENAI_OAUTH_REDIRECT_URI,
+        code,
+        pkce.code_verifier.as_str(),
+    )
+    .await
+}
+
+async fn exchange_authorization_code_at(
+    client: &Client,
+    token_url: &str,
+    redirect_uri: &str,
+    code: &str,
+    code_verifier: &str,
+) -> Result<TokenSet> {
     let form = [
         ("grant_type", "authorization_code"),
         ("code", code),
         ("client_id", OPENAI_OAUTH_CLIENT_ID),
-        ("redirect_uri", OPENAI_OAUTH_REDIRECT_URI),
-        ("code_verifier", pkce.code_verifier.as_str()),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", code_verifier),
     ];
 
     let response = client
-        .post(OPENAI_OAUTH_TOKEN_URL)
+        .post(token_url)
         .form(&form)
         .send()
         .await
@@ -129,37 +228,63 @@ pub async fn refresh_access_token(client: &Client, refresh_token: &str) -> Resul
 }
 
 pub async fn start_device_code_flow(client: &Client) -> Result<DeviceCodeStart> {
-    let form = [
-        ("client_id", OPENAI_OAUTH_CLIENT_ID),
-        ("scope", "openid profile email offline_access"),
-    ];
+    start_device_code_flow_at(
+        client,
+        OPENAI_OAUTH_DEVICE_CODE_URL,
+        OPENAI_OAUTH_DEVICE_VERIFICATION_URL,
+    )
+    .await
+}
 
+async fn start_device_code_flow_at(
+    client: &Client,
+    usercode_url: &str,
+    verification_uri: &str,
+) -> Result<DeviceCodeStart> {
     let response = client
-        .post(OPENAI_OAUTH_DEVICE_CODE_URL)
-        .form(&form)
+        .post(usercode_url)
+        .json(&DeviceUserCodeRequest {
+            client_id: OPENAI_OAUTH_CLIENT_ID,
+        })
         .send()
         .await
-        .context("Failed to start OpenAI OAuth device-code flow")?;
+        .context("Failed to start OpenAI Codex device-code flow")?;
 
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        anyhow::bail!("OpenAI device-code start failed ({status}): {body}");
+        let sanitized = crate::sanitize_api_error(&body);
+        if status == reqwest::StatusCode::NOT_FOUND {
+            anyhow::bail!(
+                "OpenAI Codex device-code login is not enabled on this endpoint ({status}): {sanitized}"
+            );
+        }
+        anyhow::bail!("OpenAI device-code start failed ({status}): {sanitized}");
     }
 
-    let parsed: DeviceCodeResponse = response
+    let parsed: DeviceUserCodeResponse = response
         .json()
         .await
-        .context("Failed to parse OpenAI device-code response")?;
+        .context("Failed to parse OpenAI Codex device-code response")?;
+
+    let expires_in =
+        compute_device_expires_in_secs(parsed.expires_in, parsed.expires_at.as_deref());
+    let interval = parsed
+        .interval
+        .unwrap_or(OPENAI_DEVICE_CODE_DEFAULT_INTERVAL_SECS)
+        .max(1);
 
     Ok(DeviceCodeStart {
-        device_code: parsed.device_code,
+        device_code: parsed.device_auth_id,
         user_code: parsed.user_code,
-        verification_uri: parsed.verification_uri,
-        verification_uri_complete: parsed.verification_uri_complete,
-        expires_in: parsed.expires_in,
-        interval: parsed.interval.unwrap_or(5).max(1),
-        message: parsed.message,
+        verification_uri: verification_uri.to_string(),
+        verification_uri_complete: None,
+        expires_in,
+        interval,
+        message: Some(format!(
+            "Code expires in {} minutes. Continue only if you started this login in ZeroClaw.",
+            expires_in.div_ceil(60)
+        )),
     })
 }
 
@@ -167,61 +292,96 @@ pub async fn poll_device_code_tokens(
     client: &Client,
     device: &DeviceCodeStart,
 ) -> Result<TokenSet> {
+    poll_device_code_tokens_at(
+        client,
+        OPENAI_OAUTH_DEVICE_TOKEN_URL,
+        OPENAI_OAUTH_TOKEN_URL,
+        OPENAI_OAUTH_DEVICE_CALLBACK_URI,
+        device,
+    )
+    .await
+}
+
+async fn poll_device_code_tokens_at(
+    client: &Client,
+    device_token_url: &str,
+    oauth_token_url: &str,
+    device_callback_uri: &str,
+    device: &DeviceCodeStart,
+) -> Result<TokenSet> {
     let started = Instant::now();
+    let max_wait = Duration::from_secs(device.expires_in.max(1));
     let mut interval_secs = device.interval.max(1);
 
     loop {
-        if started.elapsed() > Duration::from_secs(device.expires_in) {
+        let elapsed = started.elapsed();
+        if elapsed >= max_wait {
             anyhow::bail!("Device-code flow timed out before authorization completed");
         }
 
-        tokio::time::sleep(Duration::from_secs(interval_secs)).await;
-
-        let form = [
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ("device_code", device.device_code.as_str()),
-            ("client_id", OPENAI_OAUTH_CLIENT_ID),
-        ];
+        let sleep_for = Duration::from_secs(interval_secs).min(max_wait - elapsed);
+        tokio::time::sleep(sleep_for).await;
 
         let response = client
-            .post(OPENAI_OAUTH_TOKEN_URL)
-            .form(&form)
+            .post(device_token_url)
+            .json(&DeviceTokenPollRequest {
+                device_auth_id: device.device_code.as_str(),
+                user_code: device.user_code.as_str(),
+            })
             .send()
             .await
-            .context("Failed polling OpenAI device-code token endpoint")?;
-
-        if response.status().is_success() {
-            return parse_token_response(response).await;
-        }
+            .context("Failed polling OpenAI Codex device-code token endpoint")?;
 
         let status = response.status();
-        let text = response.text().await.unwrap_or_default();
+        if status.is_success() {
+            let code_resp: DeviceAuthCodeSuccess = response
+                .json()
+                .await
+                .context("Failed to parse OpenAI Codex device-code authorization response")?;
+            return exchange_authorization_code_at(
+                client,
+                oauth_token_url,
+                device_callback_uri,
+                &code_resp.authorization_code,
+                &code_resp.code_verifier,
+            )
+            .await;
+        }
 
-        if let Ok(err) = serde_json::from_str::<OAuthErrorResponse>(&text) {
-            match err.error.as_str() {
-                "authorization_pending" => {
+        let text = response.text().await.unwrap_or_default();
+        if let Ok(envelope) = serde_json::from_str::<DeviceAuthErrorEnvelope>(&text) {
+            match envelope.error.code.as_deref() {
+                Some("deviceauth_authorization_pending" | "authorization_pending") => {
                     continue;
                 }
-                "slow_down" => {
+                Some("slow_down") => {
                     interval_secs = interval_secs.saturating_add(5);
                     continue;
                 }
-                "access_denied" => {
-                    anyhow::bail!("OpenAI device-code authorization was denied")
+                Some("access_denied") => {
+                    anyhow::bail!("OpenAI device-code authorization was denied");
                 }
-                "expired_token" => {
-                    anyhow::bail!("OpenAI device-code expired")
+                Some("expired_token" | "deviceauth_expired") => {
+                    anyhow::bail!("OpenAI device-code expired");
                 }
-                _ => {
-                    anyhow::bail!(
-                        "OpenAI device-code polling failed ({status}): {}",
-                        err.error_description.unwrap_or(err.error)
-                    )
-                }
+                _ => {}
             }
         }
 
-        anyhow::bail!("OpenAI device-code polling failed ({status}): {text}");
+        // OpenAI Codex's deviceauth poll endpoint returns HTTP 403 or 404 while
+        // authorization is still pending. Keep polling until the deadline.
+        if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::NOT_FOUND {
+            continue;
+        }
+
+        let detail = serde_json::from_str::<DeviceAuthErrorEnvelope>(&text)
+            .ok()
+            .and_then(|env| env.error.message.or(env.error.code))
+            .unwrap_or(text);
+        anyhow::bail!(
+            "OpenAI device-code polling failed ({status}): {}",
+            crate::sanitize_api_error(&detail)
+        );
     }
 }
 
@@ -366,13 +526,22 @@ pub fn parse_code_from_redirect(input: &str, expected_state: Option<&str>) -> Re
     }
 }
 
-pub fn extract_account_id_from_jwt(token: &str) -> Option<String> {
+/// Strict variant of [`extract_account_id_from_jwt`]: only the explicit
+/// `chatgpt_account_id` claims, with none of the generic `sub`/`acct`
+/// fallbacks, so it can be compared against a stored account id.
+pub fn extract_chatgpt_account_id_from_jwt(token: &str) -> Option<String> {
+    explicit_chatgpt_account_id(&decode_jwt_claims(token)?)
+}
+
+fn decode_jwt_claims(token: &str) -> Option<serde_json::Value> {
     let payload = token.split('.').nth(1)?;
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    serde_json::from_slice(&decoded).ok()
+}
 
+fn explicit_chatgpt_account_id(claims: &serde_json::Value) -> Option<String> {
     // Prefer the flat chatgpt_account_id claim when present.
     if let Some(value) = claims.get("chatgpt_account_id").and_then(|v| v.as_str())
         && !value.trim().is_empty()
@@ -382,13 +551,18 @@ pub fn extract_account_id_from_jwt(token: &str) -> Option<String> {
 
     // Real OpenAI OAuth tokens namespace custom claims under
     // https://api.openai.com/auth as a JSON object, not a flat dotted key.
-    if let Some(value) = claims
+    claims
         .get("https://api.openai.com/auth")
         .and_then(|auth| auth.get("chatgpt_account_id"))
         .and_then(|v| v.as_str())
-        && !value.trim().is_empty()
-    {
-        return Some(value.to_string());
+        .filter(|value| !value.trim().is_empty())
+        .map(ToString::to_string)
+}
+
+pub fn extract_account_id_from_jwt(token: &str) -> Option<String> {
+    let claims = decode_jwt_claims(token)?;
+    if let Some(value) = explicit_chatgpt_account_id(&claims) {
+        return Some(value);
     }
 
     for key in [
@@ -418,11 +592,41 @@ pub fn extract_expiry_from_jwt(token: &str) -> Option<chrono::DateTime<Utc>> {
     chrono::DateTime::<Utc>::from_timestamp(exp, 0)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "OpenAI OAuth token request failed ({status}): {}",
+    crate::sanitize_api_error(.body)
+)]
+pub(super) struct TokenRequestError {
+    status: reqwest::StatusCode,
+    body: String,
+}
+
+impl TokenRequestError {
+    pub(super) fn refresh_token_reused(&self) -> bool {
+        if self.status != reqwest::StatusCode::UNAUTHORIZED {
+            return false;
+        }
+        let Ok(body) = serde_json::from_str::<serde_json::Value>(&self.body) else {
+            return false;
+        };
+        let error = &body["error"];
+        match error["code"].as_str() {
+            Some(code) => code == "refresh_token_reused",
+            None => {
+                error["type"] == "invalid_request_error"
+                    && error["message"]
+                        == "Your refresh token has already been used to generate a new access token. Please try signing in again."
+            }
+        }
+    }
+}
+
 async fn parse_token_response(response: reqwest::Response) -> Result<TokenSet> {
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        anyhow::bail!("OpenAI OAuth token request failed ({status}): {body}");
+        return Err(TokenRequestError { status, body }.into());
     }
 
     let token: TokenResponse = response
@@ -490,18 +694,10 @@ async fn import_codex_auth_profile_inner(
         tokens: CodexAuthTokens,
     }
 
-    let raw = std::fs::read_to_string(import_path).with_context(|| {
-        format!(
-            "Failed to read import file {}",
-            import_path.display().to_string()
-        )
-    })?;
-    let imported: CodexAuthFile = serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "Failed to parse import file {}",
-            import_path.display().to_string()
-        )
-    })?;
+    let raw = std::fs::read_to_string(import_path)
+        .with_context(|| format!("Failed to read import file {}", import_path.display()))?;
+    let imported: CodexAuthFile = serde_json::from_str(&raw)
+        .with_context(|| format!("Failed to parse import file {}", import_path.display()))?;
     let expires_at = extract_expiry_from_jwt(&imported.tokens.access_token);
 
     let token_set = crate::auth::profiles::TokenSet {
@@ -537,6 +733,34 @@ async fn import_codex_auth_profile_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn codex_refresh_reimport_hint_only_for_a_consumed_token() {
+        const USED: &str = "Your refresh token has already been used to generate a new access token. Please try signing in again.";
+        for (status, body, expected_hint) in [
+            (401, r#"{"error":{"code":"refresh_token_reused"}}"#.to_owned(), true),
+            (401, serde_json::json!({"error":{"type":"invalid_request_error","message":USED}}).to_string(), true),
+            (401, serde_json::json!({"error":{"type":"invalid_request_error","message":USED,"code":"refresh_token_revoked"}}).to_string(), false),
+            (401, r#"{"error":"invalid_grant"}"#.into(), false),
+            (401, "malformed response".into(), false),
+            (429, r#"{"error":{"code":"refresh_token_reused"}}"#.into(), false),
+        ] {
+            let response = axum::http::Response::builder().status(status).body(body).unwrap();
+            let error = parse_token_response(response.into()).await.unwrap_err();
+            let original = error.to_string();
+            assert_eq!(super::super::is_non_retryable_oauth_refresh_error(&error), status == 401);
+            let error = super::super::codex_refresh_cli_error(error, &|key, args, _| {
+                assert_eq!(key, "cli-auth-codex-refresh-reused");
+                assert_eq!(args[0].0, "command");
+                args[0].1.to_owned()
+            });
+            if expected_hint {
+                assert_eq!(error.to_string(), "zeroclaw auth login --model-provider openai-codex --import ~/.codex/auth.json");
+            } else {
+                assert_eq!(error.to_string(), original);
+            }
+        }
+    }
 
     #[test]
     fn pkce_generation_is_valid() {
@@ -654,5 +878,266 @@ mod tests {
 
         let account = extract_account_id_from_jwt(&token);
         assert_eq!(account.as_deref(), Some("chatgpt_acct_first"));
+    }
+
+    #[tokio::test]
+    async fn device_code_flow_uses_codex_deviceauth_endpoints_and_pkce_exchange() {
+        use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Clone)]
+        struct MockState {
+            poll_count: Arc<AtomicUsize>,
+            seen_usercode_client_id: Arc<tokio::sync::Mutex<Option<String>>>,
+            seen_exchange_form: Arc<tokio::sync::Mutex<String>>,
+        }
+
+        let state = MockState {
+            poll_count: Arc::new(AtomicUsize::new(0)),
+            seen_usercode_client_id: Arc::new(tokio::sync::Mutex::new(None)),
+            seen_exchange_form: Arc::new(tokio::sync::Mutex::new(String::new())),
+        };
+
+        let app = Router::new()
+            .route(
+                "/api/accounts/deviceauth/usercode",
+                post(
+                    |State(st): State<MockState>, Json(body): Json<serde_json::Value>| async move {
+                        *st.seen_usercode_client_id.lock().await = body
+                            .get("client_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let expires_at = (Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "device_auth_id": "deviceauth_test_123",
+                                "user_code": "ABCD-1234",
+                                "interval": "1",
+                                "expires_at": expires_at,
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/api/accounts/deviceauth/token",
+                post(
+                    |State(st): State<MockState>, Json(body): Json<serde_json::Value>| async move {
+                        assert_eq!(body["device_auth_id"], "deviceauth_test_123");
+                        assert_eq!(body["user_code"], "ABCD-1234");
+                        let attempt = st.poll_count.fetch_add(1, Ordering::SeqCst);
+                        if attempt == 0 {
+                            (
+                                StatusCode::FORBIDDEN,
+                                Json(serde_json::json!({
+                                    "error": {
+                                        "message": "Device authorization is pending. Please try again.",
+                                        "type": "invalid_request_error",
+                                        "code": "deviceauth_authorization_pending"
+                                    }
+                                })),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "authorization_code": "auth_code_xyz",
+                                    "code_challenge": "challenge_abc",
+                                    "code_verifier": "verifier_secret_456"
+                                })),
+                            )
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/oauth/token",
+                post(|State(st): State<MockState>, body: String| async move {
+                    *st.seen_exchange_form.lock().await = body;
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "access_token": "tok_access_1",
+                            "refresh_token": "tok_refresh_1",
+                            "id_token": "tok_id_1",
+                            "expires_in": 3600,
+                            "token_type": "Bearer"
+                        })),
+                    )
+                }),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Client::new();
+        let base = format!("http://{addr}");
+        let device = start_device_code_flow_at(
+            &client,
+            &format!("{base}/api/accounts/deviceauth/usercode"),
+            &format!("{base}/codex/device"),
+        )
+        .await
+        .expect("start_device_code_flow_at should succeed");
+
+        assert_eq!(
+            state.seen_usercode_client_id.lock().await.as_deref(),
+            Some(OPENAI_OAUTH_CLIENT_ID)
+        );
+        assert_eq!(device.device_code, "deviceauth_test_123");
+        assert_eq!(device.user_code, "ABCD-1234");
+        assert_eq!(device.verification_uri, format!("{base}/codex/device"));
+        assert_eq!(device.interval, 1);
+        assert!(device.expires_in > 0 && device.expires_in <= 15 * 60);
+
+        let token_set = poll_device_code_tokens_at(
+            &client,
+            &format!("{base}/api/accounts/deviceauth/token"),
+            &format!("{base}/oauth/token"),
+            OPENAI_OAUTH_DEVICE_CALLBACK_URI,
+            &device,
+        )
+        .await
+        .expect("poll_device_code_tokens_at should complete after pending 403");
+
+        assert_eq!(state.poll_count.load(Ordering::SeqCst), 2);
+        assert_eq!(token_set.access_token, "tok_access_1");
+        assert_eq!(token_set.refresh_token.as_deref(), Some("tok_refresh_1"));
+        assert_eq!(token_set.id_token.as_deref(), Some("tok_id_1"));
+
+        let exchange_form = state.seen_exchange_form.lock().await;
+        assert!(exchange_form.contains("grant_type=authorization_code"));
+        assert!(exchange_form.contains("code=auth_code_xyz"));
+        assert!(exchange_form.contains("code_verifier=verifier_secret_456"));
+        assert!(
+            exchange_form
+                .contains("redirect_uri=https%3A%2F%2Fauth.openai.com%2Fdeviceauth%2Fcallback"),
+            "unexpected exchange form: {exchange_form}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn device_code_poll_propagates_terminal_errors_without_looping() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+
+        let app = Router::new().route(
+            "/api/accounts/deviceauth/token",
+            post(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": {
+                            "code": "access_denied",
+                            "message": "User denied access"
+                        }
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Client::new();
+        let device = DeviceCodeStart {
+            device_code: "deviceauth_denied".into(),
+            user_code: "DENY-0000".into(),
+            verification_uri: OPENAI_OAUTH_DEVICE_VERIFICATION_URL.into(),
+            verification_uri_complete: None,
+            expires_in: 30,
+            interval: 1,
+            message: None,
+        };
+        let err = poll_device_code_tokens_at(
+            &client,
+            &format!("http://{addr}/api/accounts/deviceauth/token"),
+            &format!("http://{addr}/oauth/token"),
+            OPENAI_OAUTH_DEVICE_CALLBACK_URI,
+            &device,
+        )
+        .await
+        .expect_err("access_denied must fail immediately");
+        assert!(
+            err.to_string().contains("authorization was denied"),
+            "unexpected error: {err}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn device_code_start_handles_numeric_interval_and_sanitizes_errors() {
+        use axum::{Json, Router, http::StatusCode, routing::post};
+
+        let app = Router::new()
+            .route(
+                "/ok",
+                post(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "device_auth_id": "deviceauth_num",
+                            "usercode": "WXYZ-5678",
+                            "interval": 7,
+                            "expires_in": 600
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/err",
+                post(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "token error sk-1234567890abcdefghijklmnop",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Client::new();
+        let device = start_device_code_flow_at(
+            &client,
+            &format!("http://{addr}/ok"),
+            OPENAI_OAUTH_DEVICE_VERIFICATION_URL,
+        )
+        .await
+        .unwrap();
+        assert_eq!(device.device_code, "deviceauth_num");
+        assert_eq!(device.user_code, "WXYZ-5678");
+        assert_eq!(device.interval, 7);
+        assert_eq!(device.expires_in, 600);
+
+        let err = start_device_code_flow_at(
+            &client,
+            &format!("http://{addr}/err"),
+            OPENAI_OAUTH_DEVICE_VERIFICATION_URL,
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("400"), "expected status in error: {msg}");
+        assert!(
+            !msg.contains("sk-1234567890abcdefghijklmnop"),
+            "error body must be sanitized: {msg}"
+        );
+
+        server.abort();
     }
 }

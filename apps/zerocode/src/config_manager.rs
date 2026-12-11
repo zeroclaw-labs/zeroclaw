@@ -272,10 +272,10 @@ fn scalar_validation_status_key(kind: PropKind, value: &str) -> Option<&'static 
             .parse::<i64>()
             .err()
             .map(|_| "zc-config-status-invalid-integer"),
-        PropKind::Float => value
-            .parse::<f64>()
-            .err()
-            .map(|_| "zc-config-status-invalid-float"),
+        // The daemon refuses `inf`, `NaN` and out-of-range text such as
+        // `1e999`, which `str::parse` reads as non-finite floats.
+        PropKind::Float => (!value.parse::<f64>().is_ok_and(f64::is_finite))
+            .then_some("zc-config-status-invalid-float"),
         _ => None,
     }
 }
@@ -681,6 +681,13 @@ impl App {
 
         if self.section == ConfigSection::Zerocode {
             self.zerocode.draw(frame, body);
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    self.zerocode.bottom_hint(),
+                    theme::dim_style(),
+                )),
+                chunks[3],
+            );
             return;
         }
 
@@ -1249,10 +1256,10 @@ impl App {
         }
         self.status_msg = None;
 
-        // Tab / Shift+Tab cycle the outer Config section (zeroclaw ↔
-        // zerocode) from anywhere — neither is bound inside the daemon
-        // editor or the zerocode pane, so there is no shadowing.
-        if !self.editor_owns_key(&key)
+        // Section bindings cycle zeroclaw ↔ zerocode unless the active
+        // editor or literal text input owns the key.
+        if !self.binding_query_claims_key(&key)
+            && !self.editor_owns_key(&key)
             && !(self.wants_text_input()
                 && matches!(key.code, KeyCode::Char(_)) // keyguard: literal text must not trigger a list navigation binding.
                 && !key
@@ -1363,6 +1370,7 @@ impl App {
     fn cycle_section(&mut self, delta: isize) {
         self.cancel_alias_rename();
         self.deactivate_filter();
+        self.zerocode.finish_binding_query_edit();
         let i = CONFIG_SECTIONS
             .iter()
             .position(|s| *s == self.section)
@@ -1417,6 +1425,7 @@ impl App {
                     self.cancel_alias_rename();
                 }
                 self.deactivate_filter();
+                self.zerocode.finish_binding_query_edit();
                 self.section = CONFIG_SECTIONS[idx];
                 return Ok(());
             }
@@ -6001,6 +6010,14 @@ impl App {
         }
     }
 
+    pub(crate) fn binding_query_claims_key(&self, key: &KeyEvent) -> bool {
+        self.section == ConfigSection::Zerocode && self.zerocode.binding_query_claims_key(key)
+    }
+
+    pub(crate) fn finish_binding_query_edit(&mut self) {
+        self.zerocode.finish_binding_query_edit();
+    }
+
     pub(crate) fn claims_pane_navigation(&self, key: &KeyEvent) -> bool {
         self.section == ConfigSection::Zeroclaw
             && self.zeroclaw_pane == ZeroclawPane::Detail
@@ -6526,6 +6543,76 @@ fn render_breadcrumb(frame: &mut Frame, area: Rect, segments: &[String]) -> Vec<
 
 // ── $EDITOR helper ───────────────────────────────────────────────
 
+/// Sanitize a daemon-supplied filename hint down to a safe ASCII suffix (e.g. `.md`, `.toml`)
+/// so a `NamedTempFile` gets syntax highlighting without allowing path traversal or shell injection.
+fn safe_editor_suffix(filename_hint: &str) -> String {
+    let ext = std::path::Path::new(filename_hint)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    match ext {
+        Some(ext) => format!(".{ext}"),
+        None => ".txt".to_string(),
+    }
+}
+
+/// Split an `$EDITOR` / `$VISUAL` string into program + arguments without invoking a shell.
+/// Preserves Windows path backslashes (e.g. `"C:\Program Files\Code\code.exe" --wait`)
+/// by treating `\` as an escape only before `"` or `\` inside double quotes, or before
+/// whitespace/quotes outside quotes when not looking like a Windows drive path.
+fn parse_editor_command(editor: &str) -> Result<(String, Vec<String>), String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut token_started = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = editor.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() && !in_single && !in_double {
+            if token_started {
+                parts.push(std::mem::take(&mut current));
+                token_started = false;
+            }
+            continue;
+        }
+        token_started = true;
+        match ch {
+            '\\' if in_double => {
+                // Inside double quotes, only escape `"` or `\\` before `"`, so Windows
+                // paths like `"C:\Program Files\Code\code.exe"` retain their separators.
+                if matches!(chars.peek(), Some('"')) {
+                    current.push(chars.next().unwrap());
+                } else {
+                    current.push('\\');
+                }
+            }
+            '\\' if !in_single && !in_double => {
+                if matches!(chars.peek(), Some(' ' | '\t' | '"' | '\'')) {
+                    current.push(chars.next().unwrap());
+                } else {
+                    current.push('\\');
+                }
+            }
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            c => current.push(c),
+        }
+    }
+    if in_single || in_double {
+        return Err("unterminated quote in EDITOR/VISUAL".to_string());
+    }
+    if token_started {
+        parts.push(current);
+    }
+    let mut iter = parts.into_iter();
+    let program = iter
+        .next()
+        .filter(|program| !program.is_empty())
+        .ok_or_else(|| "empty EDITOR/VISUAL command".to_string())?;
+    Ok((program, iter.collect()))
+}
+
 /// Open `content` in `$EDITOR` (or `$VISUAL`). Returns `Ok(edited)` on
 /// success, or `Err(reason)` if the editor could not be launched / exited
 /// non-zero. The caller falls back to the inline TUI editor on `Err`.
@@ -6537,11 +6624,18 @@ fn edit_in_external_editor(
     let Some(editor) = crate::editor::editor_from_env_or_path() else {
         return Err("no external editor found; set VISUAL or EDITOR".to_string());
     };
+    let (program, editor_args) = parse_editor_command(&editor)?;
 
-    // Write content to a temp file with the right extension.
-    let dir = std::env::temp_dir();
-    let tmp_path = dir.join(filename_hint);
-    std::fs::write(&tmp_path, content).map_err(|e| format!("tmp write: {e}"))?;
+    // Write content to a private, unique temp file (0600 on Unix) with a safe suffix.
+    let suffix = safe_editor_suffix(filename_hint);
+    let mut tmp = tempfile::Builder::new()
+        .prefix("zerocode-edit-")
+        .suffix(&suffix)
+        .tempfile()
+        .map_err(|e| format!("tmp create: {e}"))?;
+    std::io::Write::write_all(tmp.as_file_mut(), content.as_bytes())
+        .map_err(|e| format!("tmp write: {e}"))?;
+    let tmp_path = tmp.path().to_path_buf();
 
     // Suspend TUI: leave alternate screen + disable raw mode so the
     // child process gets a normal terminal.
@@ -6553,11 +6647,11 @@ fn edit_in_external_editor(
     );
     let _ = disable_raw_mode();
 
-    // Launch via `sh -c` so $EDITOR values with flags (e.g. "vim -u NONE",
-    // "code --wait") work correctly.
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{} \"{}\"", editor, tmp_path.display()))
+    // Launch directly via argv without `sh -c` so neither $EDITOR nor the temp
+    // file path is interpreted by a shell.
+    let status = std::process::Command::new(&program)
+        .args(&editor_args)
+        .arg(&tmp_path)
         .status();
 
     // Restore TUI.
@@ -6578,19 +6672,10 @@ fn edit_in_external_editor(
 
     match status {
         Ok(s) if s.success() => {
-            let edited =
-                std::fs::read_to_string(&tmp_path).map_err(|e| format!("tmp read: {e}"))?;
-            let _ = std::fs::remove_file(&tmp_path);
-            Ok(edited)
+            std::fs::read_to_string(&tmp_path).map_err(|e| format!("tmp read: {e}"))
         }
-        Ok(s) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(format!("{editor} exited with {s}"))
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(format!("failed to launch {editor}: {e}"))
-        }
+        Ok(s) => Err(format!("{editor} exited with {s}")),
+        Err(e) => Err(format!("failed to launch {editor}: {e}")),
     }
 }
 
@@ -6598,10 +6683,235 @@ fn edit_in_external_editor(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
+    async fn client_binding_query_owns_printable_outer_keys_and_paste() {
+        use crate::keymap::{Chord, ConfigTabAction as A, RebindableActions};
+        let _g = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcClient::with_rpc(Arc::new(
+            crate::jsonrpc::RpcOutbound::new(tx),
+        )));
+        let mut manager = App::new(rpc, dir.path());
+        manager.section = ConfigSection::Zerocode;
+        // Drive the production pane API to Bindings, the fourth section.
+        for _ in 0..3 {
+            manager
+                .zerocode
+                .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        manager
+            .zerocode
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let mut term = Terminal::with_options(
+            WideCellCleanupBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 120, 40)),
+            },
+        )
+        .unwrap();
+        manager
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+                &mut term,
+            )
+            .await
+            .unwrap();
+        crate::keymap::overrides::set_row(
+            "config_tab",
+            A::SectionNext.key().split_once('.').unwrap().1,
+            vec![Chord::char('d'), Chord::key(KeyCode::Tab)],
+        );
+        assert_eq!(
+            A::from_chord(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
+            Some(A::SectionNext)
+        );
+        manager.filter = Some("daemon filter".into());
+        manager.edit_buf = "daemon draft".into();
+        let before = std::fs::read(crate::config::config_path(dir.path())).unwrap();
+        manager
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+                &mut term,
+            )
+            .await
+            .unwrap();
+        manager.handle_paste("qj?\n").await;
+        assert!(manager.section == ConfigSection::Zerocode);
+        assert!(manager.wants_text_input());
+        assert_eq!(manager.filter.as_deref(), Some("daemon filter"));
+        assert_eq!(manager.edit_buf, "daemon draft");
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| manager.draw_into(frame, frame.area()))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(text.contains("dqj?"), "{text}");
+        assert!(
+            text.contains("browse matches"),
+            "client footer must render: {text}"
+        );
+        assert_eq!(
+            before,
+            std::fs::read(crate::config::config_path(dir.path())).unwrap()
+        );
+        manager
+            .handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut term)
+            .await
+            .unwrap();
+        assert!(manager.section == ConfigSection::Zeroclaw);
+        manager.cycle_section(1);
+        assert!(!manager.zerocode.wants_text_input());
+        crate::keymap::overrides::reset();
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
+    async fn connection_editor_hints_follow_outer_section_routing() {
+        use crate::keymap::{
+            Chord, ConfigEditorAction as E, ConfigTabAction as A, RebindableActions,
+        };
+        let _g = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcClient::with_rpc(Arc::new(
+            crate::jsonrpc::RpcOutbound::new(tx),
+        )));
+        let mut manager = App::new(rpc, dir.path());
+        manager.section = ConfigSection::Zerocode;
+        // Connection is the sixth section; its first field is the URI editor.
+        for _ in 0..5 {
+            manager
+                .zerocode
+                .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        for _ in 0..2 {
+            manager
+                .zerocode
+                .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        assert!(manager.zerocode.wants_text_input());
+        let save = Chord::with(KeyCode::F(9), KeyModifiers::ALT);
+        crate::keymap::overrides::set_row(
+            "config_editor",
+            E::Save.key().split_once('.').unwrap().1,
+            vec![Chord::key(KeyCode::Tab), save.clone()],
+        );
+        crate::keymap::overrides::set_row(
+            "config_tab",
+            A::SectionNext.key().split_once('.').unwrap().1,
+            vec![Chord::char('n'), Chord::key(KeyCode::Tab)],
+        );
+        let entries = manager.zerocode.help_context().entries;
+        let advertised = |key: &str, action: &str| {
+            entries
+                .iter()
+                .any(|e| e.keys.contains(&key.to_string()) && e.action == crate::i18n::t(action))
+        };
+        assert!(advertised(&save.display(), "zc-config-footer-action-save"));
+        assert!(advertised("Tab", "zc-config-footer-action-save"));
+        assert!(!advertised("Tab", "zc-zerocode-hint-section"));
+        assert!(!advertised("n", "zc-zerocode-hint-section"));
+        let mut term = Terminal::with_options(
+            WideCellCleanupBackend::new(std::io::stdout()),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 120, 40)),
+            },
+        )
+        .unwrap();
+        manager.handle_paste("ws://127.0.0.1:42617").await;
+        manager
+            .handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut term)
+            .await
+            .unwrap();
+        assert!(manager.section == ConfigSection::Zerocode);
+        assert!(!manager.zerocode.wants_text_input());
+        assert_eq!(
+            crate::config::ensure_and_load(dir.path())
+                .unwrap()
+                .connection
+                .wss
+                .uri
+                .as_deref(),
+            Some("ws://127.0.0.1:42617")
+        );
+        manager
+            .handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &mut term)
+            .await
+            .unwrap();
+        assert!(manager.section == ConfigSection::Zeroclaw);
+        crate::keymap::overrides::reset();
+    }
+
     #[test]
     fn mouse_shift_capture_uses_xtshiftescape_sequences() {
         assert_eq!(mouse_shift_capture_sequence(true), "\x1b[>1s");
         assert_eq!(mouse_shift_capture_sequence(false), "\x1b[>0s");
+    }
+
+    #[test]
+    fn safe_editor_suffix_strips_traversal_and_shell_metachars() {
+        assert_eq!(safe_editor_suffix("SOUL.md"), ".md");
+        assert_eq!(safe_editor_suffix("config.toml"), ".toml");
+        assert_eq!(safe_editor_suffix("../../foo.md"), ".md");
+        assert_eq!(safe_editor_suffix("../../.bashrc"), ".txt");
+        assert_eq!(safe_editor_suffix("$(touch /tmp/pwn).md"), ".md");
+        assert_eq!(safe_editor_suffix("evil.\"$(id)\""), ".txt");
+        assert_eq!(safe_editor_suffix("noext"), ".txt");
+    }
+
+    #[test]
+    fn parse_editor_command_splits_flags_without_shell() {
+        assert_eq!(
+            parse_editor_command(r#"editor --label '' --title """#)
+                .unwrap()
+                .1,
+            ["--label", "", "--title", ""]
+        );
+        assert!(parse_editor_command("'' --wait").is_err());
+        assert_eq!(
+            parse_editor_command("vim -u NONE").unwrap(),
+            (
+                "vim".to_string(),
+                vec!["-u".to_string(), "NONE".to_string()]
+            )
+        );
+        assert_eq!(
+            parse_editor_command("\"/Applications/Visual Studio Code.app/code\" --wait").unwrap(),
+            (
+                "/Applications/Visual Studio Code.app/code".to_string(),
+                vec!["--wait".to_string()]
+            )
+        );
+        assert_eq!(
+            parse_editor_command("\"C:\\Program Files\\Microsoft VS Code\\Code.exe\" --wait")
+                .unwrap(),
+            (
+                "C:\\Program Files\\Microsoft VS Code\\Code.exe".to_string(),
+                vec!["--wait".to_string()]
+            )
+        );
+        assert!(parse_editor_command("vim \"unterminated").is_err());
+        assert!(parse_editor_command("   ").is_err());
     }
 
     #[test]
@@ -6636,6 +6946,29 @@ mod tests {
             Some("zc-config-status-invalid-float")
         );
         assert_eq!(scalar_validation_status_key(PropKind::Float, "0.7"), None);
+    }
+
+    /// The daemon refuses text that `str::parse` reads as infinity or NaN for
+    /// a float field, so the edit is refused here before it is sent. Finite
+    /// edge values still pass.
+    #[test]
+    fn config_scalar_validation_refuses_non_finite_float() {
+        for text in [
+            "inf", "+inf", "-inf", "Infinity", "infinity", "NaN", "nan", "1e999", "-1e999",
+        ] {
+            assert_eq!(
+                scalar_validation_status_key(PropKind::Float, text),
+                Some("zc-config-status-invalid-float"),
+                "{text}"
+            );
+        }
+        for text in ["-0.0", "5e-324", "1.7976931348623157e308", "5"] {
+            assert_eq!(
+                scalar_validation_status_key(PropKind::Float, text),
+                None,
+                "{text}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -7980,7 +8313,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_save_dispatches_scalar_choice_and_array_values_with_resolved_shortcut() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8040,7 +8376,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_cancel_and_mouse_discard_never_write_the_field_draft() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8100,7 +8439,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_left_out_of_changed_choice_asks_before_discarding() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8131,7 +8473,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_staged_secret_map_key_counts_as_pending() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8156,7 +8501,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_filtered_choice_cancel_clears_filter_before_canceling() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8206,7 +8554,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "env_test_lock and TEST_GUARD serialize global state; no spawned task locks either"
+    )]
     async fn config_connection_paste_and_resolved_actions_leave_parked_draft_untouched() {
         let _env = crate::test_support::env_test_lock();
         let _keys = crate::keymap::overrides::TEST_GUARD
@@ -8266,7 +8617,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_alt_section_binding_parks_scalar_draft_without_inserting_text() {
         let _keys = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8318,7 +8672,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_personality_save_preserves_content_baseline_and_second_save() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8368,7 +8725,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_personality_failed_external_import_keeps_draft_for_inline_retry() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8419,7 +8779,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn config_personality_keyboard_departure_stays_or_discards_without_writes() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8449,7 +8812,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_requires_confirmation_and_refreshes_each_family() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8546,7 +8912,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_blank_unchanged_and_cancel_send_no_rpc() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8582,7 +8951,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_failure_keeps_editable_name_and_requires_reconfirmation() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8649,7 +9021,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_lost_reply_reconciles_before_another_mutation() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8738,7 +9113,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_refresh_failure_does_not_retry_committed_mutation() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8780,7 +9158,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_is_rebindable_and_excludes_other_rows() {
         use crate::keymap::{Chord, ConfigTabAction};
         let _guard = crate::keymap::overrides::TEST_GUARD
@@ -8838,7 +9219,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_settings_cancel_preserves_context_and_rebinding() {
         use crate::keymap::Chord;
         let _guard = crate::keymap::overrides::TEST_GUARD
@@ -8886,7 +9270,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_settings_excludes_non_alias_paths_and_search_input() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -8924,7 +9311,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_is_cleared_when_switching_sections() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9078,7 +9468,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_detail_row_click_routes_keyboard_to_the_list() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()
@@ -9159,7 +9552,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn provider_alias_rename_add_mouse_and_keyboard_open_without_mutation() {
         use crate::keymap::Chord;
         let _guard = crate::keymap::overrides::TEST_GUARD
@@ -10029,7 +10425,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "TEST_GUARD serializes keymap-override tests; no spawned task locks it"
+    )]
     async fn multiline_save_refreshes_once_and_keeps_tab_and_cursor() {
         let _guard = crate::keymap::overrides::TEST_GUARD
             .lock()

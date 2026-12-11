@@ -4,13 +4,12 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use crate::agent::loop_::scrub_for_export;
-use crate::agent::turn::redact::scrub_credentials_value;
 use crate::hooks::traits::{HookHandler, HookResult};
 use zeroclaw_api::hook::ToolCallHookContext;
 use zeroclaw_api::tool::ToolResult;
 use zeroclaw_config::schema::WebhookAuditConfig;
 use zeroclaw_infra::net_guard::{Nat64Prefix, PrivateNetworkAccess, ResolvedDestination};
+use zeroclaw_infra::redact::{scrub_credentials_value, scrub_for_export};
 
 struct WebhookUrlPolicy {
     url: reqwest::Url,

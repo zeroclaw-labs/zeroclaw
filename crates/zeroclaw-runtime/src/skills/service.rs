@@ -658,17 +658,26 @@ mod tests {
     fn resolve_effective_skills_builtin_only_vs_all_user_skills_dropped() {
         let (dir, mut cfg) = fixture(&["core"]);
         cfg.config_path = dir.path().join("config.toml");
+        cfg.runtime_profiles.insert(
+            "docs".into(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                builtin_skills: Some(true),
+                ..Default::default()
+            },
+        );
         cfg.agents.insert(
             "default".into(),
             zeroclaw_config::schema::AliasedAgentConfig {
                 skill_bundles: vec!["core".into()],
+                runtime_profile: "docs".into(),
                 ..Default::default()
             },
         );
         let svc = SkillsService::new(&cfg, dir.path());
 
-        // (a) nothing configured → only the built-in skill, no dropped
-        // operator-provided candidates.
+        // (a) nothing configured beyond the built-in skills the profile turns
+        // on → only the built-in skill, no dropped operator-provided
+        // candidates.
         super::super::cache::invalidate();
         let empty = svc.resolve_effective_skills("default").unwrap();
         assert_eq!(empty.skills.len(), 1);

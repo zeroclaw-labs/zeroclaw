@@ -13,7 +13,6 @@ use crate::security::ingress::{IngressPolicy, steering_policy};
 use crate::sop::{SopAuditLogger, SopEngine};
 use crate::tools::{self, Tool};
 use anyhow::{Context, Result};
-use chrono::{Datelike, Timelike};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::Path;
@@ -48,6 +47,15 @@ type SessionModelProvider = (
 struct TurnModelSelection {
     selector: String,
     allowed_provider_refs: Option<Arc<HashSet<String>>>,
+}
+
+/// The physical target and handle for one turn. Adapter-built routers continue
+/// to decode the original selector; a supplied route provider receives its model.
+struct ResolvedTurnRoute {
+    dispatch_model: String,
+    selected_route: zeroclaw_providers::router::ResolvedModelRoute,
+    allowed_provider_refs: Option<Arc<HashSet<String>>>,
+    provider: Option<Box<dyn ModelProvider>>,
 }
 
 /// [`build_session_model_provider`] with the provider obtained from
@@ -615,6 +623,13 @@ pub struct Agent {
     /// advertises persistent-memory isolation. Set from the same builder value
     /// that installs `NoneMemory` and forces `auto_save` off.
     inject_memory: bool,
+    /// The `## Project Context` text and its source-file manifest, captured on
+    /// the first build that loads identity content and reused by this live
+    /// `Agent`. This state is not persisted: a resumed session in a fresh agent
+    /// reads the files again. Empty captures are retried on the next build.
+    /// Even a deleted `BOOTSTRAP.md` stays in the snapshot until explicit
+    /// [`Agent::reload_personality`] or a new agent, preserving the cache prefix.
+    identity_snapshot: std::sync::OnceLock<crate::agent::prompt::IdentitySnapshot>,
     /// The shell this agent's runtime adapter will spawn, so the system
     /// prompt reports the dialect the agent actually executes under.
     /// `None` for a shell-less runtime.
@@ -622,7 +637,7 @@ pub struct Agent {
     /// Cross-channel HITL: resolved from the active risk profile's
     /// `approval_route`. When set, the per-turn approval bridge asks the named
     /// approver channel (bounded + fail-closed) instead of the originating
-    /// fan-out. `None` ⇒ today's behavior. See EPIC B.
+    /// fan-out. `None` ⇒ today's behavior.
     approval_route: Option<zeroclaw_config::autonomy::ApprovalRoute>,
     /// Activated MCP tools for deferred loading mode.
     /// When MCP deferred loading is enabled, tools are activated via `tool_search`
@@ -1457,6 +1472,7 @@ impl AgentBuilder {
             // memory tools and installs `NoneMemory` also withholds MEMORY.md
             // from the prompt.
             inject_memory: !exclude_memory,
+            identity_snapshot: std::sync::OnceLock::new(),
             shell_profile: self.shell_profile,
             activated_tools: self.activated_tools,
             tool_search: None,
@@ -1559,17 +1575,10 @@ impl Agent {
 
     /// Prefixes a user message with the current date/time in the labeled
     /// shape both embedded Agent turn paths store in history, including the
-    /// streamed path used by RPC and ACP. Other runtime owners format their
-    /// own user-message envelopes independently.
+    /// streamed path used by RPC and ACP. `prompt::timestamp_user_message`
+    /// owns that shape.
     fn enrich_user_message(&self, user_message: &str) -> String {
-        let now = self.current_turn_datetime();
-        let (year, month, day) = (now.year(), now.month(), now.day());
-        let (hour, minute, second) = (now.hour(), now.minute(), now.second());
-        let tz = now.format("%Z");
-        let date_str =
-            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} {tz}");
-
-        format!("[CURRENT DATE & TIME: {date_str}]\n\n{user_message}")
+        crate::agent::prompt::timestamp_user_message(&self.current_turn_datetime(), user_message)
     }
 
     pub fn set_channel_name(&mut self, name: String) {
@@ -1862,6 +1871,68 @@ impl Agent {
         )
     }
 
+    /// Re-read the workspace personality files (`AGENTS.md`, `SOUL.md`, ...)
+    /// and rebuild the system prompt from them. A session otherwise keeps the
+    /// text it captured on its first build, so edits reach new sessions only.
+    /// Returns whether the rendered text replaced a different one; a change
+    /// alters the system prompt, which heads the cached prefix, so the next
+    /// request may reuse less of the provider's cache. Read or rebuild errors,
+    /// or losing every previously loaded file, keep the prior context intact.
+    pub fn reload_personality(&mut self) -> Result<bool> {
+        let fresh = crate::agent::prompt::render_identity_snapshot(
+            Some(&self.identity_config),
+            &self.agent_workspace_dir,
+            self.inject_memory,
+        )?;
+        if fresh.files.is_empty()
+            && self
+                .identity_snapshot
+                .get()
+                .is_some_and(|previous| !previous.files.is_empty())
+        {
+            anyhow::bail!("No personality files loaded; keeping the previous context");
+        }
+        if fresh.is_empty() {
+            if self.identity_snapshot.get().is_some() {
+                anyhow::bail!("No identity content loaded; keeping the previous context");
+            }
+            // A valid AIEOS-only identity can be cached, but an empty render
+            // during a temporary gap must be retried on the next build.
+            return Ok(false);
+        }
+        // An empty initial render is not pinned, but its system message is
+        // still the context being replaced when files become available.
+        // Reuse that message as the evidence of a prior build.
+        let changed = self.identity_snapshot.get().map_or_else(
+            || {
+                matches!(
+                    self.history.first(),
+                    Some(ConversationMessage::Chat(message)) if message.role == "system"
+                )
+            },
+            |previous| previous.text != fresh.text,
+        );
+        let previous = self.identity_snapshot.take();
+        let _ = self.identity_snapshot.set(fresh);
+        if changed {
+            let dispatcher = tool_dispatcher_for_provider(
+                &self.config,
+                self.model_provider.as_ref(),
+                &self.model_name,
+            );
+            if let Err(error) = self.rebuild_system_prompt_for_dispatcher(dispatcher.as_ref()) {
+                // Rebuild only mutates history after successful prompt assembly.
+                // Restore the matching snapshot before reporting a failed reload.
+                let _ = self.identity_snapshot.take();
+                if let Some(previous) = previous {
+                    let _ = self.identity_snapshot.set(previous);
+                }
+                return Err(error);
+            }
+        }
+        Ok(changed)
+    }
+
     pub fn clear_history(&mut self) {
         self.history.clear();
         self.history_has_trim_breadcrumb = false;
@@ -1913,10 +1984,15 @@ impl Agent {
         &self,
         messages: &[ChatMessage],
         effective_model: &str,
+        routed_provider: Option<(&str, &dyn ModelProvider)>,
     ) -> Option<String> {
         // Bypass the cache when a per-turn memory preamble the key cannot see
         // will be injected downstream (see `memory_injection_active`), or when
         // hooks/tools can change the final provider request after this point.
+        let (provider_name, provider) = routed_provider.unwrap_or((
+            self.model_provider_name.as_str(),
+            self.model_provider.as_ref(),
+        ));
         if self.temperature != Some(0.0)
             || self.response_cache.is_none()
             || self.memory_injection_active()
@@ -1929,9 +2005,7 @@ impl Agent {
                 .is_some_and(|runner| !runner.is_empty())
             || !self.tools.is_empty()
             || self.activated_tools.is_some()
-            || !self
-                .model_provider
-                .has_stable_request_identity(effective_model)
+            || !provider.has_stable_request_identity(effective_model)
         {
             return None;
         }
@@ -1947,10 +2021,10 @@ impl Agent {
         let transcript = Self::encode_response_cache_transcript(messages);
         let provider_model_identity = format!(
             "provider={}:{};alias={}:{};model={}:{}",
-            self.model_provider_name.len(),
-            self.model_provider_name,
-            self.model_provider.alias().len(),
-            self.model_provider.alias(),
+            provider_name.len(),
+            provider_name,
+            provider.alias().len(),
+            provider.alias(),
             effective_model.len(),
             effective_model,
         );
@@ -3045,6 +3119,49 @@ impl Agent {
         .await
     }
 
+    /// Compose an ACP backchannel agent from its session's capability sources.
+    /// The prepared memory belongs to this agent. Delegates inherit the capability
+    /// sources and resolve their target agent's memory at admission.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn from_acp_session_with_capabilities(
+        config: &Config,
+        agent_alias: &str,
+        workspace: &Path,
+        session_memory: Arc<dyn Memory>,
+        initialize_mcp: bool,
+        exclude_memory: bool,
+        capabilities: &crate::composition::RuntimeCapabilities,
+        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
+        sop_audit: Option<Arc<SopAuditLogger>>,
+        canvas: Option<tools::CanvasStore>,
+        store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
+        live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+        execution: Option<AgentExecutionCapability>,
+    ) -> Result<Self> {
+        Self::build_with_capabilities(
+            config,
+            agent_alias,
+            capabilities,
+            Some(session_memory),
+            CapabilityOrigin::Adapter,
+            Some(workspace),
+            initialize_mcp,
+            true,
+            exclude_memory,
+            true,
+            None,
+            sop_engine,
+            sop_audit,
+            canvas,
+            store,
+            live_config,
+            None,
+            None,
+            execution,
+        )
+        .await
+    }
+
     /// Build an agent whose provider, memory, observer and supplied tools come
     /// from `capabilities` rather than from config factories.
     ///
@@ -3064,6 +3181,7 @@ impl Agent {
             config,
             agent_alias,
             capabilities,
+            None,
             CapabilityOrigin::Supplied { principal },
             None,
             true,
@@ -3251,6 +3369,7 @@ impl Agent {
             config,
             agent_alias,
             &capabilities,
+            None,
             origin,
             session_cwd,
             initialize_mcp,
@@ -3275,6 +3394,7 @@ impl Agent {
         config: &Config,
         agent_alias: &str,
         capabilities: &crate::composition::RuntimeCapabilities,
+        session_memory: Option<Arc<dyn Memory>>,
         origin: CapabilityOrigin<'_>,
         session_cwd: Option<&Path>,
         initialize_mcp: bool,
@@ -3368,7 +3488,10 @@ impl Agent {
                     );
                 }
             };
-        let memory: Arc<dyn Memory> = capabilities.agent_memory(config, agent_alias).await?;
+        let memory = match session_memory {
+            Some(memory) => memory,
+            None => capabilities.agent_memory(config, agent_alias).await?,
+        };
 
         let tool_config = Arc::new(config.clone());
         let tool_request = crate::composition::ToolRequest {
@@ -3932,7 +4055,24 @@ impl Agent {
             Some(mgr) => (mgr.autonomy_level(), mgr.always_ask_tools()),
             None => (self.autonomy_level, Vec::new()),
         };
+        let identity_snapshot = if let Some(snapshot) = self.identity_snapshot.get() {
+            std::borrow::Cow::Borrowed(snapshot.text.as_str())
+        } else {
+            let fresh = crate::agent::prompt::render_identity_snapshot(
+                Some(&self.identity_config),
+                &self.agent_workspace_dir,
+                self.inject_memory,
+            )?;
+            if fresh.is_empty() {
+                std::borrow::Cow::Owned(fresh.text)
+            } else {
+                std::borrow::Cow::Borrowed(
+                    self.identity_snapshot.get_or_init(|| fresh).text.as_str(),
+                )
+            }
+        };
         let ctx = PromptContext {
+            identity_snapshot: Some(identity_snapshot.as_ref()),
             workspace_dir: &self.workspace_dir,
             agent_workspace_dir: &self.agent_workspace_dir,
             model_name: &self.model_name,
@@ -3983,6 +4123,25 @@ impl Agent {
         Ok(crate::agent::system_prompt::finalize_system_prompt(
             prompt, max_chars,
         ))
+    }
+
+    /// Put the system prompt at the head of history when it is missing: a
+    /// new session, or a restored one whose seed-time build failed (seeding
+    /// keeps the conversation either way). A build error fails the turn
+    /// rather than sending the conversation without its instructions.
+    fn ensure_system_prompt(&mut self) -> Result<()> {
+        if matches!(
+            self.history.first(),
+            Some(ConversationMessage::Chat(message)) if message.role == "system"
+        ) {
+            return Ok(());
+        }
+        let system_prompt = self.build_system_prompt()?;
+        self.history.insert(
+            0,
+            ConversationMessage::Chat(ChatMessage::system(system_prompt)),
+        );
+        Ok(())
     }
 
     fn rebuild_system_prompt_for_dispatcher(
@@ -4036,12 +4195,16 @@ impl Agent {
     fn try_apply_model_switch(
         &mut self,
         current_effective_model: &str,
+        routed_provider_name: Option<&str>,
         new_model_provider: String,
         new_model: String,
     ) -> Option<String> {
-        // Same-provider, same-model: nothing to do. The request is owned by
-        // the completed tool-loop scope, so there is no persistent slot to clear.
-        if new_model_provider == self.model_provider_name && new_model == current_effective_model {
+        // A turn-local provider can serve the same model name as the session
+        // provider. An explicit switch must still install the requested handle.
+        if routed_provider_name.is_none()
+            && new_model_provider == self.model_provider_name
+            && new_model == current_effective_model
+        {
             return None;
         }
 
@@ -4050,7 +4213,10 @@ impl Agent {
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
             &format!(
                 "Model switch detected in turn_streamed: {} {} -> {} {}",
-                self.model_provider_name, current_effective_model, new_model_provider, new_model
+                routed_provider_name.unwrap_or(&self.model_provider_name),
+                current_effective_model,
+                new_model_provider,
+                new_model
             )
         );
 
@@ -4203,6 +4369,40 @@ impl Agent {
         Ok(TurnModelSelection {
             selector: self.model_name.clone(),
             allowed_provider_refs: None,
+        })
+    }
+
+    fn resolve_turn_route(&self, user_message: &str) -> Result<ResolvedTurnRoute> {
+        let selection = self.classify_model(user_message)?;
+        let selected_route = self.model_route_resolver.resolve(&selection.selector);
+        let mut dispatch_model = selection.selector;
+        let mut provider = None;
+        if let Some(binding) = &self.supplied_capabilities
+            && selected_route.kind == zeroclaw_providers::router::RouteResolutionKind::MatchedHint
+        {
+            let config = self.full_config().ok_or_else(|| {
+                anyhow::Error::msg("a supplied model route requires the agent's config snapshot")
+            })?;
+            let scoped_config = selection
+                .allowed_provider_refs
+                .as_deref()
+                .map(|allowed| super::loop_::effort_scoped_provider_config(config, allowed));
+            provider = Some(binding.capabilities.model_provider(
+                &crate::composition::ProviderRequest {
+                    config: scoped_config.as_deref().unwrap_or(config),
+                    agent_alias: &self.agent_alias,
+                    provider_ref: Some(&selected_route.provider_name),
+                    model: Some(&selected_route.model),
+                    principal: binding.principal.as_ref(),
+                },
+            )?);
+            dispatch_model = selected_route.model.clone();
+        }
+        Ok(ResolvedTurnRoute {
+            dispatch_model,
+            selected_route,
+            allowed_provider_refs: selection.allowed_provider_refs,
+            provider,
         })
     }
 
@@ -4401,13 +4601,7 @@ impl Agent {
             ));
         }
 
-        if self.history.is_empty() {
-            let system_prompt = self.build_system_prompt()?;
-            self.history
-                .push(ConversationMessage::Chat(ChatMessage::system(
-                    system_prompt,
-                )));
-        }
+        self.ensure_system_prompt()?;
 
         // Pin one config generation for this whole turn BEFORE resolving a
         // route, so the provider this turn may rebuild and the limits it
@@ -4418,14 +4612,19 @@ impl Agent {
         let repetition_guard =
             std::sync::Mutex::new(super::turn::repetition::RepetitionGuard::default());
 
-        let model_selection = self.classify_model(user_message)?;
-        let effective_model = model_selection.selector;
-        let attempt_allowlist = model_selection.allowed_provider_refs;
-        let selected_route = self.model_route_resolver.resolve(&effective_model);
+        let ResolvedTurnRoute {
+            dispatch_model: effective_model,
+            selected_route,
+            allowed_provider_refs: attempt_allowlist,
+            provider: routed_provider,
+        } = self.resolve_turn_route(user_message)?;
         let context_limits =
             self.context_limits_for_route(&selected_route.provider_name, &selected_route.model);
 
         let turn_id = Self::new_turn_id();
+        // This frame owns the turn id and any model-switch rounds, so it
+        // backstops the turn's elicitation hint record on every exit.
+        let _hint_scope = crate::agent::loop_::TurnHintScope::new(&turn_id);
         let turn_observer = Arc::clone(&self.observer);
         let mut guard = crate::observability::AgentTurnGuard::start(
             turn_observer.as_ref(),
@@ -4473,7 +4672,7 @@ impl Agent {
                     let (vision_provider_box, _degrade_strip_images) =
                         crate::agent::turn::vision_route::resolve_vision_provider_with_allowed_refs(
                             self.full_config(),
-                            self.model_provider.as_ref(),
+                            routed_provider.as_deref().unwrap_or(self.model_provider.as_ref()),
                             &base_provider_messages,
                             &self.multimodal_config,
                             &selected_route.provider_name,
@@ -4486,7 +4685,12 @@ impl Agent {
                         .await?;
                     let (active_provider, active_model): (&dyn ModelProvider, &str) =
                         vision_provider_box.as_ref().map_or(
-                            (self.model_provider.as_ref(), effective_model.as_str()),
+                            (
+                                routed_provider
+                                    .as_deref()
+                                    .unwrap_or(self.model_provider.as_ref()),
+                                effective_model.as_str(),
+                            ),
                             |resolved| (resolved.provider.as_ref(), resolved.model.as_str()),
                         );
                     Ok::<_, anyhow::Error>(tool_dispatcher_for_provider(
@@ -4519,7 +4723,13 @@ impl Agent {
         };
 
         let provider_messages = active_dispatcher.to_provider_messages(&self.history);
-        let cache_key = self.response_cache_key_for_messages(&provider_messages, &effective_model);
+        let cache_key = self.response_cache_key_for_messages(
+            &provider_messages,
+            &effective_model,
+            routed_provider
+                .as_deref()
+                .map(|provider| (selected_route.provider_name.as_str(), provider)),
+        );
 
         if let (Some(cache), Some(key)) = (&self.response_cache, &cache_key) {
             if let Ok(Some(cached)) = cache.get(key) {
@@ -4582,7 +4792,9 @@ impl Agent {
                     crate::agent::loop_::ToolLoop {
                         exec: crate::agent::loop_::ResolvedAgentExecution::resolve(
                             crate::agent::loop_::ResolvedModelAccess {
-                                model_provider: self.model_provider.as_ref(),
+                                model_provider: routed_provider
+                                    .as_deref()
+                                    .unwrap_or(self.model_provider.as_ref()),
                                 provider_name: &selected_route.provider_name,
                                 model: &selected_route.model,
                                 dispatch_model: &effective_model,
@@ -4945,19 +5157,12 @@ impl Agent {
         }
 
         // ── Preamble (identical to turn) ───────────────────────────────
-        if self.history.is_empty() {
-            let system_prompt = self
-                .build_system_prompt()
-                .map_err(|error| StreamedTurnError {
-                    error,
-                    committed_response: String::new(),
-                    new_messages: Vec::new(),
-                })?;
-            self.history
-                .push(ConversationMessage::Chat(ChatMessage::system(
-                    system_prompt,
-                )));
-        }
+        self.ensure_system_prompt()
+            .map_err(|error| StreamedTurnError {
+                error,
+                committed_response: String::new(),
+                new_messages: Vec::new(),
+            })?;
 
         let mut new_msgs: Vec<ConversationMessage> = Vec::new();
         // Pin one config generation for this whole turn BEFORE resolving a
@@ -4970,17 +5175,23 @@ impl Agent {
         // `effective_model` is `mut` so a `model_switch` requested mid-turn
         // (handled in the round loop's `ModelSwitchRequested` arm via
         // `try_apply_model_switch`) can rebind it for later rounds
-        let model_selection =
-            self.classify_model(user_message)
-                .map_err(|error| StreamedTurnError {
-                    error,
-                    committed_response: String::new(),
-                    new_messages: Vec::new(),
-                })?;
-        let mut effective_model = model_selection.selector;
-        let attempt_allowlist = model_selection.allowed_provider_refs;
-        let mut selected_route = self.model_route_resolver.resolve(&effective_model);
+        let ResolvedTurnRoute {
+            dispatch_model: mut effective_model,
+            mut selected_route,
+            allowed_provider_refs: attempt_allowlist,
+            provider: mut routed_provider,
+        } = self
+            .resolve_turn_route(user_message)
+            .map_err(|error| StreamedTurnError {
+                error,
+                committed_response: String::new(),
+                new_messages: Vec::new(),
+            })?;
         let turn_id = Self::new_turn_id();
+        // This frame owns the turn id and the model-switch round loop, so it
+        // backstops the turn's elicitation hint record on every exit — a
+        // switch round that fails to rebuild its provider included.
+        let _hint_scope = crate::agent::loop_::TurnHintScope::new(&turn_id);
         let mut committed_response = String::new();
         // Requested-vs-served divergence for THIS turn. Source of truth is the
         // task-local record inside `zeroclaw_providers::reliable`, consumed
@@ -5009,7 +5220,7 @@ impl Agent {
                     let (vision_provider_box, _degrade_strip_images) =
                         crate::agent::turn::vision_route::resolve_vision_provider_with_allowed_refs(
                             self.full_config(),
-                            self.model_provider.as_ref(),
+                            routed_provider.as_deref().unwrap_or(self.model_provider.as_ref()),
                             &base_provider_messages,
                             &self.multimodal_config,
                             &selected_route.provider_name,
@@ -5022,7 +5233,12 @@ impl Agent {
                         .await?;
                     let (active_provider, active_model): (&dyn ModelProvider, &str) =
                         vision_provider_box.as_ref().map_or(
-                            (self.model_provider.as_ref(), effective_model.as_str()),
+                            (
+                                routed_provider
+                                    .as_deref()
+                                    .unwrap_or(self.model_provider.as_ref()),
+                                effective_model.as_str(),
+                            ),
                             |resolved| (resolved.provider.as_ref(), resolved.model.as_str()),
                         );
                     Ok::<_, anyhow::Error>(tool_dispatcher_for_provider(
@@ -5070,7 +5286,13 @@ impl Agent {
         };
 
         let provider_messages = active_dispatcher.to_provider_messages(&self.history);
-        let cache_key = self.response_cache_key_for_messages(&provider_messages, &effective_model);
+        let cache_key = self.response_cache_key_for_messages(
+            &provider_messages,
+            &effective_model,
+            routed_provider
+                .as_deref()
+                .map(|provider| (selected_route.provider_name.as_str(), provider)),
+        );
 
         if let (Some(cache), Some(key)) = (&self.response_cache, &cache_key) {
             if let Ok(Some(cached)) = cache.get(key) {
@@ -5227,7 +5449,9 @@ impl Agent {
                         crate::agent::loop_::ToolLoop {
                             exec: crate::agent::loop_::ResolvedAgentExecution::resolve(
                                 crate::agent::loop_::ResolvedModelAccess {
-                                    model_provider: self.model_provider.as_ref(),
+                                    model_provider: routed_provider
+                                        .as_deref()
+                                        .unwrap_or(self.model_provider.as_ref()),
                                     provider_name: &selected_route.provider_name,
                                     model: &selected_route.model,
                                     dispatch_model: &effective_model,
@@ -5614,6 +5838,9 @@ impl Agent {
                         crate::agent::loop_::is_model_switch_requested(&error)
                         && let Some(new_effective_model) = self.try_apply_model_switch(
                             &effective_model,
+                            routed_provider
+                                .as_ref()
+                                .map(|_| selected_route.provider_name.as_str()),
                             new_model_provider,
                             new_model,
                         )
@@ -5639,6 +5866,8 @@ impl Agent {
                         }
                         let notice = self.trim_history(Some(&turn_id));
                         forward_history_trim_notice(&event_tx, notice).await;
+                        // Later rounds use the newly installed session provider.
+                        routed_provider = None;
                         effective_model = new_effective_model;
                         selected_route = self.model_route_resolver.resolve(&effective_model);
                         continue;
@@ -9006,7 +9235,7 @@ mod tests {
             crate::i18n::get_english_cli_string_with_args("turn-model-fallback-notice", &args);
         let french = crate::i18n::get_disk_override_cli_string_for_test(
             "fr",
-            include_str!("../../locales/fr/cli.ftl"),
+            include_str!("../../../zeroclaw-i18n/locales/fr/cli.ftl"),
             "turn-model-fallback-notice",
             &args,
         );
@@ -11231,6 +11460,410 @@ mod tests {
         }
     }
 
+    fn personality_snapshot_test_agent(workspace: &Path) -> Agent {
+        let mut agent = build_test_agent("test", "test-model", None);
+        agent.workspace_dir = workspace.to_path_buf();
+        agent.agent_workspace_dir = workspace.to_path_buf();
+        agent
+    }
+
+    fn prime_personality_snapshot(agent: &mut Agent) -> String {
+        let prompt = agent
+            .build_system_prompt_with_dispatcher(&NativeToolDispatcher)
+            .expect("initial prompt");
+        agent.history = vec![ConversationMessage::Chat(ChatMessage::system(
+            prompt.clone(),
+        ))];
+        prompt
+    }
+
+    fn assert_personality_prompt_unchanged(agent: &Agent, previous: &str) {
+        let ConversationMessage::Chat(system) = &agent.history[0] else {
+            panic!("system message");
+        };
+        assert_eq!(system.content, previous);
+        assert_eq!(
+            agent
+                .build_system_prompt_with_dispatcher(&NativeToolDispatcher)
+                .expect("cached prompt"),
+            previous
+        );
+    }
+
+    #[test]
+    fn reload_context_rejects_deletion_of_all_personality_files() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let agents_md = workspace.path().join("AGENTS.md");
+        std::fs::write(&agents_md, "KEEP_ORIGINAL_IDENTITY").unwrap();
+        let mut agent = personality_snapshot_test_agent(workspace.path());
+        let previous = prime_personality_snapshot(&mut agent);
+        std::fs::remove_file(&agents_md).unwrap();
+
+        let error = agent.reload_personality().expect_err("empty reload fails");
+        assert!(error.to_string().contains("No personality files loaded"));
+        assert_personality_prompt_unchanged(&agent, &previous);
+    }
+
+    #[test]
+    fn reload_context_rejects_unreadable_personality_files() {
+        for directory in [false, true] {
+            let workspace = tempfile::TempDir::new().unwrap();
+            let agents_md = workspace.path().join("AGENTS.md");
+            std::fs::write(&agents_md, "KEEP_ORIGINAL_IDENTITY").unwrap();
+            // A surviving file must not hide a partial read failure.
+            std::fs::write(workspace.path().join("SOUL.md"), "SURVIVING_SOUL").unwrap();
+            let mut agent = personality_snapshot_test_agent(workspace.path());
+            let previous = prime_personality_snapshot(&mut agent);
+            if directory {
+                std::fs::remove_file(&agents_md).unwrap();
+                std::fs::create_dir(&agents_md).unwrap();
+            } else {
+                std::fs::write(&agents_md, [0xff, 0xfe]).unwrap();
+            }
+
+            let error = agent.reload_personality().expect_err("bad read fails");
+            assert!(error.to_string().contains("AGENTS.md"));
+            assert_personality_prompt_unchanged(&agent, &previous);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_context_rejects_permission_denied_personality_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = tempfile::TempDir::new().unwrap();
+        let agents_md = workspace.path().join("AGENTS.md");
+        std::fs::write(&agents_md, "KEEP_ORIGINAL_IDENTITY").unwrap();
+        std::fs::write(workspace.path().join("SOUL.md"), "SURVIVING_SOUL").unwrap();
+        let mut agent = personality_snapshot_test_agent(workspace.path());
+        let previous = prime_personality_snapshot(&mut agent);
+        let permissions = std::fs::metadata(&agents_md).unwrap().permissions();
+        std::fs::set_permissions(&agents_md, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let read = std::fs::read_to_string(&agents_md);
+        let result = agent.reload_personality();
+        std::fs::set_permissions(&agents_md, permissions).unwrap();
+
+        // Privileged runners can read mode 000. The invalid-UTF-8 and directory
+        // cases above still exercise failed reads on those runners.
+        if read.is_ok() {
+            return;
+        }
+        assert_eq!(
+            read.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(
+            result
+                .expect_err("permission denial fails")
+                .to_string()
+                .contains("AGENTS.md")
+        );
+        assert_personality_prompt_unchanged(&agent, &previous);
+    }
+
+    #[test]
+    fn first_empty_personality_capture_is_retried() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let mut agent = personality_snapshot_test_agent(workspace.path());
+        let first = agent
+            .build_system_prompt_with_dispatcher(&NativeToolDispatcher)
+            .unwrap();
+        assert!(agent.identity_snapshot.get().is_none());
+        assert!(!agent.reload_personality().unwrap());
+        assert!(agent.identity_snapshot.get().is_none());
+
+        let agents_md = workspace.path().join("AGENTS.md");
+        std::fs::write(&agents_md, [0xff]).unwrap();
+        assert!(
+            agent
+                .build_system_prompt_with_dispatcher(&NativeToolDispatcher)
+                .is_err()
+        );
+        assert!(agent.identity_snapshot.get().is_none());
+        std::fs::write(&agents_md, "RECOVERED_IDENTITY").unwrap();
+        let recovered = agent
+            .build_system_prompt_with_dispatcher(&NativeToolDispatcher)
+            .unwrap();
+        assert!(!first.contains("RECOVERED_IDENTITY"));
+        assert!(recovered.contains("RECOVERED_IDENTITY"));
+        assert!(agent.identity_snapshot.get().is_some());
+        std::fs::write(&agents_md, "LATER_EDIT").unwrap();
+        assert_eq!(
+            agent
+                .build_system_prompt_with_dispatcher(&NativeToolDispatcher)
+                .unwrap(),
+            recovered
+        );
+    }
+
+    #[test]
+    fn reload_context_reports_new_files_after_an_empty_initial_prompt() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let mut agent = personality_snapshot_test_agent(workspace.path());
+        let first = prime_personality_snapshot(&mut agent);
+        assert!(agent.identity_snapshot.get().is_none());
+        assert!(!agent.reload_personality().unwrap());
+
+        std::fs::write(workspace.path().join("AGENTS.md"), "RECOVERED_IDENTITY").unwrap();
+        assert!(agent.reload_personality().unwrap());
+        let ConversationMessage::Chat(system) = &agent.history[0] else {
+            panic!("system message");
+        };
+        assert_ne!(system.content, first);
+        assert!(system.content.contains("RECOVERED_IDENTITY"));
+        assert!(!agent.reload_personality().unwrap());
+    }
+
+    #[test]
+    fn aieos_only_identity_keeps_its_snapshot_until_reload() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let identity = workspace.path().join("identity.json");
+        std::fs::write(&identity, r#"{"identity":{"names":{"first":"Original"}}}"#).unwrap();
+        let mut agent = personality_snapshot_test_agent(workspace.path());
+        agent.identity_config = zeroclaw_config::schema::IdentityConfig {
+            format: "aieos".into(),
+            aieos_path: Some("identity.json".into()),
+            aieos_inline: None,
+        };
+        let previous = prime_personality_snapshot(&mut agent);
+        assert!(previous.contains("Original"));
+        std::fs::write(&identity, r#"{"identity":{"names":{"first":"Updated"}}}"#).unwrap();
+        assert_personality_prompt_unchanged(&agent, &previous);
+        assert!(agent.reload_personality().unwrap());
+        let fresh = agent
+            .build_system_prompt_with_dispatcher(&NativeToolDispatcher)
+            .unwrap();
+        assert!(fresh.contains("Updated"));
+    }
+
+    #[test]
+    fn mixed_aieos_markdown_reload_failure_keeps_previous_snapshot() {
+        for failure in ["malformed", "directory", "missing"] {
+            let workspace = tempfile::TempDir::new().unwrap();
+            let identity = workspace.path().join("identity.json");
+            std::fs::write(
+                &identity,
+                r#"{"identity":{"names":{"first":"AIEOS_ORIGINAL_IDENTITY"}}}"#,
+            )
+            .unwrap();
+            std::fs::write(workspace.path().join("AGENTS.md"), "SURVIVING_MARKDOWN").unwrap();
+            let mut agent = personality_snapshot_test_agent(workspace.path());
+            agent.identity_config = zeroclaw_config::schema::IdentityConfig {
+                format: "aieos".into(),
+                aieos_path: Some("identity.json".into()),
+                aieos_inline: None,
+            };
+            let previous = prime_personality_snapshot(&mut agent);
+            let previous_snapshot = agent.identity_snapshot.get().unwrap().text.clone();
+            assert!(previous_snapshot.contains("AIEOS_ORIGINAL_IDENTITY"));
+            assert!(previous_snapshot.contains("SURVIVING_MARKDOWN"));
+
+            std::fs::remove_file(&identity).unwrap();
+            match failure {
+                "malformed" => std::fs::write(&identity, "{invalid JSON").unwrap(),
+                "directory" => std::fs::create_dir(&identity).unwrap(),
+                "missing" => {}
+                _ => unreachable!(),
+            }
+            let error = agent.reload_personality().expect_err(failure);
+            assert!(error.to_string().contains("Could not load AIEOS identity"));
+            assert_eq!(
+                agent.identity_snapshot.get().unwrap().text,
+                previous_snapshot
+            );
+            assert_personality_prompt_unchanged(&agent, &previous);
+
+            if failure == "directory" {
+                std::fs::remove_dir(&identity).unwrap();
+            }
+            std::fs::write(
+                &identity,
+                r#"{"identity":{"names":{"first":"AIEOS_RECOVERED_IDENTITY"}}}"#,
+            )
+            .unwrap();
+            assert_personality_prompt_unchanged(&agent, &previous);
+            assert!(agent.reload_personality().unwrap());
+            let fresh = agent
+                .build_system_prompt_with_dispatcher(&NativeToolDispatcher)
+                .unwrap();
+            let snapshot = agent.identity_snapshot.get().unwrap();
+            assert!(snapshot.text.contains("AIEOS_RECOVERED_IDENTITY"));
+            assert!(snapshot.text.contains("SURVIVING_MARKDOWN"));
+            assert!(!snapshot.text.contains("AIEOS_ORIGINAL_IDENTITY"));
+            assert!(fresh.contains("AIEOS_RECOVERED_IDENTITY"));
+            assert!(!fresh.contains("AIEOS_ORIGINAL_IDENTITY"));
+            assert_ne!(fresh, previous);
+            let ConversationMessage::Chat(system) = &agent.history[0] else {
+                panic!("system message");
+            };
+            assert!(system.content.contains("AIEOS_RECOVERED_IDENTITY"));
+            assert!(!system.content.contains("AIEOS_ORIGINAL_IDENTITY"));
+            assert_eq!(
+                agent
+                    .build_system_prompt_with_dispatcher(&NativeToolDispatcher)
+                    .unwrap(),
+                fresh
+            );
+            assert!(!agent.reload_personality().unwrap());
+        }
+    }
+
+    #[test]
+    fn mixed_aieos_markdown_failed_first_capture_is_not_pinned() {
+        for failure in ["malformed", "directory", "missing"] {
+            let workspace = tempfile::TempDir::new().unwrap();
+            let identity = workspace.path().join("identity.json");
+            match failure {
+                "malformed" => std::fs::write(&identity, "{invalid JSON").unwrap(),
+                "directory" => std::fs::create_dir(&identity).unwrap(),
+                "missing" => {}
+                _ => unreachable!(),
+            }
+            std::fs::write(workspace.path().join("AGENTS.md"), "SURVIVING_MARKDOWN").unwrap();
+            let mut agent = personality_snapshot_test_agent(workspace.path());
+            agent.identity_config = zeroclaw_config::schema::IdentityConfig {
+                format: "aieos".into(),
+                aieos_path: Some("identity.json".into()),
+                aieos_inline: None,
+            };
+
+            let error = agent
+                .build_system_prompt_with_dispatcher(&NativeToolDispatcher)
+                .expect_err(failure);
+            assert!(error.to_string().contains("Could not load AIEOS identity"));
+            assert!(agent.identity_snapshot.get().is_none());
+            assert!(agent.history.is_empty());
+            assert!(agent.reload_personality().is_err());
+            assert!(agent.identity_snapshot.get().is_none());
+
+            if failure == "directory" {
+                std::fs::remove_dir(&identity).unwrap();
+            }
+            std::fs::write(
+                &identity,
+                r#"{"identity":{"names":{"first":"AIEOS_RECOVERED_IDENTITY"}}}"#,
+            )
+            .unwrap();
+            let recovered = agent
+                .build_system_prompt_with_dispatcher(&NativeToolDispatcher)
+                .unwrap();
+            assert!(recovered.contains("AIEOS_RECOVERED_IDENTITY"));
+            assert!(recovered.contains("SURVIVING_MARKDOWN"));
+            let snapshot = agent.identity_snapshot.get().unwrap();
+            assert!(snapshot.text.contains("AIEOS_RECOVERED_IDENTITY"));
+            assert!(snapshot.text.contains("SURVIVING_MARKDOWN"));
+            assert!(!agent.reload_personality().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn resumed_history_gets_its_system_prompt_once_the_identity_loads() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let identity = workspace.path().join("identity.json");
+        std::fs::write(&identity, "{invalid JSON").unwrap();
+        std::fs::write(workspace.path().join("AGENTS.md"), "SURVIVING_MARKDOWN").unwrap();
+        let mut agent = personality_snapshot_test_agent(workspace.path());
+        agent.identity_config = zeroclaw_config::schema::IdentityConfig {
+            format: "aieos".into(),
+            aieos_path: Some("identity.json".into()),
+            aieos_inline: None,
+        };
+
+        // The seed keeps the conversation even though the prompt build fails.
+        agent.seed_history(&[
+            ChatMessage::user("hello"),
+            ChatMessage::assistant("hi there"),
+        ]);
+        assert_eq!(agent.history.len(), 2);
+        assert!(!matches!(&agent.history[0], ConversationMessage::Chat(m) if m.role == "system"));
+
+        // A turn must not go out without the system instructions.
+        let error = agent
+            .turn("next question")
+            .await
+            .expect_err("the turn must fail while the identity cannot load");
+        assert!(
+            error.to_string().contains("Could not load AIEOS identity"),
+            "{error}"
+        );
+        assert!(
+            !agent
+                .history
+                .iter()
+                .any(|m| matches!(m, ConversationMessage::Chat(m) if m.role == "system"))
+        );
+
+        std::fs::write(
+            &identity,
+            r#"{"identity":{"names":{"first":"AIEOS_RECOVERED_IDENTITY"}}}"#,
+        )
+        .unwrap();
+        agent.ensure_system_prompt().unwrap();
+        let ConversationMessage::Chat(system) = &agent.history[0] else {
+            panic!("system message");
+        };
+        assert_eq!(system.role, "system");
+        assert!(system.content.contains("AIEOS_RECOVERED_IDENTITY"));
+        assert!(matches!(&agent.history[1], ConversationMessage::Chat(m) if m.content == "hello"));
+        let len = agent.history.len();
+        agent.ensure_system_prompt().unwrap();
+        assert_eq!(agent.history.len(), len, "the prompt is added only once");
+    }
+
+    #[test]
+    fn reload_context_allows_deliberate_single_file_removal() {
+        for filename in ["TOOLS.md", "BOOTSTRAP.md"] {
+            let workspace = tempfile::TempDir::new().unwrap();
+            std::fs::write(workspace.path().join("AGENTS.md"), "RETAINED_IDENTITY").unwrap();
+            let removed = workspace.path().join(filename);
+            std::fs::write(&removed, "REMOVABLE_INSTRUCTIONS").unwrap();
+            let mut agent = personality_snapshot_test_agent(workspace.path());
+            let previous = prime_personality_snapshot(&mut agent);
+            std::fs::remove_file(&removed).unwrap();
+
+            // BOOTSTRAP removal, like any edit, requires explicit reload so
+            // normal prompt builds keep the provider cache prefix stable.
+            assert_personality_prompt_unchanged(&agent, &previous);
+            assert!(agent.reload_personality().unwrap());
+            let fresh = agent
+                .build_system_prompt_with_dispatcher(&NativeToolDispatcher)
+                .unwrap();
+            assert!(fresh.contains("RETAINED_IDENTITY"));
+            assert!(!fresh.contains("REMOVABLE_INSTRUCTIONS"));
+            assert!(!agent.reload_personality().unwrap());
+        }
+    }
+
+    #[test]
+    fn reload_context_restores_snapshot_when_prompt_rebuild_fails() {
+        let workspace = tempfile::TempDir::new().unwrap();
+        let agents_md = workspace.path().join("AGENTS.md");
+        std::fs::write(&agents_md, "ORIGINAL_IDENTITY").unwrap();
+        let mut agent = personality_snapshot_test_agent(workspace.path());
+        let previous = prime_personality_snapshot(&mut agent);
+        std::fs::write(&agents_md, "UPDATED_IDENTITY").unwrap();
+        agent.prompt_builder =
+            SystemPromptBuilder::default().add_section(Box::new(FailingPromptSection));
+
+        let error = agent.reload_personality().expect_err("rebuild fails");
+        assert!(
+            error
+                .to_string()
+                .contains("synthetic prompt rebuild failure")
+        );
+        agent.prompt_builder = SystemPromptBuilder::with_defaults();
+        assert_personality_prompt_unchanged(&agent, &previous);
+        assert!(
+            agent.reload_personality().unwrap(),
+            "failed reload did not commit"
+        );
+        let fresh = agent
+            .build_system_prompt_with_dispatcher(&NativeToolDispatcher)
+            .unwrap();
+        assert!(fresh.contains("UPDATED_IDENTITY"));
+    }
+
     struct ToolThenFailingModelProvider {
         calls: std::sync::atomic::AtomicUsize,
     }
@@ -12613,6 +13246,86 @@ mod tests {
             );
         }
 
+        /// The system prompt heads the provider's cached prefix, so a
+        /// personality-file edit between turns must not change it for a live
+        /// session. Before the fix every turn re-read `AGENTS.md`, and the
+        /// second request below carried the edited text.
+        #[tokio::test]
+        async fn personality_edit_mid_session_keeps_system_prompt_byte_stable() {
+            let workspace = tempfile::TempDir::new().expect("temp dir");
+            let agents_md = workspace.path().join("AGENTS.md");
+            std::fs::write(&agents_md, "RULES_V1_11696").expect("write AGENTS.md");
+            let (provider, captured) = capturing_provider(true);
+            let memory_cfg = zeroclaw_config::schema::MemoryConfig {
+                backend: "none".into(),
+                ..zeroclaw_config::schema::MemoryConfig::default()
+            };
+            let mem: Arc<dyn Memory> = Arc::from(
+                zeroclaw_memory::create_memory(&memory_cfg, workspace.path(), None)
+                    .expect("memory creation should succeed"),
+            );
+            let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
+            let mut agent = Agent::builder()
+                .model_provider(provider)
+                .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                    vec![Box::new(MockTool)],
+                ))
+                .memory(mem)
+                .observer(observer)
+                .tool_dispatcher(Box::new(NativeToolDispatcher))
+                .workspace_dir(workspace.path().to_path_buf())
+                .agent_workspace_dir(workspace.path().to_path_buf())
+                .build()
+                .expect("agent builder should succeed");
+
+            let system_of = |request: &Vec<ChatMessage>| {
+                request
+                    .iter()
+                    .find(|message| message.role == "system")
+                    .expect("provider-visible system prompt")
+                    .content
+                    .clone()
+            };
+
+            let (event_tx, _event_rx) = tokio::sync::mpsc::channel(64);
+            agent
+                .turn_streamed("first", event_tx, None)
+                .await
+                .expect("first turn");
+            std::fs::write(&agents_md, "RULES_V2_11696").expect("edit AGENTS.md");
+            let (event_tx, _event_rx) = tokio::sync::mpsc::channel(64);
+            agent
+                .turn_streamed("second", event_tx, None)
+                .await
+                .expect("second turn");
+
+            let (first, second) = {
+                let captured = captured.lock();
+                assert_eq!(captured.len(), 2, "one provider request per turn");
+                (system_of(&captured[0]), system_of(&captured[1]))
+            };
+            assert!(first.contains("RULES_V1_11696"), "turn 1 reads the file");
+            assert_eq!(
+                first, second,
+                "a mid-session AGENTS.md edit must not change the cached system prompt"
+            );
+
+            // The explicit reload picks the edit up, and says it did.
+            assert!(agent.reload_personality().expect("reload"), "edit detected");
+            assert!(
+                !agent.reload_personality().expect("second reload"),
+                "an unchanged file reports no change"
+            );
+            let (event_tx, _event_rx) = tokio::sync::mpsc::channel(64);
+            agent
+                .turn_streamed("third", event_tx, None)
+                .await
+                .expect("third turn");
+            let third = system_of(&captured.lock()[2]);
+            assert!(third.contains("RULES_V2_11696"), "reload applies the edit");
+            assert!(!third.contains("RULES_V1_11696"));
+        }
+
         #[tokio::test]
         async fn streamed_agent_caps_fully_assembled_system_prompt_on_every_turn() {
             let (provider, captured) = capturing_provider(false);
@@ -13981,8 +14694,9 @@ mod tests {
 
     #[test]
     fn session_cwd_keeps_workspace_in_allowed_roots() {
-        let workspace = std::env::temp_dir().join("zeroclaw_test_session_cwd_workspace");
-        let session = std::env::temp_dir().join("zeroclaw_test_session_cwd_session");
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let session = tmp.path().join("session");
         let _ = std::fs::create_dir_all(&workspace);
         let _ = std::fs::create_dir_all(&session);
 
@@ -16763,6 +17477,22 @@ mod tests {
 
         let mut agent_a = build("work", "answer-a", seen_a.clone(), cache.clone());
         let mut agent_b = build("personal", "answer-b", seen_b.clone(), cache);
+        let messages = [ChatMessage::user("same request")];
+        let supplied_target = Some((
+            agent_b.model_provider_name.as_str(),
+            agent_b.model_provider.as_ref(),
+        ));
+        let routed_key =
+            agent_a.response_cache_key_for_messages(&messages, "shared-model", supplied_target);
+        assert!(routed_key.is_some());
+        assert_eq!(
+            routed_key,
+            agent_b.response_cache_key_for_messages(&messages, "shared-model", None)
+        );
+        assert_ne!(
+            routed_key,
+            agent_a.response_cache_key_for_messages(&messages, "shared-model", None)
+        );
         assert_eq!(agent_a.turn("same request").await.unwrap(), "answer-a");
         assert_eq!(agent_b.turn("same request").await.unwrap(), "answer-b");
         assert_eq!(seen_a.lock().len(), 1);
@@ -17794,7 +18524,7 @@ mod tests {
             ChatMessage::system("system prompt"),
             ChatMessage::user("hello"),
         ];
-        let key = agent.response_cache_key_for_messages(&plain_messages, "test-model");
+        let key = agent.response_cache_key_for_messages(&plain_messages, "test-model", None);
         assert!(key.is_some(), "plain text prompt must produce a cache key");
 
         let structurally_distinct_a = vec![
@@ -17806,15 +18536,15 @@ mod tests {
             ChatMessage::user("b"),
         ];
         assert_ne!(
-            agent.response_cache_key_for_messages(&structurally_distinct_a, "test-model"),
-            agent.response_cache_key_for_messages(&structurally_distinct_b, "test-model"),
+            agent.response_cache_key_for_messages(&structurally_distinct_a, "test-model", None),
+            agent.response_cache_key_for_messages(&structurally_distinct_b, "test-model", None),
             "structurally distinct provider requests must not share a cache key"
         );
 
         let mut activated = crate::tools::ActivatedToolSet::new();
         activated.activate("echo".into(), Arc::new(MockTool));
         agent.activated_tools = Some(Arc::new(std::sync::Mutex::new(activated)));
-        let key = agent.response_cache_key_for_messages(&plain_messages, "test-model");
+        let key = agent.response_cache_key_for_messages(&plain_messages, "test-model", None);
         assert!(
             key.is_none(),
             "an activated deferred tool can advertise a schema and must bypass response caching"
@@ -17822,7 +18552,7 @@ mod tests {
         agent.activated_tools = None;
 
         agent.hook_runner = Some(Arc::new(crate::hooks::HookRunner::new()));
-        let key = agent.response_cache_key_for_messages(&plain_messages, "test-model");
+        let key = agent.response_cache_key_for_messages(&plain_messages, "test-model", None);
         assert!(
             key.is_some(),
             "an empty hook runner cannot change the request and must preserve cache eligibility"
@@ -17834,7 +18564,7 @@ mod tests {
             ChatMessage::system("system prompt"),
             ChatMessage::user("describe this image [IMAGE:/tmp/photo.png]"),
         ];
-        let key = agent.response_cache_key_for_messages(&multimodal_messages, "test-model");
+        let key = agent.response_cache_key_for_messages(&multimodal_messages, "test-model", None);
         assert!(
             key.is_none(),
             "multimodal prompt with [IMAGE:] marker must skip response cache"
@@ -21848,6 +22578,7 @@ model_provider = "custom.only"
 
         let switched = agent.try_apply_model_switch(
             "large-v1",
+            None,
             "custom.large".to_string(),
             "large-v2".to_string(),
         );
@@ -21984,6 +22715,7 @@ model_provider = "custom.only"
         let mut agent = build_test_agent("openai", "gpt-4o-mini", None);
         let result = agent.try_apply_model_switch(
             "gpt-4o-mini",
+            None,
             "openai".to_string(),
             "gpt-4o-mini".to_string(),
         );
@@ -21996,6 +22728,7 @@ model_provider = "custom.only"
         let mut agent = build_test_agent("openai", "gpt-4o-mini", None);
         let result = agent.try_apply_model_switch(
             "gpt-4o-mini",
+            None,
             "anthropic".to_string(),
             "claude-haiku".to_string(),
         );
@@ -22115,6 +22848,7 @@ model_provider = "custom.only"
 
         let switched = agent.try_apply_model_switch(
             "current-model",
+            None,
             "hailo_ollama.edge".to_string(),
             "edge-model".to_string(),
         );
@@ -22144,8 +22878,12 @@ model_provider = "custom.only"
         };
 
         let mut agent = build_test_agent("openai", "gpt-4o-mini", Some(switch_cfg));
-        let result =
-            agent.try_apply_model_switch("gpt-4o-mini", "ollama".to_string(), "llama3".to_string());
+        let result = agent.try_apply_model_switch(
+            "gpt-4o-mini",
+            None,
+            "ollama".to_string(),
+            "llama3".to_string(),
+        );
 
         assert_eq!(
             result.as_deref(),
@@ -22206,6 +22944,7 @@ model_provider = "custom.only"
         // Apply in-turn switch
         let result = agent.try_apply_model_switch(
             "gpt-4o-mini",
+            None,
             "ollama.provider-b".to_string(),
             "llama3".to_string(),
         );
@@ -22237,6 +22976,7 @@ model_provider = "custom.only"
         let mut agent = build_test_agent("openai", "shared-name", Some(switch_cfg));
         let result = agent.try_apply_model_switch(
             "shared-name",
+            None,
             "ollama".to_string(),
             "shared-name".to_string(),
         );
@@ -22312,8 +23052,12 @@ model_provider = "custom.only"
         }));
 
         assert_eq!(agent.context_limits().context_token_budget, 180_000);
-        let switched =
-            agent.try_apply_model_switch("large", "ollama.small".to_string(), "small".to_string());
+        let switched = agent.try_apply_model_switch(
+            "large",
+            None,
+            "ollama.small".to_string(),
+            "small".to_string(),
+        );
 
         assert_eq!(switched.as_deref(), Some("small"));
         let selected = agent.model_route_resolver.resolve("small");
@@ -22353,6 +23097,7 @@ model_provider = "custom.only"
         let mut agent = build_test_agent("openai", "gpt-4o-mini", Some(switch_cfg));
         let result = agent.try_apply_model_switch(
             "gpt-4o-mini",
+            None,
             "ollama".to_string(),
             "tinyllama".to_string(),
         );
@@ -24214,6 +24959,151 @@ mod capability_construction_tests {
     }
 
     #[tokio::test]
+    async fn supplied_effort_route_selects_the_provider_and_model_for_both_turn_paths() {
+        use crate::composition::{ProviderRequest, ProviderSource};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zeroclaw_config::schema::{ModelRouteConfig, RuntimeProfileConfig};
+
+        struct EchoProvider(String);
+        impl Attributable for EchoProvider {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                crate::composition::test_support::StubProvider.role()
+            }
+            fn alias(&self) -> &str {
+                &self.0
+            }
+        }
+        #[async_trait]
+        impl ModelProvider for EchoProvider {
+            async fn chat_with_system(
+                &self,
+                _system: Option<&str>,
+                _message: &str,
+                model: &str,
+                _temperature: Option<f64>,
+            ) -> Result<String> {
+                Ok(format!("{} served {model}", self.0))
+            }
+        }
+        struct RouteSource {
+            principal: PrincipalId,
+            routed_requests: AtomicUsize,
+        }
+        impl ProviderSource for RouteSource {
+            fn model_provider(
+                &self,
+                request: &ProviderRequest<'_>,
+            ) -> Result<Arc<dyn ModelProvider>> {
+                let reference = request.provider_ref.unwrap_or("default");
+                if reference != "default" {
+                    self.routed_requests.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(reference, "openai.smart");
+                    assert_eq!(request.model, Some("local-model"));
+                    assert_eq!(request.agent_alias, "test-agent");
+                    assert_eq!(request.principal, Some(&self.principal));
+                    assert!(
+                        request
+                            .config
+                            .providers
+                            .models
+                            .find("openai", "fast")
+                            .is_none()
+                    );
+                    assert!(
+                        request
+                            .config
+                            .model_routes
+                            .iter()
+                            .all(|route| route.model_provider == "openai.smart")
+                    );
+                }
+                Ok(Arc::new(EchoProvider(reference.into())))
+            }
+
+            fn switched_model_provider(
+                &self,
+                request: &ProviderRequest<'_>,
+            ) -> Result<Arc<dyn ModelProvider>> {
+                assert_eq!(request.provider_ref, Some("openai.fast"));
+                assert_eq!(request.model, Some("local-model"));
+                assert_eq!(request.principal, Some(&self.principal));
+                Ok(Arc::new(EchoProvider("switched".into())))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = two_provider_config(&tmp);
+        config.model_routes = vec![
+            ModelRouteConfig {
+                hint: "local".into(),
+                model_provider: "openai.smart".into(),
+                model: "local-model".into(),
+                api_key: None,
+            },
+            ModelRouteConfig {
+                hint: "cloud".into(),
+                model_provider: "openai.fast".into(),
+                model: "cloud-model".into(),
+                api_key: None,
+            },
+        ];
+        config.runtime_profiles.insert(
+            "effort".into(),
+            RuntimeProfileConfig {
+                effort_routing: Some(zeroclaw_config::scattered_types::EffortRoutingConfig {
+                    local_hint: "local".into(),
+                    cloud_hint: "cloud".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        config.agents.get_mut("test-agent").unwrap().runtime_profile = "effort".into();
+        let principal = PrincipalId::for_oidc("https://issuer.example", "subject-1");
+        let source = Arc::new(RouteSource {
+            principal: principal.clone(),
+            routed_requests: AtomicUsize::new(0),
+        });
+        let caps = RuntimeCapabilities {
+            providers: source.clone(),
+            ..capabilities(
+                Arc::new(RecordingProviders::default()),
+                Arc::new(RecordingMemory::default()),
+            )
+        };
+        let mut agent =
+            Agent::from_config_with_capabilities(&config, "test-agent", &caps, Some(&principal))
+                .await
+                .unwrap();
+        assert_eq!(
+            agent.turn("hello").await.unwrap(),
+            "openai.smart served local-model"
+        );
+        assert_eq!(source.routed_requests.load(Ordering::Relaxed), 1);
+        let (tx, _events) = tokio::sync::mpsc::channel(256);
+        let (reply, _) = agent.turn_streamed("hello", tx, None).await.unwrap();
+        assert_eq!(reply, "openai.smart served local-model");
+        assert_eq!(source.routed_requests.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            agent.model_provider.alias(),
+            "default",
+            "the session provider remains available for later default turns"
+        );
+        // The route and the requested switch may use the same model string on
+        // different provider profiles. This still rebuilds the session handle.
+        assert_eq!(
+            agent.try_apply_model_switch(
+                "local-model",
+                Some("openai.smart"),
+                "openai.fast".into(),
+                "local-model".into()
+            ),
+            Some("local-model".into())
+        );
+        assert_eq!(agent.model_provider.alias(), "switched");
+    }
+
+    #[tokio::test]
     async fn a_capability_built_agent_passes_its_principal_to_the_provider_source() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = two_provider_config(&tmp);
@@ -24252,8 +25142,12 @@ mod capability_construction_tests {
 
         // A model switch asks the same source through its switch entry, still
         // for the same principal.
-        let switched =
-            agent.try_apply_model_switch("gpt-4o-mini", "openai.smart".into(), "gpt-4o".into());
+        let switched = agent.try_apply_model_switch(
+            "gpt-4o-mini",
+            None,
+            "openai.smart".into(),
+            "gpt-4o".into(),
+        );
         assert_eq!(switched.as_deref(), Some("gpt-4o"));
         assert_eq!(
             *providers.switches.lock(),
@@ -24427,6 +25321,7 @@ mod capability_construction_tests {
         for agent in [&mut supplied, &mut adapter] {
             let switched = agent.try_apply_model_switch(
                 "gpt-4o-mini",
+                None,
                 "ollama".to_string(),
                 "tinyllama".to_string(),
             );
@@ -24601,8 +25496,12 @@ mod capability_construction_tests {
         );
         agent.sync_config_generation();
 
-        let switched =
-            agent.try_apply_model_switch("gpt-4o-mini", "openai.smart".into(), "gpt-4.1".into());
+        let switched = agent.try_apply_model_switch(
+            "gpt-4o-mini",
+            None,
+            "openai.smart".into(),
+            "gpt-4.1".into(),
+        );
         assert_eq!(switched.as_deref(), Some("gpt-4.1"));
         assert_eq!(
             *providers.switch_target_models.lock(),

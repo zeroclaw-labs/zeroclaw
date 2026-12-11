@@ -613,7 +613,7 @@ fn immutable_stable_release_recipe_has_real_command_and_failure_baselines() {
     let outside = format!("{}{}", &release[..start], &release[end..]);
     assert_eq!(
         format!("{:x}", Sha256::digest(outside.as_bytes())),
-        "a255869be9c69062880a6cc9a568e729507e73b43cf2a7a5cacf8120be427957"
+        "66f09db2031628474b3b1076554edbd0285118e205b4dfdf101cd198ee0f4a16"
     );
     let matrix = yaml_block(build, "      matrix:\n");
     for context in RELEASE_RECIPE_CONTEXTS {
@@ -2303,6 +2303,104 @@ fn matrix_targets(job: &str) -> Vec<String> {
         .filter_map(|line| line.strip_prefix("target: "))
         .map(|target| target.trim().to_owned())
         .collect()
+}
+
+/// The release's default token is read-only; only the jobs that publish ask
+/// for more. The jobs that install npm packages or compile crates run
+/// third-party code (install scripts, build scripts, proc macros), so they keep
+/// that read-only token and leave no checkout token in the tree. A compromised
+/// dependency running there has nothing to push, retag or replace assets with.
+#[test]
+fn release_build_jobs_hold_no_write_token() {
+    let release = workflow("release-stable-manual.yml");
+    let grants: Vec<&str> = yaml_block(&release, "permissions:\n")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    assert_eq!(
+        grants,
+        ["contents: read"],
+        "the release workflow's default token must be read-only"
+    );
+
+    for name in [
+        "web",
+        "build",
+        "build-desktop",
+        "build-desktop-linux",
+        "build-desktop-windows",
+    ] {
+        let job = yaml_block(&release, &format!("  {name}:\n"));
+        assert!(
+            !job.lines().any(|line| line.starts_with("    permissions:")),
+            "release job `{name}` runs third-party build code and must keep the read-only default token"
+        );
+        let checkouts = job.matches("uses: actions/checkout@").count();
+        assert!(checkouts > 0, "release job `{name}` has no checkout");
+        assert_eq!(
+            job.matches("persist-credentials: false").count(),
+            checkouts,
+            "every checkout in release job `{name}` must set persist-credentials: false"
+        );
+    }
+}
+
+/// Every `npm ci` and `npm install` the workflows and container builds run has
+/// dependency lifecycle scripts off. Install scripts are how npm worms spread;
+/// `cargo web` gets the same flags from xtask's `npm_install_command`.
+#[test]
+fn npm_installs_in_ci_and_containers_run_no_lifecycle_scripts() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files: Vec<PathBuf> = fs::read_dir(root.join(".github/workflows"))
+        .expect("read .github/workflows")
+        .map(|entry| entry.expect("workflow entry").path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "yml" || ext == "yaml")
+        })
+        .collect();
+    files.extend(
+        fs::read_dir(root)
+            .expect("read repository root")
+            .map(|entry| entry.expect("root entry").path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name == "Containerfile" || name.starts_with("Dockerfile"))
+            }),
+    );
+    files.sort();
+
+    let mut installs = 0;
+    for path in &files {
+        let text = fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+        for (index, line) in text.lines().enumerate() {
+            let command = line.trim_start();
+            if command.starts_with('#') {
+                continue;
+            }
+            for install in ["npm ci", "npm install"] {
+                for (offset, _) in command.match_indices(install) {
+                    let rest = &command[offset + install.len()..];
+                    if !(rest.is_empty() || rest.starts_with(' ')) {
+                        continue;
+                    }
+                    installs += 1;
+                    let invocation = rest.split("&&").next().unwrap_or(rest);
+                    assert!(
+                        invocation.contains("--ignore-scripts"),
+                        "{}:{} runs `{install}` without --ignore-scripts: {}",
+                        path.strip_prefix(root).unwrap_or(path).display(),
+                        index + 1,
+                        command
+                    );
+                }
+            }
+        }
+    }
+    assert!(installs > 0, "found no npm installs to check");
 }
 
 /// The release proves plugin support from the archives it publishes: one

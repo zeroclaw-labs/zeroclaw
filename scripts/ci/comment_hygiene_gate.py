@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 import io
+import os
 import re
+import subprocess
 import sys
 import tokenize
 from dataclasses import dataclass
@@ -15,6 +17,9 @@ from typing import Callable, Optional, Pattern
 
 FINDINGS_EXIT = 1
 FATAL_EXIT = 2
+CHAR_LITERAL_RE = re.compile(
+    r"'(?:\\(?:[nrt0\\'\"]|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]+\})|[^\\'\n])'"
+)
 
 
 @dataclass
@@ -104,18 +109,8 @@ def rust_comments(path: str, lines: list[str]) -> list[Comment]:
                 i += 1
                 continue
             if line[i] == "'":
-                end = i + 1
-                escaped = False
-                while end < len(line) and end - i <= 12:
-                    if line[end] == "'" and not escaped:
-                        i = end + 1
-                        break
-                    escaped = line[end] == "\\" and not escaped
-                    if line[end] != "\\":
-                        escaped = False
-                    end += 1
-                else:
-                    i += 1
+                char = CHAR_LITERAL_RE.match(line, i)
+                i = char.end() if char is not None else i + 1
                 continue
             if line.startswith("//", i):
                 add(out, path, lines, lineno, line[i:].rstrip("\n"), "rust_line")
@@ -334,6 +329,9 @@ def shell_comments(path: str, lines: list[str]) -> list[Comment]:
                 i += 1
                 continue
 
+            if ch == "\\":
+                i += 2
+                continue
             if ch == "'":
                 quote = "single"
                 i += 1
@@ -483,6 +481,68 @@ def nix_comments(path: str, lines: list[str]) -> list[Comment]:
     return out
 
 
+# A `/` after one of these characters, or first in the file, opens a regex
+# literal. `<`, `>` and `}` are left out: in TSX, `</` closes a tag and
+# `{x} />` closes a self-closing one.
+TS_REGEX_PREFIX = set("(,=:[!&|?{;+-*%~^") | {""}
+
+
+def ts_comments(path: str, lines: list[str]) -> list[Comment]:
+    """TypeScript/TSX comments. Strings, template literals (with nested `${}`)
+    and regex literals are skipped. A quote string ends at its line break
+    (unless the line ends in `\\`), so an apostrophe in JSX text hides at most
+    the rest of its line."""
+    out: list[Comment] = []
+    block_id = 0
+    mode: Optional[str] = None  # "block", a quote character, or None for code
+    braces: list[int] = []  # unclosed `{` inside each open `${` of a template
+    prev = ""  # last code character, to tell a regex from division
+    for lineno, line in enumerate(lines, 1):
+        text = line.rstrip("\n")
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            if mode == "block" or (mode is None and text.startswith("/*", i)):
+                start = i
+                if mode != "block":
+                    block_id, mode, i = block_id + 1, "block", i + 2
+                end = text.find("*/", i)
+                i = len(text) if end < 0 else end + 2
+                add(out, path, lines, lineno, text[start:i], "ts_block", block_id)
+                mode = "block" if end < 0 else None
+            elif mode is not None:  # inside a string or template literal
+                if mode == "`" and text.startswith("${", i):
+                    braces.append(0)
+                    mode, prev = None, "{"
+                elif ch == mode:
+                    mode, prev = None, ch
+                i += 2 if ch == "\\" or text.startswith("${", i) else 1
+            elif text.startswith("//", i):
+                add(out, path, lines, lineno, text[i:], "ts_line")
+                break
+            else:
+                if ch in "'\"`":
+                    mode = ch
+                elif ch == "/" and prev in TS_REGEX_PREFIX:
+                    i, in_class = i + 1, False
+                    while i < len(text) and (in_class or text[i] != "/"):
+                        in_class = (in_class or text[i] == "[") and text[i] != "]"
+                        i += 2 if text[i] == "\\" else 1
+                elif ch == "{" and braces:
+                    braces[-1] += 1
+                elif ch == "}" and braces:
+                    if braces[-1]:
+                        braces[-1] -= 1
+                    else:
+                        braces.pop()
+                        mode = "`"
+                prev = prev if ch.isspace() else ch
+                i += 1
+        if mode in ("'", '"') and not text.endswith("\\"):
+            mode = None
+    return out
+
+
 def extract(path: str) -> list[Comment]:
     with open(path, encoding="utf-8", errors="replace") as source:
         raw = source.read()
@@ -500,6 +560,8 @@ def extract(path: str) -> list[Comment]:
         return shell_comments(path, lines)
     if ext == ".nix":
         return nix_comments(path, lines)
+    if ext in (".ts", ".tsx"):
+        return ts_comments(path, lines)
     return []
 
 
@@ -509,16 +571,28 @@ def mark_continuations(comments: list[Comment]) -> None:
         by_path_line.setdefault((comment.path, comment.line), []).append(comment)
     for comment in comments:
         for nxt in by_path_line.get((comment.path, comment.line + 1), []):
+            # A block line holding only `*/` ends the prose, and a `///` or `//!`
+            # doc line is not continued by a plain `//` line.
             same_block = comment.block_id is not None and (
-                comment.family == nxt.family and comment.block_id == nxt.block_id
+                comment.family == nxt.family
+                and comment.block_id == nxt.block_id
+                and BLOCK_CLOSER_ONLY.match(nxt.text) is None
             )
-            same_line_family = comment.block_id is None and comment.family == nxt.family
+            same_line_family = comment.block_id is None and comment.family == nxt.family and (
+                line_marker(comment.text) == line_marker(nxt.text)
+            )
             if same_block or same_line_family:
                 comment.continues = True
                 break
 
 
+def line_marker(text: str) -> str:
+    marker = re.match(r"//(?:/(?!/)|!)?", text)
+    return marker.group() if marker else text[:1]
+
+
 URL = re.compile(r"https?://\S+")
+BLOCK_CLOSER_ONLY = re.compile(r"^\s*\*+/\s*$")
 COLOR_ASSIGNMENT = re.compile(
     r"\b(color|background|foreground|fill|stroke)\s*[:=]\s*$", re.I
 )
@@ -545,6 +619,42 @@ class Detector:
 
 def regex_match(pattern: Pattern[str]) -> Callable[[str], bool]:
     return lambda text: pattern.search(text) is not None
+
+
+# A block-final line ending on one of these words lost the rest of its sentence.
+DANGLING_FUNCTION_WORD = re.compile(r"(?:^|\s)(?:See|and|or|the)\s*$")
+# `in`, `of`, `from` and `to` also end complete, unpunctuated doc lines
+# (`/// Whether the user is logged in`), so they count only when the line
+# leaves a parenthesis open.
+DANGLING_PREPOSITION = re.compile(r"\s(?:in|of|from|to)\s*$")
+BLOCK_COMMENT_END = re.compile(r"\s*\*+/\s*$")
+
+
+def dangling_function_word(text: str) -> bool:
+    text = BLOCK_COMMENT_END.sub("", text)
+    if DANGLING_FUNCTION_WORD.search(text):
+        return True
+    return DANGLING_PREPOSITION.search(text) is not None and leaves_paren_open(text)
+
+
+def leaves_paren_open(text: str) -> bool:
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth:
+            depth -= 1
+    return depth > 0
+
+
+# `(A6)`, `(A7/A12)`, `(A5, A6)`. Paper sizes and spreadsheet cells share the
+# shape, so a line that names a paper, page, sheet or cell is left alone.
+AUDIT_CODE = re.compile(r"\(A[0-9]{1,2}(?:\s*[/,]\s*A[0-9]{1,2})*\)")
+AUDIT_CODE_LOOKALIKE = re.compile(r"\b(?:paper|pages?|sheets?|spreadsheets?|cells?)\b", re.I)
+
+
+def audit_code(text: str) -> bool:
+    return AUDIT_CODE.search(text) is not None and not AUDIT_CODE_LOOKALIKE.search(text)
 
 
 DETECTORS = [
@@ -592,7 +702,98 @@ DETECTORS = [
         "double-space lowercase stub comments (likely mid-sentence truncation)",
         regex_match(re.compile(r"^//[/!]?  (?!(?:since|itself)\b)[a-z]")),
     ),
+    Detector(
+        "dangling trailing function words in comments (sentence cut off)",
+        dangling_function_word,
+        True,
+    ),
+    Detector(
+        "planning labels (EPIC X) in comments",
+        regex_match(re.compile(r"\b(?i:epic)[ -][A-Z][0-9]*\b")),
+    ),
+    Detector(
+        "planning labels ((Task N)) in comments",
+        regex_match(re.compile(r"\(Task [0-9]+\)")),
+    ),
+    Detector(
+        "PR-scoped TODOs (TODO(PR X)) in comments",
+        regex_match(re.compile(r"\b(?:TODO|FIXME)\(\s*PR\b")),
+    ),
+    Detector(
+        "audit codes ((AN)) in comments",
+        audit_code,
+    ),
 ]
+
+
+# Repo path citations. A token that starts with one of these top-level
+# directories, has at least three segments and ends in a file extension (or
+# `/`) must be listed by `git ls-files`, as a file or a directory prefix,
+# relative to the repo root or to any directory above the citing file.
+# `src/`, `tests/` and `tools/` are not checked: crate-relative paths,
+# upstream-crate sources and MCP method names share their shape. Skipped:
+# globs, `..`, `/./`, `//`, `<placeholder>`/`{a,b}`/`[opt]`/`$VAR` parts, `./` paths, URLs,
+# paths under a tracked symlink or submodule, and gitignored paths. A
+# `:line` or `::symbol` suffix, trailing `.`/`,` and a closing bracket end
+# the path.
+PATH_CITATION_ROOTS = (
+    "crates", "apps", "xtask", ".github", "docs", "scripts",
+    "web", "wit", "firmware", "fuzz", "benches", "vendor",
+)
+PATH_CITATION = re.compile(
+    r"(?<![A-Za-z0-9_./~$@%:-])(?:"
+    + "|".join(re.escape(root) for root in PATH_CITATION_ROOTS)
+    + r")/[A-Za-z0-9_.*?/<>{}\[\]$+@-]*"
+)
+PATH_SKIP = re.compile(r"[*?<{\[$]|\.\.|/\.?/")
+PATH_FILE_SUFFIX = re.compile(r"\.[A-Za-z0-9]+/?$|/$")
+
+
+def git_lines(args: list[str], stdin: str = "", ok: tuple[int, ...] = (0,)) -> list[str]:
+    result = subprocess.run(["git", *args], input=os.fsencode(stdin), capture_output=True, check=False)
+    if result.returncode not in ok:
+        raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr.decode().strip()}")
+    return [entry for entry in result.stdout.decode("utf-8", "surrogateescape").split("\0") if entry]
+
+
+def cited_paths(text: str) -> list[str]:
+    cited: list[str] = []
+    for match in PATH_CITATION.finditer(URL.sub("", text)):
+        token = re.split(r"[\]}>]", match.group(0), maxsplit=1)[0].rstrip(".,")
+        if len(token.rstrip("/").split("/")) >= 3 and PATH_FILE_SUFFIX.search(token) and not PATH_SKIP.search(token):
+            cited.append(token.rstrip("/"))
+    return cited
+
+
+def stale_path_hits(comments: list[Comment]) -> list[str]:
+    tracked: set[str] = set()
+    opaque: set[str] = set()  # tracked symlinks and submodules
+    pending: list[tuple[Comment, str, list[str]]] = []
+    for comment in comments:
+        for cited in cited_paths(comment.text):
+            if not tracked:
+                for entry in git_lines(["ls-files", "-s", "-z"]):
+                    meta, path = entry.split("\t", 1)
+                    if meta.startswith(("120000", "160000")):
+                        opaque.add(path)
+                    tracked.update("/".join(path.split("/")[:n]) for n in range(1, path.count("/") + 2))
+            candidates = [cited]
+            parent = os.path.relpath(comment.path).replace(os.sep, "/")
+            while "/" in parent:
+                parent = parent.rsplit("/", 1)[0]
+                candidates.append(f"{parent}/{cited}")
+            if not any(
+                path in tracked or any("/".join(path.split("/")[:n]) in opaque for n in range(1, path.count("/") + 1))
+                for path in candidates
+            ):
+                pending.append((comment, cited, candidates))
+    queries = "".join(f"{path}\0{path}/\0" for _, _, candidates in pending for path in candidates)
+    ignored = {path.rstrip("/") for path in git_lines(["check-ignore", "-z", "--stdin"], queries, ok=(0, 1))} if pending else set()
+    return [
+        f"{comment.path}:{comment.line}: cites {cited}, which git ls-files does not list"
+        for comment, cited, candidates in pending
+        if not ignored.intersection(candidates)
+    ]
 
 
 def read_paths(path: str) -> list[str]:
@@ -630,10 +831,19 @@ def main() -> int:
             print("\n".join(hits[:50]))
             print()
 
+    path_hits = stale_path_hits(comments)
+    if path_hits:
+        failed = True
+        print("FAIL: stale repo path citations in comments")
+        print("\n".join(path_hits[:50]))
+        print()
+
     if failed:
         print("Comment hygiene gate failed. Fix the comment or, if a fixture")
         print("legitimately needs the pattern, add the path to SKIP_PATHS in")
         print("scripts/ci/comment_hygiene_gate.sh (reviewed via this script's diff).")
+        print("For a stale path, cite the current file; write an illustrative")
+        print("path with a <placeholder> segment.")
         return FINDINGS_EXIT
 
     print("Comment hygiene gate passed.")
