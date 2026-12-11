@@ -19,12 +19,13 @@ pub enum WebSearchProvider {
     Keenable,
     Parallel,
     Firecrawl,
+    Autom,
     AimlApi,
 }
 
 impl WebSearchProvider {
     /// Every provider, in the order the config docs list them.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::DuckDuckGo,
         Self::Brave,
         Self::Tavily,
@@ -36,6 +37,7 @@ impl WebSearchProvider {
         Self::Parallel,
         Self::Keenable,
         Self::Firecrawl,
+        Self::Autom,
         Self::AimlApi,
     ];
 
@@ -56,6 +58,7 @@ impl WebSearchProvider {
             Self::Keenable => "keenable",
             Self::Parallel => "parallel",
             Self::Firecrawl => "firecrawl",
+            Self::Autom => "autom",
             Self::AimlApi => "aimlapi",
         }
     }
@@ -83,6 +86,7 @@ impl WebSearchProvider {
             "keenable" | "keenable-search" | "keenable_search" => Self::Keenable,
             "parallel" => Self::Parallel,
             "firecrawl" | "firecrawl-search" | "firecrawl_search" => Self::Firecrawl,
+            "autom" | "autom-dev" | "autom_dev" => Self::Autom,
             "aimlapi" | "aiml-api" | "aiml_api" => Self::AimlApi,
             _ => return None,
         };
@@ -100,6 +104,17 @@ mod tests {
             assert_eq!(
                 WebSearchProvider::from_config_name(provider.canonical_name()),
                 Some(provider)
+            );
+        }
+    }
+
+    #[test]
+    fn autom_aliases_resolve_to_autom() {
+        for name in ["autom", "autom-dev", "autom_dev", " Autom "] {
+            assert_eq!(
+                WebSearchProvider::from_config_name(name),
+                Some(WebSearchProvider::Autom),
+                "{name}"
             );
         }
     }

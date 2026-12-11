@@ -103,6 +103,7 @@ const SUPPORTED_PROXY_SERVICE_KEYS: &[&str] = &[
     "transcription.assemblyai",
     "transcription.google",
     "transcription.local_whisper",
+    "transcription.custom",
 ];
 
 const SUPPORTED_PROXY_SERVICE_SELECTORS: &[&str] = &[
@@ -2908,6 +2909,18 @@ model = "gpt-5.4-mini"
     }
 }
 
+/// Canonical LowRefusal OpenAI-compatible API base URL.
+pub const LOWREFUSAL_DEFAULT_URL: &str = "https://lowrefusal.com/v1";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.lowrefusal"]
+pub struct LowRefusalModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
 // ── Obscurify.ai ──
 
 #[derive(
@@ -4158,6 +4171,7 @@ impl_default_family_endpoint! {
     AtlasCloudModelProviderConfig,
     CheaperInferenceModelProviderConfig,
     Bf16ModelProviderConfig,
+    LowRefusalModelProviderConfig,
     ObscurifyModelProviderConfig,
     AimlapiModelProviderConfig,
     OvhModelProviderConfig,
@@ -5395,6 +5409,18 @@ impl Config {
         self.runtime_profile_for_agent(agent_alias)
             .and_then(|p| p.prompt_injection_mode)
             .unwrap_or(self.skills.prompt_injection_mode)
+    }
+
+    /// Whether an agent's skills include the ones built into ZeroClaw. The
+    /// agent's runtime profile decides through `builtin_skills`; an agent
+    /// without a profile, or whose profile leaves it unset, goes without them.
+    /// The skill loader reads this directly, so it is not copied into
+    /// [`ResolvedRuntime`].
+    #[must_use]
+    pub fn effective_builtin_skills(&self, agent_alias: &str) -> bool {
+        self.runtime_profile_for_agent(agent_alias)
+            .and_then(|p| p.builtin_skills)
+            .unwrap_or(false)
     }
 
     /// Resolve an agent's `model_provider` reference (`"<type>.<alias>"`) to
@@ -7049,6 +7075,9 @@ impl TranscriptionEndpoint for LocalWhisperTranscriptionEndpoint {
 pub struct LocalWhisperTranscriptionProviderConfig {
     /// Endpoint URL, e.g. `"http://10.10.0.1:8001/v1/transcribe"`.
     pub uri: String,
+    /// Optional live PCM transcription endpoint. Remote endpoints must use WSS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_uri: Option<String>,
     /// Bearer token for endpoint authentication. Omit for unauthenticated
     /// local endpoints.
     #[serde(default)]
@@ -7092,10 +7121,25 @@ pub struct LocalWhisperTranscriptionProviderConfig {
 // bridges those fields into `LocalWhisperProvider::from_config`, which still
 // rejects zero for both fields. Defaults here mirror `LocalWhisperConfig` so
 // scaffolded entries load without operator intervention.
+/// A configured live ASR endpoint may use plaintext only on loopback.
+pub fn live_transcription_url_allowed(uri: &str) -> bool {
+    url::Url::parse(uri).is_ok_and(|url| {
+        let has_host = url.host_str().is_some_and(|host| {
+            url.scheme() == "wss"
+                || (url.scheme() == "ws" && matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
+        });
+        has_host
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+    })
+}
+
 impl Default for LocalWhisperTranscriptionProviderConfig {
     fn default() -> Self {
         Self {
             uri: String::new(),
+            stream_uri: None,
             bearer_token: None,
             language: None,
             model: None,
@@ -8459,6 +8503,20 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub session_ttl_hours: u32,
 
+    /// Give each dashboard chat conversation a short generated topic title,
+    /// shown in the conversation picker in place of `Conversation <id>`.
+    /// After a turn that leaves enough of the user's own text to name the
+    /// conversation, the gateway sends a redacted excerpt of the user's
+    /// opening messages, once and in the background, to the agent's
+    /// `summary_provider` when one is set and otherwise to the model that
+    /// served the turn, and stores the answer with the session. A name set
+    /// by renaming always wins and is never replaced. Needs
+    /// `session_persistence` with the SQLite session backend. Set to
+    /// `false` to stop sending excerpts for titling; titles already stored
+    /// are kept but not shown until it is turned back on. Default: true.
+    #[serde(default = "default_true")]
+    pub session_titles: bool,
+
     /// Send WebSocket ping frames every N seconds to keep dashboard chat
     /// connections alive. Range:
     /// `0..=GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS`. 0 = disabled. Default: 30.
@@ -8612,6 +8670,7 @@ impl Default for GatewayConfig {
             idempotency_max_keys: default_gateway_idempotency_max_keys(),
             session_persistence: true,
             session_ttl_hours: 0,
+            session_titles: true,
             websocket_ping_interval_secs: default_gateway_websocket_ping_interval_secs(),
             voice_silence_timeout_secs: default_voice_silence_timeout_secs(),
             pairing_code: PairingCodePolicy::default(),
@@ -9598,8 +9657,9 @@ fn default_allowed_domains_star() -> Vec<String> {
 /// Domain filtering: `allowed_domains` controls which hosts are reachable (use `["*"]`
 /// for all public hosts). `blocked_domains` takes priority over `allowed_domains`.
 /// If `allowed_domains` is empty, all requests are rejected (deny-by-default).
-/// Same-host redirects are followed; cross-host redirects are rejected so the
-/// validated DNS answers remain pinned to the request transport.
+/// Up to 10 redirects are followed. Each redirect target passes the same checks
+/// as the first URL (domain lists, private hosts, public DNS answers) and its
+/// validated DNS answers are pinned for that hop.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "web_fetch"]
@@ -9875,7 +9935,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), or "aimlapi" (AI/ML API Toolbox, requires API key). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), or "aimlapi" (AI/ML API Toolbox, requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Brave Search API key (required if search_provider is "brave")
@@ -9926,6 +9986,15 @@ pub struct WebSearchConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub firecrawl_api_key: Option<String>,
+    /// Autom API key (required if search_provider is `"autom"`). Obtain at <https://autom.dev>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub autom_api_key: Option<String>,
+    /// Engine Autom queries when search_provider is `"autom"`: `"google"` (default), `"google_news"`, `"bing"`, `"brave"`, `"duckduckgo"` or `"yahoo"`.
+    #[serde(default)]
+    pub autom_engine: Option<String>,
     /// AI/ML API key (required if search_provider is `"aimlapi"`): searches run through the AI/ML API Toolbox at `https://tools.aimlapi.com`, billed per run. Obtain at <https://aimlapi.com/app/keys>.
     #[serde(default)]
     #[secret]
@@ -9975,6 +10044,8 @@ impl Default for WebSearchConfig {
             serply_api_key: None,
             keenable_api_key: None,
             firecrawl_api_key: None,
+            autom_api_key: None,
+            autom_engine: None,
             aimlapi_api_key: None,
             searxng_instance_url: None,
             searxng_tls_ca_cert_path: None,
@@ -12986,7 +13057,6 @@ pub type ProxiedWsStream = tokio_tungstenite::WebSocketStream<BoxedIo>;
 /// Resolve the effective proxy URL for a WebSocket connection to the
 /// given `ws_url`, taking into account the per-channel `proxy_url`
 /// override, the runtime proxy config, scope and no_proxy list.
-#[cfg(feature = "ws-transport")]
 fn resolve_ws_proxy_url(
     service_key: &str,
     ws_url: &str,
@@ -13040,6 +13110,14 @@ fn resolve_ws_proxy_url(
         normalize_proxy_url_option(cfg.http_proxy.as_deref())
     };
     preferred.or_else(|| normalize_proxy_url_option(cfg.all_proxy.as_deref()))
+}
+
+/// Whether a direct WebSocket would disregard an applicable proxy.
+pub fn websocket_requires_proxy(service_key: &str, uri: &str) -> bool {
+    resolve_ws_proxy_url(service_key, uri, None).is_some()
+        || uri
+            .strip_prefix("ws")
+            .is_some_and(|suffix| environment_proxy_for_url(&format!("http{suffix}")).is_some())
 }
 
 /// Connect a WebSocket through the configured proxy (if any).
@@ -14385,7 +14463,9 @@ pub struct ObservabilityConfig {
     #[serde(default = "default_log_persistence_path", alias = "runtime_trace_path")]
     pub log_persistence_path: String,
 
-    /// Maximum entries retained when `log_persistence = "rolling"`.
+    /// Entries kept when `log_persistence = "rolling"`. The writer keeps the
+    /// newest this many on disk and cuts the file back to this size once it
+    /// holds more than a quarter over it.
     #[serde(
         default = "default_log_persistence_max_entries",
         alias = "runtime_trace_max_entries"
@@ -16082,6 +16162,12 @@ pub struct RuntimeProfileConfig {
     /// the system-prompt builder and the `read_skill` tool-registration gate
     /// consult so they always agree on the effective mode.
     pub prompt_injection_mode: Option<SkillsPromptInjectionMode>,
+    /// Whether agents on this profile get the skills built into ZeroClaw
+    /// (today the `zeroclaw-docs` guide). `true` adds them to the agent's
+    /// skills; `None` and `false` leave them out. A workspace or bundle skill
+    /// with the same name loads either way. Resolved through
+    /// [`Config::effective_builtin_skills`].
+    pub builtin_skills: Option<bool>,
     pub strict_tool_parsing: bool,
     #[nested]
     pub thinking: crate::scattered_types::ThinkingConfig,
@@ -16128,6 +16214,7 @@ impl Default for RuntimeProfileConfig {
             keep_tool_context_turns: None,
             memory_recall_limit: None,
             prompt_injection_mode: None,
+            builtin_skills: None,
             strict_tool_parsing: false,
             thinking: crate::scattered_types::ThinkingConfig::default(),
             history_pruning: crate::scattered_types::HistoryPrunerConfig::default(),
@@ -25619,6 +25706,20 @@ impl Config {
         validate_memory_rerank_config(&self.memory)?;
         self.cost.rates.validate()?;
 
+        for (family, alias, provider) in self.providers.transcription.compatible_endpoints() {
+            if provider
+                .stream_uri
+                .as_deref()
+                .is_some_and(|uri| !live_transcription_url_allowed(uri))
+            {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("providers.transcription.{family}.{alias}.stream_uri"),
+                    "Use a WSS endpoint or a loopback WS endpoint without user info or a fragment"
+                );
+            }
+        }
+
         for (profile_alias, profile) in &self.runtime_profiles {
             if profile.eval.enabled {
                 validation_bail!(
@@ -34239,6 +34340,42 @@ runtime_profile = "fast"
     }
 
     #[test]
+    async fn runtime_profile_builtin_skills_default_off_and_can_be_turned_on() {
+        let raw = r#"
+[runtime_profiles.docs]
+builtin_skills = true
+
+[runtime_profiles.lean]
+builtin_skills = false
+
+[runtime_profiles.plain]
+
+[agents.admin]
+runtime_profile = "docs"
+
+[agents.coder]
+runtime_profile = "lean"
+
+[agents.assistant]
+runtime_profile = "plain"
+
+[agents.bare]
+"#;
+        let mut parsed = parse_test_config(raw);
+
+        assert!(parsed.effective_builtin_skills("admin"));
+        assert!(!parsed.effective_builtin_skills("coder"));
+        assert!(!parsed.effective_builtin_skills("assistant"));
+        assert!(!parsed.effective_builtin_skills("bare"));
+        assert!(!parsed.effective_builtin_skills("missing"));
+
+        parsed
+            .set_prop("runtime_profiles.plain.builtin_skills", "true")
+            .expect("builtin_skills is settable on a runtime profile");
+        assert!(parsed.effective_builtin_skills("assistant"));
+    }
+
+    #[test]
     async fn full_modes_do_not_emit_deprecation_warning_before_v09() {
         let mut config = Config::default();
         config.skills.prompt_injection_mode = SkillsPromptInjectionMode::Full;
@@ -34382,6 +34519,17 @@ enabled = true
             msg.contains("channels.telegram.default.reply_min_interval_secs"),
             "error must name the offending path; got: {msg}"
         );
+    }
+
+    #[test]
+    async fn validate_accepts_autom_web_search_provider_and_aliases() {
+        let mut config = Config::default();
+        for name in ["autom", "Autom", "autom-dev", "autom_dev"] {
+            config.web_search.search_provider = name.into();
+            config
+                .validate()
+                .unwrap_or_else(|err| panic!("{name:?} must be accepted: {err}"));
+        }
     }
 
     #[test]
@@ -40241,6 +40389,7 @@ allowed_numbers = ["+1", "+2"]
             idempotency_max_keys: 4096,
             session_persistence: true,
             session_ttl_hours: 0,
+            session_titles: false,
             websocket_ping_interval_secs: 30,
             voice_silence_timeout_secs: 15,
             pairing_code: PairingCodePolicy::default(),
@@ -40258,6 +40407,7 @@ allowed_numbers = ["+1", "+2"]
         assert!(parsed.require_pairing);
         assert!(parsed.session_persistence);
         assert_eq!(parsed.session_ttl_hours, 0);
+        assert!(!parsed.session_titles);
         assert!(!parsed.allow_public_bind);
         assert_eq!(parsed.paired_tokens, vec!["zc_test_token"]);
         assert_eq!(parsed.pair_rate_limit_per_minute, 12);
@@ -40269,6 +40419,15 @@ allowed_numbers = ["+1", "+2"]
         assert_eq!(parsed.idempotency_max_keys, 4096);
         assert!(parsed.check_updates);
         assert!(!parsed.allow_self_upgrade);
+    }
+
+    #[test]
+    async fn gateway_session_titles_default_on_when_the_key_is_absent() {
+        assert!(GatewayConfig::default().session_titles);
+        let parsed: GatewayConfig = toml::from_str("port = 42617\n").unwrap();
+        assert!(parsed.session_titles);
+        let parsed: GatewayConfig = toml::from_str("session_titles = false\n").unwrap();
+        assert!(!parsed.session_titles);
     }
 
     #[test]
@@ -42827,6 +42986,7 @@ api_token = "tok"
             "transcription.assemblyai",
             "transcription.google",
             "transcription.local_whisper",
+            "transcription.custom",
             "transcription.*",
         ] {
             proxy.services = vec![selector.to_string()];
@@ -52469,6 +52629,7 @@ api_key = "op://zeroclaw/provider/openai-api-key"
             assemblyai: std::iter::once(("a".to_string(), Default::default())).collect(),
             google: std::iter::once(("a".to_string(), Default::default())).collect(),
             local_whisper: std::iter::once(("a".to_string(), Default::default())).collect(),
+            custom: std::iter::once(("a".to_string(), Default::default())).collect(),
         })
         .unwrap();
         let mut tr_fields: Vec<&str> = tr.as_table().unwrap().keys().map(String::as_str).collect();

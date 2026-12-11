@@ -75,9 +75,8 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         "nvidia" => (Some("nvidia"), Some("nvidia")),
         "vercel" => (Some("vercel"), None),
         "cloudflare" => (Some("cloudflare-ai-gateway"), None),
-        // Atlas Cloud exposes a no-auth OpenAI-compatible `/models` endpoint.
-        // `list_models_for_family` handles that path before using this tuple.
-        "atlascloud" => (None, None),
+        // These families publish their own OpenAI-compatible model catalogs.
+        "atlascloud" | "lowrefusal" => (None, None),
         // Obscurify.ai also serves a no-auth OpenAI-compatible `/models`
         // endpoint, handled in `list_models_for_family` like Atlas Cloud.
         "obscurify" => (None, None),
@@ -262,6 +261,11 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
     }
     if family == "aimlapi" {
         return list_aimlapi_models().await;
+    }
+
+    if family == "lowrefusal" {
+        let url = format!("{}/models", zeroclaw_config::schema::LOWREFUSAL_DEFAULT_URL);
+        return list_public_openai_models(&url).await;
     }
 
     let Some((md_key, or_prefix)) = catalog_source_for(family) else {
