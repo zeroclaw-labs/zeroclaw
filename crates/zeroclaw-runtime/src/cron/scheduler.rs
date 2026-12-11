@@ -1971,9 +1971,17 @@ mod tests {
             config_path: tmp.path().join("config.toml"),
             ..Config::default()
         };
+        // The shell jobs these tests run are about output, retries, history,
+        // the working directory and the environment, not OS enforcement, so
+        // the agent's sandbox is off: the default would pick a host backend
+        // (Seatbelt on macOS) that cannot start when the test process is
+        // itself sandboxed. Tests about the sandbox set it themselves.
         config.risk_profiles.insert(
             TEST_AGENT.to_string(),
-            zeroclaw_config::schema::RiskProfileConfig::default(),
+            zeroclaw_config::schema::RiskProfileConfig {
+                sandbox_enabled: Some(false),
+                ..Default::default()
+            },
         );
         config.runtime_profiles.insert(
             TEST_AGENT.to_string(),
@@ -2861,13 +2869,27 @@ mod tests {
     }
 
     /// A scheduled shell job gets the shell tool's environment: the safe
-    /// passthrough list, not every variable the daemon holds.
+    /// passthrough list, not every variable the daemon holds. The daemon's
+    /// variable is given to a child test process, so this test changes no
+    /// environment another test reads.
     #[tokio::test]
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     async fn scheduled_shell_job_does_not_inherit_the_daemon_environment() {
-        // SAFETY: test-only mutation of this process's environment under a
-        // name no other test reads, as the shell tool's own tests do.
-        unsafe { std::env::set_var("ZC_CRON_DAEMON_ONLY_SECRET", "sk-cron-daemon-only") };
+        use crate::tools::shell::guarded_spawn_test_support::run_in_child_with_env;
+        const DAEMON_ONLY: (&str, &str) = ("ZC_CRON_DAEMON_ONLY_SECRET", "sk-cron-daemon-only");
+        if run_in_child_with_env(
+            "cron::scheduler::tests::scheduled_shell_job_does_not_inherit_the_daemon_environment",
+            &[DAEMON_ONLY],
+        )
+        .await
+        {
+            return;
+        }
+        assert_eq!(
+            std::env::var(DAEMON_ONLY.0).as_deref(),
+            Ok(DAEMON_ONLY.1),
+            "test premise: the daemon holds the variable"
+        );
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp).await;
         // `env` with no arguments is low risk, so it runs unapproved.
@@ -2880,7 +2902,6 @@ mod tests {
         let security = test_security(&config);
 
         let (success, output) = run_job_command(&config, &security, &job).await;
-        unsafe { std::env::remove_var("ZC_CRON_DAEMON_ONLY_SECRET") };
 
         assert!(success, "job should run: {output}");
         assert!(
@@ -2888,7 +2909,7 @@ mod tests {
             "the safe passthrough list must still reach the job: {output}"
         );
         assert!(
-            !output.contains("ZC_CRON_DAEMON_ONLY_SECRET"),
+            !output.contains(DAEMON_ONLY.0) && !output.contains(DAEMON_ONLY.1),
             "a daemon-only variable reached the scheduled job: {output}"
         );
     }
@@ -2896,8 +2917,11 @@ mod tests {
     /// The same under the default allowlist, where `python3 <file>` is low
     /// risk and runs at fire time without an approval.
     #[tokio::test]
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(unix)]
     async fn scheduled_shell_job_default_allowlist_python_cannot_read_the_daemon_environment() {
+        use crate::tools::shell::guarded_spawn_test_support::run_in_child_with_env;
+        const DAEMON_ONLY: (&str, &str) =
+            ("ZC_CRON_DAEMON_ONLY_SECRET_PY", "sk-cron-daemon-only-py");
         if std::process::Command::new("python3")
             .arg("--version")
             .output()
@@ -2906,7 +2930,19 @@ mod tests {
             eprintln!("python3 not installed; skipping");
             return;
         }
-        unsafe { std::env::set_var("ZC_CRON_DAEMON_ONLY_SECRET_PY", "sk-cron-daemon-only-py") };
+        if run_in_child_with_env(
+            "cron::scheduler::tests::scheduled_shell_job_default_allowlist_python_cannot_read_the_daemon_environment",
+            &[DAEMON_ONLY],
+        )
+        .await
+        {
+            return;
+        }
+        assert_eq!(
+            std::env::var(DAEMON_ONLY.0).as_deref(),
+            Ok(DAEMON_ONLY.1),
+            "test premise: the daemon holds the variable"
+        );
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp).await;
         let security = test_security(&config);
@@ -2919,14 +2955,13 @@ mod tests {
         let job = test_job("python3 probe_env.py");
 
         let (success, output) = run_job_command(&config, &security, &job).await;
-        unsafe { std::env::remove_var("ZC_CRON_DAEMON_ONLY_SECRET_PY") };
 
         assert!(
             success,
             "job should run under the default allowlist: {output}"
         );
         assert!(output.contains("SEEN=absent"), "{output}");
-        assert!(!output.contains("sk-cron-daemon-only-py"), "{output}");
+        assert!(!output.contains(DAEMON_ONLY.1), "{output}");
     }
 
     /// A relative path in a scheduled job resolves in the owning agent's

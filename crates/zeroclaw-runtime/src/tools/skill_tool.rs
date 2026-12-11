@@ -696,17 +696,32 @@ mod tests {
 
     /// A skill shell child gets the shell tool's environment: the safe list
     /// plus the profile's `shell_env_passthrough`, and nothing else the
-    /// daemon holds.
+    /// daemon holds. The daemon's variables are given to a child test
+    /// process, so this test changes no environment another test reads.
     #[cfg(unix)]
     #[tokio::test]
     async fn skill_shell_tool_child_gets_the_shell_tool_environment() {
+        use crate::tools::shell::guarded_spawn_test_support::run_in_child_with_env;
         const PASSTHROUGH: &str = "ZC_SKILL_PROFILE_PASSTHROUGH_PROBE";
         const DAEMON_ONLY: &str = "ZC_SKILL_DAEMON_ONLY_PROBE";
-        // SAFETY: test-only mutation of this process's environment under
-        // names no other test reads.
-        unsafe {
-            std::env::set_var(PASSTHROUGH, "passed-through");
-            std::env::set_var(DAEMON_ONLY, "sk-daemon-only");
+        const DAEMON_VARS: [(&str, &str); 2] = [
+            (PASSTHROUGH, "passed-through"),
+            (DAEMON_ONLY, "sk-daemon-only"),
+        ];
+        if run_in_child_with_env(
+            "tools::skill_tool::tests::skill_shell_tool_child_gets_the_shell_tool_environment",
+            &DAEMON_VARS,
+        )
+        .await
+        {
+            return;
+        }
+        for (name, value) in DAEMON_VARS {
+            assert_eq!(
+                std::env::var(name).as_deref(),
+                Ok(value),
+                "test premise: the daemon holds {name}"
+            );
         }
         let workspace = tempfile::tempdir().unwrap();
         let security = Arc::new(SecurityPolicy {
@@ -729,10 +744,6 @@ mod tests {
         let tool = SkillShellTool::new("test", &st, security, Arc::new(NoopSandbox));
 
         let result = tool.execute(serde_json::json!({})).await.unwrap();
-        unsafe {
-            std::env::remove_var(PASSTHROUGH);
-            std::env::remove_var(DAEMON_ONLY);
-        }
 
         assert!(result.success, "{:?}", result.error);
         let output = result.output.to_string();
@@ -743,7 +754,7 @@ mod tests {
             "the profile's shell_env_passthrough must reach the skill child: {output}"
         );
         assert!(
-            !output.contains(DAEMON_ONLY),
+            !output.contains(DAEMON_ONLY) && !output.contains("sk-daemon-only"),
             "a daemon-only variable reached the skill child: {output}"
         );
     }

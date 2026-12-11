@@ -344,10 +344,15 @@ mod tests {
     }
 
     fn seed_test_agent(config: &mut Config) {
+        // These tests are about claims, history and delivery, not OS
+        // enforcement, so the agent's sandbox is off: the default would pick
+        // a host backend (Seatbelt on macOS) that cannot start when the test
+        // process is itself sandboxed.
         config
             .risk_profiles
             .entry(TEST_AGENT.to_string())
-            .or_default();
+            .or_default()
+            .sandbox_enabled = Some(false);
         config
             .runtime_profiles
             .entry(TEST_AGENT.to_string())

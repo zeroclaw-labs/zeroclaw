@@ -896,7 +896,7 @@ pub(crate) mod shell_grammar_test_support {
 
 /// Doubles for the regressions that hold every [`GuardedShell`] caller (the
 /// shell tool, skill shell tools and scheduled shell jobs) to the sandbox it
-/// is given.
+/// is given and to the environment it rebuilds.
 #[cfg(all(test, unix))]
 pub(crate) mod guarded_spawn_test_support {
     use crate::security::traits::Sandbox;
@@ -905,6 +905,45 @@ pub(crate) mod guarded_spawn_test_support {
 
     /// The line [`RecordingLauncherSandbox`]'s launcher prints first.
     pub(crate) const SANDBOX_LAUNCHER_RAN: &str = "SANDBOX_LAUNCHER_RAN";
+
+    /// Set, in a child test process, to the name of the one test it runs.
+    const CHILD_TEST_MARKER: &str = "ZEROCLAW_GUARDED_SPAWN_CHILD_TEST";
+
+    /// Give a test variables the daemon holds without changing this
+    /// process's environment, which other tests read concurrently: run the
+    /// test `test_name` (its path in this test binary) again in a child test
+    /// process started with `vars` in its environment, and assert that the
+    /// child ran exactly that test and it passed.
+    ///
+    /// Returns `true` in the calling test, which then has nothing left to do,
+    /// and `false` in the child, which goes on to run the test body.
+    pub(crate) async fn run_in_child_with_env(test_name: &str, vars: &[(&str, &str)]) -> bool {
+        if std::env::var(CHILD_TEST_MARKER).as_deref() == Ok(test_name) {
+            return false;
+        }
+        let output = tokio::process::Command::new(
+            std::env::current_exe().expect("the test binary has a path"),
+        )
+        .args([test_name, "--exact", "--test-threads=1"])
+        .env(CHILD_TEST_MARKER, test_name)
+        .envs(vars.iter().copied())
+        .output()
+        .await
+        .expect("the child test process should start");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child test {test_name} failed\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("running 1 test")
+                && stdout.contains(&format!("test {test_name} ... ok"))
+                && stdout.contains("1 passed"),
+            "the child must run exactly {test_name}\n{stdout}\n{stderr}"
+        );
+        true
+    }
 
     /// A host sandbox that puts its own launcher in front of the command, as
     /// Firejail, Bubblewrap and Seatbelt do. The launcher prints
