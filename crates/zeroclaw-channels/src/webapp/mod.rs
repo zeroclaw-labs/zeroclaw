@@ -7,11 +7,13 @@
 //! - [`http`]: axum router, handlers, auth extractor, SSE
 //! - [`serve`]: plain-HTTP accept loop
 //! - [`pairing`]: one-time codes, device tokens, rate limiting
-//! - `static/`: the embedded chat page files
+//! - [`push`]: VAPID keys, RFC 8291 payload encryption, delivery
+//! - `static/`: the embedded PWA files
 
 pub mod cli;
 pub mod http;
 pub mod pairing;
+pub mod push;
 pub mod serve;
 pub mod store;
 
@@ -36,7 +38,21 @@ const MAX_REACTION_BYTES: usize = 16;
 /// leave expired rows on screen for most of a day between restarts.
 const RETENTION_INTERVAL_SECS: u64 = 5 * 60;
 
-// ── Embedded chat page assets ────────────────────────────────────
+/// First 120 chars of `text`, cut on a char boundary, `…` if cut (design
+/// §6.8 push payload).
+fn preview_text(text: &str) -> String {
+    let mut out = String::new();
+    for (count, ch) in text.chars().enumerate() {
+        if count == 120 {
+            out.push('…');
+            return out;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+// ── Embedded PWA assets ──────────────────────────────────────────
 
 const INDEX_HTML: &str = include_str!("static/index.html");
 const APP_JS: &str = include_str!("static/app.js");
@@ -88,7 +104,7 @@ pub(crate) fn static_asset(name: &str) -> Option<Response> {
             .header("Service-Worker-Allowed", "/")
             .header(axum::http::header::CACHE_CONTROL, "no-cache");
     }
-    Some(builder.body(Body::from(body)).ok()?)
+    builder.body(Body::from(body)).ok()
 }
 
 // ── The channel ──────────────────────────────────────────────────
@@ -98,12 +114,19 @@ pub(crate) fn static_asset(name: &str) -> Option<Response> {
 pub struct WebAppChannel {
     alias: String,
     listen_addr: String,
+    /// Public origin for pairing links and the VAPID `sub` claim.
+    public_url: String,
     data_dir: PathBuf,
     /// Resolves inbound external peers from canonical state at use time; no
     /// cache (AGENTS.md single-source-of-truth rule).
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Wakes in-process SSE streams on writes from this process.
     notify: Arc<Notify>,
+    /// Devices with an open `/api/stream` in this process; Web Push skips
+    /// them (design §6.6 step 5). Shared with the router's AppState.
+    connected: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    notification_title: String,
+    notification_preview: bool,
     cancel: OnceLock<CancellationToken>,
 }
 
@@ -117,9 +140,13 @@ impl WebAppChannel {
         Self {
             alias: alias.into(),
             listen_addr: config.listen_addr.clone(),
+            public_url: config.public_url.clone(),
             data_dir,
             peer_resolver,
             notify: Arc::new(Notify::new()),
+            connected: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            notification_title: config.notification_title.clone(),
+            notification_preview: config.notification_preview,
             cancel: OnceLock::new(),
         }
     }
@@ -143,6 +170,20 @@ impl WebAppChannel {
         self.listen_addr
             .parse::<SocketAddr>()
             .with_context(|| format!("webapp.{}: invalid listen_addr", self.alias))?;
+        // The VAPID audience and pairing links need an origin users can reach;
+        // refuse to start without it, and require https beyond loopback.
+        let url = url::Url::parse(&self.public_url)
+            .with_context(|| format!("webapp.{}: invalid public_url", self.alias))?;
+        let loopback = self
+            .listen_addr
+            .parse::<SocketAddr>()
+            .is_ok_and(|addr| addr.ip().is_loopback());
+        if !loopback && url.scheme() != "https" {
+            bail!(
+                "webapp.{alias}: public_url must use https unless listen_addr is loopback",
+                alias = self.alias
+            );
+        }
         Ok(())
     }
 
@@ -247,6 +288,10 @@ impl Channel for WebAppChannel {
                 recipient = message.recipient
             )
         );
+        // Best effort: the message is stored already, so a push failure
+        // never fails send() (design §6.6 step 6).
+        self.push_to_subscribers(&message.recipient, &message.content)
+            .await;
         Ok(())
     }
 
@@ -292,6 +337,145 @@ impl Channel for WebAppChannel {
 }
 
 impl WebAppChannel {
+    /// Best-effort Web Push (design §6.6 step 5, §6.8): every subscription of
+    /// the recipient except devices with an open stream in this process.
+    /// Failures are logged (endpoint host only — the URL is a capability)
+    /// and never propagate.
+    async fn push_to_subscribers(&self, user: &str, content: &str) {
+        let (subs, vapid, seq) = {
+            let mut store = match self.open_store() {
+                Ok(store) => store,
+                Err(err) => {
+                    Self::log_push_failure("subscription lookup", &err.to_string());
+                    return;
+                }
+            };
+            let subs = match store.push_subscriptions_for_user(user) {
+                Ok(subs) => subs,
+                Err(err) => {
+                    Self::log_push_failure("subscription lookup", &err.to_string());
+                    return;
+                }
+            };
+            if subs.is_empty() {
+                return;
+            }
+            let vapid = match push::vapid(&mut store) {
+                Ok(vapid) => vapid,
+                Err(err) => {
+                    Self::log_push_failure("VAPID key", &err.to_string());
+                    return;
+                }
+            };
+            let seq = match store.latest_seq(user) {
+                Ok(seq) => seq,
+                Err(err) => {
+                    Self::log_push_failure("event sequence", &err.to_string());
+                    return;
+                }
+            };
+            (subs, vapid, seq)
+        };
+        let connected = self
+            .connected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let client = zeroclaw_config::schema::build_runtime_proxy_client("channel.webapp");
+        let body = if self.notification_preview {
+            preview_text(content)
+        } else {
+            "New message".to_string()
+        };
+        let payload = ::serde_json::json!({
+            "title": self.notification_title,
+            "body": body,
+            "seq": seq,
+            "tag": format!("webapp-{}", self.alias),
+        });
+        for sub in &subs {
+            if connected.contains(&sub.device_id) {
+                continue;
+            }
+            // The endpoint URL is a capability: log its host only.
+            let host = url::Url::parse(&sub.endpoint)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| "?".to_string());
+            let point: [u8; 65] = match sub.p256dh.as_slice().try_into() {
+                Ok(point) => point,
+                Err(_) => {
+                    Self::log_push_failure(
+                        "subscription key",
+                        &format!("device {} p256dh is not 65 bytes", sub.device_id),
+                    );
+                    continue;
+                }
+            };
+            let auth_secret: [u8; 16] = match sub.auth.as_slice().try_into() {
+                Ok(auth_secret) => auth_secret,
+                Err(_) => {
+                    Self::log_push_failure(
+                        "subscription key",
+                        &format!("device {} auth is not 16 bytes", sub.device_id),
+                    );
+                    continue;
+                }
+            };
+            let encrypted =
+                match push::encrypt(&point, &auth_secret, payload.to_string().as_bytes()) {
+                    Ok(encrypted) => encrypted,
+                    Err(err) => {
+                        Self::log_push_failure("encryption", &err.to_string());
+                        continue;
+                    }
+                };
+            let authorization = match push::jwt(&vapid.keypair, &sub.endpoint, &self.public_url) {
+                Ok(token) => format!("vapid t={token}, k={}", vapid.public_key_b64),
+                Err(err) => {
+                    Self::log_push_failure("VAPID JWT", &err.to_string());
+                    continue;
+                }
+            };
+            match push::deliver(&client, &sub.endpoint, &encrypted, authorization).await {
+                Ok(push::Delivery::Delivered) => {}
+                Ok(push::Delivery::Gone) => {
+                    if let Ok(store) = self.open_store() {
+                        let _ = store.delete_push_subscription(&sub.device_id);
+                    }
+                    ::zeroclaw_log::record!(
+                        INFO,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+                            .with_attrs(
+                                ::serde_json::json!({"device_id": sub.device_id, "host": host})
+                            ),
+                        &format!(
+                            "webapp.{alias}: removed gone push subscription of device {device}",
+                            alias = self.alias,
+                            device = sub.device_id
+                        )
+                    );
+                }
+                Ok(push::Delivery::Failed(reason)) => {
+                    Self::log_push_failure("delivery", &format!("{reason} (host {host})"));
+                }
+                Err(err) => {
+                    Self::log_push_failure("delivery", &format!("{err:#} (host {host})"));
+                }
+            }
+        }
+    }
+
+    fn log_push_failure(what: &str, detail: &str) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"what": what, "detail": detail})),
+            "webapp: push delivery failed"
+        );
+    }
+
     /// Shared body of `add_reaction`/`remove_reaction`: parse the id, apply,
     /// record the event, wake streams.
     fn apply_reaction(&self, message_id: &str, reaction: Option<&str>) -> Result<()> {

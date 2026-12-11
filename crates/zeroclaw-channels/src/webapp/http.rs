@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use zeroclaw_api::channel::ChannelMessage;
 
-use crate::webapp::{pairing, static_asset, store};
+use crate::webapp::{pairing, push, static_asset, store};
 
 /// Maximum inbound text length, in characters.
 const MAX_TEXT_CHARS: usize = 16_000;
@@ -74,6 +74,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/stream", get(get_stream))
         .route("/api/retention", get(get_retention).put(put_retention))
         .route("/api/logout", post(post_logout))
+        .route(
+            "/api/push/subscription",
+            post(post_push_subscription).delete(delete_push_subscription),
+        )
         .fallback(not_found)
         .layer(axum::extract::DefaultBodyLimit::max(JSON_BODY_LIMIT))
         .layer(axum::middleware::from_fn(security_headers))
@@ -389,13 +393,26 @@ struct MeResponse {
     user: String,
     device_id: String,
     max_text_chars: usize,
+    /// base64url uncompressed P-256 point: the browser's applicationServerKey.
+    vapid_public_key: String,
 }
 
-async fn get_me(auth: AuthDevice) -> Response {
+async fn get_me(State(state): State<AppState>, auth: AuthDevice) -> Response {
+    let vapid_public_key = {
+        let mut store = state.store.lock().await;
+        match push::vapid(&mut store) {
+            Ok(vapid) => vapid.public_key_b64,
+            Err(err) => {
+                log_server_error(&err.context("webapp: VAPID key failed"), "me");
+                return internal();
+            }
+        }
+    };
     Json(MeResponse {
         user: auth.user,
         device_id: auth.device_id,
         max_text_chars: MAX_TEXT_CHARS,
+        vapid_public_key,
     })
     .into_response()
 }
@@ -853,6 +870,61 @@ async fn post_logout(State(state): State<AppState>, auth: AuthDevice) -> Respons
     let store = state.store.lock().await;
     if let Err(err) = store.revoke_device(&auth.device_id) {
         log_server_error(&err.context("webapp: logout revoke failed"), "logout");
+        return internal();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+// ── push subscriptions ───────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct PushSubscriptionBody {
+    endpoint: String,
+    keys: PushKeysBody,
+}
+
+#[derive(Deserialize)]
+struct PushKeysBody {
+    #[serde(rename = "p256dh")]
+    p256dh: String,
+    auth: String,
+}
+
+/// Stores the browser's `PushSubscription.toJSON()`, replacing any previous
+/// subscription for this device. The endpoint must be https (design §6.4).
+async fn post_push_subscription(
+    State(state): State<AppState>,
+    auth: AuthDevice,
+    Json(body): Json<PushSubscriptionBody>,
+) -> Response {
+    if !body.endpoint.starts_with("https://") {
+        return api_error(StatusCode::BAD_REQUEST, "https_endpoint_required");
+    }
+    let (p256dh, auth_secret) =
+        match push::decode_subscription_keys(&body.keys.p256dh, &body.keys.auth) {
+            Some(keys) => keys,
+            None => return api_error(StatusCode::BAD_REQUEST, "invalid_keys"),
+        };
+    let store = state.store.lock().await;
+    if let Err(err) =
+        store.replace_push_subscription(&auth.device_id, &body.endpoint, &p256dh, &auth_secret)
+    {
+        log_server_error(
+            &err.context("webapp: push subscription store failed"),
+            "push-subscribe",
+        );
+        return internal();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn delete_push_subscription(State(state): State<AppState>, auth: AuthDevice) -> Response {
+    let store = state.store.lock().await;
+    if let Err(err) = store.delete_push_subscription(&auth.device_id) {
+        log_server_error(
+            &err.context("webapp: push subscription delete failed"),
+            "push-unsubscribe",
+        );
         return internal();
     }
     StatusCode::NO_CONTENT.into_response()

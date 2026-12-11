@@ -39,6 +39,11 @@ const STRINGS = {
   retentionHoursUnit: "hours",
   clearHistory: "Clear history",
   clearHistoryConfirm: "Tap again to confirm",
+  enableNotifications: "Enable notifications",
+  notificationsBlocked: "Notifications are blocked. Enable them in the browser settings for this site.",
+  addToHomeFirst: "Add to Home Screen first, then open the app again.",
+  notificationFailed: "Could not enable notifications.",
+
 };
 
 // Two instances mounted under different paths on one origin must not share
@@ -637,6 +642,59 @@ function markFailed(pendingId, list) {
   renderMessages(list);
 }
 
+function b64urlToBytes(s) {
+  const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
+  const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + pad);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+/**
+ * iOS requires the app to be installed (standalone) for Web Push; elsewhere
+ * ask for permission, subscribe, and store the subscription server-side.
+ * Errors land in `errorTarget` (a detached node is fine: the caller keeps
+ * its menu open while this runs).
+ */
+async function enableNotifications(errorTarget) {
+  const fail = (text) => {
+    if (errorTarget) errorTarget.textContent = text;
+  };
+  if (
+    !("serviceWorker" in navigator) ||
+    !("PushManager" in window) ||
+    !("Notification" in window)
+  ) {
+    fail(STRINGS.notificationFailed);
+    return;
+  }
+  const iOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const standalone =
+    navigator.standalone === true ||
+    window.matchMedia("(display-mode: standalone)").matches;
+  if (iOS && !standalone) {
+    fail(STRINGS.addToHomeFirst);
+    return;
+  }
+  const permission = await Notification.requestPermission();
+  if (permission !== "granted") {
+    fail(STRINGS.notificationsBlocked);
+    return;
+  }
+  try {
+    const registration = await navigator.serviceWorker.ready;
+    const me = await (await api("/api/me")).json();
+    const subscription = await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: b64urlToBytes(me.vapid_public_key),
+    });
+    await api("/api/push/subscription", {
+      method: "POST",
+      body: subscription.toJSON(),
+    });
+  } catch {
+    fail(STRINGS.notificationFailed);
+  }
+}
+
 function renderChat() {
   const session = ++sessionGeneration;
   const live = () => session === sessionGeneration;
@@ -768,8 +826,27 @@ function renderChat() {
       clearLocalHistory(list);
     });
     menu.append(clearBtn);
+    const notifError = el("div", "error");
+    // Offer "Enable notifications" unless permission is granted and a
+    // subscription already exists.
+    void (async () => {
+      let subscribed = false;
+      try {
+        const registration = await navigator.serviceWorker.ready;
+        subscribed = !!(await registration.pushManager.getSubscription());
+      } catch {
+        // No service worker ready yet: offer the button anyway.
+      }
+      if (Notification.permission === "granted" && subscribed) return;
+      if (!menu) return; // the menu was closed while checking
+      const enable = el("button", null, STRINGS.enableNotifications);
+      enable.addEventListener("click", () => {
+        void enableNotifications(notifError);
+      });
+      menu.append(enable);
+    })();
+    menu.append(notifError);
     const signOut = el("button", null, STRINGS.signOut);
-
 
     signOut.addEventListener("click", async () => {
       menu.remove();

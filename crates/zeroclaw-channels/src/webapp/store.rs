@@ -51,6 +51,14 @@ CREATE TABLE IF NOT EXISTS pair_codes (
   used_at     INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  device_id  TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+  endpoint   TEXT NOT NULL,
+  p256dh     BLOB NOT NULL,
+  auth       BLOB NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS messages (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
   user          TEXT NOT NULL,
@@ -95,6 +103,14 @@ pub struct Device {
 }
 
 /// One `events` row joined with its message — the shape `/api/sync` serves.
+#[derive(Debug, Clone)]
+pub struct PushSubscription {
+    pub device_id: String,
+    pub endpoint: String,
+    pub p256dh: Vec<u8>,
+    pub auth: Vec<u8>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SyncEvent {
     pub seq: i64,
@@ -325,6 +341,65 @@ impl Store {
             )
             .context("failed to read redeemed webapp pair code user")?;
         Ok(Some(user))
+    }
+
+    // ── push subscriptions ────────────────────────────────────────
+
+    /// Replace this device's subscription (one per device).
+    pub fn replace_push_subscription(
+        &self,
+        device_id: &str,
+        endpoint: &str,
+        p256dh: &[u8],
+        auth: &[u8],
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO push_subscriptions (device_id, endpoint, p256dh, auth, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(device_id) DO UPDATE SET
+                   endpoint = excluded.endpoint,
+                   p256dh = excluded.p256dh,
+                   auth = excluded.auth",
+                params![device_id, endpoint, p256dh, auth, now_millis()],
+            )
+            .context("failed to store webapp push subscription")?;
+        Ok(())
+    }
+
+    pub fn delete_push_subscription(&self, device_id: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "DELETE FROM push_subscriptions WHERE device_id = ?1",
+                params![device_id],
+            )
+            .context("failed to delete webapp push subscription")?;
+        Ok(())
+    }
+
+    /// Every live subscription of a user (revoked devices excluded).
+    pub fn push_subscriptions_for_user(&self, user: &str) -> Result<Vec<PushSubscription>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT s.device_id, s.endpoint, s.p256dh, s.auth
+                 FROM push_subscriptions s
+                 JOIN devices d ON d.id = s.device_id
+                 WHERE d.user = ?1 AND d.revoked_at IS NULL",
+            )
+            .context("failed to prepare webapp subscription query")?;
+        let subs = stmt
+            .query_map(params![user], |row| {
+                Ok(PushSubscription {
+                    device_id: row.get(0)?,
+                    endpoint: row.get(1)?,
+                    p256dh: row.get(2)?,
+                    auth: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to list webapp push subscriptions")?;
+        Ok(subs)
     }
 
     // ── messages ──────────────────────────────────────────────────
