@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test, { afterEach } from "node:test";
+import test, { afterEach, type TestContext } from "node:test";
 import React, { createElement } from "react";
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
 import type { OidcSession } from "../lib/auth.ts";
@@ -68,6 +68,7 @@ globalThis.fetch = async (input) => {
 };
 
 const { setOidcSession } = await import("../lib/auth.ts");
+const { t } = await import("../lib/i18n.ts");
 const { default: AgentsList } = await import("./AgentsList.tsx");
 const { default: AgentChat } = await import("./AgentChat.tsx");
 const { default: ChatWorkspace } = await import("./ChatWorkspace.tsx");
@@ -249,6 +250,162 @@ test("a failed agents page load shows the error with Retry, not an empty list", 
     marked(r, "data-available-agent").map((n) => n.props["data-available-agent"]),
     ["support"],
   );
+});
+
+function agentKeys(...keys: string[]) {
+  return Response.json({ path: "agents", keys });
+}
+
+function agentProperties(prefix: string) {
+  return Response.json({ entries: [{ path: `${prefix}.enabled`, value: "true", populated: true }] });
+}
+
+function loadFailure() {
+  return Response.json({ error: "agent configuration unavailable" }, { status: 503 });
+}
+
+function stubOperatorFetch(
+  context: TestContext,
+  loadKeys: () => Response,
+  loadProperties: (prefix: string) => Response | Promise<Response> = agentProperties,
+  patch: (body: unknown) => Response = () => Response.json({ saved: true, results: [] }),
+) {
+  const fixtureFetch: typeof fetch = async (input, init) => {
+    const url = new URL(String(input), "https://zc.example");
+    switch (url.pathname) {
+      case "/api/config/map-keys":
+        return url.searchParams.get("path") === "agents" ? loadKeys() : Response.json({ keys: [] });
+      case "/api/config/list": {
+        const prefix = url.searchParams.get("prefix") ?? "";
+        return prefix.startsWith("agents.") ? loadProperties(prefix) : Response.json({ entries: [] });
+      }
+      case "/api/config":
+        assert.equal(init?.method, "PATCH");
+        return patch(JSON.parse(String(init?.body)));
+      case "/api/sessions":
+      case "/api/memory":
+        return Response.json([]);
+      case "/api/cost":
+        return Response.json({});
+      default:
+        throw new Error(`Unexpected operator fixture request ${url.pathname}`);
+    }
+  };
+  context.mock.method(globalThis, "fetch", fixtureFetch);
+}
+
+const renderOperatorAgents = () => render("/agents", createElement(AgentsList), "/agents");
+
+const retryButtons = (r: ReactTestRenderer) =>
+  r.root.findAll((n) => n.type === "button" && text(n) === t("common.retry"));
+
+const agentRows = (r: ReactTestRenderer) =>
+  r.root.findAll((n) => n.type === "button" && n.props["aria-haspopup"] === "dialog");
+
+const agentRowLabels = (r: ReactTestRenderer) => agentRows(r).map((row) => row.props["aria-label"]);
+
+test("an operator load failure offers Retry and hides the empty state", async (context) => {
+  stubOperatorFetch(context, loadFailure);
+  const r = await renderOperatorAgents();
+
+  assert.match(text(r.root), /agent configuration unavailable/);
+  assert.ok(!text(r.root).includes(t("agents_list.empty_title")), "the empty state is hidden");
+  assert.ok(!text(r.root).includes(t("agents_list.start_quickstart")));
+  assert.equal(retryButtons(r).length, 1);
+});
+
+test("operator Retry loads the list again and clears the error", async (context) => {
+  const loadKeys = context.mock.fn(loadFailure);
+  loadKeys.mock.mockImplementationOnce(() => agentKeys("ops"), 1);
+  stubOperatorFetch(context, loadKeys);
+  const r = await renderOperatorAgents();
+
+  const [retry] = retryButtons(r);
+  assert.ok(retry, "the load error offers Retry");
+  await click(retry);
+
+  assert.equal(loadKeys.mock.callCount(), 2);
+  assert.doesNotMatch(text(r.root), /agent configuration unavailable/);
+  assert.equal(retryButtons(r).length, 0);
+  assert.deepEqual(agentRowLabels(r), ["Open ops detail"]);
+});
+
+test("a successful empty operator list shows the Quickstart empty state", async (context) => {
+  stubOperatorFetch(context, () => agentKeys());
+  const r = await renderOperatorAgents();
+
+  assert.ok(text(r.root).includes(t("agents_list.empty_title")));
+  assert.ok(text(r.root).includes(t("agents_list.start_quickstart")));
+  assert.equal(r.root.findAllByProps({ role: "alert" }).length, 0);
+  assert.equal(retryButtons(r).length, 0);
+  assert.equal(agentRows(r).length, 0);
+});
+
+for (const status of [200, 503]) {
+  test(`an older operator refresh returning ${status} cannot replace a newer result`, async (context) => {
+    const loadKeys = context.mock.fn(loadFailure);
+    const oldPrefix = `agents.stale-${status}`;
+    loadKeys.mock.mockImplementationOnce(() => agentKeys(`stale-${status}`), 1);
+    loadKeys.mock.mockImplementationOnce(() => agentKeys("ops"), 2);
+    let finishOldRequest!: (response: Response) => void;
+    const oldResponse = new Promise<Response>((resolve) => { finishOldRequest = resolve; });
+    let oldRequestStarted = false;
+    stubOperatorFetch(context, loadKeys, (prefix) => {
+      if (prefix !== oldPrefix) return agentProperties(prefix);
+      oldRequestStarted = true;
+      return oldResponse;
+    });
+    const r = await renderOperatorAgents();
+    const [retry] = retryButtons(r);
+    assert.ok(retry, "the load error offers Retry");
+    const refresh: () => void | Promise<void> = retry.props.onClick;
+    try {
+      // Hold the first retry in the per-agent lookup. Invoke the same handler
+      // again while that lookup is pending, after map-keys has settled.
+      await act(async () => { void refresh(); });
+      assert.ok(oldRequestStarted);
+      await act(async () => { await refresh(); });
+      assert.deepEqual(agentRowLabels(r), ["Open ops detail"]);
+    } finally {
+      await act(async () => {
+        finishOldRequest(status === 200 ? agentProperties(oldPrefix) : loadFailure());
+      });
+    }
+    await settle();
+
+    assert.equal(loadKeys.mock.callCount(), 3);
+    assert.deepEqual(agentRowLabels(r), ["Open ops detail"]);
+    assert.doesNotMatch(text(r.root), /agent configuration unavailable/);
+    assert.equal(retryButtons(r).length, 0);
+  });
+}
+
+test("an operator can recover from a toggle error without losing the loaded list", async (context) => {
+  const patch = context.mock.fn((body: unknown) => {
+    assert.deepEqual(body, [{ op: "replace", path: "/agents/ops/enabled", value: false }]);
+    return Response.json({ saved: true, results: [] });
+  });
+  patch.mock.mockImplementationOnce(
+    () => Response.json({ error: "could not update agent" }, { status: 500 }),
+  );
+  stubOperatorFetch(context, () => agentKeys("ops"), agentProperties, patch);
+  const r = await renderOperatorAgents();
+
+  const [row] = agentRows(r);
+  assert.ok(row);
+  await click(row);
+  const toggle = () => r.root.find((n) => n.type === "button" && n.props["aria-pressed"] !== undefined);
+  await click(toggle());
+
+  assert.match(text(r.root), /could not update agent/);
+  assert.equal(agentRows(r).length, 1);
+  assert.equal(retryButtons(r).length, 0);
+  assert.equal(toggle().props["aria-pressed"], true);
+  await click(toggle());
+
+  assert.equal(patch.mock.callCount(), 2);
+  assert.equal(toggle().props["aria-pressed"], false);
+  assert.doesNotMatch(text(r.root), /could not update agent/);
 });
 
 
