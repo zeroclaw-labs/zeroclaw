@@ -67,6 +67,7 @@ mkdir -p "$fixture/tools" "$fixture/archive" "$fixture/source" "$fixture/temp"
 for tool in awk basename cat chmod cp cut dirname du grep gzip head install mkdir mktemp paste rm sed sha256sum sort tar tr; do
   ln -s "$(command -v "$tool")" "$fixture/tools/$tool"
 done
+ln -s "$(command -v git)" "$fixture/tools/git"
 cat >"$fixture/tools/uname" <<'EOF'
 #!/bin/sh
 case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; *) exit 1 ;; esac
@@ -85,12 +86,17 @@ cat >"$fixture/archive/zeroclaw" <<'EOF'
 case "$*" in
   --version) printf '%s\n' "$FIXTURE_VERSION" ;;
   --help) echo agent ;;
-  'service stop'|'service uninstall') : ;;
+  'service stop'|'service uninstall') printf '%s\n' "$*" >>"$FIXTURE_ROOT/service-calls" ;;
   *) echo "Unexpected fixture binary invocation: $*" >&2; exit 1 ;;
 esac
 EOF
 cat >"$fixture/tools/cargo" <<'EOF'
 #!/bin/sh
+if [ "$1" = run ]; then
+  printf '%s\n' "$*" >>"$FIXTURE_ROOT/cargo-runs"
+  echo agent-runtime
+  exit 0
+fi
 [ "$*" = 'install --path . --locked --force --no-default-features' ] || exit 1
 mkdir -p "$CARGO_HOME/bin"
 cp "$FIXTURE_ROOT/archive/zeroclaw" "$CARGO_HOME/bin/zeroclaw"
@@ -121,6 +127,7 @@ rust-version = "1.88.0"
 edition = "2024"
 [features]
 default = []
+agent-runtime = []
 EOF
 tar -czf "$fixture/release.tar.gz" -C "$fixture/archive" zeroclaw
 printf '%s  zeroclaw-x86_64-unknown-linux-gnu.tar.gz\n' \
@@ -172,6 +179,100 @@ assert_output() {
     exit 1
   fi
 }
+
+preview() {
+  local prefix="$1" cwd="$2"
+  shift 2
+  (
+    cd "$cwd"
+    env -i HOME="$prefix" SHELL=/bin/bash LC_ALL=C TMPDIR="$fixture/temp" \
+      PATH="$fixture/tools" FIXTURE_ROOT="$fixture" \
+      GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_COUNT=1 \
+      GIT_CONFIG_KEY_0="url.file://$fixture/origin.insteadOf" \
+      GIT_CONFIG_VALUE_0=https://github.com/zeroclaw-labs/zeroclaw.git \
+      /bin/sh "$INSTALL_SH" --dry-run --no-modify-path --skip-quickstart "$@" </dev/null
+  )
+}
+
+capture_preview() {
+  local output="$1" prefix="$2" cwd="$3"
+  shift 3
+  preview "$prefix" "$cwd" "$@" >"$output" 2>&1
+}
+
+# A real local origin exercises clone and fast-forward without a network call.
+git init -q -b master "$fixture/origin"
+cp "$fixture/source/Cargo.toml" "$fixture/origin/Cargo.toml"
+git -C "$fixture/origin" add Cargo.toml
+git -C "$fixture/origin" -c user.name=ZeroClawFixture -c user.email=fixture@zeroclaw.invalid commit -qm initial
+preview_prefix="$fixture/preview-prefix"
+preview_checkout="$preview_prefix/.zeroclaw/src"
+git clone -q "$fixture/origin" "$preview_checkout"
+initial_head=$(git -C "$preview_checkout" rev-parse HEAD)
+git -C "$fixture/origin" -c user.name=ZeroClawFixture -c user.email=fixture@zeroclaw.invalid commit --allow-empty -qm update
+mkdir -p "$preview_prefix/.cargo/bin" "$fixture/preview-cwd"
+cp "$fixture/archive/zeroclaw" "$preview_prefix/.cargo/bin/zeroclaw"
+printf '%s\n' '# >>> zeroclaw >>>' '# fixture PATH block' '# <<< zeroclaw <<<' >"$preview_prefix/.bashrc"
+cp "$preview_prefix/.bashrc" "$fixture/expected-profile"
+
+preview "$preview_prefix" "$fixture/preview-cwd" --source
+preview "$fixture/fresh-prefix" "$fixture/preview-cwd" --source
+preview "$fixture/fresh-prefix" "$fixture/source" --cli-only
+preview "$fixture/fresh-prefix" "$fixture/source" --preset full
+preview "$preview_prefix" "$fixture/preview-cwd" --uninstall
+
+control_code=0
+capture_preview "$fixture/control-invalid.log" "$fixture/control-prefix" "$fixture/source" \
+  --source --features bogus || control_code=$?
+preset_code=0
+capture_preview "$fixture/preset-invalid.log" "$fixture/preset-prefix" "$fixture/source" \
+  --source --preset full --features bogus || preset_code=$?
+outside_code=0
+capture_preview "$fixture/outside-invalid.log" "$fixture/outside-prefix" "$fixture/preview-cwd" \
+  --source --features bogus || outside_code=$?
+
+preview_status=0
+if [[ $control_code -ne 1 ]]; then
+  cat "$fixture/control-invalid.log" >&2
+  echo "FAIL: checkout preview without a preset exited $control_code for an unknown feature" >&2
+  preview_status=1
+fi
+if [[ $preset_code -ne 1 ]]; then
+  cat "$fixture/preset-invalid.log" >&2
+  echo "FAIL: full-preset preview exited $preset_code for an unknown feature" >&2
+  preview_status=1
+fi
+if [[ $outside_code -ne 0 ]]; then
+  cat "$fixture/outside-invalid.log" >&2
+  echo 'FAIL: outside-checkout preview failed instead of reporting skipped validation' >&2
+  preview_status=1
+fi
+assert_output "$fixture/control-invalid.log" "Unknown feature 'bogus'"
+assert_output "$fixture/preset-invalid.log" "Unknown feature 'bogus'"
+assert_output "$fixture/outside-invalid.log" 'Feature validation was skipped because the source checkout is unavailable; user-provided features will be validated during an actual run.'
+if [[ $(git -C "$preview_checkout" rev-parse HEAD) != "$initial_head" ]]; then
+  echo 'FAIL: source preview updated the existing checkout' >&2
+  preview_status=1
+fi
+if [[ -e "$fixture/fresh-prefix" ]]; then
+  echo 'FAIL: source preview created a checkout' >&2
+  preview_status=1
+fi
+if [[ -e "$fixture/control-prefix" || -e "$fixture/preset-prefix" || -e "$fixture/outside-prefix" ]]; then
+  echo 'FAIL: feature-validation previews created install locations' >&2
+  preview_status=1
+fi
+if [[ -e "$fixture/cargo-runs" ]]; then
+  echo 'FAIL: source preview ran Cargo to resolve presets' >&2
+  preview_status=1
+fi
+if [[ ! -x "$preview_prefix/.cargo/bin/zeroclaw" || -e "$fixture/service-calls" ]] ||
+  ! cmp -s "$fixture/expected-profile" "$preview_prefix/.bashrc"; then
+  echo 'FAIL: uninstall preview changed the installation or invoked the service' >&2
+  preview_status=1
+fi
+[[ "$preview_status" -eq 0 ]]
+echo 'PASS: dry-run preserves existing and fresh install locations and skips Cargo and service calls'
 
 case_count=0
 for version_line in 'zeroclaw 0.8.7 (99bd353)' 'zeroclaw 0.8.7 (v0.8.7-33-ge6e4b0486)' 'zeroclaw 0.8.5'; do
