@@ -840,7 +840,7 @@ fn config_patch_map_prop_error(err: anyhow::Error, path: &str, op_index: usize) 
 #[cfg(feature = "agent-runtime")]
 fn config_patch_json_error(err: &ConfigApiError) -> Result<()> {
     eprintln!("{}", serde_json::to_string_pretty(err)?);
-    std::process::exit(1);
+    exit_after_log_flush(1);
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -2220,7 +2220,7 @@ async fn run_quickstart_cli(
         drop(term);
         let pick = match outcome {
             QuickstartSelectorOutcome::Pick(pick) => pick,
-            QuickstartSelectorOutcome::Interrupt => std::process::exit(130),
+            QuickstartSelectorOutcome::Interrupt => exit_after_log_flush(130),
         };
         let action = quickstart_action_for_pick(&choices, pick);
 
@@ -2742,7 +2742,7 @@ async fn run_quickstart_cli(
                 let exit =
                     Box::pin(crate::quickstart_plugins::open_row(&cfg, &mut form.plugins)).await?;
                 if exit == crate::quickstart_plugins::RowExit::Interrupted {
-                    std::process::exit(130);
+                    exit_after_log_flush(130);
                 }
             }
             QuickstartChecklistAction::Agent => {
@@ -3053,7 +3053,7 @@ async fn run_quickstart_cli(
         Ok(phase) => phase,
         Err(halt) => match halt.report() {
             // Ctrl+C keeps the checklist's exit semantics.
-            None => std::process::exit(130),
+            None => exit_after_log_flush(130),
             Some(error) => return Err(error),
         },
     };
@@ -9364,8 +9364,10 @@ fn async_main(command: clap::Command) -> Result<()> {
 }
 
 /// How long a process waits, as it exits, for the log writer to write what is
-/// still queued for it.
-const LOG_FLUSH_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// still queued for it. Half of the 10 seconds the service wrapper gives a
+/// stopping daemon before it kills it (`SERVICE_STOP_TIMEOUT` in
+/// `zeroclaw-service`), so that teardown and this wait both fit in that.
+const LOG_FLUSH_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Give the log writer a bounded time to write what is queued for it. The
 /// writer is a detached thread: without this, a process that returns from
@@ -9384,8 +9386,10 @@ fn flush_log_before_exit() {
     }
 }
 
-/// `std::process::exit` for code that runs after the log writer is installed.
-/// Every such call sits in a command that needs the agent runtime.
+/// `std::process::exit` for code that can run after the log writer is
+/// installed. Every such call sits in a command that needs the agent runtime.
+/// The runtime is still up here, so this covers what was recorded before the
+/// call and not what another task records after it.
 #[cfg(feature = "agent-runtime")]
 fn exit_after_log_flush(code: i32) -> ! {
     flush_log_before_exit();
@@ -14015,7 +14019,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 #[cfg(feature = "agent-runtime")]
                 if !verifiable_intent_was_enabled && config.verifiable_intent.enabled {
                     warn_verifiable_intent_withheld(&config);
-                    zeroclaw_log::flush().context(t(
+                    zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT).context(t(
                         "cli-config-patch-notice-flush-failed",
                         "Config patch was saved, but its notice could not be flushed",
                     ))?;

@@ -251,10 +251,16 @@ spawns a fresh one.
 
 The worker is a detached thread, so events still in its queue when the
 process ends would never be written. A process that exits normally
-therefore first gives the worker up to 10 seconds to write what is
+therefore first gives the worker up to 5 seconds to write what is
 queued, and to sync the file if any of it is unsynced. If that time runs
-out it prints a warning on stderr and exits anyway. A process that is
-killed loses what was queued.
+out, or an event could not be written, it prints a warning on stderr and
+exits anyway. The wait covers what was recorded before it began. A
+process that is killed loses what was queued.
+
+The 5 seconds come out of the time a supervisor allows a stopping
+daemon: 10 seconds under the launchd service wrapper, 600 under the
+generated systemd and OpenRC units, 15 under the Nix module. A daemon
+whose own teardown uses up that time is killed before the wait ends.
 
 Line shape mirrors `zeroclaw_log::event::LogEvent`. Top-level keys:
 

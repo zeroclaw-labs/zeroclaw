@@ -341,8 +341,13 @@ fn spawn_worker(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
 }
 
 fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
+    // Writes that landed since the last sync that succeeded. A failed sync
+    // leaves the count alone: those writes are still not known to be durable.
     let mut writes_since_sync: u64 = 0;
     let mut last_sync = Instant::now();
+    let mut last_sync_failed = false;
+    // Events the worker took and could not write since the last drain.
+    let mut unwritten_since_drain: u64 = 0;
     let mut shutdown_ack = None;
     // A previous writer, or a write that failed partway, may have left a
     // record without its line terminator.
@@ -370,6 +375,7 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
                             path = %state.policy.path.display(),
                             "log: worker write failed"
                         );
+                        unwritten_since_drain += 1;
                     } else {
                         check_tail = false;
                         writes_since_sync += 1;
@@ -384,7 +390,10 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
                             "log: worker flush sync_all failed"
                         );
                     }
-                    writes_since_sync = 0;
+                    last_sync_failed = result.is_err();
+                    if result.is_ok() {
+                        writes_since_sync = 0;
+                    }
                     last_sync = Instant::now();
                     let _ = ack.send(result);
                 }
@@ -392,21 +401,34 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
                     // Every job queued before this one has been handled.
                     // With nothing unsynced there is nothing a sync would
                     // add, and no reason to create a file never written to.
-                    let result = if writes_since_sync > 0 {
-                        let result = sync_active_file(&state);
-                        if let Err(err) = &result {
+                    let synced = if writes_since_sync > 0 {
+                        let synced = sync_active_file(&state);
+                        if let Err(err) = &synced {
                             tracing::warn!(
                                 target: "zeroclaw_log_internal",
                                 error = ?err,
                                 "log: worker drain sync_all failed"
                             );
                         }
-                        writes_since_sync = 0;
+                        last_sync_failed = synced.is_err();
+                        if synced.is_ok() {
+                            writes_since_sync = 0;
+                        }
                         last_sync = Instant::now();
-                        result
+                        synced
                     } else {
                         Ok(())
                     };
+                    // The answer is about the events, not only the sync: one
+                    // that could not be written is not made good by a sync.
+                    let result = if unwritten_since_drain > 0 {
+                        Err(anyhow::anyhow!(
+                            "{unwritten_since_drain} event(s) could not be written to the log"
+                        ))
+                    } else {
+                        synced
+                    };
+                    unwritten_since_drain = 0;
                     let _ = ack.send(result);
                 }
                 WriterJob::Shutdown(ack) => {
@@ -421,17 +443,28 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
             }
         }
 
-        if writes_since_sync > 0
-            && (writes_since_sync >= SYNC_EVERY_N_WRITES || last_sync.elapsed() >= SYNC_INTERVAL)
-        {
-            if let Err(err) = sync_active_file(&state) {
-                tracing::warn!(
-                    target: "zeroclaw_log_internal",
-                    error = ?err,
-                    "log: worker periodic sync_all failed"
-                );
+        // After a failed sync the count stays above the threshold, so the
+        // next attempt waits for the interval instead of running on every job.
+        let sync_due = if last_sync_failed {
+            last_sync.elapsed() >= SYNC_INTERVAL
+        } else {
+            writes_since_sync >= SYNC_EVERY_N_WRITES || last_sync.elapsed() >= SYNC_INTERVAL
+        };
+        if writes_since_sync > 0 && sync_due {
+            match sync_active_file(&state) {
+                Ok(()) => {
+                    writes_since_sync = 0;
+                    last_sync_failed = false;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "zeroclaw_log_internal",
+                        error = ?err,
+                        "log: worker periodic sync_all failed"
+                    );
+                    last_sync_failed = true;
+                }
             }
-            writes_since_sync = 0;
             last_sync = Instant::now();
         }
     }
@@ -631,8 +664,22 @@ pub fn flush_for_test() -> Result<()> {
 /// since the last sync, so a short-lived command that logged nothing pays
 /// only a round trip through the queue.
 ///
+/// `Ok` means every event recorded before the call was written, and synced
+/// if it had not been. It is an error if any event the worker took since the
+/// last call could not be written, or if the sync failed. A reload in
+/// progress is waited for first, within the limit, so that events it is
+/// carrying over are covered too. Events recorded by other threads after
+/// the call are not: stop what records them first.
+///
 /// Disabled persistence is a no-op.
 pub fn flush_within(limit: Duration) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    // A reload takes the old writer out before the new one is in, and holds
+    // the events recorded meanwhile. Asking now would find no writer, or put
+    // the request ahead of those events.
+    let Some(_no_reload) = REINIT_LOCK.try_lock_until(deadline) else {
+        anyhow::bail!("a reload of the log writer had not finished after {limit:?}");
+    };
     let Some(state) = current_state() else {
         return Ok(());
     };
@@ -642,7 +689,6 @@ pub fn flush_within(limit: Duration) -> Result<()> {
     if state.worker_dead.load(Ordering::Acquire) {
         anyhow::bail!("log writer worker is not running");
     }
-    let deadline = Instant::now() + limit;
     let (ack_tx, ack_rx) = sync_channel(0);
     let mut request = WriterJob::Drain(ack_tx);
     loop {
@@ -1655,6 +1701,129 @@ mod tests {
 
         drop(tx);
         worker.join().unwrap();
+    }
+
+    /// Runs the worker loop on a channel of the test's own. The closure asks
+    /// it to drain and returns its answer.
+    fn draining_worker(
+        state: &Arc<WorkerState>,
+    ) -> (
+        SyncSender<WriterJob>,
+        thread::JoinHandle<()>,
+        impl Fn() -> Result<()>,
+    ) {
+        let (tx, rx) = sync_channel::<WriterJob>(4);
+        let worker = {
+            let state = Arc::clone(state);
+            thread::spawn(move || worker_main(rx, state))
+        };
+        let drain = {
+            let tx = tx.clone();
+            move || -> Result<()> {
+                let (ack_tx, ack_rx) = sync_channel(0);
+                tx.send(WriterJob::Drain(ack_tx)).unwrap();
+                ack_rx.recv().unwrap()
+            }
+        };
+        (tx, worker, drain)
+    }
+
+    fn write_job(msg: &str) -> WriterJob {
+        let mut ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        ev.message = Some(msg.to_string());
+        WriterJob::Write(serde_json::to_value(&ev).unwrap())
+    }
+
+    #[test]
+    fn drain_reports_an_event_that_could_not_be_written() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 100);
+        let path = state.policy.path.clone();
+        let (tx, worker, drain) = draining_worker(&state);
+
+        // A directory where the log should be: the write cannot open it.
+        let _ = fs::remove_file(&path);
+        fs::create_dir(&path).unwrap();
+        tx.send(write_job("unwritable")).unwrap();
+        let err = drain().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "1 event(s) could not be written to the log"
+        );
+
+        // Reported once: with nothing new since, the next answer is clean.
+        fs::remove_dir(&path).unwrap();
+        drain().unwrap();
+
+        drop(drain);
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn drain_keeps_a_write_unsynced_until_a_sync_succeeds() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 100);
+        let path = state.policy.path.clone();
+        let (tx, worker, drain) = draining_worker(&state);
+
+        tx.send(write_job("written")).unwrap();
+        // The row is on its way to the file. Put a directory where the log
+        // is, so that the sync cannot open it.
+        let aside = path.with_extension("aside");
+        let moved = loop {
+            if fs::read_to_string(&path).is_ok_and(|log| log.contains("written")) {
+                break fs::rename(&path, &aside).and_then(|()| fs::create_dir(&path));
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        moved.unwrap();
+
+        if drain().is_ok() {
+            // The worker's own periodic sync got in before the directory
+            // did, so there was nothing left unsynced to test with.
+            fs::remove_dir(&path).unwrap();
+            drop(drain);
+            drop(tx);
+            worker.join().unwrap();
+            return;
+        }
+        assert!(
+            drain().is_err(),
+            "the write was treated as synced after a sync that failed"
+        );
+
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&aside, &path).unwrap();
+        drain().unwrap();
+
+        drop(drain);
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn flush_within_waits_for_a_reload_and_gives_up_at_the_limit() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        install_writer(tmp.path(), 100);
+
+        // What a reload holds for as long as it runs.
+        let reload = REINIT_LOCK.lock();
+        let limit = Duration::from_millis(150);
+        let started = Instant::now();
+        let err = flush_within(limit).unwrap_err();
+        assert!(started.elapsed() >= limit, "gave up before the limit");
+        assert_eq!(
+            err.to_string(),
+            format!("a reload of the log writer had not finished after {limit:?}")
+        );
+
+        drop(reload);
+        flush_within(Duration::from_secs(60)).unwrap();
+        shutdown_current_writer(SHUTDOWN_WARN_AFTER);
     }
 
     #[test]

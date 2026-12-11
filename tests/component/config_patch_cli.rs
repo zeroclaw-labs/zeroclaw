@@ -511,6 +511,50 @@ fn config_patch_json_missing_value_field_emits_structured_error_envelope() {
     );
 }
 
+/// The rejection is recorded just before the process exits with status 1. It
+/// has to be in the trace log afterwards: the exit waits for the log writer
+/// instead of ending with the event still queued for it.
+#[test]
+fn config_patch_json_rejection_is_in_the_trace_log_after_the_exit() {
+    let config_dir = tempfile::tempdir().expect("temp config dir");
+    let out = Command::new(env!("CARGO_BIN_EXE_zeroclaw"))
+        .env("ZEROCLAW_CONFIG_DIR", config_dir.path())
+        .env_remove("RUST_LOG")
+        .args(["config", "patch", "--json", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            {
+                use std::io::Write;
+                child
+                    .stdin
+                    .as_mut()
+                    .expect("child stdin")
+                    .write_all(br#"[{"op":"add","path":"/gateway/host"}]"#)?;
+            }
+            child.wait_with_output()
+        })
+        .expect("run zeroclaw config patch");
+    assert_eq!(out.status.code(), Some(1), "the patch should be rejected");
+
+    let log = config_dir.path().join("data/state/runtime-trace.jsonl");
+    let text = std::fs::read_to_string(&log)
+        .unwrap_or_else(|err| panic!("no trace log at {}: {err}", log.display()));
+    let rows: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("every trace row is one JSON object"))
+        .collect();
+    assert!(
+        rows.iter().any(|row| {
+            row["message"] == "config patch op rejected: missing `value` field"
+                && row["attributes"]["op_index"] == 0
+        }),
+        "the rejection is not in the trace log:\n{text}"
+    );
+}
+
 #[test]
 fn config_patch_json_value_coercion_failure_emits_structured_error_envelope() {
     let config_dir = tempfile::tempdir().expect("temp config dir");
