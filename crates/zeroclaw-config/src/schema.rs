@@ -42276,6 +42276,52 @@ default_model = "legacy-model"
         }
     }
 
+    /// A secret that is a list (`reliability.api_keys`, `gateway.paired_tokens`)
+    /// is shown in its property row as one mask per entry. The row is what
+    /// `config list` and the property listings print, so it must never hold
+    /// the entries themselves.
+    #[test]
+    async fn a_secret_list_is_masked_in_its_property_row() {
+        const FIRST: &str = "sk-list-secret-first";
+        const SECOND: &str = "sk-list-secret-second";
+        const PAIRED: &str = "paired-token-hash-0123456789";
+        let mut config = Config::default();
+        config.reliability.api_keys = vec![FIRST.to_string(), SECOND.to_string()];
+        config.gateway.paired_tokens = vec![PAIRED.to_string()];
+
+        let rows = config.prop_fields();
+        let row = |name: &str| {
+            rows.iter()
+                .find(|row| row.name == name)
+                .unwrap_or_else(|| panic!("no property row named {name}"))
+        };
+        let api_keys = row("reliability.api_keys");
+        assert!(api_keys.is_secret);
+        assert_eq!(api_keys.display_value, crate::helpers::secret_list_mask(2));
+        let paired = row("gateway.paired_tokens");
+        assert!(paired.is_secret);
+        assert_eq!(paired.display_value, crate::helpers::secret_list_mask(1));
+
+        for row in &rows {
+            for secret in [FIRST, SECOND, PAIRED] {
+                assert!(
+                    !row.display_value.contains(secret),
+                    "property row {} shows a secret list entry",
+                    row.name
+                );
+            }
+        }
+
+        // An empty secret list is shown as unset, like any empty list.
+        let empty = Config::default();
+        let rows = empty.prop_fields();
+        let api_keys = rows
+            .iter()
+            .find(|row| row.name == "reliability.api_keys")
+            .expect("reliability.api_keys row");
+        assert_eq!(api_keys.display_value, crate::config::UNSET_DISPLAY);
+    }
+
     /// `set_secret_persistent` refuses a read placeholder as
     /// `set_prop_persistent` does, and takes a real value.
     #[test]

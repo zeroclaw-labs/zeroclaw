@@ -2094,23 +2094,34 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
             } else {
                 quote! { Some(&self.#field_ident) }
             };
+            // A secret list shows one mask per entry and never the entries:
+            // the row is what `config list` and the property listings print.
+            let vec_display_arm = if is_secret {
+                quote! {
+                    Some(v) => crate::config::secret_list_mask(v.len()),
+                }
+            } else {
+                quote! {
+                    Some(v) => match <#inner_ty as crate::config::HasPropKind>::PROP_KIND {
+                        crate::config::PropKind::ObjectArray => {
+                            crate::config::object_array_json_display_value(
+                                v,
+                                &<#inner_ty as crate::config::HasPropKind>::display_secret_terminals(),
+                            )
+                        }
+                        _ => match toml::Value::try_from(v) {
+                            Ok(tv) => tv.to_string(),
+                            Err(_) => "[]".to_string(),
+                        },
+                    },
+                }
+            };
             prop_field_entries.push(quote! {
                 {
                     let display_value: String = match #inner_value_expr {
                         None => crate::config::UNSET_DISPLAY.to_string(),
                         Some(v) if v.is_empty() => crate::config::UNSET_DISPLAY.to_string(),
-                        Some(v) => match <#inner_ty as crate::config::HasPropKind>::PROP_KIND {
-                            crate::config::PropKind::ObjectArray => {
-                                crate::config::object_array_json_display_value(
-                                    v,
-                                    &<#inner_ty as crate::config::HasPropKind>::display_secret_terminals(),
-                                )
-                            }
-                            _ => match toml::Value::try_from(v) {
-                                Ok(tv) => tv.to_string(),
-                                Err(_) => "[]".to_string(),
-                            },
-                        },
+                        #vec_display_arm
                     };
                     crate::config::PropFieldInfo {
                         name: #full_name_lit.to_string(),
