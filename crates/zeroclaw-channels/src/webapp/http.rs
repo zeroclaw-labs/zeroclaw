@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use zeroclaw_api::channel::ChannelMessage;
 
-use crate::webapp::{pairing, push, static_asset, store};
+use crate::webapp::{manifest_response, pairing, push, static_asset, store};
 
 /// Maximum inbound text length, in characters.
 const MAX_TEXT_CHARS: usize = 16_000;
@@ -45,6 +45,10 @@ const SSE_PING_INTERVAL_SECS: u64 = 25;
 #[derive(Clone)]
 pub struct AppState {
     pub alias: String,
+    /// Single source for the app title: it titles push
+    /// notifications and the PWA chrome (tab title, header, installed-app
+    /// label). Comes from the channel's `notification_title` config.
+    pub title: String,
     pub store: Arc<Mutex<store::Store>>,
     /// Orchestrator receiver. Present for the daemon's listener; one-shot
     /// instances build no router, so nothing sends through a `None` here.
@@ -66,6 +70,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(get_index))
         .route("/app.js", get(get_app_js))
         .route("/style.css", get(get_style_css))
+        .route("/sw.js", get(get_sw_js))
+        .route("/manifest.webmanifest", get(get_manifest))
+        .route("/icon.png", get(get_icon))
         .route("/api/health", get(get_health))
         .route("/api/pair", post(post_pair))
         .route("/api/me", get(get_me))
@@ -254,23 +261,40 @@ impl FromRequestParts<AppState> for AuthDevice {
 
 // ── static chat page files ───────────────────────────────────────
 
-async fn static_response(name: &str) -> Response {
+async fn static_response(state: &AppState, name: &str) -> Response {
+    // The manifest is config-derived, not content: its title comes from
+    // `notification_title`, so it is always generated here.
+    if name == "manifest.webmanifest" {
+        return manifest_response(&state.title);
+    }
     match static_asset(name) {
         Some(response) => response,
         None => not_found().await,
     }
 }
 
-async fn get_index() -> Response {
-    static_response("index.html").await
+async fn get_index(State(state): State<AppState>) -> Response {
+    static_response(&state, "index.html").await
 }
 
-async fn get_app_js() -> Response {
-    static_response("app.js").await
+async fn get_app_js(State(state): State<AppState>) -> Response {
+    static_response(&state, "app.js").await
 }
 
-async fn get_style_css() -> Response {
-    static_response("style.css").await
+async fn get_style_css(State(state): State<AppState>) -> Response {
+    static_response(&state, "style.css").await
+}
+
+async fn get_sw_js(State(state): State<AppState>) -> Response {
+    static_response(&state, "sw.js").await
+}
+
+async fn get_manifest(State(state): State<AppState>) -> Response {
+    static_response(&state, "manifest.webmanifest").await
+}
+
+async fn get_icon(State(state): State<AppState>) -> Response {
+    static_response(&state, "icon.png").await
 }
 
 /// Unauthenticated liveness check for whoever wires up a reverse proxy:
@@ -395,6 +419,8 @@ struct MeResponse {
     max_text_chars: usize,
     /// base64url uncompressed P-256 point: the browser's applicationServerKey.
     vapid_public_key: String,
+    /// Configured app title: the PWA applies it to the tab title and header.
+    title: String,
 }
 
 async fn get_me(State(state): State<AppState>, auth: AuthDevice) -> Response {
@@ -413,6 +439,7 @@ async fn get_me(State(state): State<AppState>, auth: AuthDevice) -> Response {
         device_id: auth.device_id,
         max_text_chars: MAX_TEXT_CHARS,
         vapid_public_key,
+        title: state.title.clone(),
     })
     .into_response()
 }
@@ -941,6 +968,10 @@ mod tests {
 
     use super::*;
 
+    /// Distinctive configured title for the test router: `/api/me` and the
+    /// generated manifest must echo it.
+    const TEST_TITLE: &str = "Test Channel Title";
+
     /// A running server on an ephemeral loopback port, plus the handles the
     /// tests need to seed state and observe forwarded messages.
     struct TestServer {
@@ -987,6 +1018,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let state = AppState {
             alias: "test".to_string(),
+            title: TEST_TITLE.to_string(),
             store: Arc::new(Mutex::new(
                 store::Store::open(&db_path).expect("store opens"),
             )),
@@ -1072,6 +1104,29 @@ mod tests {
                 .expect("put");
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{route}");
         }
+    }
+
+    #[tokio::test]
+    async fn manifest_is_generated_with_the_configured_title() {
+        // The manifest is templated from config, never served from disk or
+        // the embedded copy, so the configured title reaches the install.
+        let srv = spawn_server(vec!["alex".to_string()]).await;
+        let res = reqwest::Client::new()
+            .get(srv.url("/manifest.webmanifest"))
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .expect("content type"),
+            "application/manifest+json"
+        );
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["name"], TEST_TITLE);
+        assert_eq!(body["short_name"], TEST_TITLE);
+        assert_eq!(body["icons"][0]["src"], "icon.png");
     }
 
     #[tokio::test]
@@ -1269,6 +1324,7 @@ mod tests {
         let me_body: serde_json::Value = me.json().await.expect("json");
         assert_eq!(me_body["user"], "alex");
         assert_eq!(me_body["device_id"], device_id);
+        assert_eq!(me_body["title"], TEST_TITLE);
 
         // The code is single use.
         let replay = client
@@ -1386,6 +1442,29 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let body: serde_json::Value = res.json().await.expect("json");
         assert_eq!(body["events"].as_array().expect("array").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn pwa_shell_assets_serve_with_sw_headers() {
+        let srv = spawn_server(vec!["alex".to_string()]).await;
+        let client = reqwest::Client::new();
+
+        let sw = client.get(srv.url("/sw.js")).send().await.expect("sw");
+        assert_eq!(sw.status(), StatusCode::OK);
+        assert_eq!(
+            sw.headers()
+                .get("service-worker-allowed")
+                .expect("sw allowed"),
+            "/"
+        );
+        let icon = client.get(srv.url("/icon.png")).send().await.expect("icon");
+        assert_eq!(icon.status(), StatusCode::OK);
+        assert_eq!(
+            icon.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .expect("type"),
+            "image/png"
+        );
     }
 
     #[tokio::test]
