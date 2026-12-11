@@ -7564,7 +7564,7 @@ impl RpcDispatcher {
                 ..
             }) => {
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "idle", None);
+                    let _ = backend.record_session_state(&session_key, "idle", None);
                 }
                 let usage = usage_fold.lock().totals(final_context_limits);
                 let safeguard_wire = safeguard_fallback
@@ -7597,7 +7597,7 @@ impl RpcDispatcher {
             }
             Ok(TurnOutcome::Cancelled { partial_text, .. }) => {
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "idle", None);
+                    let _ = backend.record_session_state(&session_key, "idle", None);
                 }
                 let cancel_message = match cancel_cause {
                     Some(cause) => {
@@ -7657,7 +7657,7 @@ impl RpcDispatcher {
                 // before the turn started: nothing ran, so the session is idle
                 // again and the caller receives the refusal, with no totals.
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "idle", None);
+                    let _ = backend.record_session_state(&session_key, "idle", None);
                 }
                 Err(self
                     .refuse_admitted_prompt(
@@ -7669,7 +7669,7 @@ impl RpcDispatcher {
             }
             Err(e) => {
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "error", Some(&turn_id));
+                    let _ = backend.record_session_state(&session_key, "error", Some(&turn_id));
                 }
                 let user_message = e.user_message().map(str::to_owned);
                 ::zeroclaw_log::record!(
