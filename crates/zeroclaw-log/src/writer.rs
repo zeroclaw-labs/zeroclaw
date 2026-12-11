@@ -102,9 +102,13 @@ enum WriterJob {
     /// Block until the worker has drained all previously-queued jobs and
     /// completed a `sync_all`. Acks via a rendezvous channel.
     Flush(SyncSender<Result<()>>),
-    /// Like `Flush`, but the `sync_all` runs only if a write has landed since
-    /// the last one. Acks once every earlier job has been handled.
-    Drain(SyncSender<Result<()>>),
+    /// Acks once every earlier job has been handled. With `sync`, the active
+    /// file is synced first if a write has landed since its last sync; unlike
+    /// `Flush`, a file with nothing unsynced is not touched.
+    Drain {
+        ack: SyncSender<Result<()>>,
+        sync: bool,
+    },
     /// Drain all earlier jobs, sync the active file, and exit. Re-init uses
     /// the acknowledgement to establish a quiescent migration boundary.
     Shutdown(SyncSender<()>),
@@ -149,6 +153,9 @@ struct WorkerState {
     /// removes older archives. Under any other policy nothing reads it and it
     /// holds a placeholder (see `initial_archive_seq`).
     next_archive_seq: AtomicU64,
+    /// How many times `sync_active_file` has run for this worker.
+    #[cfg(test)]
+    sync_attempts: AtomicU64,
 }
 
 /// Producer-facing state. The `tx` sender is NOT shared with the worker
@@ -162,6 +169,11 @@ struct WriterState {
 
 static WRITER: OnceLock<parking_lot::RwLock<Option<Arc<WriterState>>>> = OnceLock::new();
 static REINIT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Events a worker took and could not write, that no drain has yet told
+/// anyone about. Process-wide, so that a reload replacing the worker does not
+/// lose the count, and reduced only by an answer that was delivered.
+static UNWRITTEN_SINCE_DRAIN: AtomicU64 = AtomicU64::new(0);
 static HANDOFF_BUFFER: OnceLock<parking_lot::Mutex<Option<Vec<Value>>>> = OnceLock::new();
 
 fn slot() -> &'static parking_lot::RwLock<Option<Arc<WriterState>>> {
@@ -236,6 +248,8 @@ fn init_from_config_with_migration_and_shutdown_warning<F>(
             line_count: AtomicU64::new(initial_line_count),
             rolling_rows: AtomicU64::new(ROLLING_ROWS_UNKNOWN),
             next_archive_seq: AtomicU64::new(initial_archive_seq(&policy)),
+            #[cfg(test)]
+            sync_attempts: AtomicU64::new(0),
         });
         spawn_worker(rx, worker_state);
     } else {
@@ -346,8 +360,6 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
     let mut writes_since_sync: u64 = 0;
     let mut last_sync = Instant::now();
     let mut last_sync_failed = false;
-    // Events the worker took and could not write since the last drain.
-    let mut unwritten_since_drain: u64 = 0;
     let mut shutdown_ack = None;
     // A previous writer, or a write that failed partway, may have left a
     // record without its line terminator.
@@ -375,7 +387,7 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
                             path = %state.policy.path.display(),
                             "log: worker write failed"
                         );
-                        unwritten_since_drain += 1;
+                        UNWRITTEN_SINCE_DRAIN.fetch_add(1, Ordering::AcqRel);
                     } else {
                         check_tail = false;
                         writes_since_sync += 1;
@@ -397,11 +409,11 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
                     last_sync = Instant::now();
                     let _ = ack.send(result);
                 }
-                WriterJob::Drain(ack) => {
+                WriterJob::Drain { ack, sync } => {
                     // Every job queued before this one has been handled.
                     // With nothing unsynced there is nothing a sync would
                     // add, and no reason to create a file never written to.
-                    let synced = if writes_since_sync > 0 {
+                    let synced = if sync && writes_since_sync > 0 {
                         let synced = sync_active_file(&state);
                         if let Err(err) = &synced {
                             tracing::warn!(
@@ -421,15 +433,19 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
                     };
                     // The answer is about the events, not only the sync: one
                     // that could not be written is not made good by a sync.
-                    let result = if unwritten_since_drain > 0 {
+                    let unwritten = UNWRITTEN_SINCE_DRAIN.load(Ordering::Acquire);
+                    let result = if unwritten > 0 {
                         Err(anyhow::anyhow!(
-                            "{unwritten_since_drain} event(s) could not be written to the log"
+                            "{unwritten} event(s) could not be written to the log"
                         ))
                     } else {
                         synced
                     };
-                    unwritten_since_drain = 0;
-                    let _ = ack.send(result);
+                    // A requester that stopped waiting did not hear this, so
+                    // the count stays for the next one that asks.
+                    if ack.send(result).is_ok() {
+                        UNWRITTEN_SINCE_DRAIN.fetch_sub(unwritten, Ordering::AcqRel);
+                    }
                 }
                 WriterJob::Shutdown(ack) => {
                     shutdown_ack = Some(ack);
@@ -551,6 +567,8 @@ fn write_one(state: &Arc<WorkerState>, value: &Value, check_tail: bool) -> Resul
 /// Open or create the active file, then call `sync_all`. Used by explicit
 /// flush, periodic sync after successful writes, and best-effort shutdown sync.
 fn sync_active_file(state: &Arc<WorkerState>) -> Result<()> {
+    #[cfg(test)]
+    state.sync_attempts.fetch_add(1, Ordering::AcqRel);
     let file = open_active_file(state)?;
     file.sync_all()
         .with_context(|| format!("syncing log file {}", state.policy.path.display()))?;
@@ -653,26 +671,40 @@ pub fn flush_for_test() -> Result<()> {
     flush()
 }
 
-/// Give the writer at most `limit` to write everything queued for it, and to
-/// sync the file if any of it is not yet synced.
+/// Give the writer at most `limit` to write everything queued for it.
 ///
 /// For a process that is about to exit. The worker is a detached thread, so
-/// events still in its queue when the process ends are never written. Unlike
-/// [`flush`] this cannot hang the exit on a disk that has stalled: when the
-/// limit passes it returns an error and the caller decides what to do.
-/// It does not sync, or create the log file, when nothing has been written
-/// since the last sync, so a short-lived command that logged nothing pays
-/// only a round trip through the queue.
+/// events still in its queue when the process ends are never written. This
+/// does not sync: what has been written survives the process ending, and a
+/// sync on every exit would cost each short-lived command a disk flush. Use
+/// [`flush_within`] where the rows should also survive the machine going
+/// down.
 ///
-/// `Ok` means every event recorded before the call was written, and synced
-/// if it had not been. It is an error if any event the worker took since the
-/// last call could not be written, or if the sync failed. A reload in
-/// progress is waited for first, within the limit, so that events it is
-/// carrying over are covered too. Events recorded by other threads after
-/// the call are not: stop what records them first.
+/// `Ok` means every event recorded before the call was written. It is an
+/// error if any event a worker took could not be written and no earlier call
+/// reported it. A reload in progress is waited for first, within the limit,
+/// so that events it is carrying over are covered too. Events recorded by
+/// other threads after the call are not: stop what records them first.
+/// When the limit passes it returns an error and the caller decides what to
+/// do; it cannot hang on a disk that has stalled.
 ///
 /// Disabled persistence is a no-op.
+pub fn drain_within(limit: Duration) -> Result<()> {
+    barrier_within(limit, false)
+}
+
+/// [`drain_within`], and then a sync of the active file if a write has landed
+/// since its last sync. Unlike [`flush`] it is bounded, and it does not sync
+/// or create a file that has nothing unsynced.
+///
+/// The sync is of the active file. A segment that a rotation moved aside
+/// since its last sync is not synced by this, as it is not by the periodic
+/// sync. A failed sync is an error.
 pub fn flush_within(limit: Duration) -> Result<()> {
+    barrier_within(limit, true)
+}
+
+fn barrier_within(limit: Duration, sync: bool) -> Result<()> {
     let deadline = Instant::now() + limit;
     // A reload takes the old writer out before the new one is in, and holds
     // the events recorded meanwhile. Asking now would find no writer, or put
@@ -690,7 +722,7 @@ pub fn flush_within(limit: Duration) -> Result<()> {
         anyhow::bail!("log writer worker is not running");
     }
     let (ack_tx, ack_rx) = sync_channel(0);
-    let mut request = WriterJob::Drain(ack_tx);
+    let mut request = WriterJob::Drain { ack: ack_tx, sync };
     loop {
         match state.tx.try_send(request) {
             Ok(()) => break,
@@ -1681,7 +1713,20 @@ mod tests {
         };
         let drain = || -> Result<()> {
             let (ack_tx, ack_rx) = sync_channel(0);
-            tx.send(WriterJob::Drain(ack_tx)).unwrap();
+            tx.send(WriterJob::Drain {
+                ack: ack_tx,
+                sync: true,
+            })
+            .unwrap();
+            ack_rx.recv().unwrap()
+        };
+        let drain_without_sync = || -> Result<()> {
+            let (ack_tx, ack_rx) = sync_channel(0);
+            tx.send(WriterJob::Drain {
+                ack: ack_tx,
+                sync: false,
+            })
+            .unwrap();
             ack_rx.recv().unwrap()
         };
 
@@ -1690,14 +1735,24 @@ mod tests {
             !path.exists(),
             "a drain with nothing written touched the log"
         );
+        assert_eq!(state.sync_attempts.load(Ordering::Acquire), 0);
 
         let mut ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
         ev.message = Some("written".to_string());
         tx.send(WriterJob::Write(serde_json::to_value(&ev).unwrap()))
             .unwrap();
-        // A write has landed since the last sync, so this drain syncs.
-        drain().unwrap();
+        // Asked only to get the row written: it is in the file, and the
+        // drain itself did not sync. (The worker's periodic sync may have.)
+        drain_without_sync().unwrap();
         assert_eq!(logged_messages(&path), vec!["written".to_string()]);
+        assert!(state.sync_attempts.load(Ordering::Acquire) <= 1);
+        // Asked to sync as well: a write has landed since the last sync, so
+        // this one syncs, unless the periodic sync got there first. Either
+        // way it has been synced once, and a second drain has nothing to do.
+        drain().unwrap();
+        assert_eq!(state.sync_attempts.load(Ordering::Acquire), 1);
+        drain().unwrap();
+        assert_eq!(state.sync_attempts.load(Ordering::Acquire), 1);
 
         drop(tx);
         worker.join().unwrap();
@@ -1721,7 +1776,11 @@ mod tests {
             let tx = tx.clone();
             move || -> Result<()> {
                 let (ack_tx, ack_rx) = sync_channel(0);
-                tx.send(WriterJob::Drain(ack_tx)).unwrap();
+                tx.send(WriterJob::Drain {
+                    ack: ack_tx,
+                    sync: true,
+                })
+                .unwrap();
                 ack_rx.recv().unwrap()
             }
         };
@@ -1740,12 +1799,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = trim_state(tmp.path(), 100);
         let path = state.policy.path.clone();
+        UNWRITTEN_SINCE_DRAIN.store(0, Ordering::Release);
         let (tx, worker, drain) = draining_worker(&state);
 
         // A directory where the log should be: the write cannot open it.
         let _ = fs::remove_file(&path);
         fs::create_dir(&path).unwrap();
         tx.send(write_job("unwritable")).unwrap();
+
+        // A requester that gave up before the answer came does not use the
+        // report up: the next one still hears it.
+        let (abandoned_tx, abandoned_rx) = sync_channel(0);
+        drop(abandoned_rx);
+        tx.send(WriterJob::Drain {
+            ack: abandoned_tx,
+            sync: false,
+        })
+        .unwrap();
         let err = drain().unwrap_err();
         assert_eq!(
             err.to_string(),
@@ -1773,10 +1843,12 @@ mod tests {
         // The row is on its way to the file. Put a directory where the log
         // is, so that the sync cannot open it.
         let aside = path.with_extension("aside");
+        let deadline = Instant::now() + Duration::from_secs(30);
         let moved = loop {
             if fs::read_to_string(&path).is_ok_and(|log| log.contains("written")) {
                 break fs::rename(&path, &aside).and_then(|()| fs::create_dir(&path));
             }
+            assert!(Instant::now() < deadline, "the row never reached the log");
             thread::sleep(Duration::from_millis(1));
         };
         moved.unwrap();
@@ -1930,6 +2002,7 @@ mod tests {
             line_count: AtomicU64::new(0),
             rolling_rows: AtomicU64::new(ROLLING_ROWS_UNKNOWN),
             next_archive_seq: AtomicU64::new(1),
+            sync_attempts: AtomicU64::new(0),
         })
     }
 
@@ -3021,6 +3094,7 @@ mod tests {
                 line_count: AtomicU64::new(0),
                 rolling_rows: AtomicU64::new(ROLLING_ROWS_UNKNOWN),
                 next_archive_seq: AtomicU64::new(1),
+                sync_attempts: AtomicU64::new(0),
             });
 
             let err = rotate_active(&state, Utc::now())

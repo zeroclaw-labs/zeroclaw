@@ -839,8 +839,11 @@ fn config_patch_map_prop_error(err: anyhow::Error, path: &str, op_index: usize) 
 
 #[cfg(feature = "agent-runtime")]
 fn config_patch_json_error(err: &ConfigApiError) -> Result<()> {
+    // The caller reads stderr as one JSON document, so the log is drained
+    // before the error is printed and without the usual warning line.
+    let _ = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT);
     eprintln!("{}", serde_json::to_string_pretty(err)?);
-    exit_after_log_flush(1);
+    std::process::exit(1);
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -9373,6 +9376,26 @@ const LOG_FLUSH_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(5)
 /// writer is a detached thread: without this, a process that returns from
 /// `main` or calls `std::process::exit` ends with those events unwritten.
 fn flush_log_before_exit() {
+    // Written, not synced: that is enough to outlive the process, and a sync
+    // here would cost every short-lived command a disk flush. A daemon syncs
+    // before it gets here (`sync_log_at_daemon_stop`).
+    if let Err(err) = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT) {
+        let error = format!("{err:#}");
+        eprintln!(
+            "{}",
+            ta(
+                "cli-log-flush-at-exit-failed",
+                &[("error", &error)],
+                "warning: the trace log may be missing its last events: {$error}",
+            )
+        );
+    }
+}
+
+/// What a daemon does for its log when it stops: write what is queued and
+/// sync it, so that its last events also survive the machine going down.
+#[cfg(feature = "agent-runtime")]
+fn sync_log_at_daemon_stop() {
     if let Err(err) = zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT) {
         let error = format!("{err:#}");
         eprintln!(
@@ -11894,6 +11917,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             if let Some(handle) = degraded_nag.take() {
                 handle.abort();
             }
+            sync_log_at_daemon_stop();
             if zeroclaw_runtime::restart::desktop_restart_requested() {
                 exit_after_log_flush(zeroclaw_runtime::restart::DESKTOP_RESTART_EXIT_CODE);
             }

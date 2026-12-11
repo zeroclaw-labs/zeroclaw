@@ -252,10 +252,17 @@ spawns a fresh one.
 The worker is a detached thread, so events still in its queue when the
 process ends would never be written. A process that exits normally
 therefore first gives the worker up to 5 seconds to write what is
-queued, and to sync the file if any of it is unsynced. If that time runs
-out, or an event could not be written, it prints a warning on stderr and
-exits anyway. The wait covers what was recorded before it began. A
-process that is killed loses what was queued.
+queued. If that time runs out, or an event could not be written, it
+prints a warning on stderr and exits anyway. The wait covers what was
+recorded before it began. A command that reports its errors as JSON on
+stderr drains without the warning, to keep that output one JSON
+document. A process that is killed loses what was queued.
+
+A daemon that is stopping also syncs the active file, under the same
+5-second limit, so that its last events survive the machine going down.
+Other commands do not: what they wrote outlives the process, and a sync
+on every exit would cost each command a disk flush. A segment that
+rotation moved aside since its last sync is not covered by that sync.
 
 The 5 seconds come out of the time a supervisor allows a stopping
 daemon: 10 seconds under the launchd service wrapper, 600 under the
