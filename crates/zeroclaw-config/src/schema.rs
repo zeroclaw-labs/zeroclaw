@@ -19188,6 +19188,14 @@ pub struct WebAppConfig {
     #[tab(Advanced)]
     #[serde(default = "default_webapp_listen_addr")]
     pub listen_addr: String,
+    /// URL users open, e.g. `https://chat.example.net:8095` or, behind a
+    /// reverse proxy that strips a path prefix, `https://example.net/chat/`.
+    /// Used in pairing links and as the VAPID `sub` claim. Must start with
+    /// `https://` unless `listen_addr` is a loopback address. Required: the
+    /// channel refuses to start without it.
+    #[tab(Advanced)]
+    #[serde(default)]
+    pub public_url: String,
     /// Per-(channel, recipient) outbound pacing floor in seconds.
     /// Range: `0..=REPLY_MIN_INTERVAL_MAX_SECS` (0 disables).
     #[serde(default)]
@@ -19224,6 +19232,7 @@ impl Default for WebAppConfig {
         Self {
             enabled: false,
             listen_addr: default_webapp_listen_addr(),
+            public_url: String::new(),
             reply_min_interval_secs: 0,
             reply_queue_depth_max: 0,
             notification_title: default_webapp_notification_title(),
