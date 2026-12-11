@@ -4,47 +4,47 @@ Every model call carries the agent's tool definitions and its system prompt. A
 smaller tool set makes each call cheaper, but an agent with fewer tools may need
 more calls to finish the same task. Which effect wins depends on the model and
 on the work. This page compares the common setups and gives measured numbers
-for one frontier model and one local model.
+for frontier and local models.
 
 ## The setups
 
 `allowed_tools` belongs to the agent's risk profile (see
 [`allowed_tools` / `excluded_tools`](mcp.md#authorization-allowed_tools--excluded_tools)),
 `optional` to `[tools]` (see [Minimal and full tools](overview.md#minimal-and-full-tools)),
-and `builtin_skills` to its runtime profile (see [Skills](skills.md#advanced-config)).
+and `builtin_skills` to its runtime profile (see [Skills](skills.md)).
 
 | Setup | Configuration | Tools sent | Fixed tokens per call |
 |---|---|---|---|
-| Full (default) | none | 44 | 12,148 |
-| Minimal | `[tools] optional = []` | 11 | 4,340 |
-| Minimal, no built-in skills | minimal plus `builtin_skills = false` | 11 | 2,899 |
-| Shell only | `allowed_tools = ["shell"]` | 1 | 2,246 |
-| Shell only, guide on demand | `allowed_tools = ["shell", "read_skill"]` | 2 | 1,071 |
-| Shell only, no built-in skills | `allowed_tools = ["shell"]` plus `builtin_skills = false` | 1 | 805 |
+| Full (default) | none | 43 | 11,883 |
+| Minimal | `[tools] optional = []` | 11 | 2,898 |
+| Shell only | `allowed_tools = ["shell"]` | 1 | 804 |
+| Full, with the built-in guide | `builtin_skills = true` | 44 | 12,152 |
+| Minimal, with the built-in guide | minimal plus `builtin_skills = true` | 11 | 4,344 |
+| Shell only, with the built-in guide | shell only plus `builtin_skills = true` | 1 | 2,250 |
+| Shell only, guide on demand | `allowed_tools = ["shell", "read_skill"]` plus `builtin_skills = true` | 2 | 1,075 |
 
 "Fixed tokens" counts the tool definitions and system prompt of the first
 request in a turn, with the o200k tokenizer, on a bare agent with no workspace
 files, skills, or MCP servers. Your own agents will be larger by whatever those
 add.
 
-Minimal and shell-only cost more than you might expect because neither includes
-`read_skill`. Without it, ZeroClaw writes the full text of the built-in
-`zeroclaw-docs` guide into every request instead of loading it when needed.
-`builtin_skills = false` removes the guide; adding `read_skill` keeps it but
-loads it on demand.
+The built-in `zeroclaw-docs` guide explains how to operate ZeroClaw itself. It
+is off unless the agent's runtime profile sets `builtin_skills = true`. An agent
+with `read_skill` then sees only the guide's name and description and loads the
+rest when needed. Minimal and shell-only include no `read_skill`, so ZeroClaw
+writes the full guide into every request instead; add `read_skill` to load it
+on demand. In the default `full` prompt-injection mode, `read_skill` is
+registered only when a skill loads on demand, which is why the full set has one
+tool fewer without the guide.
 
 A shell-only setup:
 
 ```toml
 [agents.coder]
 risk_profile = "coder"
-runtime_profile = "coder"
 
 [risk_profiles.coder]
 allowed_tools = ["shell"]
-
-[runtime_profiles.coder]
-builtin_skills = false
 ```
 
 ## When to use which
@@ -55,21 +55,23 @@ builtin_skills = false
   measurements below, a 27B local model needed about twice as many calls and
   more than twice the time without the file tools.
 - **Minimal** keeps the file, search, memory, web-fetch, and git tools at about a
-  third of the full prompt. Add `builtin_skills = false` unless the agent
-  configures ZeroClaw itself.
+  quarter of the full prompt.
 - **Shell only** suits coding and operations agents on frontier models, where
   input tokens per task are the main cost. In the measurements below, shell
-  only without built-in skills used about a third of the input tokens of the
-  full set, with a similar pass rate.
-- **Keep the built-in guide**, or allow `read_skill`, for agents that answer
-  questions about ZeroClaw or change its configuration. In the measurements
-  below the frontier model found the `zeroclaw` CLI without the guide, but the
-  local model did not.
+  only used about a third of the input tokens of the full set, with a similar
+  pass rate.
+- **The built-in guide** is worth trying for agents whose job is operating
+  ZeroClaw, but measure it on your own tasks first. In the
+  [configuration test](#the-built-in-guide-on-configuration-tasks) below,
+  agents without it did as well or better on every model, with far fewer
+  input tokens.
 
 Shell-only agents depend on the [command policy](#shell-only-and-the-command-policy).
 Read that section before choosing it.
 
 ## What we measured
+
+### Coding tasks
 
 Five coding tasks, each run twice per setup: fix a failing test, implement a
 function from its docstring, total a column in a CSV file, rename a function
@@ -86,9 +88,9 @@ namespace that could reach only the model.
 
 | Setup | Passed | Calls per task | Input tokens per task | Time per task |
 |---|---|---|---|---|
-| Full | 10/10 | 8.6 | 97,838 | 48 s |
-| Shell only | 8/10 | 11.7 | 46,620 | 52 s |
-| Shell only, no built-in skills | 9/10 | 12.9 | 34,037 | 57 s |
+| Full, with the built-in guide | 10/10 | 8.6 | 97,838 | 48 s |
+| Shell only, with the built-in guide | 8/10 | 11.7 | 46,620 | 52 s |
+| Shell only | 9/10 | 12.9 | 34,037 | 57 s |
 
 Qwen3.8-27B, Unsloth Dynamic IQ4_XS quantization
 (`Qwen3.8-27B-UD-IQ4_XS.gguf`), served by llama.cpp build `b1-a029242` with a
@@ -97,12 +99,38 @@ top-k 20, top-p 0.95, min-p 0.05:
 
 | Setup | Passed | Calls per task | Input tokens per task | Time per task |
 |---|---|---|---|---|
-| Full | 10/10 | 13 | 217,123 | 73 s |
-| Shell only | 9/10 | 27 | 214,069 | 193 s |
-| Shell only, no built-in skills | 10/10 | 23 | 173,492 | 176 s |
+| Full, with the built-in guide | 10/10 | 13 | 217,123 | 73 s |
+| Shell only, with the built-in guide | 9/10 | 27 | 214,069 | 193 s |
+| Shell only | 10/10 | 23 | 173,492 | 176 s |
 
-Measured on 2026-12-07. Ten runs per setup is a small sample; treat the
-differences in pass rate as indicative only.
+Measured on 2026-12-07, when the built-in guide was on by default, so the full
+set also carried the guide's name and description and `read_skill`. Ten runs per
+setup is a small sample; treat the differences in pass rate as indicative only.
+
+### The built-in guide on configuration tasks
+
+Four tasks about the agent's own installation, three rounds each: name the key
+that caps daily spending, report the agent's hourly action limit, name the key
+that lists its tools, and set its history limit to 30 messages. The agents were
+limited to the shell and ran with the guide inlined (`builtin_skills = true`),
+without it, or with `read_skill` to load it on demand, in the same sandbox and
+with the same limits as above.
+
+| Model | Guide inlined | No guide | Guide on demand |
+|---|---|---|---|
+| `gpt-6.2-sol` | 12/12 | 11/12, −71% | 12/12, +13% |
+| `claude-opus-5-5` | 7/12 | 10/12, −88% | 9/12, +34% |
+| Qwen3.8-27B | 9/12 | 12/12, −59% | 6/12, +19% |
+
+Each cell gives the tasks passed and the change in total input tokens against
+the guide inlined. With the guide, agents usually started from
+`zeroclaw config schema`, which describes every possible key and its default
+rather than this installation's values. Without it, most read the config file
+first. Every failed run had at least one file write refused by the command
+policy below: most of `claude-opus-5-5`'s failures had the right answer in the
+final reply, while most of Qwen's ended with a wrong answer or none. Measured
+on 2026-12-09; the per-run results and analysis are in
+[zeroclaw-ab](https://github.com/zeroclaw-labs/zeroclaw-ab/tree/main/findings/2026-12-builtin-guide).
 
 ## Shell-only and the command policy
 
