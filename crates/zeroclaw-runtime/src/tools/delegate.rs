@@ -4367,9 +4367,12 @@ impl DelegateTool {
                         progress: None,
                     };
                     let agent_name_for_return = agent_name.clone();
+                    // Boxed so the parent-events scope holds only a pointer. Inline,
+                    // the worker chain overflowed a 2 MiB debug test stack in a nested
+                    // fan-out (cancelling_the_root_turn_stops_every_parallel_worker).
                     let result = crate::agent::tool_execution::scope_parent_turn_events(
                         parent_turn_events,
-                        ExecutionTreeBudget::scope_optional(
+                        Box::pin(ExecutionTreeBudget::scope_optional(
                             inherited_budget,
                             TOOL_LOOP_THREAD_ID.scope(
                                 thread_scope,
@@ -4400,7 +4403,7 @@ impl DelegateTool {
                                     }),
                                 ),
                             ),
-                        ),
+                        )),
                     )
                     .await;
                     (agent_name_for_return, result)
