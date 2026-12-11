@@ -13591,6 +13591,9 @@ pub struct MemoryConfig {
     /// How memories are retrieved: `bm25` = keyword-only (no embeddings, cheapest); `embedding` = vector similarity only (needs an embedding model_provider); `hybrid` = blended keyword + vector score using the weights above (most robust).
     #[serde(default)]
     pub search_mode: SearchMode,
+    /// When there are no embeddings (`embedding_provider = "none"` or `search_mode = bm25`), let a conversation's recall also find saved memories that belong to no conversation: `core` and `daily` rows such as `memory_store` saves and consolidated notes. With embeddings these rows are always found; without them, and with this off, a conversation only finds its own rows. Keyword overlap alone also finds loosely related rows, so pair this with a relevance gate on what is injected. Default: off.
+    #[serde(default)]
+    pub keyword_recall_includes_global_rows: bool,
     /// Minimum hybrid score (0.0–1.0) for a memory to be included in context.
     /// Memories scoring below this threshold are dropped to prevent irrelevant
     /// context from bleeding into conversations. Default: 0.4
@@ -14176,6 +14179,7 @@ impl Default for MemoryConfig {
             auto_reindex_on_identity_change: false,
             embedding_api_key: None,
             embedding_query_prefix: None,
+            keyword_recall_includes_global_rows: false,
             vector_weight: default_vector_weight(),
             keyword_weight: default_keyword_weight(),
             search_mode: SearchMode::default(),

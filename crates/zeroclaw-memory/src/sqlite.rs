@@ -42,6 +42,9 @@ pub struct SqliteMemory {
     search_mode: SearchMode,
     /// Prepended to a recall query, never to stored content, before embedding.
     query_prefix: Option<String>,
+    /// Whether session-scoped recall on the keyword-only path also returns
+    /// durable global rows, as the vector path always does.
+    keyword_global_reach: bool,
 }
 
 impl SqliteMemory {
@@ -73,6 +76,7 @@ impl SqliteMemory {
             cache_max: 10_000,
             search_mode: SearchMode::default(),
             query_prefix: None,
+            keyword_global_reach: false,
         })
     }
 
@@ -98,6 +102,7 @@ impl SqliteMemory {
             cache_max,
             search_mode,
             query_prefix: None,
+            keyword_global_reach: false,
         })
     }
 
@@ -107,6 +112,17 @@ impl SqliteMemory {
     #[must_use]
     pub fn with_query_prefix(mut self, prefix: Option<String>) -> Self {
         self.query_prefix = prefix.filter(|prefix| !prefix.is_empty());
+        self
+    }
+
+    /// Let session-scoped recall without a live vector stage return durable
+    /// global rows (`core` and `daily` rows saved without a session) alongside
+    /// the session's own rows. Off by default: keyword matching alone admits
+    /// loosely related global rows, so callers that turn this on should pair
+    /// it with a relevance gate on what they inject.
+    #[must_use]
+    pub fn with_keyword_global_reach(mut self, enabled: bool) -> Self {
+        self.keyword_global_reach = enabled;
         self
     }
 
@@ -1128,6 +1144,7 @@ impl SqliteMemory {
         let vector_weight = self.vector_weight;
         let keyword_weight = self.keyword_weight;
         let search_mode = self.search_mode.clone();
+        let keyword_global_reach = self.keyword_global_reach;
         let allowed = allowed_agent_ids;
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryEntry>> {
@@ -1141,10 +1158,13 @@ impl SqliteMemory {
                 Some(allowed.as_slice())
             };
             // The vector stage is live only when an embedder produced a query
-            // vector; it selects the scoped FTS variant. The BM25-only path
-            // (stock `embedding_provider = "none"` => Noop embedder, and
-            // explicit `search_mode = "bm25"`) keeps its strict session filter.
+            // vector. Durable global rows reach a session-scoped recall when
+            // it is live, or on the BM25-only path (stock
+            // `embedding_provider = "none"` => Noop embedder, and explicit
+            // `search_mode = "bm25"`) when keyword reach is enabled; otherwise
+            // the BM25-only path keeps its strict session filter.
             let vector_live = query_embedding.is_some();
+            let global_reach = vector_live || keyword_global_reach;
             // Runtime profiles use usize::MAX for unlimited recall.
             let candidate_limit = limit.saturating_mul(2);
 
@@ -1152,7 +1172,7 @@ impl SqliteMemory {
             let keyword_results = if search_mode == SearchMode::Embedding {
                 Vec::new()
             } else if let Some(agent_filter) = agent_filter {
-                if vector_live {
+                if global_reach {
                     Self::fts5_search_for_session_and_agents(
                         &conn,
                         &query,
@@ -1165,7 +1185,7 @@ impl SqliteMemory {
                     Self::fts5_search_scoped(&conn, &query, candidate_limit, None, Some(agent_filter))
                         .unwrap_or_default()
                 }
-            } else if vector_live {
+            } else if global_reach {
                 Self::fts5_search_for_session(&conn, &query, candidate_limit, session_ref)
                     .unwrap_or_default()
             } else {
@@ -1326,13 +1346,13 @@ impl SqliteMemory {
                             agent_id: aid,
                         };
                         // Session filter for the hybrid stage. With a live
-                        // vector stage, durable global rows are exempt so
-                        // they reach recall from any session, whichever
-                        // stage (vector or keyword) surfaced them; the
+                        // vector stage or keyword reach, durable global rows
+                        // are exempt so they reach recall from any session,
+                        // whichever stage surfaced them; otherwise the
                         // BM25-only path keeps the strict legacy filter.
                         if let Some(filter_sid) = session_ref
                             && entry.session_id.as_deref() != Some(filter_sid)
-                            && !(vector_live
+                            && !(global_reach
                                 && Self::is_durable_global_row(
                                     &entry.category,
                                     entry.session_id.as_deref(),
@@ -4667,6 +4687,71 @@ mod tests {
                 hit.key
             );
         }
+    }
+
+    /// With keyword reach on, a session-scoped recall on the BM25-only path
+    /// also returns durable global rows (session-less `core`/`daily`), while
+    /// another session's rows and session-less rows of other categories stay
+    /// out.
+    #[tokio::test]
+    async fn keyword_global_reach_admits_durable_global_rows_without_embeddings() {
+        let tmp = TempDir::new().unwrap();
+        let mem = SqliteMemory::new("test", tmp.path())
+            .unwrap()
+            .with_keyword_global_reach(true);
+        for (key, content, category, session) in [
+            (
+                "vault_fact",
+                "the orbital vault passphrase is quokka-vellum",
+                MemoryCategory::Core,
+                None,
+            ),
+            (
+                "vault_day",
+                "orbital vault inspection booked for Tuesday",
+                MemoryCategory::Daily,
+                None,
+            ),
+            (
+                "vault_chat_global",
+                "orbital vault chatter with no session",
+                MemoryCategory::Conversation,
+                None,
+            ),
+            (
+                "this_chat",
+                "current chat about the orbital vault",
+                MemoryCategory::Conversation,
+                Some("sess-1"),
+            ),
+            (
+                "other_chat",
+                "another chat about the orbital vault",
+                MemoryCategory::Conversation,
+                Some("sess-2"),
+            ),
+            (
+                "other_core",
+                "orbital vault fact bound to another session",
+                MemoryCategory::Core,
+                Some("sess-2"),
+            ),
+        ] {
+            mem.store(key, content, category, session).await.unwrap();
+        }
+
+        let hits = mem
+            .recall("orbital vault", 10, Some("sess-1"), None, None)
+            .await
+            .unwrap();
+        let mut keys: Vec<&str> = hits.iter().map(|e| e.key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["this_chat", "vault_day", "vault_fact"]);
+        assert!(
+            hits.iter()
+                .all(|hit| hit.score.is_some_and(|score| (0.0..=1.0).contains(&score))),
+            "keyword scores stay on the normalized [0, 1] scale"
+        );
     }
 
     /// Threshold-scale seam: when the vector stage is live but returns
