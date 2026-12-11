@@ -13668,6 +13668,13 @@ pub struct MemoryConfig {
     /// live turn it is prepended to.
     #[serde(default = "default_true")]
     pub recall_date_stamp: bool,
+    /// Inject a recalled memory into a turn only if it was first stored fewer
+    /// than this many days before the turn. Unset (the default) injects
+    /// memories of any age. Age counts from when the memory was first stored:
+    /// re-saving it under the same key does not make it younger. A memory
+    /// whose stored date cannot be read is not injected while this is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inject_max_age_days: Option<u32>,
 
     // ── Namespace Isolation ─────────────────────────────────────
     /// Default namespace for memory entries.
@@ -14371,6 +14378,7 @@ impl Default for MemoryConfig {
             recency_weight: default_recency_weight(),
             fts_early_return_score: default_fts_early_return_score(),
             recall_date_stamp: true,
+            inject_max_age_days: None,
             default_namespace: default_namespace(),
             conflict_threshold: default_conflict_threshold(),
             conflict_supersede_enabled: default_conflict_supersede_enabled(),

@@ -78,6 +78,9 @@ pub struct MemoryInjectConfig {
     /// on, the strategy is `external` and an endpoint is configured; without
     /// it the external strategy behaves as `none`.
     pub external_rerank: Option<zeroclaw_memory::ExternalRerankSettings>,
+    /// Inject only entries first stored fewer than this many days before the
+    /// turn. `None` injects entries of any age.
+    pub max_age_days: Option<u32>,
 }
 
 impl Default for MemoryInjectConfig {
@@ -93,6 +96,7 @@ impl Default for MemoryInjectConfig {
             rerank: rerank::RerankConfig::disabled(DEFAULT_RECALL_LIMIT, 0.0),
             date_stamp: true,
             external_rerank: None,
+            max_age_days: None,
         }
     }
 }
@@ -130,6 +134,7 @@ impl MemoryInjectConfig {
             rerank,
             date_stamp: memory.recall_date_stamp,
             external_rerank,
+            max_age_days: memory.inject_max_age_days,
             ..Default::default()
         }
     }
@@ -305,6 +310,15 @@ fn stored_on(timestamp: &str) -> Option<&str> {
     ok.then_some(date)
 }
 
+/// Whether an entry stored at `timestamp` (RFC 3339) is younger than
+/// `max_age_days` at `now`. A timestamp that does not parse is not, so the
+/// gate never injects an entry it cannot date.
+fn stored_within(timestamp: &str, max_age_days: u32, now: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::DateTime::parse_from_rfc3339(timestamp).is_ok_and(|stored| {
+        now.signed_duration_since(stored) < chrono::Duration::days(i64::from(max_age_days))
+    })
+}
+
 pub async fn render_memory_context(
     mem: &dyn Memory,
     observer: &dyn Observer,
@@ -370,6 +384,13 @@ pub async fn render_memory_context(
         agent_alias: turn.agent_alias.map(str::to_string),
         turn_id: Some(turn.turn_id.to_string()),
     });
+
+    // Age gate, before the rerank so the endpoint scores only entries that
+    // could be injected.
+    if let Some(max_age_days) = cfg.max_age_days {
+        let now = chrono::Utc::now();
+        entries.retain(|entry| stored_within(&entry.timestamp, max_age_days, now));
+    }
 
     if cfg.rerank_enabled {
         // Relevance plane: blend (retrieval + importance + recency), collapse
@@ -1292,6 +1313,72 @@ mod tests {
             importance,
             ..entry(key, content, category, score)
         }
+    }
+
+    #[test]
+    fn stored_within_counts_whole_days_and_refuses_an_unreadable_date() {
+        let now = chrono::Utc::now();
+        let at = |days: i64| (now - chrono::Duration::days(days)).to_rfc3339();
+        assert!(stored_within(&at(0), 14, now));
+        assert!(stored_within(&at(13), 14, now));
+        assert!(!stored_within(&at(14), 14, now));
+        assert!(!stored_within(&at(30), 14, now));
+        assert!(stored_within(&at(-1), 14, now), "a future date is not old");
+        assert!(!stored_within("not a date", 14, now));
+        assert!(!stored_within(&at(0), 0, now), "0 days injects nothing");
+    }
+
+    #[tokio::test]
+    async fn the_age_gate_drops_entries_stored_too_long_before_the_turn() {
+        let now = chrono::Utc::now();
+        let pool = vec![
+            scored_entry(
+                "fresh",
+                "fresh fact",
+                MemoryCategory::Core,
+                Some(0.9),
+                None,
+                now,
+            ),
+            scored_entry(
+                "old",
+                "old fact",
+                MemoryCategory::Core,
+                Some(0.9),
+                None,
+                now - chrono::Duration::days(20),
+            ),
+        ];
+        let render = |max_age_days: Option<u32>| {
+            let mem = FixtureMemory::with(pool.clone());
+            async move {
+                render_memory_context(
+                    &mem,
+                    &RecordingObserver::default(),
+                    "fact",
+                    &[],
+                    &MemoryInjectConfig {
+                        max_age_days,
+                        ..Default::default()
+                    },
+                    false,
+                    TurnMeta {
+                        parent_agent_alias: None,
+                        agent_alias: None,
+                        turn_id: "t",
+                        channel_name: "test",
+                    },
+                )
+                .await
+            }
+        };
+
+        let gated = render(Some(14)).await;
+        assert!(gated.contains("fresh: fresh fact"), "{gated}");
+        assert!(!gated.contains("old: old fact"), "{gated}");
+
+        let ungated = render(None).await;
+        assert!(ungated.contains("old: old fact"), "{ungated}");
     }
 
     /// The golden fixture corpus: a near-duplicate pair (single-entry pools
