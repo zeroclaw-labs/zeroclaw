@@ -947,11 +947,16 @@ pub(crate) async fn run_responses_sse(
             None => break,
         }
 
-        while let Some(idx) = chunk_buf.find("\n\n") {
-            let chunk_str = chunk_buf[..idx].to_string();
-            chunk_buf = chunk_buf[idx + 2..].to_string();
+        // Cursor-based SSE framing: scan all complete records in `chunk_buf`
+        // without shifting on each event, then compact once per read.
+        let mut cursor = 0;
+        let mut stop_stream = false;
+        while let Some(rel_idx) = chunk_buf[cursor..].find("\n\n") {
+            let end = cursor + rel_idx;
+            let chunk_str = &chunk_buf[cursor..end];
+            cursor = end + 2;
 
-            match process_sse_chunk(&chunk_str, &mut state) {
+            match process_sse_chunk(chunk_str, &mut state) {
                 Ok(events) => {
                     for event in events {
                         if let StreamEvent::TextDelta(ref chunk) = event {
@@ -970,7 +975,8 @@ pub(crate) async fn run_responses_sse(
                         }
                     }
                     if state.saw_completion {
-                        break 'stream;
+                        stop_stream = true;
+                        break;
                     }
                 }
                 Err(err) => {
@@ -982,6 +988,12 @@ pub(crate) async fn run_responses_sse(
                     }
                 }
             }
+        }
+        if cursor > 0 {
+            chunk_buf.drain(..cursor);
+        }
+        if stop_stream {
+            break 'stream;
         }
     }
 
@@ -1245,6 +1257,15 @@ impl OpenAiResponsesModelProvider {
 
     fn http_client(&self) -> Client {
         let default_headers = self.build_default_headers();
+        if default_headers.is_empty()
+            && !crate::opencode_session::is_opencode_target(&self.responses_url)
+        {
+            return zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
+                "model_provider.openai",
+                self.timeout_secs,
+                10,
+            );
+        }
         let mut builder = Client::builder()
             .timeout(std::time::Duration::from_secs(self.timeout_secs))
             .connect_timeout(std::time::Duration::from_secs(10));
@@ -1275,9 +1296,21 @@ impl OpenAiResponsesModelProvider {
 
     fn streaming_client(&self) -> Client {
         let default_headers = self.build_default_headers();
+        let read_timeout_secs = super::stream_idle_timeout(self.timeout_secs)
+            .duration()
+            .as_secs();
+        if default_headers.is_empty()
+            && !crate::opencode_session::is_opencode_target(&self.responses_url)
+        {
+            return zeroclaw_config::schema::build_runtime_proxy_client_with_read_timeout(
+                "model_provider.openai",
+                read_timeout_secs,
+                10,
+            );
+        }
         let mut builder = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
-            .read_timeout(super::stream_idle_timeout(self.timeout_secs).duration());
+            .read_timeout(std::time::Duration::from_secs(read_timeout_secs));
         if !default_headers.is_empty() {
             builder = builder.default_headers(default_headers);
         }
@@ -1299,7 +1332,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             native_tool_calling: true,
-            vision: false,
+            vision: true,
             prompt_caching: false,
             extended_thinking: false,
         }
@@ -3977,6 +4010,192 @@ mod tests {
         assert!(
             message.contains("raise timeout_secs above 300s"),
             "idle message must name the knob that raises the bound: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_completions_does_not_advertise_vision_while_responses_emits_input_image() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(
+                    |State(log): State<Arc<Mutex<Vec<serde_json::Value>>>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        log.lock().unwrap().push(body);
+                        Json(serde_json::json!({
+                            "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/responses",
+                post(
+                    |State(log): State<Arc<Mutex<Vec<serde_json::Value>>>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        log.lock().unwrap().push(body);
+                        Json(serde_json::json!({
+                            "output": [{
+                                "type": "message",
+                                "content": [{"type": "output_text", "text": "ok"}]
+                            }]
+                        }))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&captured));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let user_msg = ChatMessage::user("describe [IMAGE:data:image/png;base64,QUJD]");
+
+        // 1. Legacy Chat Completions provider: does NOT advertise vision and serializes content as string.
+        let chat_provider = OpenAiModelProvider::builder("openai.chat")
+            .credential(Some("sk-test"))
+            .base_url(&format!("http://{addr}"))
+            .build();
+        assert!(!chat_provider.capabilities().vision);
+        let _ = chat_provider
+            .chat_with_history(std::slice::from_ref(&user_msg), "gpt-4o", None)
+            .await
+            .unwrap();
+
+        // 2. Responses provider: advertises vision AND emits an `input_image` content part.
+        let responses_provider = OpenAiResponsesModelProvider::builder("openai.responses")
+            .credential(Some("sk-test"))
+            .api_url(&format!("http://{addr}/responses"))
+            .build();
+        assert!(responses_provider.capabilities().vision);
+        let req = crate::traits::ChatRequest {
+            messages: std::slice::from_ref(&user_msg),
+            tools: None,
+            thinking: None,
+        };
+        let _ = responses_provider.chat(req, "gpt-4o", None).await.unwrap();
+
+        server.abort();
+
+        let payloads = captured.lock().unwrap();
+        assert_eq!(payloads.len(), 2);
+
+        // Chat Completions sends user content as a plain string (not image_url parts).
+        let chat_user_content = &payloads[0]["messages"][0]["content"];
+        assert!(
+            chat_user_content.is_string(),
+            "Chat Completions payload should remain string content: {chat_user_content}"
+        );
+
+        // Responses wire emits an `input_image` block carrying the data URI.
+        let responses_content = payloads[1]["input"][0]["content"]
+            .as_array()
+            .expect("Responses input message content must be an array of parts");
+        assert!(
+            responses_content.iter().any(|part| {
+                part.get("type").and_then(|v| v.as_str()) == Some("input_image")
+                    && part.get("image_url").and_then(|v| v.as_str())
+                        == Some("data:image/png;base64,QUJD")
+            }),
+            "Responses payload must include an input_image part: {responses_content:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_provider_reuses_pooled_keepalive_connections() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+
+        let server = zeroclaw_spawn::spawn!(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepted_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                zeroclaw_spawn::spawn!(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                        if stream.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = OpenAiResponsesModelProvider::builder("openai.responses.pool")
+            .credential(Some("sk-test"))
+            .api_url(&format!("http://{addr}/responses"))
+            .build();
+        let url = format!("http://{addr}/responses");
+
+        // Retry across a few short trials so parallel `#[tokio::test]` runtimes
+        // evicting the process-global cache entry cannot cause flakiness under
+        // plain `cargo test`; a per-call client can never complete 3 requests
+        // on <= 1 accepted TCP connection.
+        let mut streaming_reused = false;
+        for _ in 0..8 {
+            accepted.store(0, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..3 {
+                let body = provider
+                    .streaming_client()
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(body, "ok");
+            }
+            if accepted.load(std::sync::atomic::Ordering::SeqCst) <= 1 {
+                streaming_reused = true;
+                break;
+            }
+        }
+        assert!(
+            streaming_reused,
+            "consecutive streaming_client() calls must reuse a pooled TCP connection"
+        );
+
+        let mut http_reused = false;
+        for _ in 0..8 {
+            accepted.store(0, std::sync::atomic::Ordering::SeqCst);
+            for _ in 0..3 {
+                let body = provider
+                    .http_client()
+                    .get(&url)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(body, "ok");
+            }
+            if accepted.load(std::sync::atomic::Ordering::SeqCst) <= 1 {
+                http_reused = true;
+                break;
+            }
+        }
+        server.abort();
+        assert!(
+            http_reused,
+            "consecutive http_client() calls must reuse a pooled TCP connection"
         );
     }
 }

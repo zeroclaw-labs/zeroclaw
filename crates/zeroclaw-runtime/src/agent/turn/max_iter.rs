@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_api::agent::TurnEvent;
 use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode};
 use zeroclaw_config::schema::{Config, MultimodalConfig, PacingConfig, ResolvedContextLimits};
+use zeroclaw_providers::multimodal::ImagePreparationPolicy;
 use zeroclaw_providers::{ChatMessage, ModelProvider};
 use zeroclaw_tool_call_parser::{strip_think_tags, strip_trailing_terminal_markers};
 
@@ -172,8 +173,8 @@ pub(crate) async fn finish_after_max_iterations(
         None => (model_provider, provider_name, model, dispatch_model),
     };
     let summary_prompt = ChatMessage::user(format!(
-        "{exhaustion}. Please provide your best answer based on the work completed so far. \
-         Summarize what you accomplished and what remains to be done."
+        "{exhaustion}{}",
+        crate::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX
     ));
     let summary_prompt_mirror = summary_prompt.clone();
 
@@ -198,7 +199,7 @@ pub(crate) async fn finish_after_max_iterations(
             // remain in the latest run and receive normal image validation.
             let mut messages = super::vision_route::prepare_messages_for_iteration(
                 &tool_context.request_view(history, *crumb_present).messages,
-                multimodal_config,
+                ImagePreparationPolicy::for_turn(multimodal_config, config),
                 degrade_strip_images,
                 image_cache.as_deref_mut(),
             )
@@ -277,7 +278,7 @@ pub(crate) async fn finish_after_max_iterations(
                     dropped_turns += 1;
                     messages = super::vision_route::prepare_messages_for_iteration(
                         &tool_context.request_view(history, *crumb_present).messages,
-                        multimodal_config,
+                        ImagePreparationPolicy::for_turn(multimodal_config, config),
                         degrade_strip_images,
                         image_cache.as_deref_mut(),
                     )
@@ -2389,5 +2390,24 @@ mod tests {
             tree.to_string(),
             "Agent exhausted the execution-tree iteration budget"
         );
+    }
+
+    /// Transcript owners drop the synthetic summary prompt by shape; the shape
+    /// must follow what this exit actually writes for every limit kind.
+    #[test]
+    fn the_summary_prompt_this_exit_writes_is_recognised() {
+        use crate::agent::history_trim::{
+            MAX_ITERATION_SUMMARY_PROMPT_SUFFIX, is_max_iteration_summary_prompt,
+        };
+        for limit in [
+            CompletionLimit::LocalIterations(10),
+            CompletionLimit::ExecutionTree,
+        ] {
+            let prompt = format!(
+                "{}{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}",
+                limit.explanation()
+            );
+            assert!(is_max_iteration_summary_prompt(&prompt), "{prompt}");
+        }
     }
 }

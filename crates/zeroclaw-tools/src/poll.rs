@@ -869,7 +869,7 @@ mod tests {
         assert!(channel.sent.read().is_empty());
     }
 
-    // ── Task 7: ACP elicitation routing tests ──
+    // ── ACP elicitation routing tests ──
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 

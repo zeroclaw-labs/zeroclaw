@@ -17,6 +17,16 @@ Switching to another pane parks your draft. Navigation that would replace a pend
 
 Before opening an external personality or Skills editor, Config explains that a successful editor exit imports and saves changed content. You can cancel before launch and continue in the inline editor.
 
+## Delete entries and reset fields
+
+By default, `x` opens a deletion confirmation for the selected alias or Costs entry. The `d` shortcut opens a reset confirmation for an optional field or a secret-map entry. It no longer deletes Costs entries. Rebound shortcuts appear in the pane's help and footer. Fields that cannot be cleared have no reset footer hint; pressing `d` shows a message to edit the value instead.
+
+The confirmation shows the captured target before any mutation. Reset removes the configured value; defaults or environment overrides can still determine the effective value. Press Enter after the dialog appears to confirm, or Escape to cancel. Input buffered before the first dialog frame is discarded. The result panel also requires a fresh Enter after it appears, so a double Enter cannot skip a cleanup warning. Use the navigation keys or mouse wheel to scroll either panel. A click closes the panel.
+
+The current daemon exposes deletion previews through the gateway HTTP API, but not through Config RPC. Deletion therefore shows the unavailable-preview notice, and the daemon checks the mutation when confirmed. Preview blockers and reference cleanup details require a daemon that supports `config/delete-plan` over RPC. The current RPC deletion response also has no cleanup warnings; the client can display warnings from a daemon that supplies them. Preview and warning support in the client is forward compatibility with #11172.
+
+The new confirmation messages use English fallback in `es`, `fr`, `ja`, and `zh-CN`. Translations are deferred to a focused `cargo fluent fill --catalog zerocode` pass, as described in [Localization catalog lifecycle](../architecture/localization-catalog-lifecycle.md). The message for an unavailable field reset is translated in all five catalogs.
+
 ## Keybinding modifiers
 
 Keybindings use canonical modifier names: `control` is literal Control, `primary` is Command on macOS and Control elsewhere, and `super` is literal Super/Command. For example, `control+c`, `primary+r`, and `alt+shift+up` are portable persisted values. Older `ctrl+...` values are migrated once when the config loads and rewritten to the corresponding canonical spelling.
@@ -31,6 +41,12 @@ Keybindings use canonical modifier names: `control` is literal Control, `primary
 - **Registry-backed lists.** Provider, channel, model, and theme choices come
   from the backend registry, so the options you see are exactly the ones this
   build supports.
+
+## Field labels and full details
+
+Config field rows use readable labels and keep long values to a one-line preview. Open Help while a field is selected to read its exact configuration path, complete description, and current value. The help view scrolls, including long array values and paths. Filtering matches the relative configuration path or the full readable label, ignoring case.
+
+An unset field is shown as `<unset>`, secret values remain hidden, and environment overrides are marked. Unit and default explanations come from the field description. A current value does not establish whether you explicitly configured it or inherited a default.
 
 ## Saved and applied changes
 
@@ -71,6 +87,34 @@ target:
 visible = true # show the agent/session sidebar at launch
 width = 24     # target width in terminal columns
 ```
+
+zerocode reopens the sessions that were open when it last quit, in the same
+order and with the same session focused, on the pane you left. The list is kept
+per daemon under `<config-dir>/open-sessions/`, and holds only session ids and
+agent aliases; transcripts stay with the daemon. Only Code sessions are pruned
+against the daemon's session list, with a notice for skipped sessions. Chat
+listings can be incomplete, so saved Chat sessions are checked against their
+stored transcripts instead. A Chat session with no stored history, for example
+one deleted while zerocode was closed, is skipped with the same notice.
+Queued messages and unsent drafts are not saved, and a turn that was running
+when zerocode quit is not resumed or rerun.
+Each zerocode window on a daemon keeps its own list. A second window starts
+empty the first time; close it and open it again while the first is still
+running, and it reopens the sessions the second window had. A session another
+running window has open is not reopened twice, because two windows on one live
+session can cancel each other's turns.
+
+This applies to local daemon connections. A remote (`--connect`) window does not
+save or reopen its list: the daemon admits a remote resume only from the client
+identity that owns the session, and a relaunched window has a new one.
+
+```toml
+[sidebar]
+restore_sessions = true # reopen last launch's sessions (default)
+```
+
+Run `zerocode --fresh` to start one launch with an empty sidebar. That launch
+still saves its own list, so the next ordinary launch reopens what it had open.
 
 Press `Ctrl+B` to show or hide the sidebar. Quickstart remains reachable from
 the keyboard mode bar and also appears as a sidebar launcher, including at

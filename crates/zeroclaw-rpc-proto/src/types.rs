@@ -368,6 +368,22 @@ rpc_type! {
 }
 
 rpc_type! {
+    /// `session/reload_context` result. A live session keeps the personality
+    /// files (`AGENTS.md`, `SOUL.md`, ...) it read on its first turn, so edits
+    /// don't invalidate the provider prompt cache mid-conversation. This call
+    /// re-reads them for one session.
+    pub struct SessionReloadContextResult {
+        pub session_id: String,
+        /// False when the session has no live agent; its next turn rebuilds
+        /// from the files on disk anyway.
+        pub live: bool,
+        /// True when the re-read text differs from the live agent's snapshot.
+        /// The next request may reuse less of the provider's cache.
+        pub changed: bool,
+    }
+}
+
+rpc_type! {
     pub struct SessionGitBranchResult {
         pub session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1766,6 +1782,13 @@ pub enum SessionUpdateEvent {
         session_id: String,
         entries: Vec<zeroclaw_api::plan::PlanEntry>,
     },
+    /// A foreground delegate's tool call starting or finishing, attributed
+    /// to the parent's `delegate` call. Live only: not in session history.
+    DelegateActivity {
+        session_id: String,
+        #[serde(flatten)]
+        activity: zeroclaw_api::agent::DelegateActivity,
+    },
     /// Terminal event for a turn. Replaces the response of `session/prompt`.
     /// `outcome` distinguishes a clean finish from a user-initiated cancel.
     TurnComplete {
@@ -2391,7 +2414,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "the fixture sets the deprecated next_cursor field"
+    )]
     fn logs_query_result_exposes_active_log_path_when_present() {
         let result = LogsQueryResult {
             events: Vec::new(),
