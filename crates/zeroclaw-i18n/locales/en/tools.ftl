@@ -279,6 +279,13 @@ tool-web-search-tool-error-autom-unknown-engine = Unknown Autom engine '{ $engin
 tool-web-search-tool-error-autom-invalid-response = Invalid Autom API response
 tool-web-search-tool-error-autom-api = Autom returned an error: { $message }
 tool-web-search-tool-autom-no-title = No title
+tool-web-search-tool-error-sofya-api-key-not-configured = Sofya API key not configured. Set [web_search] sofya_api_key in config.toml (or ZEROCLAW_web_search__sofya_api_key). Obtain one at https://sofya.co/dashboard
+tool-web-search-tool-error-sofya-api-key-decrypted-empty = Sofya API key not configured (decrypted value is empty)
+tool-web-search-tool-error-sofya-config-read = Failed to read config file { $path } for Sofya API key: { $error }
+tool-web-search-tool-error-sofya-config-parse = Failed to parse config file { $path } for Sofya API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-sofya-config-parse-line = , line={ $line }
+tool-web-search-tool-error-sofya-invalid-response = Invalid Sofya API response
+tool-web-search-tool-sofya-no-title = No title
 
 tool-workspace = Manage multi-client workspaces. Subcommands: list, switch, create, info, export. Each workspace provides isolated memory, audit, secrets, and tool restrictions.
 
