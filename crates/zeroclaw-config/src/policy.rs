@@ -369,6 +369,9 @@ impl CallerCommandBound {
             max_cost_per_day_cents: _,
             shell_env_passthrough: _,
             shell_timeout_secs: _,
+            // A memory limit on a running command, like the timeout above: it
+            // does not decide which commands may run.
+            shell_max_memory_mb: _,
             allowed_tools: _,
             excluded_tools: _,
             auto_approve: _,
@@ -428,6 +431,7 @@ impl CallerCommandBound {
             max_cost_per_day_cents: policy.max_cost_per_day_cents,
             shell_env_passthrough: policy.shell_env_passthrough.clone(),
             shell_timeout_secs: policy.shell_timeout_secs,
+            shell_max_memory_mb: policy.shell_max_memory_mb,
             allowed_tools: policy.allowed_tools.clone(),
             excluded_tools: policy.excluded_tools.clone(),
             auto_approve: policy.auto_approve.clone(),
@@ -14256,6 +14260,7 @@ mod tests {
             max_actions_per_hour: 7,
             max_cost_per_day_cents: 11,
             shell_timeout_secs: 13,
+            shell_max_memory_mb: 17,
             allowed_tools: Some(vec!["shell".into()]),
             // Every other field gets a value the caller's default does not
             // have, so an `overlay` that substitutes a default for any of them
@@ -14311,6 +14316,7 @@ mod tests {
             max_actions_per_hour,
             max_cost_per_day_cents,
             shell_timeout_secs,
+            shell_max_memory_mb,
             allowed_tools,
             config_path,
             data_dir,
