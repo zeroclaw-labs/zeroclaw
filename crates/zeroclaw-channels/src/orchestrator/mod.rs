@@ -62108,6 +62108,12 @@ mod string_boundary_tests {
         assert!(!text_tool_protocol_advertised(
             "前## Tool Use Protocol\n\n説明"
         ));
+        // With two protocol headers the last one is read, and here it is not
+        // followed by a tool list.
+        assert!(!text_tool_protocol_advertised(
+            "## Tool Use Protocol\n\n\n**shell**: run\n### Available Tools\n\n**shell**: run\n\
+             ## Tool Use Protocol\n\n}**shell**: run\n"
+        ));
     }
 
     #[test]
@@ -62151,6 +62157,19 @@ mod string_boundary_tests {
         assert_eq!(
             truncate_at_unclosed_protocol_fence("説明\n```js", &no_tools),
             "説明\n```js"
+        );
+        // An unclosed fence that holds a call to a known tool is cut at the
+        // fence itself, not one character later.
+        let tools: HashSet<String> = ["shell", "schedule", "file_read", "memory_store"]
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        assert_eq!(
+            truncate_at_unclosed_protocol_fence(
+                "```\n<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"ls 日本\"}}</tool_call>",
+                &tools
+            ),
+            ""
         );
     }
 
