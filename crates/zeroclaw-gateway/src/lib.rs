@@ -34,7 +34,6 @@ pub mod dashboard_core;
 pub mod dashboard_session;
 pub mod node_tool;
 pub mod nodes;
-#[cfg(test)]
 mod oidc_refresh_handoff;
 pub mod openapi;
 #[cfg(feature = "plugins-wasm")]
@@ -1419,6 +1418,18 @@ pub async fn run_gateway_with_authority(
     .await
 }
 
+fn oidc_enrollment_routes(
+    inbound: &Arc<principal_gate::GatewayInboundAuth>,
+    audit: Option<Arc<zeroclaw_security::security::audit::AuditLogger>>,
+    handoff: Option<Arc<oidc_refresh_handoff::RefreshHandoff>>,
+) -> Router<AppState> {
+    api_oidc::routes_for_handoff(handoff.clone()).merge(api_oidc_enroll::routes(
+        Arc::clone(inbound),
+        audit,
+        handoff,
+    ))
+}
+
 /// Run the supervised gateway with the daemon generation's channel-plugin
 /// webhook registry and live-config authority.
 #[expect(
@@ -2651,14 +2662,20 @@ pub async fn run_gateway_with_plugin_webhooks(
     // relay-served dashboard, where the relay would see the code.
     let no_relayed_pairing = axum::middleware::from_fn(relay_ingress::no_pairing_through_a_relay);
 
+    // A standalone gateway has no device issuance authority and holds no grants.
+    let oidc_handoff = shared_cert_audit.as_ref().map(|_| {
+        Arc::new(oidc_refresh_handoff::RefreshHandoff::new(Arc::clone(
+            &inbound_auth,
+        )))
+    });
+
     // Build router with middleware
     let inner = Router::new()
         .merge(config_admin_router(principal_gate::ConfigRouteAuth::new(
             &inbound_auth,
             &state.config,
         )))
-        .merge(api_oidc::routes())
-        .merge(api_oidc_enroll::routes(Arc::clone(&inbound_auth), shared_cert_audit))
+        .merge(oidc_enrollment_routes(&inbound_auth, shared_cert_audit, oidc_handoff.clone()))
         // ── Admin routes (for CLI management) ──
         .route("/admin/shutdown", post(handle_admin_shutdown))
         .route("/admin/reload", post(handle_admin_reload))
@@ -3065,6 +3082,10 @@ pub async fn run_gateway_with_plugin_webhooks(
     );
     let tasks = ServeTasks::default();
     let _cancel_on_drop = ServeTasksGuard::new(tasks.clone());
+    if let Some(handoff) = oidc_handoff {
+        let stopping = shutdown_rx.clone();
+        tasks.spawn(async move { handoff.sweep_while_serving(stopping).await });
+    }
     let admission = Admission {
         stopping: shutdown_rx.clone(),
         tasks: tasks.clone(),

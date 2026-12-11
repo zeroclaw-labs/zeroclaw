@@ -590,10 +590,10 @@ zc-config-help-save-array = Enregistrer le tableau
 zc-config-help-save-value = Enregistrer la valeur
 zc-config-help-reset-default = Réinitialiser par défaut
 zc-config-status-alias-empty = Le nom de l'alias ne peut pas être vide
-zc-config-status-alias-deleted = { $alias } supprimé
 zc-config-status-alias-create-failed = Échec de la création : { $err }
 zc-config-status-delete-failed = Échec de la suppression : { $err }
 zc-config-status-field-reset = { $prop } réinitialisé
+zc-config-status-reset-unavailable = La réinitialisation n'est pas disponible pour ce champ. Modifiez sa valeur.
 zc-config-status-load-failed = Échec du chargement : { $err }
 zc-config-status-save-failed = Échec de l'enregistrement : { $err }
 zc-config-status-personality-loading-file = Chargement de { $filename }...
@@ -630,7 +630,6 @@ zc-config-footer-action-back-to-files = retour aux fichiers
 zc-config-footer-action-back-to-skills = retour aux compétences
 zc-config-footer-action-help = aide
 zc-config-footer-action-new-line = nouvelle ligne
-zc-config-field-edit-hint = { $keys } → appuyez pour modifier
 zc-doctor-log-path = log : { $path }
 
 zc-oidc-enroll-visit = Pour vous connecter, ouvrez { $uri } et saisissez le code { $code }
@@ -739,4 +738,15 @@ zc-zerocode-tracker-panel-title = Suivi des tâches ([todotracker])
 zc-zerocode-footer-context = ZeroCode { $level }/{ $page }
 zc-zerocode-context-sections = Sections
 zc-zerocode-context-detail = Détail
+
+# Config field details use schema-owned descriptions and values.
+zc-config-footer-action-field-details = détails du champ
+zc-config-field-path = Chemin : { $path }
+zc-config-field-current-value = Valeur actuelle :
+zc-config-field-unset = <non défini>
+zc-config-field-secret-set = Défini (masqué)
+zc-config-field-value-unavailable = Indisponible
+zc-config-field-environment-override = Une variable d'environnement remplace la valeur configurée.
+zc-config-field-precheck-timeout-secs-label = Délai de la vérification préalable (secondes)
+zc-config-field-max-cost-per-day-cents-label = Coût maximal par jour (centimes)
 zc-chat-tool-question = question

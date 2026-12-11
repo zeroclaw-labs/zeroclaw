@@ -590,10 +590,10 @@ zc-config-help-save-array = 配列を保存
 zc-config-help-save-value = 値を保存
 zc-config-help-reset-default = デフォルトにリセット
 zc-config-status-alias-empty = エイリアス名は空にできません
-zc-config-status-alias-deleted = { $alias } を削除しました
 zc-config-status-alias-create-failed = 作成に失敗しました: { $err }
 zc-config-status-delete-failed = 削除に失敗しました: { $err }
 zc-config-status-field-reset = { $prop } をリセットしました
+zc-config-status-reset-unavailable = この項目はリセットできません。値を編集してください。
 zc-config-status-load-failed = 読み込みに失敗しました: { $err }
 zc-config-status-save-failed = 保存に失敗しました: { $err }
 zc-config-status-personality-loading-file = { $filename } を読み込み中...
@@ -630,7 +630,6 @@ zc-config-footer-action-back-to-files = ファイルに戻る
 zc-config-footer-action-back-to-skills = スキルに戻る
 zc-config-footer-action-help = ヘルプ
 zc-config-footer-action-new-line = 改行
-zc-config-field-edit-hint = { $keys } → 押して編集
 zc-doctor-log-path = log: { $path }
 
 zc-oidc-enroll-visit = サインインするには { $uri } を開き、コード { $code } を入力してください
@@ -738,4 +737,15 @@ zc-zerocode-tracker-panel-title = Todoトラッカー ([todotracker])
 zc-zerocode-footer-context = ZeroCode { $level }/{ $page }
 zc-zerocode-context-sections = セクション
 zc-zerocode-context-detail = 詳細
+
+# Config field details use schema-owned descriptions and values.
+zc-config-footer-action-field-details = フィールドの詳細
+zc-config-field-path = パス: { $path }
+zc-config-field-current-value = 現在の値:
+zc-config-field-unset = <未設定>
+zc-config-field-secret-set = 設定済み (非表示)
+zc-config-field-value-unavailable = 利用不可
+zc-config-field-environment-override = 環境変数による上書きが有効です。
+zc-config-field-precheck-timeout-secs-label = 事前チェックのタイムアウト (秒)
+zc-config-field-max-cost-per-day-cents-label = 1日あたりの最大コスト (セント)
 zc-chat-tool-question = 質問

@@ -590,10 +590,10 @@ zc-config-help-save-array = 保存数组
 zc-config-help-save-value = 保存值
 zc-config-help-reset-default = 重置为默认
 zc-config-status-alias-empty = 别名不能为空
-zc-config-status-alias-deleted = 已删除 { $alias }
 zc-config-status-alias-create-failed = 创建失败：{ $err }
 zc-config-status-delete-failed = 删除失败：{ $err }
 zc-config-status-field-reset = 已重置 { $prop }
+zc-config-status-reset-unavailable = 此字段无法重置。请编辑其值。
 zc-config-status-load-failed = 加载失败：{ $err }
 zc-config-status-save-failed = 保存失败：{ $err }
 zc-config-status-personality-loading-file = 正在加载 { $filename }...
@@ -630,7 +630,6 @@ zc-config-footer-action-back-to-files = 返回文件
 zc-config-footer-action-back-to-skills = 返回技能
 zc-config-footer-action-help = 帮助
 zc-config-footer-action-new-line = 换行
-zc-config-field-edit-hint = { $keys } → 按下以编辑
 zc-doctor-log-path = 日志：{ $path }
 
 zc-oidc-enroll-visit = 要登录,请打开 { $uri } 并输入代码 { $code }
@@ -739,4 +738,15 @@ zc-zerocode-tracker-panel-title = 待办事项跟踪器 ([todotracker])
 zc-zerocode-footer-context = ZeroCode { $level }/{ $page }
 zc-zerocode-context-sections = 分区
 zc-zerocode-context-detail = 详情
+
+# Config field details use schema-owned descriptions and values.
+zc-config-footer-action-field-details = 字段详情
+zc-config-field-path = 路径：{ $path }
+zc-config-field-current-value = 当前值：
+zc-config-field-unset = <未设置>
+zc-config-field-secret-set = 已设置（已隐藏）
+zc-config-field-value-unavailable = 不可用
+zc-config-field-environment-override = 环境变量覆盖已生效。
+zc-config-field-precheck-timeout-secs-label = 预检查超时（秒）
+zc-config-field-max-cost-per-day-cents-label = 每日最高费用（美分）
 zc-chat-tool-question = 问题

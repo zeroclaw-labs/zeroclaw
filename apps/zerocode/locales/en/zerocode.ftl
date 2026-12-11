@@ -661,6 +661,9 @@ zc-chat-tool-target = Target
 zc-chat-tool-response = Response
 zc-chat-tool-details = Details
 zc-chat-tool-result-not-recorded = Result not recorded
+zc-chat-tool-child-calls = { $count } child tool calls
+zc-chat-tool-child-now = now: { $tool }
+zc-chat-tool-waiting-for-response = Waiting for response
 
 zc-config-breadcrumb-root = Config
 zc-config-section-detail-hint = { $open } or { $into } to open this section
@@ -721,6 +724,28 @@ zc-config-help-save-array = Save array
 zc-config-help-save-value = Save value
 zc-config-help-reset-default = Reset to default
 
+zc-config-confirm-delete-title = Confirm deletion
+zc-config-confirm-reset-title = Confirm reset
+zc-config-confirm-result-title = Config mutation result
+zc-config-confirm-result-hint = { $confirm }/{ $cancel }=dismiss  { $navigate }=scroll
+zc-config-confirm-reset-effect = Remove this configured value. Defaults or environment overrides may still determine its effective value.
+zc-config-confirm-preview-unavailable = This daemon cannot preview the cascade over RPC. Deleting may remove references or owned state. The daemon still checks the mutation when confirmed.
+zc-config-confirm-rechecked = The daemon checks current references and permissions again when confirmed.
+zc-config-confirm-blocked = Deletion is blocked. Resolve the blockers before trying again.
+zc-config-confirm-blocker = Blocked by: { $path }
+zc-config-confirm-scrub = Reference to remove: { $path }
+zc-config-confirm-live-sessions = Blocked by { $count } live ACP sessions.
+zc-config-confirm-owned-state = Agent deletion also archives and removes its workspace, memory, cron jobs and session history.
+zc-config-confirm-action-hint = { $confirm }=confirm  { $cancel }=cancel  { $navigate }=scroll
+zc-config-confirm-cancel-hint = { $cancel }=cancel  { $navigate }=scroll
+zc-config-confirm-preview-failed = Could not preview deletion: { $err }
+zc-config-confirm-target-mismatch = The daemon returned a different target. Reopen the section to reload before trying again.
+zc-config-confirm-not-applied = The daemon did not change { $target }.
+zc-config-confirm-deleted = Deleted { $target }
+zc-config-confirm-deleted-refresh-failed = Deleted { $target }, but refreshing the list failed: { $err }. Reopen the section to reload.
+zc-config-confirm-reset-refresh-failed = Reset { $target }, but refreshing the fields failed: { $err }. Reopen the section to reload.
+zc-config-confirm-warnings = Warnings: { $warnings }
+
 zc-config-status-alias-empty = Alias name cannot be empty
 zc-config-status-alias-rename-unchanged = Alias name is unchanged
 zc-config-status-alias-renamed = Renamed { $from } to { $to }
@@ -737,10 +762,10 @@ zc-config-alias-rename-input-title = New alias name
 zc-config-alias-rename-confirm-hint = Confirm this rename. The daemon updates existing references to the alias.
 zc-config-alias-rename-confirm-title = Confirm provider alias rename
 zc-config-alias-rename-confirm-target = { $path }: { $from } → { $to }
-zc-config-status-alias-deleted = Deleted { $alias }
 zc-config-status-alias-create-failed = Create failed: { $err }
 zc-config-status-delete-failed = Delete failed: { $err }
 zc-config-status-field-reset = Reset { $prop }
+zc-config-status-reset-unavailable = Reset is unavailable for this field. Edit its value instead.
 zc-config-status-load-failed = Load failed: { $err }
 zc-config-status-save-failed = Save failed: { $err }
 zc-config-status-personality-loading-file = Loading { $filename }...
@@ -775,16 +800,13 @@ zc-config-footer-action-review-rename = review rename
 zc-config-footer-action-cancel = cancel
 zc-config-footer-action-save = save
 zc-config-footer-action-edit = edit
+zc-config-footer-action-delete = delete
 zc-config-footer-action-reset = reset
 zc-config-footer-action-clear-filter = clear filter
 zc-config-footer-action-back-to-files = back to files
 zc-config-footer-action-back-to-skills = back to skills
 zc-config-footer-action-help = help
 zc-config-footer-action-new-line = new line
-
-## Inline hint shown on the selected config field row. The { $keys } placeholder
-## is resolved from the current keybinding for ConfigTabAction::Enter.
-zc-config-field-edit-hint = { $keys } → press to edit
 
 zc-doctor-log-path = log: { $path }
 
@@ -927,6 +949,17 @@ zc-zerocode-tracker-panel-title = Todo tracker ([todotracker])
 zc-zerocode-footer-context = ZeroCode { $level }/{ $page }
 zc-zerocode-context-sections = Sections
 zc-zerocode-context-detail = Detail
+
+# Config field details use schema-owned descriptions and values.
+zc-config-footer-action-field-details = field details
+zc-config-field-path = Path: { $path }
+zc-config-field-current-value = Current value:
+zc-config-field-unset = <unset>
+zc-config-field-secret-set = Set (hidden)
+zc-config-field-value-unavailable = Unavailable
+zc-config-field-environment-override = Environment override is active.
+zc-config-field-precheck-timeout-secs-label = Precheck timeout (seconds)
+zc-config-field-max-cost-per-day-cents-label = Maximum cost per day (cents)
 
 # Config setup guidance. Requirements arrive from the daemon's typed schema.
 zc-config-setup-model-providers = A model profile stores connection and model settings. Authentication may use an API key, an external login, or a local server.
