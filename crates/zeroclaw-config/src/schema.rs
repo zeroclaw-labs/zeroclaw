@@ -54368,14 +54368,53 @@ allowed_users = []
         /// list-keyed section.
         const ALIAS: &str = "gate";
 
-        /// Whether a field's own name says it may hold a credential.
+        /// Credential words that also count run together with the word
+        /// before them, as in `appsecret`, `clientsecret`, `accesstoken` or
+        /// `dbpassword`.
+        const RUN_TOGETHER_CREDENTIAL_WORDS: &[&str] = &[
+            "secret",
+            "secrets",
+            "password",
+            "passwords",
+            "passwd",
+            "passphrase",
+            "token",
+            "tokens",
+            "credential",
+            "credentials",
+            "creds",
+        ];
+
+        /// Words that make a run-together `<word>key` or `<word>keys` a
+        /// credential, as in `privatekey` or `apikey`. A bare `key` suffix
+        /// would also take `hotkey` or `turnkey`.
+        const RUN_TOGETHER_KEY_QUALIFIERS: &[&str] = &[
+            "api",
+            "app",
+            "access",
+            "auth",
+            "client",
+            "encryption",
+            "master",
+            "private",
+            "secret",
+            "session",
+            "shared",
+            "signing",
+        ];
+
+        /// Whether a field's own name says it may hold a credential. A name
+        /// heuristic: it finds a credential whose name says so, not one
+        /// with an unremarkable name.
         ///
         /// Starts from [`credential_shaped_prop_path`], applied to the one
         /// name, and adds: the bare terms key(s), token(s), secrets,
         /// password(s), passwd, passphrase, credentials, creds, private, auth,
-        /// authorization, bearer, cookie(s) and dsn; connection strings; and
-        /// the URL shapes that can carry a credential in their userinfo or
-        /// path: database, broker, queue, webhook and proxy URLs.
+        /// authorization, bearer, cookie(s) and dsn; the same names written
+        /// as one word (`appsecret`, `privatekey`, `authtoken`,
+        /// `authheader`); connection strings; and the URL shapes that can
+        /// carry a credential in their userinfo or path: database, broker,
+        /// queue, webhook and proxy URLs.
         fn credential_shaped_field_name(name: &str) -> bool {
             if credential_shaped_prop_path(name) {
                 return true;
@@ -54383,27 +54422,40 @@ allowed_users = []
             let normalized = name.to_ascii_lowercase().replace('_', "-");
             let terms: Vec<&str> = normalized.split('-').collect();
             let has_any = |candidates: &[&str]| terms.iter().any(|term| candidates.contains(term));
-            has_any(&[
-                "key",
-                "keys",
-                "apikey",
-                "token",
-                "tokens",
-                "secrets",
-                "password",
-                "passwords",
-                "passwd",
-                "passphrase",
-                "credentials",
-                "creds",
-                "private",
-                "auth",
-                "authorization",
-                "bearer",
-                "cookie",
-                "cookies",
-                "dsn",
-            ]) || normalized.contains("connection-string")
+            let has_run_together = terms.iter().any(|term| {
+                RUN_TOGETHER_CREDENTIAL_WORDS
+                    .iter()
+                    .any(|word| term.len() > word.len() && term.ends_with(word))
+                    || term
+                        .strip_suffix("keys")
+                        .or_else(|| term.strip_suffix("key"))
+                        .is_some_and(|qualifier| RUN_TOGETHER_KEY_QUALIFIERS.contains(&qualifier))
+            });
+            has_run_together
+                || has_any(&[
+                    "key",
+                    "keys",
+                    "token",
+                    "tokens",
+                    "secrets",
+                    "password",
+                    "passwords",
+                    "passwd",
+                    "passphrase",
+                    "credentials",
+                    "creds",
+                    "private",
+                    "auth",
+                    "authfile",
+                    "authheader",
+                    "authheaders",
+                    "authorization",
+                    "bearer",
+                    "cookie",
+                    "cookies",
+                    "dsn",
+                ])
+                || normalized.contains("connection-string")
                 || normalized.contains("conn-str")
                 || (has_any(&["url", "urls", "uri", "uris"])
                     && has_any(&[
@@ -54634,6 +54686,49 @@ allowed_users = []
                     .all(|(expected, actual)| *expected == "*" || expected == actual)
         }
 
+        /// The name heuristic recognises a credential name written as one
+        /// word as well as with separators: `appsecret` like `app_secret`,
+        /// `privatekey` like `private_key`.
+        #[test]
+        async fn credential_shaped_field_name_recognises_run_together_names() {
+            for name in [
+                "appsecret",
+                "privatekey",
+                "clientsecret",
+                "secretkey",
+                "signingkey",
+                "accesskey",
+                "apitoken",
+                "authtoken",
+                "accesstoken",
+                "bearertoken",
+                "bottoken",
+                "refreshtoken",
+                "verificationtoken",
+                "authheader",
+                "authfile",
+                "pairedtokens",
+                "dbpassword",
+                "keypassphrase",
+                "clientcredentials",
+            ] {
+                assert!(
+                    credential_shaped_field_name(name),
+                    "the credential name heuristic does not recognise `{name}`"
+                );
+            }
+            for name in ["hotkey", "monkey", "turnkey_mode", "keyboard_layout"] {
+                assert!(
+                    !credential_shaped_field_name(name),
+                    "the credential name heuristic takes `{name}` for a credential"
+                );
+            }
+        }
+
+        /// Every config field whose name looks like a credential is
+        /// `#[secret]` or recorded as not one. This is a name heuristic
+        /// ([`credential_shaped_field_name`]): it catches a credential whose
+        /// name says so, and cannot catch one with an unremarkable name.
         #[test]
         async fn credential_shaped_config_fields_are_secret_or_recorded_as_not_secret() {
             let field_paths = config_schema_field_paths();
@@ -54751,71 +54846,123 @@ allowed_users = []
             assert!(problems.is_empty(), "{}", problems.join("\n\n"));
         }
 
+        /// `#[secret]` fields the exported schema leaves out on purpose, as
+        /// `(type, field, reason)`. Keep it short: a secret the schema does
+        /// not show is one the dashboard and the config reference cannot
+        /// mark as a secret.
+        const SECRET_FIELDS_HIDDEN_FROM_SCHEMA: &[(&str, &str, &str)] = &[];
+
         /// The exported JSON Schema marks a field `x-secret: true` exactly when
-        /// the field is secret. The gateway serves that schema to the
+        /// the field is `#[secret]`. The gateway serves that schema to the
         /// dashboard, `zeroclaw config schema` prints it, and the generated
         /// config reference reads `x-secret` to show a field as a secret, so a
         /// `#[secret]` field without it is presented as plain configuration
-        /// there. Secret means what the credential gate reads: the property
-        /// row, or the static secret lookup for a field the property surface
-        /// does not list. Every secret property row must also be a field the
-        /// schema walk reaches, so no secret escapes the comparison.
+        /// there.
+        ///
+        /// The comparison starts from the marked fields themselves
+        /// (`secret_field_declarations`, generated from the `#[secret]`
+        /// markers of every type `Config` nests), not from the schema or a
+        /// sample config, so a secret in a section a config leaves unset is
+        /// checked, and one the schema does not show at all fails unless
+        /// [`SECRET_FIELDS_HIDDEN_FROM_SCHEMA`] gives the reason. In the other
+        /// direction, every `x-secret` property must be a declared secret.
         #[test]
         async fn secret_config_fields_are_x_secret_in_the_exported_schema() {
-            let properties = config_schema_properties();
-            let field_paths = leaf_field_paths(&properties);
-            let config = config_with_every_section_present(&field_paths);
-            let prop_fields = config.prop_fields();
-            let rows: HashMap<&str, &crate::config::PropFieldInfo> = prop_fields
+            let schema = serde_json::to_value(schemars::schema_for!(Config)).unwrap();
+            let defs = schema
+                .get("$defs")
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            // The properties each schema definition declares, by type name;
+            // the root is `Config` itself.
+            let mut definitions: BTreeMap<&str, &serde_json::Value> = defs
                 .iter()
-                .map(|field| (field.name.as_str(), field))
+                .map(|(name, definition)| (name.as_str(), definition))
                 .collect();
+            definitions.entry("Config").or_insert(&schema);
+            let properties_of = |type_name: &str| {
+                definitions
+                    .get(type_name)
+                    .and_then(|definition| definition.get("properties"))
+                    .and_then(serde_json::Value::as_object)
+            };
             let is_x_secret = |property: &serde_json::Value| {
                 property.get("x-secret") == Some(&serde_json::Value::Bool(true))
             };
 
-            let mut secret_without_x_secret = Vec::new();
-            let mut x_secret_without_secret = Vec::new();
-            for path in &field_paths {
-                let concrete = concrete_path(path);
-                let is_secret = match rows.get(concrete.as_str()) {
-                    Some(row) => row.is_secret,
-                    None => Config::prop_is_secret(&concrete),
-                };
-                let declarations = &properties[path];
-                if is_secret && !declarations.iter().all(is_x_secret) {
-                    secret_without_x_secret.push(path.clone());
-                }
-                if !is_secret && declarations.iter().any(is_x_secret) {
-                    x_secret_without_secret.push(path.clone());
-                }
-            }
-            let reached: BTreeSet<String> = field_paths.iter().map(|p| concrete_path(p)).collect();
-            let secret_rows_not_reached: Vec<&str> = prop_fields
-                .iter()
-                .filter(|field| field.is_secret && !reached.contains(&field.name))
-                .map(|field| field.name.as_str())
-                .collect();
+            let declared: BTreeSet<(&str, &str)> =
+                Config::secret_field_declarations().into_iter().collect();
+            assert!(
+                declared.contains(&("GmailPushConfig", "webhook_secret"))
+                    && declared.contains(&("VoiceCallConfig", "auth_token")),
+                "the declaration list no longer reaches the per-alias channel tables"
+            );
 
             let mut problems = Vec::new();
-            if !secret_without_x_secret.is_empty() {
+            let mut hidden = Vec::new();
+            let mut not_x_secret = Vec::new();
+            for &(type_name, field) in &declared {
+                let listed = SECRET_FIELDS_HIDDEN_FROM_SCHEMA.iter().any(
+                    |(listed_type, listed_field, _)| {
+                        *listed_type == type_name && *listed_field == field
+                    },
+                );
+                match properties_of(type_name).and_then(|properties| properties.get(field)) {
+                    None if listed => {}
+                    None => hidden.push(format!("{type_name}.{field}")),
+                    Some(_) if listed => problems.push(format!(
+                        "`{type_name}.{field}` is in SECRET_FIELDS_HIDDEN_FROM_SCHEMA \
+                         but the schema shows it; delete the entry"
+                    )),
+                    Some(property) if !is_x_secret(property) => {
+                        not_x_secret.push(format!("{type_name}.{field}"));
+                    }
+                    Some(_) => {}
+                }
+            }
+            for (type_name, field, reason) in SECRET_FIELDS_HIDDEN_FROM_SCHEMA {
+                if reason.trim().is_empty() {
+                    problems.push(format!("`{type_name}.{field}` needs a reason"));
+                }
+                if !declared.contains(&(*type_name, *field)) {
+                    problems.push(format!(
+                        "`{type_name}.{field}` is in SECRET_FIELDS_HIDDEN_FROM_SCHEMA \
+                         but is not a #[secret] field; delete the entry"
+                    ));
+                }
+            }
+            let x_secret_not_declared: Vec<String> = definitions
+                .keys()
+                .flat_map(|&type_name| {
+                    properties_of(type_name)
+                        .into_iter()
+                        .flatten()
+                        .filter(|(_, property)| is_x_secret(property))
+                        .filter(|(field, _)| !declared.contains(&(type_name, field.as_str())))
+                        .map(|(field, _)| format!("{type_name}.{field}"))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+
+            if !hidden.is_empty() {
                 problems.push(format!(
-                    "secret config fields the exported schema does not mark \
-                     `x-secret`: add #[cfg_attr(feature = \"schema-export\", \
-                     schemars(extend(\"x-secret\" = true)))] to each: \
-                     {secret_without_x_secret:#?}"
+                    "#[secret] fields the exported schema does not show: show each \
+                     in the schema, or add it to SECRET_FIELDS_HIDDEN_FROM_SCHEMA \
+                     with the reason: {hidden:#?}"
                 ));
             }
-            if !x_secret_without_secret.is_empty() {
+            if !not_x_secret.is_empty() {
                 problems.push(format!(
-                    "config fields marked `x-secret` in the exported schema that \
-                     are not secret: {x_secret_without_secret:#?}"
+                    "#[secret] fields the exported schema does not mark `x-secret`: \
+                     add #[cfg_attr(feature = \"schema-export\", \
+                     schemars(extend(\"x-secret\" = true)))] to each: {not_x_secret:#?}"
                 ));
             }
-            if !secret_rows_not_reached.is_empty() {
+            if !x_secret_not_declared.is_empty() {
                 problems.push(format!(
-                    "secret property rows with no field in the exported schema: \
-                     {secret_rows_not_reached:#?}"
+                    "fields marked `x-secret` in the exported schema that are not \
+                     #[secret]: {x_secret_not_declared:#?}"
                 ));
             }
             assert!(problems.is_empty(), "{}", problems.join("\n\n"));

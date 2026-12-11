@@ -258,7 +258,13 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
     let mut nested_section_group_arms: Vec<proc_macro2::TokenStream> = Vec::new();
 
     let mut secret_terminal_pushes: Vec<proc_macro2::TokenStream> = Vec::new();
-    let mut secret_terminal_recurse: Vec<proc_macro2::TokenStream> = Vec::new();
+    // The `#[nested]` child types whose secret fields belong to this type's
+    // secret walk, each with whether it is `#[serde(flatten)]`.
+    // `secret_field_terminals` and `secret_field_declarations` both recurse
+    // through this one list.
+    let mut secret_child_types: Vec<(proc_macro2::TokenStream, bool)> = Vec::new();
+    let mut secret_declaration_pushes: Vec<proc_macro2::TokenStream> = Vec::new();
+    let struct_name_lit = struct_name.to_string();
 
     for field in fields {
         let field_ident = field.ident.as_ref().expect("Named field must have ident");
@@ -332,6 +338,9 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
             let terminal_name = field_ident.to_string();
             secret_terminal_pushes.push(quote! {
                 out.push(#terminal_name);
+            });
+            secret_declaration_pushes.push(quote! {
+                out.push((owner, #terminal_name));
             });
             encrypt_ops.push(quote! {
                 crate::traits::SecretField::encrypt_in_place(
@@ -641,9 +650,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                             }
                         }
                     });
-                    secret_terminal_recurse.push(quote! {
-                        out.extend(<#inner_ty>::secret_field_terminals());
-                    });
+                    secret_child_types.push((quote! { #inner_ty }, false));
                     nested_set.push(quote! {
                         for inner_map in self.#field_ident.values_mut() {
                             for inner in inner_map.values_mut() {
@@ -977,9 +984,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                             fields.extend(inner.secret_fields());
                         }
                     });
-                    secret_terminal_recurse.push(quote! {
-                        out.extend(<#value_ty>::secret_field_terminals());
-                    });
+                    secret_child_types.push((quote! { #value_ty }, false));
                     nested_set.push(quote! {
                         for inner in self.#field_ident.values_mut() {
                             if let Ok(()) = inner.set_secret(name, value.clone()) {
@@ -1319,9 +1324,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                         }
                     });
 
-                    secret_terminal_recurse.push(quote! {
-                        out.extend(<#inner_ty_tokens>::secret_field_terminals());
-                    });
+                    secret_child_types.push((quote! { #inner_ty_tokens }, false));
 
                     // Recurse: pull the inner type's map_key_sections + create_map_key.
                     map_key_recurse.push(quote! {
@@ -1342,9 +1345,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                         fields.extend(inner.secret_fields());
                     }
                 });
-                secret_terminal_recurse.push(quote! {
-                    out.extend(<#vec_inner_ty>::secret_field_terminals());
-                });
+                secret_child_types.push((quote! { #vec_inner_ty }, false));
                 nested_set.push(quote! {
                     for inner in self.#field_ident.iter_mut() {
                         if let Ok(()) = inner.set_secret(name, value.clone()) {
@@ -1744,9 +1745,7 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                     fields.extend(self.#field_ident.secret_fields());
                 });
                 let plain_field_ty = &field.ty;
-                secret_terminal_recurse.push(quote! {
-                    out.extend(<#plain_field_ty>::secret_field_terminals());
-                });
+                secret_child_types.push((quote! { #plain_field_ty }, is_serde_flatten));
                 nested_set.push(quote! {
                     if let Ok(()) = self.#field_ident.set_secret(name, value.clone()) {
                         return Ok(());
@@ -2184,6 +2183,26 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                 && !has_serde_default(f)
         });
 
+    let secret_child_tys: Vec<&proc_macro2::TokenStream> =
+        secret_child_types.iter().map(|(ty, _)| ty).collect();
+    let secret_flattened_tys: Vec<&proc_macro2::TokenStream> = secret_child_types
+        .iter()
+        .filter(|(_, flattened)| *flattened)
+        .map(|(ty, _)| ty)
+        .collect();
+    let secret_nested_tys: Vec<&proc_macro2::TokenStream> = secret_child_types
+        .iter()
+        .filter(|(_, flattened)| !*flattened)
+        .map(|(ty, _)| ty)
+        .collect();
+    // `owner` is read only when this type has a secret field of its own or
+    // flattens a child into itself.
+    let owner_ident = if secret_declaration_pushes.is_empty() && secret_flattened_tys.is_empty() {
+        quote! { _owner }
+    } else {
+        quote! { owner }
+    };
+
     let expanded = quote! {
         impl #struct_name {
             /// Returns the `#[prefix]` value for this Configurable struct.
@@ -2215,7 +2234,32 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
             pub fn secret_field_terminals() -> Vec<&'static str> {
                 let mut out: Vec<&'static str> = Vec::new();
                 #(#secret_terminal_pushes)*
-                #(#secret_terminal_recurse)*
+                #(out.extend(<#secret_child_tys>::secret_field_terminals());)*
+                out
+            }
+
+            /// Every `#[secret]` field of this type and of the `#[nested]`
+            /// types below it, as `(type name, field name)`. Read from the
+            /// declarations, not from a value: it includes fields of
+            /// sections a config leaves unset and fields the exported
+            /// schema does not show. A field of a `#[serde(flatten)]` child
+            /// is given under the type it is flattened into, where the
+            /// exported schema shows it.
+            pub fn secret_field_declarations() -> Vec<(&'static str, &'static str)> {
+                Self::secret_field_declarations_owned_by(#struct_name_lit)
+            }
+
+            /// [`Self::secret_field_declarations`], with this type's own
+            /// secret fields, and those of the types it flattens into
+            /// itself, given under `owner`.
+            #[doc(hidden)]
+            pub fn secret_field_declarations_owned_by(
+                #owner_ident: &'static str,
+            ) -> Vec<(&'static str, &'static str)> {
+                let mut out: Vec<(&'static str, &'static str)> = Vec::new();
+                #(#secret_declaration_pushes)*
+                #(out.extend(<#secret_flattened_tys>::secret_field_declarations_owned_by(owner));)*
+                #(out.extend(<#secret_nested_tys>::secret_field_declarations());)*
                 out
             }
 
