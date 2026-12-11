@@ -12777,6 +12777,33 @@ pub fn build_runtime_proxy_client_with_timeouts(
     client
 }
 
+/// Cached client for requests that carry a bearer token: it never follows a
+/// redirect, and an invalid proxy config is an error instead of a fallback to
+/// an unproxied client.
+pub fn try_build_runtime_proxy_client_without_redirects(
+    service_key: &str,
+    timeout_secs: u64,
+    connect_timeout_secs: u64,
+) -> Result<reqwest::Client> {
+    let cache_key = format!(
+        "{}|redirect=none",
+        runtime_proxy_cache_key(service_key, Some(timeout_secs), Some(connect_timeout_secs))
+    );
+    if let Some(client) = runtime_proxy_cached_client(&cache_key) {
+        return Ok(client);
+    }
+
+    // Read before the config so a client built from a newer config is not cached as older.
+    let generation = runtime_proxy_config_generation();
+    let builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .connect_timeout(std::time::Duration::from_secs(connect_timeout_secs))
+        .redirect(reqwest::redirect::Policy::none());
+    let client = try_apply_runtime_proxy_to_builder(builder, service_key)?.build()?;
+    set_runtime_proxy_cached_client(cache_key, generation, client.clone());
+    Ok(client)
+}
+
 pub fn build_runtime_proxy_client_with_read_timeout(
     service_key: &str,
     read_timeout_secs: u64,

@@ -6,7 +6,6 @@ use crate::traits::{
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
 use zeroclaw_api::tool::ToolSpec;
 use zeroclaw_api::turn_stop::{self, TurnStop, TurnStopCode};
 use zeroclaw_config::schema::AzureOpenAiAuthMethod;
@@ -424,11 +423,12 @@ impl AzureOpenAiModelProvider {
 
     async fn send_native_chat_request(
         &self,
-        headers: HeaderMap,
+        mut headers: HeaderMap,
         request: &mut NativeChatRequest,
     ) -> anyhow::Result<reqwest::Response> {
         let tools_count = request.tools.as_ref().map_or(0, Vec::len);
         let client = self.http_client()?;
+        let mut auth_retried = false;
         loop {
             let response = client
                 .post(self.chat_completions_url())
@@ -441,6 +441,13 @@ impl AzureOpenAiModelProvider {
             }
 
             let status = response.status();
+            if !auth_retried
+                && let Some(fresh) = self.refresh_rejected_auth(status, &headers).await?
+            {
+                auth_retried = true;
+                headers = fresh;
+                continue;
+            }
             let http_error = response.error_for_status_ref().err();
             let body = response.text().await.unwrap_or_else(|_| {
                 "<failed to read Azure OpenAI error response body>".to_string()
@@ -656,14 +663,26 @@ impl AzureOpenAiModelProvider {
                 zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(service, 120, 10),
             );
         }
-        let builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none());
-        Ok(
-            zeroclaw_config::schema::try_apply_runtime_proxy_to_builder(builder, service)?
-                .build()?,
-        )
+        zeroclaw_config::schema::try_build_runtime_proxy_client_without_redirects(service, 120, 10)
+    }
+
+    /// Azure can revoke a token before it expires. On a 401, drop the rejected
+    /// token and return fresh headers for one retry. `None` means do not retry.
+    async fn refresh_rejected_auth(
+        &self,
+        status: reqwest::StatusCode,
+        headers: &HeaderMap,
+    ) -> anyhow::Result<Option<HeaderMap>> {
+        let Auth::Identity(cache) = &self.auth else {
+            return Ok(None);
+        };
+        if status != reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(None);
+        }
+        if let Some(rejected) = headers.get(AUTHORIZATION) {
+            cache.invalidate(rejected);
+        }
+        Ok(Some(self.auth_headers().await?))
     }
 }
 
@@ -734,13 +753,21 @@ impl ModelProvider for AzureOpenAiModelProvider {
             completion_limit: self.completion_limit(),
         };
 
-        let response = self
-            .http_client()?
-            .post(self.chat_completions_url())
-            .headers(headers)
-            .json(&request)
-            .send()
-            .await?;
+        let client = self.http_client()?;
+        let send = |headers: HeaderMap| {
+            client
+                .post(self.chat_completions_url())
+                .headers(headers)
+                .json(&request)
+                .send()
+        };
+        let mut response = send(headers.clone()).await?;
+        if let Some(fresh) = self
+            .refresh_rejected_auth(response.status(), &headers)
+            .await?
+        {
+            response = send(fresh).await?;
+        }
 
         if !response.status().is_success() {
             return Err(match &self.auth {
@@ -1562,6 +1589,106 @@ mod tests {
                 assert!(!format!("{error:#}").contains("synthetic-private-error"));
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_rejected_identity_token_is_refreshed_and_retried_once() -> anyhow::Result<()> {
+        use axum::{
+            Json, Router,
+            extract::State,
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::post,
+        };
+        use serde_json::{Value, json};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CountingSource(AtomicUsize);
+
+        #[async_trait]
+        impl identity::TokenSource for CountingSource {
+            async fn fetch(&self) -> anyhow::Result<identity::AccessToken> {
+                let number = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+                identity::AccessToken::new(
+                    &format!("synthetic-token-{number}"),
+                    chrono::Utc::now().timestamp() + 3600,
+                )
+            }
+        }
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        let requests = Arc::new(AtomicUsize::new(0));
+        // Odd-numbered tokens are revoked; "always" rejects every token.
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(
+                    |State(requests): State<Arc<AtomicUsize>>,
+                     headers: HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        requests.fetch_add(1, Ordering::Relaxed);
+                        let bearer = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        let revoked = bearer
+                            .trim_start_matches("Bearer synthetic-token-")
+                            .parse::<u32>()
+                            .is_ok_and(|n| n % 2 == 1);
+                        if revoked || body["messages"][0]["content"] == "always" {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        Json(json!({"choices": [{"message": {"content": bearer}}]})).into_response()
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&requests));
+        let server = zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await });
+        let _server = scopeguard::guard(server, |server| server.abort());
+
+        let mut provider = AzureOpenAiModelProvider::builder("test")
+            .resource_name("resource")
+            .deployment_name("deployment")
+            .build();
+        provider.auth = Auth::Identity(identity::TokenCache::new(Box::new(CountingSource(
+            AtomicUsize::new(0),
+        ))));
+        provider.base_url.clone_from(&base_url);
+
+        let plain = provider
+            .chat_with_system(None, "hello", "gpt-4o", None)
+            .await?;
+        assert_eq!(plain, "Bearer synthetic-token-2");
+        assert_eq!(requests.swap(0, Ordering::Relaxed), 2);
+
+        // The next token (3) is revoked too; the tool path retries with token 4.
+        if let Auth::Identity(cache) = &provider.auth {
+            cache.invalidate(&HeaderValue::from_static("Bearer synthetic-token-2"));
+        }
+        let tool = provider
+            .chat_with_tools(&[ChatMessage::user("hello")], &[], "gpt-4o", None)
+            .await?;
+        assert_eq!(tool.text.as_deref(), Some("Bearer synthetic-token-4"));
+        assert_eq!(requests.swap(0, Ordering::Relaxed), 2);
+
+        let error = provider
+            .chat_with_system(None, "always", "gpt-4o", None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 2, "one retry, no loop");
         Ok(())
     }
 

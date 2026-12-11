@@ -252,7 +252,12 @@ async fn concurrent_requests_share_an_alias_refresh() -> Result<()> {
     let cache = TokenCache::new(Box::new(CountingSource(Arc::clone(&calls))));
     assert_eq!(cache.header().await?, "Bearer synthetic-token-1");
     assert_eq!(cache.header().await?, "Bearer synthetic-token-1");
-    cache.cached.lock().await.as_mut().unwrap().refresh_at = Utc::now().timestamp() - 1;
+    {
+        let mut cached = cache.cached();
+        let token = cached.as_mut().unwrap();
+        token.expires_at = Utc::now().timestamp() - 1;
+        token.refresh_at = token.expires_at;
+    }
 
     let (first, second, third) = tokio::try_join!(cache.header(), cache.header(), cache.header())?;
     for header in [first, second, third] {
@@ -262,6 +267,78 @@ async fn concurrent_requests_share_an_alias_refresh() -> Result<()> {
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     let second_alias = TokenCache::new(Box::new(CountingSource(Arc::clone(&calls))));
     assert_eq!(second_alias.header().await?, "Bearer synthetic-token-3");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_slow_refresh_does_not_block_callers_with_an_unexpired_token() -> Result<()> {
+    struct GatedSource {
+        calls: AtomicUsize,
+        gate: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl TokenSource for Arc<GatedSource> {
+        async fn fetch(&self) -> Result<AccessToken> {
+            let number = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if number > 1 {
+                self.gate.notified().await;
+            }
+            AccessToken::new(
+                &format!("synthetic-token-{number}"),
+                Utc::now().timestamp() + 3600,
+            )
+        }
+    }
+
+    let source = Arc::new(GatedSource {
+        calls: AtomicUsize::new(0),
+        gate: tokio::sync::Notify::new(),
+    });
+    let cache = Arc::new(TokenCache::new(Box::new(Arc::clone(&source))));
+    assert_eq!(cache.header().await?, "Bearer synthetic-token-1");
+    cache.cached().as_mut().unwrap().refresh_at = Utc::now().timestamp() - 1;
+
+    let refreshing = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move { cache.header().await }
+    });
+    while source.calls.load(Ordering::Relaxed) < 2 {
+        tokio::task::yield_now().await;
+    }
+    let waiting = tokio::time::timeout(Duration::from_secs(1), cache.header()).await??;
+    assert_eq!(waiting, "Bearer synthetic-token-1");
+
+    source.gate.notify_one();
+    assert_eq!(refreshing.await??, "Bearer synthetic-token-2");
+    assert_eq!(cache.header().await?, "Bearer synthetic-token-2");
+    assert_eq!(source.calls.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalidate_drops_only_the_rejected_token() -> Result<()> {
+    struct CountingSource(AtomicUsize);
+
+    #[async_trait]
+    impl TokenSource for CountingSource {
+        async fn fetch(&self) -> Result<AccessToken> {
+            let number = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+            AccessToken::new(
+                &format!("synthetic-token-{number}"),
+                Utc::now().timestamp() + 3600,
+            )
+        }
+    }
+
+    let cache = TokenCache::new(Box::new(CountingSource(AtomicUsize::new(0))));
+    let first = cache.header().await?;
+    cache.invalidate(&first);
+    let second = cache.header().await?;
+    assert_eq!(second, "Bearer synthetic-token-2");
+
+    cache.invalidate(&first);
+    assert_eq!(cache.header().await?, second);
     Ok(())
 }
 
@@ -283,11 +360,11 @@ async fn token_cache_backs_off_after_transient_refresh_failure_until_expiry() ->
 
     let cache = TokenCache::new(Box::new(FailingRefresh(AtomicUsize::new(0))));
     assert_eq!(cache.header().await?, "Bearer synthetic-token");
-    cache.cached.lock().await.as_mut().unwrap().refresh_at = Utc::now().timestamp() - 1;
+    cache.cached().as_mut().unwrap().refresh_at = Utc::now().timestamp() - 1;
     assert_eq!(cache.header().await?, "Bearer synthetic-token");
     assert_eq!(cache.header().await?, "Bearer synthetic-token");
 
-    cache.cached.lock().await.as_mut().unwrap().refresh_at = Utc::now().timestamp() - 1;
+    cache.cached().as_mut().unwrap().refresh_at = Utc::now().timestamp() - 1;
     let error = cache.header().await.unwrap_err();
     assert_eq!(
         error
@@ -298,7 +375,7 @@ async fn token_cache_backs_off_after_transient_refresh_failure_until_expiry() ->
     );
 
     {
-        let mut cached = cache.cached.lock().await;
+        let mut cached = cache.cached();
         let token = cached.as_mut().unwrap();
         token.expires_at = Utc::now().timestamp();
         token.refresh_at = token.expires_at + 60;

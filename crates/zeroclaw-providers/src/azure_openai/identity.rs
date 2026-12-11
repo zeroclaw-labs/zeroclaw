@@ -1,6 +1,7 @@
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::Path,
+    sync::{Mutex as StdMutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -60,29 +61,59 @@ pub(super) trait TokenSource: Send + Sync {
 
 pub(super) struct TokenCache {
     source: Box<dyn TokenSource>,
-    cached: Mutex<Option<AccessToken>>,
+    cached: StdMutex<Option<AccessToken>>,
+    // One fetch at a time. Callers whose cached token has not expired never wait on it.
+    refresh: Mutex<()>,
 }
 
 impl TokenCache {
     pub(super) fn new(source: Box<dyn TokenSource>) -> Self {
         Self {
             source,
-            cached: Mutex::new(None),
+            cached: StdMutex::new(None),
+            refresh: Mutex::new(()),
         }
     }
 
-    pub(super) async fn header(&self) -> Result<HeaderValue> {
-        let mut cached = self.cached.lock().await;
+    fn cached(&self) -> MutexGuard<'_, Option<AccessToken>> {
+        self.cached.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cached_header(&self, usable: impl Fn(&AccessToken, i64) -> bool) -> Option<HeaderValue> {
         let now = Utc::now().timestamp();
-        if let Some(token) = cached.as_ref()
-            && now < token.refresh_at.min(token.expires_at)
-        {
-            return Ok(token.header.clone());
+        self.cached()
+            .as_ref()
+            .filter(|token| usable(token, now))
+            .map(|token| token.header.clone())
+    }
+
+    pub(super) async fn header(&self) -> Result<HeaderValue> {
+        let fresh = |token: &AccessToken, now: i64| now < token.refresh_at.min(token.expires_at);
+        if let Some(header) = self.cached_header(fresh) {
+            return Ok(header);
         }
-        let token = match self.source.fetch().await {
-            Ok(token) => token,
+        let _refresh = match self.refresh.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Some(header) = self.cached_header(|token, now| now < token.expires_at) {
+                    return Ok(header);
+                }
+                self.refresh.lock().await
+            }
+        };
+        // The refresh that held the lock may have stored a token already.
+        if let Some(header) = self.cached_header(fresh) {
+            return Ok(header);
+        }
+        match self.source.fetch().await {
+            Ok(token) => {
+                let header = token.header.clone();
+                *self.cached() = Some(token);
+                Ok(header)
+            }
             Err(error) => {
                 let now = Utc::now().timestamp();
+                let mut cached = self.cached();
                 if let Some(token) = cached.as_mut()
                     && now < token.expires_at
                     && transient_token_error(&error)
@@ -96,12 +127,21 @@ impl TokenCache {
                     );
                     return Ok(token.header.clone());
                 }
-                return Err(error);
+                Err(error)
             }
-        };
-        let header = token.header.clone();
-        *cached = Some(token);
-        Ok(header)
+        }
+    }
+
+    /// Drops the cached token if it is still the one Azure rejected, so a token
+    /// revoked before its expiry is not reused. A newer token is kept.
+    pub(super) fn invalidate(&self, rejected: &HeaderValue) {
+        let mut cached = self.cached();
+        if cached
+            .as_ref()
+            .is_some_and(|token| token.header == *rejected)
+        {
+            *cached = None;
+        }
     }
 }
 
