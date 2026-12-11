@@ -930,6 +930,63 @@ fn extract_responses_api_tool_calls(body: &ResponsesApiBody) -> Vec<ProviderTool
         .collect()
 }
 
+#[derive(Default)]
+struct ResponsesRequestIds {
+    client: Option<uuid::Uuid>,
+    provider: Option<String>,
+}
+
+impl ResponsesRequestIds {
+    fn attach_client_id(&mut self, request: &mut reqwest::Request) {
+        let url = request.url();
+        if url.scheme() == "https"
+            && url.port_or_known_default() == Some(443)
+            && matches!(
+                (url.host_str(), url.path()),
+                (Some("api.openai.com"), "/v1/responses")
+                    | (Some("chatgpt.com"), "/backend-api/codex/responses")
+            )
+            && !request.headers().contains_key("x-client-request-id")
+        {
+            let id = uuid::Uuid::new_v4();
+            if let Ok(value) = HeaderValue::from_str(&id.to_string()) {
+                request.headers_mut().insert("x-client-request-id", value);
+                self.client = Some(id);
+            }
+        }
+    }
+
+    fn observe_response(&mut self, headers: &HeaderMap) {
+        self.provider = headers
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .filter(|id| {
+                id.len() <= 128
+                    && (uuid::Uuid::parse_str(id).is_ok()
+                        || id.strip_prefix("req_").is_some_and(|suffix| {
+                            !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+                        }))
+            })
+            .map(str::to_owned);
+    }
+
+    fn log_failure(&self, phase: &'static str, status: Option<u16>) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_category(::zeroclaw_log::EventCategory::Provider)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({
+                    "phase": phase,
+                    "http_status": status,
+                    "client_request_id": self.client.map(|id| id.to_string()),
+                    "provider_request_id": self.provider,
+                })),
+            "OpenAI Responses stream failed"
+        );
+    }
+}
+
 /// Drive a Responses API SSE connection to completion, emitting events on `tx`.
 /// `request_builder` must already have URL, auth headers, `Accept: text/event-stream`,
 /// and the JSON body attached. `idle_timeout` is the streaming client's
@@ -942,9 +999,19 @@ pub(crate) async fn run_responses_sse(
     count_tokens: bool,
     idle_timeout: super::StreamIdleBound,
 ) {
-    let http_response = match request_builder.send().await {
+    let mut ids = ResponsesRequestIds::default();
+    let (client, request) = request_builder.build_split();
+    let result = match request {
+        Ok(mut request) => {
+            ids.attach_client_id(&mut request);
+            client.execute(request).await
+        }
+        Err(error) => Err(error),
+    };
+    let http_response = match result {
         Ok(r) => r,
         Err(err) => {
+            ids.log_failure("send", None);
             let _ = tx
                 .send(Err(if err.is_connect() {
                     StreamError::ConnectFailed(super::stream_idle_error_message(&err, idle_timeout))
@@ -956,8 +1023,10 @@ pub(crate) async fn run_responses_sse(
         }
     };
 
+    ids.observe_response(http_response.headers());
     if !http_response.status().is_success() {
         let status = http_response.status();
+        ids.log_failure("status", Some(status.as_u16()));
         let body = http_response.text().await.unwrap_or_default();
         let sanitized = super::sanitize_api_error(&body);
         let _ = tx
@@ -979,6 +1048,7 @@ pub(crate) async fn run_responses_sse(
                 if let Err(err) =
                     append_utf8_stream_chunk(&mut chunk_buf, &mut pending_utf8, &bytes)
                 {
+                    ids.log_failure("decode", None);
                     let _ = tx
                         .send(Err(StreamError::ModelProvider(err.to_string())))
                         .await;
@@ -986,6 +1056,7 @@ pub(crate) async fn run_responses_sse(
                 }
             }
             Some(Err(err)) => {
+                ids.log_failure("read", None);
                 let _ = tx
                     .send(Err(StreamError::ModelProvider(
                         super::stream_idle_error_message(&err, idle_timeout),
@@ -1030,6 +1101,7 @@ pub(crate) async fn run_responses_sse(
                 }
                 Err(err) => {
                     if err.downcast_ref::<ResponsesStreamApiError>().is_some() {
+                        ids.log_failure("stream_error", None);
                         let _ = tx
                             .send(Err(StreamError::ModelProvider(err.to_string())))
                             .await;
@@ -1066,6 +1138,9 @@ pub(crate) async fn run_responses_sse(
         let _ = tx.send(Ok(StreamEvent::TextDelta(chunk))).await;
     }
 
+    if !state.saw_completion {
+        ids.log_failure("incomplete", None);
+    }
     crate::stream_guard::finish_sse_stream(
         tx,
         state.saw_completion,
@@ -1343,18 +1418,22 @@ impl OpenAiResponsesModelProvider {
         format!("{base}/models")
     }
 
-    fn streaming_client(&self) -> Client {
+    fn streaming_client(&self) -> (Client, Option<HeaderValue>) {
         let default_headers = self.build_default_headers();
+        let client_request_id = default_headers.get("x-client-request-id").cloned();
         let read_timeout_secs = super::stream_idle_timeout(self.timeout_secs)
             .duration()
             .as_secs();
         if default_headers.is_empty()
             && !crate::opencode_session::is_opencode_target(&self.responses_url)
         {
-            return zeroclaw_config::schema::build_runtime_proxy_client_with_read_timeout(
-                "model_provider.openai",
-                read_timeout_secs,
-                10,
+            return (
+                zeroclaw_config::schema::build_runtime_proxy_client_with_read_timeout(
+                    "model_provider.openai",
+                    read_timeout_secs,
+                    10,
+                ),
+                None,
             );
         }
         let mut builder = Client::builder()
@@ -1368,7 +1447,10 @@ impl OpenAiResponsesModelProvider {
             builder,
             "model_provider.openai",
         );
-        builder.build().unwrap_or_else(|_| Client::new())
+        match builder.build() {
+            Ok(client) => (client, client_request_id),
+            Err(_) => (Client::new(), None),
+        }
     }
 }
 
@@ -1597,7 +1679,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         let count_tokens = options.count_tokens;
         let reasoning_effort = self.reasoning_effort.clone();
         let max_tokens = self.max_tokens;
-        let client = self.streaming_client();
+        let (client, configured_request_id) = self.streaming_client();
         let idle_timeout = super::stream_idle_timeout(self.timeout_secs);
         let alias = ::zeroclaw_log::debug_enabled().then(|| self.alias.clone());
 
@@ -1647,6 +1729,11 @@ impl ModelProvider for OpenAiResponsesModelProvider {
                 .post(&responses_url)
                 .header("Authorization", format!("Bearer {credential}"))
                 .header("Accept", "text/event-stream");
+            // reqwest merges client defaults only after the request is built.
+            // Make a configured ID visible to the ID generator before send.
+            if let Some(id) = configured_request_id {
+                request_builder = request_builder.header("x-client-request-id", id);
+            }
             if let Some(session) = opencode_session.as_deref() {
                 request_builder = request_builder.header(OPENCODE_SESSION_HEADER, session);
             }
@@ -2429,6 +2516,58 @@ mod tool_round_policy_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn responses_request_ids_are_scoped_and_validated() {
+        use super::{HeaderMap, HeaderValue, ResponsesRequestIds};
+        use reqwest::{Method, Request};
+
+        let mut ids = ResponsesRequestIds::default();
+        let mut request = Request::new(
+            Method::POST,
+            "https://chatgpt.com/backend-api/codex/responses"
+                .parse()
+                .unwrap(),
+        );
+        ids.attach_client_id(&mut request);
+        let first = ids.client.expect("first-party correlation ID");
+        assert_eq!(request.headers()["x-client-request-id"], first.to_string());
+        ids.attach_client_id(&mut request);
+        assert_eq!(request.headers()["x-client-request-id"], first.to_string());
+
+        let mut custom = Request::new(
+            Method::POST,
+            "https://example.test/responses".parse().unwrap(),
+        );
+        let mut custom_ids = ResponsesRequestIds::default();
+        custom_ids.attach_client_id(&mut custom);
+        assert!(custom_ids.client.is_none());
+        assert!(!custom.headers().contains_key("x-client-request-id"));
+
+        let provider = super::OpenAiResponsesModelProvider::builder("fixture")
+            .extra_headers([("X-Client-Request-Id".into(), "fixture-request".into())].into())
+            .build();
+        let (client, configured_id) = provider.streaming_client();
+        let mut pinned = client
+            .post(super::RESPONSES_URL)
+            .header("x-client-request-id", configured_id.unwrap())
+            .build()
+            .unwrap();
+        let mut pinned_ids = ResponsesRequestIds::default();
+        pinned_ids.attach_client_id(&mut pinned);
+        assert!(pinned_ids.client.is_none());
+        assert_eq!(pinned.headers()["x-client-request-id"], "fixture-request");
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", HeaderValue::from_static("req_synthetic503"));
+        ids.observe_response(&headers);
+        assert_eq!(ids.provider.as_deref(), Some("req_synthetic503"));
+        for invalid in ["Bearer not-a-request-id", "req_", "req_value with spaces"] {
+            headers.insert("x-request-id", HeaderValue::from_static(invalid));
+            ids.observe_response(&headers);
+            assert!(ids.provider.is_none());
+        }
+    }
+
     use super::*;
 
     #[tokio::test]
@@ -3080,7 +3219,7 @@ mod tests {
             .credential(Some("test-key"))
             .build();
         let client = provider.http_client();
-        let streaming_client = provider.streaming_client();
+        let (streaming_client, _) = provider.streaming_client();
         set_runtime_proxy_config(ProxyConfig::default());
 
         let response = client
@@ -3235,11 +3374,11 @@ mod tests {
 
         let opencode = provider("https://opencode.ai/zen/v1");
         assert!(has_policy(opencode.http_client()));
-        assert!(has_policy(opencode.streaming_client()));
+        assert!(has_policy(opencode.streaming_client().0));
 
         let other = provider("https://api.openai.com/v1");
         assert!(!has_policy(other.http_client()));
-        assert!(!has_policy(other.streaming_client()));
+        assert!(!has_policy(other.streaming_client().0));
     }
 
     #[test]
@@ -4643,6 +4782,7 @@ mod tests {
             for _ in 0..3 {
                 let body = provider
                     .streaming_client()
+                    .0
                     .get(&url)
                     .send()
                     .await
