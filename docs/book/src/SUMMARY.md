@@ -26,6 +26,7 @@
   - [Linux](./setup/linux.md)
   - [macOS](./setup/macos.md)
   - [Windows](./setup/windows.md)
+  - [Windows Service (SCM)](./setup/windows-service.md)
   - [FreeBSD](./setup/freebsd.md)
   - [NixOS](./setup/nixos.md)
   - [Docker & containers](./setup/container.md)
