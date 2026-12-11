@@ -498,6 +498,36 @@ pub(crate) fn settle_provider_attempts(
     }
 }
 
+/// Settles the attempts a provider call had already finished when the call is
+/// dropped before its owner settles them: a caller's timeout or an aborted task
+/// drops the call first, and the scope's report must be taken even then. The
+/// owner disarms it once it takes the report itself. Settling reads the cost
+/// task-local, which tokio keeps set while it drops a future scoped under it,
+/// so a timeout outside that scope still bills. Only the ledger and the turn's
+/// totals see these attempts: the owner's caller is gone, so no per-attempt
+/// usage summary or usage event reports them.
+pub(crate) struct SettleIfDropped<'a>(Option<&'a zeroclaw_providers::dispatch::AccountedChatScope>);
+
+impl<'a> SettleIfDropped<'a> {
+    pub(crate) fn new(scope: &'a zeroclaw_providers::dispatch::AccountedChatScope) -> Self {
+        Self(Some(scope))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SettleIfDropped<'_> {
+    fn drop(&mut self) {
+        if let Some(scope) = self.0.take() {
+            // An attempt still in flight closes as unknown and is billed only for
+            // usage already observed.
+            settle_provider_attempts(scope.take().attempts(), None);
+        }
+    }
+}
+
 fn record_tool_loop_cost_usage_inner(
     model_provider_name: &str,
     model: &str,
