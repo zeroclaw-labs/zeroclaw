@@ -19,6 +19,8 @@ Durable metadata is not the same as durable execution. A result file or task row
 
 Cron combines declarative membership with a SQLite execution store. Runtime-created jobs and reconciled config jobs both carry an owning `agent_alias`; execution resolves that agent's security policy instead of running under an ambient daemon identity.
 
+A job written by a bounded delegation also carries what its caller was allowed. Its stored `allowed_tools` is capped by the caller's tool ceiling, and `cron_update` and a `schedule` resume re-check that ceiling and the caller's command policy on the row as it will be committed, inside the same transaction as the write. A deferred agent job whose tool list keeps `shell` is refused, because it has no command to judge when it is written.
+
 The scheduler polls for due, enabled, unclaimed rows. Claiming a row prevents duplicate selection while it is in flight. Completion records bounded output, then reschedules a recurring job, deletes a successful auto-delete one-shot, or disables another one-shot. If the process exits before releasing a claim, the next scheduler startup clears the stale lock.
 
 Startup behavior is explicit. With catch-up enabled, overdue jobs are considered for execution. Otherwise an overdue one-shot is disabled with a skipped result, while a recurring job advances to its next future occurrence without recording a run result. The scheduler checks its cancellation token between polling iterations, so shutdown waits for the current due-job batch to finish before the loop exits. Cancelling the scheduler is not a promise that an already-dispatched external side effect can be rolled back.
@@ -26,6 +28,8 @@ Startup behavior is explicit. With catch-up enabled, overdue jobs are considered
 ## SOP runs
 
 SOP definitions live under the configured `sops` directory. `SopEngine` owns run progression, approval waits, checkpoints, terminal transitions, and the in-process status surface. `SopRunStore` is the concurrency source of truth when it admits and claims a run.
+
+A run that a bounded caller's `sop_execute` or `sop_advance` would leave waiting for approval, at a checkpoint or on a dependency, is cancelled instead, and so is a run the live driver reaches at such a park after a queued step. The approval that would later resume it does not carry the caller's tool ceiling. A cancellation that cannot be persisted is reported as unresolved, not as closed.
 
 Run persistence is opt-in. With the default `sop.persist_runs = false`, the engine uses an in-memory store. When persistence is enabled, the default SQLite backend writes `runs.db` under `<data_dir>/sop` unless `run_state_dir` overrides it. Successful store initialization lets active snapshots, terminal records, events, revisions, and concurrency claims support restart restoration. If store initialization fails, the daemon logs a warning and falls back to the in-memory store.
 
@@ -36,6 +40,8 @@ Approval and checkpoint states are durable control states only when the run stor
 ## Delegation and subagents
 
 Subagents inherit their parent's effective security boundary. Policy and memory overrides may narrow the parent envelope but cannot widen it, and child action accounting uses the parent's tracker so spawning children cannot bypass the parent's action budget.
+
+Under a bounded delegation the caller's tool ceiling reaches the child (`spawn_subagent`) or the relayed peer turn (`send_message_to_peer`) as its `allowed_tools`. A ceiling the registry never sealed makes both refuse, and `spawn_subagent` refuses before it creates its task row.
 
 The `spawn_subagent` path is synchronous: the parent waits for the child run to finish, and this path has no local timeout or background cancellation handle.
 
