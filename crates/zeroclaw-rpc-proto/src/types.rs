@@ -489,6 +489,10 @@ rpc_type! {
         pub tool_input: Option<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub tool_output: Option<String>,
+        /// RFC 3339 store time, absent when the backend cannot supply it.
+        /// ACP prompts use the turn start; subsequent rows use finalization.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub created_at: Option<String>,
     }
 }
 
