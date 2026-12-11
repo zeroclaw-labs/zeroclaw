@@ -4518,9 +4518,37 @@ mod tests {
         )
     }
 
-    /// The shell tool's sandbox is the one `agent_shell_sandbox` decides, in
-    /// every configuration the decision reads: the profile's sandbox switch,
-    /// backend and image, the runtime kind, and the policy's extra roots.
+    /// The shell tool's sandbox as the factory built it inline before the
+    /// decision moved into `agent_shell_sandbox`: the profile's sandbox
+    /// configuration, the configured runtime kind, the policy workspace and
+    /// all three root tiers. It is spelled out here, apart from the production
+    /// function, so a mistake shared by that function and its callers cannot
+    /// pass for the expected sandbox.
+    #[cfg(unix)]
+    fn base_factory_shell_sandbox(
+        security: &SecurityPolicy,
+        risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+        root_config: &Config,
+    ) -> Arc<dyn Sandbox> {
+        let sandbox_cfg = risk_profile.sandbox_config();
+        let sandbox_extra_roots = crate::security::SandboxExtraRoots {
+            read_write: security.allowed_roots.clone(),
+            read_only: security.allowed_roots_read_only.clone(),
+            write_only: security.allowed_roots_write_only.clone(),
+        };
+        crate::security::create_sandbox(
+            &sandbox_cfg,
+            root_config.runtime.kind,
+            Some(&security.workspace_dir),
+            &sandbox_extra_roots,
+        )
+    }
+
+    /// The shell tool's sandbox, and the one `agent_shell_sandbox` decides for
+    /// skill tools and scheduled jobs, are the sandbox the factory built
+    /// before the decision was shared, in every configuration it reads: the
+    /// profile's sandbox switch, backend and image, the runtime kind, and the
+    /// policy's extra roots.
     #[cfg(unix)]
     #[test]
     fn runtime_shell_assembly_sandbox_is_the_agent_shell_sandbox() {
@@ -4584,12 +4612,25 @@ mod tests {
                                 &risk_profile,
                                 root_config.runtime.kind,
                             );
-                            assert_eq!(
-                                sandbox_fingerprint(assembled.sandbox.as_ref(), &workspace),
-                                sandbox_fingerprint(decided.as_ref(), &workspace),
+                            let expected = sandbox_fingerprint(
+                                base_factory_shell_sandbox(&security, &risk_profile, &root_config)
+                                    .as_ref(),
+                                &workspace,
+                            );
+                            let case = format!(
                                 "roots={with_roots} runtime={runtime_kind:?} \
                                  enabled={sandbox_enabled:?} backend={sandbox_backend:?} \
                                  image={sandbox_image:?}"
+                            );
+                            assert_eq!(
+                                sandbox_fingerprint(assembled.sandbox.as_ref(), &workspace),
+                                expected,
+                                "shell tool sandbox, {case}"
+                            );
+                            assert_eq!(
+                                sandbox_fingerprint(decided.as_ref(), &workspace),
+                                expected,
+                                "agent_shell_sandbox, {case}"
                             );
                             cases += 1;
                         }
