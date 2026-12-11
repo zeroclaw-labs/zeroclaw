@@ -739,6 +739,73 @@ mod tests {
         assert!(!valid_contact("../17"));
     }
 
+    #[tokio::test]
+    async fn recovery_returns_only_recent_pending_voice_metadata() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let settings = zeroclaw_config::simplex::SimplexConfig {
+            enabled: true,
+            websocket_url: format!("ws://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let server = zeroclaw_spawn::spawn!(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let now = chrono::Utc::now();
+            let item = |id, age, status| {
+                let mut item = voice_item()["chatItem"].clone();
+                item["meta"] = json!({"itemId":id,"createdAt":(now - chrono::Duration::minutes(age)).to_rfc3339()});
+                item["file"]["fileStatus"] = json!({"type":status});
+                item
+            };
+            for (command, response) in [
+                ("/u", json!({"type":"activeUser","user":{"userId":1}})),
+                (
+                    "/_get chats 1 count=20",
+                    json!({"type":"apiChats","chats":[voice_item(),{"chatInfo":{"type":"group"}}]}),
+                ),
+                (
+                    "/_get chat @17 count=20",
+                    json!({"type":"apiChat","chat":{"chatItems":[
+                        item(40, 90, "rcvInvitation"), item(41, 20, "rcvInvitation"),
+                        item(42, 10, "rcvInvitation"), item(43, 1, "rcvComplete")
+                    ]}}),
+                ),
+            ] {
+                let frame: Value =
+                    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(frame["cmd"], command);
+                socket
+                    .send(Message::Text(
+                        json!({"corrId":frame["corrId"],"resp":response})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            // Recovery must not initiate any transfer on this socket.
+            assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut cli = Cli::connect(&settings, "test").await.unwrap();
+            let invitations = Notes::recover(&mut cli).await.unwrap();
+            assert_eq!(
+                invitations,
+                vec![
+                    invitation_event(&voice_item()["chatInfo"], &voice_item()["chatItem"]).unwrap()
+                ]
+            );
+            drop(cli);
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn expiry_removes_one_artifact_and_emits_one_terminal_failure() {
         let mut notes = Notes::default();

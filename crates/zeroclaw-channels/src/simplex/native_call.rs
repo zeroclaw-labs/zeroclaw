@@ -83,6 +83,77 @@ impl Call {
     }
 }
 
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// Install a local media-command receiver at the same boundary used by
+    /// an admitted call. No relay, credentials or provider services are used.
+    pub(in crate::simplex) fn command_fixture(
+        channel: &SimplexChannel,
+        id: &str,
+        mut handle: impl FnMut(Value) -> Result<Value> + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let (messages, mut rx) = mpsc::channel(16);
+        *channel.inner.native_call.lock() = Some(std::sync::Arc::new(Call {
+            contact: "17".into(),
+            id: id.into(),
+            messages,
+            stop: CancellationToken::new(),
+            remote_ended: std::sync::atomic::AtomicBool::new(false),
+        }));
+        zeroclaw_spawn::spawn!(async move {
+            while let Some(Command(value, reply)) = rx.recv().await {
+                let _ = reply.send(handle(value));
+            }
+        })
+    }
+
+    #[test]
+    fn playback_stop_reports_partial_clip_and_discards_queued_audio() {
+        let (messages, _rx) = mpsc::channel(1);
+        let call = Call {
+            contact: "17".into(),
+            id: "call".into(),
+            messages,
+            stop: CancellationToken::new(),
+            remote_ended: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut playback = Playback {
+            generation: "old".into(),
+            completed: vec!["Completed sentence.".into()],
+            decoding: 1,
+            clips: VecDeque::from([
+                Clip {
+                    pcm: vec![0; 48000],
+                    sent: 24000,
+                    text: "Partial sentence.".into(),
+                    reply: None,
+                },
+                Clip {
+                    pcm: vec![0; 960],
+                    sent: 0,
+                    text: "Not played.".into(),
+                    reply: None,
+                },
+            ]),
+        };
+        let observation = playback.stop(&call, "next");
+        assert_eq!(observation["scope"], "call/next");
+        assert_eq!(
+            observation["playback"],
+            json!({
+                "interrupted":true,"completed":["Completed sentence."],
+                "partial":{"text":"Partial sentence.","scope":"call/old","played_ms":500,"duration_ms":1000},"queued":1
+            })
+        );
+        assert!(playback.clips.is_empty());
+        assert!(playback.completed.is_empty());
+        assert_eq!(playback.decoding, 0);
+        assert_eq!(playback.generation, "next");
+    }
+}
+
 pub(super) async fn invitation(
     channel: SimplexChannel,
     frame: Value,

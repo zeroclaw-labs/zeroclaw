@@ -2,7 +2,9 @@
 //! messaging and call signaling; live media and text dispatch are owned in
 //! process by this adapter.
 //! Config and peer_groups remain the live policy authority at every boundary.
-use crate::voice::live::{LiveVoiceAudio, LiveVoiceCall, LiveVoiceSession};
+use crate::voice::live::LiveVoiceAudio;
+#[cfg(feature = "simplex-native-call")]
+use crate::voice::live::{LiveVoiceCall, LiveVoiceSession};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -96,6 +98,7 @@ impl Drop for CallRecognition {
         self.events.abort();
     }
 }
+#[cfg(feature = "simplex-native-call")]
 struct SimplexLiveCall {
     inner: std::sync::Weak<Inner>,
     contact: String,
@@ -103,6 +106,7 @@ struct SimplexLiveCall {
     tx: mpsc::Sender<ChannelMessage>,
 }
 
+#[cfg(feature = "simplex-native-call")]
 #[async_trait]
 impl LiveVoiceCall for SimplexLiveCall {
     fn is_current(&self, endpoint: &str) -> bool {
@@ -406,6 +410,12 @@ impl SimplexChannel {
             }
             return call.context("simplex_call_closed")?.request(value).await;
         }
+        // Stopping an already closed call is idempotent, including in a
+        // messaging-only build (which cannot own a media worker).
+        #[cfg(not(feature = "simplex-native-call"))]
+        if value["type"] == "stop_audio" {
+            return Ok(Value::Null);
+        }
         if value["type"] == "receive_voice" {
             self.native_receive_note(&value).await?;
             return Ok(Value::Null);
@@ -434,8 +444,7 @@ impl SimplexChannel {
                     | "live_cancel"
             )
         ) {
-            let result = self.native_live_request(&value).await;
-            return result;
+            return self.native_live_request(&value).await;
         }
         anyhow::bail!("simplex_request_unsupported");
     }
@@ -721,6 +730,7 @@ impl SimplexChannel {
             .get(call)
             .is_some_and(|resource| selected == Some(resource.endpoint.as_str()))
     }
+    #[cfg(feature = "simplex-native-call")]
     async fn start_recognition(
         &self,
         contact: &str,
@@ -1047,7 +1057,7 @@ impl SimplexChannel {
                     "audio_bytes": bytes.len(),
                     "audio_duration_secs": event["duration"].as_f64(),
                     "download_ms": event["download_ms"].as_u64(),
-                    "bridge_prepare_ms": event["prepare_ms"].as_u64(),
+                    "download_prepare_ms": event["prepare_ms"].as_u64(),
                     "native_prepare_ms": transcription_started.duration_since(prepare_started).as_millis(),
                     "transcription_ms": transcription_started.elapsed().as_millis(),
                     "transcribed": transcription.is_ok(),
@@ -1211,6 +1221,7 @@ impl OrderedMessageIngress {
         }
     }
 
+    #[cfg(feature = "simplex-native-call")]
     fn accepts(event: &Value) -> bool {
         matches!(
             event["type"].as_str(),
@@ -1833,7 +1844,7 @@ impl Channel for SimplexChannel {
                 first_error = Some(error);
             }
             // Cleanup remains safe after a live grant is revoked: the command
-            // targets only the bridge-owned item previously created for this
+            // targets only the CLI item previously created for this
             // validated draft. Keep the native owner until this terminal ACK.
             if let Err(error) = self
                 .request(json!({"type":"live_cancel","contact":recipient,"draft":id,
@@ -1887,7 +1898,7 @@ struct LiveTextFrame {
 }
 
 /// Owns one coalesced preview stream, never a policy snapshot or transcript.
-/// The bridge alone owns physical message IDs. Native dispatch rechecks the
+/// The CLI assigns physical message IDs. Native dispatch rechecks the
 /// canonical live peer grant immediately before each external edit.
 struct LiveTextDraft {
     updates: watch::Sender<Option<LiveTextFrame>>,
@@ -1908,7 +1919,10 @@ impl LiveTextDraft {
         let worker = zeroclaw_spawn::spawn!(async move {
             let mut last = tokio::time::Instant::now() - Duration::from_millis(500);
             loop {
-                let changed = rx.changed().await;
+                let changed = tokio::select! {
+                    () = stop.cancelled() => return Ok(()),
+                    changed = rx.changed() => changed,
+                };
                 if changed.is_err() {
                     return Ok(());
                 }
@@ -1943,15 +1957,6 @@ impl LiveTextDraft {
                     );
                 }
                 last = tokio::time::Instant::now();
-            }
-        });
-        let hb_cancel = cancel.clone();
-        let _hb = zeroclaw_spawn::spawn!(async move {
-            loop {
-                tokio::select! {
-                    () = hb_cancel.cancelled() => return,
-                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
-                }
             }
         });
         Self {
@@ -1996,7 +2001,7 @@ struct NoteSpeech {
 struct VoiceDraft {
     text: Option<LiveTextDraft>,
     // Creates the fact that this guarded narration prefix was accepted by the
-    // bridge. Advance only after ACK; this is delivery evidence, not policy.
+    // CLI. Advance only after ACK; this is delivery evidence, not policy.
     narration_delivered: String,
     contact: String,
     scope: String,
@@ -2230,14 +2235,14 @@ mod tests {
             let mut profile = tokio_tungstenite::accept_async(stream).await.unwrap();
             let expected = simplex_bot_commands();
             for (command, response) in [
-                ("/p".to_owned(), json!({"type":"userProfile","profile":{}})),
+                ("/p".to_owned(), json!({"type":"userProfile","profile":{"peerType":"bot","preferences":{"voice":{"allow":"yes"},"commands":[]}}})),
                 (
                     format!("/set bot commands {}", expected.iter().map(|command| {
                         format!("'{}':{}", command["label"].as_str().unwrap(), command["keyword"].as_str().unwrap())
                     }).collect::<Vec<_>>().join(",")),
-                    json!({"type":"cmdOk"}),
+                    json!({"type":"userProfileUpdated"}),
                 ),
-                ("/p".to_owned(), json!({"type":"userProfile","profile":{"peerType":"bot","preferences":{"commands":expected}}})),
+                ("/p".to_owned(), json!({"type":"userProfile","profile":{"peerType":"bot","preferences":{"voice":{"allow":"yes"},"commands":expected}}})),
             ] {
                 let frame = profile.next().await.unwrap().unwrap();
                 let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
@@ -2386,7 +2391,6 @@ mod tests {
         let address = socket.local_addr().unwrap();
         let mut config = live.snapshot();
         let settings = config.channels.simplex.get_mut("personal").unwrap();
-        settings.calls_enabled = false;
         settings.websocket_url = format!("ws://{address}"); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
         live.publish(live.next_revision().unwrap(), config).unwrap();
         let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -2482,13 +2486,13 @@ mod tests {
     #[tokio::test]
     async fn live_text_waits_in_processing_until_reasoning_is_observed() {
         let (channel, live) = fixture();
-        // live_start, then one live_status per lifecycle transition.
+        // Initial processing is already displayed; only changed statuses edit it.
         let (_socket, commands, server) = cli_socket(
             &live,
             vec![
                 json!({"type":"newChatItems","chatItems":[{"chatInfo":{"type":"direct","contact":{"contactId":17}},"chatItem":{"chatDir":{"type":"directSnd"},"meta":{"itemId":1}}}]}),
-                json!({"type":"cmdOk"}),
-                json!({"type":"cmdOk"}),
+                json!({"type":"chatItemUpdated"}),
+                json!({"type":"chatItemUpdated"}),
                 json!({"type":"cmdOk"}),
             ],
         ).await;
@@ -2497,38 +2501,38 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let id = id.clone();
-        for event in [
-            ProgressEvent::WaitingOnModel,
-            ProgressEvent::Reasoning,
-            ProgressEvent::WaitingOnModel,
+        assert!(
+            commands.lock()[0]["cmd"]
+                .as_str()
+                .unwrap()
+                .contains(&simplex_progress("processing"))
+        );
+        channel
+            .update_draft_lifecycle("17", &id, ProgressEvent::WaitingOnModel)
+            .await
+            .unwrap();
+        for (event, state, count) in [
+            (ProgressEvent::Reasoning, "thinking", 2),
+            (ProgressEvent::WaitingOnModel, "processing", 3),
         ] {
             channel
                 .update_draft_lifecycle("17", &id, event)
                 .await
                 .unwrap();
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let done = commands
-                    .lock()
-                    .iter()
-                    .filter(|value| {
-                        value["cmd"]
-                            .as_str()
-                            .is_some_and(|cmd| cmd.contains("live=on"))
-                    })
-                    .count()
-                    >= 4;
-                if done {
-                    break;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while commands.lock().len() < count {
+                    tokio::task::yield_now().await;
                 }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+            })
+            .await
+            .unwrap();
+            assert!(
+                commands.lock()[count - 1]["cmd"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&simplex_progress(state))
+            );
+        }
         let commands = commands.lock().clone();
         assert!(
             commands[0]["cmd"]
@@ -2555,7 +2559,7 @@ mod tests {
             vec![
                 json!({"type":"newChatItems","chatItems":[{"chatInfo":{"type":"direct","contact":{"contactId":17}},"chatItem":{"chatDir":{"type":"directSnd"},"meta":{"itemId":1}}}]}),
                 json!({"type":"chatItemUpdated"}),
-                json!({"type":"cmdOk"}),
+                json!({"type":"chatItemUpdated"}),
             ],
         ).await;
         let id = channel
@@ -2667,10 +2671,10 @@ mod tests {
                     .filter(|value| {
                         value["cmd"]
                             .as_str()
-                            .is_some_and(|cmd| cmd.contains("live=on"))
+                            .is_some_and(|cmd| cmd.starts_with("/_delete item @17"))
                     })
                     .count()
-                    >= 2;
+                    >= 1;
                 if done {
                     break;
                 }
@@ -2686,11 +2690,11 @@ mod tests {
             .find(|value| {
                 value["cmd"]
                     .as_str()
-                    .is_some_and(|cmd| cmd.contains("live=on"))
+                    .is_some_and(|cmd| cmd.starts_with("/_delete item @17"))
             })
             .cloned()
             .expect("live_cancel cleanup command");
-        assert!(cancel["cmd"].as_str().unwrap().contains("live=on"));
+        assert_eq!(cancel["cmd"], "/_delete item @17 1 broadcast");
         // The platform edit is still in flight; dispatch must already know.
         assert_eq!(
             input.try_recv().unwrap().control,
@@ -2701,6 +2705,7 @@ mod tests {
         assert!(!channel.inner.drafts.lock().contains_key(&id));
     }
     #[tokio::test]
+    #[cfg(feature = "simplex-native-call")]
     async fn speech_onset_cancels_live_draft_after_delivering_interrupt() {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
@@ -2763,6 +2768,15 @@ mod tests {
             .unwrap()
             .unwrap();
         let id = id.clone();
+        let media = native_call::tests::command_fixture(&channel, "call", |value| {
+            match value["type"].as_str() {
+                Some("speech_start") => Ok(
+                    json!({"observation":{"type":"interrupted","contact":"17","call_id":"call","scope":"call/u1","playback":{"interrupted":false}}}),
+                ),
+                Some("stop_audio") => Ok(Value::Null),
+                _ => panic!("unexpected media command {value}"),
+            }
+        });
         let (tx, mut rx) = mpsc::channel(4);
         assert!(channel.start_recognition("17", "call", &tx).await.unwrap());
         channel
@@ -2785,10 +2799,11 @@ mod tests {
                     .filter(|value| {
                         value["cmd"]
                             .as_str()
-                            .is_some_and(|cmd| cmd.contains("live=on"))
+                            .is_some_and(|cmd| cmd.starts_with("/_delete item @17"))
                     })
                     .count()
-                    >= 2;
+                    >= 1
+                    && !channel.inner.drafts.lock().contains_key(&id);
                 if done {
                     break;
                 }
@@ -2799,6 +2814,7 @@ mod tests {
         .unwrap();
         assert!(!channel.inner.drafts.lock().contains_key(&id));
         channel.inner.recognition.lock().clear();
+        media.abort();
         cli_server.abort();
         tokio::time::timeout(Duration::from_secs(2), server)
             .await
@@ -3526,7 +3542,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires ffmpeg with AAC; run explicitly for voice deployment"]
     async fn note_synthesis_starts_early_and_force_finalization_keeps_prepared_audio_and_text() {
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
@@ -3568,12 +3583,10 @@ mod tests {
             json!({"chatInfo":{"type":"direct","contact":{"contactId":17}},
                 "chatItem":{"chatDir":{"type":"directSnd"},"meta":{"itemId":id}}})
         };
-        let (_address, commands, server) = cli_socket(
+        let (_address, commands, cli_server) = cli_socket(
             &live,
             vec![
                 json!({"type":"newChatItems","chatItems":[item(55)]}),
-                json!({"type":"chatItemUpdated"}),
-                json!({"type":"chatItemUpdated"}),
                 json!({"type":"chatItemUpdated"}),
                 json!({"type":"newChatItems","chatItems":[{
                     "chatInfo":{"type":"direct","contact":{"contactId":17}},
@@ -3594,14 +3607,10 @@ mod tests {
             .prepare_voice_draft("17", &draft, &format!("{opener} Still writing"), true)
             .await
             .unwrap();
-        // Wait for the opener synthesis to reach the live CLI before the
-        // finalization arrives, so both effects overlap.
+        // Wait for the first provider request before finalization. The CLI
+        // placeholder alone does not prove speculative synthesis occurred.
         tokio::time::timeout(Duration::from_secs(3), async {
-            while !commands.lock().iter().any(|value| {
-                value["cmd"]
-                    .as_str()
-                    .is_some_and(|cmd| cmd.contains("/_send @17 live=on"))
-            }) {
+            while server.received_requests().await.unwrap().is_empty() {
                 tokio::task::yield_now().await;
             }
         })
@@ -3617,7 +3626,7 @@ mod tests {
             )
             .await
             .unwrap();
-        server.abort();
+        cli_server.abort();
         let frames = commands.lock().clone();
         let sends: Vec<&Value> = frames
             .iter()
@@ -3629,20 +3638,28 @@ mod tests {
             .collect();
         assert_eq!(sends.len(), 2, "expected a live start and one voice note");
         let note = sends[1]["cmd"].as_str().unwrap();
-        assert!(
-            note.contains(r#"{"type":"voice"}"#),
-            "the final upload must carry the note: {note}"
+        let body: Value =
+            serde_json::from_str(note.strip_prefix("/_send @17 json ").unwrap()).unwrap();
+        assert_eq!(
+            body.as_array().unwrap().len(),
+            1,
+            "text was finalized separately"
         );
+        assert_eq!(body[0]["msgContent"]["type"], "voice");
+        let audio = std::fs::read(body[0]["fileSource"]["filePath"].as_str().unwrap()).unwrap();
+        assert_eq!(&audio[4..8], b"ftyp");
         assert!(
-            note.contains("The remaining answer."),
-            "the voice note must carry the final text: {note}"
+            frames[1]["cmd"]
+                .as_str()
+                .unwrap()
+                .contains("The remaining answer.")
         );
-        let final_text = sends[0]["cmd"].as_str().unwrap();
-        assert!(
-            final_text.contains("processing")
-                || final_text.contains(&simplex_progress("processing")),
-            "the opener must be synthesized once, not twice"
-        );
+        let requests = server.received_requests().await.unwrap();
+        let texts: Vec<Value> = requests
+            .iter()
+            .map(|request| serde_json::from_slice::<Value>(&request.body).unwrap()["input"].clone())
+            .collect();
+        assert_eq!(texts, [json!(opener), json!("The remaining answer.")]);
         assert!(channel.inner.drafts.lock().is_empty());
     }
 
@@ -3658,8 +3675,8 @@ mod tests {
                 vec![
                     json!({"type":"newChatItems","chatItems":[item.clone()]}),
                     json!({"type":"chatItemUpdated"}),
-                    json!({"type":"chatItemUpdated"}),
-                    json!({"type":"chatItemUpdated"}),
+                    json!({"type":"newChatItems","chatItems":[{"chatInfo":{"type":"direct","contact":{"contactId":17}},"chatItem":{"chatDir":{"type":"directSnd"},"meta":{"itemId":78}}}]}),
+                    json!({"type":"newChatItems","chatItems":[{"chatInfo":{"type":"direct","contact":{"contactId":17}},"chatItem":{"chatDir":{"type":"directSnd"},"meta":{"itemId":79}}}]}),
                 ],
             )
             .await;
@@ -3747,7 +3764,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(commands.lock().is_empty());
+        assert_eq!(commands.lock().len(), 1, "only the authorized live start");
         // The CLI rejects the first flush: no confirmed delivery, no prefix.
         assert!(
             channel
@@ -3807,6 +3824,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "simplex-native-call")]
     async fn streaming_speech_orders_playback_receipt_before_final_user_turn() {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
@@ -3853,6 +3871,13 @@ mod tests {
             },
         );
         live.publish(live.next_revision().unwrap(), config).unwrap();
+        let media = native_call::tests::command_fixture(&channel, "call", |value| {
+            assert_eq!(value["type"], "speech_start");
+            assert_eq!(value["utterance_id"], "u1");
+            Ok(
+                json!({"observation":{"type":"interrupted","contact":"17","call_id":"call","scope":"call/u1","playback":{"interrupted":true,"completed":["The second point is important."],"partial":null}}}),
+            )
+        });
         let (tx, mut rx) = mpsc::channel(4);
         assert!(channel.start_recognition("17", "call", &tx).await.unwrap());
         channel
@@ -3875,12 +3900,16 @@ mod tests {
                 .content
                 .contains("The second point is important.")
         );
-        let final_turn = rx.recv().await.unwrap();
+        let final_turn = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(final_turn.content, "Please explain the last point.");
         assert!(final_turn.voice_origin && !final_turn.passive_context);
         assert_eq!(final_turn.thread_ts.as_deref(), Some("call/u1"));
         assert_eq!(final_turn.interruption_scope_id.as_deref(), Some("call"));
         channel.inner.recognition.lock().clear();
+        media.abort();
         tokio::time::timeout(Duration::from_secs(2), server)
             .await
             .unwrap()
@@ -3909,6 +3938,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "simplex-native-call")]
     async fn live_speech_is_sent_before_finalization_without_repeating_the_opener() {
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
@@ -3938,15 +3968,35 @@ mod tests {
         live.publish(live.next_revision().unwrap(), config).unwrap();
         let opener =
             "The opening sentence is long enough to synthesize before the response finishes.";
-        let mut draft = VoiceDraft::new(channel, "17".into(), "call/generation".into());
+        let clips = Arc::new(Mutex::new(Vec::new()));
+        let recorded = clips.clone();
+        let media = native_call::tests::command_fixture(&channel, "call", move |value| {
+            assert_eq!(value["type"], "audio");
+            assert_eq!(value["scope"], "call/generation");
+            recorded
+                .lock()
+                .push(value["text"].as_str().unwrap().to_owned());
+            Ok(Value::Null)
+        });
+        let mut draft = VoiceDraft::new(channel.clone(), "17".into(), "call/generation".into());
         draft.update(0, &format!("{opener} Still writing"), false);
         // The opener is synthesized and delivered as speech before the response
         // finishes; finalization replaces only the remaining phase, never the
         // opener.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while clips.lock().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(clips.lock().as_slice(), [opener]);
         draft
             .finish(&format!("{opener} The remaining answer."))
             .await
             .unwrap();
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        assert_eq!(clips.lock().as_slice(), [opener, "The remaining answer."]);
+        media.abort();
     }
 }

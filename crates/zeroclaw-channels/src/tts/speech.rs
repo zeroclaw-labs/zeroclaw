@@ -1,8 +1,11 @@
 //! Draft-owned speculative synthesis and private audio assembly.
+use super::TtsManager;
 #[cfg(any(feature = "channel-telegram", test))]
-use super::transcode_to_opus;
-use super::{FFMPEG_TRANSCODE_TIMEOUT, TtsManager};
-use anyhow::{Context, Result, bail};
+use super::{FFMPEG_TRANSCODE_TIMEOUT, transcode_to_opus};
+#[cfg(any(feature = "channel-telegram", test))]
+use anyhow::bail;
+use anyhow::{Context, Result};
+#[cfg(any(feature = "channel-telegram", test))]
 use std::io::Write as _;
 
 #[derive(Clone, Default)]
@@ -99,6 +102,7 @@ impl SpeechJob {
 
 /// File extension for a provider output format, used when staging parts for
 /// the concat demuxer (ffmpeg probes by extension for some containers).
+#[cfg(any(feature = "channel-telegram", test))]
 fn audio_extension(format: &str) -> &'static str {
     match format.to_ascii_lowercase().as_str() {
         "wav" | "pcm" => "wav",
@@ -126,28 +130,12 @@ async fn concat_parts_with_command(
     format: &str,
     command: tokio::process::Command,
 ) -> Result<Vec<u8>> {
-    concat_parts_with_format(parts, format, SpeechContainer::Opus, command).await
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum SpeechContainer {
-    #[cfg(any(feature = "channel-telegram", test))]
-    Opus,
-}
-
-pub(crate) async fn concat_parts_with_format(
-    parts: &[Vec<u8>],
-    format: &str,
-    output: SpeechContainer,
-    command: tokio::process::Command,
-) -> Result<Vec<u8>> {
     let parts: Vec<&Vec<u8>> = parts.iter().filter(|p| !p.is_empty()).collect();
     anyhow::ensure!(!parts.is_empty(), "no audio parts to concatenate");
 
     // A declared Opus part can pass through. An OGG container alone does
     // not establish the codec, so every other format is transcoded.
-    #[cfg(any(feature = "channel-telegram", test))]
-    if output == SpeechContainer::Opus && parts.len() == 1 {
+    if parts.len() == 1 {
         let only = parts[0].clone();
         let fmt = format.to_ascii_lowercase();
         if fmt == "opus" {
@@ -170,15 +158,15 @@ pub(crate) async fn concat_parts_with_format(
     let dir = staging
         .tempdir()
         .context("failed to create private concat staging directory")?;
-    stage_and_concat(dir.path(), &parts, ext, output, command).await
+    stage_and_concat(dir.path(), &parts, ext, command).await
 }
 
 /// Keep private staged files alive until the owned ffmpeg operation completes.
+#[cfg(any(feature = "channel-telegram", test))]
 async fn stage_and_concat(
     dir: &std::path::Path,
     parts: &[&Vec<u8>],
     ext: &str,
-    output: SpeechContainer,
     mut command: tokio::process::Command,
 ) -> Result<Vec<u8>> {
     let mut staged = Vec::with_capacity(parts.len());
@@ -203,12 +191,6 @@ async fn stage_and_concat(
     let list_path = list_file.path();
 
     use std::process::Stdio;
-    let encoding: &[&str] = match output {
-        #[cfg(any(feature = "channel-telegram", test))]
-        SpeechContainer::Opus => &[
-            "-f", "ogg", "-acodec", "libopus", "-b:a", "32k", "-vbr", "on", "pipe:1",
-        ],
-    };
     let child = command
         .args([
             "-hide_banner",
@@ -221,7 +203,9 @@ async fn stage_and_concat(
             "-i",
         ])
         .arg(list_path)
-        .args(encoding)
+        .args([
+            "-f", "ogg", "-acodec", "libopus", "-b:a", "32k", "-vbr", "on", "pipe:1",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -170,6 +170,40 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn matching_bot_menu_is_not_rewritten_on_reconnect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let settings = zeroclaw_config::simplex::SimplexConfig {
+            enabled: true,
+            websocket_url: format!("ws://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let expected = super::super::simplex_bot_commands();
+        assert_eq!(expected.len(), 7);
+        let menu = expected.clone();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let frame: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(frame["cmd"], "/p");
+            socket.send(Message::Text(json!({"corrId":frame["corrId"],"resp":{
+                "type":"userProfile","profile":{"peerType":"bot","preferences":{"commands":menu,"voice":{"allow":"yes"}}}
+            }}).to_string().into())).await.unwrap();
+            // The next frame must be the connection closing, not a profile write.
+            assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut cli = Cli::connect(&settings, "test").await.unwrap();
+            cli.register_bot_menu(&expected).await.unwrap();
+            drop(cli);
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn cli_correlates_reply_and_rejects_explicit_command_failure() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

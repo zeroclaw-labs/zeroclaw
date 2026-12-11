@@ -12,6 +12,8 @@ pub struct SimplexConfig {
     pub enabled: bool,
     /// Local official SimpleX CLI endpoint. Only plaintext WebSockets bound to
     /// an exact loopback host are accepted because the CLI API is unauthenticated.
+    /// The CLI serves a plain WebSocket, not TLS; keep it on a trusted local
+    /// host and never expose it through a proxy or a network listener.
     pub websocket_url: String,
     /// Accept encrypted audio calls from explicitly authorized contacts. Default: false.
     pub calls_enabled: bool,

@@ -98,7 +98,7 @@ impl CallCipher {
         self.encrypt_frame_with_iv(kind, frame, &iv)
     }
 
-    /// Decrypt one frame from the official bridge.
+    /// Decrypt one frame from the SimpleX media peer.
     ///
     /// A non-empty payload must contain a complete GCM tag. An empty payload is
     /// represented by the prefix followed directly by the IV, matching

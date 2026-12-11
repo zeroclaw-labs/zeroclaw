@@ -6,13 +6,14 @@ text, live replies, and voice notes in Rust. Builds with `simplex-native-call`
 (which is also included in `channels-full`) support incoming encrypted audio
 calls in Rust.
 
-To switch an existing configuration to Rust, supply the TURN username and
-password to the daemon as `SIMPLEX_TURN_USERNAME` and
-`SIMPLEX_TURN_PASSWORD`, and restart ZeroClaw.
-Keep the same CLI endpoint and database so contact IDs and peer grants carry
-over. The media path uses `turn.simplex.im:443` over TLS and offers no direct
-ICE route. If you use only messages and voice notes, leave `calls_enabled`
-off; no TURN credentials are needed.
+When upgrading an earlier SimpleX configuration, remove the obsolete
+`bridge_command` setting and stop the old helper. Keep the same CLI endpoint
+and database so contact IDs and peer grants carry over. For calls, supply the
+TURN username and password to the daemon as `SIMPLEX_TURN_USERNAME` and
+`SIMPLEX_TURN_PASSWORD`, and restart ZeroClaw. The media path uses
+`turn.simplex.im:443` over TLS and offers no direct ICE route. If you use only
+messages and voice notes, leave `calls_enabled` off; no TURN credentials are
+needed.
 
 The adapter is an opt-in built-in while the registry plugin interface lacks
 the process and live speech capabilities it needs. The intended direction is
@@ -27,9 +28,8 @@ voice notes, or build with `--features simplex-native-call` for calls. Add
 `embedded-web` if you also want the bundled dashboard. The Rust transport
 does not run Node, Chromium, ffmpeg, or ffprobe.
 
-The Rust path is the only supported transport: there is no Node bridge to
-fall back to. The official SimpleX CLI remains an external dependency, so
-install it for your platform and point `SIMPLEX_CLI_PATH` at the binary. For
+The Rust path is the only supported transport. The official SimpleX CLI
+remains an external dependency: install and run it for your platform. For
 calls, supply TURN credentials through the daemon environment.
 
 Calls run entirely in-process. Encrypted audio, RTP, and the WebRTC peer
@@ -39,11 +39,14 @@ browser subprocess and no separate asset directory to install.
 Create a private directory for the SimpleX databases and run the CLI with a
 loopback WebSocket API (for example, port 5225). Use a service with `UMask=0077`
 and do not expose that API: the official CLI API has no authentication.
-ZeroClaw accepts only `ws` URLs whose host is exactly `127.0.0.1`, `[::1]`, or
-`localhost`, with no username or password. Remote hosts, alternate wildcard
-addresses, and `wss` are rejected because the CLI API itself has no
+The official CLI's [local WebSocket server](https://github.com/simplex-chat/simplex-chat/blob/stable/apps/simplex-chat/Server.hs)
+uses plaintext WebSockets, not TLS. This is a deliberate local IPC boundary,
+not a secure remote transport. ZeroClaw accepts only `ws` URLs whose host is
+exactly `127.0.0.1`, `[::1]`, or `localhost`, with no username or password.
+Remote hosts, wildcard addresses, and `wss` are rejected because the CLI API itself has no
 authentication. Keep this connection on the same machine; do not expose it
-through a LAN listener or reverse proxy.
+through a LAN listener or reverse proxy. Local processes able to access the
+socket can control the CLI identity; use it only on a trusted host.
 
 ```sh
 mkdir -m 700 -p "$HOME/.zeroclaw/data/simplex"
@@ -97,7 +100,7 @@ Channels and calls default disabled. Only explicit numeric peer grants are
 accepted; wildcard grants do not authorize this adapter. Existing `ignore`
 rules still override grants. Authorization, agent ownership, speech activation,
 and speech-provider selection resolve from live config at use time. Restart or
-reload the daemon after changing the bridge executable or CLI endpoint.
+reload the daemon after changing the CLI endpoint.
 
 ## Live text replies
 
@@ -121,8 +124,7 @@ Cancellation deletes an unused placeholder or finalizes visible partial text
 with `[Interrupted]`. On reconnect, ZeroClaw checks bounded recent direct-chat
 history for unfinished live replies and rechecks authorization before cleanup. Items older than an hour remain eligible, so a long turn can be
 finalized after a restart. It does not replay an answer after an uncertain final
-edit. Items outside the bounded history scan can remain unfinished. Update the
-helper and the native binary together when upgrading this adapter.
+edit. Items outside the bounded history scan can remain unfinished.
 
 ## Voice notes
 
@@ -131,24 +133,24 @@ grant and transcription limits. They use the owning agent’s transcription
 provider and enter the same conversation as text. `transcription.max_duration_secs`
 sets the duration limit; the transport also caps each note at 5 MiB (or the smaller
 `transcription.max_audio_bytes`). For ten-minute input, set the duration to 600.
-The helper checks the actual file duration before transcription.
+The native decoder checks the actual file duration before transcription.
 
 `peer_groups.<name>.output_modality` controls replies: `voice` sends both text and
 a native M4A voice note, `text` sends text, and `mirror` follows the incoming
 message type. This does not require `calls_enabled`. Speech is prepared from
 approved streaming text and joined with one AAC encode when the final response
-is ready. Before upload, the helper losslessly remuxes AAC into a finalized M4A
+is ready. Before upload, the adapter muxes AAC into a finalized M4A
 with a populated duration and sample index for Android MediaPlayer; fragmented
 pipeline output is never uploaded directly. Final rewrites invalidate speculative
 audio. No partial voice notes
 are uploaded. Outbound hooks defer preparation until their final decision.
 
-The helper stages audio in private temporary directories (0700, files 0600).
+The adapter stages audio in private temporary directories (0700, files 0600).
 Incoming files are removed after transcription handoff; outgoing source files
 remain until encrypted upload completes. Transfer errors, cancellation, timeout,
-and helper shutdown clean up owned files. The temporary STT copy is plaintext;
+and adapter shutdown clean up owned files. The temporary STT copy is plaintext;
 the SimpleX transfer remains encrypted. A failed transfer produces a text notice.
-On startup, the helper checks at most 20 recent direct chats and 20 items per
+On startup, the adapter checks at most 20 recent direct chats and 20 items per
 chat, retrying only the newest pending voice invitation created locally within
 the last hour. Completed notes and older history are not replayed. Recovery
 only emits metadata; native live authorization still precedes every download.
@@ -184,10 +186,9 @@ show encryption. Public SimpleX messaging and TURN relays are used by default;
 neither needs access to message or encrypted call content. A configured external
 model provider still receives agent prompts after decryption on your server.
 
-Call playback uses a 48 kHz mono audio graph and a 64 kbps Opus sender ceiling.
-A fidelity-oriented content hint is applied to the synthesized track. This
-preserves the source model’s bandwidth without first reducing playback to
-16 kHz. Opus can still adapt to network conditions and receiver limits.
+Call playback uses a 48 kHz mono audio graph with native Opus encoding.
+This preserves the source model’s bandwidth without first reducing playback to
+16 kHz.
 Recognition uses a separate 16 kHz audio graph, keeping the existing PCM and
 voice-detection timing contract. Voice-note encoding is independent of this path.
 
@@ -228,7 +229,8 @@ endpoint selection are checked against live configuration during the call.
 Without `stream_uri`, the adapter retains its bounded batch fallback: an energy
 detector ends utterances after approximately 700 ms of silence, transcribes
 continuous speech in 30-second chunks, and combines them into one user turn.
-Model cancellation in that fallback still waits for a recognized utterance.
+Speech onset interrupts playback and the preceding turn; transcription of
+the next utterance waits for the batch boundary.
 
 Playback receipts outlive model generation. Interrupting a clip records completed
 segments, the partly played segment's text and elapsed/duration milliseconds, and
@@ -252,11 +254,11 @@ instead of replaying it. Text replies are also delivered to the SimpleX chat.
 
 Group chats, generic file attachments, and agent-initiated calls are not handled.
 The SimpleX client owns phone screen locking, Bluetooth routing, and background
-execution. Adapter verification covers encrypted transport, playable voice-note
-encoding, streamed call audio, interruption, and reply delivery through the
-agent's SimpleX profile.
+execution. The Rust tests cover encryption, voice-note encoding, and call
+interruption and delivery at mocked transport boundaries. A live phone test
+is still needed to verify the complete native-only path.
 
-Cancellation stops future synthesis and playback. An already admitted bridge
+Cancellation stops future synthesis and playback. An already admitted CLI
 request settles its acknowledgement before its owner exits. Lost final-delivery
 acknowledgements are reported as uncertain and never authorize resending the
 whole answer. This transport uses the existing session backend and introduces
@@ -282,7 +284,7 @@ become Unicode arrows. Unknown commands and structured math stay as source text;
 code contents and link destinations are not converted. This does not add a full
 code-block, HTML, or math renderer to SimpleX.
 
-The helper uses a pinned Markdown lexer and never evaluates HTML or fetches
+The adapter uses a Rust Markdown parser and never evaluates HTML or fetches
 linked resources. Text is split at the existing 12,000-character limit without
 splitting Unicode characters; JSON-encoded chunks also respect a byte budget; each converted emphasis span closes inside its
 message. There is no formatting setting to synchronize with the model.
@@ -303,26 +305,28 @@ The adapter tests run in Rust and need no Node, Chromium, ffmpeg, or ffprobe:
 
 ```sh
 cargo test -p zeroclaw-channels --no-default-features \
-  --features simplex-native-call,channel-telegram --lib
+  --features channel-simplex --lib simplex
 cargo test -p zeroclaw-channels --no-default-features \
-  --features simplex-native-call,channel-telegram --test live_voice_session
+  --features simplex-native-call --lib simplex
+cargo test -p zeroclaw-channels --no-default-features \
+  --features simplex-native-call --test live_voice_session
+cargo test -p zeroclaw-config --lib simplex
+cargo test -p zeroclaw-providers --test transcription_stream
 ```
 
 The default run exercises peer admission, live policy changes, routing,
-encrypted audio handling, and speech before finalization. The encrypted-call
-integration tests are opt-in because they use public TURN relays; supply the
-TURN environment above and build the native binary first, with
-`ZEROCLAW_TEST_BINARY` selecting its path. That run checks encrypted audio in
-both directions and rejects mismatched encryption keys. `SIMPLEX_CLI_TEST=1`
-additionally creates two temporary CLI profiles and verifies live message
-creation, edits, finalization, parsed formatting, and encrypted voice-note
-transfers in both directions through public relays; `SIMPLEX_CLI_PATH` selects
-the CLI binary. `SIMPLEX_DAEMON_TEST=1` drives an isolated real daemon with mock
-model and SimpleX WebSocket endpoints, checking status, streaming edits, tool
-narration, finalization, and conversation continuity without contacting existing
-users or model services. `SIMPLEX_RELAY_TEST=1` exercises the real media path
-through public TURN relays with simulated CLI signaling, including speech
-detection and interruption.
+CLI command acknowledgements, recovery, encryption vectors and speech before
+finalization. To verify public TURN allocation and UDP exchange, set
+`SIMPLEX_TURN_TEST_HOST`, `SIMPLEX_TURN_TEST_PORT`,
+`SIMPLEX_TURN_TEST_USERNAME`, and `SIMPLEX_TURN_TEST_PASSWORD`, then run:
+
+```sh
+cargo test -p zeroclaw-channels --no-default-features \
+  --features simplex-native-call --lib public_turn_allocates_and_exchanges_udp -- --ignored
+```
+
+This relay check is not a complete call to a phone. The official CLI voice-note
+round trip and public TURN test are opt-in and are not run in ordinary CI.
 
 For an end-to-end check, send text and a voice note from Android. Confirm
 transcription and text-plus-voice delivery with `output_modality = "voice"`.
@@ -334,7 +338,7 @@ context. Screen locking and Bluetooth routing remain client-owned behavior;
 this adapter does not modify the phone application's lifecycle or audio routes.
 
 Disable `calls_enabled` to stop admitting calls, or disable this channel and
-reload the daemon to disconnect the helper. Stop the CLI service if desired.
+reload the daemon to disconnect the adapter. Stop the CLI service if desired.
 Preserve the SimpleX databases and existing ZeroClaw transcripts; removing
 the adapter does not require erasing either. `SimpleX event processing failed` and
 `Live call speech update failed` identify adapter failures in the daemon log.
