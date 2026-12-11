@@ -44,7 +44,7 @@ impl CompletionLimit {
 /// so the gateway ledger includes the final-summary billed work. Mirrors
 /// `emit_rejected_attempt_usage`, but carries each summary's own `accepted`
 /// flag (the accepted leaf is `true`).
-async fn emit_summary_attempt_usage(
+pub(crate) async fn emit_summary_attempt_usage(
     event_tx: Option<&Sender<TurnEvent>>,
     summaries: &[SettledAttemptSummary],
 ) {
