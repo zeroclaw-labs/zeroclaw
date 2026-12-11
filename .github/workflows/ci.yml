@@ -1955,7 +1955,9 @@ jobs:
     name: Test (Landlock)
     needs: [master-debounce]
     if: ${{ !cancelled() && needs.master-debounce.result != 'failure' }}
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 runners can refresh apt with no mold candidate.
+    # Keep this kernel-level regression suite on the supported 24.04 image.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -2249,7 +2251,7 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Install web dependencies
         working-directory: web
-        run: npm ci
+        run: npm ci --ignore-scripts
       - name: Typecheck generated dashboard contract
         run: cargo web check
       - name: Run dashboard logic tests
