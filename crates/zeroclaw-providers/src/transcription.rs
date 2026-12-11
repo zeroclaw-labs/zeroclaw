@@ -1,3 +1,5 @@
+pub mod live;
+
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
@@ -775,6 +777,7 @@ impl AsrProvider for GoogleSttProvider {
 // ── LocalWhisperProvider ────────────────────────────────────────
 
 pub struct LocalWhisperProvider {
+    family: &'static str,
     alias: String,
     url: String,
     bearer_token: Option<String>,
@@ -797,14 +800,22 @@ impl LocalWhisperProvider {
         alias: &str,
         config: &zeroclaw_config::schema::LocalWhisperConfig,
     ) -> Result<Self> {
+        Self::from_http_config("local_whisper", alias, config)
+    }
+
+    fn from_http_config(
+        family: &'static str,
+        alias: &str,
+        config: &zeroclaw_config::schema::LocalWhisperConfig,
+    ) -> Result<Self> {
         let url = config.url.trim().to_string();
-        anyhow::ensure!(!url.is_empty(), "local_whisper: `url` must not be empty");
+        anyhow::ensure!(!url.is_empty(), "{family}: `url` must not be empty");
         let parsed = url
             .parse::<reqwest::Url>()
-            .with_context(|| format!("local_whisper: invalid `url`: {url:?}"))?;
+            .with_context(|| format!("{family}: invalid `url`"))?;
         anyhow::ensure!(
             matches!(parsed.scheme(), "http" | "https"),
-            "local_whisper: `url` must use http or https scheme, got {:?}",
+            "{family}: `url` must use http or https scheme, got {:?}",
             parsed.scheme()
         );
 
@@ -832,15 +843,16 @@ impl LocalWhisperProvider {
 
         anyhow::ensure!(
             config.max_audio_bytes > 0,
-            "local_whisper: `max_audio_bytes` must be greater than zero"
+            "{family}: `max_audio_bytes` must be greater than zero"
         );
 
         anyhow::ensure!(
             config.timeout_secs > 0,
-            "local_whisper: `timeout_secs` must be greater than zero"
+            "{family}: `timeout_secs` must be greater than zero"
         );
 
         Ok(Self {
+            family,
             alias: alias.to_string(),
             url,
             bearer_token,
@@ -862,6 +874,14 @@ impl LocalWhisperProvider {
         alias: &str,
         cfg: &zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig,
     ) -> Result<Self> {
+        Self::from_typed_http_config("local_whisper", alias, cfg)
+    }
+
+    fn from_typed_http_config(
+        family: &'static str,
+        alias: &str,
+        cfg: &zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig,
+    ) -> Result<Self> {
         let bridge = zeroclaw_config::schema::LocalWhisperConfig {
             url: cfg.uri.clone(),
             bearer_token: cfg.bearer_token.clone(),
@@ -869,29 +889,32 @@ impl LocalWhisperProvider {
             max_audio_bytes: cfg.max_audio_bytes,
             timeout_secs: cfg.timeout_secs,
         };
-        Self::from_config(alias, &bridge)
+        Self::from_http_config(family, alias, &bridge)
     }
 }
 
 #[async_trait]
 impl AsrProvider for LocalWhisperProvider {
     fn name(&self) -> &str {
-        "local_whisper"
+        self.family
     }
 
     async fn transcribe(&self, audio_data: &[u8], file_name: &str) -> Result<String> {
         if audio_data.len() > self.max_audio_bytes {
             bail!(
-                "Audio file too large ({} bytes, local_whisper max {})",
+                "Audio file too large ({} bytes, {} max {})",
                 audio_data.len(),
+                self.family,
                 self.max_audio_bytes
             );
         }
 
         let (normalized_name, mime) = resolve_audio_format(file_name)?;
 
-        let client =
-            zeroclaw_config::schema::build_runtime_proxy_client("transcription.local_whisper");
+        let client = zeroclaw_config::schema::build_runtime_proxy_client(&format!(
+            "transcription.{}",
+            self.family
+        ));
 
         // to_vec() clones the buffer for the multipart payload; peak memory per
         // call is ~2× max_audio_bytes. TODO: replace with streaming upload once
@@ -925,7 +948,7 @@ impl AsrProvider for LocalWhisperProvider {
             .timeout(std::time::Duration::from_secs(self.timeout_secs))
             .send()
             .await
-            .context("Failed to send audio to local Whisper endpoint")?;
+            .context("Failed to send audio to the configured transcription endpoint")?;
 
         parse_whisper_response(resp).await
     }
@@ -1124,8 +1147,9 @@ impl TranscriptionManager {
                     GoogleSttProvider::from_typed_config(alias, provider_config)
                         .map(|provider| Box::new(provider) as _)
                 }
-                TranscriptionProviderEntry::LocalWhisper(provider_config) => {
-                    LocalWhisperProvider::from_typed_config(alias, provider_config)
+                TranscriptionProviderEntry::LocalWhisper(provider_config)
+                | TranscriptionProviderEntry::Custom(provider_config) => {
+                    LocalWhisperProvider::from_typed_http_config(family, alias, provider_config)
                         .map(|provider| Box::new(provider) as _)
                 }
             };
@@ -1402,9 +1426,11 @@ impl ::zeroclaw_api::attribution::Attributable for GoogleSttProvider {
 impl ::zeroclaw_api::attribution::Attributable for LocalWhisperProvider {
     fn role(&self) -> ::zeroclaw_api::attribution::Role {
         ::zeroclaw_api::attribution::Role::Provider(
-            ::zeroclaw_api::attribution::ProviderKind::Transcription(
-                ::zeroclaw_api::attribution::TranscriptionProviderKind::Whisper,
-            ),
+            ::zeroclaw_api::attribution::ProviderKind::Transcription(if self.family == "custom" {
+                ::zeroclaw_api::attribution::TranscriptionProviderKind::Custom
+            } else {
+                ::zeroclaw_api::attribution::TranscriptionProviderKind::Whisper
+            }),
         )
     }
     fn alias(&self) -> &str {
