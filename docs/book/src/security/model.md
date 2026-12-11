@@ -38,9 +38,21 @@ Beyond the workspace, `forbidden_paths` has platform-specific defaults:
   `~/Library/Application Support`, `~/Library/Group Containers`,
   `~/Library/Containers`, `~/Library/Messages`, `~/Library/Safari`,
   `~/Library/Mail`, and `~/Library/LaunchAgents`.
-- Windows: `C:\Windows`, `C:\Windows\System32`, `C:\Program Files`,
-  `C:\Program Files (x86)`, `C:\ProgramData`, `~/.ssh`, `~/.gnupg`, `~/.aws`,
-  and `~/.config`.
+- Windows: the defaults resolve `SYSTEMROOT` / `ProgramFiles` / `ProgramData`
+  from the environment (with English `C:\…` fallbacks) and forbid both profile
+  data roots as a whole: `%APPDATA%` and `%LOCALAPPDATA%`. Inside them the named
+  secret trees are also listed on their own (`%APPDATA%\gnupg`,
+  `%APPDATA%\GitHub CLI`, the DPAPI and Credential Manager trees, and
+  Chromium/Edge `User Data` under `%LOCALAPPDATA%`), while the Unix spellings
+  `~/.ssh`, `~/.aws`, `~/.gnupg` and `~/.config` stay forbidden because they can
+  still hold credentials under the Windows user profile (WSL or Git Bash
+  layouts, relocated tools). Because the roots themselves are denied, a
+  `workspace_dir` of `~` cannot read AppData, and a workspace pointed at the
+  AppData root is denied by the equal-depth tie. Forbidding `%LOCALAPPDATA%` as
+  a whole also covers the default `%TEMP%` (`%LOCALAPPDATA%\Temp`) and per-user
+  installs under `%LOCALAPPDATA%\Programs` while `workspace_only = false`;
+  point the workspace and tools at another directory, or narrow those entries in
+  `security.forbidden_paths`, if an agent has to use either tree.
 
 Absolute allow and forbidden entries use component-prefix specificity: the
 most specific matching entry wins, with forbidden winning an equal-depth tie.
