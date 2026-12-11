@@ -347,6 +347,12 @@ pub enum SessionUpdate {
         session_id: String,
         entries: Vec<crate::wire::PlanEntry>,
     },
+    /// A tool call by a foreground delegate, attributed to the parent's
+    /// `delegate` call. Live only; restored history has none.
+    DelegateActivity {
+        session_id: String,
+        activity: zeroclaw_api::agent::DelegateActivity,
+    },
 }
 
 impl SessionUpdate {
@@ -363,6 +369,7 @@ impl SessionUpdate {
             | SessionUpdate::HistoryTrimmed { session_id, .. }
             | SessionUpdate::TurnComplete { session_id, .. }
             | SessionUpdate::Plan { session_id, .. }
+            | SessionUpdate::DelegateActivity { session_id, .. }
             | SessionUpdate::BudgetWarning { session_id, .. } => session_id,
         }
     }
@@ -476,6 +483,10 @@ pub fn parse_session_update(params: &serde_json::Value) -> Option<SessionUpdate>
                 entries,
             })
         }
+        "delegate_activity" => Some(SessionUpdate::DelegateActivity {
+            session_id: sid,
+            activity: serde_json::from_value(params.clone()).ok()?,
+        }),
         _ => None,
     }
 }
@@ -2412,14 +2423,9 @@ impl RpcClient {
         Ok(result.revision)
     }
 
-    pub async fn config_delete(
-        &self,
-        prop: &str,
-    ) -> Result<Option<crate::wire::PublishedConfigRevision>> {
-        let result: ConfigDeleteResult = self
-            .call(method::CONFIG_DELETE, serde_json::json!({ "prop": prop }))
-            .await?;
-        Ok(result.revision)
+    pub async fn config_delete(&self, prop: &str) -> Result<ConfigDeleteResult> {
+        self.call(method::CONFIG_DELETE, serde_json::json!({ "prop": prop }))
+            .await
     }
 
     pub async fn config_status(&self) -> Result<crate::wire::ConfigStatusResult> {
@@ -2505,14 +2511,40 @@ impl RpcClient {
         &self,
         path: &str,
         key: &str,
-    ) -> Result<ConfigMapKeyMutationResult> {
-        let result: ConfigMapKeyMutationResult = self
-            .call(
-                method::CONFIG_MAP_KEY_DELETE,
+    ) -> Result<ConfigMapKeyDeleteResult> {
+        self.call(
+            method::CONFIG_MAP_KEY_DELETE,
+            serde_json::json!({ "path": path, "key": key }),
+        )
+        .await
+    }
+
+    /// Older daemons do not expose the canonical cascade preview over RPC.
+    /// Only METHOD_NOT_FOUND means unavailable; permission and transport errors
+    /// must not silently turn into an allowed delete.
+    pub async fn config_delete_plan(
+        &self,
+        path: &str,
+        key: &str,
+    ) -> Result<Option<ConfigDeletePlan>> {
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.rpc.request(
+                "config/delete-plan",
                 serde_json::json!({ "path": path, "key": key }),
-            )
-            .await?;
-        Ok(result)
+            ),
+        )
+        .await
+        .context("config/delete-plan timed out")?;
+        match result {
+            Err(error) if error.code == jsonrpc::error_codes::METHOD_NOT_FOUND => Ok(None),
+            Err(error) => {
+                anyhow::bail!("RPC config/delete-plan: {} ({})", error.message, error.code)
+            }
+            Ok(value) => Ok(Some(
+                serde_json::from_value(value).context("deserializing config/delete-plan result")?,
+            )),
+        }
     }
 
     pub async fn config_map_key_rename(
@@ -3427,8 +3459,38 @@ mod initialize_timeout_tests {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ConfigDeleteResult {
+    pub prop: String,
+    pub deleted: bool,
     #[serde(default)]
     pub revision: Option<crate::wire::PublishedConfigRevision>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ConfigMapKeyDeleteResult {
+    pub path: String,
+    pub key: String,
+    pub deleted: bool,
+    #[serde(default)]
+    pub warnings: Option<Vec<String>>,
+    #[serde(default)]
+    pub revision: Option<crate::wire::PublishedConfigRevision>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ConfigDeleteRefSite {
+    pub path: String,
+}
+
+/// Wire projection of the daemon-owned delete planner, without secret values.
+#[derive(Debug, serde::Deserialize)]
+pub struct ConfigDeletePlan {
+    pub path: String,
+    pub key: String,
+    pub allowed: bool,
+    pub blockers: Vec<ConfigDeleteRefSite>,
+    pub scrubs: Vec<ConfigDeleteRefSite>,
+    pub live_acp_sessions: Option<usize>,
+    pub cascades_owned_state: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -6769,6 +6831,34 @@ mod plan_parse_tests {
             }
             _ => panic!("expected SessionUpdate::Plan"),
         }
+    }
+
+    #[test]
+    fn parses_delegate_activity_update() {
+        let params = serde_json::json!({
+            "type": "delegate_activity",
+            "session_id": "sess-1",
+            "parent_tool_call_id": "parent",
+            "agent": "researcher",
+            "depth": 0,
+            "tool_call_id": "c1",
+            "tool_name": "shell",
+            "phase": "started",
+            "arguments_summary": "command: ls"
+        });
+        let Some(SessionUpdate::DelegateActivity {
+            session_id,
+            activity,
+        }) = parse_session_update(&params)
+        else {
+            panic!("delegate activity parses");
+        };
+        assert_eq!(session_id, "sess-1");
+        assert_eq!(activity.parent_tool_call_id, "parent");
+        assert!(matches!(
+            activity.phase,
+            zeroclaw_api::agent::DelegateActivityPhase::Started { .. }
+        ));
     }
 
     #[test]
