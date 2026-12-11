@@ -36,6 +36,7 @@ pub mod qdrant;
 pub mod rag;
 pub mod redact;
 pub mod rerank;
+pub mod rerank_external;
 pub mod response_cache;
 pub mod retrieval;
 pub mod scanned;
@@ -55,7 +56,7 @@ pub use backend::{
     memory_backend_profile, selectable_memory_backends,
 };
 pub use lucid::LucidMemory;
-pub use markdown::MarkdownMemory;
+pub use markdown::{MarkdownMemory, daily_note_date};
 pub use none::NoneMemory;
 pub use policy::PolicyEnforcer;
 #[cfg(feature = "memory-postgres")]
@@ -63,6 +64,9 @@ pub use postgres::PostgresMemory;
 pub use principal_plane::PrincipalPlaneMemory;
 pub use qdrant::QdrantMemory;
 pub use rerank::{RerankConfig, RerankStrategy};
+pub use rerank_external::{
+    ExternalRerankOutcome, ExternalRerankSettings, InvalidNat64Prefixes, RerankFailure,
+};
 pub use response_cache::ResponseCache;
 pub use retrieval::{RetrievalConfig, RetrievalPipeline};
 pub use scanned::ScannedMemory;
