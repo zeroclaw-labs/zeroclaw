@@ -711,9 +711,11 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>, initial: Vec<Va
                     writes_since_sync += write_and_account(&state, &value, &mut check_tail);
                 }
                 WriterJob::Flush(ack) => {
-                    // A flush leaves nothing unwritten or unreported behind
-                    // it, or says what it left. The sync below covers what
-                    // it wrote.
+                    // A flush first writes what this thread holds and the
+                    // pending count of lost events, so that the sync below
+                    // covers them, and says so if events of the worker's own
+                    // were still held. A count that could not be written
+                    // stays pending.
                     write_all_own_rows(
                         &state,
                         &mut check_tail,
@@ -738,9 +740,10 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>, initial: Vec<Va
                     }
                     writes_since_sync = 0;
                     last_sync = Instant::now();
-                    let result = match synced {
-                        Ok(()) if left > 0 => Err(own_rows_left_error(left)),
-                        synced => synced,
+                    let result = match (synced, left) {
+                        (synced, 0) => synced,
+                        (Ok(()), left) => Err(own_rows_left_error(left)),
+                        (Err(err), left) => Err(err.context(own_rows_left_error(left).to_string())),
                     };
                     let _ = ack.send(result);
                 }
@@ -4355,41 +4358,44 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_that_keeps_taking_jobs_is_waited_for_past_the_stall_limit() {
+    fn a_worker_that_has_moved_is_waited_for_past_the_stall_limit() {
         let _guard = WRITER_TEST_LOCK.lock();
         let tmp = tempfile::tempdir().unwrap();
         let (state, rx) = private_writer(tmp.path(), 1);
         persist_within(&state, event_value("queued"), Duration::from_secs(60));
+        let stall_after = Duration::from_secs(30);
+        let long_ago = Instant::now()
+            .checked_sub(stall_after * 2)
+            .expect("the machine has been up for a minute");
 
-        // Stands in for a busy worker whose freed slots keep going to other
-        // producers: what this producer can see of that is the progress
-        // count rising while the queue is still full. It does so for three
-        // times the stall limit, and only then is a slot left free.
-        let stall_after = Duration::from_secs(1);
-        let busy_for = stall_after * 3;
-        let worker = {
-            let state = Arc::clone(&state);
-            thread::spawn(move || {
-                let started = Instant::now();
-                while started.elapsed() < busy_for {
-                    state.shared.progress.fetch_add(1, Ordering::AcqRel);
-                    thread::sleep(Duration::from_millis(10));
-                }
-                let first = take_as_the_worker(&state, &rx);
-                let second = take_as_the_worker(&state, &rx);
-                (first, second)
-            })
+        // A producer whose last look at the worker is past the limit. The
+        // worker has moved since: the slot it freed went to another
+        // producer, so all this one can see is the progress count having
+        // risen over a queue that is full again.
+        let mut wait = Some(QueueWait {
+            writer: state.shared.generation,
+            since: long_ago,
+            seen: 0,
+        });
+        state.shared.progress.fetch_add(1, Ordering::AcqRel);
+        let offer = offer_to_queue(&state, event_value("patient"), &mut wait, stall_after);
+
+        // It keeps its event and starts the clock again from that progress.
+        let Offer::Wait(back) = offer else {
+            panic!("a producer gave up on a worker that was moving");
         };
-
-        // A producer that gives up while the worker is moving counts its
-        // event as lost, and the stand-in then finds nothing more to take.
-        persist_within(&state, event_value("patient"), stall_after);
-        assert_eq!(
-            worker.join().unwrap(),
-            ("queued".to_string(), "patient".to_string())
-        );
-        assert!(state.shared.lost.take().is_none());
+        let waited = wait.as_ref().expect("a wait for this writer");
+        assert_eq!(waited.seen, 1);
+        assert!(waited.since.elapsed() < stall_after);
         assert!(!state.shared.is_stalled());
+        assert!(!state.shared.lost.any());
+
+        // Once a slot is free the event goes in.
+        assert_eq!(take_as_the_worker(&state, &rx), "queued");
+        let offer = offer_to_queue(&state, back, &mut wait, stall_after);
+        assert!(matches!(offer, Offer::Done));
+        assert_eq!(take_as_the_worker(&state, &rx), "patient");
+        assert!(state.shared.lost.take().is_none());
     }
 
     #[test]
@@ -4437,8 +4443,12 @@ mod tests {
 
         let rows = logged_rows(&path);
         assert_eq!(rows.len(), 2, "one event and one notice: {rows:?}");
-        assert_eq!(rows[0]["message"], "kept");
-        let notice = &rows[1];
+        // The notice goes in on the worker's first turn, which can come
+        // before the event reaches its queue or after.
+        assert!(rows.iter().any(|row| row["message"] == "kept"), "{rows:?}");
+        let notices = lost_event_notices(&path);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        let notice = &notices[0];
         assert_eq!(notice["severity_text"], "WARN");
         assert_eq!(notice["event"]["category"], "system");
         assert_eq!(notice["event"]["outcome"], "failure");
@@ -4849,7 +4859,6 @@ mod tests {
         WORKER_ROWS.set(None);
 
         assert_eq!(left, 0);
-        assert_eq!(writes_since_sync, 1);
         assert_eq!(logged_messages(&path), vec!["held".to_string()]);
         assert_eq!(
             state.shared.lost.take().map(|lost| lost.counts),

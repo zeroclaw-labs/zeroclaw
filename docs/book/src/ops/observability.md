@@ -326,7 +326,10 @@ thread died are not counted at all, nor is an event that could not be
 serialized. Under `rolling`, the row ages out of the
 window like any other. A row that was written but whose trim or
 rotation failed is not counted as lost, and neither is one that reached
-the file without the newline that ends it: the next write adds that.
+the file without the newline that ends it. The writer starts its next
+row in that file on a new line. A second process that appends to the
+same file first does not, and the two rows then share one line that
+cannot be parsed.
 
 ### `zeroclaw.*` attribution
 
