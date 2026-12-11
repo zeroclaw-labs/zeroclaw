@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { AgentProvider } from '@/contexts/AgentContext';
 import { AgentChatInner, type AgentChatStatus } from '@/pages/AgentChat';
 import { ChatTabBar, type TabIndicator, type WorkspaceLayout } from '@/components/ChatTabBar';
-import { basePath } from '@/lib/basePath';
 import {
   applySessionChange,
   loadPersisted,
@@ -13,7 +13,7 @@ import {
   type ChatTab,
   type PersistedState,
 } from '@/pages/chatWorkspace.state';
-import { splitUrlPrompt } from '@/pages/chatUrlPrompt.logic';
+import { readChatUrl } from '@/pages/chatUrlPrompt.logic';
 
 interface PaneStatus {
   /** Last message count the workspace has "seen" while this alias was visible. */
@@ -32,6 +32,8 @@ type SplitSlot = 0 | 1;
 type WorkspaceState = Omit<PersistedState, 'version'> & {
   /** The focused split slot when we left Split, while Tabs can select any chat. */
   lastSplitSlot: SplitSlot;
+  /** The pane assigned to the current router navigation. */
+  routePane: { locationKey: string; paneKey: string };
 };
 
 /** Fill missing slots without moving a surviving companion. */
@@ -70,7 +72,11 @@ function activateChat(state: WorkspaceState, key: string): WorkspaceState {
   return { ...state, activeKey: key, splitKeys };
 }
 
-function restoreWorkspace(initialAlias: string, allowedAliases?: ReadonlySet<string>): WorkspaceState {
+function restoreWorkspace(
+  initialAlias: string,
+  locationKey: string,
+  allowedAliases?: ReadonlySet<string>,
+): WorkspaceState {
   const persisted = loadPersisted();
   const restored = (persisted.tabs ?? []).filter((tab) => !allowedAliases || allowedAliases.has(tab.alias));
   // A deep link opens the existing pane for its alias, or adds one if needed.
@@ -86,7 +92,7 @@ function restoreWorkspace(initialAlias: string, allowedAliases?: ReadonlySet<str
   const pair = restoreSplitKeys(tabs, persisted.splitKeys ?? ['', null], activeKey, layout);
   const lastSplitSlot = pair[1] === persisted.activeKey ? 1 : 0;
   const splitKeys = layout === 'split' ? showInSplit(pair, activeKey, lastSplitSlot) : pair;
-  return { tabs, activeKey, layout, splitKeys, lastSplitSlot };
+  return { tabs, activeKey, layout, splitKeys, lastSplitSlot, routePane: { locationKey, paneKey: activeKey } };
 }
 
 export interface ChatWorkspaceProps {
@@ -109,36 +115,32 @@ export interface ChatWorkspaceProps {
  * and its socket only closes — when its tab is explicitly closed.
  */
 export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWorkspaceProps) {
-  const [workspace, setWorkspace] = useState(() => restoreWorkspace(initialAlias, allowedAliases));
-  const { tabs, activeKey, layout, splitKeys } = workspace;
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [workspace, setWorkspace] = useState(() => restoreWorkspace(initialAlias, location.key, allowedAliases));
+  const { tabs, activeKey, layout, splitKeys, routePane } = workspace;
+  const routePaneIsCurrent = routePane.locationKey === location.key;
   const workspaceRef = useRef(workspace);
   useEffect(() => { workspaceRef.current = workspace; }, [workspace]);
 
-  // A prompt the page URL carried (`/agent/<alias>?q=…`), for the pane the link
-  // opened: the one active on mount. It is read once here and handed over once
-  // by `takeUrlPrompt`, which also drops the parameter from the address bar, so
-  // neither a reload nor StrictMode's second effect run puts the text in twice.
-  const [urlPrompt] = useState(() => ({
-    paneKey: activeKey,
-    text: splitUrlPrompt(window.location.search).prompt,
-  }));
-  const urlPromptTakenRef = useRef(false);
-  const takeUrlPrompt = useCallback((): string | null => {
-    if (urlPromptTakenRef.current) return null;
-    urlPromptTakenRef.current = true;
-    const { search } = splitUrlPrompt(window.location.search);
-    if (search !== window.location.search) {
-      const rest = `${window.location.pathname}${search}${window.location.hash}`;
-      try { window.history.replaceState(window.history.state, '', rest); } catch { /* noop */ }
-    }
-    return urlPrompt.text;
-  }, [urlPrompt]);
+  const urlRequest = useMemo(() => {
+    const link = readChatUrl(location.pathname, location.search);
+    if (!link) return undefined;
+    return {
+      fresh: link.fresh,
+      prompt: link.prompt,
+      finish: () => navigate({ pathname: link.pathname, search: link.search, hash: location.hash }, {
+        replace: true, state: location.state,
+      }),
+    };
+  }, [location, navigate]);
 
   // Resolve the active tab, tolerating a stored key that no longer exists.
   const activeTab = useMemo(
     () => tabs.find((tb) => tb.key === activeKey) ?? tabs[0],
     [tabs, activeKey],
   );
+  const promptPaneKey = routePaneIsCurrent && activeTab?.alias === initialAlias ? routePane.paneKey : undefined;
 
   // Per-alias streaming / unread bookkeeping. Kept in a ref (source of truth,
   // mutated synchronously from onStatus) plus mirrored to state for rendering.
@@ -225,27 +227,28 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
     syncIndicators();
   }, [visibleKeys, syncIndicators]);
 
-  // Open + activate the route alias on mount and on every change, without
-  // remounting the workspace (the workspace is keyed by nothing volatile).
-  // Activates the agent's FIRST open pane rather than forking another: a deep
-  // link means "show me this agent", not "give me one more of it".
+  // A link stays with the pane chosen when the location changed, even if
+  // focus moves to another pane of the same agent while hydration is pending.
   useEffect(() => {
-    // Already showing this agent — including on mount, where the initial state
-    // above resolved it. Bailing keeps this idempotent under StrictMode's
-    // double-invoked effects, which would otherwise re-activate the agent's
-    // first pane and undo the restored selection.
-    const { tabs, activeKey } = workspaceRef.current;
-    const current = tabs.find((tb) => tb.key === activeKey);
-    if (current?.alias === initialAlias) return;
+    if (routePaneIsCurrent) {
+      if (activeTab && activeTab.alias !== initialAlias) {
+        navigate(`/agent/${encodeURIComponent(activeTab.alias)}`, { replace: true });
+      } else if (urlRequest && !tabs.some((tab) => tab.key === routePane.paneKey)) {
+        // The operator closed the target pane while its link was pending.
+        urlRequest.finish();
+      }
+      return;
+    }
 
-    const tab = tabs.find((tb) => tb.alias === initialAlias) ?? makeTab(initialAlias);
+    const tab = tabs.find((tb) => tb.key === activeKey && tb.alias === initialAlias)
+      ?? tabs.find((tb) => tb.alias === initialAlias)
+      ?? makeTab(initialAlias);
     setWorkspace((prev) => {
-      const existing = prev.tabs.find((tb) => tb.alias === initialAlias);
-      return existing
-        ? activateChat(prev, existing.key)
-        : activateChat({ ...prev, tabs: [...prev.tabs, tab] }, tab.key);
+      if (prev.routePane.locationKey === location.key) return prev;
+      const next = prev.tabs.some((tb) => tb.key === tab.key) ? prev : { ...prev, tabs: [...prev.tabs, tab] };
+      return { ...activateChat(next, tab.key), routePane: { locationKey: location.key, paneKey: tab.key } };
     });
-  }, [initialAlias]);
+  }, [activeKey, activeTab, initialAlias, location.key, navigate, routePane, routePaneIsCurrent, tabs, urlRequest]);
 
   // Persist workspace shape on any structural change.
   useEffect(() => {
@@ -292,22 +295,6 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
     onSessionChangeCacheRef.current[key] = fn;
     return fn;
   }, [handleSessionChange]);
-
-  // Mirror the active alias to the URL via history.replaceState only — never a
-  // React Router navigate, which would remount AgentChat and kill connections.
-  useEffect(() => {
-    // Include the reverse-proxy prefix so `target` matches the real
-    // `window.location.pathname` under a gateway base path (e.g. "/zeroclaw").
-    // Without it the comparison would never match, firing replaceState every
-    // render and rewriting the bar to a prefix-less path that breaks
-    // reload/deep-link (Router's basename no longer matches). basePath is
-    // already normalized to "" (root) or a no-trailing-slash prefix, so plain
-    // concatenation can't produce a double slash.
-    const target = `${basePath}/agent/${activeTab?.alias ?? initialAlias}`;
-    if (window.location.pathname !== target) {
-      try { window.history.replaceState(window.history.state, '', target); } catch { /* noop */ }
-    }
-  }, [activeTab, initialAlias]);
 
   // ── Tab bar handlers ──────────────────────────────────────────────────
   const selectTab = useCallback((key: string) => {
@@ -426,7 +413,7 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
                 <AgentChatInner
                   agentAlias={tab.alias}
                   onStatus={onStatusFor(tab.key)}
-                  takeUrlPrompt={tab.key === urlPrompt.paneKey ? takeUrlPrompt : undefined}
+                  urlRequest={tab.key === promptPaneKey ? urlRequest : undefined}
                 />
               </AgentProvider>
             </div>

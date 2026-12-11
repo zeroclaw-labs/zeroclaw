@@ -83,3 +83,7 @@ wiremock = "0.6"
 # (e.g. the enrollment read timeout) assert instantly instead of sleeping out
 # the real timeout. Test-only: it does not reach the shipped binary.
 tokio = { version = "1.50", default-features = false, features = ["test-util"] }
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
