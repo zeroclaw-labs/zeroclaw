@@ -1856,6 +1856,86 @@ impl SendWithoutUrl for reqwest::RequestBuilder {
     }
 }
 
+/// What replaces the bot token in text read from a Bot API response.
+const REDACTED_BOT_TOKEN: &str = "[REDACTED_BOT_TOKEN]";
+
+/// Reads a Bot API response body with the bot token removed.
+///
+/// A rejected request's body is logged and returned in errors, and tools hand
+/// those errors to the model. The Bot API itself does not repeat the request
+/// URL, but anything between this process and it can: a filtering proxy's
+/// block page, a reverse proxy in front of a self-hosted Bot API server, a
+/// captive portal. The URL they quote holds the token. Every body this file
+/// reads as text or JSON goes through these methods; the test
+/// `every_bot_api_response_body_is_read_without_the_token` rejects a direct
+/// `text` or `json` read. File contents read with `bytes` are left alone.
+trait BodyWithoutToken {
+    fn text_without_token(
+        self,
+        bot_token: &str,
+    ) -> impl std::future::Future<Output = reqwest::Result<String>> + Send;
+
+    fn json_without_token(
+        self,
+        bot_token: &str,
+    ) -> impl std::future::Future<Output = reqwest::Result<serde_json::Value>> + Send;
+}
+
+impl BodyWithoutToken for reqwest::Response {
+    async fn text_without_token(self, bot_token: &str) -> reqwest::Result<String> {
+        let text = reqwest::Response::text(self).await?;
+        Ok(redact_bot_token(text, bot_token))
+    }
+
+    async fn json_without_token(self, bot_token: &str) -> reqwest::Result<serde_json::Value> {
+        let mut value = reqwest::Response::json::<serde_json::Value>(self).await?;
+        redact_bot_token_in_json(&mut value, bot_token);
+        Ok(value)
+    }
+}
+
+/// Replace the bot token in `text`, as written and with its colon
+/// percent-encoded the way a quoted URL may carry it. Text without the token
+/// is returned as it was.
+fn redact_bot_token(text: String, bot_token: &str) -> String {
+    if bot_token.is_empty() {
+        return text;
+    }
+    let mut text = text;
+    if text.contains(bot_token) {
+        text = text.replace(bot_token, REDACTED_BOT_TOKEN);
+    }
+    if bot_token.contains(':') {
+        for colon in ["%3A", "%3a"] {
+            let encoded = bot_token.replace(':', colon);
+            if text.contains(&encoded) {
+                text = text.replace(&encoded, REDACTED_BOT_TOKEN);
+            }
+        }
+    }
+    text
+}
+
+/// Apply [`redact_bot_token`] to every string value in a parsed response.
+fn redact_bot_token_in_json(value: &mut serde_json::Value, bot_token: &str) {
+    match value {
+        serde_json::Value::String(text) => {
+            *text = redact_bot_token(std::mem::take(text), bot_token);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_bot_token_in_json(item, bot_token);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for (_, field) in fields.iter_mut() {
+                redact_bot_token_in_json(field, bot_token);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
 /// Scrub Telegram credentials from a clear-path error before it reaches a log
 /// or a tool result. The shared leak detector redacts the `/bot<token>/` URL
 /// form; the literal token is also removed because a failed response body may
@@ -1865,7 +1945,7 @@ fn scrub_clear_error(text: &str, bot_token: &str) -> String {
     if bot_token.is_empty() {
         return scrubbed;
     }
-    scrubbed.replace(bot_token, "[REDACTED_BOT_TOKEN]")
+    scrubbed.replace(bot_token, REDACTED_BOT_TOKEN)
 }
 
 /// Send the `setMessageReaction` clear that withdraws the bot's reaction.
@@ -1899,12 +1979,15 @@ async fn clear_telegram_reaction(
                 ))
             })?;
         let status = response.status();
-        let body = response.text().await.map_err(|err| {
-            anyhow::Error::msg(format!(
-                "Telegram setMessageReaction (clear) response read failed: {}",
-                scrub_clear_error(&err.without_url().to_string(), bot_token)
-            ))
-        })?;
+        let body = response
+            .text_without_token(bot_token)
+            .await
+            .map_err(|err| {
+                anyhow::Error::msg(format!(
+                    "Telegram setMessageReaction (clear) response read failed: {}",
+                    scrub_clear_error(&err.without_url().to_string(), bot_token)
+                ))
+            })?;
         if !status.is_success() {
             anyhow::bail!(
                 "Telegram setMessageReaction (clear) failed ({status}): {}",
@@ -3477,7 +3560,7 @@ impl TelegramChannel {
             Ok(response) => {
                 let status = response.status();
                 let envelope_ok = response
-                    .json::<serde_json::Value>()
+                    .json_without_token(&self.bot_token)
                     .await
                     .ok()
                     .as_ref()
@@ -3539,7 +3622,7 @@ impl TelegramChannel {
             Ok(response) => {
                 let status = response.status();
                 let envelope_ok = response
-                    .json::<serde_json::Value>()
+                    .json_without_token(&self.bot_token)
                     .await
                     .ok()
                     .as_ref()
@@ -3615,7 +3698,7 @@ impl TelegramChannel {
             Ok(response) => {
                 let status = response.status();
                 let envelope_ok = response
-                    .json::<serde_json::Value>()
+                    .json_without_token(&self.bot_token)
                     .await
                     .ok()
                     .as_ref()
@@ -5001,7 +5084,10 @@ impl TelegramChannel {
                 Ok(response) => {
                     if !response.status().is_success() {
                         let status = response.status();
-                        let err_body = response.text().await.unwrap_or_default();
+                        let err_body = response
+                            .text_without_token(&bot_token)
+                            .await
+                            .unwrap_or_default();
                         ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"chat_id": chat_id, "message_id": message_id, "status": status.to_string(), "err_body": err_body})), "add ACK reaction failed for chat_id=, message_id=: status=, body=");
                     }
                 }
@@ -5407,7 +5493,10 @@ impl TelegramChannel {
             }
             Ok(resp) => {
                 let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
+                let text = resp
+                    .text_without_token(&self.bot_token)
+                    .await
+                    .unwrap_or_default();
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -5639,7 +5728,7 @@ impl TelegramChannel {
         let resp = client.post(&url).multipart(form).send_without_url().await?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = resp.text_without_token(bot_token).await.unwrap_or_default();
             anyhow::bail!("{method} failed: status={status}, body={body}");
         }
 
@@ -5652,7 +5741,10 @@ impl TelegramChannel {
         Ok(())
     }
 
-    async fn classify_edit_message_response(resp: reqwest::Response) -> EditMessageResult {
+    async fn classify_edit_message_response(
+        resp: reqwest::Response,
+        bot_token: &str,
+    ) -> EditMessageResult {
         let status = resp.status();
         if status.is_success() {
             // the Bot API envelope is the outcome: only an explicit boolean
@@ -5682,7 +5774,7 @@ impl TelegramChannel {
             }
         }
 
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text_without_token(bot_token).await.unwrap_or_default();
         if body.contains("message is not modified") {
             return EditMessageResult::NotModified;
         }
@@ -5739,7 +5831,7 @@ impl TelegramChannel {
             anyhow::bail!("Failed to fetch bot info: {}", resp.status());
         }
 
-        let data: serde_json::Value = resp.json().await?;
+        let data: serde_json::Value = resp.json_without_token(&self.bot_token).await?;
         let result = data
             .get("result")
             .context("missing result in getMe response")?;
@@ -6470,7 +6562,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         };
 
         let status = resp.status();
-        let body: Option<serde_json::Value> = resp.json().await.ok();
+        let body: Option<serde_json::Value> = resp.json_without_token(&self.bot_token).await.ok();
 
         // The happy path: a usable file_path regardless of envelope noise.
         if let Some(path) = body
@@ -8014,7 +8106,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             if status.is_success() {
                 return Ok(SendMessageAttempt::Sent);
             }
-            let text = resp.text().await.unwrap_or_default();
+            let text = resp
+                .text_without_token(&self.bot_token)
+                .await
+                .unwrap_or_default();
             let Some(wait) = telegram_retry_after(status, &text) else {
                 return Ok(SendMessageAttempt::Failed { status, body: text });
             };
@@ -8166,7 +8261,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("{method} by URL failed: {err}");
         }
 
@@ -8332,7 +8427,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram {api_method} failed: {err}");
         }
 
@@ -8382,7 +8477,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendDocument failed: {err}");
         }
 
@@ -8426,7 +8521,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendDocument failed: {err}");
         }
 
@@ -8475,7 +8570,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendPhoto failed: {err}");
         }
 
@@ -8519,7 +8614,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendPhoto failed: {err}");
         }
 
@@ -8568,7 +8663,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendVideo failed: {err}");
         }
 
@@ -8617,7 +8712,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendAudio failed: {err}");
         }
 
@@ -8666,7 +8761,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendVoice failed: {err}");
         }
 
@@ -8708,7 +8803,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendDocument by URL failed: {err}");
         }
 
@@ -8750,7 +8845,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendPhoto by URL failed: {err}");
         }
 
@@ -8960,7 +9055,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 {
                     Ok(resp) => {
                         if let EditMessageResult::Failed(status) =
-                            Self::classify_edit_message_response(resp).await
+                            Self::classify_edit_message_response(resp, &self.bot_token).await
                         {
                             ::zeroclaw_log::record!(
                                 WARN,
@@ -9562,7 +9657,7 @@ impl Channel for TelegramChannel {
                 response.status()
             );
         }
-        let response_body: serde_json::Value = response.json().await?;
+        let response_body: serde_json::Value = response.json_without_token(&self.bot_token).await?;
         if !Self::telegram_api_envelope_ok(&response_body) {
             anyhow::bail!("Telegram sendMessage (model picker) returned a non-ok envelope");
         }
@@ -9667,11 +9762,14 @@ impl Channel for TelegramChannel {
                     .await?;
 
                 if !resp.status().is_success() {
-                    let err = resp.text().await.unwrap_or_default();
+                    let err = resp
+                        .text_without_token(&self.bot_token)
+                        .await
+                        .unwrap_or_default();
                     anyhow::bail!("Telegram sendMessage (draft) failed: {err}");
                 }
 
-                let resp_json: serde_json::Value = resp.json().await?;
+                let resp_json: serde_json::Value = resp.json_without_token(&self.bot_token).await?;
                 let message_id = resp_json
                     .get("result")
                     .and_then(|r| r.get("message_id"))
@@ -9769,7 +9867,10 @@ impl Channel for TelegramChannel {
                         .insert(chat_id.clone(), std::time::Instant::now());
                 } else {
                     let status = resp.status();
-                    let err = resp.text().await.unwrap_or_default();
+                    let err = resp
+                        .text_without_token(&self.bot_token)
+                        .await
+                        .unwrap_or_default();
                     ::zeroclaw_log::record!(
                         DEBUG,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -9981,7 +10082,7 @@ impl Channel for TelegramChannel {
                     .send_without_url()
                     .await
                 {
-                    match Self::classify_edit_message_response(resp).await {
+                    match Self::classify_edit_message_response(resp, &self.bot_token).await {
                         EditMessageResult::Success | EditMessageResult::NotModified => {
                             return Ok(());
                         }
@@ -10042,7 +10143,7 @@ impl Channel for TelegramChannel {
             .send_without_url()
             .await?;
 
-        match Self::classify_edit_message_response(resp).await {
+        match Self::classify_edit_message_response(resp, &self.bot_token).await {
             EditMessageResult::Success | EditMessageResult::NotModified => return Ok(()),
             EditMessageResult::Failed(status) => {
                 ::zeroclaw_log::record!(
@@ -10068,7 +10169,7 @@ impl Channel for TelegramChannel {
             .send_without_url()
             .await?;
 
-        match Self::classify_edit_message_response(resp).await {
+        match Self::classify_edit_message_response(resp, &self.bot_token).await {
             EditMessageResult::Success | EditMessageResult::NotModified => return Ok(()),
             EditMessageResult::Failed(status) => {
                 ::zeroclaw_log::record!(
@@ -10157,7 +10258,10 @@ impl Channel for TelegramChannel {
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = response
+                .text_without_token(&self.bot_token)
+                .await
+                .unwrap_or_default();
             ::zeroclaw_log::record!(
                 DEBUG,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -10282,7 +10386,7 @@ impl Channel for TelegramChannel {
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 }
                 Ok(resp) => {
-                    match resp.json::<serde_json::Value>().await {
+                    match resp.json_without_token(&self.bot_token).await {
                         Err(e) => {
                             ::zeroclaw_log::record!(
                                 WARN,
@@ -10420,7 +10524,7 @@ impl Channel for TelegramChannel {
                 }
             };
 
-            let data: serde_json::Value = match resp.json().await {
+            let data: serde_json::Value = match resp.json_without_token(&self.bot_token).await {
                 Ok(d) => d,
                 Err(e) => {
                     ::zeroclaw_log::record!(
@@ -10810,7 +10914,10 @@ impl TelegramChannel {
                 Ok(r) if r.status().is_success() => Ok(()),
                 Ok(r) => {
                     let status = r.status();
-                    let err = r.text().await.unwrap_or_default();
+                    let err = r
+                        .text_without_token(&self.bot_token)
+                        .await
+                        .unwrap_or_default();
                     ::zeroclaw_log::record!(
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -10851,7 +10958,10 @@ impl TelegramChannel {
                         Ok(r) if r.status().is_success() => Ok(()),
                         Ok(r) => {
                             let status = r.status();
-                            let err = r.text().await.unwrap_or_default();
+                            let err = r
+                                .text_without_token(&self.bot_token)
+                                .await
+                                .unwrap_or_default();
                             anyhow::bail!(
                                 "Telegram sendMessage (approval) failed ({status}): {err}"
                             );
@@ -12270,19 +12380,251 @@ mod tests {
         let boundary = SRC
             .find("\n#[cfg(test)]")
             .expect("top-level #[cfg(test)] boundary not found");
-        let production = &SRC[..boundary];
-        let bare_sends: Vec<usize> = production
-            .match_indices(".send()")
-            .map(|(offset, _)| production[..offset].matches('\n').count() + 1)
+        // Whitespace is dropped so a call split across lines is still seen.
+        let production: String = SRC[..boundary]
+            .chars()
+            .filter(|c| !c.is_whitespace())
             .collect();
-        assert!(
-            bare_sends.is_empty(),
-            "bare `.send()` on lines {bare_sends:?} of telegram.rs: use `.send_without_url()` \
-             so a transport error cannot carry the bot token"
+        assert_eq!(
+            production.matches(".send()").count(),
+            0,
+            "bare `.send()` in telegram.rs: use `.send_without_url()` so a transport error \
+             cannot carry the bot token"
         );
         assert!(
             production.matches(".send_without_url()").count() >= 40,
             "expected to find the Bot API request sites; the scan is likely broken"
+        );
+    }
+
+    /// A rejected response's body is logged and returned in errors, and whatever
+    /// answered may have quoted the request URL in it. Every body this file reads
+    /// as text or JSON must go through `BodyWithoutToken`.
+    #[test]
+    fn every_bot_api_response_body_is_read_without_the_token() {
+        const SRC: &str = include_str!("telegram.rs");
+        let boundary = SRC
+            .find("\n#[cfg(test)]")
+            .expect("top-level #[cfg(test)] boundary not found");
+        let production: String = SRC[..boundary]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        // The two readers call reqwest's methods by path, so a dotted call here
+        // is a body read that skips them.
+        for direct in [".text()", ".json()", ".json::<"] {
+            assert_eq!(
+                production.matches(direct).count(),
+                0,
+                "direct `{direct}` body read in telegram.rs: use `text_without_token` or \
+                 `json_without_token` so a quoted request URL cannot carry the bot token"
+            );
+        }
+        assert!(
+            production.matches("_without_token(").count() >= 25,
+            "expected to find the Bot API body reads; the scan is likely broken"
+        );
+    }
+
+    #[test]
+    fn redact_bot_token_removes_plain_and_percent_encoded_forms() {
+        const TOKEN: &str = "123456:TEST-TOKEN";
+        let quoted = format!(
+            "blocked https://api.telegram.org/bot{TOKEN}/sendMessage, \
+             /bot123456%3ATEST-TOKEN/getMe and /bot123456%3aTEST-TOKEN/getMe"
+        );
+        let redacted = redact_bot_token(quoted, TOKEN);
+        assert!(!redacted.contains("TEST-TOKEN"), "{redacted}");
+        assert_eq!(
+            redacted.matches(REDACTED_BOT_TOKEN).count(),
+            3,
+            "{redacted}"
+        );
+
+        // Text without the token, and an empty token, change nothing.
+        let untouched = "Bad Request: message is not modified (bot 123456)";
+        assert_eq!(redact_bot_token(untouched.to_string(), TOKEN), untouched);
+        assert_eq!(redact_bot_token("abc".to_string(), ""), "abc");
+    }
+
+    #[test]
+    fn redact_bot_token_in_json_reaches_nested_strings_and_keeps_other_values() {
+        const TOKEN: &str = "123456:TEST-TOKEN";
+        let mut value = serde_json::json!({
+            "ok": false,
+            "error_code": 429,
+            "description": format!("no route for /bot{TOKEN}/sendMessage"),
+            "parameters": {"retry_after": 61, "trace": [TOKEN, 7, null, {"url": format!("x/{TOKEN}")}]}
+        });
+        redact_bot_token_in_json(&mut value, TOKEN);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "no route for /bot[REDACTED_BOT_TOKEN]/sendMessage",
+                "parameters": {
+                    "retry_after": 61,
+                    "trace": ["[REDACTED_BOT_TOKEN]", 7, null, {"url": "x/[REDACTED_BOT_TOKEN]"}]
+                }
+            })
+        );
+    }
+
+    const QUOTED_URL_TEST_TOKEN: &str = "424242:QUOTED-URL-TEST-TOKEN";
+
+    /// A Bot API stand-in that refuses every request the way a filtering proxy
+    /// or a reverse proxy does: with a body that quotes the URL it was asked
+    /// for, as plain text or inside a Bot API error envelope.
+    async fn url_quoting_bot_api(status: u16, envelope: bool) -> wiremock::MockServer {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(move |request: &Request| {
+                let quoted = format!("the request to {} was refused", request.url);
+                assert!(
+                    quoted.contains(QUOTED_URL_TEST_TOKEN),
+                    "the stand-in must quote the token: {quoted}"
+                );
+                if envelope {
+                    ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                        "ok": false,
+                        "error_code": status,
+                        "description": quoted,
+                    }))
+                } else {
+                    ResponseTemplate::new(status).set_body_string(quoted)
+                }
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Record `site` in `leaks` when its result shows the bot token in `{}`,
+    /// `{:#}` or `{:?}`. A site that reports the refusal only in the log
+    /// returns `Ok`; the log is checked separately.
+    fn record_token_in_result<T: std::fmt::Debug, E: std::fmt::Display + std::fmt::Debug>(
+        leaks: &mut Vec<String>,
+        site: &str,
+        result: Result<T, E>,
+    ) {
+        let rendered = match &result {
+            Ok(value) => vec![format!("{value:?}")],
+            Err(err) => vec![format!("{err}"), format!("{err:#}"), format!("{err:?}")],
+        };
+        if let Some(leak) = rendered
+            .iter()
+            .find(|text| text.contains(QUOTED_URL_TEST_TOKEN))
+        {
+            leaks.push(format!("{site}: {leak}"));
+        }
+    }
+
+    /// The Bot API does not repeat the request URL in its errors, but a proxy
+    /// between this process and it can, and the URL holds the bot token. The
+    /// body of a refused request is returned in errors and written to the log,
+    /// so neither may carry the token, whichever shape the body has.
+    #[tokio::test]
+    async fn refused_bot_api_responses_do_not_carry_the_bot_token() {
+        let deadline = Instant::now() + TELEGRAM_MOCK_TEST_TIMEOUT;
+        let _writer_guard = zeroclaw_log::__private_test_try_writer_lock_until(deadline)
+            .expect("log writer lock acquisition timed out");
+        let _hook_guard = zeroclaw_log::__private_test_try_hook_lock_until(deadline)
+            .expect("log hook lock acquisition timed out");
+        let _hook_cleanup = BroadcastHookGuard;
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "shell".to_string(),
+            arguments_summary: "ls -la".to_string(),
+            raw_arguments: None,
+            position: None,
+        };
+        let mut leaks = Vec::new();
+        let mut redacted_results = 0usize;
+
+        for (status, envelope) in [(403u16, false), (400u16, true)] {
+            let server = url_quoting_bot_api(status, envelope).await;
+            let ch = TelegramChannel::new(
+                QUOTED_URL_TEST_TOKEN.into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["*".into()]),
+                false,
+            )
+            .with_mock_api_base(server.uri());
+            let shape = if envelope { "envelope" } else { "text" };
+
+            let sent = ch.send(&SendMessage::new("hello", "123")).await;
+            if let Err(err) = &sent {
+                redacted_results += usize::from(format!("{err:#}").contains(REDACTED_BOT_TOKEN));
+            }
+            record_token_in_result(&mut leaks, &format!("{shape}: Channel::send"), sent);
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: getMe"),
+                ch.fetch_bot_username().await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: sendDocument by URL"),
+                ch.send_document_by_url("123", None, "https://example.com/a.pdf", None)
+                    .await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: sendDocument upload"),
+                ch.send_document_bytes("123", None, b"bytes".to_vec(), "a.txt", None)
+                    .await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: Channel::cancel_draft"),
+                ch.cancel_draft("123", "42").await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: file download"),
+                ch.download_file("documents/file_1.pdf").await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: getFile"),
+                ch.get_file_path("file-id").await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: Channel::request_approval"),
+                ch.request_approval("123", &request).await,
+            );
+            // Reports its refusal only in the log.
+            ch.register_bot_commands().await;
+        }
+
+        assert!(
+            leaks.is_empty(),
+            "refused responses carry the bot token:\n{}",
+            leaks.join("\n")
+        );
+        assert!(
+            redacted_results >= 2,
+            "expected Channel::send to return the refused body with the token replaced, \
+             for both body shapes"
+        );
+
+        let events: Vec<serde_json::Value> =
+            (0..rx.len()).filter_map(|_| rx.try_recv().ok()).collect();
+        let serialized = serde_json::to_string(&events).unwrap();
+        assert!(
+            serialized.contains(REDACTED_BOT_TOKEN),
+            "expected a logged refusal with the token replaced; the log capture saw none"
+        );
+        assert!(
+            !serialized.contains(QUOTED_URL_TEST_TOKEN),
+            "a log record carries the bot token: {serialized}"
         );
     }
 
@@ -29409,7 +29751,8 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let classified = TelegramChannel::classify_edit_message_response(resp).await;
+        let classified =
+            TelegramChannel::classify_edit_message_response(resp, "123456:TEST-TOKEN").await;
         assert_eq!(
             classified,
             EditMessageResult::Failed(reqwest::StatusCode::OK)
@@ -29448,7 +29791,8 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let classified = TelegramChannel::classify_edit_message_response(resp).await;
+        let classified =
+            TelegramChannel::classify_edit_message_response(resp, "123456:TEST-TOKEN").await;
         assert_eq!(classified, EditMessageResult::NotModified);
     }
 
@@ -29483,7 +29827,8 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let classified = TelegramChannel::classify_edit_message_response(resp).await;
+        let classified =
+            TelegramChannel::classify_edit_message_response(resp, "123456:TEST-TOKEN").await;
         assert_eq!(classified, EditMessageResult::Success);
     }
 
@@ -29517,7 +29862,8 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let classified = TelegramChannel::classify_edit_message_response(resp).await;
+        let classified =
+            TelegramChannel::classify_edit_message_response(resp, "123456:TEST-TOKEN").await;
         assert_eq!(
             classified,
             EditMessageResult::Failed(reqwest::StatusCode::OK)
@@ -29554,7 +29900,8 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let classified = TelegramChannel::classify_edit_message_response(resp).await;
+        let classified =
+            TelegramChannel::classify_edit_message_response(resp, "123456:TEST-TOKEN").await;
         assert_eq!(
             classified,
             EditMessageResult::Failed(reqwest::StatusCode::OK)
