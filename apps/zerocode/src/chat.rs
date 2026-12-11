@@ -31143,6 +31143,7 @@ mod tests {
                     area,
                     PaneKind::Chat,
                     PlanPlacement::Legacy,
+                    false,
                 )
             })
             .expect("draw chat");
