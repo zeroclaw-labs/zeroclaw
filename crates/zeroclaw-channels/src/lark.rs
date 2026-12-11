@@ -239,20 +239,35 @@ type FragEntry = (Vec<Option<Vec<u8>>>, Instant);
 /// claiming more is dropped as malformed.
 const MAX_LARK_WS_FRAGMENTS: usize = 1024;
 
-/// Feed one WS DATA frame into fragment reassembly. Returns the message
-/// payload once all `sum` fragments have arrived, or `None` while some are
-/// still missing or when the frame is dropped as malformed.
+/// Feed one WS DATA frame into fragment reassembly. `sum` is the frame's raw
+/// `sum` header, empty when the frame has none. Returns the message payload
+/// once all announced fragments have arrived, or `None` while some are still
+/// missing or when the frame is dropped as malformed.
 fn reassemble_lark_ws_frame(
     frag_cache: &mut HashMap<String, FragEntry>,
     msg_id: &str,
-    sum: usize,
+    sum: &str,
     seq_num: usize,
     payload: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
+    // A frame without the header is one whole message; a header that is not
+    // a count is malformed.
+    let sum = if sum.is_empty() {
+        1
+    } else if let Ok(sum) = sum.parse::<usize>() {
+        sum
+    } else {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+            "fragment count is not a number; frame dropped"
+        );
+        return None;
+    };
     let sum = if sum == 0 { 1 } else { sum };
-    if sum == 1 || msg_id.is_empty() || seq_num >= sum {
-        return Some(payload.unwrap_or_default().to_vec());
-    }
+    // The announced count is checked before anything else can make the frame
+    // count as a complete payload.
     if sum > MAX_LARK_WS_FRAGMENTS {
         ::zeroclaw_log::record!(
             ERROR,
@@ -262,6 +277,9 @@ fn reassemble_lark_ws_frame(
             "fragment count over limit; frame dropped"
         );
         return None;
+    }
+    if sum == 1 || msg_id.is_empty() || seq_num >= sum {
+        return Some(payload.unwrap_or_default().to_vec());
     }
     let entry = frag_cache
         .entry(msg_id.to_string())
@@ -1602,7 +1620,7 @@ impl LarkChannel {
                     // DATA frame
                     let msg_type = frame.header_value("type").to_string();
                     let msg_id   = frame.header_value("message_id").to_string();
-                    let sum      = frame.header_value("sum").parse::<usize>().unwrap_or(1);
+                    let sum      = frame.header_value("sum");
                     let seq_num  = frame.header_value("seq").parse::<usize>().unwrap_or(0);
 
                     // ACK immediately (Feishu requires within 3 s)
@@ -4699,16 +4717,16 @@ mod tests {
     fn lark_ws_fragments_reassemble_in_any_order() {
         let mut cache = HashMap::new();
         assert_eq!(
-            reassemble_lark_ws_frame(&mut cache, "m1", 2, 1, Some(b"lo")),
+            reassemble_lark_ws_frame(&mut cache, "m1", "2", 1, Some(b"lo")),
             None
         );
         assert_eq!(
-            reassemble_lark_ws_frame(&mut cache, "m1", 2, 0, Some(b"hel")),
+            reassemble_lark_ws_frame(&mut cache, "m1", "2", 0, Some(b"hel")),
             Some(b"hello".to_vec())
         );
         assert!(cache.is_empty());
         assert_eq!(
-            reassemble_lark_ws_frame(&mut cache, "m2", 1, 0, Some(b"whole")),
+            reassemble_lark_ws_frame(&mut cache, "m2", "1", 0, Some(b"whole")),
             Some(b"whole".to_vec())
         );
     }
@@ -4716,9 +4734,13 @@ mod tests {
     #[test]
     fn lark_ws_fragment_count_over_the_cap_drops_the_frame() {
         let mut cache = HashMap::new();
-        for sum in [MAX_LARK_WS_FRAGMENTS + 1, usize::MAX] {
+        let max = MAX_LARK_WS_FRAGMENTS.to_string();
+        for sum in [
+            (MAX_LARK_WS_FRAGMENTS + 1).to_string(),
+            usize::MAX.to_string(),
+        ] {
             assert_eq!(
-                reassemble_lark_ws_frame(&mut cache, "m1", sum, 0, Some(b"part")),
+                reassemble_lark_ws_frame(&mut cache, "m1", &sum, 0, Some(b"part")),
                 None,
                 "sum={sum}"
             );
@@ -4726,10 +4748,67 @@ mod tests {
         }
 
         assert_eq!(
-            reassemble_lark_ws_frame(&mut cache, "m1", MAX_LARK_WS_FRAGMENTS, 0, Some(b"part")),
+            reassemble_lark_ws_frame(&mut cache, "m1", &max, 0, Some(b"part")),
             None
         );
         assert_eq!(cache["m1"].0.len(), MAX_LARK_WS_FRAGMENTS);
+    }
+
+    #[test]
+    fn lark_ws_fragment_count_is_checked_before_a_frame_counts_as_complete() {
+        let mut cache = HashMap::new();
+        let over = (MAX_LARK_WS_FRAGMENTS + 1).to_string();
+        // An empty message id, or a sequence number past the count, used to
+        // make the frame a complete payload before the count was looked at.
+        for (msg_id, seq) in [
+            ("", 0),
+            ("m1", MAX_LARK_WS_FRAGMENTS + 1),
+            ("m1", usize::MAX),
+        ] {
+            assert_eq!(
+                reassemble_lark_ws_frame(&mut cache, msg_id, &over, seq, Some(b"{}")),
+                None,
+                "msg_id={msg_id:?} seq={seq}"
+            );
+        }
+        assert!(cache.is_empty());
+
+        // Within the cap those frames are still taken whole, as before.
+        let max = MAX_LARK_WS_FRAGMENTS.to_string();
+        for (msg_id, seq) in [("", 0), ("m1", MAX_LARK_WS_FRAGMENTS)] {
+            assert_eq!(
+                reassemble_lark_ws_frame(&mut cache, msg_id, &max, seq, Some(b"{}")),
+                Some(b"{}".to_vec()),
+                "msg_id={msg_id:?} seq={seq}"
+            );
+        }
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn lark_ws_malformed_fragment_count_drops_the_frame() {
+        let mut cache = HashMap::new();
+        for sum in ["abc", "-1", "1.5", " 2", "2 ", "18446744073709551616"] {
+            assert_eq!(
+                reassemble_lark_ws_frame(&mut cache, "m1", sum, 0, Some(b"{}")),
+                None,
+                "sum={sum:?}"
+            );
+        }
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn lark_ws_missing_fragment_count_means_one_whole_frame() {
+        let mut cache = HashMap::new();
+        for sum in ["", "0", "1"] {
+            assert_eq!(
+                reassemble_lark_ws_frame(&mut cache, "m1", sum, 0, Some(b"{}")),
+                Some(b"{}".to_vec()),
+                "sum={sum:?}"
+            );
+        }
+        assert!(cache.is_empty());
     }
 
     #[test]
