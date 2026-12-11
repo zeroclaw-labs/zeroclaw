@@ -1,4 +1,7 @@
 use super::ModelProvider;
+use super::dispatch::accounting::{
+    CapRouteOwner, CapRouteStep, cap_forward, cap_route_stream, with_cap_recovery,
+};
 use super::dispatch::{
     ProviderDispatch, mark_current_dispatch_composite, stream_as_dispatch_composite,
 };
@@ -10,6 +13,7 @@ use futures_util::stream::BoxStream;
 
 pub struct ModelPinnedProvider {
     alias: String,
+    cap_route_owner: CapRouteOwner,
     pinned_model: String,
     inner: Box<dyn ModelProvider>,
 }
@@ -48,6 +52,7 @@ impl ModelPinnedProviderBuilder {
     pub fn build(self) -> ModelPinnedProvider {
         ModelPinnedProvider {
             alias: self.alias,
+            cap_route_owner: CapRouteOwner::default(),
             pinned_model: self
                 .pinned_model
                 .expect("ModelPinnedProviderBuilder: pinned_model() is required"),
@@ -198,14 +203,22 @@ impl ModelProvider for ModelPinnedProvider {
     async fn chat_with_tool_round_policy(
         &self,
         request: ChatRequest<'_>,
-        _model: &str,
+        model: &str,
         temperature: Option<f64>,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> anyhow::Result<ChatResponse> {
         mark_current_dispatch_composite();
-        ProviderDispatch::from_ref(&*self.inner)
-            .chat_with_tool_round_policy(request, &self.pinned_model, temperature, policy)
-            .await
+        let recovery = cap_forward(&self.cap_route_owner, model, &self.pinned_model, 0)?;
+        with_cap_recovery(
+            recovery,
+            ProviderDispatch::from_ref(&*self.inner).chat_with_tool_round_policy(
+                request,
+                &self.pinned_model,
+                temperature,
+                policy,
+            ),
+        )
+        .await
     }
 
     async fn chat_with_tools(
@@ -276,12 +289,18 @@ impl ModelProvider for ModelPinnedProvider {
     fn stream_chat_with_tool_round_policy(
         &self,
         request: ChatRequest<'_>,
-        _model: &str,
+        model: &str,
         temperature: Option<f64>,
         options: StreamOptions,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> BoxStream<'static, StreamResult<StreamEvent>> {
-        stream_as_dispatch_composite(
+        cap_route_stream(
+            CapRouteStep::Forward {
+                owner: self.cap_route_owner.clone(),
+                requested: model.to_owned(),
+                served: self.pinned_model.clone(),
+                entry_index: 0,
+            },
             ProviderDispatch::from_ref(&*self.inner).stream_chat_with_tool_round_policy(
                 request,
                 &self.pinned_model,

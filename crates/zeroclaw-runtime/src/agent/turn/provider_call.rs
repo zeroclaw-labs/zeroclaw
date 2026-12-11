@@ -3,6 +3,7 @@
 
 use super::context::TurnCtx;
 use super::events::{ProgressEvent, StreamDelta, send_progress, thinking_status_text};
+use super::execution::NativeIncompleteHandoff;
 use super::outcome::{
     StreamCancelledAfterOutput, StreamCancelledWithUsage, StreamInterruptedAfterOutput,
     StreamPreExecutedToolsWithoutFinalResponse, StreamSemanticEmptyCompletion, ToolLoopCancelled,
@@ -324,6 +325,7 @@ pub(crate) async fn call_provider(
         // permitted non-stream recovery therefore shares the same Reliable
         // attempt ledger instead of opening a second scope.
         let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        let handoff = NativeIncompleteHandoff::new(&scope);
         let (result, live_deltas, protocol_suppressed, visible_text, recovered_image_request) = scope
             .scope(Box::pin(zeroclaw_providers::reliable::scope_provider_fallback(Box::pin(async {
                     match consume_provider_streaming_response_with_policy(
@@ -404,6 +406,13 @@ pub(crate) async fn call_provider(
                             (Err(stream_err), false, false, String::new(), false)
                         }
                         Err(stream_err) => {
+                            let blocked_incomplete_recovery =
+                                zeroclaw_providers::anthropic_incomplete_from_error(&stream_err)
+                                    .is_some_and(|incomplete| {
+                                        !stream_err.downcast_ref::<StreamProviderFailure>()
+                                            .is_some_and(StreamProviderFailure::replay_safe)
+                                            || !scope.prepare_anthropic_incomplete_recovery(incomplete)
+                                    });
                             let streamed_refusal = stream_err.chain().find_map(|cause| {
                                 if let Some(
                                     zeroclaw_api::model_provider::StreamError::ModelRefusal(refusal),
@@ -441,7 +450,7 @@ pub(crate) async fn call_provider(
                                 scope.mark_stream_recovery_semantic_empty();
                             }
                             scope.record_stream_recovery_failure(&stream_err);
-                            let terminal_stream_error = stream_err
+                            let terminal_stream_error = blocked_incomplete_recovery || stream_err
                                 .downcast_ref::<StreamProviderFailure>()
                                 .is_some_and(StreamProviderFailure::is_terminal);
                             if terminal_stream_error {
@@ -577,7 +586,7 @@ pub(crate) async fn call_provider(
         if result.is_ok() {
             scope.mark_logical_success();
         }
-        let accounting = scope.take();
+        let accounting = handoff.take();
         streamed_live_deltas = live_deltas;
         streamed_protocol_suppressed = protocol_suppressed;
         streamed_visible_text = visible_text;
@@ -588,6 +597,7 @@ pub(crate) async fn call_provider(
         // pacing config to catch hung model responses.
         let dispatcher = ProviderDispatch::from_ref(active_model_provider);
         let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        let handoff = NativeIncompleteHandoff::new(&scope);
         // Both attempts belong to one inference step: recovery must not
         // outlive cancellation or receive a fresh timeout allowance.
         let chat_future = async {
@@ -681,9 +691,25 @@ pub(crate) async fn call_provider(
         if result.is_ok() {
             scope.mark_logical_success();
         }
-        (result, scope.take())
+        (result, handoff.take())
     };
     let (attempts, _, accepted_route) = accounting.into_attempts_and_parts();
+
+    let chat_result = chat_result.map_err(|error| {
+        if error
+            .downcast_ref::<super::outcome::NativeIncompletePreview>()
+            .is_some()
+        {
+            return error;
+        }
+        let preview = zeroclaw_providers::anthropic_incomplete_from_error(&error)
+            .and_then(|failure| failure.buffered_text())
+            .and_then(|text| super::stream_consume::safe_incomplete_text(text, guard_tools));
+        match preview {
+            Some(text) => error.context(super::outcome::NativeIncompletePreview(text)),
+            None => error,
+        }
+    });
 
     Ok(ProviderCallOutcome {
         chat_result,
@@ -2431,6 +2457,1051 @@ mod streaming_fallback_tests {
             "recovery must add exactly one physical request"
         );
         server.abort();
+    }
+
+    const LIMIT_OPEN: &str = concat!(
+        "event: message_start\ndata: ",
+        r#"{"type":"message_start","message":{"id":"m","role":"assistant","content":[],"usage":"#,
+        r#"{"input_tokens":6,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1}}}"#,
+        "\n\n",
+    );
+    const LIMIT_TAIL: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":3}}\n\n";
+    const LIMIT_CLOSE: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    async fn native_limit_provider(
+        before_limit: &'static str,
+        after_limit: &'static str,
+        stop: &'static str,
+        json_limit_text: Option<&'static str>,
+    ) -> (
+        zeroclaw_providers::anthropic::AnthropicModelProvider,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        native_limit_provider_with_nonstream(
+            before_limit,
+            after_limit,
+            stop,
+            json_limit_text.map_or(LimitFixtureReply::Success, LimitFixtureReply::Cap),
+        )
+        .await
+    }
+
+    #[derive(Clone, Copy)]
+    enum LimitFixtureReply {
+        Success,
+        Cap(&'static str),
+        Retryable,
+    }
+
+    async fn native_limit_provider_with_nonstream(
+        before_limit: &'static str,
+        after_limit: &'static str,
+        stop: &'static str,
+        nonstream: LimitFixtureReply,
+    ) -> (
+        zeroclaw_providers::anthropic::AnthropicModelProvider,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::response::IntoResponse;
+        let address = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", address.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let request_count = Arc::clone(&calls);
+        let sse = [LIMIT_OPEN, before_limit, LIMIT_TAIL, after_limit, stop].concat();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                let sse = sse.clone();
+                request_count.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if request["stream"] == true {
+                        ([("content-type", "text/event-stream")], sse).into_response()
+                    } else {
+                        match nonstream {
+                            LimitFixtureReply::Cap(text) => axum::Json(serde_json::json!({
+                                "content": [{"type": "text", "text": text}],
+                                "stop_reason": "max_tokens",
+                                "usage": {"input_tokens": 6, "output_tokens": 3},
+                            }))
+                            .into_response(),
+                            LimitFixtureReply::Success => axum::Json(serde_json::json!({
+                                "content": [{"type": "text", "text": "recovered"}],
+                                "stop_reason": "end_turn",
+                                "usage": {"input_tokens": 11, "output_tokens": 4},
+                            }))
+                            .into_response(),
+                            LimitFixtureReply::Retryable => (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                "fixture temporarily unavailable",
+                            )
+                                .into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        let server =
+            zeroclaw_spawn::spawn!(async move { axum::serve(address, app).await.unwrap() });
+        let provider =
+            zeroclaw_providers::anthropic::AnthropicModelProvider::builder("limit-fixture")
+                .credential(Some("fixture-only"))
+                .base_url(&base)
+                .build();
+        (provider, calls, server)
+    }
+
+    async fn call_native_limit(
+        ctx: &TurnCtx<'_>,
+        provider: &dyn ModelProvider,
+    ) -> ProviderCallOutcome {
+        call_native_limit_with_messages(ctx, provider, &[ChatMessage::user("go")]).await
+    }
+
+    async fn call_native_limit_with_messages(
+        ctx: &TurnCtx<'_>,
+        provider: &dyn ModelProvider,
+        messages: &[ChatMessage],
+    ) -> ProviderCallOutcome {
+        call_provider(
+            ctx,
+            provider,
+            "primary",
+            "requested-model",
+            "requested-model",
+            ChatRequest {
+                messages,
+                tools: None,
+                thinking: None,
+            },
+            None,
+            true,
+            ToolRoundPolicy::Batch,
+            0,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_recovers_only_without_output_or_tool_activity() {
+        const TEXT: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial answer\"}}\n\n";
+        const TOOL: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"input\":{}}}\n\n";
+        const BAD_TEXT: &str =
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\"}}\n\n";
+        const EMPTY_START: &str = concat!(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        const BAD_START: &str = concat!(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        const NONEMPTY_START: &str = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"already written\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        const PARTIAL_MARKER: &str = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"<eom\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        const COMPLETE_MARKER: &str = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"<eom\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\">\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        const MISSING_REASON: &str = "data: {\"type\":\"message_delta\",\"delta\":{}}\n\n";
+        const NONE_LITERAL: &str =
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"none\"}}\n\n";
+        const NULL: &str =
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null}}\n\n";
+        for (before, after, backup, reliable, successful) in [
+            (TEXT, "", true, true, false),
+            ("", TOOL, true, true, false),
+            (BAD_TEXT, "", true, true, false),
+            (BAD_START, "", true, true, false),
+            (NONEMPTY_START, "", true, true, false),
+            (EMPTY_START, "", true, true, true),
+            (PARTIAL_MARKER, "", true, true, false),
+            (COMPLETE_MARKER, "", true, true, true),
+            (MISSING_REASON, "", true, true, true),
+            ("", MISSING_REASON, true, true, true),
+            ("", NONE_LITERAL, true, true, false),
+            (NULL, "", true, true, true),
+            ("", NULL, true, true, true),
+            ("", "", true, true, true),
+            ("", "", false, true, true),
+            ("", "", false, false, false),
+        ] {
+            let (primary, calls, server) =
+                native_limit_provider(before, after, LIMIT_CLOSE, None).await;
+            let backup_calls = Arc::new(AtomicUsize::new(0));
+            let provider: Box<dyn ModelProvider> = if reliable {
+                let mut entries: Vec<(String, Box<dyn ModelProvider>)> =
+                    vec![("primary".into(), Box::new(primary))];
+                if backup {
+                    entries.push((
+                        "rescue".into(),
+                        Box::new(RefusalRescueProvider {
+                            non_stream_calls: backup_calls.clone(),
+                        }),
+                    ));
+                }
+                Box::new(ReliableModelProvider::new("test", entries, 0, 0))
+            } else {
+                Box::new(primary)
+            };
+            let observer = NoopObserver;
+            let pacing = PacingConfig::default();
+            let ctx = recovery_test_ctx(&observer, &pacing);
+            let outcome = call_native_limit(&ctx, provider.as_ref()).await;
+            server.abort();
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                1 + usize::from(successful && !backup)
+            );
+            assert_eq!(
+                backup_calls.load(Ordering::Relaxed),
+                usize::from(successful && backup),
+                "{before:?}"
+            );
+            assert_eq!(outcome.attempts.len(), 1 + usize::from(successful));
+            assert_eq!(outcome.accepted_route.is_some(), successful);
+            assert!(matches!(
+                outcome.attempts[0].outcome(),
+                zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                if usage.input_tokens == Some(12)
+                    && usage.output_tokens == Some(3)
+                    && usage.cached_input_tokens == Some(4)
+                    && usage.cache_creation_input_tokens == Some(2)
+            ));
+            if successful {
+                assert_eq!(
+                    outcome.chat_result.unwrap().usage.unwrap().input_tokens,
+                    Some(11)
+                );
+            } else {
+                let failure = outcome.chat_result.unwrap_err();
+                assert!(zeroclaw_providers::anthropic_incomplete_from_error(&failure).is_some());
+                assert!(!zeroclaw_providers::reliable::is_context_window_exceeded(
+                    &failure.context("token limit exceeded"),
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_untrusted_work_or_stop_never_dispatches_backup() {
+        const MALFORMED_STOP: &str = concat!(
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n",
+            "data: {\"type\":\"ping\"}\n\n",
+        );
+        for (label, before, stop, recover) in [
+            (
+                "named server work missing type",
+                "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\"}}\n\n",
+                LIMIT_CLOSE,
+                false,
+            ),
+            (
+                "named work delta disagreeing with ping",
+                "event: content_block_delta\ndata: {\"type\":\"ping\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
+                LIMIT_CLOSE,
+                false,
+            ),
+            (
+                "no work payload",
+                "event: content_block_stop\n\n",
+                LIMIT_CLOSE,
+                false,
+            ),
+            (
+                "typed work under an extension name",
+                concat!(
+                    "event: future_extension\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                ),
+                LIMIT_CLOSE,
+                false,
+            ),
+            (
+                "leading space before the event field",
+                " event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                LIMIT_CLOSE,
+                false,
+            ),
+            ("multi-data stop", "", MALFORMED_STOP, false),
+            (
+                "normal ping and extension",
+                concat!(
+                    "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                    "event: future_extension\ndata: {\"type\":\"future_extension\"}\n\n",
+                ),
+                LIMIT_CLOSE,
+                true,
+            ),
+        ] {
+            let (primary, calls, server) = native_limit_provider(before, "", stop, None).await;
+            let backup = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new(
+                "test",
+                vec![
+                    ("primary".into(), Box::new(primary)),
+                    (
+                        "rescue".into(),
+                        Box::new(RefusalRescueProvider {
+                            non_stream_calls: backup.clone(),
+                        }),
+                    ),
+                ],
+                0,
+                0,
+            );
+            let observer = NoopObserver;
+            let pacing = PacingConfig::default();
+            let ctx = recovery_test_ctx(&observer, &pacing);
+            let outcome = call_native_limit(&ctx, &provider).await;
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            assert_eq!(calls.load(Ordering::Relaxed), 1, "{label}");
+            assert_eq!(
+                backup.load(Ordering::Relaxed),
+                usize::from(recover),
+                "{label}"
+            );
+            assert_eq!(outcome.attempts.len(), 1 + usize::from(recover), "{label}");
+            assert_eq!(outcome.accepted_route.is_some(), recover, "{label}");
+            assert!(
+                matches!(
+                    outcome.attempts[0].outcome(),
+                    zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                    if usage.input_tokens == Some(12)
+                        && usage.output_tokens == Some(3)
+                        && usage.cached_input_tokens == Some(4)
+                        && usage.cache_creation_input_tokens == Some(2)
+                ),
+                "{label}"
+            );
+            if recover {
+                assert_eq!(
+                    outcome.chat_result.unwrap().usage.unwrap().input_tokens,
+                    Some(11)
+                );
+            } else {
+                let error = outcome.chat_result.unwrap_err();
+                assert!(
+                    zeroclaw_providers::anthropic_incomplete_from_error(&error)
+                        .is_some_and(|cap| cap.output_limit_usage().is_some()),
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_nested_outer_index_exceeds_inner() {
+        check_native_output_limit_nested_route(true).await;
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_nested_inner_index_exceeds_outer() {
+        check_native_output_limit_nested_route(false).await;
+    }
+
+    async fn check_native_output_limit_nested_route(outer_predecessors: bool) {
+        let (primary, primary_calls, server) =
+            native_limit_provider("", "", LIMIT_CLOSE, None).await;
+        let first_skipped = Arc::new(AtomicUsize::new(0));
+        let second_skipped = Arc::new(AtomicUsize::new(0));
+        let backup = Arc::new(AtomicUsize::new(0));
+        let nonstream = |name: &str, calls: &Arc<AtomicUsize>| {
+            let provider: Box<dyn ModelProvider> = Box::new(RefusalRescueProvider {
+                non_stream_calls: Arc::clone(calls),
+            });
+            (name.to_owned(), provider)
+        };
+        let predecessors = || {
+            vec![
+                nonstream("skipped-a", &first_skipped),
+                nonstream("skipped-b", &second_skipped),
+            ]
+        };
+        let mut inner = if outer_predecessors {
+            Vec::new()
+        } else {
+            predecessors()
+        };
+        inner.push(("native-leaf".into(), Box::new(primary)));
+        let mut outer = if outer_predecessors {
+            predecessors()
+        } else {
+            Vec::new()
+        };
+        outer.push((
+            "selected-inner".into(),
+            Box::new(ReliableModelProvider::new("inner", inner, 0, 0)),
+        ));
+        outer.push(nonstream("rescue", &backup));
+        let provider = zeroclaw_providers::router::RouterModelProvider::new(
+            "router",
+            vec![(
+                "outer".into(),
+                Box::new(ReliableModelProvider::new("outer", outer, 0, 0)),
+            )],
+            vec![],
+            "requested-model".into(),
+        );
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let ctx = recovery_test_ctx(&observer, &pacing);
+        let outcome = call_native_limit(&ctx, &provider).await;
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            (
+                primary_calls.load(Ordering::Relaxed),
+                first_skipped.load(Ordering::Relaxed),
+                second_skipped.load(Ordering::Relaxed),
+                backup.load(Ordering::Relaxed),
+            ),
+            (1, 0, 0, 1),
+            "only the physical native stream and the outer suffix may dispatch",
+        );
+        let [rejected, accepted] = outcome.attempts.as_slice() else {
+            panic!("expected the two physical attempts: {:?}", outcome.attempts);
+        };
+        assert_eq!(rejected.provider_ref(), "native-leaf");
+        assert_eq!(accepted.provider_ref(), "rescue");
+        assert!(matches!(
+            rejected.outcome(),
+            zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                if usage.input_tokens == Some(12)
+                    && usage.output_tokens == Some(3)
+                    && usage.cached_input_tokens == Some(4)
+                    && usage.cache_creation_input_tokens == Some(2)
+        ));
+        assert_eq!(
+            outcome.chat_result.unwrap().usage.unwrap().input_tokens,
+            Some(11),
+        );
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_nested_inner_suffix_then_fresh_sibling() {
+        use zeroclaw_api::model_provider::{AnthropicIncompleteError, AnthropicIncompleteReason};
+        use zeroclaw_providers::model_pin::ModelPinnedProvider;
+        use zeroclaw_providers::reliable::scope_provider_attempt_allowlist;
+
+        #[derive(Clone, Copy)]
+        enum Reply {
+            Text,
+            Auth,
+            Context,
+            VisibleLimit,
+        }
+
+        struct Backup {
+            name: &'static str,
+            reply: Reply,
+            calls: Arc<std::sync::Mutex<Vec<(&'static str, String)>>>,
+        }
+
+        impl Attributable for Backup {
+            fn role(&self) -> Role {
+                Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+            }
+
+            fn alias(&self) -> &str {
+                self.name
+            }
+        }
+
+        #[async_trait]
+        impl ModelProvider for Backup {
+            async fn chat_with_system(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &str,
+                _: Option<f64>,
+            ) -> Result<String> {
+                panic!("the structured route must be used")
+            }
+
+            async fn chat(
+                &self,
+                request: ChatRequest<'_>,
+                model: &str,
+                _: Option<f64>,
+            ) -> Result<ChatResponse> {
+                self.calls.lock().unwrap().push((self.name, model.into()));
+                match self.reply {
+                    Reply::Context if request.messages.len() > 1 => {
+                        Err(anyhow::Error::msg("context_length_exceeded"))
+                    }
+                    Reply::Text | Reply::Context => Ok(ChatResponse {
+                        text: Some("accepted backup".into()),
+                        tool_calls: Vec::new(),
+                        usage: Some(TokenUsage {
+                            input_tokens: Some(11),
+                            output_tokens: Some(4),
+                            ..Default::default()
+                        }),
+                        reasoning_content: None,
+                    }),
+                    Reply::Auth => Err(anyhow::Error::msg("401 Unauthorized")),
+                    Reply::VisibleLimit => Err(AnthropicIncompleteError::new(
+                        AnthropicIncompleteReason::OutputLimit,
+                        Some(TokenUsage {
+                            input_tokens: Some(5),
+                            output_tokens: Some(1),
+                            ..Default::default()
+                        }),
+                        false,
+                        Some("partial backup".into()),
+                    )
+                    .into()),
+                }
+            }
+        }
+
+        for (label, first_reply, visible, expected) in [
+            (
+                "inner accepted",
+                Reply::Text,
+                &["first", "second", "fresh"][..],
+                &["first"][..],
+            ),
+            (
+                "inner advances",
+                Reply::Auth,
+                &["first", "second", "fresh"][..],
+                &["first", "second"][..],
+            ),
+            (
+                "outer fresh",
+                Reply::Auth,
+                &["first", "fresh"][..],
+                &["first", "fresh"][..],
+            ),
+            (
+                "preserve later auth",
+                Reply::Auth,
+                &["first"][..],
+                &["first"][..],
+            ),
+            ("preserve origin", Reply::Text, &[][..], &[][..]),
+            (
+                "preserve real context error",
+                Reply::Context,
+                &["first"][..],
+                &["first"][..],
+            ),
+            (
+                "trim within inner budget",
+                Reply::Context,
+                &["first"][..],
+                &["first", "first"][..],
+            ),
+            (
+                "visible inner cap",
+                Reply::VisibleLimit,
+                &["first", "second", "fresh"][..],
+                &["first"][..],
+            ),
+        ] {
+            let (native, primary_calls, server) =
+                native_limit_provider("", "", LIMIT_CLOSE, None).await;
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let backup = |name: &'static str, reply| {
+                let provider: Box<dyn ModelProvider> = Box::new(Backup {
+                    name,
+                    reply,
+                    calls: Arc::clone(&calls),
+                });
+                (name.to_owned(), provider)
+            };
+            let inner = ReliableModelProvider::new(
+                "nested",
+                vec![
+                    backup("predecessor", Reply::Text),
+                    ("native-leaf".into(), Box::new(native)),
+                    backup("first", first_reply),
+                    backup("second", Reply::Text),
+                ],
+                u32::from(label == "trim within inner budget"),
+                0,
+            );
+            let pinned = ModelPinnedProvider::builder("pin")
+                .pinned_model("pinned-inner")
+                .inner(Box::new(inner))
+                .build();
+            let sibling =
+                ReliableModelProvider::new("nested", vec![backup("fresh", Reply::Text)], 0, 0);
+            let outer = ReliableModelProvider::new(
+                "outer",
+                vec![
+                    ("selected-inner".into(), Box::new(pinned)),
+                    ("sibling".into(), Box::new(sibling)),
+                ],
+                2,
+                0,
+            );
+            let provider = zeroclaw_providers::router::RouterModelProvider::new(
+                "router",
+                vec![("outer".into(), Box::new(outer))],
+                vec![],
+                "requested-model".into(),
+            );
+            let allowed = ["selected-inner", "sibling", "native-leaf", "predecessor"]
+                .into_iter()
+                .chain(visible.iter().copied())
+                .map(str::to_owned)
+                .collect();
+            let observer = NoopObserver;
+            let pacing = PacingConfig::default();
+            let ctx = recovery_test_ctx(&observer, &pacing);
+            let messages = [
+                ChatMessage::user("an earlier question"),
+                ChatMessage::assistant("an earlier answer"),
+                ChatMessage::user("go"),
+            ];
+            let outcome = scope_provider_attempt_allowlist(
+                Some(Arc::new(allowed)),
+                call_native_limit_with_messages(&ctx, &provider, &messages),
+            )
+            .await;
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            assert_eq!(primary_calls.load(Ordering::Relaxed), 1, "{label}");
+            let actual = calls.lock().unwrap();
+            let actual_names: Vec<_> = actual.iter().map(|(name, _)| *name).collect();
+            assert_eq!(actual_names, expected, "{label}");
+            for (name, model) in actual.iter() {
+                let expected_model = if *name == "fresh" {
+                    "requested-model"
+                } else {
+                    "pinned-inner"
+                };
+                assert_eq!(model, expected_model, "{label}: {name}");
+            }
+            let attempts: Vec<_> = outcome.attempts.iter().map(|a| a.provider_ref()).collect();
+            assert_eq!(
+                attempts,
+                [&["native-leaf"][..], expected].concat(),
+                "{label}"
+            );
+            assert!(matches!(
+                outcome.attempts[0].outcome(),
+                zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                    if usage.input_tokens == Some(12) && usage.output_tokens == Some(3)
+                        && usage.cached_input_tokens == Some(4)
+                        && usage.cache_creation_input_tokens == Some(2)
+            ));
+
+            match label {
+                "preserve origin" | "visible inner cap" => {
+                    let error = outcome.chat_result.unwrap_err();
+                    let cap = zeroclaw_providers::anthropic_incomplete_from_error(&error).unwrap();
+                    assert_eq!(cap.reason, AnthropicIncompleteReason::OutputLimit);
+                    let last_input = if expected.is_empty() { 12 } else { 5 };
+                    assert_eq!(
+                        cap.output_limit_usage().unwrap().input_tokens,
+                        Some(last_input)
+                    );
+                    assert!(outcome.accepted_route.is_none());
+                }
+                "preserve later auth" | "preserve real context error" => {
+                    let error = outcome.chat_result.unwrap_err();
+                    assert!(zeroclaw_providers::anthropic_incomplete_from_error(&error).is_none());
+                    let cause = error
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
+                        .expect("later auth termination");
+                    assert_eq!(
+                        cause.kind(),
+                        if label == "preserve later auth" {
+                            ReliableProviderTerminalFailureKind::Authentication
+                        } else {
+                            ReliableProviderTerminalFailureKind::ContextWindow
+                        },
+                    );
+                    assert_eq!(cause.provider(), Some("first"));
+                    assert!(outcome.accepted_route.is_none());
+                }
+                _ => {
+                    let accepted = outcome.accepted_route.unwrap();
+                    assert_eq!(
+                        accepted.provider_ref(),
+                        *expected.last().unwrap(),
+                        "{label}"
+                    );
+                    assert!(accepted.fallback().is_some(), "{label}");
+                    assert_eq!(
+                        outcome.chat_result.unwrap().usage.unwrap().input_tokens,
+                        Some(11)
+                    );
+                    if label == "inner accepted" {
+                        check_priced_nested_limit_settlement(&outcome.attempts);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_nested_sole_uses_one_operation() {
+        for reply in [
+            LimitFixtureReply::Success,
+            LimitFixtureReply::Cap(""),
+            LimitFixtureReply::Retryable,
+        ] {
+            let (native, calls, server) =
+                native_limit_provider_with_nonstream("", "", LIMIT_CLOSE, reply).await;
+            let inner = ReliableModelProvider::new(
+                "inner",
+                vec![("native-leaf".into(), Box::new(native))],
+                2,
+                0,
+            );
+            let outer = ReliableModelProvider::new(
+                "outer",
+                vec![("selected-inner".into(), Box::new(inner))],
+                3,
+                0,
+            );
+            let observer = NoopObserver;
+            let pacing = PacingConfig::default();
+            let ctx = recovery_test_ctx(&observer, &pacing);
+            let outcome = call_native_limit(&ctx, &outer).await;
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            let expected = if matches!(reply, LimitFixtureReply::Retryable) {
+                4
+            } else {
+                2
+            };
+            assert_eq!(calls.load(Ordering::Relaxed), expected);
+            assert_eq!(outcome.attempts.len(), expected);
+            assert!(
+                outcome
+                    .attempts
+                    .iter()
+                    .all(|attempt| attempt.provider_ref() == "native-leaf")
+            );
+            if matches!(reply, LimitFixtureReply::Success) {
+                let accepted = outcome.accepted_route.unwrap();
+                assert_eq!(accepted.provider_ref(), "native-leaf");
+                assert!(accepted.fallback().is_none());
+                assert_eq!(
+                    outcome.chat_result.unwrap().usage.unwrap().input_tokens,
+                    Some(11)
+                );
+            } else if matches!(reply, LimitFixtureReply::Cap(_)) {
+                let error = outcome.chat_result.unwrap_err();
+                let cap = zeroclaw_providers::anthropic_incomplete_from_error(&error).unwrap();
+                assert_eq!(cap.output_limit_usage().unwrap().input_tokens, Some(6));
+                assert!(outcome.accepted_route.is_none());
+            } else {
+                let error = outcome.chat_result.unwrap_err();
+                assert!(zeroclaw_providers::anthropic_incomplete_from_error(&error).is_none());
+                assert!(outcome.accepted_route.is_none());
+            }
+        }
+    }
+
+    fn check_priced_nested_limit_settlement(
+        attempts: &[zeroclaw_providers::dispatch::AccountedAttempt],
+    ) {
+        let workspace = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(
+            crate::cost::CostTracker::new(
+                zeroclaw_config::schema::CostConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                workspace.path(),
+            )
+            .unwrap(),
+        );
+        let pricing = [
+            (
+                "native-leaf",
+                &[
+                    ("input", 10.0),
+                    ("cached_input", 20.0),
+                    ("cache_write", 30.0),
+                    ("output", 50.0),
+                ][..],
+            ),
+            ("first", &[("input", 5.0), ("output", 7.0)][..]),
+        ]
+        .into_iter()
+        .map(|(provider, rates)| {
+            (
+                provider.to_owned(),
+                rates
+                    .iter()
+                    .map(|(dimension, rate)| (format!("pinned-inner.{dimension}"), *rate))
+                    .collect(),
+            )
+        })
+        .collect();
+        let context = ToolLoopCostTrackingContext::new(tracker, Arc::new(pricing));
+        let totals = Arc::clone(&context.turn_usage);
+        TOOL_LOOP_COST_TRACKING_CONTEXT.sync_scope(Some(context), || {
+            crate::agent::cost::settle_provider_attempts(attempts, Some(1));
+        });
+        let totals = *totals.lock();
+        assert_eq!(
+            (
+                totals.input_tokens,
+                totals.output_tokens,
+                totals.last_input_tokens
+            ),
+            (23, 7, 11)
+        );
+        let cap_cost = (6.0 * 10.0 + 4.0 * 20.0 + 2.0 * 30.0 + 3.0 * 50.0) / 1_000_000.0;
+        let accepted_cost = (11.0 * 5.0 + 4.0 * 7.0) / 1_000_000.0;
+        assert!(
+            (totals.cost_usd - cap_cost - accepted_cost).abs() < 1e-12,
+            "{totals:?}"
+        );
+        let rows = std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
+        assert_eq!(rows.lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_json_marker_recovery_matches_sse() {
+        for (text, recover) in [
+            ("<eom", false),
+            ("<eom>", true),
+            ("<think>hidden</think>", true),
+        ] {
+            let (primary, primary_calls, server) =
+                native_limit_provider("", "", LIMIT_CLOSE, Some(text)).await;
+            let backup_calls = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new(
+                "test",
+                vec![
+                    ("primary".into(), Box::new(primary)),
+                    (
+                        "backup".into(),
+                        Box::new(RefusalRescueProvider {
+                            non_stream_calls: Arc::clone(&backup_calls),
+                        }),
+                    ),
+                ],
+                0,
+                0,
+            );
+            let result = provider
+                .chat(
+                    ChatRequest {
+                        messages: &[ChatMessage::user("go")],
+                        tools: None,
+                        thinking: None,
+                    },
+                    "requested-model",
+                    None,
+                )
+                .await;
+            server.abort();
+            assert_eq!(primary_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                backup_calls.load(Ordering::Relaxed),
+                usize::from(recover),
+                "{text}"
+            );
+            if recover {
+                assert_eq!(result.unwrap().text.as_deref(), Some("rescued"));
+            } else {
+                assert!(
+                    zeroclaw_providers::anthropic_incomplete_from_error(&result.unwrap_err())
+                        .is_some()
+                );
+            }
+        }
+    }
+
+    struct PendingLimitBackup {
+        started: Arc<tokio::sync::Notify>,
+        calls: AtomicUsize,
+    }
+
+    impl Attributable for PendingLimitBackup {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+        fn alias(&self) -> &str {
+            "pending"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for PendingLimitBackup {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> Result<String> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                self.started.notify_one();
+                std::future::pending().await
+            } else {
+                Ok("fresh turn recovered".into())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_drop_during_recovery_settles_only_rejected_attempt() {
+        check_native_output_limit_cancellation(true, false).await;
+        check_native_output_limit_cancellation(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_cooperative_cancel_settles_only_rejected_attempt() {
+        check_native_output_limit_cancellation(false, false).await;
+        check_native_output_limit_cancellation(false, true).await;
+    }
+
+    async fn check_native_output_limit_cancellation(abrupt: bool, nested: bool) {
+        let (primary, calls, server) = native_limit_provider("", "", LIMIT_CLOSE, None).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let inner = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "primary".into(),
+                    Box::new(primary) as Box<dyn ModelProvider>,
+                ),
+                (
+                    "pending".into(),
+                    Box::new(PendingLimitBackup {
+                        started: Arc::clone(&started),
+                        calls: AtomicUsize::new(0),
+                    }),
+                ),
+            ],
+            0,
+            0,
+        );
+        let sibling_calls = Arc::new(AtomicUsize::new(0));
+        let provider: Box<dyn ModelProvider> = if nested {
+            Box::new(ReliableModelProvider::new(
+                "outer",
+                vec![
+                    ("inner".into(), Box::new(inner)),
+                    (
+                        "sibling".into(),
+                        Box::new(RefusalRescueProvider {
+                            non_stream_calls: Arc::clone(&sibling_calls),
+                        }),
+                    ),
+                ],
+                0,
+                0,
+            ))
+        } else {
+            Box::new(inner)
+        };
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let mut ctx = recovery_test_ctx(&observer, &pacing);
+        ctx.cancellation_token = Some(&cancellation);
+        let workspace = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(
+            crate::cost::CostTracker::new(
+                zeroclaw_config::schema::CostConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                workspace.path(),
+            )
+            .unwrap(),
+        );
+        let pricing = Arc::new(std::collections::HashMap::from([(
+            "primary".into(),
+            [
+                ("requested-model.input", 10.0),
+                ("requested-model.cached_input", 20.0),
+                ("requested-model.cache_write", 30.0),
+                ("requested-model.output", 50.0),
+            ]
+            .map(|(key, price)| (key.to_owned(), price))
+            .into_iter()
+            .collect(),
+        )]));
+        let context = ToolLoopCostTrackingContext::new(tracker, pricing);
+        let totals = context.turn_usage.clone();
+        let call = TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(context), async {
+            let mut call = Box::pin(call_native_limit(&ctx, &*provider));
+            tokio::select! {
+                result = &mut call => panic!("backup should still be pending: {}", result.chat_result.is_ok()),
+                result = tokio::time::timeout(Duration::from_secs(10), started.notified()) => {
+                    result.expect("backup request was not started");
+                }
+            }
+            assert_eq!(totals.lock().input_tokens, 0, "the handoff is still pending");
+            if abrupt {
+                Some(call)
+            } else {
+                cancellation.cancel();
+                let outcome = call.await;
+                assert!(is_tool_loop_cancelled(&outcome.chat_result.unwrap_err()));
+                assert!(outcome.accepted_route.is_none());
+                assert_eq!(outcome.attempts.len(), 2);
+                crate::agent::cost::settle_provider_attempts(&outcome.attempts, None);
+                None
+            }
+        }).await;
+        drop(call);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(sibling_calls.load(Ordering::Relaxed), 0);
+        let totals = *totals.lock();
+        assert_eq!(
+            (
+                totals.input_tokens,
+                totals.output_tokens,
+                totals.last_input_tokens
+            ),
+            (12, 3, 0)
+        );
+        // Six ordinary input, four read, two written, three output tokens.
+        let expected_cost = (6.0 * 10.0 + 4.0 * 20.0 + 2.0 * 30.0 + 3.0 * 50.0) / 1_000_000.0;
+        assert!(
+            (totals.cost_usd - expected_cost).abs() < 1e-12,
+            "{totals:?}"
+        );
+        let rows =
+            std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl")).unwrap();
+        assert_eq!(rows.lines().count(), 1);
+        let row: zeroclaw_config::cost::types::CostRecord =
+            serde_json::from_str(rows.trim()).unwrap();
+        assert_eq!(row.usage.model, "requested-model");
+        let fresh_ctx = recovery_test_ctx(&observer, &pacing);
+        let fresh = tokio::time::timeout(
+            Duration::from_secs(10),
+            call_native_limit(&fresh_ctx, &*provider),
+        )
+        .await
+        .expect("a fresh turn must select its own route");
+        assert_eq!(
+            fresh.chat_result.unwrap().text.as_deref(),
+            Some("fresh turn recovered"),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(sibling_calls.load(Ordering::Relaxed), 0);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]

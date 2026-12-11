@@ -71,17 +71,33 @@ pub fn model_refusal_from_error(error: &anyhow::Error) -> Option<&AnthropicRefus
     })
 }
 
+/// Find the native Anthropic terminal cause through dispatch and runtime wrappers.
+pub fn anthropic_incomplete_from_error(
+    error: &anyhow::Error,
+) -> Option<&zeroclaw_api::model_provider::AnthropicIncompleteError> {
+    use zeroclaw_api::model_provider::{AnthropicIncompleteError, StreamError};
+    error.chain().find_map(|cause| {
+        if let Some(StreamError::AnthropicIncomplete(incomplete)) =
+            cause.downcast_ref::<StreamError>()
+        {
+            Some(incomplete.as_ref())
+        } else {
+            cause.downcast_ref::<AnthropicIncompleteError>()
+        }
+    })
+}
+
 /// Return billed usage carried by a rejected provider result.
 ///
-/// Reliable's aggregate is authoritative when present; a leaf refusal's own
+/// Reliable's aggregate is authoritative when present; the typed leaf's
 /// usage is the fallback for direct-provider and interrupted-stream paths.
 pub fn rejected_attempt_usage_from_error(error: &anyhow::Error) -> Option<&traits::TokenUsage> {
-    error
-        .chain()
-        .find_map(|cause| {
-            cause
-                .downcast_ref::<ReliableRejectedCompletionUsage>()
-                .map(|rejected| &rejected.usage)
+    reliable::rejected_usage_aggregate(error)
+        .map(|rejected| &rejected.usage)
+        .or_else(|| {
+            anthropic_incomplete_from_error(error).and_then(
+                zeroclaw_api::model_provider::AnthropicIncompleteError::output_limit_usage,
+            )
         })
         .or_else(|| {
             error.chain().find_map(|cause| {

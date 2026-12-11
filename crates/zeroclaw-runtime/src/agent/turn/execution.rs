@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use zeroclaw_api::model_provider::{ChatRequest, ChatResponse, SemanticEmptyTerminalCompletion};
 use zeroclaw_config::schema::{MultimodalConfig, PacingConfig, ResolvedContextLimits};
-use zeroclaw_providers::dispatch::{AccountedAttempt, with_exact_dispatch_route};
+use zeroclaw_providers::dispatch::{
+    AccountedAttempt, AccountedCallReport, AccountedChatScope, with_exact_dispatch_route,
+};
 use zeroclaw_providers::{ModelProvider, ProviderDispatch, multimodal};
 
 use super::{ContextLimitsResolver, LoopKnobs, ModelSwitchCallback};
@@ -15,6 +17,66 @@ use crate::observability::Observer;
 use crate::security::SecurityPolicy;
 use crate::tools::ActivatedToolSet;
 use crate::tools::scoped::ScopedToolRegistry;
+
+/// Normal exits hand all attempts to the settlement owner. If an outer
+/// timeout drops this call instead, settle only the already-known native
+/// truncations, using the cost context captured before polling the provider.
+pub(crate) struct NativeIncompleteHandoff<'a> {
+    scope: &'a AccountedChatScope,
+    cost_context: Option<crate::agent::cost::ToolLoopCostTrackingContext>,
+    session_key: Option<String>,
+}
+
+impl<'a> NativeIncompleteHandoff<'a> {
+    pub(crate) fn new(scope: &'a AccountedChatScope) -> Self {
+        use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE};
+        let cost_context = TOOL_LOOP_COST_TRACKING_CONTEXT
+            .try_with(Clone::clone)
+            .ok()
+            .flatten()
+            .map(|mut context| {
+                if let Some(usage) = TOOL_LOOP_TURN_USAGE.try_with(Clone::clone).ok().flatten() {
+                    context.turn_usage = usage;
+                }
+                context
+            });
+        Self {
+            scope,
+            cost_context,
+            session_key: zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                .try_with(Clone::clone)
+                .ok()
+                .flatten(),
+        }
+    }
+
+    pub(crate) fn take(mut self) -> AccountedCallReport {
+        self.cost_context = None;
+        self.scope.take()
+    }
+}
+
+impl Drop for NativeIncompleteHandoff<'_> {
+    fn drop(&mut self) {
+        use crate::agent::cost::{
+            TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE, settle_provider_attempts,
+        };
+        let Some(context) = self.cost_context.take() else {
+            return;
+        };
+        let attempts = self.scope.take_abandoned_anthropic_incomplete();
+        if attempts.is_empty() {
+            return;
+        }
+        TOOL_LOOP_COST_TRACKING_CONTEXT.sync_scope(Some(context), || {
+            TOOL_LOOP_TURN_USAGE.sync_scope(None, || {
+                zeroclaw_api::TOOL_LOOP_SESSION_KEY.sync_scope(self.session_key.take(), || {
+                    settle_provider_attempts(&attempts, None);
+                });
+            });
+        });
+    }
+}
 
 /// The resolved model binding: which provider, model, and temperature a turn
 /// uses. The base layer any LLM call needs; [`ResolvedAgentExecution`] composes
@@ -105,7 +167,8 @@ impl ResolvedModelAccess<'_> {
             thinking,
         };
         let dispatcher = ProviderDispatch::from_ref(self.model_provider);
-        let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        let scope = AccountedChatScope::new();
+        let handoff = NativeIncompleteHandoff::new(&scope);
         let result = scope
             // The route identity records the model that actually serves this
             // request, while the dispatch call keeps the provider-facing
@@ -120,7 +183,7 @@ impl ResolvedModelAccess<'_> {
         if result.is_ok() {
             scope.mark_logical_success();
         }
-        let accounting = scope.take();
+        let accounting = handoff.take();
 
         let attempts = accounting.attempts();
 
