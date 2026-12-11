@@ -384,12 +384,22 @@ pub struct GrantRefresher {
     _owner: RefreshOwner,
 }
 
+/// The exact ledger grant a released access token was checked against.
+#[derive(Clone, PartialEq, Eq)]
+struct RefreshStamp {
+    binding: GrantBinding,
+    device_id: String,
+    grant_id: String,
+    version: i64,
+}
+
 /// An access token released only after its refresh token was stored and the
 /// grant was still the one the attempt started from.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RefreshedAccess {
     access_token: Zeroizing<String>,
     expires_in: Option<u64>,
+    stamp: RefreshStamp,
 }
 
 impl RefreshedAccess {
@@ -399,6 +409,11 @@ impl RefreshedAccess {
 
     pub fn expires_in(&self) -> Option<u64> {
         self.expires_in
+    }
+
+    /// The provider and principal binding verified for this refreshed token.
+    pub fn binding(&self) -> &GrantBinding {
+        &self.stamp.binding
     }
 }
 
@@ -542,6 +557,26 @@ impl GrantRefresher {
             flights: Mutex::new(HashMap::new()),
             _owner: owner,
         })
+    }
+
+    /// Run `release` only while this refreshed token's exact grant version and
+    /// the presented certificate are live in the ledger.
+    pub fn release_to_device(
+        &self,
+        access: &RefreshedAccess,
+        certificate_fingerprint: &str,
+        release: impl FnOnce(),
+    ) -> Result<bool, RefreshGrantError> {
+        self.ledger
+            .with_live_refresh_for_certificate(
+                &access.stamp.binding.alias,
+                &access.stamp.device_id,
+                &access.stamp.grant_id,
+                access.stamp.version,
+                certificate_fingerprint,
+                release,
+            )
+            .map_err(grant_error)
     }
 
     /// Refresh the grant `device_id` holds for `alias`.
@@ -796,6 +831,12 @@ impl GrantRefresher {
                 Ok(RefreshAttempt::Released(RefreshedAccess {
                     access_token,
                     expires_in: token.expires_in,
+                    stamp: RefreshStamp {
+                        binding: stored.sealed().binding().clone(),
+                        device_id: attempt.device_id.clone(),
+                        grant_id: attempt.grant_id.clone(),
+                        version: committed,
+                    },
                 }))
             }
         }
@@ -1869,6 +1910,51 @@ mod machine {
             }
             other => panic!("both callers should share the release, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn release_to_device_fences_on_the_live_certificate_and_grant() {
+        let harness = Harness::on_disk("rt-old");
+        let other = CertLedger::open(harness.root.path(), None).unwrap();
+        let script = Script::new(vec![granted("at-new", Some("rt-new"))]);
+        let attempt = harness
+            .refresher
+            .refresh(&script, &AcceptAll, "corp", "dev_a")
+            .await
+            .unwrap();
+        let RefreshAttempt::Released(access) = attempt else {
+            panic!("expected release, got {attempt:?}");
+        };
+        let expected_binding = harness
+            .ledger
+            .refresh_grant("corp", "dev_a")
+            .unwrap()
+            .unwrap()
+            .binding()
+            .clone();
+        assert_eq!(access.binding(), &expected_binding);
+
+        let releases = std::cell::Cell::new(0);
+        assert!(
+            harness
+                .refresher
+                .release_to_device(&access, "fp1", || releases.set(releases.get() + 1))
+                .unwrap()
+        );
+        assert_eq!(releases.get(), 1);
+
+        assert!(other.delete_refresh_grant("corp", "dev_a").unwrap());
+        assert!(
+            !harness
+                .refresher
+                .release_to_device(&access, "fp1", || releases.set(releases.get() + 1))
+                .unwrap()
+        );
+        assert_eq!(releases.get(), 1);
+
+        let printed = format!("{access:?}");
+        assert!(!printed.contains("dev_a"), "{printed}");
+        assert!(!printed.contains("corp"), "{printed}");
     }
 
     #[tokio::test]

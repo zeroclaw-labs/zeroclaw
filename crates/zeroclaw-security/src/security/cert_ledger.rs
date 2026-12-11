@@ -1757,6 +1757,48 @@ impl CertLedger {
             .transpose()
     }
 
+    /// Run `release` only while this exact grant version and its certificate
+    /// are live, holding SQLite's immediate transaction across the callback so
+    /// a concurrent deletion or revocation cannot slip between the check and
+    /// release. This transaction performs no writes. The callback runs while
+    /// the ledger lock and transaction are held, so it must not reenter this
+    /// ledger or block.
+    pub(crate) fn with_live_refresh_for_certificate(
+        &self,
+        alias: &str,
+        device_id: &str,
+        grant_id: &str,
+        version: i64,
+        fingerprint: &str,
+        release: impl FnOnce(),
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .context("begin live refresh certificate check")?;
+        let now = now_unix();
+        let live: bool = tx
+            .query_row(
+                "SELECT EXISTS (
+                     SELECT 1
+                     FROM refresh_grants AS g
+                     JOIN issued_certs AS c ON c.device_id = g.device_id
+                     WHERE g.alias = ?1 AND g.device_id = ?2
+                       AND g.grant_id = ?3 AND g.version = ?4
+                       AND c.fingerprint = ?5 AND c.status = 'active'
+                       AND c.not_before <= ?6 AND ?6 < c.not_after
+                 )",
+                params![alias, device_id, grant_id, version, fingerprint, now],
+                |row| row.get(0),
+            )
+            .context("check live refresh certificate and grant")?;
+        if live {
+            release();
+        }
+        drop(tx);
+        Ok(live)
+    }
+
     /// Claim the grant for one refresh attempt, bumping its version.
     ///
     /// Returns the version the attempt must commit against, or `None` when
@@ -5208,5 +5250,87 @@ mod tests {
         assert_eq!(led.status_of("fp1").unwrap(), Some(CertStatus::Active));
         assert_eq!(led.status_of("fp2").unwrap(), Some(CertStatus::Revoked));
         assert!(grant_rows(&led).is_empty());
+    }
+
+    #[test]
+    fn refresh_release_requires_matching_fingerprint_and_grant_version() {
+        let keys = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(keys.path(), true);
+        let dir = tempfile::tempdir().unwrap();
+        let led = CertLedger::open(dir.path(), None).unwrap();
+        led.record_issued_with_refresh_grant(
+            &live_entry("fpLive", "dev_a"),
+            &sealed(&store, "corp", "alice", "rt"),
+        )
+        .unwrap();
+        let grant = led.load_refresh_grant("corp", "dev_a").unwrap().unwrap();
+        let releases = std::cell::Cell::new(0);
+
+        assert!(
+            !led.with_live_refresh_for_certificate(
+                "corp",
+                "dev_a",
+                grant.grant_id(),
+                grant.version(),
+                "wrong-fingerprint",
+                || releases.set(releases.get() + 1),
+            )
+            .unwrap()
+        );
+        assert!(
+            !led.with_live_refresh_for_certificate(
+                "corp",
+                "dev_a",
+                grant.grant_id(),
+                grant.version().saturating_add(1),
+                "fpLive",
+                || releases.set(releases.get() + 1),
+            )
+            .unwrap()
+        );
+        assert_eq!(releases.get(), 0);
+
+        assert!(
+            led.with_live_refresh_for_certificate(
+                "corp",
+                "dev_a",
+                grant.grant_id(),
+                grant.version(),
+                "fpLive",
+                || releases.set(releases.get() + 1),
+            )
+            .unwrap()
+        );
+        assert_eq!(releases.get(), 1);
+    }
+
+    #[test]
+    fn a_refresh_grant_deleted_through_another_handle_is_not_released() {
+        let keys = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(keys.path(), true);
+        let dir = tempfile::tempdir().unwrap();
+        let led = CertLedger::open(dir.path(), None).unwrap();
+        let other = CertLedger::open(dir.path(), None).unwrap();
+        led.record_issued_with_refresh_grant(
+            &live_entry("fpLive", "dev_a"),
+            &sealed(&store, "corp", "alice", "rt"),
+        )
+        .unwrap();
+        let grant = led.load_refresh_grant("corp", "dev_a").unwrap().unwrap();
+        assert!(other.delete_refresh_grant("corp", "dev_a").unwrap());
+        let released = std::cell::Cell::new(false);
+
+        assert!(
+            !led.with_live_refresh_for_certificate(
+                "corp",
+                "dev_a",
+                grant.grant_id(),
+                grant.version(),
+                "fpLive",
+                || released.set(true),
+            )
+            .unwrap()
+        );
+        assert!(!released.get());
     }
 }
