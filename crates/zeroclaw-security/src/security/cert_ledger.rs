@@ -31,7 +31,7 @@
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -455,6 +455,49 @@ impl CertLedger {
             .with_context(|| format!("initialize cert ledger DB: {}", db_path.display()))
     }
 
+    /// Open an existing current-schema ledger for refresh reads without
+    /// creating storage or running the issuance/revocation reconciliation that
+    /// belongs to the daemon's normal ledger-open lifecycle.
+    pub fn open_existing_for_refresh(data_dir: &Path) -> Result<Option<Self>> {
+        let db_path = data_dir.join("tls").join("ledger.db");
+        match std::fs::symlink_metadata(&db_path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect cert ledger DB: {}", db_path.display()));
+            }
+        }
+
+        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .with_context(|| format!("open existing cert ledger DB: {}", db_path.display()))?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .with_context(|| format!("read cert-ledger schema version: {}", db_path.display()))?;
+        if version != SCHEMA_VERSION {
+            bail!(
+                "cert ledger schema version {version} is not supported for refresh; this build requires v{SCHEMA_VERSION}"
+            );
+        }
+
+        // Resolve aliases before deriving the lock path: every opener for the
+        // same DB must share the same refresh-owner lock.
+        let canonical_db = db_path
+            .canonicalize()
+            .with_context(|| format!("resolve cert ledger DB: {}", db_path.display()))?;
+        Self::configure_connection(&conn)?;
+        Ok(Some(Self {
+            conn: Mutex::new(conn),
+            audit: None,
+            revoked_path: Some(revoked_list_path(data_dir)),
+            refresh_ownership: RefreshOwnership::File(
+                canonical_db.with_extension("db.refresh.lock"),
+            ),
+            #[cfg(test)]
+            hooks: LedgerTestHooks::default(),
+        }))
+    }
+
     /// In-memory ledger for unit tests.
     pub fn open_in_memory(audit: Option<Arc<AuditLogger>>) -> Result<Self> {
         Self::init(
@@ -521,19 +564,23 @@ impl CertLedger {
         Ok(RefreshOwner(guard))
     }
 
-    fn init(
-        mut conn: Connection,
-        audit: Option<Arc<AuditLogger>>,
-        revoked_path: Option<std::path::PathBuf>,
-        refresh_ownership: RefreshOwnership,
-    ) -> Result<Self> {
+    fn configure_connection(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA temp_store = MEMORY;",
         )
-        .context("set cert-ledger PRAGMAs")?;
+        .context("set cert-ledger PRAGMAs")
+    }
+
+    fn init(
+        mut conn: Connection,
+        audit: Option<Arc<AuditLogger>>,
+        revoked_path: Option<std::path::PathBuf>,
+        refresh_ownership: RefreshOwnership,
+    ) -> Result<Self> {
+        Self::configure_connection(&conn)?;
         // Bring the schema up to date BEFORE anything reads or writes the
         // table, so a migrated ledger is then reconciled like any other.
         Self::migrate_schema(&mut conn)?;
@@ -2701,6 +2748,133 @@ mod tests {
         let conn = Connection::open(dir.join("tls").join("ledger.db")).unwrap();
         conn.query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn refresh_open_returns_none_without_creating_a_missing_ledger() {
+        let no_tls = tempfile::tempdir().unwrap();
+        assert!(
+            CertLedger::open_existing_for_refresh(no_tls.path())
+                .unwrap()
+                .is_none()
+        );
+        assert!(!no_tls.path().join("tls").exists());
+
+        let empty_tls = tempfile::tempdir().unwrap();
+        std::fs::create_dir(empty_tls.path().join("tls")).unwrap();
+        assert!(
+            CertLedger::open_existing_for_refresh(empty_tls.path())
+                .unwrap()
+                .is_none()
+        );
+        assert!(!empty_tls.path().join("tls").join("ledger.db").exists());
+    }
+
+    #[test]
+    fn refresh_open_reads_current_schema_without_reconciling_or_rewriting_revocations() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = CertLedger::open(dir.path(), None).unwrap();
+        let standard_lock = match &ledger.refresh_ownership {
+            RefreshOwnership::File(path) => path.clone(),
+            RefreshOwnership::InMemory(_) => panic!("on-disk ledger must use a file lock"),
+        };
+        ledger
+            .record_issued(&entry("fpRead", "devRead"), false)
+            .unwrap();
+        assert!(ledger.mark_delivered("fpRead").unwrap());
+        drop(ledger);
+
+        let stale_pending = now_unix() - PENDING_RECONCILE_GRACE_SECS - 1;
+        let stale_undelivered = now_unix() - UNDELIVERED_CERT_TTL_SECS - 1;
+        let conn = Connection::open(dir.path().join("tls").join("ledger.db")).unwrap();
+        conn.execute(
+            "INSERT INTO issued_certs
+                (fingerprint, device_id, not_before, not_after, status, issued_at, actor)
+             VALUES ('fpPending', 'devPending', 0, 9999999999, 'pending', ?1, 'operator')",
+            [stale_pending],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO issued_certs
+                (fingerprint, device_id, not_before, not_after, status, issued_at, actor)
+             VALUES ('fpUndelivered', 'devUndelivered', 0, 9999999999, 'active', ?1, 'operator')",
+            [stale_undelivered],
+        )
+        .unwrap();
+        drop(conn);
+        let rows_before = stored_rows(dir.path());
+        let revoked_path = revoked_list_path(dir.path());
+        let sentinel = b"sentinel revocation contents\n";
+        std::fs::write(&revoked_path, sentinel).unwrap();
+
+        #[cfg(unix)]
+        let _alias_root = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let refresh_data_dir = {
+            let alias = _alias_root.path().join("data");
+            std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+            alias
+        };
+        #[cfg(not(unix))]
+        let refresh_data_dir = dir.path().to_path_buf();
+        let ledger = CertLedger::open_existing_for_refresh(&refresh_data_dir)
+            .unwrap()
+            .expect("the current-schema ledger exists");
+        let found = ledger.lookup_by_fingerprint("fpRead").unwrap().unwrap();
+        assert_eq!(found.device_id, "devRead");
+        assert_eq!(found.status, CertStatus::Active);
+        match &ledger.refresh_ownership {
+            RefreshOwnership::File(path) => assert_eq!(path, &standard_lock),
+            RefreshOwnership::InMemory(_) => panic!("on-disk ledger must use canonical lock path"),
+        }
+        drop(ledger);
+
+        assert_eq!(
+            stored_rows(dir.path()),
+            rows_before,
+            "refresh open must not reconcile issuance rows"
+        );
+        assert_eq!(
+            std::fs::read(&revoked_path).unwrap(),
+            sentinel,
+            "refresh open must not materialize the CRL"
+        );
+    }
+
+    #[test]
+    fn refresh_open_rejects_a_mismatched_schema_version_without_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(CertLedger::open(dir.path(), None).unwrap());
+        let mismatched_version = SCHEMA_VERSION - 1;
+        let conn = Connection::open(dir.path().join("tls").join("ledger.db")).unwrap();
+        conn.execute_batch(&format!("PRAGMA user_version = {mismatched_version};"))
+            .unwrap();
+        drop(conn);
+        let rows_before = stored_rows(dir.path());
+        let schema_before = table_sql(dir.path());
+
+        let result = CertLedger::open_existing_for_refresh(dir.path());
+        assert!(
+            result.is_err(),
+            "a schema-version mismatch must fail closed"
+        );
+        let err = match result {
+            Err(err) => err,
+            Ok(_) => unreachable!("schema mismatch must be an error"),
+        };
+        assert!(format!("{err:#}").contains("schema"), "got: {err:#}");
+        assert_eq!(user_version(dir.path()), mismatched_version);
+        assert_eq!(table_sql(dir.path()), schema_before);
+        assert_eq!(stored_rows(dir.path()), rows_before);
+    }
+
+    #[test]
+    fn refresh_open_reports_corrupt_existing_database_as_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("tls")).unwrap();
+        std::fs::write(dir.path().join("tls").join("ledger.db"), b"not sqlite").unwrap();
+
+        assert!(CertLedger::open_existing_for_refresh(dir.path()).is_err());
     }
 
     fn index_names(dir: &Path) -> Vec<String> {
