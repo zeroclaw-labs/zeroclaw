@@ -278,6 +278,14 @@ The parameter affects only consolidation. Explicit memory tool calls during the
 turn still store what they store. Without the parameter, `memory.auto_save`
 decides.
 
+Each consolidation logs one INFO event, `WS memory consolidation stored` (or
+`… failed`), with the session key, the turn's `trace_id`, and the keys it
+wrote: `daily_key`, `core_keys`, `merged_keys` (existing rows an update was
+merged into) and `duplicates_skipped`. It carries keys only, never memory
+content. The turn's `done` frame carries the same id as `turn_id`, so a client
+can match the record to its own turn. The record arrives shortly after `done`,
+because consolidation runs after the turn ends.
+
 ## Event stream contract
 
 `GET /api/events` is a raw Server-Sent Events stream of observable runtime

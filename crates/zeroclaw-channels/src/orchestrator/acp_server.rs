@@ -2787,6 +2787,7 @@ impl AcpServer {
             let consolidation_config = self.config_snapshot();
             let memory_config = consolidation_config.memory.clone();
             let assistant_resp = result_text.clone();
+            let record_session_id = session_id.clone();
             zeroclaw_spawn::spawn!(async move {
                 let Some((model_provider, model, temperature)) = build_consolidation_model(
                     &consolidation_config,
@@ -2794,14 +2795,19 @@ impl AcpServer {
                     &consolidation_model,
                 ) else {
                     ::zeroclaw_log::record!(
-                        DEBUG,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_category(::zeroclaw_log::EventCategory::Channel),
+                        INFO,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+                            .with_category(::zeroclaw_log::EventCategory::Channel)
+                            .with_attrs(::serde_json::json!({
+                                "session_id": record_session_id,
+                                "reason": "no consolidation model",
+                            })),
                         "ACP memory consolidation skipped"
                     );
                     return;
                 };
-                if let Err(e) = zeroclaw_memory::consolidation::consolidate_turn(
+                let mut report = zeroclaw_memory::consolidation::ConsolidationReport::default();
+                let result = zeroclaw_memory::consolidation::consolidate_turn_reporting(
                     model_provider.as_ref(),
                     &model,
                     temperature,
@@ -2809,17 +2815,33 @@ impl AcpServer {
                     &memory_config,
                     &user_prompt_for_consolidation,
                     &assistant_resp,
+                    &mut report,
                 )
-                .await
-                {
-                    ::zeroclaw_log::record!(
-                        DEBUG,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_category(::zeroclaw_log::EventCategory::Channel)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                        "ACP memory consolidation skipped"
-                    );
-                }
+                .await;
+                // Keys only, never memory content: the record that links
+                // each stored row to its session.
+                let mut attrs = ::serde_json::json!({
+                    "session_id": record_session_id,
+                    "daily_key": report.daily_key,
+                    "core_keys": report.core_keys,
+                    "merged_keys": report.merged_keys,
+                    "duplicates_skipped": report.duplicates_skipped,
+                });
+                let outcome = match result {
+                    Ok(()) => ::zeroclaw_log::EventOutcome::Success,
+                    Err(e) => {
+                        attrs["error"] = ::serde_json::Value::String(format!("{e}"));
+                        ::zeroclaw_log::EventOutcome::Failure
+                    }
+                };
+                ::zeroclaw_log::record!(
+                    INFO,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
+                        .with_category(::zeroclaw_log::EventCategory::Channel)
+                        .with_outcome(outcome)
+                        .with_attrs(attrs),
+                    "ACP memory consolidation recorded"
+                );
             });
         }
 

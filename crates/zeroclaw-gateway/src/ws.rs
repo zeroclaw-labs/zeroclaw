@@ -1945,6 +1945,45 @@ struct DoneFrameMeta<'a> {
     last_serving_model: Option<&'a str>,
 }
 
+/// Log the one record of what a turn's memory consolidation stored: the
+/// session, the turn (`trace_id`, the same id the `done` frame carries as
+/// `turn_id`), and the memory keys. Keys only, never memory content, so the
+/// record can sit in an INFO-level trace and link each row to its turn.
+fn record_consolidation(
+    session_key: &str,
+    turn_id: &str,
+    report: &zeroclaw_memory::consolidation::ConsolidationReport,
+    error: Option<anyhow::Error>,
+) {
+    let mut attrs = serde_json::json!({
+        "session_key": session_key,
+        "trace_id": turn_id,
+        "daily_key": report.daily_key,
+        "core_keys": report.core_keys,
+        "merged_keys": report.merged_keys,
+        "duplicates_skipped": report.duplicates_skipped,
+    });
+    match error {
+        None => ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
+                .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                .with_attrs(attrs),
+            "WS memory consolidation stored"
+        ),
+        Some(e) => {
+            attrs["error"] = serde_json::Value::String(format!("{e}"));
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(attrs),
+                "WS memory consolidation failed"
+            );
+        }
+    }
+}
+
 /// Build the `done`-frame JSON.
 /// `provider` carries the full configured `<type>.<alias>` ref, matching the
 /// long-standing wire semantic; `provider_ref` carries the serving identity
@@ -2621,22 +2660,31 @@ async fn process_chat_message(
                     let user_msg = content.to_string();
                     let assistant_resp = outcome.response.clone();
                     let live_config = state.config.clone();
+                    let record_session_key = session_key.to_string();
+                    let record_turn_id = turn_id.clone();
                     zeroclaw_spawn::spawn!(async move {
                         let config = live_config.read().clone();
                         let Some((model_provider, model, temperature)) =
                             ws_consolidation_model(&config, &live_provider_ref, &live_model)
                         else {
                             ::zeroclaw_log::record!(
-                                DEBUG,
+                                INFO,
                                 ::zeroclaw_log::Event::new(
                                     module_path!(),
-                                    ::zeroclaw_log::Action::Note
-                                ),
+                                    ::zeroclaw_log::Action::Skip
+                                )
+                                .with_attrs(::serde_json::json!({
+                                    "session_key": record_session_key,
+                                    "trace_id": record_turn_id,
+                                    "reason": "no consolidation model",
+                                })),
                                 "WS memory consolidation skipped"
                             );
                             return;
                         };
-                        if let Err(e) = zeroclaw_memory::consolidation::consolidate_turn(
+                        let mut report =
+                            zeroclaw_memory::consolidation::ConsolidationReport::default();
+                        let result = zeroclaw_memory::consolidation::consolidate_turn_reporting(
                             model_provider.as_ref(),
                             &model,
                             temperature,
@@ -2644,19 +2692,15 @@ async fn process_chat_message(
                             &memory_config,
                             &user_msg,
                             &assistant_resp,
+                            &mut report,
                         )
-                        .await
-                        {
-                            ::zeroclaw_log::record!(
-                                DEBUG,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Note
-                                )
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                                "WS memory consolidation skipped"
-                            );
-                        }
+                        .await;
+                        record_consolidation(
+                            &record_session_key,
+                            &record_turn_id,
+                            &report,
+                            result.err(),
+                        );
                     });
                 } else {
                     ::zeroclaw_log::record!(
@@ -2723,6 +2767,9 @@ async fn process_chat_message(
             let safeguard_notice = outcome.safeguard_fallback.as_ref();
             let mut done = build_done_frame_json(&meta, &usage_by_provider_vec);
             add_trim_to_done(&context_display, &mut done);
+            // The turn's id, also the `trace_id` of its log events, so a
+            // client can match its own turn record to them.
+            done["turn_id"] = serde_json::Value::String(turn_id.clone());
             for frame in success_terminal_ws_frames(safeguard_notice, done) {
                 let _ = sender.send(Message::Text(frame.to_string().into())).await;
             }
@@ -4317,7 +4364,13 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .start_parked_turn(&mut client, "What did we decide about deploying?")
                 .await;
             fixture.release_next();
-            next_frame_of(&mut client, "done").await;
+            let done = next_frame_of(&mut client, "done").await;
+            // The done frame names the turn, so a client can match the
+            // consolidation record (logged with that id as `trace_id`).
+            let turn_id = done["turn_id"]
+                .as_str()
+                .expect("done frame carries turn_id");
+            assert!(uuid::Uuid::parse_str(turn_id).is_ok(), "{turn_id}");
 
             let config = fixture.state.config.read().clone();
             let memory = resolve_ws_memory_handle(&config, "web")
