@@ -9442,6 +9442,22 @@ fn respawn_if_requested_after_log_drain() {
     }
 }
 
+/// The message, as key and English text, for a saved config patch whose
+/// notice failed to be written or synced.
+#[cfg(feature = "agent-runtime")]
+const NOTICE_NOT_FLUSHED: (&str, &str) = (
+    "cli-config-patch-notice-flush-failed",
+    "Config patch was saved, but its notice could not be flushed",
+);
+
+/// The message for a saved config patch after which something about the log
+/// failed, when nothing says that it was the notice.
+#[cfg(feature = "agent-runtime")]
+const LOG_UNCONFIRMED: (&str, &str) = (
+    "cli-config-patch-log-unconfirmed",
+    "Config patch was saved, but the trace log could not be confirmed complete",
+);
+
 /// What the notice path of `config patch` makes of its two answers: the
 /// drain before the notice was recorded, and the flush after.
 #[cfg(feature = "agent-runtime")]
@@ -9449,15 +9465,22 @@ fn respawn_if_requested_after_log_drain() {
 enum NoticeOutcome {
     /// The notice is written and synced, and nothing else needs saying.
     Flushed,
-    /// The notice is written and synced. Something logged before it was not.
+    /// The notice is written and synced. What was logged before it was not
+    /// written, or could not be confirmed. The command succeeds with the
+    /// warning every command gives when it cannot settle its log.
     FlushedAfterEarlierFailure(anyhow::Error),
-    /// The notice's own write or sync failed.
-    NotFlushed(anyhow::Error),
-    /// Something failed, and the answers do not say that it was the notice:
-    /// one of them is [`zeroclaw_log::Unconfirmed`].
-    Unconfirmed(anyhow::Error),
+    /// The command fails, with this message and cause.
+    Failed {
+        message: (&'static str, &'static str),
+        cause: anyhow::Error,
+    },
 }
 
+/// The notice is blamed (`NOTICE_NOT_FLUSHED`) only when the writer's own
+/// answer to the flush says that a write or the sync failed, and the drain
+/// before it had been answered, so that the failure is not something left
+/// over from before the notice. A flush that fails otherwise, or after a
+/// drain that went unanswered, fails the command with `LOG_UNCONFIRMED`.
 #[cfg(feature = "agent-runtime")]
 fn notice_outcome(earlier: Result<()>, notice: Result<()>) -> NoticeOutcome {
     let is_unconfirmed =
@@ -9465,20 +9488,23 @@ fn notice_outcome(earlier: Result<()>, notice: Result<()>) -> NoticeOutcome {
     match (earlier, notice) {
         (Ok(()), Ok(())) => NoticeOutcome::Flushed,
         (Err(earlier), Ok(())) => NoticeOutcome::FlushedAfterEarlierFailure(earlier),
-        (Ok(()), Err(notice)) if is_unconfirmed(&notice) => NoticeOutcome::Unconfirmed(notice),
-        (Ok(()), Err(notice)) => NoticeOutcome::NotFlushed(notice),
-        // Both are said, the notice's own first. Without an answer to the
-        // first drain, what it was there to settle is still unreported, and
-        // the second answer may be about that.
-        (Err(earlier), Err(notice)) => {
-            let unconfirmed = is_unconfirmed(&earlier) || is_unconfirmed(&notice);
-            let both = anyhow::Error::msg(format!("{notice:#}; {earlier:#}"));
-            if unconfirmed {
-                NoticeOutcome::Unconfirmed(both)
+        (Ok(()), Err(notice)) => NoticeOutcome::Failed {
+            message: if is_unconfirmed(&notice) {
+                LOG_UNCONFIRMED
             } else {
-                NoticeOutcome::NotFlushed(both)
-            }
-        }
+                NOTICE_NOT_FLUSHED
+            },
+            cause: notice,
+        },
+        // Both are said, the notice's own first.
+        (Err(earlier), Err(notice)) => NoticeOutcome::Failed {
+            message: if is_unconfirmed(&earlier) || is_unconfirmed(&notice) {
+                LOG_UNCONFIRMED
+            } else {
+                NOTICE_NOT_FLUSHED
+            },
+            cause: anyhow::Error::msg(format!("{notice:#}; {earlier:#}")),
+        },
     }
 }
 
@@ -14129,18 +14155,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                         NoticeOutcome::FlushedAfterEarlierFailure(earlier) => {
                             warn_log_incomplete(&earlier);
                         }
-                        NoticeOutcome::NotFlushed(cause) => {
-                            return Err(cause.context(t(
-                                "cli-config-patch-notice-flush-failed",
-                                "Config patch was saved, but its notice could not be flushed",
-                            )));
-                        }
-                        NoticeOutcome::Unconfirmed(cause) => {
-                            return Err(cause.context(t(
-                                "cli-config-patch-log-unconfirmed",
-                                "Config patch was saved, but the trace log could not be confirmed complete",
-                            )));
-                        }
+                        NoticeOutcome::Failed {
+                            message: (key, english),
+                            cause,
+                        } => return Err(cause.context(t(key, english))),
                     }
                 }
 
@@ -17344,61 +17362,72 @@ mod tests {
     #[cfg(feature = "agent-runtime")]
     #[test]
     fn the_notice_is_blamed_only_when_the_answers_say_it_failed() {
+        // Each answer is fine, an answer from the writer that something
+        // failed, or no answer about the events at all.
+        let fine = || -> anyhow::Result<()> { Ok(()) };
         let failed =
             |what: &str| -> anyhow::Result<()> { Err(anyhow::Error::msg(what.to_string())) };
-        let no_answer = |what: &str| -> anyhow::Result<()> {
+        let unconfirmed = |what: &str| -> anyhow::Result<()> {
             Err(anyhow::Error::new(zeroclaw_log::Unconfirmed(
                 what.to_string(),
             )))
         };
+        let failure = |outcome: NoticeOutcome| match outcome {
+            NoticeOutcome::Failed { message, cause } => (message, cause.to_string()),
+            other => panic!("the command should fail: {other:?}"),
+        };
+        let warning = |outcome: NoticeOutcome| match outcome {
+            NoticeOutcome::FlushedAfterEarlierFailure(earlier) => earlier.to_string(),
+            other => panic!("the command should succeed with a warning: {other:?}"),
+        };
 
+        // The notice is written and synced: the command succeeds, with a
+        // warning when what came before it failed or went unanswered.
         assert!(matches!(
-            notice_outcome(Ok(()), Ok(())),
+            notice_outcome(fine(), fine()),
             NoticeOutcome::Flushed
         ));
-        // An earlier failure that was answered is not the notice's.
-        match notice_outcome(failed("earlier"), Ok(())) {
-            NoticeOutcome::FlushedAfterEarlierFailure(err) => {
-                assert_eq!(err.to_string(), "earlier");
-            }
-            other => panic!("{other:?}"),
-        }
-        // The notice's own answer is.
-        match notice_outcome(Ok(()), failed("notice")) {
-            NoticeOutcome::NotFlushed(err) => {
-                assert_eq!(err.to_string(), "notice");
-            }
-            other => panic!("{other:?}"),
-        }
-        // Both answered: the notice failed, and both causes are given, the
-        // notice's first.
-        match notice_outcome(failed("earlier"), failed("notice")) {
-            NoticeOutcome::NotFlushed(err) => {
-                assert_eq!(err.to_string(), "notice; earlier");
-            }
-            other => panic!("{other:?}"),
-        }
-        // The first drain got no answer: the second error may be about what
-        // the first was there to settle, so the notice is not blamed.
-        match notice_outcome(no_answer("no answer"), failed("leftover")) {
-            NoticeOutcome::Unconfirmed(err) => {
-                assert_eq!(err.to_string(), "leftover; no answer");
-            }
-            other => panic!("{other:?}"),
-        }
-        // Nor when the flush after the notice is the one without an answer.
-        match notice_outcome(Ok(()), no_answer("no answer")) {
-            NoticeOutcome::Unconfirmed(err) => {
-                assert_eq!(err.to_string(), "no answer");
-            }
-            other => panic!("{other:?}"),
-        }
-        match notice_outcome(failed("earlier"), no_answer("no answer")) {
-            NoticeOutcome::Unconfirmed(err) => {
-                assert_eq!(err.to_string(), "no answer; earlier");
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(
+            warning(notice_outcome(failed("earlier"), fine())),
+            "earlier"
+        );
+        assert_eq!(
+            warning(notice_outcome(unconfirmed("no answer"), fine())),
+            "no answer"
+        );
+
+        // The writer says the notice failed, after answering for what came
+        // before: the notice is blamed, and both causes are given, its own
+        // first.
+        assert_eq!(
+            failure(notice_outcome(fine(), failed("notice"))),
+            (NOTICE_NOT_FLUSHED, "notice".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(failed("earlier"), failed("notice"))),
+            (NOTICE_NOT_FLUSHED, "notice; earlier".to_string())
+        );
+
+        // Nothing says it was the notice: the drain before it went
+        // unanswered, so the failure may be left over from then, or the
+        // flush itself got no answer about the events.
+        assert_eq!(
+            failure(notice_outcome(unconfirmed("no answer"), failed("leftover"))),
+            (LOG_UNCONFIRMED, "leftover; no answer".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(fine(), unconfirmed("no answer"))),
+            (LOG_UNCONFIRMED, "no answer".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(failed("earlier"), unconfirmed("no answer"))),
+            (LOG_UNCONFIRMED, "no answer; earlier".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(unconfirmed("first"), unconfirmed("second"))),
+            (LOG_UNCONFIRMED, "second; first".to_string())
+        );
+        assert_ne!(NOTICE_NOT_FLUSHED.0, LOG_UNCONFIRMED.0);
     }
 
     use super::*;

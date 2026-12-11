@@ -799,10 +799,11 @@ pub fn flush_within(limit: Duration) -> Result<()> {
 
 /// The error [`drain_within`] and [`flush_within`] return when they cannot
 /// say whether the events queued before the call were written: the limit
-/// passed before the writer answered. A write the writer had failed and not
-/// yet reported stays unreported, for a later call to hear. A caller that
-/// needs to tell this from an answer about those events can `downcast_ref`
-/// to it.
+/// passed before the writer answered, or the writer is gone and gave no
+/// answer. Every error these calls produce themselves is this one; any other
+/// is the writer's answer. A write the writer had failed and not yet
+/// reported stays unreported, for a later call to hear. A caller that needs
+/// to tell the two apart can `downcast_ref` to it.
 #[derive(Debug)]
 pub struct Unconfirmed(pub String);
 
@@ -835,7 +836,7 @@ fn barrier_within(limit: Duration, sync: bool) -> Result<()> {
         return Ok(());
     }
     if state.worker_dead.load(Ordering::Acquire) {
-        anyhow::bail!("log writer worker is not running");
+        return Err(unconfirmed("log writer worker is not running".to_string()));
     }
     let (ack_tx, ack_rx) = sync_channel(0);
     let mut request = WriterJob::Drain { ack: ack_tx, sync };
@@ -852,7 +853,9 @@ fn barrier_within(limit: Duration, sync: bool) -> Result<()> {
                 )));
             }
             Err(TrySendError::Disconnected(_)) => {
-                anyhow::bail!("log writer worker disconnected before the drain request")
+                return Err(unconfirmed(
+                    "log writer worker disconnected before the drain request".to_string(),
+                ));
             }
         }
     }
@@ -861,9 +864,9 @@ fn barrier_within(limit: Duration, sync: bool) -> Result<()> {
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(unconfirmed(format!(
             "log writer had not written its queue after {limit:?}"
         ))),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            anyhow::bail!("log writer worker disconnected before reporting the drain result")
-        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(unconfirmed(
+            "log writer worker disconnected before reporting the drain result".to_string(),
+        )),
     }
 }
 
@@ -2120,6 +2123,34 @@ mod tests {
         drop(drain);
         drop(tx);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_writer_that_is_gone_leaves_the_caller_unconfirmed() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = detached_enabled_policy(tmp.path());
+
+        // The worker thread has stopped: nothing will answer.
+        let (tx, rx) = sync_channel::<WriterJob>(1);
+        install_test_state(policy.clone(), tx, Arc::new(AtomicBool::new(true)));
+        let err = drain_within(Duration::from_secs(60)).unwrap_err();
+        assert_eq!(err.to_string(), "log writer worker is not running");
+        assert!(err.downcast_ref::<Unconfirmed>().is_some());
+        drop(rx);
+
+        // The worker takes the request and goes away without answering.
+        let (tx, rx) = sync_channel::<WriterJob>(1);
+        install_test_state(policy, tx, Arc::new(AtomicBool::new(false)));
+        let gone = thread::spawn(move || drop(rx.recv()));
+        let err = flush_within(Duration::from_secs(60)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "log writer worker disconnected before reporting the drain result"
+        );
+        assert!(err.downcast_ref::<Unconfirmed>().is_some());
+        gone.join().unwrap();
+        slot().write().take();
     }
 
     #[test]
