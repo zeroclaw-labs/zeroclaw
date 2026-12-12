@@ -979,7 +979,6 @@ struct InstalledUsageRoute<'a> {
 
 /// A check on a cold socket uses the configured primary; a warm socket must
 /// use its actual Agent and may not fall back to the configured default.
-#[allow(clippy::too_many_arguments)]
 async fn send_codex_usage(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     receiver: &mut futures_util::stream::SplitStream<WebSocket>,
