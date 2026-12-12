@@ -3195,7 +3195,6 @@ fn read_searxng_ca_pem(path: &str) -> anyhow::Result<Vec<u8>> {
 mod tests {
     use super::*;
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn codex_search_failure_log_omits_query() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
