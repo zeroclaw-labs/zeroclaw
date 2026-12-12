@@ -45,7 +45,7 @@ catalog! {
     GoalTaskStatusWire, GoalAccountingStateWire, GoalPauseReasonWire, GoalFailureReasonWire,
     GoalQueuedControlWire, GoalPendingActionWire,
     SessionConfigureParams,
-    SessionConfigureResult, SessionCancelResult, SessionGitBranchResult, SessionListParams,
+    SessionConfigureResult, SessionCancelResult, SessionGitBranchResult, SessionReloadContextResult, SessionListParams,
     SessionListResult, SessionEntry, SessionMessagesResult, SessionMessagesParams,
     MessageEntryKind, MessageEntry, SessionStateResult, SessionDeleteResult, SessionOverrides,
     SessionSteerParams, SessionSteerResult, SessionAppendParams, SessionAppendResult,

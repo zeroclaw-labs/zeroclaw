@@ -29,7 +29,7 @@ MERGE_BASE = "d" * 40
 EXPECTED_HIGH_GLOBS = (
     "crates/zeroclaw-security/src/security/**",
     "crates/zeroclaw-security/src/approval/**",
-    "crates/zeroclaw-runtime/src/trust/**",
+    "src/trust/**",
     "crates/zeroclaw-providers/src/auth/**",
     "wit/**",
     ".cargo/**",

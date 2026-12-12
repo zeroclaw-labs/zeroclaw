@@ -33,6 +33,7 @@ pub mod policy_gate;
 pub mod postgres;
 pub mod principal_plane;
 pub mod qdrant;
+pub mod rag;
 pub mod redact;
 pub mod rerank;
 pub mod response_cache;
