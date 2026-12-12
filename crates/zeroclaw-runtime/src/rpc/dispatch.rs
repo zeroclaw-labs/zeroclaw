@@ -22032,8 +22032,8 @@ mod tests {
     }
 
     /// `sop_as_loaded` restates how `save_sop` writes steps and how the loader
-    /// reads them back. Save and reload real procedures, including injected
-    /// overrides and extra steps, and require the same steps and agents.
+    /// reads them back. Save and reload real procedures and require the same
+    /// steps and agents; injected overrides and extra steps are refused.
     #[test]
     fn sop_as_loaded_matches_a_real_save_and_reload() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -22055,7 +22055,14 @@ mod tests {
             gated_sop("plain", "alpha"),
         ] {
             if let Err(e) = crate::sop::save_sop(tmp.path(), &sop) {
-                assert_ne!(sop.name, "in-body", "the body case must save: {e}");
+                // A strict save refuses text that SOP.md would load back as
+                // an agent bullet or another step.
+                assert!(
+                    ["in-body", "in-title", "extra-step"].contains(&sop.name.as_str())
+                        && e.to_string().contains("SOP.md"),
+                    "{}: {e}",
+                    sop.name
+                );
                 continue;
             }
             saved += 1;
@@ -22077,7 +22084,7 @@ mod tests {
             );
             assert_eq!(predicted.agent, reloaded.agent, "{}", sop.name);
         }
-        assert!(saved >= 3, "most fixtures must save, saved {saved}");
+        assert_eq!(saved, 2, "the overridden and plain fixtures must save");
     }
 
     #[tokio::test]
