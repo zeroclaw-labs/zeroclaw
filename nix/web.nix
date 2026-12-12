@@ -25,7 +25,7 @@
 let
   # Keep in sync with the workspace version (`Cargo.toml [workspace.package]`)
   # and the Rust packages in `flake.nix`.
-  version = "0.9.0";
+  version = "0.9.1";
 
   cargoLock = {
     lockFile = ../Cargo.lock;
