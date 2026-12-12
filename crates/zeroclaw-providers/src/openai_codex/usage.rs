@@ -18,7 +18,7 @@
 
 use super::OpenAiCodexModelProvider;
 use crate::auth::openai_oauth::extract_chatgpt_account_id_from_jwt;
-use crate::auth::profiles::OAuthAccessSnapshot;
+use crate::auth::profiles::{AccessTokenResolution, OAuthAccessSnapshot};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -286,9 +286,9 @@ pub fn codex_usage_provider_for_route(
 
 // ── Provider method ──
 
-struct UsageCredentials {
-    access_token: String,
-    account_id: String,
+pub(super) struct SubscriptionCredentials {
+    pub(super) access_token: String,
+    pub(super) account_id: String,
 }
 
 impl OpenAiCodexModelProvider {
@@ -306,8 +306,11 @@ impl OpenAiCodexModelProvider {
                 "custom endpoints are not supported",
             ));
         }
-        let credentials = self.read_usage_credentials().await?;
-        let client = usage_client()?;
+        let snapshot = self
+            .read_subscription_profile(AccessTokenResolution::AllowExternal)
+            .await?;
+        let credentials = SubscriptionCredentials::from_snapshot(snapshot)?;
+        let client = subscription_client(USAGE_TIMEOUT, USAGE_PROXY_SERVICE_KEY)?;
 
         let mut response = client
             .get(url)
@@ -345,19 +348,29 @@ impl OpenAiCodexModelProvider {
 
     /// One read-only snapshot of the selected OAuth profile. Never refreshes,
     /// writes, or falls back to another profile/credential.
-    async fn read_usage_credentials(&self) -> Result<UsageCredentials, CodexUsageError> {
+    pub(super) async fn read_subscription_profile(
+        &self,
+        resolution: AccessTokenResolution,
+    ) -> Result<OAuthAccessSnapshot, CodexUsageError> {
         let explicit_override = self.auth_profile_override.is_some();
-        let profile = self
-            .auth
+        self.auth
             .get_oauth_profile_access_only(
                 CODEX_AUTH_PROVIDER,
                 self.auth_profile_override.as_deref(),
+                resolution,
             )
             .await
             .map_err(|_| CodexUsageError::AuthStoreUnreadable)?
-            .ok_or(CodexUsageError::ProfileNotFound { explicit_override })?;
+            .ok_or(CodexUsageError::ProfileNotFound { explicit_override })
+    }
+}
 
+impl SubscriptionCredentials {
+    pub(super) fn from_snapshot(profile: OAuthAccessSnapshot) -> Result<Self, CodexUsageError> {
         let (stored_account_id, tokens) = match profile {
+            OAuthAccessSnapshot::ExternalReference => {
+                return Err(CodexUsageError::AuthStoreUnreadable);
+            }
             OAuthAccessSnapshot::Access { account_id, tokens } => (account_id, tokens),
             OAuthAccessSnapshot::NotOAuth => return Err(CodexUsageError::ProfileNotOAuth),
             OAuthAccessSnapshot::MissingAccessToken => {
@@ -383,7 +396,7 @@ impl OpenAiCodexModelProvider {
             (None, None) => return Err(CodexUsageError::AccountIdMissing),
         };
 
-        Ok(UsageCredentials {
+        Ok(SubscriptionCredentials {
             access_token: access_token.to_string(),
             account_id,
         })
@@ -392,14 +405,17 @@ impl OpenAiCodexModelProvider {
 
 /// Dedicated client: no redirects, no retries (reqwest retries protocol NACKs
 /// by default), bounded connect/total timeouts, and the
-/// runtime proxy policy for the OpenAI service key.
-fn usage_client() -> Result<reqwest::Client, CodexUsageError> {
+/// runtime proxy policy for the calling service.
+pub(super) fn subscription_client(
+    timeout: Duration,
+    service_key: &str,
+) -> Result<reqwest::Client, CodexUsageError> {
     let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(USAGE_CONNECT_TIMEOUT)
-        .timeout(USAGE_TIMEOUT);
-    zeroclaw_config::schema::try_apply_runtime_proxy_to_builder(builder, USAGE_PROXY_SERVICE_KEY)
+        .timeout(timeout);
+    zeroclaw_config::schema::try_apply_runtime_proxy_to_builder(builder, service_key)
         .and_then(|builder| builder.build().map_err(anyhow::Error::from))
         .map_err(|_| CodexUsageError::ClientUnavailable)
 }
@@ -1177,6 +1193,201 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn missing_or_expired_search_profile_sends_zero_requests_despite_active_chat() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _proxy = crate::RuntimeProxyTestGuard::acquire().await;
+        let dir = tempfile::tempdir().unwrap();
+        store_profile(&dir, "chat", FAKE_ACCOUNT, true).await;
+        store_profile(&dir, "research", FAKE_OTHER_ACCOUNT, false).await;
+        edit_store(&dir, |doc| {
+            doc["profiles"]["openai-codex:research"]["expires_at"] = json!("2000-01-01T00:00:00Z");
+        });
+        store_profile(&dir, "jwt-expired", FAKE_OTHER_ACCOUNT, false).await;
+        edit_store(&dir, |doc| {
+            let p = &mut doc["profiles"]["openai-codex:jwt-expired"];
+            p["expires_at"] = Value::Null;
+            let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(json!({"exp":1,"chatgpt_account_id":FAKE_OTHER_ACCOUNT}).to_string());
+            p["access_token"] = json!(format!("fake.{claims}.fake"));
+        });
+        store_profile(&dir, "external", FAKE_OTHER_ACCOUNT, false).await;
+        edit_store(&dir, |doc| {
+            doc["profiles"]["openai-codex:external"]["access_token"] =
+                json!("op://synthetic/item/field");
+        });
+        let store = dir.path().join("auth-profiles.json");
+        let before = std::fs::read(&store).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().fallback({
+            let hits = hits.clone();
+            move || async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/responses", listener.local_addr().unwrap());
+        let server =
+            zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await.unwrap() });
+        for (name, expected) in [
+            ("missing", "not found"),
+            ("research", "selected token is expired"),
+            ("openai-codex:jwt-expired", "requires reauthentication"),
+            ("external", "cannot use an external access token"),
+        ] {
+            let err = provider_in(&dir, Some(name))
+                .search_web_at(
+                    &url,
+                    "test-model",
+                    "example query",
+                    2,
+                    Duration::from_secs(5),
+                    || panic!("invalid profile reached dispatch"),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{err}");
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+        }
+        server.abort();
+        assert_eq!(std::fs::read(store).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn search_uses_tool_proxy_and_charges_dispatch_not_validation() {
+        use zeroclaw_config::{
+            policy::SecurityPolicy,
+            schema::{ProxyConfig, ProxyScope, set_runtime_proxy_config},
+        };
+
+        let _proxy = crate::RuntimeProxyTestGuard::acquire().await;
+        let dir = tempfile::tempdir().unwrap();
+        store_profile(&dir, "research", FAKE_ACCOUNT, true).await;
+        let provider = provider_in(&dir, Some("research"));
+        let origin = start_mock(Reply::Json(usage_body())).await;
+        let budget = SecurityPolicy {
+            max_actions_per_hour: 1,
+            ..Default::default()
+        };
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = proxy.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let app = Router::new().fallback(|headers: HeaderMap| async move {
+                assert_eq!(headers["chatgpt-account-id"], FAKE_ACCOUNT);
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"
+            });
+            axum::serve(proxy, app).await.unwrap();
+        });
+        set_runtime_proxy_config(ProxyConfig {
+            enabled: true,
+            scope: ProxyScope::Services,
+            services: vec!["tool.web_search".into()],
+            all_proxy: Some(format!("http://{addr}")),
+            ..Default::default()
+        });
+        // Use a real local destination even if routing regresses. Only the proxy returns SSE.
+        let url = &origin.base;
+        let abandoned = budget.reserve_action().unwrap();
+        let error = provider
+            .search_web_at(
+                url,
+                "test-model",
+                "query",
+                1,
+                Duration::from_secs(5),
+                move || {
+                    drop(abandoned);
+                    Err(anyhow::Error::msg("selection changed"))
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "selection changed");
+        for (model, expected) in [("  ", "requires a model"), ("test-model", "cited answer")] {
+            let slot = budget
+                .reserve_action()
+                .expect("validation must leave the slot free");
+            let error = provider
+                .search_web_at(url, model, "query", 1, Duration::from_secs(5), || {
+                    slot.commit();
+                    Ok(())
+                })
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        assert!(
+            budget.reserve_action().is_none(),
+            "an uncited response still consumes the one slot"
+        );
+        // Same runtime config, different service: usage must still reach the ordinary quota origin.
+        provider_in(&dir, Some("research"))
+            .fetch_usage_from(&origin.base)
+            .await
+            .unwrap();
+        assert_eq!(sent_account(&origin), FAKE_ACCOUNT);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_search_does_not_change_the_active_usage_account() {
+        let _proxy = crate::RuntimeProxyTestGuard::acquire().await;
+        let dir = tempfile::tempdir().unwrap();
+        store_profile(&dir, "chat", FAKE_ACCOUNT, true).await;
+        store_profile(&dir, "research", FAKE_OTHER_ACCOUNT, false).await;
+        let store = dir.path().join("auth-profiles.json");
+        let before = std::fs::read(&store).unwrap();
+        let mut config = config_with("chat", codex_base());
+        config.config_path = dir.path().join("config.toml");
+        config.secrets.encrypt = false;
+        let quota = start_mock(Reply::Json(usage_body())).await;
+        let lookup = || codex_usage_provider_for_route(&config, "openai.chat").unwrap();
+        let a = lookup().fetch_usage_from(&quota.base).await.unwrap();
+        let search = Router::new().route("/responses", axum::routing::post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+            assert_eq!(headers["chatgpt-account-id"], FAKE_OTHER_ACCOUNT);
+            assert_eq!(headers[header::AUTHORIZATION].to_str().unwrap(), format!("Bearer {}", fake_jwt(Some(FAKE_OTHER_ACCOUNT))));
+            assert_eq!(body["input"][0]["content"][0]["text"], "example query");
+            let response = json!({"type":"response.completed","response":{"status":"completed","output":[
+                {"type":"web_search_call","status":"completed"},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Example answer","annotations":[{"type":"url_citation","url":"https://example.org/source"}]}]}
+            ]}});
+            // A terminal record is sufficient: the transport deliberately never reaches EOF.
+            use futures_util::{stream, StreamExt};
+            let bytes = axum::body::Bytes::from(format!("data: {response}\n\n"));
+            axum::body::Body::from_stream(stream::iter([Ok::<_, std::convert::Infallible>(bytes)]).chain(stream::pending()))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/responses", listener.local_addr().unwrap());
+        let server =
+            zeroclaw_spawn::spawn!(async move { axum::serve(listener, search).await.unwrap() });
+        provider_in(&dir, Some("research"))
+            .search_web_at(
+                &url,
+                "test-model",
+                "example query",
+                2,
+                Duration::from_secs(5),
+                || Ok(()),
+            )
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(lookup().fetch_usage_from(&quota.base).await.unwrap(), a);
+        let seen = quota.seen.lock().unwrap();
+        assert_eq!(seen.requests.len(), 2);
+        for (_, headers) in &seen.requests {
+            assert_eq!(headers["chatgpt-account-id"], FAKE_ACCOUNT);
+            assert_eq!(
+                headers[header::AUTHORIZATION].to_str().unwrap(),
+                format!("Bearer {}", fake_jwt(Some(FAKE_ACCOUNT)))
+            );
+        }
+        assert_eq!(std::fs::read(store).unwrap(), before);
     }
 
     #[tokio::test]

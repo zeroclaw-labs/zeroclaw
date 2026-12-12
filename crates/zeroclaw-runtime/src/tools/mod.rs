@@ -2732,8 +2732,7 @@ fn all_tools_with_runtime_on_thread(
         // blocked.
         register_tool!(
             "web_search_tool",
-            Arc::new(RateLimitedTool::new(
-                WebSearchTool::new_with_config_and_anysearch_override(
+            WebSearchTool::new_with_config_and_anysearch_override(
                 root_config.web_search.search_provider.clone(),
                 root_config.web_search.brave_api_key.clone(),
                 root_config.web_search.tavily_api_key.clone(),
@@ -2748,6 +2747,7 @@ fn all_tools_with_runtime_on_thread(
                 root_config.config_path.clone(),
                 root_config.secrets.encrypt,
             )
+            .with_codex_config(&root_config.web_search, live_config.clone())
             .with_serply_api_key_override(serply_api_key_override(root_config))
             .with_searxng_tls_ca_cert_path(root_config.web_search.searxng_tls_ca_cert_path.clone())
             // The loader applies `ZEROCLAW_web_search__keenable_api_key` in
@@ -2762,9 +2762,8 @@ fn all_tools_with_runtime_on_thread(
             ))
             .with_autom_api_key_override(WebSearchTool::autom_api_key_override(root_config))
             .with_autom_engine_override(WebSearchTool::autom_engine_override(root_config))
-            .with_sofya_api_key_override(WebSearchTool::sofya_api_key_override(root_config)),
-                security.clone(),
-            ))
+            .with_sofya_api_key_override(WebSearchTool::sofya_api_key_override(root_config))
+            .rate_limited(security.clone())
         );
     }
 
