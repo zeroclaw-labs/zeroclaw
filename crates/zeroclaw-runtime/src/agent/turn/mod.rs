@@ -16377,6 +16377,169 @@ mod tool_lifecycle_abandonment_tests {
     }
 
     #[tokio::test]
+    async fn goal_responses_stream_fallback_preserves_terminal_usage() {
+        use serde_json::json;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+        use zeroclaw_goal::accounting::{GoalOperationAccountingFactory, GoalOperationRequest};
+        use zeroclaw_providers::openai::OpenAiResponsesModelProvider;
+
+        let error = json!({"code": "server_is_overloaded", "message": "overloaded"});
+        let first = format!("data: {}\n\n", json!({"type": "error", "error": error}));
+        // Keep duplicate fields on the wire instead of collapsing them in json!().
+        let failed = |fields: &str| {
+            let response = format!(r#"{{"status":"failed","error":{error},{fields}}}"#);
+            format!("data: {{\"type\":\"response.failed\",\"response\":{response}}}\n\n")
+        };
+        let zero = r#""usage":{"input_tokens":0,"output_tokens":0}"#;
+        let billed = r#""usage":{"input_tokens":8,"output_tokens":3}"#;
+        let bill = failed(billed);
+        let duplicate_input =
+            failed(r#""usage":{"input_tokens":8,"input_tokens":0,"output_tokens":0}"#);
+        let duplicate_usage = failed(&format!("{billed},{zero}"));
+        let created = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a\"}}\n\n";
+        let progress = |id: &str| {
+            let event = json!({"type": "response.in_progress", "response": {"id": id}});
+            format!("data: {event}\n\n")
+        };
+        let identified = failed(&format!(r#""id":"resp_a",{zero}"#));
+        for (case, wire, primary_tokens) in [
+            ("zero", format!("{first}{}", failed(zero)), Some(0)),
+            ("billed", format!("{first}{bill}"), Some(11)),
+            (
+                "unknown",
+                format!("{first}{}", failed(r#""usage":null"#)),
+                None,
+            ),
+            ("BOM on failure", format!("\u{feff}{bill}"), Some(11)),
+            ("BOM on error", format!("\u{feff}{first}{bill}"), Some(11)),
+            (
+                "duplicate input after error",
+                format!("{first}{duplicate_input}"),
+                None,
+            ),
+            ("duplicate input", duplicate_input, None),
+            (
+                "duplicate usage after error",
+                format!("{first}{duplicate_usage}"),
+                None,
+            ),
+            ("duplicate usage", duplicate_usage, None),
+            (
+                "consistent response IDs",
+                format!("{created}{}{first}{identified}", progress("resp_a")),
+                Some(0),
+            ),
+            (
+                "conflicting response IDs",
+                format!("{created}{}{first}{identified}", progress("resp_b")),
+                None,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/responses"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(wire, "text/event-stream"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let primary = OpenAiResponsesModelProvider::builder("primary")
+                .api_url(&server.uri())
+                .credential(Some("fixture-key"))
+                .build();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let fallback = FallbackAccountingProvider {
+                calls: Arc::clone(&calls),
+                first: false,
+                report_failed_usage: false,
+                retry_once: false,
+            };
+            let provider = zeroclaw_providers::reliable::ReliableModelProvider::new(
+                "reliable",
+                vec![
+                    ("primary".into(), Box::new(primary)),
+                    ("fallback".into(), Box::new(fallback)),
+                ],
+                0,
+                1,
+            );
+            let (store, factory, tracker, scope, directory) =
+                crate::goal_accounting::tests::fixture().await;
+            let accountant = factory.for_scope(scope.clone());
+            let (event_tx, _event_rx) = tokio::sync::mpsc::channel(64);
+            let mut history = vec![ChatMessage::user("hi")];
+            let result = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
+                .scope(
+                    Some(Arc::clone(&accountant)),
+                    run_scripted_loop_with_events(
+                        &provider,
+                        &registry_with(Vec::new()),
+                        &GateObserver::default(),
+                        None,
+                        &zeroclaw_config::schema::PacingConfig::default(),
+                        "responses-fallback",
+                        false,
+                        None,
+                        &mut history,
+                        100_000,
+                        None,
+                        Some(event_tx),
+                    ),
+                )
+                .await;
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+            assert_eq!(body["stream"], true);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let goal = store.get_goal_task(scope.task_id()).await.unwrap().unwrap();
+            assert!(goal.pending_call_id.is_none());
+            let next = GoalOperationRequest::new("fallback", "scripted-model");
+            if primary_tokens.is_some() {
+                assert_eq!(
+                    goal.accounting_state,
+                    GoalAccountingState::Complete,
+                    "{case}"
+                );
+                assert_eq!(result.unwrap(), "fallback answer", "{case}");
+                accountant.admit(next).await.unwrap();
+                accountant.release_unstarted().await.unwrap();
+            } else {
+                assert!(result.is_err(), "{case}");
+                assert_eq!(
+                    goal.accounting_state,
+                    GoalAccountingState::OutcomeUnknown,
+                    "{case}"
+                );
+                assert!(accountant.admit(next).await.is_err(), "{case}");
+            }
+            let ledger =
+                std::fs::read_to_string(directory.path().join("state/costs.jsonl")).unwrap();
+            let charges = ledger
+                .lines()
+                .map(|line| {
+                    let record: zeroclaw_config::cost::types::CostRecord =
+                        serde_json::from_str(line).unwrap();
+                    assert_eq!(record.task_id.as_deref(), Some(scope.task_id()));
+                    (record.provider_ref.unwrap(), record.usage.total_tokens)
+                })
+                .collect::<Vec<_>>();
+            let mut expected = Vec::new();
+            if let Some(tokens) = primary_tokens.filter(|&tokens| tokens > 0) {
+                expected.push(("primary".to_owned(), tokens));
+            }
+            expected.push(("fallback".to_owned(), 18));
+            assert_eq!(charges, expected, "{case}");
+            assert_eq!(
+                tracker
+                    .get_strict_usage_totals_for_task_with_pricing(scope.task_id())
+                    .unwrap()
+                    .0,
+                18 + primary_tokens.unwrap_or(0)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn goal_anthropic_complete_nonstreaming_refusal_settles_before_fallback_or_failure() {
         if super::run_anthropic_test_in_fresh_process(
             "agent::turn::tool_lifecycle_abandonment_tests::goal_anthropic_complete_nonstreaming_refusal_settles_before_fallback_or_failure",

@@ -1,9 +1,9 @@
 use crate::compatible::{MAX_MODELS_RESPONSE_BYTES, read_body_capped};
 use crate::openai_codex::{
-    ResponsesStreamApiError, ResponsesStreamState, ResponsesToolSpec, append_utf8_stream_chunk,
-    build_responses_input, convert_tools, deserialize_present_responses_status, first_nonempty,
-    observe_rejected_responses_json, parse_responses_usage, process_sse_chunk, responses_api_error,
-    responses_status_error,
+    ResponsesSseFrames, ResponsesStreamApiError, ResponsesStreamState, ResponsesToolSpec,
+    append_utf8_stream_chunk, build_responses_input, convert_tools,
+    deserialize_present_responses_status, first_nonempty, observe_rejected_responses_json,
+    parse_responses_usage, process_sse_chunk, responses_api_error, responses_status_error,
 };
 use crate::opencode_session::OPENCODE_SESSION_HEADER;
 use crate::stream_guard::AbortOnDrop;
@@ -987,19 +987,25 @@ impl ResponsesRequestIds {
     }
 }
 
-/// Carries a proof from the detached HTTP task to the polled dispatch leaf.
-/// Only a failure before calling the HTTP client can set this flag.
+/// Publish failure evidence before sending the error. Only the consumer
+/// polls the corresponding dispatch leaf; the HTTP task has no such scope.
 #[derive(Clone, Default)]
-pub(crate) struct ResponsesRequestDelivery(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub(crate) struct ResponsesRequestDelivery(
+    std::sync::Arc<std::sync::OnceLock<crate::dispatch::AttemptUsageOutcome>>,
+);
 
 impl ResponsesRequestDelivery {
     pub(crate) fn mark_not_sent(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+        let _ = self
+            .0
+            .set(crate::dispatch::AttemptUsageOutcome::RejectedBeforeGeneration);
     }
 
     pub(crate) fn settle(&self, event: &StreamResult<StreamEvent>) {
-        if event.is_err() && self.0.load(std::sync::atomic::Ordering::Acquire) {
-            crate::dispatch::accounting::finish_current_attempt_rejected_before_generation();
+        if event.is_err()
+            && let Some(outcome) = self.0.get()
+        {
+            crate::dispatch::accounting::finish_current_attempt_with_outcome(outcome.clone());
         }
     }
 }
@@ -1058,24 +1064,16 @@ pub(crate) async fn run_responses_sse(
         return;
     }
 
-    let mut state = ResponsesStreamState::default();
+    let mut state = ResponsesStreamState::with_failure_capture();
+    let mut frames = ResponsesSseFrames::default();
+    let mut at_start = true;
     let mut byte_stream = http_response.bytes_stream();
     let mut pending_utf8: Vec<u8> = Vec::new();
     let mut chunk_buf = String::new();
 
     'stream: loop {
-        match byte_stream.next().await {
-            Some(Ok(bytes)) => {
-                if let Err(err) =
-                    append_utf8_stream_chunk(&mut chunk_buf, &mut pending_utf8, &bytes)
-                {
-                    ids.log_failure("decode", None);
-                    let _ = tx
-                        .send(Err(StreamError::ModelProvider(err.to_string())))
-                        .await;
-                    return;
-                }
-            }
+        let decoded = match byte_stream.next().await {
+            Some(Ok(bytes)) => append_utf8_stream_chunk(&mut chunk_buf, &mut pending_utf8, &bytes),
             Some(Err(err)) => {
                 ids.log_failure("read", None);
                 let _ = tx
@@ -1086,17 +1084,18 @@ pub(crate) async fn run_responses_sse(
                 return;
             }
             None => break,
-        }
+        };
 
         // Cursor-based SSE framing: scan all complete records in `chunk_buf`
         // without shifting on each event, then compact once per read.
-        let mut cursor = 0;
+        if at_start && !chunk_buf.is_empty() {
+            at_start = false;
+            if chunk_buf.starts_with('\u{feff}') {
+                chunk_buf.drain(..'\u{feff}'.len_utf8());
+            }
+        }
         let mut stop_stream = false;
-        while let Some(rel_idx) = chunk_buf[cursor..].find("\n\n") {
-            let end = cursor + rel_idx;
-            let chunk_str = &chunk_buf[cursor..end];
-            cursor = end + 2;
-
+        while let Some(chunk_str) = frames.next(&chunk_buf) {
             match process_sse_chunk(chunk_str, &mut state) {
                 Ok(events) => {
                     for event in events {
@@ -1123,6 +1122,16 @@ pub(crate) async fn run_responses_sse(
                 Err(err) => {
                     if err.downcast_ref::<ResponsesStreamApiError>().is_some() {
                         ids.log_failure("stream_error", None);
+                        if let Some(outcome) = state
+                            .failure_outcome(
+                                frames.remaining(&chunk_buf),
+                                &pending_utf8,
+                                &mut byte_stream,
+                            )
+                            .await
+                        {
+                            let _ = delivery.0.set(outcome);
+                        }
                         let _ = tx
                             .send(Err(StreamError::ModelProvider(err.to_string())))
                             .await;
@@ -1131,11 +1140,16 @@ pub(crate) async fn run_responses_sse(
                 }
             }
         }
-        if cursor > 0 {
-            chunk_buf.drain(..cursor);
-        }
+        frames.compact(&mut chunk_buf);
         if stop_stream {
             break 'stream;
+        }
+        if let Err(err) = decoded {
+            ids.log_failure("decode", None);
+            let _ = tx
+                .send(Err(StreamError::ModelProvider(err.to_string())))
+                .await;
+            return;
         }
     }
 

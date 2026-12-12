@@ -600,6 +600,23 @@ fn accounted_chat_call<'a, F>(
 where
     F: Future<Output = anyhow::Result<ChatResponse>> + 'a,
 {
+    accounted_response_call(provider, model, future, |lease, response| {
+        lease.finish_response(response.usage.clone());
+    })
+}
+
+/// A buffered adapter may issue multiple physical requests for one chat
+/// call. Give each request the same poll-scoped accounting as a chat leaf.
+pub(crate) fn accounted_response_call<'a, T, F>(
+    provider: &'a dyn ModelProvider,
+    model: &'a str,
+    future: F,
+    finish: fn(&accounting::AttemptLease, &T),
+) -> impl Future<Output = anyhow::Result<T>> + 'a
+where
+    T: 'a,
+    F: Future<Output = anyhow::Result<T>> + 'a,
+{
     let provider_ref = provider_reference(provider);
     let model = model.to_string();
     let mut future = Box::pin(future);
@@ -615,7 +632,7 @@ where
             && let Some(lease) = attempt.lease()
         {
             match result {
-                Ok(response) => lease.finish_response(response),
+                Ok(response) => finish(lease, response),
                 Err(error) => {
                     lease.finish_error_with_usage(crate::reliable::terminal_error_usage(error))
                 }

@@ -1,6 +1,7 @@
 use crate::ModelProviderRuntimeOptions;
 use crate::auth::AuthService;
 use crate::auth::openai_oauth::extract_account_id_from_jwt;
+use crate::dispatch::{AttemptUsageOutcome, InvalidUsageReason, accounting};
 use crate::multimodal;
 use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
@@ -180,6 +181,12 @@ pub(super) async fn responses_api_error(
 
 #[derive(Debug, Default)]
 pub(crate) struct ResponsesStreamState {
+    capture_failure: bool,
+    saw_output: bool,
+    response_id: Option<String>,
+    ambiguous_identity: bool,
+    awaiting_terminal: bool,
+    failure_usage: Option<AttemptUsageOutcome>,
     pub(crate) saw_text_delta: bool,
     pub(crate) saw_completion: bool,
     pub(crate) text_accumulator: String,
@@ -189,6 +196,125 @@ pub(crate) struct ResponsesStreamState {
     pub(crate) collected_tool_calls: Vec<ProviderToolCall>,
     pub(crate) output_items: Vec<Value>,
     pub(crate) usage: Option<TokenUsage>,
+}
+
+impl ResponsesStreamState {
+    pub(super) fn with_failure_capture() -> Self {
+        Self {
+            capture_failure: true,
+            ..Self::default()
+        }
+    }
+
+    fn terminal_usage(&self, event: &Value, raw_event: &str) -> Option<AttemptUsageOutcome> {
+        let status = match event.get("type")?.as_str()? {
+            "response.failed" => "failed",
+            "response.incomplete" => "incomplete",
+            _ => return None,
+        };
+        let response = event.get("response")?;
+        if self.saw_completion
+            || self.ambiguous_identity
+            || !unambiguous_response_fields(raw_event)
+            || response.get("status").is_some_and(|s| s != status)
+            || self
+                .response_id
+                .as_ref()
+                .is_some_and(|id| response.get("id").is_some_and(|actual| actual != id))
+        {
+            return None;
+        }
+        let raw = response.get("usage")?;
+        let outcome = accounting::project_string_usage_fields(
+            Some(raw),
+            "input_tokens",
+            "output_tokens",
+            Some("input_tokens_details"),
+        )?;
+        let AttemptUsageOutcome::Complete(ref usage) = outcome else {
+            return Some(outcome);
+        };
+        let input = usage.input_tokens?;
+        let output = usage.output_tokens?;
+        let invalid_total = raw
+            .get("total_tokens")
+            .is_some_and(|total| total.as_u64() != input.checked_add(output));
+        let invalid_details = raw.get("output_tokens_details").is_some_and(|details| {
+            !details.is_null()
+                && (!details.is_object()
+                    || details
+                        .get("reasoning_tokens")
+                        .is_some_and(|n| !matches!(n.as_u64(), Some(count) if count <= output)))
+        });
+        let has_output = self.saw_output
+            || response.get("output").is_some_and(|v| {
+                !v.is_null() && !matches!(v.as_array(), Some(items) if items.is_empty())
+            })
+            || response
+                .get("output_text")
+                .is_some_and(|v| !v.is_null() && v != "");
+        if invalid_total || invalid_details || (output == 0 && has_output) {
+            return Some(AttemptUsageOutcome::Invalid {
+                observed: usage.clone(),
+                reason: InvalidUsageReason::MalformedUsage,
+            });
+        }
+        // Only explicit counters on an unsuccessful terminal event can
+        // establish zero here. An overload or an empty body cannot.
+        if input == 0 && output == 0 {
+            return Some(AttemptUsageOutcome::RejectedBeforeGeneration);
+        }
+        Some(outcome)
+    }
+
+    /// Some Responses endpoints send an error before the terminal bill.
+    /// Read only the next data event, without emitting it, retrying the
+    /// request, or letting an open connection swallow the original error.
+    pub(super) async fn failure_outcome<B: AsRef<[u8]>, E>(
+        &mut self,
+        remaining: &str,
+        pending_utf8: &[u8],
+        stream: &mut (impl futures_util::Stream<Item = Result<B, E>> + Unpin),
+    ) -> Option<AttemptUsageOutcome> {
+        if !self.awaiting_terminal {
+            return self.failure_usage.take();
+        }
+        const MAX_TAIL: usize = 1024 * 1024;
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let mut frames = ResponsesSseFrames::default();
+            let mut tail = remaining[..remaining.floor_char_boundary(MAX_TAIL)].to_owned();
+            let mut pending = pending_utf8.to_vec();
+            let mut can_read = remaining.len() < MAX_TAIL;
+            loop {
+                while let Some(frame) = frames.next(&tail) {
+                    if has_sse_data_field(frame) {
+                        let data = frame
+                            .split(['\n', '\r'])
+                            .filter_map(|line| line.strip_prefix("data:"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        return self.terminal_usage(&serde_json::from_str(&data).ok()?, &data);
+                    }
+                }
+                let room = MAX_TAIL.checked_sub(tail.len() + pending.len())?;
+                if !can_read || room == 0 {
+                    return None;
+                }
+                let bytes = stream.next().await?.ok()?;
+                let bytes = bytes.as_ref();
+                // A complete frame before invalid bytes still counts.
+                can_read = append_utf8_stream_chunk(
+                    &mut tail,
+                    &mut pending,
+                    &bytes[..room.min(bytes.len())],
+                )
+                .is_ok();
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -943,20 +1069,52 @@ impl std::error::Error for ResponsesDecodeRetryError {
     }
 }
 
-pub(crate) fn process_responses_stream_event(
+// Value alone keeps the last duplicate key, so a second usage object or
+// counter could turn a charge into a zero. Inspect the original envelope
+// and billing objects only, not provider-generated output or tool inputs.
+fn unambiguous_response_fields(wire: &str) -> bool {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    use serde_json::value::RawValue;
+
+    struct UniqueFields;
+    impl<'de> Visitor<'de> for UniqueFields {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a Responses object with unique fields")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<bool, M::Error> {
+            let mut keys = HashSet::new();
+            while let Some((key, value)) = map.next_entry::<String, &'de RawValue>()? {
+                if matches!(
+                    key.as_str(),
+                    "response" | "usage" | "input_tokens_details" | "output_tokens_details"
+                ) && value.get().starts_with('{')
+                    && !unambiguous_response_fields(value.get())
+                {
+                    return Ok(false);
+                }
+                if !keys.insert(key) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+    serde_json::Deserializer::from_str(wire)
+        .deserialize_map(UniqueFields)
+        .unwrap_or(false)
+}
+
+fn process_responses_stream_event(
     event: Value,
+    wire: &str,
     state: &mut ResponsesStreamState,
 ) -> anyhow::Result<Vec<StreamEvent>> {
-    if matches!(
-        event.get("type").and_then(Value::as_str),
-        Some("response.failed" | "response.incomplete")
-    ) && crate::dispatch::accounting::string_usage_observation_enabled()
-    {
-        crate::dispatch::accounting::observe_responses_string_usage(
-            event
-                .get("response")
-                .and_then(|response| response.get("usage")),
-        );
+    let kind = event.get("type").and_then(Value::as_str);
+    if state.capture_failure && matches!(kind, Some("response.failed" | "response.incomplete")) {
+        state.failure_usage = state.terminal_usage(&event, wire);
         // Billing evidence on an explicitly unsuccessful terminal event
         // does not make its accumulated text a successful Goal response.
         let response = event.get("response");
@@ -966,8 +1124,33 @@ pub(crate) fn process_responses_stream_event(
         );
         return Err(ResponsesStreamApiError(message).into());
     }
+    if state.capture_failure && kind == Some("error") {
+        state.awaiting_terminal = true;
+        let message =
+            extract_stream_error_message(&event).unwrap_or_else(|| "provider error".to_string());
+        return Err(ResponsesStreamApiError(message).into());
+    }
     if let Some(message) = extract_stream_error_message(&event) {
         return Err(ResponsesStreamApiError(message).into());
+    }
+    if state.capture_failure {
+        match kind {
+            Some("response.created" | "response.in_progress" | "response.queued") => {
+                if !unambiguous_response_fields(wire) {
+                    state.ambiguous_identity = true;
+                }
+                if let Some(value) = event.pointer("/response/id") {
+                    if let Some(id) = value.as_str() {
+                        let first = state.response_id.get_or_insert_with(|| id.to_owned());
+                        state.ambiguous_identity |= first != id;
+                    } else {
+                        state.ambiguous_identity = true;
+                    }
+                }
+            }
+            Some(name) if name.starts_with("response.") => state.saw_output = true,
+            _ => {}
+        }
     }
 
     let mut emitted = Vec::new();
@@ -1191,7 +1374,7 @@ pub(crate) fn process_sse_chunk(
     }
 
     if let Ok(event) = serde_json::from_str::<Value>(trimmed) {
-        return process_responses_stream_event(event, state);
+        return process_responses_stream_event(event, trimmed, state);
     }
 
     let mut emitted = Vec::new();
@@ -1220,7 +1403,7 @@ pub(crate) fn process_sse_chunk(
                 "OpenAI Codex SSE data parse failed: {err}. Payload: {sanitized}"
             ))
         })?;
-        emitted.extend(process_responses_stream_event(event, state)?);
+        emitted.extend(process_responses_stream_event(event, line, state)?);
     }
 
     Ok(emitted)
@@ -1434,14 +1617,14 @@ fn ensure_nonempty_sse_turn(
 }
 
 #[derive(Default)]
-struct ResponsesSseFrames {
+pub(super) struct ResponsesSseFrames {
     frame_start: usize,
     line_start: usize,
     scanned: usize,
 }
 
 impl ResponsesSseFrames {
-    fn next<'a>(&mut self, input: &'a str) -> Option<&'a str> {
+    pub(super) fn next<'a>(&mut self, input: &'a str) -> Option<&'a str> {
         while let Some(delta) = input[self.scanned..].find(['\r', '\n']) {
             let line_end = self.scanned + delta;
             let blank = line_end == self.line_start;
@@ -1464,8 +1647,17 @@ impl ResponsesSseFrames {
         None
     }
 
-    fn remaining<'a>(&self, input: &'a str) -> &'a str {
+    pub(super) fn remaining<'a>(&self, input: &'a str) -> &'a str {
         &input[self.frame_start..]
+    }
+
+    pub(super) fn compact(&mut self, input: &mut String) {
+        if self.frame_start > 0 {
+            input.drain(..self.frame_start);
+            self.line_start -= self.frame_start;
+            self.scanned -= self.frame_start;
+            self.frame_start = 0;
+        }
     }
 }
 
@@ -1475,11 +1667,21 @@ fn has_sse_data_field(frame: &str) -> bool {
         .any(|line| line.starts_with("data:"))
 }
 
-async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<ResponsesTurnResult> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttemptCapture {
+    Off,
+    String,
+    Structured,
+}
+
+async fn decode_responses_body(
+    response: reqwest::Response,
+    capture: AttemptCapture,
+) -> anyhow::Result<ResponsesTurnResult> {
     let mut body = String::new();
     let mut pending_utf8 = Vec::new();
     let mut stream = response.bytes_stream();
-    let observe = crate::dispatch::accounting::string_usage_observation_enabled();
+    let observe = capture == AttemptCapture::String;
     let mut sse = None;
     let mut frames = ResponsesSseFrames::default();
 
@@ -1498,14 +1700,22 @@ async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<Re
             ResponsesBodyReadError(err)
         })?;
         let decoded = append_utf8_stream_chunk(&mut body, &mut pending_utf8, &bytes);
-        if observe {
+        if capture != AttemptCapture::Off {
             let content = body.strip_prefix('\u{feff}').unwrap_or(&body);
             while let Some(frame) = frames.next(content) {
                 // Unquoted data fields distinguish SSE from JSON; ignored
                 // fields before the first event need not look like SSE.
                 if sse.is_some() || has_sse_data_field(frame) {
-                    let state = sse.get_or_insert_with(ResponsesStreamState::default);
-                    process_sse_chunk(frame, state)?;
+                    let state = sse.get_or_insert_with(ResponsesStreamState::with_failure_capture);
+                    if let Err(error) = process_sse_chunk(frame, state) {
+                        if let Some(outcome) = state
+                            .failure_outcome(frames.remaining(content), &pending_utf8, &mut stream)
+                            .await
+                        {
+                            accounting::finish_current_attempt_with_outcome(outcome);
+                        }
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -1543,7 +1753,7 @@ async fn decode_responses_body(response: reqwest::Response) -> anyhow::Result<Re
         )));
     }
 
-    if observe {
+    if observe || sse.as_ref().is_some_and(|state| state.saw_completion) {
         let content = body.strip_prefix('\u{feff}').unwrap_or(&body);
         if sse.as_ref().is_some_and(|state| !state.saw_completion)
             || (sse.is_none()
@@ -1728,7 +1938,7 @@ impl OpenAiCodexModelProvider {
         &self,
         creds: &ResolvedCodexCredentials,
         request: &ResponsesRequest,
-        capture_string_usage: bool,
+        capture: AttemptCapture,
     ) -> anyhow::Result<anyhow::Result<ResponsesTurnResult>> {
         // Transport/HTTP errors never trigger the body-decode fallback.
         // Within a successful HTTP response, usage and decode acceptance
@@ -1748,15 +1958,33 @@ impl OpenAiCodexModelProvider {
             if !response.status().is_success() {
                 return Err(responses_api_error("OpenAI Codex", response).await);
             }
-            match decode_responses_body(response).await {
+            match decode_responses_body(response, capture).await {
                 Err(error) if error.is::<ResponsesBodyReadError>() => Err(error),
                 decoded => Ok(decoded),
             }
         };
-        let result = if capture_string_usage {
-            crate::dispatch::accounted_string_call(self, &request.model, attempt).await
-        } else {
-            attempt.await
+        let result = match capture {
+            AttemptCapture::Off => attempt.await,
+            AttemptCapture::String => {
+                crate::dispatch::accounted_string_call(self, &request.model, attempt).await
+            }
+            AttemptCapture::Structured => {
+                crate::dispatch::accounted_response_call(
+                    self,
+                    &request.model,
+                    attempt,
+                    |lease, decoded| {
+                        match decoded {
+                            Ok(turn) => lease.finish_response(turn.usage.clone()),
+                            // Keep a terminal observation if the parser already
+                            // settled this request. Otherwise a retry cannot
+                            // erase the uncertainty of the first request.
+                            Err(_) => lease.set_unknown(),
+                        }
+                    },
+                )
+                .await
+            }
         };
         match result {
             // Leave this physical attempt outcome unknown without taking
@@ -1772,6 +2000,7 @@ impl OpenAiCodexModelProvider {
         instructions: Option<String>,
         tools: Option<Vec<ResponsesToolSpec>>,
         model: &str,
+        capture: AttemptCapture,
     ) -> anyhow::Result<ResponsesTurnResult> {
         let creds = self.resolve_credentials().await?;
         let normalized_model = normalize_model_id(model);
@@ -1817,9 +2046,15 @@ impl OpenAiCodexModelProvider {
             );
         }
 
-        let capture_string_usage = crate::dispatch::accounting::string_usage_observation_enabled();
+        let capture = match capture {
+            AttemptCapture::String if !accounting::string_usage_observation_enabled() => {
+                AttemptCapture::Off
+            }
+            AttemptCapture::Structured if !accounting::has_open_attempt() => AttemptCapture::Off,
+            mode => mode,
+        };
         match self
-            .send_responses_attempt(&creds, &request, capture_string_usage)
+            .send_responses_attempt(&creds, &request, capture)
             .await?
         {
             Ok(result) => Ok(result),
@@ -1854,7 +2089,7 @@ impl OpenAiCodexModelProvider {
                 );
 
                 request.stream = retry_streaming;
-                self.send_responses_attempt(&creds, &request, capture_string_usage)
+                self.send_responses_attempt(&creds, &request, capture)
                     .await?
                     .map_err(|fallback_err| {
                         ::zeroclaw_log::record!(
@@ -1876,7 +2111,7 @@ impl OpenAiCodexModelProvider {
                             fallback_err,
                             retry_label,
                         };
-                        if capture_string_usage {
+                        if capture == AttemptCapture::String {
                             error.into()
                         } else {
                             anyhow::Error::msg(error.to_string())
@@ -1930,7 +2165,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
         .await?;
 
         let (instructions, input) = build_responses_input(&prepared.messages, model);
-        self.send_responses_request(input, instructions, None, model)
+        self.send_responses_request(input, instructions, None, model, AttemptCapture::String)
             .await
             .map(|response| response.text.unwrap_or_default())
     }
@@ -1950,7 +2185,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
         .await?;
 
         let (instructions, input) = build_responses_input(&prepared.messages, model);
-        self.send_responses_request(input, instructions, None, model)
+        self.send_responses_request(input, instructions, None, model, AttemptCapture::String)
             .await
             .map(|response| response.text.unwrap_or_default())
     }
@@ -1968,7 +2203,13 @@ impl ModelProvider for OpenAiCodexModelProvider {
         .await?;
         let (instructions, input) = build_responses_input(&prepared.messages, model);
         let response = self
-            .send_responses_request(input, instructions, convert_tools(request.tools), model)
+            .send_responses_request(
+                input,
+                instructions,
+                convert_tools(request.tools),
+                model,
+                AttemptCapture::Structured,
+            )
             .await?;
 
         Ok(ProviderChatResponse {
@@ -3333,6 +3574,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn goal_codex_structured_retry_and_reliable_fallback_keep_every_attempt() {
+        use crate::dispatch::{AttemptUsageOutcome, CallAccountingState, ProviderDispatch};
+        use crate::reliable::ReliableModelProvider;
+
+        const BILLED: &str = r#"data: {"type":"response.failed","response":{"error":{"message":"overloaded"},"usage":{"input_tokens":8,"output_tokens":3}}}"#;
+        const ZERO: &str = r#"data: {"type":"response.failed","response":{"error":{"message":"overloaded"},"usage":{"input_tokens":0,"output_tokens":0}}}"#;
+        for (truncated, failed) in [(true, BILLED), (true, ZERO), (false, BILLED), (false, ZERO)] {
+            let mut replies = Vec::new();
+            if truncated {
+                replies.push(MockCodexReply::TruncatedSse("data: {"));
+            }
+            replies.push(MockCodexReply::Sse(failed));
+            replies.push(MockCodexReply::Json(serde_json::json!({
+                "output_text":"fallback","usage":{"input_tokens":15,"output_tokens":3}
+            })));
+            let (primary, captured, server, _temp_dir, _proxy_guard) =
+                mock_codex_provider(replies).await;
+            let mut backup = primary.clone();
+            backup.alias = "backup".into();
+            let reliable = ReliableModelProvider::new(
+                "test",
+                vec![
+                    ("openai_codex.primary".into(), Box::new(primary)),
+                    ("openai_codex.backup".into(), Box::new(backup)),
+                ],
+                0,
+                1,
+            );
+            let outcome = ProviderDispatch::from_ref(&reliable)
+                .chat_accounted_outcome(
+                    ProviderChatRequest {
+                        messages: &[ChatMessage::user("hello")],
+                        tools: None,
+                        thinking: None,
+                    },
+                    "gpt-5-codex",
+                    None,
+                )
+                .await;
+            let response = outcome.result.unwrap().response;
+            assert_eq!(response.text.as_deref(), Some("fallback"));
+            let report = outcome.accounting;
+            let attempts = report.attempts();
+            let requests = captured.lock().unwrap();
+            assert_eq!(requests.len(), if truncated { 3 } else { 2 });
+            assert_eq!(attempts.len(), requests.len(), "{attempts:?}");
+            assert_eq!(requests[0]["stream"], true);
+            assert_eq!(requests[1]["stream"], !truncated);
+            let attempts = if truncated {
+                assert_eq!(requests[2]["stream"], true);
+                assert_eq!(
+                    report.accounting_state(),
+                    CallAccountingState::OutcomeUnknown
+                );
+                assert_eq!(attempts[0].provider_ref(), "openai_codex.primary");
+                assert!(matches!(
+                    attempts[0].outcome(),
+                    AttemptUsageOutcome::OutcomeUnknown { observed: None }
+                ));
+                &attempts[1..]
+            } else {
+                assert_eq!(report.accounting_state(), CallAccountingState::Complete);
+                attempts
+            };
+            let [rejected, accepted] = attempts else {
+                panic!("expected a failed response and its fallback");
+            };
+            assert_eq!(rejected.provider_ref(), "openai_codex.primary");
+            if failed == ZERO {
+                assert!(matches!(
+                    rejected.outcome(),
+                    AttemptUsageOutcome::RejectedBeforeGeneration
+                ));
+            } else {
+                assert!(matches!(
+                    rejected.outcome(),
+                    AttemptUsageOutcome::Complete(usage)
+                        if (usage.input_tokens, usage.output_tokens) == (Some(8), Some(3))
+                ));
+            }
+            assert_eq!(accepted.provider_ref(), "openai_codex.backup");
+            assert_eq!(
+                report.accepted_route().unwrap().provider_ref(),
+                accepted.provider_ref()
+            );
+            assert!(matches!(
+                accepted.outcome(),
+                AttemptUsageOutcome::Complete(usage)
+                    if (usage.input_tokens, usage.output_tokens) == (Some(15), Some(3))
+            ));
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn goal_string_usage_preserves_ordinary_codex_json_status_and_decode_retry() {
         let (provider, captured, server, _temp_dir, _proxy_guard) = mock_codex_provider(vec![
             MockCodexReply::Json(serde_json::json!({
@@ -3867,6 +4203,131 @@ mod tests {
                 assert_eq!(captured.lock().unwrap().len(), 2);
             }
             server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_codex_error_event_retains_later_terminal_usage_without_retry() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+        use axum::body::{Body, Bytes};
+
+        const ERROR: &str = "data: {\"type\":\"error\",\"message\":\"overloaded\"}\n\n";
+        const ZERO: &str = concat!(
+            r#"data: {"type":"response.failed","response":{"status":"failed","usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}"#,
+            "\n\n"
+        );
+        const BILLED: &str = concat!(
+            r#"data: {"type":"response.failed","response":{"error":{"message":"later failure"},"usage":{"input_tokens":8,"output_tokens":3,"total_tokens":11}}}"#,
+            "\n\n"
+        );
+        const DELTA: &str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
+        let inconsistent = ZERO.replace("\"total_tokens\":0", "\"total_tokens\":1");
+        let crlf = ZERO.replace('\n', "\r\n");
+        let wrong_id = ZERO.replace("\"status\"", "\"id\":\"other\",\"status\"");
+        let created = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"first\"}}\n\n";
+        for (prefix, tail, expected) in [
+            ("", ZERO, "zero"),
+            ("", crlf.as_str(), "zero"),
+            (created, wrong_id.as_str(), "unknown"),
+            ("", BILLED, "billed"),
+            ("", "", "unknown"),
+            ("", "data: [DONE]\n\n", "unknown"),
+            ("", ZERO.trim_end(), "unknown"),
+            ("", inconsistent.as_str(), "invalid"),
+            (DELTA, ZERO, "invalid"),
+        ] {
+            let reply = || {
+                let first = Bytes::from(format!("{prefix}{ERROR}"));
+                let last = Bytes::copy_from_slice(tail.as_bytes());
+                let chunks = stream::iter([Ok::<_, std::io::Error>(first)]).chain(stream::once(
+                    async move {
+                        // Give the server a flush cycle before the billing frame.
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        Ok(last)
+                    },
+                ));
+                MockCodexReply::SseBody(Body::from_stream(chunks))
+            };
+            let (provider, captured, server, _temp_dir, _proxy_guard) =
+                mock_codex_provider(vec![reply(), reply()]).await;
+            let dispatch = ProviderDispatch::from_ref(&provider);
+            for structured in [false, true] {
+                let scope = if structured {
+                    AccountedChatScope::new()
+                } else {
+                    AccountedChatScope::new_with_string_usage()
+                };
+                let error = if structured {
+                    let request = ProviderChatRequest {
+                        messages: &[ChatMessage::user("hello")],
+                        tools: None,
+                        thinking: None,
+                    };
+                    scope
+                        .scope(dispatch.chat(request, "gpt-5-codex", None))
+                        .await
+                        .unwrap_err()
+                } else {
+                    scope
+                        .scope(dispatch.chat_with_system(None, "hello", "gpt-5-codex", None))
+                        .await
+                        .unwrap_err()
+                };
+                let terminal = error.downcast_ref::<ResponsesStreamApiError>().unwrap();
+                assert_eq!(terminal.0, "overloaded");
+                let report = scope.take();
+                assert!(report.accepted_route().is_none());
+                let [attempt] = report.attempts() else {
+                    panic!("expected one physical attempt");
+                };
+                let actual = match attempt.outcome() {
+                    AttemptUsageOutcome::RejectedBeforeGeneration => "zero",
+                    AttemptUsageOutcome::Complete(usage)
+                        if (usage.input_tokens, usage.output_tokens) == (Some(8), Some(3)) =>
+                    {
+                        "billed"
+                    }
+                    AttemptUsageOutcome::Invalid { .. } => "invalid",
+                    AttemptUsageOutcome::Missing if !structured => "unknown",
+                    AttemptUsageOutcome::OutcomeUnknown { observed: None } if structured => {
+                        "unknown"
+                    }
+                    other => panic!("unexpected usage {other:?}, structured={structured}"),
+                };
+                assert_eq!(actual, expected, "structured={structured}, tail={tail}");
+            }
+            let requests = captured.lock().unwrap();
+            assert_eq!(requests.len(), 2, "one request per adapter, no retries");
+            assert!(requests.iter().all(|request| request["stream"] == true));
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_error_does_not_wait_for_an_open_stream_or_accept_later_success() {
+        let mut state = ResponsesStreamState::with_failure_capture();
+        let error = process_sse_chunk(
+            r#"data: {"type":"error","message":"overloaded"}"#,
+            &mut state,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ResponsesStreamApiError>().unwrap().0,
+            "overloaded"
+        );
+        let mut stream = stream::pending::<Result<Vec<u8>, std::io::Error>>();
+        for tail in [
+            "data: {\"type\":\"response.completed\"}\n\n",
+            ": keepalive\n\n",
+        ] {
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                state.failure_outcome(tail, &[], &mut stream),
+            )
+            .await
+            .expect("the original stream error must reach fallback");
+            assert!(outcome.is_none());
+            assert!(!state.saw_completion);
         }
     }
 

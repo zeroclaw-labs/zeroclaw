@@ -7,7 +7,7 @@
 //! response. This deliberately carries no request payload or error text.
 
 use super::{AccountedAttempt, AttemptUsageOutcome, InvalidUsageReason, UNATTRIBUTED_MODEL};
-use crate::traits::{ChatResponse, TokenUsage};
+use crate::traits::TokenUsage;
 use futures_util::StreamExt as _;
 use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
@@ -398,13 +398,13 @@ impl AttemptLease {
         poll()
     }
 
-    pub(crate) fn finish_response(&self, response: &ChatResponse) {
+    pub(crate) fn finish_response(&self, usage: Option<TokenUsage>) {
         let mut state = self.collector.lock();
         if state.closed {
             return;
         }
         if let Some(node) = state.nodes.get_mut(self.node.0) {
-            node.outcome = Some(classify_usage(response.usage.clone()));
+            node.outcome = Some(classify_usage(usage));
             node.finalized = true;
         }
     }
@@ -549,6 +549,12 @@ pub(crate) fn string_usage_observation_enabled() -> bool {
     let mut eligible = false;
     with_current_open_leaf(|node| eligible = node.string_usage_eligible);
     eligible
+}
+
+pub(crate) fn has_open_attempt() -> bool {
+    let mut open = false;
+    with_current_open_leaf(|_| open = true);
+    open
 }
 
 /// A wire owner can recover independent counts after strict JSON decoding
@@ -822,8 +828,17 @@ pub(crate) fn finish_current_string_attempt_after_completed_response() {
 
 /// Finalize a complete wire response that the adapter returns as an error.
 pub(crate) fn finish_current_attempt_after_completed_response(usage: Option<TokenUsage>) {
+    finish_current_attempt_with_outcome(classify_usage(usage));
+}
+
+/// Settle a wire-validated terminal observation on the polling task, even
+/// when the stream itself was read by a detached transport task.
+pub(crate) fn finish_current_attempt_with_outcome(outcome: AttemptUsageOutcome) {
+    if matches!(outcome, AttemptUsageOutcome::RejectedBeforeGeneration) {
+        return finish_current_attempt_rejected_before_generation();
+    }
     with_current_open_leaf(|node| {
-        node.outcome = Some(classify_usage(usage));
+        node.outcome = Some(outcome);
         node.finalized = true;
     });
 }
