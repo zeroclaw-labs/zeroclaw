@@ -788,7 +788,7 @@ fn channel_bind_write(group: &str, creates_group: bool) -> (String, Option<Verb>
 /// allowlist. Shares the exact bind core the CLI uses
 /// (`bind_channel_identity_into`), writes ONLY the target group's
 /// `external_peers`, or the whole group when the bind creates it (see
-/// [`channel_bind_write`]), and is gated by the same bearer auth as every
+/// `channel_bind_write`), and is gated by the same bearer auth as every
 /// other config write. Publishes the shared config,
 /// drains the supervised channel generation and schedules daemon reload
 /// without requiring an in-chat `/bind` message.
