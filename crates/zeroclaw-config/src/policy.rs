@@ -413,7 +413,13 @@ impl SecurityPolicy {
 /// Default allowed commands for Unix platforms.
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn default_allowed_commands() -> Vec<String> {
-    #[allow(unused_mut)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            unused_mut,
+            reason = "only the Linux build pushes `free` onto the list"
+        )
+    )]
     let mut cmds = vec![
         "git".into(),
         "npm".into(),

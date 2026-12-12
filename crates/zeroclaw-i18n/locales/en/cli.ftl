@@ -629,6 +629,8 @@ cli-sop-ws-invalid-approval = sop approval_response requires run_id and a decisi
 cli-sop-ws-resolve-failed = sop resolve failed: {$error}
 cli-sop-ws-engine-lock-poisoned = SOP engine lock poisoned
 cli-sop-ws-subsystem-disabled = SOP subsystem not enabled
+# gateway WebSocket ask_response error frame (UI-surfaced)
+cli-ws-invalid-ask-response = ask_response requires request_id and exactly one of a non-empty answer (one of the choices, when offered) or dismissed: true
 cli-sop-create-hint = {"  "}Create one: mkdir -p <shared>/sops/my-sop
 cli-sop-create-hint-2 = {"              "}then add SOP.toml and SOP.md
 cli-sop-loaded-header = Loaded SOPs ({$count}):

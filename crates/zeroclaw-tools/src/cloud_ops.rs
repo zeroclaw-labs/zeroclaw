@@ -144,7 +144,6 @@ impl Tool for CloudOpsTool {
     }
 }
 
-#[allow(clippy::unused_async)]
 impl CloudOpsTool {
     async fn review_iac(&self, input: &str, cloud: &str) -> anyhow::Result<ToolResult> {
         let mut findings = Vec::new();
