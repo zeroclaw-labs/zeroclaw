@@ -810,7 +810,7 @@ impl Dashboard {
                 let name = s
                     .name
                     .as_deref()
-                    .unwrap_or(&s.session_id[..8.min(s.session_id.len())]);
+                    .unwrap_or_else(|| short_session_id(&s.session_id));
                 ListItem::new(Line::from(vec![
                     Span::styled(format!("{agent:<12}"), theme::accent_style()),
                     Span::styled(name, theme::body_style()),
@@ -2795,6 +2795,17 @@ fn truncate(s: &str, max: usize) -> String {
     } else {
         first_line.to_string()
     }
+}
+
+/// The first eight characters of a session id, the label of an unnamed
+/// session. Session ids can hold non-ASCII text (sender names, ids chosen by
+/// a gateway client), so the cut is on a character boundary.
+fn short_session_id(session_id: &str) -> &str {
+    session_id
+        .char_indices()
+        .nth(8)
+        .and_then(|(end, _)| session_id.get(..end))
+        .unwrap_or(session_id)
 }
 
 fn format_relative_time(epoch_secs: i64) -> String {

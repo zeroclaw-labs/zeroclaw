@@ -678,7 +678,7 @@ fn path_title(path: &str, overlay_width: u16) -> String {
         remaining -= grapheme_width;
         start = offset;
     }
-    format!(" …{} ", &path[start..])
+    format!(" …{} ", path.get(start..).unwrap_or_default())
 }
 
 #[cfg(test)]

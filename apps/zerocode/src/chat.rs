@@ -7716,14 +7716,8 @@ fn file_ext(input: &serde_json::Value) -> Option<&str> {
 /// Return a prefix of `s` no longer than `max_bytes`, guaranteed to end on a
 /// valid UTF-8 char boundary. Never panics on multi-byte characters.
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    s.get(..s.floor_char_boundary(max_bytes))
+        .unwrap_or_default()
 }
 
 fn terminal_safe_tool_text_limited(
@@ -7869,7 +7863,7 @@ fn delegate_response_parts<'a>(
     let agent = input.get("agent")?.as_str()?;
     // Only separate the matching synchronous runtime envelope; never infer an outcome.
     let newline = truncate_utf8(result, TOOL_EXPANDED_MAX_BYTES).find('\n')?;
-    let header = &result[..newline];
+    let (header, body) = result.split_at_checked(newline)?;
     let details = header
         .strip_prefix(&format!("[Agent '{agent}' ("))?
         .strip_suffix(")]")?;
@@ -7883,7 +7877,7 @@ fn delegate_response_parts<'a>(
     {
         return None;
     }
-    Some((&result[newline + 1..], details))
+    Some((body.strip_prefix('\n')?, details))
 }
 
 fn bounded_tool_output(raw_output: String) -> String {
@@ -8676,16 +8670,22 @@ fn url_line_regions_with_path_links(
             // actual wrapping and alignment; these colors are never displayed.
             let mut spans = Vec::new();
             let mut offset = 0;
+            // Link ranges are sorted, disjoint and on char boundaries of `text`.
             for (idx, (start, end, _)) in urls.iter().enumerate() {
-                spans.push(Span::raw(text[offset..*start].to_owned()));
+                spans.push(Span::raw(
+                    text.get(offset..*start).unwrap_or_default().to_owned(),
+                ));
                 let tag = u32::try_from(idx).ok().filter(|tag| *tag <= 0x00ff_ffff);
                 let style = tag.map_or_else(Style::default, |tag| {
                     Style::default().fg(Color::Rgb((tag >> 16) as u8, (tag >> 8) as u8, tag as u8))
                 });
-                spans.push(Span::styled(text[*start..*end].to_owned(), style));
+                spans.push(Span::styled(
+                    text.get(*start..*end).unwrap_or_default().to_owned(),
+                    style,
+                ));
                 offset = *end;
             }
-            spans.push(Span::raw(text[offset..].to_owned()));
+            spans.push(Span::raw(text.get(offset..).unwrap_or_default().to_owned()));
             let mut tagged = Line::from(spans);
             tagged.alignment = line.alignment;
 
@@ -8817,7 +8817,9 @@ fn append_wrapped_hit_rects(
         if screen_row < scroll || screen_row >= scroll.saturating_add(body.height) {
             continue;
         }
-        let width = crate::display_width::display_width(&text[visual_line.start..visual_line.end])
+        let width = text
+            .get(visual_line.start..visual_line.end)
+            .map_or(0, crate::display_width::display_width)
             .min(usize::from(body.width));
         if width > 0 {
             regions.push((
@@ -8992,7 +8994,9 @@ fn pinned_preview_source(message: &str, width: u16) -> &str {
         // One positive-width lookahead lets the existing wrapper settle the first
         // row's word boundary without laying out the invisible message tail.
         if cells >= usize::from(width) && grapheme_width > 0 {
-            return &message[..offset + grapheme.len()];
+            return message
+                .split_at_checked(offset + grapheme.len())
+                .map_or(message, |(source, _)| source);
         }
         cells += grapheme_width;
     }
@@ -9651,8 +9655,8 @@ fn strip_content_fields(summary: &str) -> String {
     let mut s = summary;
     for key in &["old_string", "new_string", "content"] {
         // Key appears mid-string as ", key: …"
-        if let Some(i) = s.find(&format!(", {key}:")) {
-            s = &s[..i];
+        if let Some((head, _)) = s.split_once(&format!(", {key}:")) {
+            s = head;
         } else if s.starts_with(&format!("{key}:")) {
             s = "";
         }
@@ -10169,8 +10173,11 @@ fn recognized_url_ranges(text: &str) -> Vec<(usize, usize, String)> {
         .collect::<Vec<_>>();
     starts.sort_by_key(|(start, _)| *start);
     for (start, _) in starts {
+        let Some((preceding, rest)) = text.split_at_checked(start) else {
+            continue;
+        };
         let has_left_boundary = start == 0
-            || text[..start].chars().next_back().is_some_and(|ch| {
+            || preceding.chars().next_back().is_some_and(|ch| {
                 ch.is_whitespace() || matches!(ch, '(' | '[' | '{' | '<' | '\'' | '"')
             });
         if !has_left_boundary {
@@ -10179,16 +10186,17 @@ fn recognized_url_ranges(text: &str) -> Vec<(usize, usize, String)> {
         if ranges.last().is_some_and(|(_, end, _)| start < *end) {
             continue;
         }
-        let end = text[start..]
-            .char_indices()
-            .find_map(|(offset, ch)| ch.is_whitespace().then_some(start + offset))
-            .unwrap_or(text.len());
-        let mut candidate_end = end;
-        while let Some((offset, ch)) = text[start..candidate_end].char_indices().last() {
+        let mut candidate = rest
+            .split_once(char::is_whitespace)
+            .map_or(rest, |(token, _)| token);
+        while let Some(ch) = candidate.chars().next_back() {
             let trim = match ch {
                 '.' | ',' | ';' | ':' | '\'' | '"' | '>' => true,
                 '!' | '?' => {
-                    let before = text[start..start + offset].trim_end_matches(['!', '?']);
+                    let before = candidate
+                        .strip_suffix(ch)
+                        .unwrap_or_default()
+                        .trim_end_matches(['!', '?']);
                     match before.chars().next_back() {
                         Some('>' | '\'' | '"') => true,
                         Some(')') => before.matches('(').count() < before.matches(')').count(),
@@ -10197,26 +10205,17 @@ fn recognized_url_ranges(text: &str) -> Vec<(usize, usize, String)> {
                         _ => false,
                     }
                 }
-                ')' => {
-                    text[start..candidate_end].matches('(').count()
-                        < text[start..candidate_end].matches(')').count()
-                }
-                ']' => {
-                    text[start..candidate_end].matches('[').count()
-                        < text[start..candidate_end].matches(']').count()
-                }
-                '}' => {
-                    text[start..candidate_end].matches('{').count()
-                        < text[start..candidate_end].matches('}').count()
-                }
+                ')' => candidate.matches('(').count() < candidate.matches(')').count(),
+                ']' => candidate.matches('[').count() < candidate.matches(']').count(),
+                '}' => candidate.matches('{').count() < candidate.matches('}').count(),
                 _ => false,
             };
             if !trim {
                 break;
             }
-            candidate_end = start + offset;
+            candidate = candidate.strip_suffix(ch).unwrap_or_default();
         }
-        let candidate = &text[start..candidate_end];
+        let candidate_end = start + candidate.len();
         if !candidate.is_empty()
             && !candidate.contains('\u{2026}')
             && crate::url_open::validate_url(candidate).is_ok()
@@ -10335,16 +10334,23 @@ fn style_recognized_links(lines: &mut [Line<'static>], path_links: bool) {
                 if overlap_end <= overlap_start {
                     continue;
                 }
+                // Link ranges and span edges are char boundaries of the line text.
                 let local_start = overlap_start - span_start;
                 let local_end = overlap_end - span_start;
                 if local_start > cursor {
                     styled.push(Span::styled(
-                        content[cursor..local_start].to_string(),
+                        content
+                            .get(cursor..local_start)
+                            .unwrap_or_default()
+                            .to_string(),
                         span.style,
                     ));
                 }
                 styled.push(Span::styled(
-                    content[local_start..local_end].to_string(),
+                    content
+                        .get(local_start..local_end)
+                        .unwrap_or_default()
+                        .to_string(),
                     span.style
                         .fg(theme::active().accent)
                         .add_modifier(Modifier::UNDERLINED),
@@ -10352,7 +10358,10 @@ fn style_recognized_links(lines: &mut [Line<'static>], path_links: bool) {
                 cursor = local_end;
             }
             if cursor < content.len() {
-                styled.push(Span::styled(content[cursor..].to_string(), span.style));
+                styled.push(Span::styled(
+                    content.get(cursor..).unwrap_or_default().to_string(),
+                    span.style,
+                ));
             }
             line_offset = span_end;
         }
@@ -10518,7 +10527,8 @@ fn wrap_table_cell(text: &str, budget: usize) -> Vec<TableCellLine<'_>> {
         .into_iter()
         .zip(disabled_url_ranges)
         .map(|((start, end), disabled_url_ranges)| TableCellLine {
-            text: &text[start..end],
+            // Fragment edges are grapheme boundaries of `text`.
+            text: text.get(start..end).unwrap_or_default(),
             disabled_url_ranges,
         })
         .collect()
@@ -10664,7 +10674,9 @@ fn render_table(
                     if let Some(fragment) = cell_lines.get(line_index) {
                         let content_range = table_fragment_content_range(fragment.text);
                         let text_start = content_range.start;
-                        let text = &fragment.text[content_range];
+                        // Content and disabled-link edges are char boundaries
+                        // of the fragment, measured by the wrapper above.
+                        let text = fragment.text.get(content_range).unwrap_or_default();
                         let (left_padding, right_padding) =
                             cell_padding(text, widths[index], align);
                         spans.push(Span::raw(" ".repeat(outer_left_padding + left_padding)));
@@ -10673,17 +10685,19 @@ fn render_table(
                             let start = start.saturating_sub(text_start).min(text.len());
                             let end = end.saturating_sub(text_start).min(text.len());
                             if start > cursor {
-                                spans.push(Span::raw(text[cursor..start].to_string()));
+                                spans.push(Span::raw(
+                                    text.get(cursor..start).unwrap_or_default().to_string(),
+                                ));
                             }
                             spans.push(Span::styled(
-                                text[start..end].to_string(),
+                                text.get(start..end).unwrap_or_default().to_string(),
                                 disabled_url_actions_style(),
                             ));
                             cursor = end;
                         }
                         spans.push(Span::raw(format!(
                             "{}{}{}",
-                            &text[cursor..],
+                            text.get(cursor..).unwrap_or_default(),
                             " ".repeat(right_padding),
                             " ".repeat(outer_right_padding),
                         )));
@@ -14657,10 +14671,10 @@ fn strip_enrichment_prefix(content: &str) -> &str {
     let Some(rest) = content.strip_prefix("[CURRENT DATE & TIME:") else {
         return content;
     };
-    let Some(bracket_end) = rest.find(']') else {
+    let Some((_, message)) = rest.split_once(']') else {
         return content;
     };
-    rest[bracket_end + 1..].trim_start()
+    message.trim_start()
 }
 
 /// Strip the runtime envelope without discarding authored whitespace.
@@ -14668,13 +14682,11 @@ fn strip_refresh_enrichment_prefix(content: &str) -> &str {
     let Some(rest) = content.strip_prefix("[CURRENT DATE & TIME:") else {
         return content;
     };
-    let Some(bracket_end) = rest.find(']') else {
+    let Some((_, message)) = rest.split_once(']') else {
         return content;
     };
     // The runtime inserts exactly two newlines. Authored whitespace is identity.
-    rest[bracket_end + 1..]
-        .strip_prefix("\n\n")
-        .unwrap_or(content)
+    message.strip_prefix("\n\n").unwrap_or(content)
 }
 
 /// Body-only clipboard text.
@@ -14912,6 +14924,67 @@ mod tests {
                 "recognized {text:?}"
             );
         }
+    }
+
+    #[test]
+    fn recognized_urls_keep_byte_ranges_around_non_ascii_text() {
+        let text = "見て https://example.com/a), 終わり (https://example.com/b(c))! \
+                    🙂 https://example.com/🙂. x日https://example.com/e";
+        let ranges = recognized_url_ranges(text);
+        let urls = ranges
+            .iter()
+            .map(|(_, _, url)| url.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/a",
+                "https://example.com/b(c)",
+                "https://example.com/🙂",
+            ]
+        );
+        for (start, end, url) in &ranges {
+            assert_eq!(text.get(*start..*end), Some(url.as_str()));
+        }
+    }
+
+    #[test]
+    fn truncate_utf8_cuts_on_a_char_boundary() {
+        assert_eq!(truncate_utf8("abc", 10), "abc");
+        assert_eq!(truncate_utf8("abc", 3), "abc");
+        assert_eq!(truncate_utf8("日本語", 4), "日");
+        assert_eq!(truncate_utf8("日本語", 2), "");
+        assert_eq!(truncate_utf8("日本語", 0), "");
+    }
+
+    #[test]
+    fn strip_content_fields_cuts_at_the_first_bulk_field() {
+        assert_eq!(
+            strip_content_fields("path: 日本.rs, old_string: é, new_string: 語"),
+            "path: 日本.rs"
+        );
+        assert_eq!(strip_content_fields("content: 日本"), "");
+        assert_eq!(strip_content_fields("path: é, "), "path: é");
+    }
+
+    #[test]
+    fn enrichment_prefix_strippers_keep_non_ascii_bodies() {
+        assert_eq!(
+            strip_enrichment_prefix("[CURRENT DATE & TIME: 日本]  語 "),
+            "語 "
+        );
+        assert_eq!(
+            strip_enrichment_prefix("[CURRENT DATE & TIME: 日本"),
+            "[CURRENT DATE & TIME: 日本"
+        );
+        assert_eq!(
+            strip_refresh_enrichment_prefix("[CURRENT DATE & TIME: é]\n\n 語"),
+            " 語"
+        );
+        assert_eq!(
+            strip_refresh_enrichment_prefix("[CURRENT DATE & TIME: é] 語"),
+            "[CURRENT DATE & TIME: é] 語"
+        );
     }
 
     #[test]
@@ -32014,6 +32087,24 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn delegate_response_parts_split_at_the_first_newline_within_the_limit() {
+        let input = serde_json::json!({"agent": "fable"});
+        assert_eq!(
+            delegate_response_parts(&input, "[Agent 'fable' (anthropic/model)]\n日本\n語"),
+            Some(("日本\n語", "anthropic/model"))
+        );
+        assert_eq!(
+            delegate_response_parts(&input, "[Agent 'fable' (anthropic/model)]"),
+            None
+        );
+        let long_header = format!(
+            "[Agent 'fable' (anthropic/{})]\nbody",
+            "m".repeat(TOOL_EXPANDED_MAX_BYTES)
+        );
+        assert_eq!(delegate_response_parts(&input, &long_header), None);
     }
 
     #[test]
