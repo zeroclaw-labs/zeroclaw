@@ -810,7 +810,7 @@ pub struct AppState {
     pub path_prefix: String,
     /// Filesystem path to `web/dist/` for serving the dashboard (None = API-only)
     pub web_dist_dir: Option<std::path::PathBuf>,
-    /// Session backend for persisting gateway WS chat sessions
+    /// Session backend for legacy WebChat and non-WebChat conversations.
     pub session_backend: Option<Arc<dyn SessionBackend>>,
     /// Per-session actor queue for serializing concurrent turns
     pub session_queue: Arc<session_queue::SessionActorQueue>,
@@ -1571,10 +1571,10 @@ pub async fn run_gateway_with_plugin_webhooks(
     // dashboard seed and the per-agent `/api/tools` listings connect every
     // granted MCP server once. Health checks must not queue unanswered in
     // the listen backlog meanwhile, or a liveness probe restarts the process
-    // during an MCP server outage. Serve `/health` (same body) until the
+    // during an MCP server outage. Serve `/health` until the
     // router is ready and hold every other request for it; see
     // `startup_health`. The pairing guard and the TLS acceptor are built
-    // above so the responder serves the same body over the same transport.
+    // above so the responder reports the same pairing state over the same transport.
     let startup_health = {
         let pairing = Arc::clone(&pairing);
         let prefix = config
@@ -2230,6 +2230,29 @@ pub async fn run_gateway_with_plugin_webhooks(
         None
     };
 
+    let cutover_store = if config.gateway.acp_webchat_cutover {
+        let legacy = session_backend.as_deref().ok_or_else(|| {
+            anyhow::Error::msg("ACP WebChat cutover requires an available legacy session backend")
+        })?;
+        // Chat routes start after the import. With the previous gateway
+        // stopped, no legacy chat writes can race the copy.
+        let store = Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(
+            &config.data_dir,
+        )?);
+        store.import_legacy_gateway_sessions(legacy, |persisted| {
+            let alias =
+                zeroclaw_channels::orchestrator::acp_server::AcpServer::resolve_restore_agent_alias(
+                    &config,
+                    persisted.unwrap_or(""),
+                );
+            let workspace = config.agent_workspace_dir(&alias);
+            (alias, workspace)
+        })?;
+        Some(store)
+    } else {
+        None
+    };
+
     let rate_limit_max_keys = normalize_max_keys(
         config.gateway.rate_limit_max_keys,
         RATE_LIMIT_MAX_KEYS_DEFAULT,
@@ -2853,13 +2876,13 @@ pub async fn run_gateway_with_plugin_webhooks(
         .route("/api/health", get(api::handle_api_health))
         .route("/api/tuis", get(api::handle_api_tuis))
         .route("/api/sessions", get(dashboard_core::sessions_list))
-        .route("/api/sessions/running", get(api::handle_api_sessions_running))
+        .route("/api/sessions/running", get(dashboard_core::sessions_running))
         .route(
             "/api/sessions/{id}/messages",
-            get(dashboard_core::session_messages).post(api::handle_api_session_message_post),
+            get(dashboard_core::session_messages).post(dashboard_core::session_message_post),
         )
         .route("/api/sessions/{id}", delete(dashboard_core::session_delete).put(dashboard_core::session_rename))
-        .route("/api/sessions/{id}/state", get(api::handle_api_session_state))
+        .route("/api/sessions/{id}/state", get(dashboard_core::session_state))
         .route("/api/sessions/{id}/abort", post(dashboard_core::session_abort))
         .route("/api/agents/available", get(dashboard_core::agents_available))
         // ── Pairing + Device management API ──
@@ -2937,15 +2960,19 @@ pub async fn run_gateway_with_plugin_webhooks(
     // The read-only package catalog remains discoverable in every gateway
     // build; WASM-specific sources degrade explicitly when support is absent.
     let inner = inner.route("/api/plugins", get(api_plugins::list_plugins));
+    let inner = if config.gateway.acp_webchat_cutover {
+        inner.route("/ws/chat", get(|| async { StatusCode::GONE }))
+    } else {
+        inner.route("/ws/chat", get(ws::handle_ws_chat))
+    };
 
+    let acp_turns = Arc::new(acp::AcpTurnHub::new(Arc::clone(&state.session_queue)));
     let inner = inner
         // ── SSE event stream ──
         .route("/api/events", get(sse::handle_sse_events))
         .route("/api/events/history", get(sse::handle_events_history))
         // ── ACP client bridge ──
-        .route("/acp", get(acp::handle_ws_acp))
-        // ── WebSocket agent chat ──
-        .route("/ws/chat", get(ws::handle_ws_chat))
+        .route("/acp", get(acp::handle_ws_acp).layer(axum::Extension(Arc::clone(&acp_turns))))
         // ── WebSocket SOP runs feed ──
         .route("/ws/sops/runs", get(ws_sop_runs::handle_ws_sop_runs))
         // ── WebSocket canvas updates ──
@@ -2962,6 +2989,15 @@ pub async fn run_gateway_with_plugin_webhooks(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(gateway_request_timeout_secs(&config.gateway)),
         ));
+
+    let inner = if let Some(store) = cutover_store {
+        inner.layer(axum::Extension(dashboard_core::CutoverWebChat {
+            store,
+            turns: acp_turns,
+        }))
+    } else {
+        inner
+    };
 
     // The dashboard image upload lives on its own sub-router so it can opt out
     // of the 64 KB gateway-wide RequestBodyLimitLayer, which is sized for JSON
@@ -3381,12 +3417,16 @@ fn public_health_snapshot() -> serde_json::Value {
 }
 
 /// GET /health — always public (no secrets leaked)
-async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
-    Json(public_health_body(&state.pairing))
+async fn handle_health(
+    State(state): State<AppState>,
+    cutover: dashboard_core::Cutover,
+) -> impl IntoResponse {
+    let mut body = public_health_body(&state.pairing);
+    body["chat_transport"] = if cutover.is_some() { "acp" } else { "legacy" }.into();
+    Json(body)
 }
 
-/// The public `/health` body, shared by [`handle_health`] and the startup
-/// health responder that answers before the router is ready.
+/// The public `/health` fields available during startup and after the router is ready.
 fn public_health_body(pairing: &PairingGuard) -> serde_json::Value {
     serde_json::json!({
         "status": "ok",
@@ -6558,7 +6598,7 @@ mod tests {
         zeroclaw_runtime::health::mark_component_error(&component, sensitive_error);
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let response = handle_health(State(admin_paircode_state(&tmp, false, false)))
+        let response = handle_health(State(admin_paircode_state(&tmp, false, false)), None)
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);
@@ -6906,7 +6946,7 @@ path = "{trigger_path}"
         path: &'static str,
         state: AppState,
     ) -> axum::response::Response {
-        static_files::handle_spa_fallback(State(state), Uri::from_static(path)).await
+        static_files::handle_spa_fallback(State(state), None, Uri::from_static(path)).await
     }
 
     async fn static_route_response(
@@ -8018,6 +8058,7 @@ path = "{trigger_path}"
         let body = health_body(&get("/health").await);
         assert_eq!(body["status"], "ok");
         assert_eq!(body["require_pairing"], false);
+        assert!(body.get("chat_transport").is_none());
         assert_eq!(
             body["runtime"]["components"][component]["status"], "starting",
             "{body}"
@@ -8065,6 +8106,7 @@ path = "{trigger_path}"
         assert!(tools.starts_with("HTTP/1.1 200"), "{tools}");
         let body = health_body(&get("/health").await);
         assert_eq!(body["status"], "ok");
+        assert_eq!(body["chat_transport"], "legacy");
         assert_eq!(
             body["runtime"]["components"][component]["status"], "starting",
             "{body}"
