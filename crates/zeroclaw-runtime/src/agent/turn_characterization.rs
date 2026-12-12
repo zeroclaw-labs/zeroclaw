@@ -12,7 +12,7 @@
 //!
 //! Entry points, all built from supplied capabilities so no turn can reach a
 //! network provider:
-//! - A: `loop_::run_with_capabilities` (`run_inner`: CLI, cron, spawned
+//! - A: `loop_::run_with_capabilities` (CLI, cron, spawned
 //!   subagents, SOP headless, heartbeat)
 //! - B: `loop_::process_message_with_capabilities` (`process_message_inner`:
 //!   JSON `/webhook`, A2A, peer messages, verified channel webhooks)
@@ -36,7 +36,8 @@ use zeroclaw_memory::Memory;
 
 use crate::agent::agent::Agent;
 use crate::agent::loop_::{
-    AgentRunOverrides, process_message_with_capabilities, run_with_capabilities,
+    AgentCapabilitySource, AgentRunOverrides, process_message_with_capabilities,
+    run_with_capabilities, run_with_capability_source,
 };
 use crate::agent::turn_fixtures::{
     PROBE, PROBE_DESCRIPTION, ProbeTool, REPLY, RecallLog, Recalls, SUMMARY, Script,
@@ -194,7 +195,7 @@ impl Harness {
         }
     }
 
-    /// A: a one-shot `run_inner` turn, as the CLI calls it.
+    /// A: a one-shot agent turn, as the CLI calls it.
     async fn run(&self, message: &str) -> anyhow::Result<String> {
         Box::pin(run_with_capabilities(
             self.config.clone(),
@@ -616,4 +617,72 @@ async fn characterize_turn_origin_per_entry_point() {
         ],
         "ingress seen by the loop: A, B, D turn, spawned child"
     );
+}
+
+async fn run_with_factory(
+    config: Config,
+    build: fn(&Config) -> RuntimeCapabilities,
+    overrides: AgentRunOverrides,
+) -> anyhow::Result<String> {
+    Box::pin(run_with_capability_source(
+        config,
+        AgentCapabilitySource::FromConfig(build),
+        None,
+        AGENT,
+        Some("hello".into()),
+        None,
+        None,
+        None,
+        Vec::new(),
+        false,
+        None,
+        None,
+        TurnOrigin::Interactive,
+        overrides,
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn capability_source_sees_admitted_config_and_turn_restrictions() {
+    let mut h = Harness::new(Script::Reply, RuntimeProfileConfig::default());
+    h.config.memory.auto_save = true;
+    let authority = crate::live_config_authority::LiveConfigAuthority::new(h.config);
+    let reply = run_with_factory(
+        Config::default(),
+        |effective| {
+            assert!(effective.agents.contains_key(AGENT));
+            assert!(!effective.memory.auto_save);
+            Harness::new(Script::Reply, RuntimeProfileConfig::default()).capabilities()
+        },
+        AgentRunOverrides {
+            execution_capability: Some(authority.execution_capability()),
+            suppress_memory_auto_save: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("turn uses the supplied provider");
+    assert!(reply.contains(REPLY));
+    assert_eq!(authority.agent_lifecycle().active_turn_count(AGENT), 0);
+}
+
+#[tokio::test]
+async fn capability_source_skips_mismatched_admission() {
+    let mut h = Harness::new(Script::Reply, RuntimeProfileConfig::default());
+    h.config.agents.insert("other".into(), Default::default());
+    let authority = crate::live_config_authority::LiveConfigAuthority::new(h.config.clone());
+    let admission = authority.execution_capability().admit("other").unwrap();
+    let error = run_with_factory(
+        h.config,
+        |_| panic!("must validate the admission before building capabilities"),
+        AgentRunOverrides {
+            execution_admission: Some(admission),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("admission alias changed"));
+    assert_eq!(authority.agent_lifecycle().active_turn_count("other"), 0);
 }
