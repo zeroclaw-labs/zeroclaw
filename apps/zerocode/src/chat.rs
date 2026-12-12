@@ -31805,7 +31805,7 @@ mod tests {
         };
         let resumed = !matches!(path, GoalReconnectPath::StartFreshChat);
         let mut chat = Chat::new(rpc, pane_kind);
-        let entry = resume_entry("sess-1", "myagent", true);
+        let mut entry = resume_entry("sess-1", "myagent", true);
         let client = async {
             match path {
                 GoalReconnectPath::StartResume => {
@@ -31816,7 +31816,7 @@ mod tests {
                     ));
                 }
                 GoalReconnectPath::AttachEntry | GoalReconnectPath::AttachAcp => {
-                    let attached = chat.attach_resume_entry(&entry).await.expect("reattach");
+                    let attached = chat.attach_resume_entry(&mut entry).await.expect("reattach");
                     chat.phase = ChatPhase::Active(Box::new(attached));
                 }
                 GoalReconnectPath::StartFreshChat => {
@@ -31938,6 +31938,7 @@ mod tests {
             name: name.into(),
             input_json: "{}".into(),
             result: Some("p5 result".into()),
+            delegate_activity: None,
         }
     }
 
@@ -31988,6 +31989,7 @@ mod tests {
                     name: "X".into(),
                     input_json: "{}".into(),
                     result: Some("result X".into()),
+                    delegate_activity: None,
                 },
                 ChatEntry::AgentMessage(RECONNECT_QUESTION.into()),
                 reconnect_pause(&chat),
