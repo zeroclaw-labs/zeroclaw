@@ -1,8 +1,17 @@
 //! Integration catalog — schema-driven, single-loop.
 
+pub const BUILTIN_TOOL_INTEGRATIONS: &[(&str, &str)] = &[
+    ("Shell", "Terminal command execution"),
+    ("File System", "Read/write files"),
+    ("Weather", "Forecasts & conditions (wttr.in)"),
+    (
+        "Spawn SubAgent",
+        "Spawn an ephemeral SubAgent that inherits this agent's identity",
+    ),
+];
+
 use super::platform::PLATFORMS;
 use super::{IntegrationCategory, IntegrationEntry, IntegrationStatus};
-use crate::tools::BUILTIN_TOOL_INTEGRATIONS;
 use zeroclaw_config::schema::Config;
 
 fn bool_to_status(active: bool) -> IntegrationStatus {
@@ -30,7 +39,7 @@ fn parse_category(label: &str) -> IntegrationCategory {
 
 fn evaluate_model_provider_activation(
     config: &Config,
-    info: &zeroclaw_providers::ModelProviderInfo,
+    info: &crate::ModelProviderInfo,
 ) -> IntegrationStatus {
     bool_to_status(
         config
@@ -64,18 +73,16 @@ pub fn all_integrations(config: &Config) -> Vec<IntegrationEntry> {
         }
     });
 
-    let providers = zeroclaw_providers::list_model_providers()
-        .into_iter()
-        .map(|info| {
-            let status = evaluate_model_provider_activation(config, &info);
-            IntegrationEntry {
-                name: info.display_name.to_string(),
-                description: String::new(),
-                category: IntegrationCategory::AiModel,
-                status,
-                key: Some(info.name.to_string()),
-            }
-        });
+    let providers = crate::list_model_providers().into_iter().map(|info| {
+        let status = evaluate_model_provider_activation(config, &info);
+        IntegrationEntry {
+            name: info.display_name.to_string(),
+            description: String::new(),
+            category: IntegrationCategory::AiModel,
+            status,
+            key: Some(info.name.to_string()),
+        }
+    });
 
     let builtins = BUILTIN_TOOL_INTEGRATIONS
         .iter()
@@ -220,7 +227,7 @@ mod tests {
     fn ai_model_entries_carry_provider_family_key() {
         let config = Config::default();
         let entries = all_integrations(&config);
-        for info in zeroclaw_providers::list_model_providers() {
+        for info in crate::list_model_providers() {
             let entry = entries
                 .iter()
                 .find(|e| e.category == IntegrationCategory::AiModel && e.name == info.display_name)
@@ -547,7 +554,7 @@ mod tests {
 
     #[test]
     fn populated_typed_slot_activates_corresponding_ai_integration() {
-        for info in zeroclaw_providers::list_model_providers() {
+        for info in crate::list_model_providers() {
             let mut config = Config::default();
             assert!(
                 config
