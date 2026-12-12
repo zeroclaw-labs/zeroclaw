@@ -14353,6 +14353,7 @@ dependencies = [
  "anyhow",
  "chardetng",
  "chrono",
+ "criterion",
  "encoding_rs",
  "libc",
  "parking_lot",
