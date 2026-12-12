@@ -1553,7 +1553,9 @@ pub fn run(
     origin: TurnOrigin,
     overrides: AgentRunOverrides,
 ) -> impl std::future::Future<Output = Result<String>> + '_ {
-    run_inner(
+    // An independent run keeps its own transcript; a calling turn's
+    // breadcrumb context belongs to that turn's transcript only.
+    crate::agent::history_trim::without_breadcrumb_context(Box::pin(run_inner(
         config,
         None,
         None,
@@ -1568,7 +1570,7 @@ pub fn run(
         allowed_tools,
         origin,
         overrides,
-    )
+    )))
 }
 
 /// Run an agent turn (or an interactive session) with supplied capabilities.
@@ -1595,7 +1597,9 @@ pub async fn run_with_capabilities(
     origin: TurnOrigin,
     overrides: AgentRunOverrides,
 ) -> Result<String> {
-    run_inner(
+    // An independent run keeps its own transcript; a calling turn's
+    // breadcrumb context belongs to that turn's transcript only.
+    crate::agent::history_trim::without_breadcrumb_context(Box::pin(run_inner(
         config,
         Some(capabilities),
         principal,
@@ -1610,7 +1614,7 @@ pub async fn run_with_capabilities(
         allowed_tools,
         origin,
         overrides,
-    )
+    )))
     .await
 }
 
