@@ -27,11 +27,11 @@ async fn startup_snapshot_restores_only_active_core_memories() {
         auto_hydrate: true,
         ..MemoryConfig::default()
     };
-    drop(create_memory(&config, source.path(), None).unwrap());
+    drop(create_memory(&config, source.path()).unwrap());
     let snapshot_path = source.path().join(SNAPSHOT_FILENAME);
     let exported = fs::read_to_string(&snapshot_path).unwrap();
     fs::copy(snapshot_path, recovered.path().join(SNAPSHOT_FILENAME)).unwrap();
-    drop(create_memory(&config, recovered.path(), None).unwrap());
+    drop(create_memory(&config, recovered.path()).unwrap());
 
     let connection = Connection::open(recovered.path().join("memory/brain.db")).unwrap();
     let mut query = connection

@@ -8,6 +8,7 @@ use tokio_tungstenite::tungstenite::{
     Message, client::IntoClientRequest, protocol::WebSocketConfig,
 };
 
+use zeroclaw_config::provider_registry::{ModelDefinition, ProviderConnection};
 use zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig;
 
 const MAX_EVENT_BYTES: usize = 256 * 1024;
@@ -30,27 +31,33 @@ impl LiveTranscription {
         config: &zeroclaw_config::schema::Config,
         agent_alias: &str,
     ) -> Result<Option<(Self, mpsc::Receiver<Value>)>> {
-        if !config.transcription.enabled {
-            return Ok(None);
-        }
         let agent = config
             .agents
             .get(agent_alias)
             .context("live_transcription_agent_missing")?;
-        let Some(provider) = config
-            .providers
-            .transcription
-            .compatible_endpoint(&agent.transcription_provider)
-            .filter(|provider| provider.stream_uri.is_some())
+        let model_ref = agent.transcription_provider.trim();
+        if model_ref.is_empty() {
+            return Ok(None);
+        }
+        let registry = config.provider_registry()?;
+        let selection = registry.resolve_asr(&model_ref.into())?.selection;
+        if matches!(selection.model, ModelDefinition::Asr(model) if model.enabled == Some(false)) {
+            return Ok(None);
+        }
+        let (provider, service) = match selection.connection {
+            ProviderConnection::LocalWhisper(provider) => (provider, "transcription.local_whisper"),
+            ProviderConnection::CustomAsr(provider) => (provider, "transcription.custom"),
+            _ => return Ok(None),
+        };
+        let Some(uri) = provider
+            .api
+            .asr
+            .as_ref()
+            .and_then(|api| api.stream_uri.as_deref())
         else {
             return Ok(None);
         };
-        let family = if agent.transcription_provider.starts_with("custom.") {
-            "custom"
-        } else {
-            "local_whisper"
-        };
-        Self::connect_with_service(provider, &format!("transcription.{family}"))
+        Self::connect_with_service(uri, selection.connection.api_key(), service)
             .await
             .map(Some)
     }
@@ -58,17 +65,23 @@ impl LiveTranscription {
     pub async fn connect(
         config: &LocalWhisperTranscriptionProviderConfig,
     ) -> Result<(Self, mpsc::Receiver<Value>)> {
-        Self::connect_with_service(config, "transcription.local_whisper").await
-    }
-
-    async fn connect_with_service(
-        config: &LocalWhisperTranscriptionProviderConfig,
-        service_key: &str,
-    ) -> Result<(Self, mpsc::Receiver<Value>)> {
         let uri = config
             .stream_uri
             .as_deref()
             .context("live_transcription_not_configured")?;
+        Self::connect_with_service(
+            uri,
+            config.bearer_token.as_deref(),
+            "transcription.local_whisper",
+        )
+        .await
+    }
+
+    async fn connect_with_service(
+        uri: &str,
+        bearer_token: Option<&str>,
+        service_key: &str,
+    ) -> Result<(Self, mpsc::Receiver<Value>)> {
         ensure!(
             zeroclaw_config::schema::live_transcription_url_allowed(uri),
             "live_transcription_requires_wss_or_loopback_ws"
@@ -80,11 +93,7 @@ impl LiveTranscription {
         let mut request = uri
             .into_client_request()
             .map_err(|_| anyhow::Error::msg("live_transcription_invalid_url"))?;
-        if let Some(token) = config
-            .bearer_token
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
+        if let Some(token) = bearer_token.filter(|s| !s.trim().is_empty()) {
             request
                 .headers_mut()
                 .insert("Authorization", format!("Bearer {}", token.trim()).parse()?);

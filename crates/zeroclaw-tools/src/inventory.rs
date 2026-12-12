@@ -640,15 +640,10 @@ pub fn reserved_builtin_tool_names(config: &Config) -> std::collections::BTreeSe
             "a2a_discover" | "a2a_send" | "a2a_get_task" | "a2a_cancel" => {
                 config.a2a.client.enabled
             }
-            "llm_task" => {
-                config
-                    .resolved_model_provider_for_agent("default")
-                    .is_some()
-                    || config
-                        .agents
-                        .keys()
-                        .any(|agent| config.resolved_model_provider_for_agent(agent).is_some())
-            }
+            "llm_task" => config
+                .agents
+                .values()
+                .any(|agent| config.is_configured_model_ref(agent.model_provider.trim())),
             "web_search_tool" => config.web_search.enabled,
             "knowledge" => config.knowledge.enabled,
             "microsoft365" => config.microsoft365.enabled,

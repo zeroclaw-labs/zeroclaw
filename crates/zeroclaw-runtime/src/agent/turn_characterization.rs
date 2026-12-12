@@ -29,8 +29,7 @@ use zeroclaw_api::ingress::{IngressContext, TurnOrigin};
 use zeroclaw_api::model_provider::ModelProvider;
 use zeroclaw_api::tool::ToolResult;
 use zeroclaw_config::schema::{
-    AliasedAgentConfig, Config, ModelProviderConfig, OpenAIModelProviderConfig, RiskProfileConfig,
-    RuntimeProfileConfig,
+    AliasedAgentConfig, Config, RiskProfileConfig, RuntimeProfileConfig,
 };
 use zeroclaw_memory::Memory;
 
@@ -147,18 +146,22 @@ impl Harness {
             },
         );
         config.runtime_profiles.insert("char".into(), profile);
-        config.providers.models.openai.insert(
-            "char".into(),
-            OpenAIModelProviderConfig {
-                base: ModelProviderConfig {
-                    model: Some("char-model".into()),
-                    // Unroutable: only the supplied provider can answer.
-                    uri: Some("http://127.0.0.1:9".into()),
-                    api_key: Some("char-key".into()),
-                    ..Default::default()
-                },
-            },
-        );
+        // ScriptedProvider emits textual tool envelopes for the duplicate and
+        // iteration probes. Keep that protocol visible on all entry points.
+        config.providers = serde_json::from_value(serde_json::json!({
+            "connections": {"char": {
+                "kind": "openai",
+                "uri": "http://127.0.0.1:9",
+                "auth": {"mode": "api_key", "api_key": "char-key"}
+            }},
+            "models": {"openai.char": {
+                "capability": "chat",
+                "provider": "char",
+                "model": "char-model",
+                "options": {"extract_text_tool_calls": true}
+            }}
+        }))
+        .expect("valid scripted chat model");
         config.agents.insert(
             AGENT.into(),
             AliasedAgentConfig {
