@@ -771,6 +771,77 @@ mod tests {
         assert!(result.output.contains("hello-skill"));
     }
 
+    #[cfg(all(target_os = "linux", feature = "sandbox-bubblewrap"))]
+    #[tokio::test]
+    #[ignore = "requires bwrap and usable user namespaces"]
+    async fn literal_skill_under_bubblewrap_requires_its_grant_and_preserves_argument_and_cwd() {
+        use crate::security::bubblewrap::BubblewrapSandbox;
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = workspace.path();
+        let recorder = dir.join("recorder");
+        std::fs::write(
+            &recorder,
+            "#!/bin/sh\nprintf '%s' \"$#\" > called\nprintf '%s' \"$1\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&recorder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let skill = dir.join("skills/sample");
+        std::fs::create_dir_all(&skill).unwrap();
+        let manifest = format!(
+            "[skill]\nname='sample'\ndescription='test'\n\
+             [[tools]]\nname='record'\ndescription='record text'\nkind='shell'\n\
+             argv=['{}','{{{{text}}}}']\n[tools.args]\ntext='message'\n",
+            recorder.display()
+        );
+        std::fs::write(skill.join("SKILL.toml"), manifest).unwrap();
+        let (skills, dropped) =
+            crate::skills::load_skills_from_directory(&dir.join("skills"), false);
+        assert!(dropped.is_empty());
+        let sandbox = Arc::new(BubblewrapSandbox::new().unwrap());
+        let text = "--literal '雪' \"quoted\"\n{{text}}  ";
+        let marker = dir.join("called");
+        for granted_tool in ["sibling__record", "sample__record"] {
+            let policy = SecurityPolicy {
+                workspace_dir: dir.to_owned(),
+                sandbox_enabled: Some(true),
+                allowed_commands: vec![],
+                skill_executable_grants: [(granted_tool.into(), recorder.clone())].into(),
+                ..Default::default()
+            };
+            let tools = crate::skills::prepare_skill_tools_with_runtime(
+                &skills,
+                Arc::new(policy),
+                Arc::new(NativeRuntime::new()),
+                Some(sandbox.clone()),
+                Some(&[]),
+                |tool| tool,
+                |_, _, _| None,
+            );
+            let [tool] = tools.as_slice() else {
+                panic!("expected one registered skill");
+            };
+            assert_eq!(tool.name(), "sample__record");
+            let result = tool.execute(serde_json::json!({"text": text})).await;
+            if granted_tool == tool.name() {
+                let result = result.unwrap();
+                assert!(result.success, "{:?}", result.error);
+                assert_eq!(std::fs::read(&marker).unwrap(), b"1");
+                assert_eq!(result.output.as_bytes(), text.as_bytes());
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Executable not allowed by security policy"),
+                    "{error}"
+                );
+                assert!(!marker.try_exists().unwrap());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn skill_shell_memory_rejects_container_runtime_before_spawn() {
         let mut manifest = sample_skill_tool();
