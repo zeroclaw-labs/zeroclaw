@@ -3364,6 +3364,92 @@ const WHATSAPP_INLINE_SPANS: [(&str, char); 3] = [("**", '*'), ("__", '_'), ("~~
 /// and auto-links bare URLs, so only the markers Markdown spells differently
 /// are rewritten. Text already written in WhatsApp style passes through
 /// unchanged.
+/// Parse the adapter's exact outbound mention annotation:
+///
+/// `@[Display Name](6281234567890@s.whatsapp.net)`
+///
+/// It renders as `@Display Name` and contributes the JID to
+/// `contextInfo.mentionedJid`. A bare `@6281234567890` is ordinary text and
+/// is deliberately left alone; only the full annotation is a mention.
+#[cfg(feature = "whatsapp-web")]
+fn render_outbound_mentions(text: &str) -> (String, Vec<String>) {
+    let mut rendered = String::with_capacity(text.len());
+    let mut jids: Vec<String> = Vec::new();
+    let mut i = 0;
+
+    while i < text.len() {
+        if text[i..].starts_with("@[")
+            && let Some((display, jid, end)) = parse_mention_annotation(text, i)
+        {
+            rendered.push('@');
+            if display.is_empty() {
+                rendered.push_str(jid.strip_suffix("@s.whatsapp.net").unwrap_or(jid));
+            } else {
+                rendered.push_str(display);
+            }
+            if !jids.iter().any(|known| known == jid) {
+                jids.push(jid.to_string());
+            }
+            i = end;
+            continue;
+        }
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        rendered.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (rendered, jids)
+}
+
+/// Returns (display, jid, exclusive end offset) for a valid annotation starting
+/// at `start`, or `None` so the caller can keep the text verbatim.
+#[cfg(feature = "whatsapp-web")]
+fn parse_mention_annotation(text: &str, start: usize) -> Option<(&str, &str, usize)> {
+    let after_at = text.get(start + 2..)?;
+    let close_bracket = after_at.find("](")?;
+    let display = &after_at[..close_bracket];
+    if display.is_empty() || display.len() > 100 || display.contains('\n') {
+        return None;
+    }
+    let target_start = start + 2 + close_bracket + 2;
+    let close_paren = text.get(target_start..)?.find(')')?;
+    let target = &text[target_start..target_start + close_paren];
+    let digits = target.strip_suffix("@s.whatsapp.net")?;
+    if !(8..=15).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((display, target, target_start + close_paren + 1))
+}
+
+/// A plain message stays a `conversation` (the cheapest WhatsApp shape). When
+/// the text contains at least one exact mention annotation, use an extended
+/// text message so WhatsApp can attach the native mention metadata.
+#[cfg(feature = "whatsapp-web")]
+fn outgoing_text_message(text: &str) -> waproto::whatsapp::Message {
+    let (rendered, mentions) = render_outbound_mentions(text);
+    if mentions.is_empty() {
+        return waproto::whatsapp::Message {
+            conversation: Some(markdown_to_whatsapp(&rendered)),
+            ..Default::default()
+        };
+    }
+    waproto::whatsapp::Message {
+        extended_text_message: waproto::whatsapp::message::ExtendedTextMessage {
+            text: Some(markdown_to_whatsapp(&rendered)),
+            context_info: waproto::whatsapp::ContextInfo {
+                mentioned_jid: mentions,
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        }
+        .into(),
+        ..Default::default()
+    }
+}
+
 #[cfg(feature = "whatsapp-web")]
 fn markdown_to_whatsapp(text: &str) -> String {
     let mut result_lines: Vec<String> = Vec::new();
@@ -4069,11 +4155,10 @@ impl Channel for WhatsAppWebChannel {
             return Ok(());
         }
 
-        // Send text message
-        let outgoing = waproto::whatsapp::Message {
-            conversation: Some(markdown_to_whatsapp(&text_content)),
-            ..Default::default()
-        };
+        // Send text message. A text containing @<phone> becomes an extended
+        // text message with contextInfo.mentionedJid; without that metadata
+        // WhatsApp renders it as a plain phone number and does not ping.
+        let outgoing = outgoing_text_message(&text_content);
 
         // Box::pin the large future (~34KB) so it doesn't inflate the
         // enclosing Send future's stack slot — clippy::large_futures.
@@ -7900,6 +7985,56 @@ mod tests {
             "",
             None
         ));
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn outbound_mentions_render_only_exact_annotations() {
+        let (text, jids) = render_outbound_mentions(
+            "Halo @[Bakso](6281234567890@s.whatsapp.net) dan @[Bakso](6281234567890@s.whatsapp.net)",
+        );
+        assert_eq!(text, "Halo @Bakso dan @Bakso");
+        assert_eq!(jids, vec!["6281234567890@s.whatsapp.net".to_string()]);
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn bare_numeric_at_tokens_are_not_mentions() {
+        let (text, jids) = render_outbound_mentions("Halo @6281234567890");
+        assert_eq!(text, "Halo @6281234567890");
+        assert!(jids.is_empty());
+        assert!(
+            render_outbound_mentions("email a@12345678.com")
+                .1
+                .is_empty()
+        );
+        assert!(render_outbound_mentions("bukan mention @123").1.is_empty());
+        assert!(render_outbound_mentions("@[X](bukan-jid)").1.is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn outgoing_text_uses_conversation_without_mentions() {
+        let msg = outgoing_text_message("Halo, ini pengumuman.");
+        assert!(msg.conversation.is_some());
+        assert!(msg.extended_text_message.as_option().is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn outgoing_text_attaches_mentioned_jid() {
+        let msg =
+            outgoing_text_message("Halo @[Bakso](6281234567890@s.whatsapp.net), mohon dicek.");
+        let ext = msg
+            .extended_text_message
+            .as_option()
+            .expect("mention should use extended text");
+        assert!(ext.text.as_deref().unwrap_or_default().contains("@Bakso"));
+        let ctx = ext
+            .context_info
+            .as_option()
+            .expect("context info should be present");
+        assert_eq!(ctx.mentioned_jid, vec!["6281234567890@s.whatsapp.net"]);
     }
 
     #[test]
