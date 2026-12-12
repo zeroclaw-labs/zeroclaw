@@ -201,10 +201,12 @@ interface ChatUrlRequest {
  */
 export function AgentChatInner({
   agentAlias,
+  visible = true,
   onStatus,
   urlRequest,
 }: {
   agentAlias: string;
+  visible?: boolean;
   onStatus?: (s: AgentChatStatus) => void;
   urlRequest?: ChatUrlRequest;
 }) {
@@ -470,9 +472,11 @@ export function AgentChatInner({
   // moved to AgentContext. Tool activity is filtered at render
   // time below using `showToolActivity`, not at the message-handler layer.
   useEffect(() => {
-    if (!followTailRef.current) return;
+    // A hidden tab has no scroll range. Catch up when it becomes visible,
+    // but never reset a reader's paused position just for switching tabs.
+    if (!visible || !followTailRef.current) return;
     scrollToTail();
-  }, [messages, typing, streamingContent, scrollToTail]);
+  }, [visible, messages, typing, streamingContent, scrollToTail]);
 
   // A conversation switch is a fresh transcript; follow its tail again even
   // if the reader had scrolled up in the previous one.

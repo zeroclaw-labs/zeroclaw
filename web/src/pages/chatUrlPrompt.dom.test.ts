@@ -636,6 +636,43 @@ test('a direct link without q opens one empty conversation', async () => {
   } finally { await chat.unmount(); }
 });
 
+test('revealing a chat follows history loaded while hidden unless the reader paused', async () => {
+  let finish!: () => void;
+  const history = new Promise<void>((resolve) => { finish = resolve; });
+  const chat = await mountChatRoute('/agent/ops', {
+    loadMessages: (id) => id === previousOps ? history : undefined,
+  });
+  try {
+    const panel = chat.activePane();
+    const pane = panel.querySelector<HTMLElement>('.overflow-y-auto');
+    assert.ok(pane);
+    // happy-dom does not lay out the transcript. A hidden panel has no
+    // scroll range, even after the history response populates its messages.
+    let top = 0;
+    Object.defineProperties(pane, {
+      clientHeight: { get: () => panel.getAttribute('aria-hidden') === 'true' ? 0 : 500 },
+      scrollHeight: { get: () => pane.clientHeight ? 2000 : 0 },
+      scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, pane.scrollHeight - pane.clientHeight); } },
+    });
+    await chat.go('/agent/triage');
+    assert.equal(pane.clientHeight, 0);
+    finish();
+    await settle();
+    assert.match(panel.textContent ?? '', /Earlier answer/);
+    assert.equal(pane.scrollTop, 0);
+    await chat.go('/agent/ops');
+    assert.equal(chat.activePane(), panel);
+    assert.equal(pane.scrollTop, 1500, 'the newly visible pane scrolls to its tail');
+
+    pane.scrollTop = 300;
+    await act(async () => { pane.dispatchEvent(new Event('scroll')); });
+    await chat.go('/agent/triage');
+    await act(async () => { chat.socket().emit({ type: 'chunk', content: 'Background update' }); });
+    await chat.go('/agent/ops');
+    assert.equal(pane.scrollTop, 300, 'a paused pane stays put through background output');
+  } finally { await chat.unmount(); }
+});
+
 test('an in-app fresh link to another alias opens its pane and keeps the previous pane alive', async () => {
   const chat = await mountChatRoute('/agent/ops');
   try {
