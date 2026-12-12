@@ -918,6 +918,67 @@ fn is_gateway_managed_field(name: &str) -> bool {
     matches!(name, "gateway.paired_tokens")
 }
 
+/// Load the on-disk form the way the daemon loads it, for value-by-value
+/// comparison: through the migration chain (older schema versions, retired
+/// and capped keys), skipping a broken section as boot does. A plain typed
+/// parse fails on a file the daemon is serving from, or reads values the
+/// loader changes. `None` for a file the loader cannot read at all: there is
+/// nothing to compare with.
+///
+/// Out of line and boxed on purpose. `Config` is large, and the loader's
+/// intermediate values held inline in the caller's future overflowed the
+/// stack of an unoptimized build.
+#[inline(never)]
+fn load_on_disk_for_drift(raw: &str) -> Option<Box<zeroclaw_config::schema::Config>> {
+    match zeroclaw_config::migration::migrate_to_current(raw) {
+        Ok(config) => Some(Box::new(config)),
+        // Not TOML: nothing to salvage, and the salvaging loader would log
+        // the parser's message, which quotes the offending line.
+        Err(_) if toml::from_str::<toml::Value>(raw).is_err() => None,
+        Err(_) => {
+            let load = Box::new(zeroclaw_config::migration::migrate_to_current_salvaged(raw));
+            if load
+                .dropped_security
+                .iter()
+                .any(|path| path == zeroclaw_config::migration::WHOLE_CONFIG_SENTINEL)
+            {
+                return None;
+            }
+            Some(Box::new(load.config))
+        }
+    }
+}
+
+/// The on-disk config the drift check compares with, from its loading task.
+/// A task that did not finish (a panic in the loader, a runtime shutting
+/// down) says nothing about the file, so it is not reported as malformed.
+/// The panic payload stays out of the message: it is shown to the dashboard.
+fn on_disk_for_drift(
+    loaded: Result<Option<Box<zeroclaw_config::schema::Config>>, tokio::task::JoinError>,
+) -> Result<Box<zeroclaw_config::schema::Config>, ConfigApiError> {
+    match loaded {
+        Ok(Some(config)) => Ok(config),
+        Ok(None) => Err(ConfigApiError::new(
+            ConfigApiCode::ConfigChangedExternally,
+            "cannot compare changes because the canonical config is malformed",
+        )),
+        Err(join_error) => {
+            let how = if join_error.is_panic() {
+                "panicked"
+            } else {
+                "was cancelled"
+            };
+            Err(ConfigApiError::new(
+                ConfigApiCode::ConfigChangedExternally,
+                format!(
+                    "cannot compare changes because loading the canonical config did not \
+                     finish (the loading task {how})"
+                ),
+            ))
+        }
+    }
+}
+
 pub async fn compute_drift(in_memory: &zeroclaw_config::schema::Config) -> Vec<DriftEntry> {
     try_compute_drift(in_memory).await.unwrap_or_default()
 }
@@ -937,13 +998,11 @@ pub(crate) async fn try_compute_drift(
         }
     };
 
-    // Re-parse the on-disk form into a fresh Config for value-by-value comparison.
-    let mut on_disk = toml::from_str::<zeroclaw_config::schema::Config>(&raw).map_err(|_| {
-        ConfigApiError::new(
-            ConfigApiCode::ConfigChangedExternally,
-            "cannot compare changes because the canonical config is malformed",
-        )
-    })?;
+    // The loader's call chain is deep and its frames are large in an
+    // unoptimized build, so it runs on a blocking thread's own stack instead
+    // of on top of the request handler's.
+    let loaded = tokio::task::spawn_blocking(move || load_on_disk_for_drift(&raw)).await;
+    let mut on_disk = on_disk_for_drift(loaded)?;
     on_disk.config_path = path.clone();
 
     let in_memory_props: std::collections::HashMap<String, zeroclaw_config::traits::PropFieldInfo> =
@@ -6168,6 +6227,194 @@ mod tests {
             );
             assert!(drift.is_empty(), "{raw}: {drift:?}");
         }
+    }
+
+    /// The daemon runs from these files as the loader builds them and leaves
+    /// each on disk as it is: an older schema version, a value above its cap,
+    /// a broken section the loader skipped. Drift compares the disk through
+    /// the same loader, so none of them is drift, and none is "malformed".
+    #[tokio::test]
+    async fn compute_drift_reads_the_file_the_way_the_daemon_loads_it() {
+        let version = zeroclaw_config::migration::CURRENT_SCHEMA_VERSION;
+        for raw in [
+            "schema_version = 2\n\n[channels.discord]\nenabled = true\n\
+             bot_token = \"tok\"\nguild_id = \"123\"\n"
+                .to_string(),
+            format!(
+                "schema_version = {version}\n\n[gateway.pairing_dashboard]\ncode_ttl_secs = 3600\n"
+            ),
+            format!("schema_version = {version}\n\n[gateway]\nport = \"8O80\"\n"),
+        ] {
+            let (_tmp, path) = temp_config_path();
+            tokio::fs::write(&path, &raw).await.unwrap();
+            let mut cfg = zeroclaw_config::migration::migrate_to_current_salvaged(&raw).config;
+            cfg.config_path = path.clone();
+
+            let drift = try_compute_drift(&cfg).await.expect("drift");
+            assert!(drift.is_empty(), "{raw}: {drift:?}");
+        }
+    }
+
+    /// A file the loader cannot read at all has nothing to compare with:
+    /// comparing against the defaults the daemon would fall back to would
+    /// report every configured value as drift.
+    #[tokio::test]
+    async fn compute_drift_refuses_a_file_the_loader_cannot_read() {
+        for raw in [
+            "[gateway]\nport = 8080\nhost = \"unterminated\n",
+            "schema_version = 99\n\n[gateway]\nport = 8080\n",
+        ] {
+            let (_tmp, path) = temp_config_path();
+            tokio::fs::write(&path, raw).await.unwrap();
+            let mut cfg = zeroclaw_config::schema::Config {
+                config_path: path.clone(),
+                ..Default::default()
+            };
+            cfg.set_prop("gateway.port", "8080").expect("set_prop");
+
+            let error = try_compute_drift(&cfg).await.expect_err(raw);
+            assert_eq!(error.code, ConfigApiCode::ConfigChangedExternally, "{raw}");
+            assert!(error.message.contains("malformed"), "{}", error.message);
+        }
+    }
+
+    /// The loading task can fail on its own: a panic in the loader, or a
+    /// runtime shutting down. That is not a malformed file and is not
+    /// reported as one.
+    #[tokio::test]
+    async fn drift_reports_a_failed_load_task_apart_from_a_malformed_file() {
+        let panicked =
+            tokio::task::spawn_blocking(|| -> Option<Box<zeroclaw_config::schema::Config>> {
+                panic!("drift test: the loading task panics")
+            })
+            .await;
+        let error = on_disk_for_drift(panicked).expect_err("a failed task has nothing to compare");
+        assert_eq!(error.code, ConfigApiCode::ConfigChangedExternally);
+        assert!(!error.message.contains("malformed"), "{}", error.message);
+        assert!(
+            error.message.contains("did not finish"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("the loading task panics"),
+            "the panic payload stays out of the response: {}",
+            error.message
+        );
+
+        let malformed = on_disk_for_drift(Ok(None)).expect_err("nothing to compare");
+        assert!(
+            malformed.message.contains("malformed"),
+            "{}",
+            malformed.message
+        );
+    }
+
+    /// The salvaging loader logs the parser's message, which quotes the
+    /// offending line, so drift never hands it a file that is not TOML.
+    #[tokio::test]
+    async fn compute_drift_keeps_an_unparseable_line_out_of_the_log() {
+        const SECRET: &str = "gw-live-8d2c4f1a-DISTINCTIVE-6b9e3a70";
+        const SENTINEL: &str = "api_config test: end of drift";
+
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let (_tmp, path) = temp_config_path();
+        tokio::fs::write(&path, format!("[gateway]\nhost = \"{SECRET}\n"))
+            .await
+            .unwrap();
+        let cfg = zeroclaw_config::schema::Config {
+            config_path: path.clone(),
+            ..Default::default()
+        };
+        assert!(try_compute_drift(&cfg).await.is_err());
+
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+            SENTINEL
+        );
+        let events = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut events = Vec::new();
+            loop {
+                let Ok(event) = rx.recv().await else {
+                    continue;
+                };
+                let done = event.get("message").and_then(|m| m.as_str()) == Some(SENTINEL);
+                events.push(event.to_string());
+                if done {
+                    return events;
+                }
+            }
+        })
+        .await
+        .expect("the sentinel record arrives");
+        for event in events {
+            assert!(!event.contains(SECRET), "log record leaks: {event}");
+        }
+    }
+
+    /// No typed parse of `config.toml` in this file's production code: drift
+    /// and every other reader here go through `zeroclaw_config::migration`.
+    /// Textual, so it can be fooled by a parse hidden behind a helper in
+    /// another file or a deserializer built by hand; whitespace and layout
+    /// cannot hide one.
+    #[test]
+    fn api_config_reads_config_toml_only_through_the_loader() {
+        let source = include_str!("api_config.rs");
+        let mut production = String::new();
+        let mut lines = source.lines();
+        while let Some(line) = lines.next() {
+            if line != "#[cfg(test)]" {
+                production.push_str(line);
+                production.push('\n');
+                continue;
+            }
+            // Skip the gated item; rustfmt closes its body with `}` at column 0.
+            for item_line in lines.by_ref() {
+                let item_line = item_line.trim_end();
+                if item_line.starts_with("#[") {
+                    continue;
+                }
+                if item_line.ends_with('{') {
+                    for body_line in lines.by_ref() {
+                        if body_line == "}" {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                if item_line.ends_with(';') || item_line.ends_with('}') {
+                    break;
+                }
+            }
+        }
+        let code: String = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(str::chars)
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            code.contains("fncompute_drift("),
+            "the scan sees production code"
+        );
+        for call in ["toml::from_str", "toml::de::from_str"] {
+            for (at, _) in code.match_indices(call) {
+                let rest = &code[at + call.len()..];
+                assert!(
+                    rest.starts_with("::<toml::Value>") || rest.starts_with("::<toml::Table>"),
+                    "typed parse of config.toml outside the loader: {}",
+                    code[at..].chars().take(70).collect::<String>()
+                );
+            }
+        }
+        assert!(!code.contains("try_into::<zeroclaw_config::schema::Config>"));
+        assert!(!code.contains("Config::deserialize("));
     }
 
     #[tokio::test]
