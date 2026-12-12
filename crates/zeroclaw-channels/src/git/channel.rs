@@ -703,14 +703,20 @@ fn split_comment_text(text: &str, max_len: usize) -> Vec<String> {
             break;
         }
         let limit = remaining.floor_char_boundary(max_len);
-        let split_at = remaining[..limit]
+        let window = remaining.get(..limit).unwrap_or(remaining);
+        let split_at = window
             .rfind("\n\n")
-            .or_else(|| remaining[..limit].rfind('\n'))
-            .or_else(|| remaining[..limit].rfind(' '))
+            .or_else(|| window.rfind('\n'))
+            .or_else(|| window.rfind(' '))
             .unwrap_or(limit);
-        let split_at = split_at.max(1);
-        chunks.push(remaining[..split_at].to_string());
-        remaining = remaining[split_at..].trim_start();
+        // Always make progress: a limit narrower than the first character
+        // takes that whole character rather than a byte of it.
+        let split_at = remaining.ceil_char_boundary(split_at.max(1));
+        let (chunk, rest) = remaining
+            .split_at_checked(split_at)
+            .unwrap_or((remaining, ""));
+        chunks.push(chunk.to_string());
+        remaining = rest.trim_start();
     }
     chunks
 }
@@ -867,6 +873,14 @@ mod tests {
         for chunk in &chunks {
             assert!(chunk.is_char_boundary(chunk.len()));
         }
+    }
+
+    #[test]
+    fn split_comment_text_keeps_a_character_wider_than_the_limit_whole() {
+        // The progress step after an empty split must take a whole
+        // character, not one byte of it.
+        assert_eq!(split_comment_text("日本語", 2), vec!["日", "本", "語"]);
+        assert_eq!(split_comment_text("é", 1), vec!["é"]);
     }
 
     #[cfg(feature = "provider-github")]

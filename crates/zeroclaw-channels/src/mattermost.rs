@@ -2452,10 +2452,14 @@ fn find_bot_mention_spans(text: &str, bot_username: &str) -> Vec<(usize, usize)>
 
         if is_match {
             let end = index + mention_len;
-            let at_boundary = text[end..]
-                .chars()
-                .next()
-                .is_none_or(|next| !is_mattermost_username_char(next));
+            // The matched bytes equal the mention's up to ASCII case, so `end`
+            // is a character boundary; a miss counts as no boundary.
+            let at_boundary = text.get(end..).is_some_and(|after| {
+                after
+                    .chars()
+                    .next()
+                    .is_none_or(|next| !is_mattermost_username_char(next))
+            });
             if at_boundary {
                 spans.push((index, end));
                 index = end;
@@ -2463,7 +2467,10 @@ fn find_bot_mention_spans(text: &str, bot_username: &str) -> Vec<(usize, usize)>
             }
         }
 
-        let step = text[index..].chars().next().map_or(1, char::len_utf8);
+        let step = text
+            .get(index..)
+            .and_then(|rest| rest.chars().next())
+            .map_or(1, char::len_utf8);
         index += step;
     }
 

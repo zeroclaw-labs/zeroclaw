@@ -48,19 +48,17 @@ pub(crate) struct DiscordAttachment {
 pub(crate) fn parse_attachment_markers(message: &str) -> (String, Vec<DiscordAttachment>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0usize;
+    let mut rest = message;
 
-    while let Some(rel_start) = message[cursor..].find('[') {
-        let start = cursor + rel_start;
-        cleaned.push_str(&message[cursor..start]);
+    while let Some((before, after_open)) = rest.split_once('[') {
+        cleaned.push_str(before);
 
-        let Some(rel_end) = message[start..].find(']') else {
-            cleaned.push_str(&message[start..]);
-            cursor = message.len();
+        let Some((marker_text, after_close)) = after_open.split_once(']') else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
+            rest = "";
             break;
         };
-        let end = start + rel_end;
-        let marker_text = &message[start + 1..end];
 
         let parsed = marker_text.split_once(':').and_then(|(kind, target)| {
             let kind = DiscordAttachmentKind::from_marker(kind)?;
@@ -77,15 +75,15 @@ pub(crate) fn parse_attachment_markers(message: &str) -> (String, Vec<DiscordAtt
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&message[start..=end]);
+            cleaned.push('[');
+            cleaned.push_str(marker_text);
+            cleaned.push(']');
         }
 
-        cursor = end + 1;
+        rest = after_close;
     }
 
-    if cursor < message.len() {
-        cleaned.push_str(&message[cursor..]);
-    }
+    cleaned.push_str(rest);
 
     (cleaned.trim().to_string(), attachments)
 }
@@ -169,62 +167,49 @@ pub(crate) struct EmbedFieldSpec {
 pub(crate) fn parse_embed_markers(message: &str) -> (String, Vec<EmbedSpec>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut specs = Vec::new();
-    let mut cursor = 0usize;
+    let mut rest = message;
 
-    while cursor < message.len() {
-        let Some(rel) = find_ci(&message[cursor..], EMBED_TAG) else {
-            break;
-        };
-        let tag_start = cursor + rel;
-        match scan_one_embed(message, tag_start) {
-            Some((end, Some(spec))) => {
-                cleaned.push_str(&message[cursor..tag_start]);
+    // `find_ci` matches ASCII bytes only, so its offset is a char boundary.
+    while let Some((before, at_tag)) =
+        find_ci(rest, EMBED_TAG).and_then(|tag_start| rest.split_at_checked(tag_start))
+    {
+        cleaned.push_str(before);
+        match scan_one_embed(at_tag) {
+            Some((_, after, Some(spec))) => {
                 specs.push(spec);
-                cursor = end;
+                rest = after;
             }
-            Some((end, None)) => {
+            Some((marker, after, None)) => {
                 // A structurally-complete `[EMBED:{…}]` whose JSON failed to
                 // deserialize. Keep the whole span verbatim so the author sees
                 // it failed, and skip PAST it — never re-scan inside the
                 // rejected JSON (a nested `[EMBED:` there must not be parsed).
-                cleaned.push_str(&message[cursor..end]);
-                cursor = end;
+                cleaned.push_str(marker);
+                rest = after;
             }
             None => {
                 // Not a structural marker: keep the `[` literal and re-scan
                 // from just past it.
-                cleaned.push_str(&message[cursor..=tag_start]);
-                cursor = tag_start + 1;
+                let mut chars = at_tag.chars();
+                cleaned.extend(chars.next());
+                rest = chars.as_str();
             }
         }
     }
-    if cursor < message.len() {
-        cleaned.push_str(&message[cursor..]);
-    }
+    cleaned.push_str(rest);
     (cleaned.trim().to_string(), specs)
 }
 
-fn scan_one_embed(message: &str, tag_start: usize) -> Option<(usize, Option<EmbedSpec>)> {
-    let after_tag = tag_start + EMBED_TAG.len();
-    let brace = next_non_ws(message, after_tag)?;
-    if message.as_bytes().get(brace) != Some(&b'{') {
-        return None;
-    }
-    let obj_end = json_object_end(message, brace)?;
-    let close = next_non_ws(message, obj_end)?;
-    if message.as_bytes().get(close) != Some(&b']') {
-        return None;
-    }
-    let spec = serde_json::from_str::<EmbedSpec>(&message[brace..obj_end]).ok();
-    Some((close + 1, spec))
-}
-
-/// Byte index of the next non-whitespace char at or after `from`.
-fn next_non_ws(message: &str, from: usize) -> Option<usize> {
-    message[from..]
-        .char_indices()
-        .find(|(_, c)| !c.is_whitespace())
-        .map(|(i, _)| from + i)
+/// Scan the `[EMBED:{json}]` marker that `at_tag` starts with. Returns the
+/// marker text, the text after it, and the spec (`None` when the JSON does not
+/// deserialize); `None` overall when it is not a structural marker.
+fn scan_one_embed(at_tag: &str) -> Option<(&str, &str, Option<EmbedSpec>)> {
+    let object = at_tag.get(EMBED_TAG.len()..)?.trim_start();
+    let (json, after_object) = object.split_at_checked(json_object_end(object, 0)?)?;
+    let after = after_object.trim_start().strip_prefix(']')?;
+    let marker = at_tag.strip_suffix(after)?;
+    let spec = serde_json::from_str::<EmbedSpec>(json).ok();
+    Some((marker, after, spec))
 }
 
 /// Given `start` indexing a `{`, return the byte index just past the matching
@@ -614,22 +599,21 @@ pub(crate) fn parse_component_markers(message: &str) -> (String, Vec<Vec<Compone
     let mut rest = message;
 
     loop {
-        let Some(tag_rel) = rest.find(COMPONENTS_TAG) else {
+        let Some((before, after_tag)) = rest.split_once(COMPONENTS_TAG) else {
             // No further marker: keep the remaining text verbatim.
             cleaned.push_str(rest);
             break;
         };
-        let body_start = tag_rel + COMPONENTS_TAG.len();
-        match find_marker_extent(&rest[body_start..]) {
-            Some((consumed, marker_rows)) => {
+        cleaned.push_str(before);
+        match find_marker_extent(after_tag) {
+            Some((after_marker, marker_rows)) => {
                 // Recognised marker: drop it, keep the text before it.
-                cleaned.push_str(&rest[..tag_rel]);
                 rows.extend(marker_rows);
-                rest = &rest[body_start + consumed..];
+                rest = after_marker;
             }
             None => {
-                cleaned.push_str(&rest[..body_start]);
-                rest = &rest[body_start..];
+                cleaned.push_str(COMPONENTS_TAG);
+                rest = after_tag;
             }
         }
     }
@@ -637,7 +621,9 @@ pub(crate) fn parse_component_markers(message: &str) -> (String, Vec<Vec<Compone
     (cleaned.trim().to_string(), rows)
 }
 
-fn strict_marker_close(after_tag: &str) -> Option<usize> {
+/// Split `after_tag` at the `]` that closes the marker at depth zero:
+/// `(body, text after the ])`.
+fn strict_marker_close(after_tag: &str) -> Option<(&str, &str)> {
     let mut depth: i64 = 0;
     let mut in_string = false;
     let mut escaped = false;
@@ -657,7 +643,9 @@ fn strict_marker_close(after_tag: &str) -> Option<usize> {
             '}' => depth -= 1,
             ']' => {
                 if depth == 0 {
-                    return Some(i);
+                    // `i` is the offset of an ASCII `]` from `char_indices`.
+                    let (body, at_close) = after_tag.split_at_checked(i)?;
+                    return Some((body, at_close.strip_prefix(']')?));
                 }
                 depth -= 1;
             }
@@ -720,25 +708,25 @@ fn repair_brackets(body: &str) -> String {
     out
 }
 
-fn find_marker_extent(after_tag: &str) -> Option<(usize, Vec<Vec<ComponentSpec>>)> {
-    if let Some(close) = strict_marker_close(after_tag) {
-        let body = &after_tag[..close];
-        if serde_json::from_str::<serde_json::Value>(body.trim()).is_ok() {
-            let rows = parse_components_body(body).unwrap_or_default();
-            return Some((close + 1, rows)); // `]` is one ASCII byte
-        }
+/// The text after the marker's closing `]`, and the marker's rows. `None` when
+/// `after_tag` does not hold a marker this parser can consume.
+fn find_marker_extent(after_tag: &str) -> Option<(&str, Vec<Vec<ComponentSpec>>)> {
+    if let Some((body, after_close)) = strict_marker_close(after_tag)
+        && serde_json::from_str::<serde_json::Value>(body.trim()).is_ok()
+    {
+        let rows = parse_components_body(body).unwrap_or_default();
+        return Some((after_close, rows));
     }
     // Case 2 — under-closed body: repair ONLY a trailing, single, parseable marker.
-    let last_close = after_tag.rfind(']')?;
-    if !after_tag[last_close + 1..].chars().all(char::is_whitespace) {
+    let (candidate, trailing) = after_tag.rsplit_once(']')?;
+    if !trailing.chars().all(char::is_whitespace) {
         return None; // prose follows the candidate close — refuse to consume it
     }
-    let candidate = &after_tag[..last_close];
     if candidate.contains(COMPONENTS_TAG) {
         return None; // a later marker sits inside — don't repair across markers
     }
     let rows = parse_components_body(&repair_brackets(candidate))?; // must parse
-    Some((last_close + 1, rows))
+    Some((trailing, rows))
 }
 
 /// Resolved outbound attachment target after sandbox validation.

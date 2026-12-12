@@ -2365,25 +2365,20 @@ impl WhatsAppWebChannel {
             }
 
             let pattern = format!("@{digits}");
-            let mut search_from = 0;
-            while let Some(rel_pos) = text[search_from..].find(&pattern) {
-                let pos = search_from + rel_pos;
-                let after_idx = pos + pattern.len();
-                let leading_ok = pos == 0
-                    || text[..pos]
+            // Match offsets are char boundaries, so `get` cannot miss; a miss
+            // would not count as a mention.
+            text.match_indices(pattern.as_str()).any(|(pos, matched)| {
+                let leading_ok = text.get(..pos).is_some_and(|before| {
+                    before
                         .chars()
                         .next_back()
-                        .is_none_or(|ch| !ch.is_ascii_alphanumeric());
-                let trailing_ok = text[after_idx..]
-                    .chars()
-                    .next()
-                    .is_none_or(|ch| !ch.is_ascii_digit());
-                if leading_ok && trailing_ok {
-                    return true;
-                }
-                search_from = after_idx;
-            }
-            false
+                        .is_none_or(|ch| !ch.is_ascii_alphanumeric())
+                });
+                let trailing_ok = text.get(pos + matched.len()..).is_some_and(|after| {
+                    after.chars().next().is_none_or(|ch| !ch.is_ascii_digit())
+                });
+                leading_ok && trailing_ok
+            })
         }
 
         has_text_mention(text, bot_phone) || bot_lid.is_some_and(|lid| has_text_mention(text, lid))
@@ -3390,7 +3385,7 @@ fn markdown_to_whatsapp(text: &str) -> String {
             // Only a run at least as long as the opener with nothing but
             // whitespace after it closes the block (CommonMark fenced code
             // blocks); a shorter run or one carrying an info string is content.
-            if run >= fence && trimmed[run..].trim().is_empty() {
+            if run >= fence && trimmed.trim_start_matches('`').trim().is_empty() {
                 open_fence = None;
             }
             result_lines.push(line.to_string());
@@ -3445,11 +3440,11 @@ fn markdown_to_whatsapp(text: &str) -> String {
 
         // An opening fence is three or more backticks whose info string holds
         // no backtick — ```mono``` on one line is a WhatsApp monospace span.
-        if run >= 3 && !trimmed[run..].contains('`') {
+        if run >= 3 && !trimmed.trim_start_matches('`').contains('`') {
             // WhatsApp shares the backtick fence but has no notion of an info
             // string, so it would render `rust` as the first code line.
-            let indent = &line[..line.len() - trimmed.len()];
-            result_lines.push(format!("{indent}{}", &trimmed[..run]));
+            let indent = line.strip_suffix(trimmed).unwrap_or_default();
+            result_lines.push(format!("{indent}{}", "`".repeat(run)));
             open_fence = Some(run);
             paragraph.clear();
             in_block = true;
@@ -3560,6 +3555,9 @@ fn markdown_inline_to_whatsapp_in(line: &str, inside_bold: bool) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
     let len = bytes.len();
+    // `i` stays on a char boundary: it only moves past ASCII markers, to an
+    // end the helpers return next to one, or by a whole character. So no
+    // `get` below misses; a miss falls through to the next rule.
     let mut i = 0;
 
     while i < len {
@@ -3572,15 +3570,19 @@ fn markdown_inline_to_whatsapp_in(line: &str, inside_bold: bool) -> String {
                 Some(close) => close + run,
                 None => i + run,
             };
-            out.push_str(&line[i..end]);
-            i = end;
-            continue;
+            if let Some(code) = line.get(i..end) {
+                out.push_str(code);
+                i = end;
+                continue;
+            }
         }
 
         // A bare URL is copied through whole so the `_`, `*` and `~` in its
         // path stay literal; WhatsApp auto-links it as written.
-        if let Some(end) = bare_url_end(line, i) {
-            out.push_str(&line[i..end]);
+        if let Some(end) = bare_url_end(line, i)
+            && let Some(url) = line.get(i..end)
+        {
+            out.push_str(url);
             i = end;
             continue;
         }
@@ -3588,12 +3590,14 @@ fn markdown_inline_to_whatsapp_in(line: &str, inside_bold: bool) -> String {
         // `**bold**` → `*bold*`, `__x__` → `_x_`, `~~strike~~` → `~strike~`.
         // A single marker is already WhatsApp syntax, so a leading `* ` list
         // bullet and a lone `*bold*` both fall through untouched.
-        if let Some(&(marker, replacement)) = WHATSAPP_INLINE_SPANS
-            .iter()
-            .find(|(marker, _)| line[i..].starts_with(marker))
-            && let Some(end) = line[i + 2..].find(marker)
+        if let Some(rest) = line.get(i..)
+            && let Some(&(marker, replacement)) = WHATSAPP_INLINE_SPANS
+                .iter()
+                .find(|(marker, _)| rest.starts_with(marker))
+            && let Some((inner, _)) = rest
+                .strip_prefix(marker)
+                .and_then(|after| after.split_once(marker))
         {
-            let inner = &line[i + 2..i + 2 + end];
             if inside_bold && replacement == '*' {
                 out.push_str(inner);
             } else {
@@ -3601,7 +3605,7 @@ fn markdown_inline_to_whatsapp_in(line: &str, inside_bold: bool) -> String {
                 out.push_str(inner);
                 out.push(replacement);
             }
-            i += 4 + end;
+            i += 2 * marker.len() + inner.len();
             continue;
         }
 
@@ -3610,14 +3614,13 @@ fn markdown_inline_to_whatsapp_in(line: &str, inside_bold: bool) -> String {
         // form, balanced or escaped parentheses, optional title), so its
         // bytes reach the recipient unchanged; anything else stays literal.
         if bytes[i] == b'['
-            && let Some(bracket_end) = line[i + 1..].find(']')
+            && let Some((text, _)) = line.get(i + 1..).and_then(|rest| rest.split_once(']'))
         {
-            let after_bracket = i + 1 + bracket_end + 1;
+            let after_bracket = i + 1 + text.len() + 1;
             if after_bracket < len
                 && bytes[after_bracket] == b'('
                 && let Some((url, end)) = parse_link_destination(line, after_bracket)
             {
-                let text = &line[i + 1..i + 1 + bracket_end];
                 out.push_str(text);
                 out.push_str(": ");
                 out.push_str(&url);
@@ -3626,7 +3629,10 @@ fn markdown_inline_to_whatsapp_in(line: &str, inside_bold: bool) -> String {
             }
         }
 
-        let ch = line[i..].chars().next().unwrap_or_default();
+        let ch = line
+            .get(i..)
+            .and_then(|rest| rest.chars().next())
+            .unwrap_or_default();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -3667,23 +3673,25 @@ fn find_backtick_run(text: &str, from: usize, len: usize) -> Option<usize> {
 /// (GFM autolink extension), so `(see https://x/y).` links `https://x/y`.
 #[cfg(feature = "whatsapp-web")]
 fn bare_url_end(text: &str, at: usize) -> Option<usize> {
-    let rest = &text[at..];
+    let rest = text.get(at..)?;
     if !(rest.starts_with("http://") || rest.starts_with("https://")) {
         return None;
     }
-    let mut end = at
-        + rest
-            .find(|c: char| c.is_whitespace() || c == '<')
-            .unwrap_or(rest.len());
-    while let Some(last) = text[at..end].chars().next_back() {
-        let url = &text[at..end];
+    let mut url = rest
+        .split_once(|c: char| c.is_whitespace() || c == '<')
+        .map_or(rest, |(url, _)| url);
+    loop {
+        let mut chars = url.chars();
+        let Some(last) = chars.next_back() else {
+            break;
+        };
         let unbalanced_paren = last == ')' && url.matches(')').count() > url.matches('(').count();
         if !unbalanced_paren && !"?!.,:*_~'\"".contains(last) {
             break;
         }
-        end -= last.len_utf8();
+        url = chars.as_str();
     }
-    Some(end)
+    Some(at + url.len())
 }
 
 /// Reads the `(destination "title")` tail of an inline link whose `(` sits at
@@ -3723,7 +3731,7 @@ fn parse_link_destination(text: &str, open: usize) -> Option<(String, usize)> {
                     i += 2;
                 }
                 _ => {
-                    let ch = text[i..].chars().next()?;
+                    let ch = text.get(i..)?.chars().next()?;
                     url.push(ch);
                     i += ch.len_utf8();
                 }
@@ -3751,7 +3759,7 @@ fn parse_link_destination(text: &str, open: usize) -> Option<(String, usize)> {
                 }
                 b if b.is_ascii_control() => return None,
                 _ => {
-                    let ch = text[i..].chars().next()?;
+                    let ch = text.get(i..)?.chars().next()?;
                     url.push(ch);
                     i += ch.len_utf8();
                 }
