@@ -56,6 +56,8 @@ Each agent has its own `Arc<dyn Memory>` instance. The factory (`zeroclaw_memory
 - **Qdrant**: shared collection, payload-keyed. The `agent_id` payload field is the per-agent attribution; `recall_for_agents` over-fetches and post-filters by payload.
 - **None**: no-op stub. The wrapper still exists so the runtime path is uniform.
 
+An agent can recall a sibling’s shared notes. When automatic consolidation merges a duplicate update or fact, it chooses a merge target only from the writing agent’s own notes.
+
 Cross-backend cross-agent memory is not supported: the schema validator at config load rejects `read_memory_from` entries that point at a sibling on a different backend. Category grants are exact-match and non-transitive; an unknown category matches no rows.
 
 ## Rename and delete lifecycle
