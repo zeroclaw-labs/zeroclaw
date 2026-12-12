@@ -39,6 +39,8 @@ pub struct OpenAiEmbedding {
     model: String,
     dims: usize,
     request_timeout_secs: u64,
+    #[cfg(feature = "local-direct-embedding")]
+    direct_client: Option<reqwest::Client>,
 }
 
 /// Upper bound on one embedding request. Recall waits for the query
@@ -55,6 +57,8 @@ impl OpenAiEmbedding {
             model: model.to_string(),
             dims,
             request_timeout_secs: EMBEDDING_REQUEST_TIMEOUT_SECS,
+            #[cfg(feature = "local-direct-embedding")]
+            direct_client: None,
         }
     }
 
@@ -64,7 +68,30 @@ impl OpenAiEmbedding {
         self
     }
 
+    /// Sends embedding requests without a proxy and does not follow redirects.
+    #[cfg(feature = "local-direct-embedding")]
+    pub fn direct_local(base_url: &str, model: &str, dims: usize) -> anyhow::Result<Self> {
+        let mut provider = Self::new(base_url, "", model, dims);
+        provider.direct_client = Some(
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(
+                    EMBEDDING_REQUEST_TIMEOUT_SECS,
+                ))
+                .connect_timeout(std::time::Duration::from_secs(
+                    EMBEDDING_CONNECT_TIMEOUT_SECS,
+                ))
+                .build()?,
+        );
+        Ok(provider)
+    }
+
     fn http_client(&self) -> reqwest::Client {
+        #[cfg(feature = "local-direct-embedding")]
+        if let Some(client) = &self.direct_client {
+            return client.clone();
+        }
         zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
             "memory.embeddings",
             self.request_timeout_secs,

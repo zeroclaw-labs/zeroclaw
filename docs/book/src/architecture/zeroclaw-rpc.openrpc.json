@@ -2092,6 +2092,11 @@
             "type": "string"
           },
           {
+            "const": "turso",
+            "description": "Stores agent memories in an embedded Turso database.\nRequires the `memory-turso` Cargo feature.",
+            "type": "string"
+          },
+          {
             "const": "postgres",
             "description": "PostgreSQL with optional pgvector\n(`crates/zeroclaw-memory/src/postgres.rs`, feature `memory-postgres`).",
             "type": "string"
