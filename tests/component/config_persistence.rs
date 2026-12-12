@@ -99,32 +99,19 @@ fn config_toml_roundtrip_preserves_provider() {
     let parsed = zeroclaw::config::migration::migrate_to_current(&toml_str)
         .expect("TOML should round-trip through migration");
 
-    assert!(
-        parsed
-            .providers
-            .models
-            .find("deepseek", "default")
-            .is_some(),
-        "deepseek.default entry should survive round-trip"
-    );
+    let registry = parsed
+        .provider_registry()
+        .expect("canonical provider registry");
+    let resolved = registry
+        .resolve_chat(&"deepseek.default".into())
+        .expect("deepseek.default entry should survive round-trip");
     assert_eq!(
-        parsed
-            .providers
-            .models
-            .find("deepseek", "default")
-            .and_then(|e| e.model.as_deref()),
+        resolved.selection.model.upstream_model(),
         Some("deepseek-chat")
     );
-    assert!(
-        (parsed
-            .providers
-            .models
-            .find("deepseek", "default")
-            .and_then(|e| e.temperature)
-            .unwrap_or(0.7)
-            - 0.5)
-            .abs()
-            < f64::EPSILON
+    assert_eq!(
+        serde_json::to_value(&resolved.options).unwrap()["temperature"],
+        serde_json::json!(0.5)
     );
 }
 
@@ -151,16 +138,17 @@ fn config_toml_roundtrip_preserves_agent_config() {
 #[test]
 fn config_toml_roundtrip_preserves_memory_config() {
     let mut config = Config::default();
-    config.memory.embedding_provider = "openai".into();
-    config.memory.embedding_model = "text-embedding-3-small".into();
+    config.memory.embedding_model_ref = Some("embedding.openai".into());
     config.memory.vector_weight = 0.8;
     config.memory.keyword_weight = 0.2;
 
     let toml_str = toml::to_string(&config).expect("config should serialize to TOML");
     let parsed: Config = toml::from_str(&toml_str).expect("TOML should deserialize back");
 
-    assert_eq!(parsed.memory.embedding_provider, "openai");
-    assert_eq!(parsed.memory.embedding_model, "text-embedding-3-small");
+    assert_eq!(
+        parsed.memory.embedding_model_ref.as_deref(),
+        Some("embedding.openai")
+    );
     assert!((parsed.memory.vector_weight - 0.8).abs() < f64::EPSILON);
     assert!((parsed.memory.keyword_weight - 0.2).abs() < f64::EPSILON);
 }
@@ -198,18 +186,13 @@ fn config_file_write_read_roundtrip() {
     let parsed = zeroclaw::config::migration::migrate_to_current(&read_back)
         .expect("TOML should round-trip through migration");
 
-    assert!(
-        parsed.providers.models.find("mistral", "default").is_some(),
-        "mistral.default entry should survive round-trip"
-    );
-    assert_eq!(
-        parsed
-            .providers
-            .models
-            .find("mistral", "default")
-            .and_then(|e| e.model.as_deref()),
-        Some("mistral-large")
-    );
+    let model_ref = zeroclaw_config::provider_registry::ModelRef::from("mistral.default");
+    let model = parsed
+        .providers
+        .models
+        .canonical_model(&model_ref)
+        .expect("mistral.default entry should survive round-trip");
+    assert_eq!(model.upstream_model(), Some("mistral-large"));
     assert_eq!(
         parsed
             .agents
@@ -281,4 +264,80 @@ fn nested_workspace_dir_creation() {
 
     fs::create_dir_all(&nested_dir).expect("nested dir creation should succeed");
     assert!(nested_dir.exists(), "nested workspace dir should exist");
+}
+
+/// V4 used the workspace default as a storage hint. Only a width the
+/// operator supplied should constrain the dimensionality on the wire.
+#[tokio::test]
+async fn v4_embedding_width_survives_load_migration_and_downgrade() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    use zeroclaw_config::migration::{
+        migrate_file_in_place, migrate_to_current, migrate_to_current_salvaged,
+    };
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": vec![0.25; 768]}]
+        })))
+        .expect(4)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    for (routed, explicit) in [(false, false), (false, true), (true, false), (true, true)] {
+        let provider = format!("custom:{}", server.uri());
+        let settings = if routed {
+            format!(
+                r#"
+embedding_model = "hint:semantic"
+[[embedding_routes]]
+hint = "semantic"
+model_provider = "{provider}"
+model = "small"
+"#
+            )
+        } else {
+            format!(
+                r#"
+embedding_provider = "{provider}"
+embedding_model = "small"
+"#
+            )
+        };
+        let width = match (routed, explicit) {
+            (_, false) => "",
+            (false, true) => "embedding_dimensions = 1536",
+            (true, true) => "dimensions = 1536",
+        };
+        let original = format!("schema_version = 4\n[memory]\n{settings}{width}\n");
+        fs::write(&path, &original).unwrap();
+        let direct = migrate_to_current(&original).unwrap();
+        let startup = migrate_to_current_salvaged(&original);
+        assert!(startup.dropped.is_empty());
+        let report = migrate_file_in_place(&path).unwrap().unwrap();
+        assert_eq!(report.from_version, 4);
+        assert_eq!(report.to_version, 5);
+        assert!(migrate_file_in_place(&path).unwrap().is_none());
+        let saved = migrate_to_current(&fs::read_to_string(&path).unwrap()).unwrap();
+        for config in [&direct, &startup.config, &saved] {
+            let (registry, reference) = config.embedding_registry().unwrap();
+            let selected = registry.resolve_embedding(&reference.unwrap()).unwrap();
+            assert_eq!(selected.dimensions, explicit.then_some(1536));
+        }
+        let embedder = zeroclaw_memory::build_embedder_from_config(&saved).unwrap();
+        let result = embedder.embed_one("query").await;
+        if explicit {
+            assert!(result.unwrap_err().to_string().contains("dimensions"));
+        } else {
+            assert_eq!(result.unwrap().len(), 768);
+        }
+
+        fs::copy(report.version_backup_path.unwrap(), &path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
 }

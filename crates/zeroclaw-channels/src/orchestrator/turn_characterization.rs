@@ -159,6 +159,8 @@ impl Harness {
                 ..Default::default()
             },
         );
+        let config = zeroclaw_config::migration::try_admit_test_input(&config)
+            .expect("admit the channel test provider");
         std::fs::create_dir_all(config.agent_workspace_dir(AGENT)).expect("agent workspace");
         Self {
             _root: root,
@@ -339,7 +341,11 @@ async fn channel_memory_recall_limit_follows_a_reload() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(
-            super::provider_cache_key(&snapshot.defaults.default_model_provider, None, generation),
+            super::provider_cache_key(
+                &snapshot.defaults.default_model_provider,
+                &snapshot.defaults.model,
+                generation,
+            ),
             Arc::new(ScriptedProvider {
                 script: h.script,
                 sent: Arc::clone(&h.sent),

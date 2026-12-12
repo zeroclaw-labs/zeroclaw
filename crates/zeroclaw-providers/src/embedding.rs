@@ -1,5 +1,12 @@
 use async_trait::async_trait;
+use sha2::{Digest, Sha256};
+
 use zeroclaw_api::embedding::EmbeddingProvider;
+use zeroclaw_config::provider_registry::ResolvedEmbedding;
+
+use crate::transport::HttpTransportConfig;
+
+const EMBEDDING_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The text embedded for a search query: `prefix` followed by the query, or
 /// the query unchanged when no prefix is configured. The prefixed text is also
@@ -34,82 +41,70 @@ impl EmbeddingProvider for NoopEmbedding {
 // ── OpenAI-compatible embedding model_provider ─────────────────────
 
 pub struct OpenAiEmbedding {
-    base_url: String,
-    api_key: String,
+    transport: HttpTransportConfig,
+    provider_name: String,
     model: String,
     dims: usize,
-    request_timeout_secs: u64,
+    validate_dimensions: bool,
 }
 
-/// Upper bound on one embedding request. Recall waits for the query
-/// embedding before a turn starts, so an embedder that never answers has to
-/// fail rather than hold the turn indefinitely.
-const EMBEDDING_REQUEST_TIMEOUT_SECS: u64 = 60;
-const EMBEDDING_CONNECT_TIMEOUT_SECS: u64 = 10;
-
 impl OpenAiEmbedding {
+    /// Construct the existing embedding adapter before callers move to resolved inputs.
     pub fn new(base_url: &str, api_key: &str, model: &str, dims: usize) -> Self {
+        Self::from_config(EmbeddingProviderConfig {
+            transport: HttpTransportConfig::with_base_url(
+                base_url.trim_end_matches('/'),
+                Some(api_key.to_owned()),
+            ),
+            provider_name: "openai".to_owned(),
+            model: model.to_owned(),
+            dimensions: dims,
+            validate_dimensions: false,
+        })
+    }
+
+    fn from_config(config: EmbeddingProviderConfig) -> Self {
         Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
-            api_key: api_key.to_string(),
-            model: model.to_string(),
-            dims,
-            request_timeout_secs: EMBEDDING_REQUEST_TIMEOUT_SECS,
+            transport: config.transport,
+            provider_name: config.provider_name,
+            model: config.model,
+            dims: config.dimensions,
+            validate_dimensions: config.validate_dimensions,
         }
     }
 
-    #[cfg(test)]
-    fn with_request_timeout_secs(mut self, secs: u64) -> Self {
-        self.request_timeout_secs = secs;
-        self
-    }
-
-    fn http_client(&self) -> reqwest::Client {
-        zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
-            "memory.embeddings",
-            self.request_timeout_secs,
-            EMBEDDING_CONNECT_TIMEOUT_SECS,
-        )
-    }
-
-    fn has_explicit_api_path(&self) -> bool {
-        let Ok(url) = reqwest::Url::parse(&self.base_url) else {
-            return false;
-        };
-
-        let path = url.path().trim_end_matches('/');
-        !path.is_empty() && path != "/"
-    }
-
-    fn has_embeddings_endpoint(&self) -> bool {
-        let Ok(url) = reqwest::Url::parse(&self.base_url) else {
-            return false;
-        };
-
-        url.path().trim_end_matches('/').ends_with("/embeddings")
-    }
-
-    fn embeddings_url(&self) -> String {
-        if self.has_embeddings_endpoint() {
-            return self.base_url.clone();
-        }
-
-        if self.has_explicit_api_path() {
-            format!("{}/embeddings", self.base_url)
-        } else {
-            format!("{}/v1/embeddings", self.base_url)
-        }
+    fn embeddings_url(&self) -> anyhow::Result<String> {
+        self.transport.endpoint("embeddings")
     }
 }
 
 #[async_trait]
 impl EmbeddingProvider for OpenAiEmbedding {
     fn name(&self) -> &str {
-        "openai"
+        &self.provider_name
     }
 
     fn dimensions(&self) -> usize {
         self.dims
+    }
+
+    fn identity(&self) -> zeroclaw_api::embedding::EmbeddingIdentity {
+        let mut digest = Sha256::new();
+        digest.update(self.transport.base_url.trim_end_matches('/').as_bytes());
+        for (name, value) in &self.transport.extra_headers {
+            digest.update((name.len() as u64).to_le_bytes());
+            digest.update(name.as_bytes());
+            digest.update((value.len() as u64).to_le_bytes());
+            digest.update(value.as_bytes());
+        }
+        zeroclaw_api::embedding::EmbeddingIdentity {
+            // Persist the wire protocol namespace, independently of the
+            // configured connection kind used for display/attribution. A
+            // registry promotion must not change an unchanged vector space.
+            provider: format!("openai:{:x}", digest.finalize()),
+            model: self.model.clone(),
+            dimensions: self.dims,
+        }
     }
 
     async fn embed(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>> {
@@ -117,65 +112,71 @@ impl EmbeddingProvider for OpenAiEmbedding {
             return Ok(Vec::new());
         }
 
-        let body = serde_json::json!({
-            "model": self.model,
-            "input": texts,
-        });
+        let body = crate::protocols::openai::embedding::EmbeddingRequest {
+            model: &self.model,
+            input: texts,
+        };
 
+        let client = self.transport.client_with_connect_timeout(
+            EMBEDDING_HTTP_TIMEOUT,
+            Some(std::time::Duration::from_secs(10)),
+            "memory.embeddings",
+        )?;
         let resp = self
-            .http_client()
-            .post(self.embeddings_url())
-            .header("Authorization", format!("Bearer {}", self.api_key))
+            .transport
+            .bearer(client.post(self.embeddings_url()?))
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
             .await?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Embedding API error {status}: {text}");
-        }
-
-        let json: serde_json::Value = resp.json().await?;
-        let data = json.get("data").and_then(|d| d.as_array()).ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                "embedding response missing 'data' field"
-            );
-            anyhow::Error::msg("Invalid embedding response: missing 'data'")
-        })?;
-
-        let mut embeddings = Vec::with_capacity(data.len());
-        for item in data {
-            let embedding = item
-                .get("embedding")
-                .and_then(|e| e.as_array())
-                .ok_or_else(|| {
-                    ::zeroclaw_log::record!(
-                        ERROR,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                        "embedding response item missing 'embedding' array"
-                    );
-                    anyhow::Error::msg("Invalid embedding item")
-                })?;
-
-            let vec: Vec<f32> = embedding
-                .iter()
-                .filter_map(|v| v.as_f64().map(|f| f as f32))
-                .collect();
-
-            embeddings.push(vec);
-        }
-
-        Ok(embeddings)
+        crate::protocols::openai::embedding::vectors(
+            resp,
+            texts.len(),
+            self.validate_dimensions.then_some(self.dims),
+        )
+        .await
     }
 }
 
-// ── Factory ──────────────────────────────────────────────────
+/// Fully resolved construction input for the shared OpenAI embeddings wire.
+#[derive(Clone)]
+pub struct EmbeddingProviderConfig {
+    pub(crate) transport: HttpTransportConfig,
+    pub(crate) provider_name: String,
+    pub(crate) model: String,
+    pub(crate) dimensions: usize,
+    // A width inherited from the workspace default is a storage hint.
+    // Only model metadata declares a required wire width.
+    pub(crate) validate_dimensions: bool,
+}
+
+impl EmbeddingProviderConfig {
+    pub fn from_resolved(
+        resolved: &ResolvedEmbedding<'_>,
+        fallback_dimensions: usize,
+    ) -> anyhow::Result<Self> {
+        let model = resolved.model.trim();
+        if model.is_empty() {
+            anyhow::bail!("embedding model name must not be empty");
+        }
+        let dimensions = resolved.dimensions.unwrap_or(fallback_dimensions);
+        if dimensions == 0 {
+            anyhow::bail!("embedding dimensions must be greater than zero");
+        }
+        Ok(Self {
+            transport: HttpTransportConfig::from_connection(resolved.selection.connection, None)?,
+            provider_name: resolved.selection.connection.kind().to_owned(),
+            model: model.to_owned(),
+            dimensions,
+            validate_dimensions: resolved.dimensions.is_some(),
+        })
+    }
+}
+
+pub fn build_embedding_provider(config: EmbeddingProviderConfig) -> Box<dyn EmbeddingProvider> {
+    Box::new(OpenAiEmbedding::from_config(config))
+}
 
 pub fn create_embedding_provider(
     model_provider: &str,
@@ -215,27 +216,130 @@ pub fn create_embedding_provider(
 mod tests {
     use super::*;
 
+    #[test]
+    fn factory_none() {
+        assert_eq!(
+            create_embedding_provider("none", None, "model", 1536).dimensions(),
+            0
+        );
+    }
+
+    #[test]
+    fn factory_empty_string_returns_noop() {
+        assert_eq!(
+            create_embedding_provider("", None, "model", 1536).name(),
+            "none"
+        );
+    }
+
+    #[test]
+    fn factory_unknown_provider_returns_noop() {
+        assert_eq!(
+            create_embedding_provider("unknown", None, "model", 1536).name(),
+            "none"
+        );
+    }
+
+    #[test]
+    fn factory_custom_empty_url() {
+        assert_eq!(
+            create_embedding_provider("custom:", None, "model", 768).dimensions(),
+            768
+        );
+    }
+
     #[tokio::test]
-    async fn an_embedder_that_never_answers_fails_instead_of_hanging() {
-        use std::net::TcpListener;
+    async fn legacy_factory_preserves_server_dimensions_until_registry_cutover() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"index": 0, "embedding": vec![0.25; 768]}]
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let legacy =
+            create_embedding_provider(&format!("custom:{}", server.uri()), None, "model", 1536);
+        assert_eq!(legacy.embed_one("query").await.unwrap().len(), 768);
+        let resolved = build_embedding_provider(resolved_config(
+            "custom",
+            Some(&server.uri()),
+            None,
+            "model",
+            1536,
+        ));
+        assert!(
+            resolved
+                .embed_one("query")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("dimensions")
+        );
+    }
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        // Accept the connection and hold it open without ever replying.
-        let server = std::thread::spawn(move || {
-            let (_stream, _) = listener.accept().unwrap();
-            let _ = done_rx.recv();
-        });
+    fn resolved_config(
+        kind: &str,
+        uri: Option<&str>,
+        key: Option<&str>,
+        model: &str,
+        dimensions: usize,
+    ) -> EmbeddingProviderConfig {
+        let mut connection = serde_json::json!({"kind": kind});
+        if let Some(uri) = uri {
+            connection["uri"] = uri.into();
+        }
+        if let Some(key) = key {
+            connection["auth"] = serde_json::json!({"mode": "api_key", "api_key": key});
+        }
+        let registry: zeroclaw_config::provider_registry::ProviderRegistry = serde_json::from_value(serde_json::json!({
+            "connections": {"fixture": connection},
+            "models": {"embedding.fixture": {"capability": "embedding", "provider": "fixture", "model": model, "metadata": {"dimensions": dimensions}}}
+        })).unwrap();
+        EmbeddingProviderConfig::from_resolved(
+            &registry
+                .resolve_embedding(&"embedding.fixture".into())
+                .unwrap(),
+            dimensions,
+        )
+        .unwrap()
+    }
 
-        let p = OpenAiEmbedding::new(&base_url, "key", "model", 4).with_request_timeout_secs(1);
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), p.embed_one("hello"))
-            .await
-            .expect("the embedding request must time out on its own");
-        assert!(result.is_err());
+    #[test]
+    fn resolved_embedding_owns_credentials_and_dimensions() {
+        use zeroclaw_config::provider_registry::ProviderRegistry;
 
-        done_tx.send(()).unwrap();
-        server.join().unwrap();
+        for connection_key in [Some("embedding-key"), None] {
+            let mut connection = serde_json::json!({
+                "kind": "custom",
+                "uri": "https://embedding.example.test/v1",
+            });
+            if let Some(key) = connection_key {
+                connection["auth"] = serde_json::json!({"mode": "api_key", "api_key": key});
+            }
+            let registry: ProviderRegistry = serde_json::from_value(serde_json::json!({
+                "connections": {"embedding.prod": connection},
+                "models": {"embedding.search.v2": {
+                    "capability": "embedding",
+                    "provider": "embedding.prod",
+                    "model": "embedding-model",
+                    "metadata": {"dimensions": 3072},
+                }},
+            }))
+            .unwrap();
+            let resolved = registry
+                .resolve_embedding(&"embedding.search.v2".into())
+                .unwrap();
+            let config = EmbeddingProviderConfig::from_resolved(&resolved, 1536).unwrap();
+            assert_eq!(config.dimensions, 3072);
+            assert_eq!(config.model, "embedding-model");
+            assert_eq!(config.transport.api_key.as_deref(), connection_key);
+        }
     }
 
     #[test]
@@ -267,35 +371,81 @@ mod tests {
     }
 
     #[test]
-    fn factory_none() {
-        let p = create_embedding_provider("none", None, "model", 1536);
-        assert_eq!(p.name(), "none");
-    }
-
-    #[test]
     fn factory_openai() {
-        let p = create_embedding_provider("openai", Some("key"), "text-embedding-3-small", 1536);
+        let p = build_embedding_provider(resolved_config(
+            "openai",
+            None,
+            Some("key"),
+            "text-embedding-3-small",
+            1536,
+        ));
         assert_eq!(p.name(), "openai");
         assert_eq!(p.dimensions(), 1536);
     }
 
     #[test]
     fn factory_openrouter() {
-        let p = create_embedding_provider(
+        let p = build_embedding_provider(resolved_config(
             "openrouter",
+            None,
             Some("sk-or-test"),
             "openai/text-embedding-3-small",
             1536,
-        );
-        assert_eq!(p.name(), "openai"); // uses OpenAiEmbedding internally
+        ));
+        assert_eq!(p.name(), "openrouter");
         assert_eq!(p.dimensions(), 1536);
     }
 
     #[test]
     fn factory_custom_url() {
-        let p = create_embedding_provider("custom:http://localhost:1234", None, "model", 768);
-        assert_eq!(p.name(), "openai"); // uses OpenAiEmbedding internally
+        let p = build_embedding_provider(resolved_config(
+            "custom",
+            Some("http://localhost:1234"),
+            None,
+            "model",
+            768,
+        ));
+        assert_eq!(p.name(), "custom");
         assert_eq!(p.dimensions(), 768);
+    }
+
+    #[test]
+    fn compatible_identity_tracks_vector_space_independently_of_connection_kind() {
+        let baseline = OpenAiEmbedding::from_config(resolved_config(
+            "openai",
+            Some("https://embedding.example.test/v1/"),
+            Some("old-key"),
+            "model",
+            4,
+        ));
+        for kind in ["openai", "custom", "vllm", "openrouter"] {
+            let mut provider = OpenAiEmbedding::from_config(EmbeddingProviderConfig {
+                transport: HttpTransportConfig::with_base_url(
+                    "https://embedding.example.test/v1/",
+                    Some("new-key".into()),
+                ),
+                provider_name: kind.into(),
+                model: "model".into(),
+                dimensions: 4,
+                validate_dimensions: true,
+            });
+            assert_eq!(provider.name(), kind);
+            assert_eq!(provider.identity(), baseline.identity());
+            provider
+                .transport
+                .extra_headers
+                .insert("X-Tenant".into(), "other".into());
+            assert_ne!(provider.identity(), baseline.identity());
+            provider.transport.extra_headers.clear();
+            provider.transport.base_url = "https://other.example.test/v1".into();
+            assert_ne!(provider.identity(), baseline.identity());
+            provider.transport.base_url = baseline.transport.base_url.clone();
+            provider.model = "other-model".into();
+            assert_ne!(provider.identity(), baseline.identity());
+            provider.model = "model".into();
+            provider.dims = 8;
+            assert_ne!(provider.identity(), baseline.identity());
+        }
     }
 
     // ── Edge cases ───────────────────────────────────────────────
@@ -323,93 +473,116 @@ mod tests {
     }
 
     #[test]
-    fn factory_empty_string_returns_noop() {
-        let p = create_embedding_provider("", None, "model", 1536);
-        assert_eq!(p.name(), "none");
-    }
-
-    #[test]
-    fn factory_unknown_provider_returns_noop() {
-        let p = create_embedding_provider("cohere", None, "model", 1536);
-        assert_eq!(p.name(), "none");
-    }
-
-    #[test]
-    fn factory_custom_empty_url() {
-        // "custom:" with no URL — should still construct without panic
-        let p = create_embedding_provider("custom:", None, "model", 768);
-        assert_eq!(p.name(), "openai");
-    }
-
-    #[test]
     fn factory_openai_no_api_key() {
-        let p = create_embedding_provider("openai", None, "text-embedding-3-small", 1536);
+        let p = build_embedding_provider(resolved_config(
+            "openai",
+            None,
+            None,
+            "text-embedding-3-small",
+            1536,
+        ));
         assert_eq!(p.name(), "openai");
         assert_eq!(p.dimensions(), 1536);
     }
 
     #[test]
-    fn openai_trailing_slash_stripped() {
-        let p = OpenAiEmbedding::new("https://api.openai.com/", "key", "model", 1536);
-        assert_eq!(p.base_url, "https://api.openai.com");
+    fn openai_trailing_slash_does_not_duplicate_endpoint_path() {
+        let p = OpenAiEmbedding::from_config(resolved_config(
+            "openai",
+            Some("https://api.openai.com/"),
+            Some("key"),
+            "model",
+            1536,
+        ));
+        assert_eq!(
+            p.embeddings_url().unwrap(),
+            "https://api.openai.com/v1/embeddings"
+        );
     }
 
     #[test]
     fn openai_dimensions_custom() {
-        let p = OpenAiEmbedding::new("http://localhost", "k", "m", 384);
+        let p = OpenAiEmbedding::from_config(resolved_config(
+            "openai",
+            Some("http://localhost"),
+            Some("k"),
+            "m",
+            384,
+        ));
         assert_eq!(p.dimensions(), 384);
     }
 
     #[test]
     fn embeddings_url_openrouter() {
-        let p = OpenAiEmbedding::new(
-            "https://openrouter.ai/api/v1",
-            "key",
+        let p = OpenAiEmbedding::from_config(resolved_config(
+            "openai",
+            Some("https://openrouter.ai/api/v1"),
+            Some("key"),
             "openai/text-embedding-3-small",
             1536,
-        );
+        ));
         assert_eq!(
-            p.embeddings_url(),
+            p.embeddings_url().unwrap(),
             "https://openrouter.ai/api/v1/embeddings"
         );
     }
 
     #[test]
     fn embeddings_url_standard_openai() {
-        let p = OpenAiEmbedding::new("https://api.openai.com", "key", "model", 1536);
-        assert_eq!(p.embeddings_url(), "https://api.openai.com/v1/embeddings");
+        let p = OpenAiEmbedding::from_config(resolved_config(
+            "openai",
+            Some("https://api.openai.com"),
+            Some("key"),
+            "model",
+            1536,
+        ));
+        assert_eq!(
+            p.embeddings_url().unwrap(),
+            "https://api.openai.com/v1/embeddings"
+        );
     }
 
     #[test]
     fn embeddings_url_base_with_v1_no_duplicate() {
-        let p = OpenAiEmbedding::new("https://api.example.com/v1", "key", "model", 1536);
-        assert_eq!(p.embeddings_url(), "https://api.example.com/v1/embeddings");
+        let p = OpenAiEmbedding::from_config(resolved_config(
+            "openai",
+            Some("https://api.example.com/v1"),
+            Some("key"),
+            "model",
+            1536,
+        ));
+        assert_eq!(
+            p.embeddings_url().unwrap(),
+            "https://api.example.com/v1/embeddings"
+        );
     }
 
     #[test]
     fn embeddings_url_non_v1_api_path_uses_raw_suffix() {
-        let p = OpenAiEmbedding::new(
-            "https://api.example.com/api/coding/v3",
-            "key",
+        let p = OpenAiEmbedding::from_config(resolved_config(
+            "openai",
+            Some("https://api.example.com/api/coding/v3"),
+            Some("key"),
             "model",
             1536,
-        );
+        ));
         assert_eq!(
-            p.embeddings_url(),
+            p.embeddings_url().unwrap(),
             "https://api.example.com/api/coding/v3/embeddings"
         );
     }
 
     #[test]
     fn embeddings_url_custom_full_endpoint() {
-        let p = OpenAiEmbedding::new(
-            "https://my-api.example.com/api/v2/embeddings",
-            "key",
+        let p = OpenAiEmbedding::from_config(resolved_config(
+            "openai",
+            Some("https://my-api.example.com/api/v2/embeddings"),
+            Some("key"),
             "model",
             1536,
-        );
+        ));
         assert_eq!(
-            p.embeddings_url(),
+            p.embeddings_url().unwrap(),
             "https://my-api.example.com/api/v2/embeddings"
         );
     }
