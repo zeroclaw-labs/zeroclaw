@@ -386,9 +386,30 @@ install_prebuilt() {
     return 1
   fi
 
-  expected=$(grep "$asset_name" "$tmp_dir/SHA256SUMS" | awk '{print $1}')
+  expected=$(awk -v asset="$asset_name" '
+    {
+      sub(/\r$/, "")
+      if (NF == 2) {
+        digest = tolower($1)
+        name = $2
+        sub(/^\*/, "", name)
+        sub(/^\.\//, "", name)
+        # Length check, not an interval expression: the mawk that Ubuntu 22.04
+        # and Debian 12 ship as awk reads {64} as literal text.
+        if (name == asset && length(digest) == 64 && digest !~ /[^0-9a-f]/) {
+          count++
+          found = digest
+        }
+      }
+    }
+    END {
+      if (count == 1) {
+        print found
+      }
+    }
+  ' "$tmp_dir/SHA256SUMS")
   if [ -z "$expected" ]; then
-    warn "No pre-built binary published for $triple — falling back to source build"
+    warn "No valid pre-built checksum entry published for $triple — falling back to source build"
     rm -rf "$tmp_dir"
     trap - EXIT
     return 1
