@@ -519,7 +519,13 @@ pub(crate) struct RetainedConfigWrite {
 ///
 /// The retained job owns the admitted commit through save, publication,
 /// channel retirement and annotation writes even if the request is dropped.
-#[allow(clippy::result_large_err)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::result_large_err,
+        reason = "the error carries an axum Response so callers can forward its status and body"
+    )
+)]
 pub(crate) async fn persist_and_swap(
     state: &AppState,
     authorization: ConfigWriteAuthorization,
@@ -537,7 +543,13 @@ pub(crate) async fn persist_and_swap(
     .await
 }
 
-#[allow(clippy::result_large_err)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::result_large_err,
+        reason = "the error carries an axum Response so callers can forward its status and body"
+    )
+)]
 async fn persist_and_swap_retaining(
     state: &AppState,
     authorization: ConfigWriteAuthorization,
@@ -677,7 +689,13 @@ mod test_pre_save_pause_gate {
 ///
 /// On a pre-commit save error the disk state is rolled back and the live
 /// snapshot is left untouched. The caller must hold the config write lock.
-#[allow(clippy::result_large_err)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::result_large_err,
+        reason = "the error carries an axum Response so callers can forward its status and body"
+    )
+)]
 async fn persist_and_swap_prepared(
     commit: &ConfigWriteGuard,
     pending_reload: Arc<std::sync::atomic::AtomicBool>,
@@ -1080,7 +1098,6 @@ struct PluginTlsCredential {
 
 type PluginTlsSlots = std::collections::HashMap<(String, String), serde_json::Value>;
 
-#[cfg_attr(not(feature = "plugins-wasm"), allow(clippy::unused_async))]
 async fn admitted_plugin_tls_slots(
     config: &zeroclaw_config::schema::Config,
     only_instance: Option<&str>,
@@ -2233,7 +2250,7 @@ pub async fn handle_map_key(
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
                     &format!(
                         "skill-bundle '{key}' directory creation failed at {}: {e}",
-                        dir.display().to_string()
+                        dir.display()
                     )
                 );
             }
@@ -3446,10 +3463,7 @@ pub async fn handle_migrate(
                 None => {
                     return error_response(ConfigApiError::new(
                         ConfigApiCode::InternalError,
-                        format!(
-                            "config path has no parent: {}",
-                            config_path.display().to_string()
-                        ),
+                        format!("config path has no parent: {}", config_path.display()),
                     ));
                 }
             };
@@ -3458,10 +3472,7 @@ pub async fn handle_migrate(
                 None => {
                     return error_response(ConfigApiError::new(
                         ConfigApiCode::InternalError,
-                        format!(
-                            "config path has no file name: {}",
-                            config_path.display().to_string()
-                        ),
+                        format!("config path has no file name: {}", config_path.display()),
                     ));
                 }
             };

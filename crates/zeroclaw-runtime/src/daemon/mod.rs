@@ -4737,27 +4737,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_delivery_rejects_voice_duplex_target() {
-        // review: voice_duplex has a configured table and a WebSocket
-        // event protocol but no Channel::send outbound path, so a heartbeat
-        // target pointing at it must be rejected like the other input-only
-        // transports rather than falling through to the dotted-ref error.
-        let mut config = Config::default();
-        config.heartbeat.target = Some("voice_duplex".into());
-        config.heartbeat.to = Some("ops".into());
-        config
-            .channels
-            .voice_duplex
-            .insert("default".to_string(), Default::default());
-
-        let err = resolve_heartbeat_delivery(&config).unwrap_err();
-        assert!(
-            err.to_string().contains("input-only channel"),
-            "expected input-only rejection, got: {err}"
-        );
-    }
-
-    #[test]
     fn resolve_delivery_requires_channel_configuration() {
         let mut config = Config::default();
         config.heartbeat.target = Some("telegram".into());

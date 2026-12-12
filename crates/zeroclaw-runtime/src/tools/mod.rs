@@ -15,6 +15,7 @@ pub mod cron_run;
 pub mod cron_runs;
 pub mod cron_update;
 pub mod delegate;
+mod delegate_activity;
 mod delegate_progress;
 pub mod deliver_file;
 pub mod file_read;
@@ -41,9 +42,10 @@ pub mod sop_list;
 pub mod sop_status;
 pub mod sop_workshop;
 pub mod spawn_subagent;
+mod subprocess_memory;
 pub mod todo_write;
 pub(crate) mod undeclared_arguments;
-pub mod verifiable_intent;
+pub use zeroclaw_tools::verifiable_intent_tool as verifiable_intent;
 
 // Tool types from zeroclaw-tools (direct imports, no shims)
 pub use zeroclaw_tools::a2a_client::{
@@ -734,15 +736,7 @@ pub fn build_mcp_capability_tools(
     out
 }
 
-pub const BUILTIN_TOOL_INTEGRATIONS: &[(&str, &str)] = &[
-    ("Shell", "Terminal command execution"),
-    ("File System", "Read/write files"),
-    ("Weather", "Forecasts & conditions (wttr.in)"),
-    (
-        "Spawn SubAgent",
-        "Spawn an ephemeral SubAgent that inherits this agent's identity",
-    ),
-];
+pub use zeroclaw_providers::integrations::registry::BUILTIN_TOOL_INTEGRATIONS;
 
 pub use shell_env::ForwardedEnvironment;
 
@@ -2765,7 +2759,10 @@ fn all_tools_with_runtime_on_thread(
             ))
             .with_firecrawl_api_key_override(WebSearchTool::firecrawl_api_key_override(
                 root_config,
-            )),
+            ))
+            .with_autom_api_key_override(WebSearchTool::autom_api_key_override(root_config))
+            .with_autom_engine_override(WebSearchTool::autom_engine_override(root_config))
+            .with_sofya_api_key_override(WebSearchTool::sofya_api_key_override(root_config)),
                 security.clone(),
             ))
         );
@@ -4392,6 +4389,24 @@ mod tests {
             config_path: tmp.path().join("config.toml"),
             ..Config::default()
         }
+    }
+
+    /// Puts `agent` on a runtime profile that turns the built-in skills on.
+    fn turn_on_builtin_skills(cfg: &mut Config, agent: &str) {
+        cfg.runtime_profiles.insert(
+            "docs".to_string(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                builtin_skills: Some(true),
+                ..Default::default()
+            },
+        );
+        cfg.agents.insert(
+            agent.to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                runtime_profile: "docs".into(),
+                ..Default::default()
+            },
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -7847,6 +7862,7 @@ permissions = ["http_client"]
         let http = zeroclaw_config::schema::HttpRequestConfig::default();
         let mut cfg = test_config(&tmp);
         cfg.skills.prompt_injection_mode = zeroclaw_config::schema::SkillsPromptInjectionMode::Full;
+        turn_on_builtin_skills(&mut cfg, "test-agent");
 
         let tools = all_tools(
             Arc::new(cfg.clone()),
@@ -7874,6 +7890,50 @@ permissions = ["http_client"]
     }
 
     #[test]
+    fn all_tools_omits_read_skill_in_full_mode_when_builtin_skills_are_off() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let browser = BrowserConfig::default();
+        let http = zeroclaw_config::schema::HttpRequestConfig::default();
+        let mut cfg = test_config(&tmp);
+        cfg.skills.prompt_injection_mode = zeroclaw_config::schema::SkillsPromptInjectionMode::Full;
+
+        let tools = all_tools(
+            Arc::new(cfg.clone()),
+            &security,
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            mem,
+            None,
+            None,
+            &browser,
+            &http,
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+        )
+        .expect("tool registry builds")
+        .tools;
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert!(
+            !names.contains(&"read_skill"),
+            "with the built-in skills off by default, full mode has nothing to load on demand"
+        );
+    }
+
+    #[test]
     fn all_tools_excludes_read_skill_for_operator_override_in_full_mode() {
         let tmp = TempDir::new().unwrap();
         let security = Arc::new(SecurityPolicy::default());
@@ -7888,6 +7948,7 @@ permissions = ["http_client"]
         let http = zeroclaw_config::schema::HttpRequestConfig::default();
         let mut cfg = test_config(&tmp);
         cfg.skills.prompt_injection_mode = zeroclaw_config::schema::SkillsPromptInjectionMode::Full;
+        turn_on_builtin_skills(&mut cfg, "test-agent");
         let override_dir = cfg
             .agent_workspace_dir("test-agent")
             .join("skills/zeroclaw-docs");
@@ -8120,6 +8181,7 @@ permissions = ["http_client"]
                 prompt_injection_mode: Some(
                     zeroclaw_config::schema::SkillsPromptInjectionMode::Full,
                 ),
+                builtin_skills: Some(true),
                 ..Default::default()
             },
         );

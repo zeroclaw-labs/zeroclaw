@@ -232,7 +232,6 @@ impl PgKnowledgeGraph {
         let schema = self.schema_ident.clone();
         let operation_gate = self.operation_gate.clone();
         let tags = tags.to_vec();
-        #[allow(clippy::cast_possible_wrap)]
         let limit = limit as i64;
         run_bounded(operation_gate, move || {
             let mut client = client.lock();
@@ -246,7 +245,6 @@ impl PgKnowledgeGraph {
         let schema = self.schema_ident.clone();
         let operation_gate = self.operation_gate.clone();
         let query = query.to_string();
-        #[allow(clippy::cast_possible_wrap)]
         let limit = limit as i64;
         run_bounded(operation_gate, move || {
             let mut client = client.lock();
@@ -260,7 +258,6 @@ impl PgKnowledgeGraph {
         let client = self.client.clone();
         let schema = self.schema_ident.clone();
         let operation_gate = self.operation_gate.clone();
-        #[allow(clippy::cast_possible_wrap)]
         let limit = limit as i64;
         run_bounded(operation_gate, move || {
             let mut client = client.lock();
