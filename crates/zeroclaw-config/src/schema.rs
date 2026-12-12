@@ -3260,6 +3260,10 @@ pub struct GeminiModelProviderConfig {
     /// `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_PROJECT_ID` env vars.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_project: Option<String>,
+    /// Optional explicit Gemini context-cache resource name (for example
+    /// `cachedContents/abc123`) attached to `generateContent` requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_content: Option<String>,
 }
 
 // ── Gemini CLI (subprocess wrapper, retired) ──
@@ -36679,6 +36683,25 @@ auto_save = true
             .expect("auth method parses");
             assert_eq!(parsed.auth_method, expected);
         }
+    }
+
+    #[test]
+    async fn gemini_alias_parses_cached_content() {
+        let minimal: GeminiModelProviderConfig =
+            toml::from_str(r#"model = "gemini-2.5-flash""#).expect("minimal Gemini alias");
+        assert_eq!(minimal.cached_content, None);
+
+        let full: GeminiModelProviderConfig = toml::from_str(
+            r#"
+                model = "gemini-4-hydrogen"
+                cached_content = "cachedContents/abc123"
+            "#,
+        )
+        .expect("Gemini alias with cached_content");
+        assert_eq!(
+            full.cached_content.as_deref(),
+            Some("cachedContents/abc123")
+        );
     }
 
     #[test]

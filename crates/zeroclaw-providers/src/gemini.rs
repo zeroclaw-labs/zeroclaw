@@ -1,31 +1,112 @@
 //! Google Gemini model_provider with support for:
-//! - Direct API key (`GEMINI_API_KEY` env var or config)
-//! - Gemini CLI OAuth tokens (reuse existing ~/.gemini/ authentication)
-//! - ZeroClaw auth-profiles OAuth tokens
+//! - Direct API key (`x-goog-api-key`) or managed/CLI OAuth tokens
+//! - Native function calling (with Gemini 3/4 `thoughtSignature` round-tripping)
+//! - Extended thinking (`thinkingConfig`: `thinkingLevel`, `thinkingBudget`, `includeThoughts`)
+//! - Explicit and implicit prompt caching (`cachedContent`, `cachedContentTokenCount`)
+//! - Runtime options (`base_url`, `timeout_secs`, `extra_headers`, `provider_extra`, `vision`, `native_tools`)
 
 use crate::auth::AuthService;
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
-    ModelProvider, TokenUsage, ToolsPayload,
+    ModelProvider, TokenUsage, ToolCall as ProviderToolCall, ToolRoundPolicy, ToolsPayload,
 };
 use async_trait::async_trait;
 use base64::Engine;
 use directories::UserDirs;
 use reqwest::{Client, header::HeaderValue};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS;
+use zeroclaw_api::model_provider::{BASELINE_TIMEOUT_SECS, NativeThinkingParams, ThinkingDisplay};
+use zeroclaw_api::schema::{CleaningStrategy, SchemaCleanCache};
+use zeroclaw_api::tool::ToolSpec;
 
 const GOOGLE_API_KEY_HEADER: &str = "x-goog-api-key";
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
+
+/// Canonical durable encoding of Gemini signed thought blocks stored inside
+/// `ChatResponse::reasoning_content` for lossless multi-turn replay.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ReplayThoughtBlock {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) signature: Option<String>,
+}
+
+pub(crate) fn encode_replay_thoughts(blocks: &[ReplayThoughtBlock]) -> Option<String> {
+    let serialized: Vec<String> = blocks
+        .iter()
+        .filter(|b| {
+            b.text.as_deref().is_some_and(|t| !t.is_empty())
+                || b.signature.as_deref().is_some_and(|s| !s.is_empty())
+        })
+        .filter_map(|b| serde_json::to_string(b).ok())
+        .collect();
+    if serialized.is_empty() {
+        None
+    } else {
+        Some(serialized.join("\n"))
+    }
+}
+
+pub(crate) fn decode_replay_thoughts(raw: &str) -> Vec<ReplayThoughtBlock> {
+    let mut blocks = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(block) = serde_json::from_str::<ReplayThoughtBlock>(trimmed)
+            && (block.text.is_some() || block.signature.is_some())
+        {
+            blocks.push(block);
+            continue;
+        }
+        blocks.push(ReplayThoughtBlock {
+            text: Some(trimmed.to_string()),
+            signature: None,
+        });
+    }
+    blocks
+}
+
+pub(crate) fn extract_tool_thought_signature(extra_content: Option<&Value>) -> Option<String> {
+    extra_content
+        .and_then(|v| v.get("google"))
+        .and_then(|g| g.get("thought_signature"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+pub(crate) fn wrap_tool_thought_signature(sig: Option<String>) -> Option<Value> {
+    sig.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| json!({ "google": { "thought_signature": s } }))
+}
 
 /// Gemini model_provider supporting multiple authentication methods.
 pub struct GeminiModelProvider {
     /// `[providers.models.gemini.<alias>]` config-key alias.
     alias: String,
+    /// Public Gemini API base URL (defaults to `BASE_URL`).
+    base_url: String,
+    /// Optional explicit Gemini context cache resource name (`cachedContents/...`).
+    cached_content: Option<String>,
     max_output_tokens: u32,
     timeout_secs: u64,
+    extra_headers: HashMap<String, String>,
+    provider_extra: Option<Value>,
+    reasoning_effort: Option<String>,
+    think: Option<bool>,
+    vision_enabled: bool,
+    native_tools_enabled: bool,
+    replay_assistant_reasoning: bool,
+    schema_cache: Arc<SchemaCleanCache>,
     auth: Option<GeminiAuth>,
     oauth_project: Arc<tokio::sync::Mutex<Option<String>>>,
     oauth_project_seed: Option<String>,
@@ -82,8 +163,31 @@ struct GenerateContentRequest {
     contents: Vec<Content>,
     #[serde(rename = "systemInstruction", skip_serializing_if = "Option::is_none")]
     system_instruction: Option<Content>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<GeminiTool>>,
+    #[serde(rename = "toolConfig", skip_serializing_if = "Option::is_none")]
+    tool_config: Option<GeminiToolConfig>,
+    #[serde(rename = "cachedContent", skip_serializing_if = "Option::is_none")]
+    cached_content: Option<String>,
     #[serde(rename = "generationConfig")]
     generation_config: GenerationConfig,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct GeminiTool {
+    #[serde(rename = "functionDeclarations")]
+    function_declarations: Vec<Value>,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct GeminiToolConfig {
+    #[serde(rename = "functionCallingConfig")]
+    function_calling_config: GeminiFunctionCallingConfig,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct GeminiFunctionCallingConfig {
+    mode: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -102,6 +206,10 @@ struct InternalGenerateContentRequest {
     contents: Vec<Content>,
     #[serde(rename = "systemInstruction", skip_serializing_if = "Option::is_none")]
     system_instruction: Option<Content>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<GeminiTool>>,
+    #[serde(rename = "toolConfig", skip_serializing_if = "Option::is_none")]
+    tool_config: Option<GeminiToolConfig>,
     #[serde(rename = "generationConfig", skip_serializing_if = "Option::is_none")]
     generation_config: Option<GenerationConfig>,
 }
@@ -116,14 +224,54 @@ struct Content {
 #[derive(Debug, Serialize, Clone)]
 #[serde(untagged)]
 enum Part {
-    Text { text: String },
-    Inline { inline_data: InlineData },
+    Text {
+        text: String,
+    },
+    ThoughtText {
+        text: String,
+        thought: bool,
+        #[serde(rename = "thoughtSignature", skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
+    },
+    ThoughtSignatureOnly {
+        #[serde(rename = "thoughtSignature")]
+        thought_signature: String,
+    },
+    Inline {
+        inline_data: InlineData,
+    },
+    FunctionCall {
+        #[serde(rename = "functionCall")]
+        function_call: GeminiFunctionCall,
+        #[serde(rename = "thoughtSignature", skip_serializing_if = "Option::is_none")]
+        thought_signature: Option<String>,
+    },
+    FunctionResponse {
+        #[serde(rename = "functionResponse")]
+        function_response: GeminiFunctionResponse,
+    },
 }
 
 impl Part {
     fn text(s: impl Into<String>) -> Self {
         Part::Text { text: s.into() }
     }
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct GeminiFunctionCall {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    name: String,
+    args: Value,
+}
+
+#[derive(Debug, Serialize, Clone)]
+struct GeminiFunctionResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    name: String,
+    response: Value,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -165,11 +313,23 @@ fn build_parts(content: &str) -> Vec<Part> {
 }
 
 #[derive(Debug, Serialize, Clone)]
+struct ThinkingConfig {
+    #[serde(rename = "includeThoughts", skip_serializing_if = "Option::is_none")]
+    include_thoughts: Option<bool>,
+    #[serde(rename = "thinkingLevel", skip_serializing_if = "Option::is_none")]
+    thinking_level: Option<String>,
+    #[serde(rename = "thinkingBudget", skip_serializing_if = "Option::is_none")]
+    thinking_budget: Option<u32>,
+}
+
+#[derive(Debug, Serialize, Clone)]
 struct GenerationConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
     #[serde(rename = "maxOutputTokens")]
     max_output_tokens: u32,
+    #[serde(rename = "thinkingConfig", skip_serializing_if = "Option::is_none")]
+    thinking_config: Option<ThinkingConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -188,6 +348,10 @@ struct GeminiUsageMetadata {
     prompt_token_count: Option<u64>,
     #[serde(default, rename = "candidatesTokenCount")]
     candidates_token_count: Option<u64>,
+    #[serde(default, rename = "cachedContentTokenCount")]
+    cached_content_token_count: Option<u64>,
+    #[serde(default, rename = "thoughtsTokenCount")]
+    thoughts_token_count: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,19 +362,42 @@ struct Candidate {
 
 #[derive(Debug, Deserialize)]
 struct CandidateContent {
+    #[serde(default)]
     parts: Vec<ResponsePart>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeminiFunctionCallResponse {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    #[serde(default)]
+    args: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ResponsePart {
     #[serde(default)]
     text: Option<String>,
-    /// Thinking models (e.g. gemini-3-pro-preview) mark reasoning parts with `thought: true`.
+    /// Thinking models (e.g. gemini-3-pro-preview, gemini-4-*) mark reasoning parts with `thought: true`.
     #[serde(default)]
     thought: bool,
+    /// Encrypted reasoning state that must round-trip on follow-up turns and tool calls.
+    #[serde(default, rename = "thoughtSignature")]
+    thought_signature: Option<String>,
+    /// Native function call emitted by Gemini.
+    #[serde(default, rename = "functionCall")]
+    function_call: Option<GeminiFunctionCallResponse>,
+}
+
+struct ParsedCandidateOutput {
+    text: Option<String>,
+    tool_calls: Vec<ProviderToolCall>,
+    reasoning_content: Option<String>,
 }
 
 impl CandidateContent {
+    #[cfg(test)]
     fn effective_text(self) -> Option<String> {
         let mut answer_parts: Vec<String> = Vec::new();
         let mut first_thinking: Option<String> = None;
@@ -232,6 +419,86 @@ impl CandidateContent {
             first_thinking
         } else {
             Some(answer_parts.join(""))
+        }
+    }
+
+    fn into_parsed_output(self) -> ParsedCandidateOutput {
+        let mut answer_parts: Vec<String> = Vec::new();
+        let mut first_thinking: Option<String> = None;
+        let mut tool_calls: Vec<ProviderToolCall> = Vec::new();
+        let mut thought_blocks: Vec<ReplayThoughtBlock> = Vec::new();
+        let mut last_thought_signature: Option<String> = None;
+
+        for part in self.parts {
+            let part_sig = part
+                .thought_signature
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            if let Some(fc) = part.function_call {
+                let effective_sig = part_sig.or_else(|| last_thought_signature.clone());
+                let id = fc
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                let args = fc.args.unwrap_or_else(|| Value::Object(Map::new()));
+                let arguments = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
+                tool_calls.push(ProviderToolCall {
+                    id,
+                    name: fc.name,
+                    arguments,
+                    extra_content: wrap_tool_thought_signature(effective_sig),
+                });
+                continue;
+            }
+
+            if part.thought {
+                if part_sig.is_some() {
+                    last_thought_signature.clone_from(&part_sig);
+                }
+                let text = part.text.filter(|t| !t.is_empty());
+                if first_thinking.is_none() {
+                    first_thinking.clone_from(&text);
+                }
+                thought_blocks.push(ReplayThoughtBlock {
+                    text,
+                    signature: part_sig,
+                });
+                continue;
+            }
+
+            if let Some(sig) = part_sig {
+                last_thought_signature = Some(sig.clone());
+                thought_blocks.push(ReplayThoughtBlock {
+                    text: None,
+                    signature: Some(sig),
+                });
+            }
+
+            if let Some(text) = part.text
+                && !text.is_empty()
+            {
+                answer_parts.push(text);
+            }
+        }
+
+        let text = if !answer_parts.is_empty() {
+            Some(answer_parts.join(""))
+        } else if tool_calls.is_empty() {
+            first_thinking
+        } else {
+            None
+        };
+
+        ParsedCandidateOutput {
+            text,
+            tool_calls,
+            reasoning_content: encode_replay_thoughts(&thought_blocks),
         }
     }
 }
@@ -534,8 +801,17 @@ async fn refresh_gemini_cli_token_async(
 #[must_use]
 pub struct GeminiBuilder {
     alias: String,
+    base_url: Option<String>,
+    cached_content: Option<String>,
     max_output_tokens: u32,
     timeout_secs: Option<u64>,
+    extra_headers: HashMap<String, String>,
+    provider_extra: Option<Value>,
+    reasoning_effort: Option<String>,
+    think: Option<bool>,
+    vision_enabled: bool,
+    native_tools_enabled: bool,
+    replay_assistant_reasoning: bool,
     api_key: Option<String>,
     auth_service: Option<AuthService>,
     profile_override: Option<String>,
@@ -545,6 +821,23 @@ pub struct GeminiBuilder {
 }
 
 impl GeminiBuilder {
+    /// Override the public Gemini API base URL (defaults to
+    /// `https://generativelanguage.googleapis.com/v1beta`).
+    pub fn base_url(mut self, url: Option<&str>) -> Self {
+        self.base_url = url
+            .and_then(GeminiModelProvider::normalize_non_empty)
+            .map(|u| u.trim_end_matches('/').to_string());
+        self
+    }
+
+    /// Optional explicit Gemini context cache resource name (`cachedContents/...`).
+    pub fn cached_content(mut self, cached_content: Option<String>) -> Self {
+        self.cached_content = cached_content
+            .as_deref()
+            .and_then(GeminiModelProvider::normalize_non_empty);
+        self
+    }
+
     /// Use a positive output token cap, or the Gemini adapter's default.
     pub fn max_tokens(mut self, max_tokens: Option<u32>) -> Self {
         self.max_output_tokens = max_tokens
@@ -557,6 +850,57 @@ impl GeminiBuilder {
     pub fn timeout_secs(mut self, secs: u64) -> Self {
         if secs > 0 {
             self.timeout_secs = Some(secs);
+        }
+        self
+    }
+
+    /// Extra HTTP headers attached to every outbound Gemini request.
+    pub fn extra_headers(mut self, headers: HashMap<String, String>) -> Self {
+        self.extra_headers = headers;
+        self
+    }
+
+    /// Extra top-level JSON parameters merged into outbound request bodies.
+    pub fn provider_extra(mut self, extra: Option<Value>) -> Self {
+        self.provider_extra = extra;
+        self
+    }
+
+    /// Default reasoning effort / thinking level (`minimal`, `low`, `medium`, `high`).
+    pub fn reasoning_effort(mut self, effort: Option<String>) -> Self {
+        self.reasoning_effort = effort
+            .as_deref()
+            .and_then(GeminiModelProvider::normalize_non_empty);
+        self
+    }
+
+    /// Explicit thinking toggle (`Some(false)` disables thinking).
+    pub fn think(mut self, think: Option<bool>) -> Self {
+        self.think = think;
+        self
+    }
+
+    /// Override vision capability advertisement (defaults to `true`).
+    pub fn vision_enabled(mut self, enabled: Option<bool>) -> Self {
+        if let Some(v) = enabled {
+            self.vision_enabled = v;
+        }
+        self
+    }
+
+    /// Override native tool calling capability (defaults to `true`).
+    pub fn native_tools_enabled(mut self, enabled: Option<bool>) -> Self {
+        if let Some(v) = enabled {
+            self.native_tools_enabled = v;
+        }
+        self
+    }
+
+    /// Override whether stored assistant reasoning / thought signatures are
+    /// replayed on follow-up turns (defaults to `true`).
+    pub fn replay_assistant_reasoning(mut self, replay: Option<bool>) -> Self {
+        if let Some(v) = replay {
+            self.replay_assistant_reasoning = v;
         }
         self
     }
@@ -658,8 +1002,18 @@ impl GeminiBuilder {
 
         GeminiModelProvider {
             alias: self.alias,
+            base_url: self.base_url.unwrap_or_else(|| BASE_URL.to_string()),
+            cached_content: self.cached_content,
             max_output_tokens: self.max_output_tokens,
             timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
+            extra_headers: self.extra_headers,
+            provider_extra: self.provider_extra,
+            reasoning_effort: self.reasoning_effort,
+            think: self.think,
+            vision_enabled: self.vision_enabled,
+            native_tools_enabled: self.native_tools_enabled,
+            replay_assistant_reasoning: self.replay_assistant_reasoning,
+            schema_cache: Arc::new(SchemaCleanCache::new()),
             auth,
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: self.oauth_project_seed,
@@ -687,8 +1041,17 @@ impl GeminiModelProvider {
     pub fn builder(alias: &str) -> GeminiBuilder {
         GeminiBuilder {
             alias: alias.to_string(),
+            base_url: None,
+            cached_content: None,
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             timeout_secs: None,
+            extra_headers: HashMap::new(),
+            provider_extra: None,
+            reasoning_effort: None,
+            think: None,
+            vision_enabled: true,
+            native_tools_enabled: true,
+            replay_assistant_reasoning: true,
             api_key: None,
             auth_service: None,
             profile_override: None,
@@ -926,7 +1289,16 @@ impl GeminiModelProvider {
         model.strip_prefix("models/").unwrap_or(model).to_string()
     }
 
+    #[cfg(test)]
     fn build_generate_content_url(model: &str, auth: &GeminiAuth) -> String {
+        Self::build_generate_content_url_with_base(BASE_URL, model, auth)
+    }
+
+    fn build_generate_content_url_with_base(
+        base_url: &str,
+        model: &str,
+        auth: &GeminiAuth,
+    ) -> String {
         match auth {
             GeminiAuth::OAuthToken(_) | GeminiAuth::ManagedOAuth => {
                 // OAuth tokens are scoped for the internal Code Assist API.
@@ -934,14 +1306,15 @@ impl GeminiModelProvider {
                 format!("{CLOUDCODE_PA_ENDPOINT}:generateContent")
             }
             _ => {
+                let base = base_url.trim_end_matches('/');
                 let model_name = Self::format_model_name(model);
                 #[cfg(test)]
                 if let Ok(url) = tests::TEST_BASE_URL
-                    .try_with(|base_url| format!("{base_url}/{model_name}:generateContent"))
+                    .try_with(|test_base| format!("{test_base}/{model_name}:generateContent"))
                 {
                     return url;
                 }
-                format!("{BASE_URL}/{model_name}:generateContent")
+                format!("{base}/{model_name}:generateContent")
             }
         }
     }
@@ -952,6 +1325,108 @@ impl GeminiModelProvider {
             self.timeout_secs,
             10,
         )
+    }
+
+    fn apply_extra_headers(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        for (name, value) in &self.extra_headers {
+            if let (Ok(hname), Ok(hval)) = (
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                req = req.header(hname, hval);
+            }
+        }
+        req
+    }
+
+    fn clean_tool_schemas(&self, tools: &[ToolSpec]) -> Vec<Value> {
+        tools
+            .iter()
+            .map(|spec| {
+                let cleaned = self
+                    .schema_cache
+                    .clean_shared(&spec.parameters, CleaningStrategy::Gemini);
+                (*cleaned).clone()
+            })
+            .collect()
+    }
+
+    fn resolve_thinking_for_generate_content(
+        &self,
+        model: &str,
+        thinking: Option<NativeThinkingParams>,
+    ) -> Option<ThinkingConfig> {
+        if self.think == Some(false) {
+            return Some(ThinkingConfig {
+                include_thoughts: Some(false),
+                thinking_level: None,
+                thinking_budget: Some(0),
+            });
+        }
+
+        let is_budget_model = model.contains("2.5");
+        let effort = self
+            .reasoning_effort
+            .as_deref()
+            .map(Self::normalize_thinking_level);
+
+        if let Some(params) = thinking {
+            let include_thoughts = match params.display {
+                Some(ThinkingDisplay::Omitted) => Some(false),
+                _ => Some(true),
+            };
+            if is_budget_model {
+                return Some(ThinkingConfig {
+                    include_thoughts,
+                    thinking_level: None,
+                    thinking_budget: Some(params.budget_tokens),
+                });
+            }
+            let level =
+                effort.unwrap_or_else(|| Self::budget_to_thinking_level(params.budget_tokens));
+            return Some(ThinkingConfig {
+                include_thoughts,
+                thinking_level: Some(level.to_string()),
+                thinking_budget: None,
+            });
+        }
+
+        if let Some(level) = effort {
+            return Some(ThinkingConfig {
+                include_thoughts: Some(true),
+                thinking_level: Some(level.to_string()),
+                thinking_budget: None,
+            });
+        }
+
+        if self.think == Some(true) {
+            return Some(ThinkingConfig {
+                include_thoughts: Some(true),
+                thinking_level: (!is_budget_model).then(|| "medium".to_string()),
+                thinking_budget: None,
+            });
+        }
+
+        None
+    }
+
+    fn normalize_thinking_level(raw: &str) -> &'static str {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "minimal" | "none" | "off" => "minimal",
+            "low" => "low",
+            "high" | "xhigh" | "max" => "high",
+            _ => "medium",
+        }
+    }
+
+    fn budget_to_thinking_level(budget_tokens: u32) -> &'static str {
+        if budget_tokens <= 2_048 {
+            "low"
+        } else if budget_tokens <= 8_192 {
+            "medium"
+        } else {
+            "high"
+        }
     }
 
     /// Resolve the GCP project ID for OAuth by calling the loadCodeAssist endpoint.
@@ -1041,15 +1516,26 @@ impl GeminiModelProvider {
         project: Option<&str>,
         oauth_token: Option<&str>,
     ) -> anyhow::Result<reqwest::RequestBuilder> {
-        let req = self.http_client().post(url).json(request);
-        Ok(match auth {
+        let client = self.http_client();
+        let builder = match auth {
             GeminiAuth::ExplicitKey(key) => {
-                req.header(GOOGLE_API_KEY_HEADER, Self::sensitive_api_key_header(key)?)
+                let mut payload = serde_json::to_value(request)?;
+                if let Some(extra) = self.provider_extra.as_ref().and_then(Value::as_object)
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    for (k, v) in extra {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+                client
+                    .post(url)
+                    .json(&payload)
+                    .header(GOOGLE_API_KEY_HEADER, Self::sensitive_api_key_header(key)?)
             }
             GeminiAuth::OAuthToken(_) | GeminiAuth::ManagedOAuth => {
                 let token = oauth_token.unwrap_or_default();
                 // Internal Code Assist API uses a wrapped payload shape:
-                // { model, project?, user_prompt_id?, request: { contents, systemInstruction?, generationConfig } }
+                // { model, project?, user_prompt_id?, request: { contents, systemInstruction?, tools?, toolConfig?, generationConfig? } }
                 let internal_request = InternalGenerateContentEnvelope {
                     model: Self::format_internal_model_name(model),
                     project: project.map(|value| value.to_string()),
@@ -1057,6 +1543,8 @@ impl GeminiModelProvider {
                     request: InternalGenerateContentRequest {
                         contents: request.contents.clone(),
                         system_instruction: request.system_instruction.clone(),
+                        tools: request.tools.clone(),
+                        tool_config: request.tool_config.clone(),
                         generation_config: if include_generation_config {
                             Some(request.generation_config.clone())
                         } else {
@@ -1064,12 +1552,10 @@ impl GeminiModelProvider {
                         },
                     },
                 };
-                self.http_client()
-                    .post(url)
-                    .json(&internal_request)
-                    .bearer_auth(token)
+                client.post(url).json(&internal_request).bearer_auth(token)
             }
-        })
+        };
+        Ok(self.apply_extra_headers(builder))
     }
 
     fn sensitive_api_key_header(key: &str) -> anyhow::Result<HeaderValue> {
@@ -1080,10 +1566,12 @@ impl GeminiModelProvider {
     }
 
     fn build_api_key_probe_request(&self, key: &str) -> anyhow::Result<reqwest::RequestBuilder> {
-        Ok(self
+        let base = self.base_url.trim_end_matches('/');
+        let req = self
             .http_client()
-            .get(format!("{BASE_URL}/models"))
-            .header(GOOGLE_API_KEY_HEADER, Self::sensitive_api_key_header(key)?))
+            .get(format!("{base}/models"))
+            .header(GOOGLE_API_KEY_HEADER, Self::sensitive_api_key_header(key)?);
+        Ok(self.apply_extra_headers(req))
     }
 
     fn should_retry_oauth_without_generation_config(
@@ -1108,23 +1596,42 @@ impl GeminiModelProvider {
 }
 
 impl GeminiModelProvider {
+    #[cfg(test)]
     fn build_chat_contents(
         messages: &[ChatMessage],
         tool_instructions: Option<&str>,
     ) -> anyhow::Result<(Vec<Content>, Option<Content>)> {
+        Self::build_chat_contents_with_options(messages, tool_instructions, true)
+    }
+
+    fn build_chat_contents_with_options(
+        messages: &[ChatMessage],
+        tool_instructions: Option<&str>,
+        replay_assistant_reasoning: bool,
+    ) -> anyhow::Result<(Vec<Content>, Option<Content>)> {
         let mut system_parts: Vec<&str> = Vec::new();
         let mut contents: Vec<Content> = Vec::new();
+        let mut call_id_to_name: HashMap<String, String> = HashMap::new();
+
         for msg in messages {
             match msg.role.as_str() {
                 "system" => system_parts.push(&msg.content),
-                "user" => contents.push(Content {
-                    role: Some("user".to_string()),
-                    parts: build_parts(&msg.content),
-                }),
-                "assistant" => contents.push(Content {
-                    role: Some("model".to_string()),
-                    parts: vec![Part::text(&msg.content)],
-                }),
+                "user" => {
+                    let parts = build_parts(&msg.content);
+                    Self::push_content_turn(&mut contents, "user", parts);
+                }
+                "assistant" => {
+                    let parts = Self::build_assistant_parts(
+                        &msg.content,
+                        replay_assistant_reasoning,
+                        &mut call_id_to_name,
+                    );
+                    Self::push_content_turn(&mut contents, "model", parts);
+                }
+                "tool" => {
+                    let parts = Self::build_tool_response_parts(&msg.content, &call_id_to_name);
+                    Self::push_content_turn(&mut contents, "user", parts);
+                }
                 _ => {}
             }
         }
@@ -1181,69 +1688,267 @@ impl GeminiModelProvider {
         Ok((contents, system_instruction))
     }
 
+    /// Append a turn, coalescing adjacent turns of the same role (required by
+    /// Gemini when multiple parallel `functionResponse` tool messages follow
+    /// a single model turn).
+    fn push_content_turn(contents: &mut Vec<Content>, role: &str, mut parts: Vec<Part>) {
+        if parts.is_empty() {
+            return;
+        }
+        if let Some(last) = contents.last_mut()
+            && last.role.as_deref() == Some(role)
+        {
+            last.parts.append(&mut parts);
+            return;
+        }
+        contents.push(Content {
+            role: Some(role.to_string()),
+            parts,
+        });
+    }
+
+    fn build_assistant_parts(
+        content: &str,
+        replay_assistant_reasoning: bool,
+        call_id_to_name: &mut HashMap<String, String>,
+    ) -> Vec<Part> {
+        if let Ok(value) = serde_json::from_str::<Value>(content)
+            && let Some(tool_calls_value) = value.get("tool_calls")
+            && let Ok(parsed_calls) =
+                serde_json::from_value::<Vec<ProviderToolCall>>(tool_calls_value.clone())
+        {
+            let mut parts = Vec::new();
+            if replay_assistant_reasoning
+                && let Some(rc) = value.get("reasoning_content").and_then(Value::as_str)
+            {
+                for block in decode_replay_thoughts(rc) {
+                    match (block.text, block.signature) {
+                        (Some(text), sig) => parts.push(Part::ThoughtText {
+                            text,
+                            thought: true,
+                            thought_signature: sig,
+                        }),
+                        (None, Some(sig)) => parts.push(Part::ThoughtSignatureOnly {
+                            thought_signature: sig,
+                        }),
+                        (None, None) => {}
+                    }
+                }
+            }
+
+            if let Some(text) = value
+                .get("content")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            {
+                parts.push(Part::text(text));
+            }
+
+            for tc in parsed_calls {
+                call_id_to_name.insert(tc.id.clone(), tc.name.clone());
+                let args: Value = serde_json::from_str(&tc.arguments)
+                    .unwrap_or_else(|_| Value::Object(Map::new()));
+                let thought_signature = extract_tool_thought_signature(tc.extra_content.as_ref());
+                parts.push(Part::FunctionCall {
+                    function_call: GeminiFunctionCall {
+                        id: (!tc.id.trim().is_empty()).then_some(tc.id),
+                        name: tc.name,
+                        args,
+                    },
+                    thought_signature,
+                });
+            }
+            return parts;
+        }
+
+        vec![Part::text(content)]
+    }
+
+    fn build_tool_response_parts(
+        content: &str,
+        call_id_to_name: &HashMap<String, String>,
+    ) -> Vec<Part> {
+        if let Ok(value) = serde_json::from_str::<Value>(content)
+            && let Some(obj) = value.as_object()
+        {
+            let tool_call_id = obj
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let name = obj
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    tool_call_id
+                        .as_deref()
+                        .and_then(|id| call_id_to_name.get(id).cloned())
+                })
+                .unwrap_or_else(|| "tool".to_string());
+            let raw_body = obj.get("content").and_then(Value::as_str).unwrap_or("");
+
+            let response_payload = if let Ok(parsed_json) = serde_json::from_str::<Value>(raw_body)
+                && parsed_json.is_object()
+            {
+                parsed_json
+            } else {
+                json!({ "result": raw_body })
+            };
+
+            let mut parts = vec![Part::FunctionResponse {
+                function_response: GeminiFunctionResponse {
+                    id: tool_call_id.filter(|id| !id.trim().is_empty()),
+                    name,
+                    response: response_payload,
+                },
+            }];
+
+            if let Some(attachments) =
+                zeroclaw_api::tool_carrier::native_attachments(obj.get("attachments"))
+            {
+                for marker in attachments {
+                    if let Some(rest) = marker.target.strip_prefix("data:")
+                        && let Some(semi_pos) = rest.find(';')
+                        && let Some(b64) = rest[semi_pos + 1..].strip_prefix("base64,")
+                    {
+                        parts.push(Part::Inline {
+                            inline_data: InlineData {
+                                mime_type: rest[..semi_pos].to_string(),
+                                data: b64.to_string(),
+                            },
+                        });
+                    }
+                }
+            }
+            return parts;
+        }
+
+        vec![Part::text(content)]
+    }
+
     async fn chat_with_history_full(
         &self,
         messages: &[ChatMessage],
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<(String, Option<TokenUsage>)> {
-        let (contents, system_instruction) = Self::build_chat_contents(messages, None)?;
-        self.send_generate_content(contents, system_instruction, model, temperature)
-            .await
+        let resp = self
+            .chat_with_tool_round_policy(
+                ProviderChatRequest::new(messages),
+                model,
+                temperature,
+                ToolRoundPolicy::Batch,
+            )
+            .await?;
+        let text = resp
+            .text
+            .ok_or_else(|| anyhow::Error::msg("No response from Gemini"))?;
+        Ok((text, resp.usage))
     }
 
     fn token_usage_from_metadata(usage: GeminiUsageMetadata) -> Option<TokenUsage> {
-        if usage.prompt_token_count.is_none() && usage.candidates_token_count.is_none() {
+        let output_tokens = match (usage.candidates_token_count, usage.thoughts_token_count) {
+            (Some(c), Some(t)) => Some(c.saturating_add(t)),
+            (Some(c), None) => Some(c),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        };
+        if usage.prompt_token_count.is_none()
+            && output_tokens.is_none()
+            && usage.cached_content_token_count.is_none()
+        {
             return None;
         }
         Some(TokenUsage {
             input_tokens: usage.prompt_token_count,
-            output_tokens: usage.candidates_token_count,
-            cached_input_tokens: None,
+            output_tokens,
+            cached_input_tokens: usage.cached_content_token_count,
             cache_creation_input_tokens: None,
         })
     }
 
+    #[cfg(test)]
     fn generate_content_body(
         &self,
         contents: Vec<Content>,
         system_instruction: Option<Content>,
         temperature: Option<f64>,
     ) -> GenerateContentRequest {
+        self.generate_content_body_full(contents, system_instruction, None, None, temperature, None)
+    }
+
+    fn generate_content_body_full(
+        &self,
+        contents: Vec<Content>,
+        system_instruction: Option<Content>,
+        tools: Option<Vec<GeminiTool>>,
+        tool_config: Option<GeminiToolConfig>,
+        temperature: Option<f64>,
+        thinking_config: Option<ThinkingConfig>,
+    ) -> GenerateContentRequest {
         GenerateContentRequest {
             contents,
             system_instruction,
+            tools,
+            tool_config,
+            cached_content: self.cached_content.clone(),
             generation_config: GenerationConfig {
                 temperature,
                 max_output_tokens: self.max_output_tokens,
+                thinking_config,
             },
         }
     }
 
-    async fn send_generate_content(
+    fn build_native_gemini_tools(&self, tools: Option<&[ToolSpec]>) -> Option<Vec<GeminiTool>> {
+        let specs = tools.filter(|t| !t.is_empty())?;
+        let cleaned = self.clean_tool_schemas(specs);
+        let decls: Vec<Value> = specs
+            .iter()
+            .zip(cleaned)
+            .map(|(spec, schema)| {
+                json!({
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": schema,
+                })
+            })
+            .collect();
+        Some(vec![GeminiTool {
+            function_declarations: decls,
+        }])
+    }
+
+    fn no_auth_error() -> anyhow::Error {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"missing": "auth"})),
+            "gemini: no auth configured"
+        );
+        anyhow::Error::msg(
+            "Gemini API key not found. Options:\n\
+             1. Set GEMINI_API_KEY env var\n\
+             2. Run `gemini` CLI to authenticate (tokens will be reused)\n\
+             3. Run `zeroclaw auth login --model-provider gemini`\n\
+             4. Get an API key from https://aistudio.google.com/app/apikey\n\
+             5. Run `zeroclaw quickstart --model-provider gemini --api-key <key>` to configure",
+        )
+    }
+
+    async fn send_generate_content_full(
         &self,
         contents: Vec<Content>,
         system_instruction: Option<Content>,
+        tools: Option<Vec<GeminiTool>>,
+        tool_config: Option<GeminiToolConfig>,
         model: &str,
         temperature: Option<f64>,
-    ) -> anyhow::Result<(String, Option<TokenUsage>)> {
-        let auth = self.auth.as_ref().ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"missing": "auth"})),
-                "gemini: no auth configured"
-            );
-            anyhow::Error::msg(
-                "Gemini API key not found. Options:\n\
-                 1. Set GEMINI_API_KEY env var\n\
-                 2. Run `gemini` CLI to authenticate (tokens will be reused)\n\
-                 3. Run `zeroclaw auth login --model-provider gemini`\n\
-                 4. Get an API key from https://aistudio.google.com/app/apikey\n\
-                 5. Run `zeroclaw quickstart --model-provider gemini --api-key <key>` to configure",
-            )
-        })?;
+        thinking_config: Option<ThinkingConfig>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        let auth = self.auth.as_ref().ok_or_else(Self::no_auth_error)?;
 
         let oauth_state = match auth {
             GeminiAuth::OAuthToken(state) => Some(state.clone()),
@@ -1293,9 +1998,16 @@ impl GeminiModelProvider {
             _ => (None, None),
         };
 
-        let request = self.generate_content_body(contents, system_instruction, temperature);
+        let request = self.generate_content_body_full(
+            contents,
+            system_instruction,
+            tools,
+            tool_config,
+            temperature,
+            thinking_config,
+        );
 
-        let url = Self::build_generate_content_url(model, auth);
+        let url = Self::build_generate_content_url_with_base(&self.base_url, model, auth);
 
         let mut response = self
             .build_generate_content_request(
@@ -1465,22 +2177,31 @@ impl GeminiModelProvider {
             .usage_metadata
             .and_then(Self::token_usage_from_metadata);
 
-        let text = result
+        let parsed = result
             .candidates
             .and_then(|c| c.into_iter().next())
             .and_then(|c| c.content)
-            .and_then(|c| c.effective_text())
-            .ok_or_else(|| {
+            .map(CandidateContent::into_parsed_output);
+
+        match parsed {
+            Some(out) if out.text.is_some() || !out.tool_calls.is_empty() => {
+                Ok(ProviderChatResponse {
+                    text: out.text,
+                    tool_calls: out.tool_calls,
+                    usage,
+                    reasoning_content: out.reasoning_content,
+                })
+            }
+            _ => {
                 ::zeroclaw_log::record!(
                     ERROR,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                         .with_outcome(::zeroclaw_log::EventOutcome::Failure),
                     "gemini: empty response text"
                 );
-                anyhow::Error::msg("No response from Gemini")
-            })?;
-
-        Ok((text, usage))
+                Err(anyhow::Error::msg("No response from Gemini"))
+            }
+        }
     }
 }
 
@@ -1488,15 +2209,50 @@ impl GeminiModelProvider {
 impl ModelProvider for GeminiModelProvider {
     // ── ModelProvider-family defaults ──
     fn default_base_url(&self) -> Option<&str> {
-        Some(BASE_URL)
+        Some(&self.base_url)
+    }
+
+    fn default_wire_api(&self) -> &str {
+        "generate_content"
     }
 
     fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
         zeroclaw_api::model_provider::ProviderCapabilities {
-            vision: true,
-            native_tool_calling: false,
-            prompt_caching: false,
-            extended_thinking: false,
+            vision: self.vision_enabled,
+            native_tool_calling: self.native_tools_enabled,
+            prompt_caching: true,
+            extended_thinking: true,
+        }
+    }
+
+    fn supports_native_tools(&self) -> bool {
+        self.native_tools_enabled
+    }
+
+    fn supports_single_tool_rounds(&self, _model: &str) -> bool {
+        self.native_tools_enabled
+    }
+
+    fn convert_tools(&self, tools: &[ToolSpec]) -> ToolsPayload {
+        if !self.native_tools_enabled {
+            return ToolsPayload::PromptGuided {
+                instructions: zeroclaw_api::model_provider::build_tool_instructions_text(tools),
+            };
+        }
+        let cleaned = self.clean_tool_schemas(tools);
+        let function_declarations = tools
+            .iter()
+            .zip(cleaned)
+            .map(|(spec, schema)| {
+                json!({
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": schema,
+                })
+            })
+            .collect();
+        ToolsPayload::Gemini {
+            function_declarations,
         }
     }
 
@@ -1507,20 +2263,12 @@ impl ModelProvider for GeminiModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<String> {
-        let system_instruction = system_prompt.map(|sys| Content {
-            role: None,
-            parts: vec![Part::text(sys)],
-        });
-
-        let contents = vec![Content {
-            role: Some("user".to_string()),
-            parts: build_parts(message),
-        }];
-
-        let (text, _usage) = self
-            .send_generate_content(contents, system_instruction, model, temperature)
-            .await?;
-        Ok(text)
+        let mut messages = Vec::with_capacity(2);
+        if let Some(sys) = system_prompt {
+            messages.push(ChatMessage::system(sys));
+        }
+        messages.push(ChatMessage::user(message));
+        self.chat_with_history(&messages, model, temperature).await
     }
 
     async fn chat_with_history(
@@ -1541,6 +2289,17 @@ impl ModelProvider for GeminiModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
+        self.chat_with_tool_round_policy(request, model, temperature, ToolRoundPolicy::Batch)
+            .await
+    }
+
+    async fn chat_with_tool_round_policy(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: ToolRoundPolicy,
+    ) -> anyhow::Result<ProviderChatResponse> {
         let tool_instructions = if let Some(tools) = request.tools
             && !tools.is_empty()
             && !self.supports_native_tools()
@@ -1553,20 +2312,43 @@ impl ModelProvider for GeminiModelProvider {
                     )
                 }
             })
+        } else if policy == ToolRoundPolicy::Single
+            && self.supports_native_tools()
+            && request.tools.is_some_and(|t| !t.is_empty())
+        {
+            Some(
+                "Call at most one tool per turn and wait for its result before invoking another tool."
+                    .to_string(),
+            )
         } else {
             None
         };
-        let (contents, system_instruction) =
-            Self::build_chat_contents(request.messages, tool_instructions.as_deref())?;
-        let (text, usage) = self
-            .send_generate_content(contents, system_instruction, model, temperature)
-            .await?;
-        Ok(ProviderChatResponse {
-            text: Some(text),
-            tool_calls: Vec::new(),
-            usage,
-            reasoning_content: None,
-        })
+
+        let (contents, system_instruction) = Self::build_chat_contents_with_options(
+            request.messages,
+            tool_instructions.as_deref(),
+            self.replay_assistant_reasoning,
+        )?;
+        let native_tools = if self.supports_native_tools() {
+            self.build_native_gemini_tools(request.tools)
+        } else {
+            None
+        };
+        let tool_config = native_tools.as_ref().map(|_| GeminiToolConfig {
+            function_calling_config: GeminiFunctionCallingConfig { mode: "AUTO" },
+        });
+        let thinking_config = self.resolve_thinking_for_generate_content(model, request.thinking);
+
+        self.send_generate_content_full(
+            contents,
+            system_instruction,
+            native_tools,
+            tool_config,
+            model,
+            temperature,
+            thinking_config,
+        )
+        .await
     }
 
     async fn warmup(&self) -> anyhow::Result<()> {
@@ -1690,8 +2472,18 @@ pub(crate) mod tests {
     fn test_model_provider(auth: Option<GeminiAuth>) -> GeminiModelProvider {
         GeminiModelProvider {
             alias: "test".to_string(),
+            base_url: BASE_URL.to_string(),
+            cached_content: None,
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             timeout_secs: BASELINE_TIMEOUT_SECS,
+            extra_headers: HashMap::new(),
+            provider_extra: None,
+            reasoning_effort: None,
+            think: None,
+            vision_enabled: true,
+            native_tools_enabled: true,
+            replay_assistant_reasoning: true,
+            schema_cache: Arc::new(SchemaCleanCache::new()),
             auth,
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: None,
@@ -2010,9 +2802,13 @@ pub(crate) mod tests {
                 parts: vec![Part::text("hello")],
             }],
             system_instruction: None,
+            tools: None,
+            tool_config: None,
+            cached_content: None,
             generation_config: GenerationConfig {
                 temperature: Some(0.7),
                 max_output_tokens: 8192,
+                thinking_config: None,
             },
         };
 
@@ -2050,9 +2846,13 @@ pub(crate) mod tests {
                 parts: vec![Part::text("hello")],
             }],
             system_instruction: None,
+            tools: None,
+            tool_config: None,
+            cached_content: None,
             generation_config: GenerationConfig {
                 temperature: Some(0.7),
                 max_output_tokens: 8192,
+                thinking_config: None,
             },
         };
 
@@ -2133,9 +2933,13 @@ pub(crate) mod tests {
                 parts: vec![Part::text("hello")],
             }],
             system_instruction: None,
+            tools: None,
+            tool_config: None,
+            cached_content: None,
             generation_config: GenerationConfig {
                 temperature: Some(0.7),
                 max_output_tokens: 8192,
+                thinking_config: None,
             },
         };
 
@@ -2225,9 +3029,13 @@ pub(crate) mod tests {
                 role: None,
                 parts: vec![Part::text("You are helpful")],
             }),
+            tools: None,
+            tool_config: None,
+            cached_content: None,
             generation_config: GenerationConfig {
                 temperature: Some(0.7),
                 max_output_tokens: 8192,
+                thinking_config: None,
             },
         };
 
@@ -2252,9 +3060,12 @@ pub(crate) mod tests {
                     parts: vec![Part::text("Hello")],
                 }],
                 system_instruction: None,
+                tools: None,
+                tool_config: None,
                 generation_config: Some(GenerationConfig {
                     temperature: Some(0.7),
                     max_output_tokens: 8192,
+                    thinking_config: None,
                 }),
             },
         };
@@ -2282,6 +3093,8 @@ pub(crate) mod tests {
                     parts: vec![Part::text("Hello")],
                 }],
                 system_instruction: None,
+                tools: None,
+                tool_config: None,
                 generation_config: None,
             },
         };
@@ -2303,6 +3116,8 @@ pub(crate) mod tests {
                     parts: vec![Part::text("Hello")],
                 }],
                 system_instruction: None,
+                tools: None,
+                tool_config: None,
                 generation_config: None,
             },
         };
@@ -2629,6 +3444,8 @@ pub(crate) mod tests {
         let usage = GeminiUsageMetadata {
             prompt_token_count: Some(120),
             candidates_token_count: Some(40),
+            cached_content_token_count: None,
+            thoughts_token_count: None,
         };
 
         let token_usage =
@@ -2644,6 +3461,8 @@ pub(crate) mod tests {
         let usage = GeminiUsageMetadata {
             prompt_token_count: None,
             candidates_token_count: None,
+            cached_content_token_count: None,
+            thoughts_token_count: None,
         };
 
         assert!(GeminiModelProvider::token_usage_from_metadata(usage).is_none());
@@ -2693,20 +3512,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn warmup_managed_oauth_requires_auth_service() {
-        let model_provider = GeminiModelProvider {
-            alias: "test".to_string(),
-            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
-            timeout_secs: BASELINE_TIMEOUT_SECS,
-            auth: Some(GeminiAuth::ManagedOAuth),
-            oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
-            oauth_project_seed: None,
-            oauth_cred_paths: Vec::new(),
-            oauth_index: Arc::new(tokio::sync::Mutex::new(0)),
-            auth_service: None, // Missing auth_service
-            auth_profile_override: None,
-            oauth_client_id: None,
-            oauth_client_secret: None,
-        };
+        let model_provider = test_model_provider(Some(GeminiAuth::ManagedOAuth));
 
         let result = model_provider.warmup().await;
         assert!(result.is_err());
@@ -2991,5 +3797,263 @@ pub(crate) mod tests {
         assert!(
             matches!(&system_instruction.parts[0], Part::Text { text } if text == "Use tools carefully")
         );
+    }
+
+    // ── Modern Gemini generateContent parity tests ───────────────────────
+
+    #[test]
+    fn capabilities_advertise_native_tools_caching_and_thinking() {
+        let provider = GeminiModelProvider::builder("default")
+            .api_key(Some("k"))
+            .build();
+        let caps = provider.capabilities();
+        assert!(caps.vision);
+        assert!(caps.native_tool_calling);
+        assert!(caps.prompt_caching);
+        assert!(caps.extended_thinking);
+        assert!(provider.supports_native_tools());
+        assert_eq!(provider.default_wire_api(), "generate_content");
+
+        let restricted = GeminiModelProvider::builder("restricted")
+            .api_key(Some("k"))
+            .vision_enabled(Some(false))
+            .native_tools_enabled(Some(false))
+            .build();
+        let caps2 = restricted.capabilities();
+        assert!(!caps2.vision);
+        assert!(!caps2.native_tool_calling);
+        assert!(caps2.prompt_caching);
+        assert!(caps2.extended_thinking);
+    }
+
+    #[test]
+    fn usage_metadata_maps_cached_and_thought_tokens() {
+        let usage = GeminiUsageMetadata {
+            prompt_token_count: Some(500),
+            candidates_token_count: Some(80),
+            cached_content_token_count: Some(300),
+            thoughts_token_count: Some(45),
+        };
+        let mapped = GeminiModelProvider::token_usage_from_metadata(usage).unwrap();
+        assert_eq!(mapped.input_tokens, Some(500));
+        assert_eq!(mapped.output_tokens, Some(125));
+        assert_eq!(mapped.cached_input_tokens, Some(300));
+    }
+
+    #[test]
+    fn convert_tools_cleans_gemini_unsupported_schema_keywords() {
+        let provider = GeminiModelProvider::builder("default")
+            .api_key(Some("k"))
+            .build();
+        let tool = ToolSpec {
+            name: "lookup".into(),
+            description: "Look up record".into(),
+            parameters: Arc::new(json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "id": { "type": "string", "minLength": 1 }
+                },
+                "required": ["id"]
+            })),
+            output: None,
+            param_domains: std::collections::BTreeMap::new(),
+        };
+        match provider.convert_tools(&[tool]) {
+            ToolsPayload::Gemini {
+                function_declarations,
+            } => {
+                assert_eq!(function_declarations.len(), 1);
+                let params = &function_declarations[0]["parameters"];
+                assert!(params.get("$schema").is_none());
+                assert!(params.get("additionalProperties").is_none());
+                assert!(params["properties"]["id"].get("minLength").is_none());
+                assert_eq!(params["properties"]["id"]["type"], "string");
+            }
+            other => panic!("expected ToolsPayload::Gemini, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chat_contents_round_trips_thought_signatures_and_coalesces_parallel_tool_results() {
+        let assistant_payload = json!({
+            "content": "Checking both files",
+            "reasoning_content": encode_replay_thoughts(&[ReplayThoughtBlock {
+                text: Some("Inspecting A and B".into()),
+                signature: Some("sig-thought-1".into()),
+            }]),
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"a.rs\"}",
+                    "extra_content": wrap_tool_thought_signature(Some("sig-fc-1".into())),
+                },
+                {
+                    "id": "call_2",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"b.rs\"}",
+                }
+            ]
+        })
+        .to_string();
+        let tool_1 = json!({
+            "tool_call_id": "call_1",
+            "content": "contents of a"
+        })
+        .to_string();
+        let tool_2 = json!({
+            "tool_call_id": "call_2",
+            "content": "{\"lines\": 42}"
+        })
+        .to_string();
+
+        let messages = vec![
+            ChatMessage::user("Compare a.rs and b.rs"),
+            ChatMessage::assistant(assistant_payload),
+            ChatMessage::tool(tool_1),
+            ChatMessage::tool(tool_2),
+        ];
+
+        let (contents, _) =
+            GeminiModelProvider::build_chat_contents(&messages, None).expect("build contents");
+        assert_eq!(
+            contents.len(),
+            3,
+            "parallel tool results must coalesce into one user turn"
+        );
+        assert_eq!(contents[1].role.as_deref(), Some("model"));
+        let model_json = serde_json::to_value(&contents[1]).unwrap();
+        assert_eq!(model_json["parts"][0]["thought"], true);
+        assert_eq!(model_json["parts"][0]["thoughtSignature"], "sig-thought-1");
+        assert_eq!(model_json["parts"][1]["text"], "Checking both files");
+        assert_eq!(model_json["parts"][2]["functionCall"]["name"], "read_file");
+        assert_eq!(model_json["parts"][2]["thoughtSignature"], "sig-fc-1");
+
+        assert_eq!(contents[2].role.as_deref(), Some("user"));
+        let tool_json = serde_json::to_value(&contents[2]).unwrap();
+        assert_eq!(tool_json["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(tool_json["parts"][0]["functionResponse"]["id"], "call_1");
+        assert_eq!(
+            tool_json["parts"][0]["functionResponse"]["name"],
+            "read_file"
+        );
+        assert_eq!(
+            tool_json["parts"][0]["functionResponse"]["response"]["result"],
+            "contents of a"
+        );
+        assert_eq!(
+            tool_json["parts"][1]["functionResponse"]["response"]["lines"],
+            42
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_content_native_tools_thinking_and_cached_usage() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        struct ToolCallResponder;
+        impl Respond for ToolCallResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(
+                    body["tools"][0]["functionDeclarations"][0]["name"],
+                    "read_file"
+                );
+                assert_eq!(body["cachedContent"], "cachedContents/ctx-1");
+                assert_eq!(
+                    body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                    "high"
+                );
+                assert_eq!(
+                    body["generationConfig"]["thinkingConfig"]["includeThoughts"],
+                    true
+                );
+
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "candidates": [{
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                { "thought": true, "text": "Need to open config.toml" },
+                                {
+                                    "functionCall": {
+                                        "id": "call_gem_1",
+                                        "name": "read_file",
+                                        "args": { "path": "config.toml" }
+                                    },
+                                    "thoughtSignature": "sig-gemini-4"
+                                }
+                            ]
+                        }
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 200,
+                        "candidatesTokenCount": 30,
+                        "thoughtsTokenCount": 20,
+                        "cachedContentTokenCount": 150
+                    }
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-4-hydrogen:generateContent"))
+            .and(header("x-goog-api-key", "test-key"))
+            .respond_with(ToolCallResponder)
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1beta", server.uri());
+        let provider = GeminiModelProvider::builder("default")
+            .base_url(Some(&base_url))
+            .api_key(Some("test-key"))
+            .cached_content(Some("cachedContents/ctx-1".into()))
+            .build();
+
+        let tool = ToolSpec {
+            name: "read_file".into(),
+            description: "Read file".into(),
+            parameters: Arc::new(json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } }
+            })),
+            output: None,
+            param_domains: std::collections::BTreeMap::new(),
+        };
+        let messages = vec![ChatMessage::user("Inspect config.toml")];
+        let tools = [tool];
+        let req = ProviderChatRequest::new(&messages)
+            .with_tools(&tools)
+            .with_thinking(NativeThinkingParams {
+                budget_tokens: 16_000,
+                display: Some(ThinkingDisplay::Summarized),
+            });
+
+        let resp = provider
+            .chat(req, "gemini-4-hydrogen", Some(0.5))
+            .await
+            .expect("generateContent native tool call should succeed");
+
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].id, "call_gem_1");
+        assert_eq!(resp.tool_calls[0].name, "read_file");
+        assert_eq!(
+            extract_tool_thought_signature(resp.tool_calls[0].extra_content.as_ref()).as_deref(),
+            Some("sig-gemini-4")
+        );
+        assert!(
+            resp.reasoning_content
+                .as_deref()
+                .is_some_and(|r| r.contains("Need to open config.toml"))
+        );
+        let usage = resp.usage.expect("usage expected");
+        assert_eq!(usage.input_tokens, Some(200));
+        assert_eq!(usage.output_tokens, Some(50));
+        assert_eq!(usage.cached_input_tokens, Some(150));
     }
 }

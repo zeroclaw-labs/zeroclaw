@@ -1507,7 +1507,7 @@ impl FamilyProviderFactory for GeminiModelProviderConfig {
         &self,
         alias: &str,
         key: Option<&str>,
-        _api_url: Option<&str>,
+        api_url: Option<&str>,
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
         let state_dir = opts.zeroclaw_dir.clone().unwrap_or_else(|| {
@@ -1518,8 +1518,17 @@ impl FamilyProviderFactory for GeminiModelProviderConfig {
         });
         let auth_service = crate::auth::AuthService::new(&state_dir, opts.secrets_encrypt);
         let mut b = crate::gemini::GeminiModelProvider::builder(alias)
+            .base_url(api_url)
+            .cached_content(self.cached_content.clone())
             .api_key(key)
             .max_tokens(opts.provider_max_tokens)
+            .extra_headers(opts.extra_headers.clone())
+            .provider_extra(opts.provider_extra.clone())
+            .reasoning_effort(opts.reasoning_effort.clone())
+            .think(opts.think)
+            .vision_enabled(opts.vision)
+            .native_tools_enabled(opts.native_tools)
+            .replay_assistant_reasoning(opts.replay_assistant_reasoning)
             .managed_auth(auth_service, opts.auth_profile_override.clone())
             .oauth_project_seed(self.oauth_project.clone())
             .oauth_client(
