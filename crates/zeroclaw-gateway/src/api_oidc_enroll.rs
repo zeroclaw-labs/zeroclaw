@@ -16,10 +16,10 @@ use axum::{
 use serde::Deserialize;
 use zeroclaw_api::grants::{Resource, Verb};
 use zeroclaw_api::principal::{ActorKind, AuthMethod};
-use zeroclaw_runtime::security::{
+use zeroclaw_security::security::{
     SecretStore,
     audit::AuditLogger,
-    auth_provider::{GrantBinding, PendingGrant, PendingGrants},
+    auth_provider::{GrantBinding, SealedRefreshGrant},
     cert_ledger::{CertLedger, CertStatus, LedgerEntry, effective_revoked_list_path},
 };
 
@@ -28,16 +28,14 @@ use crate::api_oidc::{
     OidcEnrollmentState, auth_gate, budget_gate, client_key, error_json, outbound_permit,
     relay_busy,
 };
+use crate::oidc_refresh_handoff::RefreshHandoff;
 use crate::principal_gate::GatewayInboundAuth;
 
 #[derive(Clone)]
 struct BootstrapAuthority {
     inbound: Arc<GatewayInboundAuth>,
     audit: Option<Arc<AuditLogger>>,
-    /// Pending sign-in grants, shared only when an approved private enrollment
-    /// policy admits one. Production passes `None`, so a certificate is issued
-    /// exactly as before with no refresh grant.
-    pending_grants: Option<Arc<PendingGrants>>,
+    handoff: Option<Arc<RefreshHandoff>>,
 }
 
 // No Debug: a CSR is public but has no reason to enter diagnostics.
@@ -53,21 +51,7 @@ struct CertificateRequest {
 pub(crate) fn routes(
     inbound: Arc<GatewayInboundAuth>,
     audit: Option<Arc<AuditLogger>>,
-) -> Router<AppState> {
-    routes_with_grants(inbound, audit, None)
-}
-
-/// [`routes`] with pending refresh grants available to the handler.
-///
-/// Sharing an `Arc` only makes a grant *claimable*: the claim still requires the
-/// presented bearer to verify as the same provider, client, and canonical
-/// principal, and only then seals the token into the issuance ledger. Whether a
-/// grant was ever held is decided upstream by the policy that admits sign-ins;
-/// production passes `None` and issues a certificate without one.
-pub(crate) fn routes_with_grants(
-    inbound: Arc<GatewayInboundAuth>,
-    audit: Option<Arc<AuditLogger>>,
-    pending_grants: Option<Arc<PendingGrants>>,
+    handoff: Option<Arc<RefreshHandoff>>,
 ) -> Router<AppState> {
     Router::new()
         .route("/api/oidc/{alias}/certificate", post(handle_certificate))
@@ -79,7 +63,7 @@ pub(crate) fn routes_with_grants(
         .layer(Extension(BootstrapAuthority {
             inbound,
             audit,
-            pending_grants,
+            handoff,
         }))
 }
 
@@ -307,8 +291,9 @@ fn claim_sealed_grant(
     binding: &zeroclaw_runtime::rpc::auth::OidcBinding,
     principal: &zeroclaw_api::principal::PrincipalId,
     access_token: &str,
-) -> Option<zeroclaw_runtime::security::auth_provider::SealedRefreshGrant> {
-    let grant: PendingGrant = authority.pending_grants.as_ref()?.claim(
+) -> Option<SealedRefreshGrant> {
+    let handoff = authority.handoff.as_ref()?;
+    let grant = handoff.pending.claim(
         access_token,
         &GrantBinding {
             alias: alias.to_owned(),
@@ -319,7 +304,7 @@ fn claim_sealed_grant(
     )?;
     // A refresh token is never stored in plaintext. With encryption off the
     // store returns the input unchanged, so retain nothing.
-    if !config.secrets.encrypt {
+    if !handoff.eligible(config, alias, binding) {
         return None;
     }
     match grant.seal(&SecretStore::new(&config.install_root_dir(), true)) {

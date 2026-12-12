@@ -153,6 +153,28 @@ fn is_valid_env_var_name(name: &str) -> bool {
     chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
+/// Copy the allowlisted shell environment into a child command that has just
+/// been cleared.
+fn apply_allowed_shell_env_vars(cmd: &mut tokio::process::Command, security: &SecurityPolicy) {
+    let names = collect_allowed_shell_env_vars(security);
+    apply_shell_env_vars(cmd, &names, |name| std::env::var(name).ok());
+}
+
+/// [`apply_allowed_shell_env_vars`] with the values supplied, so a test can
+/// prove what a real child receives for the Windows allowlist on every
+/// platform without mutating the test process environment.
+fn apply_shell_env_vars(
+    cmd: &mut tokio::process::Command,
+    names: &[String],
+    lookup: impl Fn(&str) -> Option<String>,
+) {
+    for name in names {
+        if let Some(value) = lookup(name) {
+            cmd.env(name, value);
+        }
+    }
+}
+
 fn collect_allowed_shell_env_vars(security: &SecurityPolicy) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -335,12 +357,7 @@ impl Tool for ShellTool {
             })?;
 
         cmd.env_clear();
-
-        for var in collect_allowed_shell_env_vars(&self.security) {
-            if let Ok(val) = std::env::var(&var) {
-                cmd.env(&var, val);
-            }
-        }
+        apply_allowed_shell_env_vars(&mut cmd, &self.security);
 
         // Injected after env_clear so it survives; absent when the turn is unscoped.
         if let Some(session_id) = get_session_id() {
@@ -2283,6 +2300,56 @@ mod tests {
         ));
     }
 
+    /// Prints the two profile roots the child actually received.
+    fn profile_root_echo_command() -> tokio::process::Command {
+        #[cfg(target_os = "windows")]
+        {
+            // `env_print_command()` is `set`, a cmd.exe built-in rather than an
+            // executable, so this fixture starts the interpreter itself.
+            let mut cmd = tokio::process::Command::new("cmd");
+            cmd.args(["/C", "echo %APPDATA%^|%LOCALAPPDATA%"]);
+            cmd
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", r#"printf '%s|%s' "$APPDATA" "$LOCALAPPDATA""#]);
+            cmd
+        }
+    }
+
+    #[test]
+    fn shell_child_receives_windows_profile_roots_after_env_clear() {
+        let names: Vec<String> = crate::tools::shell_env::WINDOWS_SAFE_SHELL_ENV_VARS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        let appdata = "/dummy/AppData/Roaming";
+        let local_app_data = "/dummy/AppData/Local";
+        let mut cmd = profile_root_echo_command();
+        cmd.env_clear();
+        super::apply_shell_env_vars(&mut cmd, &names, |key| match key {
+            "APPDATA" => Some(appdata.to_string()),
+            "LOCALAPPDATA" => Some(local_app_data.to_string()),
+            _ => None,
+        });
+
+        let output = cmd
+            .as_std_mut()
+            .output()
+            .expect("profile root echo child should run");
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            format!("{appdata}|{local_app_data}"),
+            "both profile roots must reach the child after env_clear"
+        );
+    }
+
     #[test]
     fn invalid_shell_env_passthrough_names_are_filtered() {
         let security = SecurityPolicy {
@@ -2700,6 +2767,82 @@ mod tests {
             .expect("command with sandbox should succeed");
         assert!(result.success);
         assert!(result.output.contains("sandbox_test"));
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[tokio::test]
+    async fn docker_shell_tool_preserves_container_shell_identity() {
+        use crate::platform::{NativeRuntime, RuntimeAdapter};
+        use crate::security::docker::DockerSandbox;
+        use crate::security::{AutonomyLevel, NoopSandbox, SecurityPolicy};
+        use std::collections::HashMap;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use zeroclaw_api::tool::Tool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let host_shell = root.join("host-only-shell");
+        let docker = root.join("docker-recorder");
+        std::fs::write(&host_shell, "#!/bin/sh\nexit 99\n").unwrap();
+        std::fs::set_permissions(&host_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Only the recorder is executed; keep its bytes outside runtime writes.
+        let recorder =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/docker-recorder.sh");
+        symlink(recorder, &docker).unwrap();
+        symlink(&host_shell, root.join("sh")).unwrap();
+        symlink(&host_shell, root.join("MixedCaseShell")).unwrap();
+        let path = std::env::join_paths([root.clone()]).unwrap();
+
+        for program in [
+            "sh".to_string(),
+            "MixedCaseShell".to_string(),
+            root.join("MixedCaseShell").to_str().unwrap().to_string(),
+        ] {
+            let runtime = Arc::new(NativeRuntime::with_shell(program.clone()));
+            let mut host_command = runtime
+                .build_shell_command_with_effective_path(
+                    "echo sandbox_identity",
+                    &root,
+                    Some(&path),
+                )
+                .unwrap();
+            NoopSandbox
+                .wrap_shell_command(host_command.as_std_mut(), runtime.shell_program())
+                .unwrap();
+            assert_eq!(host_command.as_std().get_program(), host_shell.as_os_str());
+
+            let sandbox =
+                DockerSandbox::with_launcher_for_test(docker.clone(), "alpine:latest".into(), None);
+            let security = Arc::new(SecurityPolicy {
+                autonomy: AutonomyLevel::Full,
+                workspace_dir: root.clone(),
+                allowed_commands: vec!["echo".into()],
+                ..SecurityPolicy::default()
+            });
+            let tool = ShellTool::new_with_sandbox(security, runtime, Arc::new(sandbox))
+                .with_tui_env(Some(HashMap::from([(
+                    "PATH".into(),
+                    path.to_str().unwrap().to_string(),
+                )])));
+            let result = tool
+                .execute(serde_json::json!({"command": "echo sandbox_identity"}))
+                .await
+                .unwrap();
+            assert!(result.success, "{:?}", result.error);
+            let lines: Vec<_> = result.output.lines().collect();
+            assert_eq!(lines.first(), Some(&"DOCKER_RECORDER"));
+            let image_index = lines
+                .iter()
+                .position(|line| *line == "alpine:latest")
+                .unwrap();
+            assert_eq!(
+                &lines[image_index + 1..],
+                &[program.as_str(), "-c", "echo sandbox_identity"],
+                "container argv must retain the configured shell, not its host symlink target"
+            );
+        }
     }
 
     // ── TUI env overlay tests ─────────────────────────────────────
