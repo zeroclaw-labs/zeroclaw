@@ -1000,10 +1000,9 @@ async fn handle_socket(
                             .get("params")
                             .and_then(|p| p.get("sessionId").or_else(||p.get("session_id")))
                             .and_then(serde_json::Value::as_str)
+                        && server.has_gateway_session(sid).await
                     {
-                        if server.has_gateway_session(sid).await {
-                            let _ = turn_hub.cancel_turn(sid, principal_id.as_deref());
-                        }
+                        let _ = turn_hub.cancel_turn(sid, principal_id.as_deref());
                     }
                     if method == "session/prompt"
                         && let Some(sid) = parsed
