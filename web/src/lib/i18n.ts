@@ -125,6 +125,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': '发送',
+    'agent.jump_to_latest': '跳转到最新消息',
     'agent.start_conversation': '发送消息开始对话',
     'agent.type_message': '输入消息...',
     'agent.connecting': '连接中...',
@@ -1537,6 +1538,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Send',
+    'agent.jump_to_latest': 'Jump to latest message',
     'agent.start_conversation': 'Send a message to start the conversation',
     'agent.type_message': 'Type a message...',
     'agent.attach_image': 'Attach image',
@@ -2162,6 +2164,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Gönder',
+    'agent.jump_to_latest': 'En son mesaja git',
     'agent.start_conversation': 'Sohbeti başlatmak için mesaj gönderin',
     'agent.type_message': 'Bir mesaj yazın...',
     'agent.connecting': 'Bağlanıyor...',
@@ -2491,6 +2494,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'إرسال',
+    'agent.jump_to_latest': 'الانتقال إلى أحدث رسالة',
     'agent.start_conversation': 'أرسل رسالة لبدء المحادثة',
     'agent.type_message': 'اكتب رسالة...',
     'agent.connecting': 'جارٍ الاتصال...',
@@ -2781,6 +2785,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'পাঠান',
+    'agent.jump_to_latest': 'সর্বশেষ বার্তায় যান',
     'agent.start_conversation': 'কথোপকথন শুরু করতে একটি বার্তা পাঠান',
     'agent.type_message': 'একটি বার্তা লিখুন...',
     'agent.connecting': 'সংযোগ হচ্ছে...',
@@ -3071,6 +3076,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Odeslat',
+    'agent.jump_to_latest': 'Přejít na nejnovější zprávu',
     'agent.start_conversation': 'Pošlete zprávu pro zahájení konverzace',
     'agent.type_message': 'Napište zprávu...',
     'agent.connecting': 'Připojování...',
@@ -3361,6 +3367,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Send',
+    'agent.jump_to_latest': 'Gå til den seneste besked',
     'agent.start_conversation': 'Send en besked for at starte samtalen',
     'agent.type_message': 'Skriv en besked...',
     'agent.connecting': 'Forbinder...',
@@ -3705,6 +3712,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Senden',
+    'agent.jump_to_latest': 'Zur neuesten Nachricht springen',
     'agent.start_conversation': 'Senden Sie eine Nachricht, um das Gespräch zu beginnen',
     'agent.type_message': 'Nachricht eingeben...',
     'agent.connecting': 'Verbindung wird hergestellt...',
@@ -3995,6 +4003,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Αποστολή',
+    'agent.jump_to_latest': 'Μετάβαση στο πιο πρόσφατο μήνυμα',
     'agent.start_conversation': 'Στείλτε ένα μήνυμα για να ξεκινήσετε τη συνομιλία',
     'agent.type_message': 'Πληκτρολογήστε ένα μήνυμα...',
     'agent.connecting': 'Σύνδεση...',
@@ -4339,6 +4348,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Enviar',
+    'agent.jump_to_latest': 'Ir al mensaje más reciente',
     'agent.start_conversation': 'Envíe un mensaje para iniciar la conversación',
     'agent.type_message': 'Escriba un mensaje...',
     'agent.connecting': 'Conectando...',
@@ -4631,6 +4641,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Lähetä',
+    'agent.jump_to_latest': 'Siirry uusimpaan viestiin',
     'agent.start_conversation': 'Lähetä viesti aloittaaksesi keskustelun',
     'agent.type_message': 'Kirjoita viesti...',
     'agent.connecting': 'Yhdistetään...',
@@ -4975,6 +4986,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Envoyer',
+    'agent.jump_to_latest': 'Aller au dernier message',
     'agent.start_conversation': 'Envoyez un message pour démarrer la conversation',
     'agent.type_message': 'Saisissez un message...',
     'agent.connecting': 'Connexion...',
@@ -5279,6 +5291,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'שלח',
+    'agent.jump_to_latest': 'מעבר להודעה האחרונה',
     'agent.start_conversation': 'שלח הודעה כדי להתחיל את השיחה',
     'agent.type_message': 'הקלד הודעה...',
     'agent.connecting': 'מתחבר...',
@@ -5569,6 +5582,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'भेजें',
+    'agent.jump_to_latest': 'नवीनतम संदेश पर जाएँ',
     'agent.start_conversation': 'बातचीत शुरू करने के लिए संदेश भेजें',
     'agent.type_message': 'संदेश लिखें...',
     'agent.connecting': 'कनेक्ट हो रहा है...',
@@ -5859,6 +5873,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Küldés',
+    'agent.jump_to_latest': 'Ugrás a legújabb üzenethez',
     'agent.start_conversation': 'Küldjön üzenetet a beszélgetés indításához',
     'agent.type_message': 'Írjon üzenetet...',
     'agent.connecting': 'Csatlakozás...',
@@ -6149,6 +6164,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Kirim',
+    'agent.jump_to_latest': 'Ke pesan terbaru',
     'agent.start_conversation': 'Kirim pesan untuk memulai percakapan',
     'agent.type_message': 'Ketik pesan...',
     'agent.connecting': 'Menghubungkan...',
@@ -6493,6 +6509,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Invia',
+    'agent.jump_to_latest': 'Vai al messaggio più recente',
     'agent.start_conversation': 'Invia un messaggio per avviare la conversazione',
     'agent.type_message': 'Scrivi un messaggio...',
     'agent.connecting': 'Connessione...',
@@ -6837,6 +6854,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': '送信',
+    'agent.jump_to_latest': '最新のメッセージに移動',
     'agent.start_conversation': 'メッセージを送信して会話を開始してください',
     'agent.type_message': 'メッセージを入力...',
     'agent.connecting': '接続中...',
@@ -7141,6 +7159,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': '전송',
+    'agent.jump_to_latest': '최신 메시지로 이동',
     'agent.start_conversation': '메시지를 보내 대화를 시작하세요',
     'agent.type_message': '메시지를 입력하세요...',
     'agent.connecting': '연결 중...',
@@ -7431,6 +7450,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Send',
+    'agent.jump_to_latest': 'Gå til den nyeste meldingen',
     'agent.start_conversation': 'Send en melding for å starte samtalen',
     'agent.type_message': 'Skriv en melding...',
     'agent.connecting': 'Kobler til...',
@@ -7721,6 +7741,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Verzenden',
+    'agent.jump_to_latest': 'Ga naar het nieuwste bericht',
     'agent.start_conversation': 'Stuur een bericht om het gesprek te starten',
     'agent.type_message': 'Typ een bericht...',
     'agent.connecting': 'Verbinden...',
@@ -8011,6 +8032,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Wyślij',
+    'agent.jump_to_latest': 'Przejdź do najnowszej wiadomości',
     'agent.start_conversation': 'Wyślij wiadomość, aby rozpocząć rozmowę',
     'agent.type_message': 'Wpisz wiadomość...',
     'agent.connecting': 'Łączenie...',
@@ -8402,6 +8424,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Enviar',
+    'agent.jump_to_latest': 'Ir para a mensagem mais recente',
     'agent.start_conversation': 'Envie uma mensagem para iniciar a conversa',
     'agent.type_message': 'Digite uma mensagem...',
     'agent.connecting': 'Conectando...',
@@ -8694,6 +8717,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Trimite',
+    'agent.jump_to_latest': 'Mergi la cel mai recent mesaj',
     'agent.start_conversation': 'Trimite un mesaj pentru a începe conversația',
     'agent.type_message': 'Scrie un mesaj...',
     'agent.connecting': 'Se conectează...',
@@ -9038,6 +9062,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Отправить',
+    'agent.jump_to_latest': 'Перейти к последнему сообщению',
     'agent.start_conversation': 'Отправьте сообщение, чтобы начать разговор',
     'agent.type_message': 'Введите сообщение...',
     'agent.connecting': 'Подключение...',
@@ -9342,6 +9367,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Skicka',
+    'agent.jump_to_latest': 'Gå till det senaste meddelandet',
     'agent.start_conversation': 'Skicka ett meddelande för att starta konversationen',
     'agent.type_message': 'Skriv ett meddelande...',
     'agent.connecting': 'Ansluter...',
@@ -9632,6 +9658,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'ส่ง',
+    'agent.jump_to_latest': 'ไปที่ข้อความล่าสุด',
     'agent.start_conversation': 'ส่งข้อความเพื่อเริ่มการสนทนา',
     'agent.type_message': 'พิมพ์ข้อความ...',
     'agent.connecting': 'กำลังเชื่อมต่อ...',
@@ -9922,6 +9949,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Ipadala',
+    'agent.jump_to_latest': 'Pumunta sa pinakabagong mensahe',
     'agent.start_conversation': 'Magpadala ng mensahe upang simulan ang pag-uusap',
     'agent.type_message': 'Mag-type ng mensahe...',
     'agent.connecting': 'Kumokonekta...',
@@ -10212,6 +10240,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Надіслати',
+    'agent.jump_to_latest': 'Перейти до найновішого повідомлення',
     'agent.start_conversation': 'Надішліть повідомлення, щоб розпочати розмову',
     'agent.type_message': 'Введіть повідомлення...',
     'agent.connecting': 'Підключення...',
@@ -10502,6 +10531,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'بھیجیں',
+    'agent.jump_to_latest': 'تازہ ترین پیغام پر جائیں',
     'agent.start_conversation': 'بات چیت شروع کرنے کے لیے پیغام بھیجیں',
     'agent.type_message': 'پیغام لکھیں...',
     'agent.connecting': 'جوڑ رہا ہے...',
@@ -10792,6 +10822,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     // Agent / Chat
     'agent.send': 'Gửi',
+    'agent.jump_to_latest': 'Chuyển đến tin nhắn mới nhất',
     'agent.start_conversation': 'Gửi tin nhắn để bắt đầu cuộc trò chuyện',
     'agent.type_message': 'Nhập tin nhắn...',
     'agent.connecting': 'Đang kết nối...',
