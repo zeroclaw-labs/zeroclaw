@@ -293,15 +293,21 @@ impl PendingGrants {
     /// access token is ambiguous, so both grants are dropped rather than one
     /// being chosen.
     pub fn hold(&self, access_token: &str, grant: PendingGrant, lifetime: Duration) -> bool {
-        if lifetime.is_zero() {
-            return false;
-        }
-        let now = Instant::now();
-        let Some(expires_at) = now.checked_add(lifetime) else {
-            return false;
-        };
+        Instant::now()
+            .checked_add(lifetime)
+            .is_some_and(|expires_at| self.hold_until(access_token, grant, expires_at))
+    }
+
+    /// Stage a grant with an absolute deadline established before token
+    /// verification. Neither verification nor waiting for the lock gives it
+    /// more time to be claimed.
+    pub fn hold_until(&self, access_token: &str, grant: PendingGrant, expires_at: Instant) -> bool {
         let key = token_key(access_token);
         let mut held = self.held.lock();
+        let now = Instant::now();
+        if expires_at <= now {
+            return false;
+        }
         held.retain(|_, entry| entry.expires_at > now);
         if held.remove(&key).is_some() {
             return false;
@@ -1048,6 +1054,13 @@ mod tests {
             // second attempt.
             assert!(grants.claim("at-1", &binding("corp", "alice")).is_none());
         }
+    }
+
+    #[test]
+    fn an_elapsed_absolute_deadline_never_stages_a_grant() {
+        let grants = PendingGrants::default();
+        assert!(!grants.hold_until("at", pending("alice", "rt"), Instant::now()));
+        assert!(grants.held.lock().is_empty());
     }
 
     #[test]
