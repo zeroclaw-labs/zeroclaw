@@ -395,7 +395,6 @@ fn memory_options() -> Vec<PickerOption> {
     // Compile-time exhaustiveness check: adding a new variant to
     // `MemoryBackendKind` triggers a non-exhaustive-match warning
     // here and forces the array above to grow alongside the schema.
-    #[allow(clippy::no_effect_underscore_binding)]
     let _exhaustive = |k: MemoryKind| match k {
         MemoryKind::Sqlite
         | MemoryKind::Markdown
