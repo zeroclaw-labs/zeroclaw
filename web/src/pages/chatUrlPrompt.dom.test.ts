@@ -576,6 +576,19 @@ test('jump to latest resumes a paused transcript without sending the draft', asy
     assert.equal(top, 1050, 'returning to the threshold is not a jump');
     await scroll(400);
     const socket = chat.socket();
+    const idleJump = jump();
+    assert.ok(idleJump);
+    await act(async () => {
+      idleJump.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+    });
+    assert.equal(document.activeElement, chat.box());
+    await act(async () => {
+      chat.box().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, repeat: true }));
+    });
+    assert.equal(chat.box().value, 'Earlier draft', 'holding Enter through the jump keeps the draft');
+    assert.deepEqual(socket.sent, []);
+
+    await scroll(400);
     await act(async () => { socket.emit({ type: 'chunk', content: 'First' }); });
     assert.equal(top, 400, 'streaming respects the paused reader');
     const button = jump();

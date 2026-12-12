@@ -503,6 +503,14 @@ export function AgentChatInner({
     if (showJumpToLatest) handleMessagesScroll();
   }, [showJumpToLatest, messages, typing, compact, showToolActivity, handleMessagesScroll]);
 
+  // A Thinking or tool disclosure can collapse without a scroll event.
+  useEffect(() => {
+    const pane = messagesContainerRef.current;
+    if (!pane || !showJumpToLatest) return;
+    pane.addEventListener('toggle', handleMessagesScroll, true);
+    return () => pane.removeEventListener('toggle', handleMessagesScroll, true);
+  }, [showJumpToLatest, handleMessagesScroll]);
+
   // Close model dropdown when clicking outside
   useEffect(() => {
     function handleClickOutside(e: MouseEvent) {
@@ -679,7 +687,9 @@ export function AgentChatInner({
     }
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && !isComposingRef.current) {
       e.preventDefault();
-      handleSend();
+      // Holding Enter on Jump to latest can move focus here mid-keypress.
+      // Only a new press in the composer may send its draft.
+      if (!e.repeat) handleSend();
     }
   };
 
@@ -1146,6 +1156,9 @@ export function AgentChatInner({
             aria-label={t('agent.jump_to_latest')}
             title={t('agent.jump_to_latest')}
             className="absolute bottom-3 left-1/2 -translate-x-1/2 grid size-11 place-items-center rounded-full border border-pc-border bg-pc-elevated text-pc-text shadow-lg hover:border-pc-border-strong hover:text-pc-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+            onMouseDown={(event) => {
+              if (document.activeElement === inputRef.current) event.preventDefault();
+            }}
             onClick={(event) => {
               jumpToLatest();
               // The button disappears. Keep keyboard users past the message
