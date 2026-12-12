@@ -1,0 +1,40 @@
+schema_version = 4
+locale = "en"
+
+[reliability]
+provider_retries = 0
+provider_backoff_ms = 0
+
+[risk_profiles.default]
+always_ask = ["file_read"]
+
+[runtime_profiles.default]
+strict_tool_parsing = true
+
+[providers.models.openai.old]
+api_key = "test-key"
+uri = "http://127.0.0.1:PRIMARY_PORT"
+model = "old"
+wire_api = "responses"
+
+[providers.models.openai.new]
+api_key = "test-key"
+uri = "http://127.0.0.1:LOCAL_PORT"
+model = "new"
+wire_api = "responses"
+
+[providers.models.openai.shared]
+api_key = "test-key"
+uri = "http://127.0.0.1:PRIMARY_PORT"
+model = "support"
+wire_api = "responses"
+
+[agents.research]
+model_provider = "openai.old"
+risk_profile = "default"
+runtime_profile = "default"
+
+[agents.support]
+model_provider = "openai.shared"
+risk_profile = "default"
+runtime_profile = "default"
