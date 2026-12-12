@@ -810,7 +810,7 @@ impl Dashboard {
                 let name = s
                     .name
                     .as_deref()
-                    .unwrap_or(&s.session_id[..8.min(s.session_id.len())]);
+                    .unwrap_or_else(|| short_session_id(&s.session_id));
                 ListItem::new(Line::from(vec![
                     Span::styled(format!("{agent:<12}"), theme::accent_style()),
                     Span::styled(name, theme::body_style()),
@@ -2797,6 +2797,17 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// The first eight characters of a session id, the label of an unnamed
+/// session. Session ids can hold non-ASCII text (sender names, ids chosen by
+/// a gateway client), so the cut is on a character boundary.
+fn short_session_id(session_id: &str) -> &str {
+    session_id
+        .char_indices()
+        .nth(8)
+        .and_then(|(end, _)| session_id.get(..end))
+        .unwrap_or(session_id)
+}
+
 fn format_relative_time(epoch_secs: i64) -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let now = SystemTime::now()
@@ -3723,6 +3734,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_list_shortens_non_ascii_session_ids_without_panicking() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel(1);
+        let rpc = Arc::new(RpcClient::with_rpc(Arc::new(
+            crate::jsonrpc::RpcOutbound::new(writer_tx),
+        )));
+        let mut dashboard = Dashboard::new(rpc, "local:/daemon.sock", false);
+        for (session_id, name) in [
+            ("email_jörg_example_com", None),
+            ("テスト-session", Some("my session")),
+            ("abcdefghijkl", None),
+        ] {
+            dashboard.sessions.push(SessionEntry {
+                session_id: session_id.to_string(),
+                session_key: session_id.to_string(),
+                created_at: String::new(),
+                last_activity: String::new(),
+                message_count: 1,
+                agent_alias: None,
+                channel_id: None,
+                name: name.map(str::to_string),
+            });
+        }
+        dashboard.sessions_loaded = true;
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                dashboard.draw_session_list(frame, area, &[0, 1, 2]);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let screen = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(screen.contains("email_jö  msgs:1"), "{screen}");
+        assert!(screen.contains("my session  msgs:1"), "{screen}");
+        assert!(screen.contains("abcdefgh  msgs:1"), "{screen}");
+    }
+
+    #[tokio::test]
     async fn overview_status_scrolls_to_its_last_row_on_a_short_terminal() {
         use ratatui::{Terminal, backend::TestBackend};
 
@@ -4497,6 +4557,15 @@ mod tests {
     #[test]
     fn truncate_uses_first_line_only() {
         assert_eq!(truncate("first\nsecond", 40), "first");
+    }
+
+    #[test]
+    fn short_session_id_keeps_eight_characters_on_a_char_boundary() {
+        assert_eq!(short_session_id("abcdefghijkl"), "abcdefgh");
+        assert_eq!(short_session_id("abc"), "abc");
+        assert_eq!(short_session_id(""), "");
+        assert_eq!(short_session_id("email_jörg_example_com"), "email_jö");
+        assert_eq!(short_session_id("テスト-session"), "テスト-sess");
     }
 
     #[test]

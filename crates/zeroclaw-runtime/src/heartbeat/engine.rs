@@ -152,7 +152,10 @@ pub fn compute_adaptive_interval(
         return min_minutes.max(5); // never go below 5 minutes
     }
 
-    base_minutes.clamp(min_minutes, max_minutes)
+    // Not `clamp`: it panics when an operator sets min above max. This chain
+    // equals `clamp` for an ordered pair and lets min win otherwise, as the
+    // failure branch above does.
+    base_minutes.min(max_minutes).max(min_minutes)
 }
 
 // ── Engine ───────────────────────────────────────────────────────
@@ -830,6 +833,28 @@ mod tests {
     fn adaptive_backoff_respects_min() {
         // Even with failures, must be >= min
         assert!(compute_adaptive_interval(5, 10, 120, 0, false) >= 10);
+    }
+
+    #[test]
+    fn adaptive_with_min_above_max_lets_min_win_without_panicking() {
+        // min_interval_minutes = 60, max_interval_minutes = 30: the same
+        // result the failure backoff branch already gives for this pair.
+        assert_eq!(compute_adaptive_interval(30, 60, 30, 0, false), 60);
+        assert_eq!(compute_adaptive_interval(90, 60, 30, 0, false), 60);
+        assert_eq!(compute_adaptive_interval(30, 60, 30, 1, false), 60);
+    }
+
+    #[test]
+    fn adaptive_with_ordered_min_max_still_clamps_base() {
+        for base in [0, 5, 30, 120, 500] {
+            for (min, max) in [(5, 120), (10, 10), (0, 0), (30, 60)] {
+                assert_eq!(
+                    compute_adaptive_interval(base, min, max, 0, false),
+                    base.clamp(min, max),
+                    "base={base} min={min} max={max}"
+                );
+            }
+        }
     }
 
     // ── Engine metrics accessor ─────────────────────────────────

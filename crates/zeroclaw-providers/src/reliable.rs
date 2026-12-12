@@ -996,7 +996,9 @@ fn parse_stated_reset_ms(err: &anyhow::Error) -> Option<u64> {
 /// Looks for patterns like `Retry-After: 5` or `retry_after: 2.5` in the error string.
 fn parse_retry_after_ms(err: &anyhow::Error) -> Option<u64> {
     let msg = err.to_string();
-    let lower = msg.to_lowercase();
+    // ASCII lowercasing keeps every byte offset of `msg`, so a position found
+    // in `lower` is a valid slice position in `msg`. The prefixes are ASCII.
+    let lower = msg.to_ascii_lowercase();
 
     // Look for "retry-after: <number>" or "retry_after: <number>"
     for prefix in &[
@@ -1015,11 +1017,10 @@ fn parse_retry_after_ms(err: &anyhow::Error) -> Option<u64> {
             if let Ok(secs) = num_str.parse::<f64>()
                 && secs.is_finite()
                 && secs >= 0.0
+                && let Ok(duration) = Duration::try_from_secs_f64(secs)
+                && let Ok(value) = u64::try_from(duration.as_millis())
             {
-                let millis = Duration::from_secs_f64(secs).as_millis();
-                if let Ok(value) = u64::try_from(millis) {
-                    return Some(value);
-                }
+                return Some(value);
             }
         }
     }
@@ -9308,6 +9309,28 @@ mod tests {
             Some(7000),
             "Retry-After with space separator must be parsed"
         );
+    }
+
+    #[test]
+    fn parse_retry_after_survives_text_whose_lowercase_changes_length() {
+        // 'İ' is two bytes; its lowercase form is three, so an offset found in
+        // a Unicode-lowercased copy runs past the end of, or into the middle
+        // of a character in, the original message.
+        let err = anyhow::Error::msg(
+            "custom API error (429 Too Many Requests): İSTEK LİMİTİ aşıldı. Retry-After: 5",
+        );
+        assert_eq!(parse_retry_after_ms(&err), Some(5000));
+
+        let err = anyhow::Error::msg("custom API error (429 Too Many Requests): İretry-after:é");
+        assert_eq!(parse_retry_after_ms(&err), None);
+    }
+
+    #[test]
+    fn parse_retry_after_ignores_a_value_too_large_for_a_duration() {
+        let err = anyhow::Error::msg(
+            "custom API error (429 Too Many Requests): retry_after: 100000000000000000000",
+        );
+        assert_eq!(parse_retry_after_ms(&err), None);
     }
 
     #[test]

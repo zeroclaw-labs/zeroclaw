@@ -386,7 +386,9 @@ pub(crate) fn add_once_validated_with_runtime(
     approved: bool,
 ) -> Result<CronJob> {
     let duration = parse_delay(delay)?;
-    let at = chrono::Utc::now() + duration;
+    let Some(at) = chrono::Utc::now().checked_add_signed(duration) else {
+        anyhow::bail!("delay '{}' is too large", delay.trim());
+    };
     add_once_at_validated_with_runtime(
         config,
         runtime,
@@ -562,11 +564,14 @@ pub fn parse_delay(input: &str) -> Result<chrono::Duration> {
     let amount: i64 = num.parse()?;
     let unit = if unit.is_empty() { "m" } else { unit };
     let duration = match unit {
-        "s" => chrono::Duration::seconds(amount),
-        "m" => chrono::Duration::minutes(amount),
-        "h" => chrono::Duration::hours(amount),
-        "d" => chrono::Duration::days(amount),
+        "s" => chrono::Duration::try_seconds(amount),
+        "m" => chrono::Duration::try_minutes(amount),
+        "h" => chrono::Duration::try_hours(amount),
+        "d" => chrono::Duration::try_days(amount),
         _ => anyhow::bail!("unsupported delay unit '{unit}', use s/m/h/d"),
+    };
+    let Some(duration) = duration else {
+        anyhow::bail!("delay '{input}' is too large");
     };
     Ok(duration)
 }
@@ -632,6 +637,120 @@ mod security_validation_tests {
                 .to_string()
                 .contains("blocked by security policy")
         );
+    }
+}
+
+#[cfg(test)]
+mod delay_range_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn parse_delay_accepts_ordinary_delays() {
+        assert_eq!(parse_delay("30s").unwrap(), chrono::Duration::seconds(30));
+        assert_eq!(parse_delay("5").unwrap(), chrono::Duration::minutes(5));
+        assert_eq!(parse_delay("2h").unwrap(), chrono::Duration::hours(2));
+        assert_eq!(parse_delay("1d").unwrap(), chrono::Duration::days(1));
+    }
+
+    #[test]
+    fn parse_delay_rejects_amounts_a_duration_cannot_hold() {
+        for delay in [
+            "9223372036854775807s",
+            "9223372036854775807",
+            "9223372036854775807m",
+            "9223372036854775807h",
+            "9223372036854775807d",
+            "9223372036854776s",
+        ] {
+            let error = parse_delay(delay).expect_err(delay);
+            assert!(
+                error.to_string().contains("too large"),
+                "{delay}: unexpected error {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn once_job_whose_fire_time_is_past_the_calendar_is_an_error() {
+        let tmp = TempDir::new().unwrap();
+        let config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let security = SecurityPolicy::from_risk_profile(
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            &config.data_dir,
+        );
+        let runtime = crate::platform::create_runtime(&config.runtime).unwrap();
+
+        // 100,000,000 days parses, but now + 273,785 years is past chrono's
+        // last representable date.
+        let error = add_once_validated_with_runtime(
+            &config,
+            runtime.as_ref(),
+            &security,
+            "default",
+            "100000000d",
+            "echo hi",
+            None,
+            false,
+        )
+        .expect_err("a fire time past the calendar must be rejected");
+        assert!(
+            error.to_string().contains("too large"),
+            "unexpected error {error}"
+        );
+    }
+
+    #[test]
+    fn once_job_must_fire_at_a_time_the_store_can_read_back() {
+        use chrono::{Datelike, TimeZone, Utc};
+
+        let tmp = TempDir::new().unwrap();
+        let config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let security = SecurityPolicy::from_risk_profile(
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            &config.data_dir,
+        );
+        let runtime = crate::platform::create_runtime(&config.runtime).unwrap();
+        let add = |delay: &str| {
+            add_once_validated_with_runtime(
+                &config,
+                runtime.as_ref(),
+                &security,
+                "default",
+                delay,
+                "echo hi",
+                None,
+                false,
+            )
+        };
+
+        // The store's RFC 3339 text reads back up to the end of year 9999.
+        // Whole days rounded up land on 1 or 2 January 10000.
+        let first_unreadable = Utc.with_ymd_and_hms(10000, 1, 1, 0, 0, 0).unwrap();
+        let days = (first_unreadable - Utc::now()).num_days() + 1;
+        let error = add(&format!("{days}d"))
+            .expect_err("a fire time the store cannot read back must be rejected");
+        assert!(
+            error.to_string().contains("too large"),
+            "unexpected error {error}"
+        );
+        assert!(list_jobs(&config).unwrap().is_empty());
+
+        // An hour before the last readable second is stored and reads back.
+        let seconds = (first_unreadable - Utc::now()).num_seconds() - 3600;
+        let job = add(&format!("{seconds}s")).unwrap();
+        assert_eq!(job.next_run.year(), 9999);
+        assert_eq!(list_jobs(&config).unwrap().len(), 1);
     }
 }
 
