@@ -474,7 +474,7 @@ export function AgentChatInner({
 
   const handleMessagesScroll = useCallback(() => {
     const pane = messagesContainerRef.current;
-    if (pane) setFollowingTail(isNearBottom(pane));
+    if (pane && pane.clientHeight > 0) setFollowingTail(isNearBottom(pane));
   }, [setFollowingTail]);
 
   const jumpToLatest = useCallback(() => {
@@ -496,6 +496,12 @@ export function AgentChatInner({
   // A conversation switch is a fresh transcript; follow its tail again even
   // if the reader had scrolled up in the previous one.
   useEffect(jumpToLatest, [sessionId, jumpToLatest]);
+
+  // Content can shrink without moving scrollTop (for example Clear all at
+  // the very top). Resume only if a paused reader is now near the end.
+  useEffect(() => {
+    if (showJumpToLatest) handleMessagesScroll();
+  }, [showJumpToLatest, messages, typing, compact, showToolActivity, handleMessagesScroll]);
 
   // Close model dropdown when clicking outside
   useEffect(() => {
@@ -538,6 +544,8 @@ export function AgentChatInner({
     if (!isSlashCommand(trimmed)) return false;
 
     const { command, args } = parseCommand(trimmed);
+    // The operator's /upload only opens a picker; it adds no message.
+    if (command !== 'upload' || !operator) setFollowingTail(true);
     switch (command) {
       case 'help':
         addLocalMessage(helpText(commands));
@@ -616,7 +624,7 @@ export function AgentChatInner({
         addLocalMessage(t('agent.cmd_unknown').replace('{cmd}', `/${command}`));
         return true;
     }
-  }, [addLocalMessage, clearAllMessages, startNewSession, currentModel, availableModels, switchModel, modelLoading, operator, commands]);
+  }, [addLocalMessage, clearAllMessages, startNewSession, currentModel, availableModels, switchModel, modelLoading, operator, commands, setFollowingTail]);
 
   const [voiceSubmitRequested, setVoiceSubmitRequested] = useState<string | null>(null);
   const cancelVoiceCapture = useRef<(() => void) | null>(null);
@@ -628,9 +636,6 @@ export function AgentChatInner({
     if (!command && !canSend) return;
     cancelVoiceCapture.current?.();
 
-    // Sending is an explicit return to the live end of the conversation.
-    setFollowingTail(true);
-
     // Slash commands are dispatched BEFORE the connectivity check so purely
     // local commands like /help still work during transient disconnects.
     // Network-dependent commands (/clear, /model) self-recover via their own
@@ -639,6 +644,7 @@ export function AgentChatInner({
       runCommand(trimmed);
     } else {
       if (!canSend) return;
+      setFollowingTail(true);
       // `//` is the documented escape for a literal leading slash;
       // strip one `/` so `//foo` is sent to the agent as `/foo`.
       sendMessage(trimmed.startsWith('//') ? trimmed.slice(1) : trimmed);
@@ -1064,7 +1070,6 @@ export function AgentChatInner({
           the component's own scroll-to-bottom keeps following intact. */}
       <div
         ref={messagesContainerRef}
-        tabIndex={0}
         onScroll={handleMessagesScroll}
         className={`flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
       >
@@ -1141,10 +1146,12 @@ export function AgentChatInner({
             aria-label={t('agent.jump_to_latest')}
             title={t('agent.jump_to_latest')}
             className="absolute bottom-3 left-1/2 -translate-x-1/2 grid size-11 place-items-center rounded-full border border-pc-border bg-pc-elevated text-pc-text shadow-lg hover:border-pc-border-strong hover:text-pc-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
-            onClick={() => {
+            onClick={(event) => {
               jumpToLatest();
-              // The button disappears. Keep keyboard navigation in this pane.
-              messagesContainerRef.current?.focus({ preventScroll: true });
+              // The button disappears. Keep keyboard users past the message
+              // controls, without raising the soft keyboard on touch. During
+              // a turn the disabled box gets focus back via the existing effect.
+              if (event.detail === 0 && !composerDisabled) inputRef.current?.focus({ preventScroll: true });
             }}
           >
             <ArrowDown className="size-5" aria-hidden />
