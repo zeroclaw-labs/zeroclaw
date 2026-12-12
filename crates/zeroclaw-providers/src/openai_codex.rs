@@ -1,6 +1,6 @@
 use crate::ModelProviderRuntimeOptions;
 use crate::auth::AuthService;
-use crate::auth::openai_oauth::extract_account_id_from_jwt;
+use crate::auth::openai_oauth::request_account_id;
 use crate::multimodal;
 use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
@@ -1343,12 +1343,12 @@ impl OpenAiCodexModelProvider {
             Err(err) => return Err(err),
         };
 
-        let oauth_access_token = match self
+        let valid_profile = match self
             .auth
-            .get_valid_openai_access_token(self.auth_profile_override.as_deref())
+            .get_valid_openai_profile(self.auth_profile_override.as_deref())
             .await
         {
-            Ok(token) => token,
+            Ok(profile) => profile,
             Err(err) if use_gateway_api_key_auth => {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -1367,11 +1367,18 @@ impl OpenAiCodexModelProvider {
         // stops blaming a missing profile when the real fix is re-authentication.
         let had_profile = profile.is_some();
 
-        let account_id = profile.and_then(|p| p.account_id).or_else(|| {
-            oauth_access_token
-                .as_deref()
-                .and_then(extract_account_id_from_jwt)
-        });
+        // Bind the account header to the profile snapshot that supplied the token.
+        // The earlier profile remains available for custom gateway fallback.
+        let account_id = match &valid_profile {
+            Some(current) => current
+                .token_set
+                .as_ref()
+                .and_then(|tokens| request_account_id(tokens, current.account_id.as_deref())),
+            None => profile.and_then(|previous| previous.account_id),
+        };
+        let oauth_access_token = valid_profile
+            .and_then(|p| p.token_set)
+            .map(|t| t.access_token);
 
         let access_token = if use_gateway_api_key_auth {
             oauth_access_token
@@ -1955,6 +1962,49 @@ mod tests {
     }
 
     const COMPLETED_SSE: &str = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"output_text\":\"ok\"}}\n\ndata: [DONE]\n";
+
+    #[tokio::test]
+    async fn request_uses_workspace_from_profile_and_preserves_explicit_selection() {
+        use crate::auth::profiles::TokenSet;
+        use base64::Engine as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let options = ModelProviderRuntimeOptions {
+            zeroclaw_dir: Some(tmp.path().to_owned()),
+            secrets_encrypt: false,
+            ..Default::default()
+        };
+        let provider = OpenAiCodexModelProvider::new("test", &options, None).unwrap();
+        let fixture = |claims: &[u8]| {
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+            format!("fixture.{payload}.fixture")
+        };
+        let tokens = TokenSet {
+            access_token: fixture(br#"{"sub":"subject"}"#),
+            id_token: Some(fixture(br#"{"chatgpt_account_id":"workspace"}"#)),
+            refresh_token: None,
+            expires_at: None,
+            token_type: None,
+            scope: None,
+        };
+        for (saved, expected) in [
+            (None, "workspace"),
+            (Some("subject"), "workspace"),
+            (Some("selected"), "selected"),
+        ] {
+            provider
+                .auth
+                .store_openai_tokens("default", tokens.clone(), saved.map(str::to_owned), true)
+                .await
+                .unwrap();
+            let creds = provider.resolve_credentials().await.unwrap();
+            assert_eq!(creds.account_id.as_deref(), Some(expected));
+            assert_eq!(
+                creds.access_token.as_deref(),
+                Some(tokens.access_token.as_str())
+            );
+        }
+    }
 
     #[test]
     fn developer_prompt_model_matcher_table() {
