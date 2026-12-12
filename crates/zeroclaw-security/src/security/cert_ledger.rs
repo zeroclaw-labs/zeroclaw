@@ -75,9 +75,12 @@ const PENDING_RECONCILE_GRACE_SECS: i64 = 60;
 ///   alias and device ([`CertLedger::record_issued_with_refresh_grant`]).
 /// * 4 - refresh-attempt state on that table: a grant identity and version for
 ///   compare-and-set, the in-flight marker, and the uncertain flag.
-const SCHEMA_VERSION: i64 = 4;
+/// * 5 - durable provider-binding metadata and an optional incarnation on
+///   grants. Legacy grants are discarded because their provider history cannot
+///   be proved.
+const SCHEMA_VERSION: i64 = 5;
 
-/// Column definitions for `refresh_grants` at [`SCHEMA_VERSION`].
+/// Column definitions for `refresh_grants` at schema v5.
 ///
 /// A grant belongs to a device, not to one certificate: `device_id` survives
 /// renewal, and a grant ends when the device's certificate is revoked or
@@ -93,11 +96,16 @@ const SCHEMA_VERSION: i64 = 4;
 /// `in_flight` is written before the refresh request is sent, so a restarted
 /// daemon can tell that the outcome may be unknown. `uncertain` records that
 /// unknown outcome; the next attempt is the one retry.
+/// `provider_incarnation` is nullable in this schema-only groundwork so this
+/// intermediate build can retain its existing attachment behavior; later grant
+/// predicates must reject an absent incarnation, and attachment code may stamp
+/// one only from the accepted policy witness.
 const REFRESH_GRANTS_COLUMNS: &str = "
          alias         TEXT NOT NULL,
          device_id     TEXT NOT NULL,
          issuer        TEXT NOT NULL,
          client_id     TEXT NOT NULL,
+         provider_incarnation TEXT,
          principal     TEXT NOT NULL,
          client_auth   TEXT NOT NULL
                            CHECK(client_auth IN ('client_secret_basic','client_secret_post')),
@@ -110,7 +118,7 @@ const REFRESH_GRANTS_COLUMNS: &str = "
          PRIMARY KEY (alias, device_id)
 ";
 
-/// The `refresh_grants` table (schema v4), including its device index.
+/// The `refresh_grants` table (schema v5), including its device index.
 fn refresh_grants_schema() -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS refresh_grants ({REFRESH_GRANTS_COLUMNS});
@@ -118,8 +126,16 @@ fn refresh_grants_schema() -> String {
     )
 }
 
-/// Staging name for the v3 → v4 rebuild of `refresh_grants`.
-const REFRESH_GRANTS_MIGRATION_TABLE: &str = "refresh_grants_v4";
+/// Empty, policy-neutral provider binding/incarnation bookkeeping.
+const REFRESH_PROVIDER_BINDINGS_SCHEMA: &str = "
+     CREATE TABLE refresh_provider_bindings (
+         alias         TEXT PRIMARY KEY NOT NULL,
+         issuer        TEXT NOT NULL,
+         client_id     TEXT NOT NULL,
+         incarnation   TEXT NOT NULL,
+         fence_ticket  TEXT
+     );
+";
 
 /// The `issued_certs` column definitions at [`SCHEMA_VERSION`].
 ///
@@ -629,18 +645,15 @@ impl CertLedger {
     ///
     /// Two shapes have shipped on this branch (v0 and v1: identical columns and
     /// indexes, differing only in the status CHECK), and neither has
-    /// `delivered_at`. Both therefore migrate to v2 in the SAME single pass -
-    /// the copy selects only the columns they share, and the rebuild supplies
-    /// `delivered_at` itself.
+    /// `delivered_at`. Both therefore migrate directly to the current schema
+    /// in the SAME single pass - the copy selects only the columns they share,
+    /// and the rebuild supplies `delivered_at` itself.
     ///
-    /// v3 adds only the `refresh_grants` table. A v2 ledger therefore takes a
-    /// separate path that creates the table and nothing else: the rebuild's
-    /// backfill would mark its undelivered certificates delivered. A v0 or v1
-    /// ledger gets the table in the same transaction as its rebuild.
-    ///
-    /// v4 adds attempt state to `refresh_grants` and nothing else. A v3 ledger
-    /// rebuilds that table alone, copying every sealed token and assigning a
-    /// fresh grant identity. It must not reach the `issued_certs` rebuild.
+    /// v3 adds `refresh_grants`; v4 adds attempt state to it. v5 adds the
+    /// provider-binding table and nullable grant incarnation column. Existing
+    /// v3/v4 grants are discarded because their provider-binding history cannot
+    /// be proved. Versions 2-4 therefore take a separate transaction that
+    /// touches no certificate rows or delivery evidence.
     ///
     /// **Backfill rule: a row that exists at migration time gets
     /// `delivered_at = issued_at`.** Those rows predate delivery tracking, so
@@ -652,11 +665,19 @@ impl CertLedger {
     /// upgrade: they remain active, revocable, and visible. Pinned by
     /// `migrating_a_v1_ledger_backfills_delivery_and_never_mass_revokes`.
     fn migrate_schema(conn: &mut Connection) -> Result<()> {
-        let version: i64 = conn
+        // Acquire SQLite's writer lock before reading schema state. Another
+        // opener may complete the migration while this connection waits, so
+        // every decision below must use the version visible after the lock.
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .context("begin cert-ledger schema transaction")?;
+        let version: i64 = tx
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .context("read cert-ledger schema version")?;
         if version == SCHEMA_VERSION {
-            return Ok(());
+            return tx
+                .commit()
+                .context("finish cert-ledger schema version check");
         }
         if version > SCHEMA_VERSION {
             // Fail closed: a ledger written by a newer build may use states
@@ -669,7 +690,7 @@ impl CertLedger {
             );
         }
 
-        let existing: i64 = conn
+        let existing: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'issued_certs'",
                 [],
@@ -678,57 +699,38 @@ impl CertLedger {
             .context("probe for an existing issued_certs table")?;
 
         if existing == 0 {
-            // Fresh ledger: create at the current schema and stamp it, so this
-            // path never looks like a pre-versioned table on the next open.
+            // Fresh ledger: create the full schema and version atomically, so
+            // this path never looks pre-versioned after a partial create.
             let grants = refresh_grants_schema();
-            conn.execute_batch(&format!(
+            tx.execute_batch(&format!(
                 "CREATE TABLE IF NOT EXISTS issued_certs ({ISSUED_CERTS_COLUMNS});
                  {ISSUED_CERTS_INDEXES}
                  {grants}
+                 {REFRESH_PROVIDER_BINDINGS_SCHEMA}
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))
             .context("create cert-ledger schema")?;
-            return Ok(());
+            return tx.commit().context("commit cert-ledger schema creation");
         }
 
-        if version == 2 || version == 3 {
-            // `issued_certs` is already current. v3 only adds the grant table;
-            // v4 only rebuilds that table to add attempt state. Neither may
-            // reach the rebuild below, whose `delivered_at` backfill would
-            // mark every undelivered certificate delivered.
-            let tx = conn
-                .transaction()
-                .context("begin cert-ledger schema migration")?;
-            if version == 2 {
-                let grants = refresh_grants_schema();
-                tx.execute_batch(&format!(
-                    "{grants}
-                     PRAGMA user_version = {SCHEMA_VERSION};"
-                ))
-                .context("add the cert-ledger refresh_grants table")?;
-            } else {
-                tx.execute_batch(&format!(
-                    "CREATE TABLE {REFRESH_GRANTS_MIGRATION_TABLE} ({REFRESH_GRANTS_COLUMNS});
-                     INSERT INTO {REFRESH_GRANTS_MIGRATION_TABLE}
-                         (alias, device_id, issuer, client_id, principal, client_auth,
-                          refresh_token, created_at, grant_id, version, in_flight, uncertain)
-                     SELECT alias, device_id, issuer, client_id, principal, client_auth,
-                            refresh_token, created_at, lower(hex(randomblob(16))), 1, 0, 0
-                     FROM refresh_grants;
-                     DROP TABLE refresh_grants;
-                     ALTER TABLE {REFRESH_GRANTS_MIGRATION_TABLE} RENAME TO refresh_grants;
-                     CREATE INDEX IF NOT EXISTS idx_refresh_grants_device
-                         ON refresh_grants(device_id);
-                     PRAGMA user_version = {SCHEMA_VERSION};"
-                ))
-                .context("add refresh-grant attempt state")?;
+        if (2..=4).contains(&version) {
+            // `issued_certs` is already current. Keep all certificate and
+            // delivery state untouched, while replacing unprovable v3/v4
+            // refresh grants and creating the v5 metadata atomically.
+            if version >= 3 {
+                tx.execute_batch("DROP TABLE refresh_grants;")
+                    .context("discard legacy refresh grants without provider history")?;
             }
+            let grants = refresh_grants_schema();
+            tx.execute_batch(&format!(
+                "{grants}
+                 {REFRESH_PROVIDER_BINDINGS_SCHEMA}
+                 PRAGMA user_version = {SCHEMA_VERSION};"
+            ))
+            .context("add cert-ledger refresh-provider metadata")?;
             return tx.commit().context("commit cert-ledger schema migration");
         }
 
-        let tx = conn
-            .transaction()
-            .context("begin cert-ledger schema migration")?;
         let grants = refresh_grants_schema();
         tx.execute_batch(&format!(
             "CREATE TABLE {MIGRATION_TABLE} ({ISSUED_CERTS_COLUMNS});
@@ -738,6 +740,7 @@ impl CertLedger {
              ALTER TABLE {MIGRATION_TABLE} RENAME TO issued_certs;
              {ISSUED_CERTS_INDEXES}
              {grants}
+             {REFRESH_PROVIDER_BINDINGS_SCHEMA}
              PRAGMA user_version = {SCHEMA_VERSION};"
         ))
         .with_context(|| {
@@ -4552,7 +4555,7 @@ mod tests {
 
         let led = CertLedger::open(dir.path(), None).unwrap();
 
-        // Migrated to v2, and every row's delivery stamped from its issuance.
+        // Migrated to the current schema, with legacy delivery backfilled from issuance.
         assert_eq!(user_version(dir.path()), SCHEMA_VERSION);
         assert_eq!(
             delivery_marks(dir.path()),
@@ -4589,11 +4592,11 @@ mod tests {
     }
 
     #[test]
-    fn migrating_a_v0_ledger_reaches_v2_in_one_pass() {
+    fn migrating_a_v0_ledger_reaches_current_schema_in_one_pass() {
         // The other early-adopter shape. v0 (narrow CHECK) and v1 (wide CHECK)
         // differ only in a constraint and neither has delivered_at, so ONE
-        // rebuild has to carry either of them all the way to v2 - there is no
-        // v0 -> v1 -> v2 staircase to fall back on.
+        // rebuild has to carry either of them to the current schema - there is
+        // no intermediate-version staircase to fall back on.
         let dir = tempfile::tempdir().unwrap();
         create_v0_ledger(dir.path());
         assert_eq!(user_version(dir.path()), 0);
@@ -5201,61 +5204,13 @@ mod tests {
     }
 
     #[test]
-    fn older_and_fresh_ledgers_carry_the_grant_table() {
-        let fresh = tempfile::tempdir().unwrap();
-        CertLedger::open(fresh.path(), None).unwrap();
-        let v1 = tempfile::tempdir().unwrap();
-        create_v1_ledger(v1.path(), 1);
-        CertLedger::open(v1.path(), None).unwrap();
-        let v0 = tempfile::tempdir().unwrap();
-        create_v0_ledger(v0.path());
-        CertLedger::open(v0.path(), None).unwrap();
-        for dir in [fresh.path(), v1.path(), v0.path()] {
-            assert_eq!(user_version(dir), SCHEMA_VERSION);
-            let conn = Connection::open(dir.join("tls").join("ledger.db")).unwrap();
-            let tables: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'refresh_grants'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(tables, 1, "{}", dir.display());
-        }
-    }
-
-    #[test]
-    fn a_stored_grant_with_an_unknown_client_authentication_is_refused() {
-        let keys = tempfile::tempdir().unwrap();
-        let store = SecretStore::new(keys.path(), true);
-        let led = CertLedger::open_in_memory(None).unwrap();
-        led.record_issued_with_refresh_grant(
-            &live_entry("fp1", "dev_a"),
-            &sealed(&store, "corp", "alice", "rt"),
-        )
-        .unwrap();
-        // The CHECK constraint keeps other values out of the column; a grant
-        // read back is still parsed strictly rather than defaulted.
-        assert!(client_auth_from_db("none").is_err());
-        assert_eq!(
-            client_auth_to_db(ClientAuthentication::ClientSecretBasic).unwrap(),
-            "client_secret_basic"
-        );
-        assert!(
-            led.conn
-                .lock()
-                .execute("UPDATE refresh_grants SET client_auth = 'none'", [])
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn a_v3_ledger_gains_refresh_state_without_losing_the_grant_or_delivery() {
-        // v3 -> v4 adds the version, in-flight marker and uncertain flag. It
-        // must not rebuild issued_certs: that backfill would mark an
-        // undelivered certificate delivered.
+    fn a_v3_ledger_discards_unproven_grants_without_losing_delivery_evidence() {
+        // v3 is the exact legacy shape before attempt-state columns existed.
+        // Its refresh token must be discarded because no provider-binding
+        // history can be proved, without rebuilding issued_certs.
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("tls")).unwrap();
+        let issued_at = now_unix();
         {
             let conn = Connection::open(dir.path().join("tls").join("ledger.db")).unwrap();
             conn.execute_batch(
@@ -5289,6 +5244,271 @@ mod tests {
                 "INSERT INTO issued_certs
                      (fingerprint, device_id, token_hash, not_before, not_after, status, issued_at,
                       actor, delivered_at)
+                 VALUES ('fpUndeliveredV3', 'devU', '', 1, ?1, 'active', ?2, 'operator', NULL),
+                        ('fpLiveV3', 'dev_a', '', 1, ?1, 'active', ?2, 'operator', ?2)",
+                params![issued_at + 86_400, issued_at],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO refresh_grants
+                     (alias, device_id, issuer, client_id, principal, client_auth, refresh_token,
+                      created_at)
+                 VALUES ('corp', 'dev_a', 'https://idp.example', 'zeroclaw-cli', 'oidc:alice',
+                         'client_secret_post', 'enc2:legacy-token', 10)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let ledger = CertLedger::open(dir.path(), None).unwrap();
+        assert_eq!(user_version(dir.path()), SCHEMA_VERSION);
+        assert!(
+            grant_rows(&ledger).is_empty(),
+            "legacy v3 grant must be discarded"
+        );
+        assert_eq!(
+            delivery_marks(dir.path()),
+            vec![
+                ("fpLiveV3".to_string(), Some(issued_at)),
+                ("fpUndeliveredV3".to_string(), None),
+            ],
+            "migration must preserve delivery evidence and the undelivered state"
+        );
+        let binding_rows: i64 = ledger
+            .conn
+            .lock()
+            .query_row("SELECT COUNT(*) FROM refresh_provider_bindings", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(binding_rows, 0, "migration creates metadata, not policy");
+    }
+
+    struct MigrationBusyGate {
+        waiting: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+        reported: bool,
+    }
+
+    static MIGRATION_BUSY_GATE: std::sync::Mutex<Option<MigrationBusyGate>> =
+        std::sync::Mutex::new(None);
+
+    fn migration_busy_handler(_retry_count: i32) -> bool {
+        let mut gate = MIGRATION_BUSY_GATE.lock().unwrap();
+        let Some(gate) = gate.as_mut() else {
+            return false;
+        };
+        if !gate.reported {
+            gate.reported = true;
+            gate.waiting.send(()).unwrap();
+            gate.resume.recv().unwrap();
+        }
+        true
+    }
+
+    #[test]
+    fn a_concurrent_migration_rechecks_schema_after_waiting_for_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tls")).unwrap();
+        let db_path = dir.path().join("tls").join("ledger.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE issued_certs (
+                     fingerprint TEXT PRIMARY KEY,
+                     device_id   TEXT NOT NULL,
+                     token_hash  TEXT NOT NULL DEFAULT '',
+                     not_before  INTEGER NOT NULL,
+                     not_after   INTEGER NOT NULL,
+                     status      TEXT NOT NULL DEFAULT 'active',
+                     issued_at   INTEGER NOT NULL,
+                     actor       TEXT NOT NULL,
+                     delivered_at INTEGER
+                 );
+                 CREATE TABLE refresh_grants (
+                     alias         TEXT NOT NULL,
+                     device_id     TEXT NOT NULL,
+                     issuer        TEXT NOT NULL,
+                     client_id     TEXT NOT NULL,
+                     principal     TEXT NOT NULL,
+                     client_auth   TEXT NOT NULL
+                                       CHECK(client_auth IN ('client_secret_basic','client_secret_post')),
+                     refresh_token TEXT NOT NULL,
+                     created_at    INTEGER NOT NULL,
+                     grant_id      TEXT NOT NULL UNIQUE,
+                     version       INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+                     in_flight     INTEGER NOT NULL DEFAULT 0 CHECK(in_flight IN (0, 1)),
+                     uncertain     INTEGER NOT NULL DEFAULT 0 CHECK(uncertain IN (0, 1)),
+                     PRIMARY KEY (alias, device_id)
+                 );
+                 CREATE INDEX idx_refresh_grants_device ON refresh_grants(device_id);
+                 PRAGMA user_version = 4;"
+            )
+            .unwrap();
+        }
+
+        // Prepare both on-disk connections before acquiring the writer so the
+        // only contention below is the migration's schema transaction.
+        let mut contender = Connection::open(&db_path).unwrap();
+        CertLedger::configure_connection(&contender).unwrap();
+        let mut writer = Connection::open(&db_path).unwrap();
+        let writer_tx = writer
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        *MIGRATION_BUSY_GATE.lock().unwrap() = Some(MigrationBusyGate {
+            waiting: waiting_tx,
+            resume: resume_rx,
+            reported: false,
+        });
+        contender
+            .busy_handler(Some(migration_busy_handler))
+            .unwrap();
+        let opener = std::thread::spawn(move || CertLedger::migrate_schema(&mut contender));
+
+        // The busy-handler notification proves the opener has reached SQLite's
+        // lock wait while the database is still v4. Advance the schema while it
+        // is blocked, then release it; a correct opener reads user_version only
+        // after it acquires the IMMEDIATE transaction.
+        waiting_rx.recv().unwrap();
+        writer_tx
+            .execute_batch(&format!(
+                "DROP TABLE refresh_grants;
+                 {}
+                 {REFRESH_PROVIDER_BINDINGS_SCHEMA}
+                 PRAGMA user_version = {SCHEMA_VERSION};",
+                refresh_grants_schema()
+            ))
+            .unwrap();
+        writer_tx.commit().unwrap();
+        resume_tx.send(()).unwrap();
+
+        opener
+            .join()
+            .expect("migration thread must not panic")
+            .expect("opener must accept the schema committed while it waited");
+        *MIGRATION_BUSY_GATE.lock().unwrap() = None;
+        assert_eq!(user_version(dir.path()), SCHEMA_VERSION);
+        let conn = Connection::open(&db_path).unwrap();
+        let incarnation_columns: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('refresh_grants')
+                     WHERE name = 'provider_incarnation'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(incarnation_columns, 1);
+    }
+
+    #[test]
+    fn fresh_and_migrated_ledgers_have_v5_refresh_metadata() {
+        let fresh = tempfile::tempdir().unwrap();
+        CertLedger::open(fresh.path(), None).unwrap();
+        let v1 = tempfile::tempdir().unwrap();
+        create_v1_ledger(v1.path(), 1);
+        CertLedger::open(v1.path(), None).unwrap();
+        let v0 = tempfile::tempdir().unwrap();
+        create_v0_ledger(v0.path());
+        CertLedger::open(v0.path(), None).unwrap();
+        for dir in [fresh.path(), v1.path(), v0.path()] {
+            assert_eq!(user_version(dir), SCHEMA_VERSION);
+            let conn = Connection::open(dir.join("tls").join("ledger.db")).unwrap();
+            for table in ["refresh_grants", "refresh_provider_bindings"] {
+                let tables: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                        [table],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(tables, 1, "{table} in {}", dir.display());
+            }
+            let incarnation_columns: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('refresh_grants')
+                         WHERE name = 'provider_incarnation' AND type = 'TEXT' AND \"notnull\" = 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(incarnation_columns, 1, "{}", dir.display());
+        }
+    }
+
+    #[test]
+    fn a_stored_grant_with_an_unknown_client_authentication_is_refused() {
+        let keys = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(keys.path(), true);
+        let led = CertLedger::open_in_memory(None).unwrap();
+        led.record_issued_with_refresh_grant(
+            &live_entry("fp1", "dev_a"),
+            &sealed(&store, "corp", "alice", "rt"),
+        )
+        .unwrap();
+        // The CHECK constraint keeps other values out of the column; a grant
+        // read back is still parsed strictly rather than defaulted.
+        assert!(client_auth_from_db("none").is_err());
+        assert_eq!(
+            client_auth_to_db(ClientAuthentication::ClientSecretBasic).unwrap(),
+            "client_secret_basic"
+        );
+        assert!(
+            led.conn
+                .lock()
+                .execute("UPDATE refresh_grants SET client_auth = 'none'", [])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_v4_ledger_discards_unproven_grants_without_losing_delivery_evidence() {
+        // v4 -> v5 adds provider-incarnation metadata, but a legacy grant has
+        // no provable binding history and must be discarded. It must not
+        // rebuild issued_certs: that backfill would mark an undelivered
+        // certificate delivered.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tls")).unwrap();
+        {
+            let conn = Connection::open(dir.path().join("tls").join("ledger.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE issued_certs (
+                     fingerprint TEXT PRIMARY KEY,
+                     device_id   TEXT NOT NULL,
+                     token_hash  TEXT NOT NULL DEFAULT '',
+                     not_before  INTEGER NOT NULL,
+                     not_after   INTEGER NOT NULL,
+                     status      TEXT NOT NULL DEFAULT 'active',
+                     issued_at   INTEGER NOT NULL,
+                     actor       TEXT NOT NULL,
+                     delivered_at INTEGER
+                 );
+                 CREATE TABLE refresh_grants (
+                     alias         TEXT NOT NULL,
+                     device_id     TEXT NOT NULL,
+                     issuer        TEXT NOT NULL,
+                     client_id     TEXT NOT NULL,
+                     principal     TEXT NOT NULL,
+                     client_auth   TEXT NOT NULL
+                                       CHECK(client_auth IN ('client_secret_basic','client_secret_post')),
+                     refresh_token TEXT NOT NULL,
+                     created_at    INTEGER NOT NULL,
+                     grant_id      TEXT NOT NULL UNIQUE,
+                     version       INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+                     in_flight     INTEGER NOT NULL DEFAULT 0 CHECK(in_flight IN (0, 1)),
+                     uncertain     INTEGER NOT NULL DEFAULT 0 CHECK(uncertain IN (0, 1)),
+                     PRIMARY KEY (alias, device_id)
+                 );
+                 CREATE INDEX idx_refresh_grants_device ON refresh_grants(device_id);
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO issued_certs
+                     (fingerprint, device_id, token_hash, not_before, not_after, status, issued_at,
+                      actor, delivered_at)
                  VALUES ('fpUndelivered', 'devU', '', 1, ?1, 'active', ?2, 'operator', NULL),
                         ('fpLive', 'dev_a', '', 1, ?1, 'active', ?2, 'operator', ?2)",
                 params![now_unix() + 86_400, now_unix()],
@@ -5297,51 +5517,88 @@ mod tests {
             conn.execute(
                 "INSERT INTO refresh_grants
                      (alias, device_id, issuer, client_id, principal, client_auth, refresh_token,
-                      created_at)
+                      created_at, grant_id, version, in_flight, uncertain)
                  VALUES ('corp', 'dev_a', 'https://idp.example', 'zerocode-cli', 'oidc:alice',
-                         'client_secret_post', 'enc2:sealed-token', 10)",
+                         'client_secret_post', 'enc2:sealed-token', 10, 'grant-v4', 7, 1, 1)",
                 [],
             )
             .unwrap();
         }
         let led = CertLedger::open(dir.path(), None).unwrap();
         assert_eq!(user_version(dir.path()), SCHEMA_VERSION);
-        let delivered: Option<i64> = led
+        let live_issued_at: i64 = led
             .conn
             .lock()
             .query_row(
-                "SELECT delivered_at FROM issued_certs WHERE fingerprint = 'fpUndelivered'",
+                "SELECT issued_at FROM issued_certs WHERE fingerprint = 'fpLive'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(delivered, None, "migration must not backfill delivery");
-        let index_column: String = led
-            .conn
-            .lock()
-            .query_row("PRAGMA index_info(idx_refresh_grants_device)", [], |r| {
-                r.get(2)
-            })
-            .unwrap();
-        assert_eq!(index_column, "device_id");
-        let (token, grant_id, version, in_flight, uncertain): (String, String, i64, i64, i64) = led
-            .conn
-            .lock()
+        assert_eq!(
+            delivery_marks(dir.path()),
+            vec![
+                ("fpLive".to_string(), Some(live_issued_at)),
+                ("fpUndelivered".to_string(), None),
+            ],
+            "migration must preserve both delivery evidence and the undelivered state"
+        );
+        assert_eq!(
+            stored_rows(dir.path()),
+            vec![
+                ("fpLive".to_string(), "active".to_string()),
+                ("fpUndelivered".to_string(), "active".to_string()),
+            ],
+            "migration must preserve certificate rows"
+        );
+        assert!(
+            grant_rows(&led).is_empty(),
+            "a pre-migration grant without provable provider history must be discarded"
+        );
+
+        let conn = led.conn.lock();
+        let binding_table_count: i64 = conn
             .query_row(
-                "SELECT refresh_token, grant_id, version, in_flight, uncertain
-                     FROM refresh_grants WHERE alias = 'corp' AND device_id = 'dev_a'",
+                "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'table' AND name = 'refresh_provider_bindings'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(token, "enc2:sealed-token");
-        assert!(
-            !grant_id.is_empty(),
-            "a migrated grant needs its own identity"
+        assert_eq!(binding_table_count, 1);
+        let binding_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM refresh_provider_bindings", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(binding_rows, 0, "migration creates metadata, not policy");
+        let binding_columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('refresh_provider_bindings') ORDER BY cid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            binding_columns,
+            [
+                "alias",
+                "issuer",
+                "client_id",
+                "incarnation",
+                "fence_ticket"
+            ]
         );
-        assert_eq!(version, 1);
-        assert_eq!(in_flight, 0);
-        assert_eq!(uncertain, 0);
+        let (column_type, not_null): (String, i64) = conn
+            .query_row(
+                "SELECT type, \"notnull\" FROM pragma_table_info('refresh_grants')
+                     WHERE name = 'provider_incarnation'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(column_type.to_ascii_uppercase(), "TEXT");
+        assert_eq!(not_null, 0, "the intermediate v5 attachment may be absent");
     }
 
     #[test]
@@ -5494,7 +5751,7 @@ mod tests {
     #[test]
     fn the_documented_downgrade_leaves_a_v2_ledger_with_every_certificate() {
         // secure-transport.md, "Upgrading an existing issued-cert ledger".
-        const DOWNGRADE: &str = "DROP TABLE refresh_grants; PRAGMA user_version = 2;";
+        const DOWNGRADE: &str = "DROP TABLE refresh_grants; DROP TABLE refresh_provider_bindings; PRAGMA user_version = 2;";
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
         let dir = tempfile::tempdir().unwrap();
