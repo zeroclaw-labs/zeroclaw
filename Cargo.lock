@@ -2408,7 +2408,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -13995,6 +13995,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-a2a"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "futures-util",
+ "parking_lot",
+ "reqwest 0.12.28",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "wiremock",
+ "zeroclaw-infra",
+]
+
+[[package]]
 name = "zeroclaw-api"
 version = "0.9.0"
 dependencies = [
@@ -14287,6 +14309,7 @@ dependencies = [
  "tower-http",
  "uuid",
  "wiremock",
+ "zeroclaw-a2a",
  "zeroclaw-api",
  "zeroclaw-channels",
  "zeroclaw-config",
@@ -14928,6 +14951,7 @@ dependencies = [
  "which",
  "windows-sys 0.61.2",
  "wiremock",
+ "zeroclaw-a2a",
  "zeroclaw-api",
  "zeroclaw-config",
  "zeroclaw-infra",
