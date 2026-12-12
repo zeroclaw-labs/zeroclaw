@@ -658,11 +658,26 @@ fn authority_endpoint(
 pub(crate) struct PluginEgressHooks {
     scope: PluginInstanceScope,
     egress: Option<EgressHostService>,
+    responses: crate::component::ResponseSignal,
 }
 
 impl PluginEgressHooks {
     pub(crate) fn new(scope: PluginInstanceScope, egress: Option<EgressHostService>) -> Self {
-        Self { scope, egress }
+        Self {
+            scope,
+            egress,
+            responses: crate::component::ResponseSignal::default(),
+        }
+    }
+
+    /// Raise `responses` whenever one of this store's requests is answered.
+    #[must_use]
+    pub(crate) fn with_response_signal(
+        mut self,
+        responses: crate::component::ResponseSignal,
+    ) -> Self {
+        self.responses = responses;
+        self
     }
 }
 
@@ -740,9 +755,14 @@ impl WasiHttpHooks for PluginEgressHooks {
             + Send,
     > {
         let outcome = self.dispatch(request, SendTimeouts::from_options(options));
+        let responses = self.responses.clone();
         Box::new(async move {
+            let outcome = outcome.await;
+            // The guest may have left this request open when its call
+            // returned. Success or failure, it has an answer to collect now.
+            responses.raise();
             let SentResponse { response, worker } =
-                outcome.await.map_err(wasmtime_wasi_http::Error::from)?;
+                outcome.map_err(wasmtime_wasi_http::Error::from)?;
             // The worker drives the hyper connection that streams this
             // response's body, and it holds the instance's connection slot.
             // `wasi:http` spawns the returned future and keeps it for as long
@@ -1615,6 +1635,42 @@ mod tests {
             Poll::Ready(Ok(sent)) => panic!("expected a synchronous denial, got: {sent:?}"),
             Poll::Pending => panic!("expected a synchronous denial, got a pending send"),
         }
+    }
+
+    /// An answered request raises the store's response signal, whatever the
+    /// answer is, so the channel poll loop asks a guest that left the request
+    /// open to collect it. The raise is kept until somebody waits, and it is one
+    /// raise, not a level that stays up.
+    #[tokio::test]
+    async fn an_answered_request_raises_the_response_signal() {
+        let responses = crate::component::ResponseSignal::default();
+        let mut hooks = hooks(None).with_response_signal(responses.clone());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), responses.raised())
+                .await
+                .is_err(),
+            "nothing has been answered yet"
+        );
+
+        let answer = Box::into_pin(hooks.send_request(
+            request("http://example.com/"),
+            None,
+            Box::new(std::future::ready(Ok(()))),
+        ));
+        assert!(
+            answer.await.is_err(),
+            "a store with no egress service refuses the request"
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), responses.raised())
+            .await
+            .expect("the answer raised the signal");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), responses.raised())
+                .await
+                .is_err(),
+            "one answer is one raise"
+        );
     }
 
     /// Deny-by-default is answered synchronously, before a task is spawned and
