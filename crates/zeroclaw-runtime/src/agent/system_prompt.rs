@@ -590,7 +590,8 @@ pub fn finalize_system_prompt(mut prompt: String, max_chars: usize) -> String {
     if max_chars > 0 && prompt.chars().count() > max_chars {
         let identity_zone = project_context_zone(&prompt);
         let total_zone_chars = identity_zone
-            .map(|(zone_start, zone_end)| prompt[zone_start..zone_end].chars().count());
+            .and_then(|(zone_start, zone_end)| prompt.get(zone_start..zone_end))
+            .map(|zone| zone.chars().count());
         let dropped_sections = identity_zone.map_or_else(Vec::new, |(_, zone_end)| {
             section_headers_after(&prompt, zone_end)
         });
@@ -614,12 +615,8 @@ pub fn finalize_system_prompt(mut prompt: String, max_chars: usize) -> String {
             // This preserves the full orientation whenever possible without
             // violating the configured prompt ceiling for very small budgets.
             let end = max_chars.min(TIMESTAMP_ORIENTATION.chars().count());
-            let byte_end = TIMESTAMP_ORIENTATION
-                .char_indices()
-                .nth(end)
-                .map_or(TIMESTAMP_ORIENTATION.len(), |(index, _)| index);
             prompt.clear();
-            prompt.push_str(&TIMESTAMP_ORIENTATION[..byte_end]);
+            prompt.extend(TIMESTAMP_ORIENTATION.chars().take(end));
         }
         // Measure the identity zone on the retained content alone, before the
         // orientation is re-appended, so `retained_chars` counts only prompt
@@ -669,9 +666,10 @@ fn project_context_zone(prompt: &str) -> Option<(usize, usize)> {
         .find("\n## Project Context")
         .map(|offset| offset + 1)
         .or_else(|| prompt.starts_with("## Project Context").then_some(0))?;
+    let (_, zone_and_after) = prompt.split_at_checked(start)?;
     let end = POST_IDENTITY_SECTION_MARKERS
         .iter()
-        .filter_map(|marker| prompt[start..].find(marker).map(|offset| start + offset))
+        .filter_map(|marker| zone_and_after.find(marker).map(|offset| start + offset))
         .min()
         .unwrap_or(prompt.len());
     Some((start, end))
@@ -679,7 +677,9 @@ fn project_context_zone(prompt: &str) -> Option<(usize, usize)> {
 
 /// Section headers (`## ` lines) at or after the byte offset, in order.
 fn section_headers_after(prompt: &str, offset: usize) -> Vec<String> {
-    prompt[offset.min(prompt.len())..]
+    prompt
+        .get(offset.min(prompt.len())..)
+        .unwrap_or_default()
         .lines()
         .filter_map(|line| line.strip_prefix("## "))
         .map(str::trim_end)
@@ -705,7 +705,12 @@ fn note_identity_zone_truncation(
         return;
     };
     let (present, retained_chars) = match project_context_zone(finalized) {
-        Some((start, end)) if start == zone_start => (true, finalized[start..end].chars().count()),
+        Some((start, end)) if start == zone_start => (
+            true,
+            finalized
+                .get(start..end)
+                .map_or(0, |zone| zone.chars().count()),
+        ),
         _ => (false, 0),
     };
     if present && retained_chars >= total_chars {
@@ -778,7 +783,7 @@ pub fn truncate_bootstrap_content(
         let injected = trimmed
             .char_indices()
             .nth(max_chars)
-            .map(|(idx, _)| &trimmed[..idx])
+            .and_then(|(idx, _)| trimmed.get(..idx))
             .unwrap_or(trimmed);
         (
             injected,

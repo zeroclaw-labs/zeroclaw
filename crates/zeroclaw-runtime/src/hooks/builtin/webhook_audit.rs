@@ -259,7 +259,10 @@ fn glob_matches(pattern: &str, text: &str) -> bool {
         if part.is_empty() {
             continue;
         }
-        if let Some(found) = text[pos..end_boundary].find(part) {
+        if let Some(found) = text
+            .get(pos..end_boundary)
+            .and_then(|window| window.find(part))
+        {
             pos += found + part.len();
         } else {
             return false;
@@ -296,7 +299,10 @@ fn truncate_args(args: Value, max_bytes: u64) -> Value {
         while end > 0 && !serialised.is_char_boundary(end) {
             end -= 1;
         }
-        Value::String(format!("{}...[truncated]", &serialised[..end]))
+        Value::String(format!(
+            "{}...[truncated]",
+            serialised.get(..end).unwrap_or_default()
+        ))
     }
 }
 

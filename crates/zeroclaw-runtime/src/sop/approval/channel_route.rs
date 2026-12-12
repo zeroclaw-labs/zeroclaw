@@ -130,14 +130,14 @@ pub fn unresolvable_approval_routes(
 fn render_template(template: &str, context: &serde_json::Value) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
-    while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("}}") else {
-            out.push_str(&rest[start..]);
+    while let Some((before, after)) = rest.split_once("{{") {
+        out.push_str(before);
+        let Some((path, after_close)) = after.split_once("}}") else {
+            out.push_str("{{");
+            out.push_str(after);
             return out;
         };
-        let path = after[..end].trim();
+        let path = path.trim();
         let mut value = context;
         let mut found = true;
         for key in path.split('.') {
@@ -155,7 +155,7 @@ fn render_template(template: &str, context: &serde_json::Value) -> String {
                 other => out.push_str(&other.to_string()),
             }
         }
-        rest = &after[end + 2..];
+        rest = after_close;
     }
     out.push_str(rest);
     out

@@ -2810,7 +2810,7 @@ async fn run_heartbeat_worker(
                             while end > 0 && !output.is_char_boundary(end) {
                                 end -= 1;
                             }
-                            &output[..end]
+                            output.get(..end).unwrap_or_default()
                         } else {
                             &output
                         };
@@ -3123,7 +3123,7 @@ fn load_heartbeat_session_context(config: &Config) -> Option<String> {
                 .take_while(|&i| i <= 500)
                 .last()
                 .unwrap_or(0);
-            format!("{}…", &msg.content[..truncate_at])
+            format!("{}…", msg.content.get(..truncate_at).unwrap_or_default())
         } else {
             msg.content.clone()
         };

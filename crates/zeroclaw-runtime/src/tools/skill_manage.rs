@@ -230,7 +230,7 @@ impl Tool for SkillViewTool {
                 let end = body.floor_char_boundary(BODY_PREVIEW_CHARS);
                 format!(
                     "{}…\n[truncated; full body is {} bytes]",
-                    &body[..end],
+                    body.get(..end).unwrap_or_default(),
                     body.len()
                 )
             } else {
@@ -755,8 +755,8 @@ async fn rollback_write(target: &Path, snapshot: Option<&[u8]>, target_existed: 
 fn split_front_matter(content: &str) -> Option<(String, String)> {
     let normalized = content.replace("\r\n", "\n");
     let rest = normalized.strip_prefix("---\n")?;
-    if let Some(idx) = rest.find("\n---\n") {
-        Some((rest[..idx].to_string(), rest[idx + 5..].to_string()))
+    if let Some((front, body)) = rest.split_once("\n---\n") {
+        Some((front.to_string(), body.to_string()))
     } else {
         rest.strip_suffix("\n---")
             .map(|front| (front.to_string(), String::new()))

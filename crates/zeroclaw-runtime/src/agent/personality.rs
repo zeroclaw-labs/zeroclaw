@@ -168,12 +168,8 @@ fn truncate_content(content: &str) -> (String, bool) {
     if content.chars().count() <= MAX_FILE_CHARS {
         return (content.to_string(), false);
     }
-    let truncated = content
-        .char_indices()
-        .nth(MAX_FILE_CHARS)
-        .map(|(idx, _)| &content[..idx])
-        .unwrap_or(content);
-    (truncated.to_string(), true)
+    let truncated: String = content.chars().take(MAX_FILE_CHARS).collect();
+    (truncated, true)
 }
 
 #[cfg(test)]

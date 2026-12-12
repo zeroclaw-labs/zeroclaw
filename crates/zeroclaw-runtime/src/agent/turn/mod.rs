@@ -595,7 +595,8 @@ impl ToolProtocolPrompts {
     /// transport; `max_chars` caps provider-bound requests (0 = no cap).
     pub(crate) fn with_max_chars(native: String, text: String, max_chars: usize) -> Self {
         let text_tools_section = tool_section_bounds(&text)
-            .map(|bounds| text[bounds].to_string())
+            .and_then(|bounds| text.get(bounds))
+            .map(str::to_string)
             .unwrap_or_default();
         let native_request = (max_chars > 0).then(|| {
             let mut native = native;
@@ -688,7 +689,7 @@ fn refresh_scoped_tool_protocol_prompt(
 
 fn tool_section_bounds(prompt: &str) -> Option<std::ops::Range<usize>> {
     let start = prompt.find("## Tools\n")?;
-    let following = &prompt[start..];
+    let (_, following) = prompt.split_at_checked(start)?;
     // A capped prompt may have lost `## Safety`; never let the section run
     // into the trailing timestamp orientation that the cap preserves.
     let end = following
@@ -808,21 +809,29 @@ fn apply_builtin_prompt_scope(
                 continue;
             }
             let mut cursor = 0;
-            while let Some(offset) = message.content[cursor..].find(heading) {
+            while let Some(offset) = message
+                .content
+                .get(cursor..)
+                .and_then(|rest| rest.find(heading))
+            {
                 let start = cursor + offset;
                 let body = start + heading.len();
-                let section_end = message.content[body..]
-                    .find("\n## ")
-                    .map_or(message.content.len(), |offset| body + offset);
-                let section_end = message.content[body..section_end]
-                    .find(crate::agent::prompt::TIMESTAMP_ORIENTATION)
-                    .map_or(section_end, |offset| body + offset);
+                let Some(after_heading) = message.content.get(body..) else {
+                    break;
+                };
+                let section = after_heading
+                    .split_once("\n## ")
+                    .map_or(after_heading, |(section, _)| section);
+                let section = section
+                    .split_once(crate::agent::prompt::TIMESTAMP_ORIENTATION)
+                    .map_or(section, |(section, _)| section);
+                let section_end = body + section.len();
                 let (end, complete) = if heading == "## Deferred Built-in Tools\n" {
                     let close = "</available-deferred-builtin-tools>";
-                    message.content[body..section_end]
-                        .find(close)
-                        .map_or((section_end, false), |offset| {
-                            (body + offset + close.len(), true)
+                    section
+                        .split_once(close)
+                        .map_or((section_end, false), |(listed, _)| {
+                            (body + listed.len() + close.len(), true)
                         })
                 } else {
                     (section_end, true)
@@ -832,7 +841,10 @@ fn apply_builtin_prompt_scope(
                 let replacement = if heading == "## Deferred Built-in Tools\n"
                     && complete
                     && !catalogue_inserted
-                    && catalogue.chars().count() <= message.content[start..end].chars().count()
+                    && message
+                        .content
+                        .get(start..end)
+                        .is_some_and(|current| catalogue.chars().count() <= current.chars().count())
                 {
                     catalogue_inserted = true;
                     catalogue
