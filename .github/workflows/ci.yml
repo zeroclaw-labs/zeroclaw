@@ -1687,6 +1687,17 @@ jobs:
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-mqtt --lib orchestrator::mqtt"
           - name: QQ
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-qq --lib qq::tests::health_check one_off_send_resolves_dotted_qq_alias deliver_announcement_routes_qq_to_qq_arm deliver_announcement_rejects_disabled_qq_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
+          - name: SimpleX
+            command: >-
+              cargo nextest run --locked -p zeroclaw-channels -p zeroclaw-providers
+              --no-default-features --features zeroclaw-channels/simplex-native-call
+              --lib --test live_voice_session --test transcription_stream
+              -E 'test(/simplex/) | binary(live_voice_session) | binary(transcription_stream)'
+          - name: SimpleX messaging
+            command: >-
+              cargo nextest run --locked -p zeroclaw-channels -p zeroclaw-config
+              --no-default-features --features zeroclaw-channels/channel-simplex --lib
+              -E 'test(/simplex/)'
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -2219,7 +2230,7 @@ jobs:
           printf 'value=%s\n' "$value" >> "$GITHUB_OUTPUT"
 
   web-permission-tests:
-    name: Web Permission Tests
+    name: Web Tests
     needs: [path-changes]
     if: needs.path-changes.outputs.web == 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -2240,32 +2251,42 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Install web dependencies
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         run: npm ci --ignore-scripts
       - name: Typecheck generated dashboard contract
+        if: needs.path-changes.outputs.web == 'true'
         run: cargo web check
       - name: Run dashboard logic tests
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         run: npm run test:logic
       - name: Run permission and catalog regressions
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         run: npm run test:permissions
       - name: Run turn-stream regressions
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         run: npm run test:contexts
       - name: Run run-surface regressions
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         run: npm run test:sops
       - name: Run SOP editor regressions
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         run: npm run test:sop-editor
       - name: Voice tests
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         run: npm run test:voice
       - name: Run dashboard sign-in regressions
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         run: npm run test:auth
       - name: Run mounted Canvas iframe and browser CSP regressions
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         env:
           REQUIRE_CHROMIUM: '1'
