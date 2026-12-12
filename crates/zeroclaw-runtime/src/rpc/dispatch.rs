@@ -11307,7 +11307,8 @@ impl RpcDispatcher {
             req.path.as_str(),
             "connections" | "models" | "model_presets" | "fallback"
         ) {
-            return self.handle_config_registry_key_delete(req).await;
+            // Keep the registry transaction out of the already large map-delete future.
+            return Box::pin(self.handle_config_registry_key_delete(req)).await;
         }
         let key_path = format!("{}.{}", req.path, req.key);
         zeroclaw_config::schema::reject_retired_provider_edit_path(
@@ -11675,14 +11676,13 @@ impl RpcDispatcher {
         } else {
             LiveSessionRefreshScope::SharedConstruction
         };
-        let revision = self
-            .commit_config_with_live_session_refresh(
-                working,
-                commit,
-                &scope,
-                RpcConfigCommitEffects::default(),
-            )
-            .await?;
+        let revision = Box::pin(self.commit_config_with_live_session_refresh(
+            working,
+            commit,
+            &scope,
+            RpcConfigCommitEffects::default(),
+        ))
+        .await?;
         to_result(ConfigMapKeyDeleteResult {
             path: req.path,
             key: req.key,

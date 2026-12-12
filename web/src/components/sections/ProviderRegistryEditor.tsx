@@ -20,6 +20,12 @@ function sectionDraft(document: ProviderRegistryDocument): RegistrySections {
  * change together. The server validates the typed candidate and preserves
  * unchanged masked credentials; the client never reconstructs dotted paths. */
 export default function ProviderRegistryEditor({ onSaved }: { onSaved: () => void }) {
+  const sectionLabels = {
+    connections: t('config.registry_connections'),
+    models: t('config.registry_models'),
+    model_presets: t('config.registry_model_presets'),
+    fallback: t('config.registry_fallback'),
+  } satisfies RegistrySections;
   const [params] = useSearchParams();
   const selectedModel = params.get('model');
   const requestedSection = selectedModel
@@ -130,11 +136,11 @@ export default function ProviderRegistryEditor({ onSaved }: { onSaved: () => voi
     <p className="text-sm text-pc-text-muted">{t('config.registry_help')}</p>
     {selectedModel && <p className="font-mono text-sm break-all">{selectedModel}</p>}
     <div className="flex flex-wrap gap-2" role="tablist">
-      {sections.map((key) => <Button key={key} role="tab" aria-selected={section === key} variant={section === key ? 'primary' : 'ghost'} onClick={() => setSection(key)}>{t(`config.registry_${key}`)}</Button>)}
+      {sections.map((key) => <Button key={key} role="tab" aria-selected={section === key} variant={section === key ? 'primary' : 'ghost'} onClick={() => setSection(key)}>{sectionLabels[key]}</Button>)}
     </div>
     {error && <p role="alert" className="text-status-error whitespace-pre-wrap">{error}</p>}
     {registry && drafts && <textarea
-      aria-label={t(`config.registry_${section}`)}
+      aria-label={sectionLabels[section]}
       className="w-full min-h-96 resize-y rounded border border-pc-border bg-pc-base text-pc-text p-3 font-mono text-sm"
       value={drafts[section]}
       disabled={saving || loading || refreshRequired}

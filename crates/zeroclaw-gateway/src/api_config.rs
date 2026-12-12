@@ -139,16 +139,17 @@ pub async fn handle_registry_put(
         Ok(authorization) => authorization,
         Err(denied) => return denied.into_response(),
     };
-    let mut candidate = commit.current_config();
-    if let Err(error) =
-        zeroclaw_config::provider_registry::editor::stage_persisted(&mut candidate, edit).await
-    {
+    // Staging and persistence both own full config values across awaits.
+    // Keep their futures out of the enclosing HTTP handler's stack frame.
+    let mut candidate = Box::new(commit.current_config());
+    let stage = zeroclaw_config::provider_registry::editor::stage_persisted(&mut candidate, edit);
+    if let Err(error) = Box::pin(stage).await {
         return error_response(ConfigApiError::new(
             ConfigApiCode::ValidationFailed,
             format!("{error:#}"),
         ));
     }
-    match persist_and_swap(&state, authorization, candidate, commit).await {
+    match Box::pin(persist_and_swap(&state, authorization, *candidate, commit)).await {
         Ok(_guard) => Json(serde_json::json!({ "saved": true })).into_response(),
         Err(response) => response,
     }
@@ -3409,9 +3410,10 @@ pub async fn handle_migrate(
         Ok(authorization) => authorization,
         Err(denied) => return denied.into_response(),
     };
-    let current = commit.current_config();
-    let config_path = current.config_path.clone();
-    let data_dir = current.data_dir.clone();
+    let (config_path, data_dir) = {
+        let current = state.config.read();
+        (current.config_path.clone(), current.data_dir.clone())
+    };
     // No reader guard survives the file reads; the commit retains serialization.
 
     let raw = match tokio::fs::read_to_string(&config_path).await {
@@ -3472,14 +3474,13 @@ pub async fn handle_migrate(
             // failure refuses the migration with the original file
             // untouched. There is no second save: the migrated file
             // written below IS the persisted config.
-            let mut prepared = match zeroclaw_config::schema::Config::prepare_from_migrated_toml(
+            let prepare = zeroclaw_config::schema::Config::prepare_from_migrated_toml(
                 &new_content,
                 &config_path,
                 &data_dir,
-            )
-            .await
-            {
-                Ok(config) => config,
+            );
+            let mut prepared = match Box::pin(prepare).await {
+                Ok(config) => Box::new(config),
                 Err(e) => {
                     return error_response(ConfigApiError::new(
                         ConfigApiCode::ValidationFailed,
@@ -3592,7 +3593,7 @@ pub async fn handle_migrate(
                     prepared.loaded_from = Some(replace_config_path.clone());
                     authorization.publish_persisted(&prepared);
                     commit
-                        .publish(revision, prepared)
+                        .publish(revision, *prepared)
                         .map_err(config_commit_publish_error)?;
                     pending_reload.store(true, std::sync::atomic::Ordering::Relaxed);
                     Ok(())

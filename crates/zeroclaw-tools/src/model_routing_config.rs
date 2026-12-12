@@ -4063,13 +4063,16 @@ preset = "chat.shared"
         let _env_guard = env_override_test_lock().await;
         let tmp = TempDir::new().unwrap();
         let cfg_path = tmp.path().join("config.toml");
-        let base = test_config(&tmp).await;
+        let mut saved = test_config(&tmp).await;
         const ALIAS: &str = "probe_removed_key_case";
         let server = MockServer::start().await;
 
-        let mut saved = (*base).clone();
         {
-            let entry = saved.providers.models.ensure("openai", ALIAS).unwrap();
+            let entry = Arc::make_mut(&mut saved)
+                .providers
+                .models
+                .ensure("openai", ALIAS)
+                .unwrap();
             entry.uri = Some(format!("{}/v1", server.uri()));
             entry.api_key = Some("sk-test-removed-key".to_string());
             entry.model = Some("gpt-before".to_string());
@@ -4079,7 +4082,7 @@ preset = "chat.shared"
             Arc::new(zeroclaw_config::migration::admit_test_input(&saved)),
             test_security(),
         );
-        let mut current = (*test_config(&tmp).await).clone();
+        let mut current = test_config(&tmp).await;
         let expected = zeroclaw_config::provider_registry::editor::snapshot(&current).unwrap();
         let mut registry = expected.clone();
         let connection = registry["models"][format!("openai.{ALIAS}")]["provider"]
@@ -4088,7 +4091,7 @@ preset = "chat.shared"
             .to_owned();
         registry["connections"][&connection]["auth"] = json!({"mode":"api_key"});
         zeroclaw_config::provider_registry::editor::stage(
-            &mut current,
+            Arc::make_mut(&mut current),
             zeroclaw_config::provider_registry::editor::RegistryEdit { expected, registry },
         )
         .unwrap();

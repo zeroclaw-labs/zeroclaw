@@ -2196,7 +2196,7 @@ pub(crate) mod tests {
                 (api_key_auth, "/generationConfig/maxOutputTokens"),
                 (&oauth_auth, "/request/generationConfig/maxOutputTokens"),
             ] {
-                let url = GeminiModelProvider::build_generate_content_url(model, auth);
+                let url = provider.build_generate_content_url(model, auth);
                 let request = provider
                     .build_generate_content_request(auth, &url, &body, model, true, None, None)
                     .unwrap()

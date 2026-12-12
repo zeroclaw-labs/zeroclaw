@@ -180,7 +180,7 @@ async def edit_during_stream(binary, root, env, expected, sibling):
         assert edit.returncode == 0, detail
 
 
-def verify_application(status, before, session_id):
+def verify_application(status, before, session_id, expected_outcome="applied_live"):
     revision = status["published_revision"]
     assert revision["epoch"] == before["epoch"], "daemon generation changed"
     assert revision["sequence"] == before["sequence"] + 1, "expected one published edit"
@@ -192,7 +192,7 @@ def verify_application(status, before, session_id):
     ]
     assert len(records) == 1, "expected one session-specific model acknowledgement"
     assert records[0]["revision"] == revision, "stale model acknowledgement"
-    assert records[0]["outcome"] == "applied_live", records[0]["outcome"]
+    assert records[0]["outcome"] == expected_outcome, records[0]["outcome"]
 
 
 def saved_selection(config):
@@ -222,6 +222,7 @@ async def check_switch(binary, root, env, expected, sessions, old, new):
     assert old.requests == ["support", "old", "support"], old.requests
     assert not new.requests, "a request switched providers before the old turn finished"
     if expected == "live":
+        verify_application(await research.status(), before, research.session_id, "pending")
         # Keep the old stream open beyond the legacy three-second lock timeout.
         await asyncio.sleep(max(0, V4_BUSY_TIMEOUT + 0.25 - elapsed))
         assert saved_selection(config) == "openai.new"

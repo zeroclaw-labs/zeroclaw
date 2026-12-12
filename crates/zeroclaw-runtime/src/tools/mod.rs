@@ -7762,7 +7762,6 @@ permissions = ["http_client"]
                 fixture.browser = browser.clone();
                 fixture.http_request = http.clone();
                 fixture.web_fetch = zeroclaw_config::schema::WebFetchConfig::default();
-                fixture.agents = HashMap::new();
                 std::sync::Arc::new(fixture)
             };
             (|| -> anyhow::Result<_> {
@@ -7868,7 +7867,6 @@ permissions = ["http_client"]
                 fixture.browser = browser.clone();
                 fixture.http_request = http.clone();
                 fixture.web_fetch = zeroclaw_config::schema::WebFetchConfig::default();
-                fixture.agents = HashMap::new();
                 std::sync::Arc::new(fixture)
             };
             (|| -> anyhow::Result<_> {
@@ -8096,7 +8094,6 @@ permissions = ["http_client"]
                 fixture.browser = browser.clone();
                 fixture.http_request = http.clone();
                 fixture.web_fetch = zeroclaw_config::schema::WebFetchConfig::default();
-                fixture.agents = HashMap::new();
                 std::sync::Arc::new(fixture)
             };
             (|| -> anyhow::Result<_> {
@@ -8151,8 +8148,8 @@ permissions = ["http_client"]
         let http = zeroclaw_config::schema::HttpRequestConfig::default();
         let mut cfg = test_config(&tmp);
         // Global is Compact; a runtime profile pins this agent to Full and the
-        // agent selects it via `runtime_profile`. The Full pin inlines skills
-        // eagerly, so read_skill must be omitted.
+        // agent selects it via `runtime_profile`. The enabled on-demand
+        // built-in still needs read_skill in Full mode.
         cfg.skills.prompt_injection_mode =
             zeroclaw_config::schema::SkillsPromptInjectionMode::Compact;
         cfg.runtime_profiles.insert(
@@ -8180,7 +8177,6 @@ permissions = ["http_client"]
                 fixture.browser = browser.clone();
                 fixture.http_request = http.clone();
                 fixture.web_fetch = zeroclaw_config::schema::WebFetchConfig::default();
-                fixture.agents = HashMap::new();
                 std::sync::Arc::new(fixture)
             };
             (|| -> anyhow::Result<_> {

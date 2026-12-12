@@ -7765,10 +7765,7 @@ mod sop_step_reassembly_tests {
         use zeroclaw_config::multi_agent::{
             AgentAlias, AgentMemoryConfig, MemoryBackendKind, PeerGroupConfig, PeerUsername,
         };
-        use zeroclaw_config::schema::{
-            AliasedAgentConfig, Config, ModelProviderConfig, OllamaModelProviderConfig,
-            RiskProfileConfig,
-        };
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
 
         struct StubChannel(Arc<AtomicUsize>);
         impl zeroclaw_api::attribution::Attributable for StubChannel {
@@ -7860,17 +7857,13 @@ mod sop_step_reassembly_tests {
                 ..RiskProfileConfig::default()
             },
         );
-        config.providers.models.ollama.insert(
-            "fixture".into(),
-            OllamaModelProviderConfig {
-                base: ModelProviderConfig {
-                    model: Some("fixture".into()),
-                    uri: Some(server.uri()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        );
+        config.providers = serde_json::from_value(serde_json::json!({
+            "connections": {"fixture": {"kind": "ollama", "uri": server.uri()}},
+            "models": {"ollama.fixture": {
+                "capability": "chat", "provider": "fixture", "model": "fixture"
+            }}
+        }))
+        .expect("valid SOP chat model");
         for alias in ["permitted", "unauthorized", "no-channel"] {
             config.agents.insert(
                 alias.into(),
