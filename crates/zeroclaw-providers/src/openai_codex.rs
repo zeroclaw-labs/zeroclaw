@@ -457,7 +457,10 @@ fn split_leading_number(text: &str) -> (Option<u32>, &str) {
     let end = text
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(text.len());
-    (text[..end].parse().ok(), &text[end..])
+    match text.split_at_checked(end) {
+        Some((digits, rest)) => (digits.parse().ok(), rest),
+        None => (None, text),
+    }
 }
 
 /// Convert chat history to Responses `(instructions, input)`.
@@ -1081,9 +1084,8 @@ fn parse_sse_turn(body: &str) -> anyhow::Result<ResponsesTurnResult> {
     let mut state = ResponsesStreamState::default();
     let mut remaining = body;
 
-    while let Some(idx) = remaining.find("\n\n") {
-        let chunk = &remaining[..idx];
-        remaining = &remaining[idx + 2..];
+    while let Some((chunk, rest)) = remaining.split_once("\n\n") {
+        remaining = rest;
         process_sse_chunk(chunk, &mut state)?;
     }
 
