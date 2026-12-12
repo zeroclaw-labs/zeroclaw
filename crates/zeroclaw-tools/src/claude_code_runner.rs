@@ -721,7 +721,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn successful_session_runs_ttl_cleanup() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -756,7 +755,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn expired_session_cleanup_propagates_tmux_failure() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();

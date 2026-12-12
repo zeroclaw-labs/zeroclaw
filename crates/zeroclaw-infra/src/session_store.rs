@@ -927,6 +927,7 @@ impl SessionBackend for SessionStore {
                 let last_activity = self.session_mtime(&key).map(DateTime::<Utc>::from)?;
                 Some(crate::session_backend::SessionMetadata {
                     name: None,
+                    title: None,
                     created_at: last_activity,
                     last_activity,
                     message_count: 0,

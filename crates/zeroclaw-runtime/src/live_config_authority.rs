@@ -1935,16 +1935,32 @@ mod tests {
         assert!(lifecycle.reserve_admission("alpha").is_ok());
     }
 
-    /// Spawning a process copies every open descriptor into the child until
-    /// it execs, another test's config lock included. A test that re-acquires
-    /// the lock right after releasing it could then find it still held, so
-    /// those tests hold this for reading, and a test that spawns holds it for
-    /// writing while its child runs.
-    static SPAWN_VS_LOCK_REACQUIRE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+    /// Takes the config lock again right after a test released it. Starting a
+    /// process copies every open descriptor into the child until it execs, and
+    /// tests anywhere in this binary start processes on other threads, so a
+    /// child can hold a lock released here for a moment. `AlreadyOwned` is
+    /// retried for a few seconds; any other error, or a lock still held after
+    /// that, fails the test.
+    fn take_again<T>(mut take: impl FnMut() -> Result<T>) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match take() {
+                Ok(taken) => return taken,
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<ConfigOwnershipError>(),
+                        Some(ConfigOwnershipError::AlreadyOwned { .. })
+                    ) && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("taking the config lock again failed: {error:#}"),
+            }
+        }
+    }
 
     #[test]
     fn config_ownership_is_exclusive_and_released_on_drop() {
-        let _no_spawn = SPAWN_VS_LOCK_REACQUIRE.blocking_read();
         let temp = tempfile::TempDir::new().unwrap();
         let first = ConfigOwnershipGuard::acquire(temp.path()).unwrap();
         assert!(matches!(
@@ -1952,7 +1968,7 @@ mod tests {
             Err(ConfigOwnershipError::AlreadyOwned { .. })
         ));
         drop(first);
-        ConfigOwnershipGuard::acquire(temp.path()).unwrap();
+        take_again(|| Ok(ConfigOwnershipGuard::acquire(temp.path())?));
     }
 
     #[cfg(unix)]
@@ -1976,7 +1992,6 @@ mod tests {
         // test subprocess so unrelated tests in the parent harness cannot
         // observe it.
         if std::env::var_os(CHILD_ENV).is_none() {
-            let _spawning = SPAWN_VS_LOCK_REACQUIRE.blocking_write();
             let output = std::process::Command::new(
                 std::env::current_exe().expect("test executable must be available"),
             )
@@ -2122,7 +2137,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
-        let _spawning = SPAWN_VS_LOCK_REACQUIRE.blocking_write();
         let temp = tempfile::TempDir::new().unwrap();
         let lock_dir = temp
             .path()
@@ -2864,7 +2878,6 @@ mod tests {
 
     #[tokio::test]
     async fn generation_drain_retains_process_ownership_until_cleanup_finishes() {
-        let _no_spawn = SPAWN_VS_LOCK_REACQUIRE.read().await;
         let temp = tempfile::TempDir::new().unwrap();
         let config = Config {
             data_dir: temp.path().to_path_buf(),
@@ -2894,12 +2907,11 @@ mod tests {
             authority.agent_lifecycle().reserve_turn("alpha").err(),
             Some(AgentAdmissionError::GenerationClosing)
         );
-        ConfigOwnershipGuard::acquire(temp.path()).unwrap();
+        take_again(|| Ok(ConfigOwnershipGuard::acquire(temp.path())?));
     }
 
     #[test]
     fn execution_capability_retains_process_ownership_after_authority_drop() {
-        let _no_spawn = SPAWN_VS_LOCK_REACQUIRE.blocking_read();
         let temp = tempfile::TempDir::new().unwrap();
         let config = Config {
             data_dir: temp.path().to_path_buf(),
@@ -2917,7 +2929,7 @@ mod tests {
             Err(ConfigOwnershipError::AlreadyOwned { .. })
         ));
         drop(capability);
-        assert!(ConfigOwnershipGuard::acquire(temp.path()).is_ok());
+        take_again(|| Ok(ConfigOwnershipGuard::acquire(temp.path())?));
     }
 
     #[test]
@@ -2992,7 +3004,6 @@ mod tests {
 
     #[tokio::test]
     async fn reload_transfers_process_ownership_without_release() {
-        let _no_spawn = SPAWN_VS_LOCK_REACQUIRE.read().await;
         let temp = tempfile::TempDir::new().unwrap();
         let config = Config {
             data_dir: temp.path().to_path_buf(),
@@ -3025,7 +3036,7 @@ mod tests {
         let next = LiveConfigAuthority::new_with_ownership(next_config, guard);
         assert!(next.agent_lifecycle().reserve_turn("alpha").is_ok());
         drop(next);
-        assert!(ConfigOwnershipGuard::acquire(temp.path()).is_ok());
+        take_again(|| Ok(ConfigOwnershipGuard::acquire(temp.path())?));
     }
 
     fn store_with_running_turn(
@@ -3115,7 +3126,7 @@ mod tests {
         let store = store_with_running_turn(temp.path());
         drop(first);
 
-        let second = LiveConfigAuthority::new_owned(owned_config(temp.path())).unwrap();
+        let second = take_again(|| LiveConfigAuthority::new_owned(owned_config(temp.path())));
 
         assert_eq!(
             store.get_session_state("s1").unwrap().unwrap().state,

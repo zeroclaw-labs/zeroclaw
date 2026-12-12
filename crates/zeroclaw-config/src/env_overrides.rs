@@ -232,7 +232,7 @@ fn resolve_path(tail: &str, config: &mut Config) -> Result<String> {
                     .with_attrs(::serde_json::json!({
                         "section": section.path,
                         "alias": alias,
-                        "error": format!("{}", e),
+                        "error": e,
                     })),
                 "env override alias rejected by validator"
             );

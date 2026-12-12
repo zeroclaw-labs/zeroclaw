@@ -431,7 +431,10 @@ fn open_private_desktop_subdir(
 
 #[cfg(windows)]
 #[link(name = "advapi32")]
-#[allow(non_snake_case)]
+#[expect(
+    non_snake_case,
+    reason = "Win32 FFI symbols preserve upstream C API names"
+)]
 unsafe extern "system" {
     fn GetSecurityInfo(
         handle: *mut std::ffi::c_void,
@@ -456,7 +459,10 @@ unsafe extern "system" {
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
-#[allow(non_snake_case)]
+#[expect(
+    non_snake_case,
+    reason = "Win32 FFI symbols preserve upstream C API names"
+)]
 unsafe extern "system" {
     fn LocalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
 }
@@ -1493,8 +1499,11 @@ async fn supervise_desktop_child(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .env(crate::restart::DESKTOP_SUPERVISED_ENV, "1")
-            .env(crate::restart::DESKTOP_RESTART_MARKER_ENV, &marker_path)
+            .env(zeroclaw_infra::restart::DESKTOP_SUPERVISED_ENV, "1")
+            .env(
+                zeroclaw_infra::restart::DESKTOP_RESTART_MARKER_ENV,
+                &marker_path,
+            )
             .kill_on_drop(true);
         #[cfg(windows)]
         let mut child = {
@@ -1551,7 +1560,9 @@ async fn supervise_desktop_child(
         finish_service_pipes(stdout_task, stderr_task, DESKTOP_PIPE_DRAIN_TIMEOUT).await;
         let status = outcome?;
         let marked_restart = consume_desktop_restart_marker(&marker_path)?;
-        if status.code() == Some(crate::restart::DESKTOP_RESTART_EXIT_CODE) && marked_restart {
+        if status.code() == Some(zeroclaw_infra::restart::DESKTOP_RESTART_EXIT_CODE)
+            && marked_restart
+        {
             continue;
         }
         if status.success() {
@@ -1567,7 +1578,7 @@ async fn supervise_desktop_child(
 /// a failed assignment is returned and the child cannot have spawned descendants.
 #[cfg(windows)]
 #[derive(Debug)]
-pub(crate) struct WindowsSpawnFailureGuard;
+pub struct WindowsSpawnFailureGuard;
 
 #[cfg(windows)]
 impl CommandWrapper for WindowsSpawnFailureGuard {
@@ -1726,7 +1737,7 @@ async fn wait_for_service_child(child: &mut Child) -> Result<std::process::ExitS
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SystemdUserLinger {
+pub enum SystemdUserLinger {
     Enabled,
     Disabled { user: String },
     Unknown,
@@ -1802,7 +1813,7 @@ fn detect_init_system() -> Result<InitSystem> {
     );
 }
 
-pub(crate) fn linux_systemd_runtime_present() -> bool {
+pub fn linux_systemd_runtime_present() -> bool {
     cfg!(target_os = "linux") && Path::new("/run/systemd/system").exists()
 }
 
@@ -2085,7 +2096,7 @@ pub fn status(config: &Config, init_system: InitSystem) -> Result<()> {
                 "❌ not loaded"
             }
         );
-        println!("Unit: {}", macos_service_file()?.display().to_string());
+        println!("Unit: {}", macos_service_file()?.display());
         return Ok(());
     }
 
@@ -2128,10 +2139,7 @@ fn status_linux(config: &Config, init_system: InitSystem) -> Result<()> {
             )
             .unwrap_or_else(|_| "unknown".into());
             println!("Service state: {}", out.trim());
-            println!(
-                "Unit: {}",
-                linux_systemd_unit_file(config)?.display().to_string()
-            );
+            println!("Unit: {}", linux_systemd_unit_file(config)?.display());
         }
         InitSystem::Openrc => {
             let out = run_capture(
@@ -2451,9 +2459,9 @@ pub fn uninstall(config: &Config, init_system: InitSystem) -> Result<()> {
         let file = macos_service_file()?;
         if file.exists() {
             fs::remove_file(&file)
-                .with_context(|| format!("Failed to remove {}", file.display().to_string()))?;
+                .with_context(|| format!("Failed to remove {}", file.display()))?;
         }
-        println!("✅ Service uninstalled ({})", file.display().to_string());
+        println!("✅ Service uninstalled ({})", file.display());
         return Ok(());
     }
 
@@ -2488,10 +2496,10 @@ fn uninstall_linux(config: &Config, init_system: InitSystem) -> Result<()> {
             let file = linux_service_file(config)?;
             if file.exists() {
                 fs::remove_file(&file)
-                    .with_context(|| format!("Failed to remove {}", file.display().to_string()))?;
+                    .with_context(|| format!("Failed to remove {}", file.display()))?;
             }
             let _ = run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]));
-            println!("✅ Service uninstalled ({})", file.display().to_string());
+            println!("✅ Service uninstalled ({})", file.display());
         }
         InitSystem::Openrc => {
             let init_script = Path::new("/etc/init.d/zeroclaw");
@@ -2503,9 +2511,8 @@ fn uninstall_linux(config: &Config, init_system: InitSystem) -> Result<()> {
                         "⚠️  Warning: Could not remove zeroclaw from OpenRC default runlevel: {err}"
                     );
                 }
-                fs::remove_file(init_script).with_context(|| {
-                    format!("Failed to remove {}", init_script.display().to_string())
-                })?;
+                fs::remove_file(init_script)
+                    .with_context(|| format!("Failed to remove {}", init_script.display()))?;
             }
             println!("✅ Service uninstalled (/etc/init.d/zeroclaw)");
         }
@@ -2737,10 +2744,7 @@ fn install_linux_systemd(config: &Config) -> Result<()> {
     fs::write(&file, unit)?;
     let _ = run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]));
     let _ = run_checked(Command::new("systemctl").args(["--user", "enable", "zeroclaw.service"]));
-    println!(
-        "✅ Installed systemd user service: {}",
-        file.display().to_string()
-    );
+    println!("✅ Installed systemd user service: {}", file.display());
     println!("   Start with: zeroclaw service start");
     warn_if_systemd_user_linger_disabled();
     Ok(())
@@ -2894,7 +2898,7 @@ fn chown_to_zeroclaw(path: &Path) -> Result<()> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
             "Failed to change ownership of {} to zeroclaw:zeroclaw: {}",
-            path.display().to_string(),
+            path.display(),
             stderr.trim(),
         );
     }
@@ -2917,7 +2921,7 @@ fn chown_recursive_to_zeroclaw(path: &Path) -> Result<()> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
             "Failed to recursively change ownership of {} to zeroclaw:zeroclaw: {}",
-            path.display().to_string(),
+            path.display(),
             stderr.trim(),
         );
     }
@@ -2931,22 +2935,18 @@ fn chown_recursive_to_zeroclaw(_path: &Path) -> Result<()> {
 }
 
 fn copy_dir_recursive(source: &Path, target: &Path) -> Result<()> {
-    fs::create_dir_all(target).with_context(|| {
-        format!(
-            "Failed to create directory {}",
-            target.display().to_string()
-        )
-    })?;
+    fs::create_dir_all(target)
+        .with_context(|| format!("Failed to create directory {}", target.display()))?;
 
     for entry in fs::read_dir(source)
-        .with_context(|| format!("Failed to read directory {}", source.display().to_string()))?
+        .with_context(|| format!("Failed to read directory {}", source.display()))?
     {
         let entry = entry?;
         let source_path = entry.path();
         let target_path = target.join(entry.file_name());
         let file_type = entry
             .file_type()
-            .with_context(|| format!("Failed to inspect {}", source_path.display().to_string()))?;
+            .with_context(|| format!("Failed to inspect {}", source_path.display()))?;
 
         if file_type.is_dir() {
             copy_dir_recursive(&source_path, &target_path)?;
@@ -2957,7 +2957,7 @@ fn copy_dir_recursive(source: &Path, target: &Path) -> Result<()> {
             fs::copy(&source_path, &target_path).with_context(|| {
                 format!(
                     "Failed to copy file {} -> {}",
-                    source_path.display().to_string(),
+                    source_path.display(),
                     target_path.display()
                 )
             })?;
@@ -3012,7 +3012,7 @@ fn migrate_openrc_runtime_state_if_needed(config_dir: &Path) -> Result<()> {
     copy_dir_recursive(&source_dir, config_dir)?;
     println!(
         "✅ Migrated runtime state from {} to {}",
-        source_dir.display().to_string(),
+        source_dir.display(),
         config_dir.display()
     );
     Ok(())
@@ -3091,7 +3091,7 @@ fn ensure_openrc_runtime_path_writable(path: &Path) -> Result<()> {
         bail!(
             "OpenRC runtime user 'zeroclaw' cannot write {} ({details}). \
              Re-run `sudo zeroclaw service install` and ensure ownership is zeroclaw:zeroclaw.",
-            path.display().to_string(),
+            path.display(),
         );
     }
 
@@ -3127,7 +3127,7 @@ fn warn_if_binary_in_home(exe_path: &Path) {
             "⚠️  Warning: Binary path '{}' appears to be in a user home directory.\n\
              For system-wide OpenRC service, consider installing to /usr/local/bin:\n\
              sudo cp '{}' /usr/local/bin/zeroclaw",
-            exe_path.display().to_string(),
+            exe_path.display(),
             exe_path.display()
         );
     }
@@ -3167,8 +3167,8 @@ start_pre() {{
     checkpath --directory --owner zeroclaw:zeroclaw --mode 0750 /var/lib/zeroclaw
 }}
 "#,
-        exe = exe_path.display().to_string(),
-        config_dir = config_dir.display().to_string(),
+        exe = exe_path.display(),
+        config_dir = config_dir.display(),
         output_logger = output_logger,
         error_logger = error_logger,
         stop_timeout = SHUTDOWN_DRAIN_BUDGET_SECS,
@@ -3209,37 +3209,27 @@ fn install_linux_openrc(config: &Config) -> Result<()> {
 
     if !config_dir.exists() {
         fs::create_dir_all(config_dir)
-            .with_context(|| format!("Failed to create {}", config_dir.display().to_string()))?;
+            .with_context(|| format!("Failed to create {}", config_dir.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(config_dir, fs::Permissions::from_mode(0o755)).with_context(
-                || {
-                    format!(
-                        "Failed to set permissions on {}",
-                        config_dir.display().to_string()
-                    )
-                },
+                || format!("Failed to set permissions on {}", config_dir.display()),
             )?;
         }
-        println!("✅ Created directory: {}", config_dir.display().to_string());
+        println!("✅ Created directory: {}", config_dir.display());
     }
 
     migrate_openrc_runtime_state_if_needed(config_dir)?;
 
     if !workspace_dir.exists() {
         fs::create_dir_all(&workspace_dir)
-            .with_context(|| format!("Failed to create {}", workspace_dir.display().to_string()))?;
+            .with_context(|| format!("Failed to create {}", workspace_dir.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&workspace_dir, fs::Permissions::from_mode(0o750)).with_context(
-                || {
-                    format!(
-                        "Failed to set permissions on {}",
-                        workspace_dir.display().to_string()
-                    )
-                },
+                || format!("Failed to set permissions on {}", workspace_dir.display()),
             )?;
         }
         chown_to_zeroclaw(&workspace_dir)?;
@@ -3252,45 +3242,25 @@ fn install_linux_openrc(config: &Config) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&workspace_dir, fs::Permissions::from_mode(0o750)).with_context(
-            || {
-                format!(
-                    "Failed to set permissions on {}",
-                    workspace_dir.display().to_string()
-                )
-            },
-        )?;
+        fs::set_permissions(&workspace_dir, fs::Permissions::from_mode(0o750))
+            .with_context(|| format!("Failed to set permissions on {}", workspace_dir.display()))?;
     }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(config_dir, fs::Permissions::from_mode(0o755)).with_context(|| {
-            format!(
-                "Failed to set permissions on {}",
-                config_dir.display().to_string()
-            )
-        })?;
+        fs::set_permissions(config_dir, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("Failed to set permissions on {}", config_dir.display()))?;
         let config_path = config_dir.join("config.toml");
         if config_path.exists() {
             fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).with_context(
-                || {
-                    format!(
-                        "Failed to set permissions on {}",
-                        config_path.display().to_string()
-                    )
-                },
+                || format!("Failed to set permissions on {}", config_path.display()),
             )?;
         }
         let secret_key_path = config_dir.join(".secret_key");
         if secret_key_path.exists() {
             fs::set_permissions(&secret_key_path, fs::Permissions::from_mode(0o600)).with_context(
-                || {
-                    format!(
-                        "Failed to set permissions on {}",
-                        secret_key_path.display().to_string()
-                    )
-                },
+                || format!("Failed to set permissions on {}", secret_key_path.display()),
             )?;
         }
     }
@@ -3300,16 +3270,12 @@ fn install_linux_openrc(config: &Config) -> Result<()> {
     let created_log_dir = !log_dir.exists();
     if created_log_dir {
         fs::create_dir_all(log_dir)
-            .with_context(|| format!("Failed to create {}", log_dir.display().to_string()))?;
+            .with_context(|| format!("Failed to create {}", log_dir.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(log_dir, fs::Permissions::from_mode(0o750)).with_context(|| {
-                format!(
-                    "Failed to set permissions on {}",
-                    log_dir.display().to_string()
-                )
-            })?;
+            fs::set_permissions(log_dir, fs::Permissions::from_mode(0o750))
+                .with_context(|| format!("Failed to set permissions on {}", log_dir.display()))?;
         }
     }
 
@@ -3327,17 +3293,13 @@ fn install_linux_openrc(config: &Config) -> Result<()> {
     let init_script = generate_openrc_script(&exe, config_dir);
     let init_path = Path::new("/etc/init.d/zeroclaw");
     fs::write(init_path, init_script)
-        .with_context(|| format!("Failed to write {}", init_path.display().to_string()))?;
+        .with_context(|| format!("Failed to write {}", init_path.display()))?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(init_path, fs::Permissions::from_mode(0o755)).with_context(|| {
-            format!(
-                "Failed to set permissions on {}",
-                init_path.display().to_string()
-            )
-        })?;
+        fs::set_permissions(init_path, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("Failed to set permissions on {}", init_path.display()))?;
     }
 
     run_checked(Command::new("rc-update").args(["add", "zeroclaw", "default"]))?;
@@ -3365,7 +3327,7 @@ fn install_windows(config: &Config) -> Result<()> {
 
     println!("✅ Installed Windows scheduled task: {}", task_name);
     println!("   Action: {}", action);
-    println!("   Logs: {}", logs_dir.display().to_string());
+    println!("   Logs: {}", logs_dir.display());
     println!("   Start with: zeroclaw service start");
     Ok(())
 }
@@ -3485,7 +3447,7 @@ fn parse_loginctl_linger_property(output: &str) -> Option<bool> {
     })
 }
 
-pub(crate) fn systemd_user_linger_status() -> SystemdUserLinger {
+pub fn systemd_user_linger_status() -> SystemdUserLinger {
     let Some(user) = current_loginctl_user_target() else {
         return SystemdUserLinger::Unknown;
     };
@@ -3521,7 +3483,7 @@ fn systemd_user_linger_status_from_output(
 }
 
 fn systemd_linger_hint(user: &str) -> String {
-    crate::i18n::get_required_cli_string_with_args(
+    zeroclaw_i18n::get_required_cli_string_with_args(
         "cli-service-systemd-linger-disabled-warning",
         &[("user", user)],
     )
