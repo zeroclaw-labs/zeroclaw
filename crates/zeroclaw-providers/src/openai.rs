@@ -957,10 +957,10 @@ impl ResponsesRequestIds {
     }
 
     fn observe_response(&mut self, headers: &HeaderMap) {
-        self.provider = headers
-            .get("x-request-id")
-            .and_then(|value| value.to_str().ok())
-            .filter(|id| {
+        self.provider = ["x-request-id", "x-oai-request-id"]
+            .into_iter()
+            .filter_map(|name| headers.get(name)?.to_str().ok())
+            .find(|id| {
                 id.len() <= 128
                     && (uuid::Uuid::parse_str(id).is_ok()
                         || id.strip_prefix("req_").is_some_and(|suffix| {
@@ -2594,11 +2594,19 @@ mod tests {
         assert_eq!(pinned.headers()["x-client-request-id"], "fixture-request");
 
         let mut headers = HeaderMap::new();
+        let codex_id = "00000000-0000-4000-8000-000000000001";
+        headers.insert("x-oai-request-id", HeaderValue::from_static(codex_id));
+        ids.observe_response(&headers);
+        assert_eq!(ids.provider.as_deref(), Some(codex_id));
         headers.insert("x-request-id", HeaderValue::from_static("req_synthetic503"));
         ids.observe_response(&headers);
         assert_eq!(ids.provider.as_deref(), Some("req_synthetic503"));
+        headers.insert("x-request-id", HeaderValue::from_static("invalid"));
+        ids.observe_response(&headers);
+        assert_eq!(ids.provider.as_deref(), Some(codex_id));
         for invalid in ["Bearer not-a-request-id", "req_", "req_value with spaces"] {
             headers.insert("x-request-id", HeaderValue::from_static(invalid));
+            headers.insert("x-oai-request-id", HeaderValue::from_static(invalid));
             ids.observe_response(&headers);
             assert!(ids.provider.is_none());
         }
