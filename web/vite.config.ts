@@ -16,6 +16,14 @@ const allowedHosts = process.env.ZEROCLAW_WEB_ALLOWED_HOSTS
 
 export default defineConfig(({ command }) => ({
   base: command === "serve" ? "/" : "/_app/",
+  experimental: {
+    renderBuiltUrl(_filename, { hostType }) {
+      // The gateway rewrites HTML URLs for gateway.path_prefix at request
+      // time. Lazy preloads and CSS assets must resolve beside their emitted
+      // modules/stylesheets, not against the origin's unprefixed /_app/.
+      if (hostType !== "html") return { relative: true };
+    },
+  },
   plugins: [
     react(),
     tailwindcss(),
