@@ -42,7 +42,7 @@
           - "src/cli_input.rs"
           - "src/memory/cli.rs"
           - "crates/zeroclaw-commands/**"
-          - "crates/zeroclaw-runtime/src/cli_input.rs"
+          - "crates/zeroclaw-infra/src/cli_input.rs"
 
 "agent":
   - changed-files:
@@ -264,7 +264,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/integrations/**"
-          - "crates/zeroclaw-runtime/src/integrations/**"
+          - "crates/zeroclaw-providers/src/integrations/**"
 
 "memory":
   - changed-files:
@@ -455,7 +455,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/service/**"
-          - "crates/zeroclaw-runtime/src/service/**"
+          - "crates/zeroclaw-service/**"
 
 "skills":
   - changed-files:
@@ -560,6 +560,7 @@
       - any-glob-to-any-file:
           - "crates/zeroclaw-tools/src/web_fetch.rs"
           - "crates/zeroclaw-tools/src/web_search_tool.rs"
+          - "crates/zeroclaw-tools/src/web_search_tool/**"
           - "crates/zeroclaw-tools/src/web_search_provider_routing.rs"
           - "crates/zeroclaw-tools/src/http_request.rs"
 
@@ -567,7 +568,8 @@
   - changed-files:
       - any-glob-to-any-file:
           - "crates/zeroclaw-runtime/src/tools/security_ops.rs"
-          - "crates/zeroclaw-runtime/src/tools/verifiable_intent.rs"
+          - "crates/zeroclaw-tools/src/verifiable_intent_tool.rs"
+          - "crates/zeroclaw-tools/src/verifiable_intent/**"
 
 "tool:cloud":
   - changed-files:
@@ -579,7 +581,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/tunnel/**"
-          - "crates/zeroclaw-runtime/src/tunnel/**"
+          - "crates/zeroclaw-tunnel/**"
 
 "observability":
   - changed-files:

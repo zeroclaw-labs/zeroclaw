@@ -19,7 +19,6 @@ const SCAN_ROOTS: &[&str] = &[
     "crates/zeroclaw-providers/src/auth",
     "crates/zeroclaw-security/src/approval",
     "crates/zeroclaw-i18n/src",
-    "crates/zeroclaw-runtime/src/integrations",
 ];
 const LEGACY_ALLOWLIST: &str = include_str!("cli_fluent_legacy_allowlist.tsv");
 
