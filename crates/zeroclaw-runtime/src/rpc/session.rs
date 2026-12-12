@@ -1007,15 +1007,17 @@ impl SessionStore {
                 agent.install_model_update(next.update);
             }
             if let Some(revision) = next.revision {
-                next.authority.complete_application(
-                    revision,
-                    &crate::config_application::ConfigApplicationTarget::Session {
-                        id: id.to_owned(),
-                        generation,
-                    },
-                    &next.paths,
-                    inherited,
-                );
+                let target = crate::config_application::ConfigApplicationTarget::Session {
+                    id: id.to_owned(),
+                    generation,
+                };
+                if inherited {
+                    next.authority
+                        .complete_application(revision, &target, &next.paths, true);
+                } else {
+                    next.authority
+                        .withdraw_pending_application(revision, &target, &next.paths);
+                }
             }
         }
     }

@@ -7369,6 +7369,18 @@ impl RpcDispatcher {
                         current.ensure_session_agent_channel_access(&guard).map_err(SessionEffectDenied)?;
                     }
                     let authority = current.live_effect_lease(Method::SessionPrompt, session).map_err(SessionEffectDenied)?;
+                    // A gateway edit can remove a model selected only by
+                    // this session. Check the exact key on the final agent
+                    // lock, before recording any prompt side effects.
+                    let selected = zeroclaw_config::provider_registry::ModelRef::from(guard.selected_model_provider_ref());
+                    if guard.admitted_model_config().is_some_and(|config| {
+                        config.providers.models.canonical_model(&selected).is_some()
+                    }) && current.ctx.config.read().providers.models.canonical_model(&selected).is_none() {
+                        return Err(SessionEffectDenied(rpc_err(
+                            INVALID_PARAMS,
+                            "The selected model was removed. Select a configured model before retrying.",
+                        )).into());
+                    }
                     if let Some(grants) = authority.grants.as_ref() {
                         current.apply_principal_grants_to_agent(grants, &mut guard);
                     }
@@ -10415,7 +10427,17 @@ impl RpcDispatcher {
             .await
             .map_err(config_commit_admission_error)?;
         self.recheck_config_write_authority(Method::ConfigSet, Some(&req.prop), &config_commit)?;
-        let old_config = self.ctx.config.read().clone();
+        let old_config = Box::new(self.ctx.config.read().clone());
+        if let Some(LiveSessionRefreshScope::Agent(alias)) = &refresh_scope {
+            Box::pin(
+                zeroclaw_config::provider_registry::editor::check_persisted_model_inputs(
+                    &old_config,
+                    std::slice::from_ref(alias),
+                ),
+            )
+            .await
+            .map_err(|error| rpc_err(INVALID_PARAMS, error.to_string()))?;
+        }
         let channel_generation_revocation = self.prepare_channel_generation_revocation(
             is_channel_generation_prop(&req.prop),
             &old_config,
@@ -10435,7 +10457,7 @@ impl RpcDispatcher {
         // `Config` is a large aggregate; box the working clone so it lives on
         // the heap rather than inflating this async fn's stack frame across the
         // awaits below.
-        let mut config = Box::new(old_config.clone());
+        let mut config = old_config.clone();
         self.recheck_config_write_authority(Method::ConfigSet, Some(&req.prop), &config_commit)?;
         Self::stage_config_set(&mut config, &req.prop, &req.value)?;
         let effects = RpcConfigCommitEffects {
@@ -10443,8 +10465,7 @@ impl RpcDispatcher {
             memory_embedder: touches_embedding_config(&req.prop)
                 .then(|| prepare_memory_embedder(&config))
                 .transpose()?,
-            channel_handle_refresh: refresh_channel_agent
-                .map(|alias| (Box::new(old_config), vec![alias])),
+            channel_handle_refresh: refresh_channel_agent.map(|alias| (old_config, vec![alias])),
             channel_generation: channel_generation_revocation,
             comments: req
                 .comment
@@ -10582,6 +10603,21 @@ impl RpcDispatcher {
         }
         // Boxed for the same stack-frame reason as in `handle_config_set`.
         let old_config = Box::new(self.ctx.config.read().clone());
+        let model_agents: Vec<_> = req
+            .sets
+            .iter()
+            .filter_map(|entry| agent_alias_from_model_provider_prop(&entry.prop))
+            .collect();
+        if !model_agents.is_empty() {
+            Box::pin(
+                zeroclaw_config::provider_registry::editor::check_persisted_model_inputs(
+                    &old_config,
+                    &model_agents,
+                ),
+            )
+            .await
+            .map_err(|error| rpc_err(INVALID_PARAMS, error.to_string()))?;
+        }
         let channel_generation_revocation = self.prepare_channel_generation_revocation(
             req.sets
                 .iter()
@@ -10693,8 +10729,23 @@ impl RpcDispatcher {
                 format!("Refusing to overwrite secret `{prop}` with a masked or empty value"),
             ));
         }
-        let result = config.set_prop_persistent(prop, &value_str);
-        result.map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config set failed: {e}")))
+        config
+            .set_prop_persistent(prop, &value_str)
+            .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config set failed: {e}")))?;
+        // An agent can have no live session to run provider preflight for it.
+        // Refuse a new default requiring a queued connection before saving.
+        if !config.queued_chat_connections.is_empty()
+            && let Some(alias) = agent_alias_from_model_provider_prop(prop)
+            && let Some(agent) = config.agent(&alias)
+        {
+            let registry = config
+                .provider_registry()
+                .map_err(|e| rpc_err(INVALID_PARAMS, e.to_string()))?;
+            config
+                .check_chat_graph_ready(&registry, &agent.model_provider.as_str().into())
+                .map_err(|e| rpc_err(INVALID_PARAMS, e.to_string()))?;
+        }
+        Ok(())
     }
 
     fn refresh_memory_embedder(
@@ -11025,6 +11076,11 @@ impl RpcDispatcher {
                 RefreshBoundary::NextTurn(mut reservation) => {
                     // The slot belongs to this incarnation. A later write
                     // replaces it, and the ledger ignores stale completions.
+                    // A repeated same-value write has no new application
+                    // record. Do not lose the first write's pending receipt.
+                    if application_paths.is_empty() && reservation.slot.is_some() {
+                        continue;
+                    }
                     *reservation.slot = model_update.map(|update| super::session::NextModel {
                         update,
                         authority: ctx.config_authority.clone(),
@@ -45131,6 +45187,45 @@ model = "before"
     }
 
     #[tokio::test]
+    async fn removed_session_model_refuses_prompt_until_reselected() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_model_refresh_test_config(&tmp);
+        add_tool_switch_test_provider(&mut config);
+        let dispatcher = make_config_set_test_dispatcher(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        dispatcher
+            .handle_session_configure(&json!({
+                "session_id": sid, "overrides": {"model_provider": "openai.tool_provider"}
+            }))
+            .await
+            .unwrap();
+
+        // The Web registry can remove a model only referenced by a session.
+        let mut published = Box::new(dispatcher.ctx.config.read().clone());
+        zeroclaw_config::provider_registry::editor::delete_entry(
+            &mut published,
+            "models",
+            "openai.tool_provider",
+        )
+        .unwrap();
+        dispatcher.ctx.config_authority.publish_for_test(*published);
+        let error = Box::pin(dispatcher.handle_session_prompt(&json!({
+            "session_id": sid, "prompt": "Do not send to a deleted model."
+        })))
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, INVALID_PARAMS);
+        assert!(error.message.contains("selected model was removed"));
+        dispatcher
+            .handle_session_configure(&json!({
+                "session_id": sid, "overrides": {"model_provider": "openai.test-provider"}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(model_name_for_session(&dispatcher, &sid).await, "old-model");
+    }
+
+    #[tokio::test]
     async fn config_set_agent_default_waits_for_pin_and_preserves_an_explicit_switch() {
         for explicit_switch in [false, true] {
             let tmp = tempfile::TempDir::new().unwrap();
@@ -45158,6 +45253,20 @@ model = "before"
                 .await
                 .expect("edit must finish before the turn guard drops");
             assert_eq!(model_name_for_session(&dispatcher, &sid).await, "old-model");
+            let session_outcome = |status: &Value| {
+                status["application"]["records"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|record| {
+                        record["target"]["id"] == sid
+                            && record["path"] == json!(["agents", "test-agent", "model_provider"])
+                    })
+                    .map(|record| record["outcome"].clone())
+            };
+            let pending = dispatcher.handle_config_status().await.unwrap();
+            assert_eq!(session_outcome(&pending), Some(json!("pending")));
+            dispatcher.handle_config_set(&params).await.unwrap();
             if explicit_switch {
                 switch_model_for_session(
                     &dispatcher,
@@ -45176,6 +45285,12 @@ model = "before"
                 "tool-model"
             };
             assert_eq!(model_name_for_session(&dispatcher, &sid).await, expected);
+            let settled = dispatcher.handle_config_status().await.unwrap();
+            assert_eq!(
+                session_outcome(&settled),
+                (!explicit_switch).then(|| json!("applied_live")),
+                "only a session inheriting the default should acknowledge it"
+            );
         }
     }
 

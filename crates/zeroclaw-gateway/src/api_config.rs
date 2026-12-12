@@ -707,6 +707,14 @@ async fn persist_and_swap_prepared(
     }
     let channel_generation_changed = {
         let current = commit.current_config();
+        new_config
+            .defer_replaced_chat_connections(&current)
+            .map_err(|error| {
+                error_response(ConfigApiError::new(
+                    ConfigApiCode::ValidationFailed,
+                    error.to_string(),
+                ))
+            })?;
         channel_generation_projection(&current) != channel_generation_projection(&new_config)
     };
     let prepared_channel_generation = if channel_generation_changed {

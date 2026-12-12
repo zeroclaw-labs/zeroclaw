@@ -272,6 +272,7 @@ fn build_provider(
     if reliable {
         build_provider_in_registry(config, &registry, &reference, overrides, &options)
     } else {
+        config.check_chat_connection_ready(&registry, &reference)?;
         let provider = crate::factory::dispatch_model_ref_with_registry(
             &registry,
             &reference,
@@ -300,6 +301,7 @@ fn build_provider_in_registry(
     let mut refs = vec![model_ref.clone()];
     refs.extend(registry.fallback_chain(model_ref)?);
     for candidate_ref in refs {
+        config.check_chat_connection_ready(registry, &candidate_ref)?;
         let provider = crate::factory::dispatch_model_ref_with_registry(
             registry,
             &candidate_ref,

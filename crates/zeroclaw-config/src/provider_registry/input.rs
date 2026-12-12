@@ -9,6 +9,64 @@ use super::{ModelDefinition, ModelRef, ProviderId, ProviderRegistry};
 use crate::schema::Config;
 
 impl Config {
+    /// A gateway save replaces desired connections without installing new
+    /// transports. Remember the installed revision across unrelated edits
+    /// and deletion/recreation. A fresh load starts with no deferred changes.
+    pub fn defer_replaced_chat_connections(&mut self, previous: &Self) -> Result<()> {
+        let mut pending = previous.queued_chat_connections.clone();
+        for (id, old) in &previous.providers.connections {
+            if !old.supports(Capability::Chat) || pending.contains_key(id) {
+                continue;
+            }
+            let desired = self.providers.connections.get(id);
+            if desired.is_none() || serde_json::to_value(old)? != serde_json::to_value(desired)? {
+                std::sync::Arc::make_mut(&mut pending)
+                    .insert(id.clone(), super::editor::revision_token(old)?);
+            }
+        }
+        for (id, installed) in previous.queued_chat_connections.iter() {
+            if let Some(current) = self.providers.connections.get(id)
+                && super::editor::revision_token(current)? == *installed
+            {
+                std::sync::Arc::make_mut(&mut pending).remove(id);
+            }
+        }
+        self.queued_chat_connections = pending;
+        Ok(())
+    }
+
+    /// Check only the transport that this provider will actually construct.
+    pub fn check_chat_connection_ready(
+        &self,
+        registry: &ProviderRegistry,
+        reference: &ModelRef,
+    ) -> Result<()> {
+        if !self.queued_chat_connections.is_empty() {
+            let model = registry
+                .models
+                .get(reference)
+                .context("missing chat model")?;
+            ensure!(
+                !self.queued_chat_connections.contains_key(model.provider()),
+                "model {reference} requires a saved connection change. Reload the daemon or select another model."
+            );
+        }
+        Ok(())
+    }
+
+    /// Preflight an agent default before the first session exists.
+    pub fn check_chat_graph_ready(
+        &self,
+        registry: &ProviderRegistry,
+        reference: &ModelRef,
+    ) -> Result<()> {
+        self.check_chat_connection_ready(registry, reference)?;
+        for fallback in registry.fallback_chain(reference)? {
+            self.check_chat_connection_ready(registry, &fallback)?;
+        }
+        Ok(())
+    }
+
     /// Rename only the complete configured model key.
     pub fn renamed_model_input(&self, current: &str, old: &str, new: &str) -> Option<String> {
         (current == old).then(|| new.to_owned())
@@ -145,6 +203,9 @@ impl Config {
                 .get(model.provider())
                 .is_some_and(|connection| connection.kind() == family)
         {
+            if let Some(key) = selected_ref.as_ref() {
+                self.check_chat_connection_ready(&registry, key)?;
+            }
             let mut model = model.clone();
             if uri.is_some() || codex_auth {
                 let mut connection = serde_json::to_value(&registry.connections[model.provider()])?;
@@ -269,6 +330,64 @@ mod tests {
             },
         );
         config
+    }
+
+    #[test]
+    fn queued_connection_blocks_new_direct_and_fallback_bindings_until_reload() {
+        let mut original = fixture();
+        let mut registry = serde_json::to_value(&original.providers).unwrap();
+        registry["connections"]["backup.host"] = json!({
+            "kind": "custom", "uri": "https://backup.invalid/v1"
+        });
+        registry["models"]["chat.Backup"]["provider"] = json!("backup.host");
+        registry["models"]["chat.Independent"] = json!({
+            "capability": "chat", "provider": "gateway.Prod", "model": "unrelated"
+        });
+        original.providers = serde_json::from_value(registry.clone()).unwrap();
+        registry["connections"]["backup.host"]["uri"] = json!("https://replaced.invalid/v1");
+        let mut saved = original.clone();
+        saved.providers = serde_json::from_value(registry).unwrap();
+        saved.defer_replaced_chat_connections(&original).unwrap();
+        let mut later = saved.clone();
+        later.gateway.port = 42618;
+        later.defer_replaced_chat_connections(&saved).unwrap();
+        let effective = later.provider_registry().unwrap();
+        for reference in ["chat.Backup", "chat.Fast.v2"] {
+            let error = later
+                .check_chat_graph_ready(&effective, &reference.into())
+                .unwrap_err();
+            assert!(error.to_string().contains("Reload the daemon"));
+        }
+        later
+            .check_chat_graph_ready(&effective, &"chat.Independent".into())
+            .unwrap();
+        later
+            .check_chat_connection_ready(&effective, &"chat.Fast.v2".into())
+            .unwrap();
+        let mut restored = original.clone();
+        restored.defer_replaced_chat_connections(&later).unwrap();
+        assert!(restored.queued_chat_connections.is_empty());
+        let mut removed = original.clone();
+        removed.providers.connections.remove("backup.host");
+        removed.defer_replaced_chat_connections(&original).unwrap();
+        let mut reintroduced = saved.clone();
+        reintroduced
+            .defer_replaced_chat_connections(&removed)
+            .unwrap();
+        assert!(
+            reintroduced
+                .check_chat_graph_ready(&effective, &"chat.Backup".into())
+                .is_err()
+        );
+        let disk = toml::to_string(&later).unwrap();
+        assert!(!disk.contains("queued_chat_connections"));
+        let reloaded = crate::migration::migrate_to_current(&disk).unwrap();
+        reloaded
+            .check_chat_graph_ready(
+                &reloaded.provider_registry().unwrap(),
+                &"chat.Fast.v2".into(),
+            )
+            .unwrap();
     }
 
     #[test]

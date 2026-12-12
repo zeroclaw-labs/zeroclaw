@@ -163,6 +163,12 @@ pub struct Config {
     /// dashboard, quickstart).
     #[serde(skip)]
     pub env_overridden_paths: std::collections::HashSet<String>,
+    /// Connections replaced by a gateway save without a live model refresh.
+    /// Each entry identifies the installed version with an opaque process-local
+    /// token, so restoring the original connection can clear the reload requirement.
+    #[serde(skip)]
+    pub queued_chat_connections:
+        std::sync::Arc<std::collections::BTreeMap<crate::provider_registry::ProviderId, [u8; 32]>>,
     /// Per-path snapshot of pre-override raw values, captured at apply time
     /// from the post-`decrypt_secrets` in-memory state (so secret entries
     /// hold plaintext, not the display mask). `save()` restores from this
@@ -23084,6 +23090,7 @@ impl Default for Config {
             data_dir: install_data_dir(&zeroclaw_dir),
             config_path: zeroclaw_dir.join("config.toml"),
             env_overridden_paths: std::collections::HashSet::new(),
+            queued_chat_connections: Default::default(),
             pre_override_snapshots: std::collections::HashMap::new(),
             onepassword_reference_snapshots: std::collections::HashMap::new(),
             dirty_paths: std::collections::HashSet::new(),
@@ -37549,6 +37556,7 @@ auto_save = true
             shell_tool: ShellToolConfig::default(),
             escalation: EscalationConfig::default(),
             env_overridden_paths: std::collections::HashSet::new(),
+            queued_chat_connections: Default::default(),
             pre_override_snapshots: std::collections::HashMap::new(),
             onepassword_reference_snapshots: std::collections::HashMap::new(),
             dirty_paths: std::collections::HashSet::new(),
@@ -39082,6 +39090,7 @@ default_temperature = 0.7
             shell_tool: ShellToolConfig::default(),
             escalation: EscalationConfig::default(),
             env_overridden_paths: std::collections::HashSet::new(),
+            queued_chat_connections: Default::default(),
             pre_override_snapshots: std::collections::HashMap::new(),
             onepassword_reference_snapshots: std::collections::HashMap::new(),
             dirty_paths: std::collections::HashSet::new(),

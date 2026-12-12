@@ -39,12 +39,17 @@ pub struct RegistryEdit {
     pub registry: Value,
 }
 
+/// Process-local comparison token, including masked fields. Never persisted.
+pub(super) fn revision_token(value: &impl Serialize) -> Result<[u8; 32]> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(REVISION_KEY.as_slice())?;
+    mac.update(&serde_json::to_vec(value)?);
+    Ok(mac.finalize().into_bytes().into())
+}
+
 /// A request-time, masked projection of the canonical source, never a cache.
 pub fn snapshot(config: &Config) -> Result<Value> {
     let mut registry = config.provider_registry()?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(REVISION_KEY.as_slice())?;
-    mac.update(&serde_json::to_vec(&registry)?);
-    let revision = hex::encode(mac.finalize().into_bytes());
+    let revision = hex::encode(revision_token(&registry)?);
     for connection in registry.connections.values_mut() {
         connection.mask_secrets()?;
     }
@@ -77,15 +82,25 @@ pub fn update(
     )
 }
 
-/// Stage an external editor's replacement only while its persisted baseline
-/// still matches the daemon. The caller holds the normal config commit lock.
-/// Restore environment and external-secret references for this comparison;
-/// resolving an `op://` reference again would compare the secret's live value
-/// rather than the operator's saved configuration.
-pub async fn stage_persisted(config: &mut Config, edit: RegistryEdit) -> Result<()> {
+/// Check the daemon's admitted model inputs against the persisted file while
+/// holding the config writer. A registry-only edit passes no agent aliases.
+/// A default switch also depends on the edited selectors and hint routes.
+pub async fn check_persisted_model_inputs(config: &Config, agent_aliases: &[String]) -> Result<()> {
+    for alias in agent_aliases {
+        ensure!(
+            !config.prop_is_env_overridden(&format!("agents.{alias}.model_provider")),
+            "agent model is environment-owned; update the environment before editing it"
+        );
+    }
     let raw = match tokio::fs::read_to_string(&config.config_path).await {
         Ok(raw) => Some(raw),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ensure!(
+                agent_aliases.is_empty() || config.loaded_from.is_none(),
+                "config removed from disk; reload before saving the agent model"
+            );
+            None
+        }
         Err(error) => return Err(error).context("cannot inspect persisted provider registry"),
     };
     if let Some(raw) = raw {
@@ -105,6 +120,22 @@ pub async fn stage_persisted(config: &mut Config, edit: RegistryEdit) -> Result<
             &config.onepassword_reference_snapshots,
             &Default::default(),
         )?;
+        for alias in agent_aliases {
+            ensure!(
+                disk.agent(alias).map(|agent| agent.model_provider.as_str())
+                    == saved
+                        .agent(alias)
+                        .map(|agent| agent.model_provider.as_str()),
+                "agent model changed on disk; reload before saving"
+            );
+        }
+        if !agent_aliases.is_empty() {
+            ensure!(
+                serde_json::to_value(&disk.model_routes)?
+                    == serde_json::to_value(&saved.model_routes)?,
+                "model routes changed on disk; reload before saving"
+            );
+        }
         let mut disk_registry = disk.provider_registry()?;
         let root = config
             .config_path
@@ -125,6 +156,13 @@ pub async fn stage_persisted(config: &mut Config, edit: RegistryEdit) -> Result<
             "provider registry changed on disk; reload before saving"
         );
     }
+    Ok(())
+}
+
+/// Stage an external editor's replacement only while its persisted baseline
+/// still matches the daemon. The caller holds the normal config commit lock.
+pub async fn stage_persisted(config: &mut Config, edit: RegistryEdit) -> Result<()> {
+    check_persisted_model_inputs(config, &[]).await?;
     // Stage owns external secret resolution, which may invoke the 1Password
     // CLI. Keep subprocess waits off the async request worker and publish
     // the caller's candidate only after the complete stage succeeds.
@@ -288,6 +326,138 @@ extract_text_tool_call = true
                 "providers.models.\"chat.fast\".options.extract_text_tool_call",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn agent_model_edit_compares_the_v4_baseline_and_only_requested_agents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let raw = r#"
+schema_version = 4
+[providers.models.openai.first]
+model = "one"
+[providers.models.openai.second]
+model = "two"
+[agents.research]
+model_provider = "openai.first"
+[agents.support]
+model_provider = "openai.second"
+[agents.archivist]
+model_provider = "openai.second"
+"#;
+        let mut config = crate::migration::migrate_to_current(raw).unwrap();
+        config.config_path = tmp.path().join("config.toml");
+        let research = ["research".to_owned()];
+        check_persisted_model_inputs(&config, &research)
+            .await
+            .unwrap();
+        tokio::fs::write(&config.config_path, raw).await.unwrap();
+        config.loaded_from = Some(config.config_path.clone());
+        check_persisted_model_inputs(&config, &research)
+            .await
+            .unwrap();
+
+        // Keep both models referenced. V4 derives the parsing policy from
+        // their consumers, so removing the last one also edits the registry.
+        let changed = raw.replacen(
+            "model_provider = \"openai.second\"",
+            "model_provider = \"openai.first\"",
+            1,
+        );
+        tokio::fs::write(&config.config_path, &changed)
+            .await
+            .unwrap();
+        check_persisted_model_inputs(&config, &research)
+            .await
+            .unwrap();
+        let both = ["research".to_owned(), "support".to_owned()];
+        let error = check_persisted_model_inputs(&config, &both)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("agent model changed on disk"));
+        assert_eq!(
+            tokio::fs::read_to_string(&config.config_path)
+                .await
+                .unwrap(),
+            changed
+        );
+
+        let edited_provider = raw.replace("model = \"two\"", "model = \"edited\"");
+        tokio::fs::write(&config.config_path, edited_provider)
+            .await
+            .unwrap();
+        let error = check_persisted_model_inputs(&config, &research)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("registry changed on disk"));
+    }
+
+    #[tokio::test]
+    async fn agent_model_edit_checks_disk_secrets_and_routes_before_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let raw = r#"
+schema_version = 5
+[providers.connections."local.test"]
+kind = "openai"
+auth = { mode = "api_key", api_key = "saved-value" }
+[providers.models."chat.test"]
+capability = "chat"
+provider = "local.test"
+model = "one"
+[agents.research]
+model_provider = "chat.test"
+[[model_routes]]
+hint = "short"
+model_ref = "chat.test"
+"#;
+        let mut config = crate::migration::migrate_to_current(raw).unwrap();
+        config.config_path = tmp.path().join("config.toml");
+        let path = "/providers/connections/local.test/auth/api_key";
+        let snapshot = crate::provider_registry::env_input::snapshot(&config, path).unwrap();
+        config
+            .pre_override_snapshots
+            .insert(path.to_owned(), snapshot);
+        config
+            .providers
+            .connections
+            .get_mut("local.test")
+            .unwrap()
+            .with_secret_json_for_editor(|secret| {
+                *secret = "injected-value".to_owned();
+                Ok(())
+            })
+            .unwrap();
+        let research = ["research".to_owned()];
+        tokio::fs::write(&config.config_path, raw).await.unwrap();
+        check_persisted_model_inputs(&config, &research)
+            .await
+            .unwrap();
+        tokio::fs::write(
+            &config.config_path,
+            raw.replace("saved-value", "changed-value"),
+        )
+        .await
+        .unwrap();
+        let error = check_persisted_model_inputs(&config, &research)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "provider registry changed on disk; reload before saving"
+        );
+        tokio::fs::write(&config.config_path, raw.replace("short", "long"))
+            .await
+            .unwrap();
+        let error = check_persisted_model_inputs(&config, &research)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("model routes changed on disk"));
+        config
+            .env_overridden_paths
+            .insert("agents.research.model_provider".to_owned());
+        let error = check_persisted_model_inputs(&config, &research)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("environment-owned"));
     }
 
     #[tokio::test]
