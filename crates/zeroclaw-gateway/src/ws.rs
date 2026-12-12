@@ -147,6 +147,12 @@ pub struct WsQuery {
     pub cwd: Option<String>,
     #[serde(default, alias = "workspaceDir", alias = "workspace_dir")]
     pub workspace_dir: Option<String>,
+    /// `false` keeps this connection's turns out of memory consolidation, for
+    /// clients such as test harnesses and measurement jobs whose turns are
+    /// not the user's. Absent means the `memory.auto_save` setting decides.
+    /// Explicit memory tool calls are not affected.
+    #[serde(default)]
+    pub consolidate_memory: Option<bool>,
 }
 
 fn extract_ws_token<'a>(headers: &'a HeaderMap, query_token: Option<&'a str>) -> Option<&'a str> {
@@ -303,6 +309,7 @@ pub async fn handle_ws_chat(
     let session_id = params.session_id;
     let session_name = params.name;
     let session_cwd = params.cwd.or(params.workspace_dir);
+    let consolidate_memory = params.consolidate_memory.unwrap_or(true);
     if let Some(watch) = &session_watch {
         ::zeroclaw_log::record!(
             INFO,
@@ -327,6 +334,7 @@ pub async fn handle_ws_chat(
             session_id,
             session_name,
             session_cwd,
+            consolidate_memory,
             caller,
         )
     })
@@ -660,6 +668,7 @@ async fn handle_socket(
     session_id: Option<String>,
     session_name: Option<String>,
     session_cwd: Option<String>,
+    consolidate_memory: bool,
     caller: SocketCaller,
 ) {
     let SocketCaller {
@@ -685,20 +694,32 @@ async fn handle_socket(
     // construction is deferred until after the optional `connect` frame so the
     // client can provide a per-session cwd for the security sandbox root.
     let config = state.config.read().clone();
-    let ws_memory = match resolve_ws_memory_handle(&config, &agent_alias).await {
-        Ok(memory) => memory,
-        Err(e) => {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "agent": &agent_alias,
-                        "error": format!("{e:#}"),
-                    })),
-                "WS per-agent memory resolution failed; consolidation disabled for connection"
-            );
-            None
+    // The handle is used only to consolidate turns, so a connection that
+    // opted out never resolves it.
+    let ws_memory = if !consolidate_memory {
+        ::zeroclaw_log::record!(
+            DEBUG,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"agent": &agent_alias})),
+            "WS connection opted out of memory consolidation"
+        );
+        None
+    } else {
+        match resolve_ws_memory_handle(&config, &agent_alias).await {
+            Ok(memory) => memory,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "agent": &agent_alias,
+                            "error": format!("{e:#}"),
+                        })),
+                    "WS per-agent memory resolution failed; consolidation disabled for connection"
+                );
+                None
+            }
         }
     };
     let mut resumed = false;
@@ -1924,6 +1945,45 @@ struct DoneFrameMeta<'a> {
     last_serving_model: Option<&'a str>,
 }
 
+/// Log the one record of what a turn's memory consolidation stored: the
+/// session, the turn (`trace_id`, the same id the `done` frame carries as
+/// `turn_id`), and the memory keys. Keys only, never memory content, so the
+/// record can sit in an INFO-level trace and link each row to its turn.
+fn record_consolidation(
+    session_key: &str,
+    turn_id: &str,
+    report: &zeroclaw_memory::consolidation::ConsolidationReport,
+    error: Option<anyhow::Error>,
+) {
+    let mut attrs = serde_json::json!({
+        "session_key": session_key,
+        "trace_id": turn_id,
+        "daily_key": report.daily_key,
+        "core_keys": report.core_keys,
+        "merged_keys": report.merged_keys,
+        "duplicates_skipped": report.duplicates_skipped,
+    });
+    match error {
+        None => ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
+                .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                .with_attrs(attrs),
+            "WS memory consolidation stored"
+        ),
+        Some(e) => {
+            attrs["error"] = serde_json::Value::String(format!("{e}"));
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Write)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(attrs),
+                "WS memory consolidation failed"
+            );
+        }
+    }
+}
+
 /// Build the `done`-frame JSON.
 /// `provider` carries the full configured `<type>.<alias>` ref, matching the
 /// long-standing wire semantic; `provider_ref` carries the serving identity
@@ -2581,7 +2641,8 @@ async fn process_chat_message(
 
             // Fire-and-forget memory consolidation so facts from WS sessions
             // are extracted to long-term memory (Daily + Core categories).
-            if state.auto_save {
+            // Short messages are skipped, as on the channel path.
+            if state.auto_save && zeroclaw_memory::meets_autosave_min_length(content) {
                 if let Some(mem) = ws_memory.clone() {
                     // Read the live provider/model AFTER the turn: a
                     // mid-session model switch replaces the agent's active
@@ -2599,22 +2660,31 @@ async fn process_chat_message(
                     let user_msg = content.to_string();
                     let assistant_resp = outcome.response.clone();
                     let live_config = state.config.clone();
+                    let record_session_key = session_key.to_string();
+                    let record_turn_id = turn_id.clone();
                     zeroclaw_spawn::spawn!(async move {
                         let config = live_config.read().clone();
                         let Some((model_provider, model, temperature)) =
                             ws_consolidation_model(&config, &live_provider_ref, &live_model)
                         else {
                             ::zeroclaw_log::record!(
-                                DEBUG,
+                                INFO,
                                 ::zeroclaw_log::Event::new(
                                     module_path!(),
-                                    ::zeroclaw_log::Action::Note
-                                ),
+                                    ::zeroclaw_log::Action::Skip
+                                )
+                                .with_attrs(::serde_json::json!({
+                                    "session_key": record_session_key,
+                                    "trace_id": record_turn_id,
+                                    "reason": "no consolidation model",
+                                })),
                                 "WS memory consolidation skipped"
                             );
                             return;
                         };
-                        if let Err(e) = zeroclaw_memory::consolidation::consolidate_turn(
+                        let mut report =
+                            zeroclaw_memory::consolidation::ConsolidationReport::default();
+                        let result = zeroclaw_memory::consolidation::consolidate_turn_reporting(
                             model_provider.as_ref(),
                             &model,
                             temperature,
@@ -2622,19 +2692,15 @@ async fn process_chat_message(
                             &memory_config,
                             &user_msg,
                             &assistant_resp,
+                            &mut report,
                         )
-                        .await
-                        {
-                            ::zeroclaw_log::record!(
-                                DEBUG,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Note
-                                )
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                                "WS memory consolidation skipped"
-                            );
-                        }
+                        .await;
+                        record_consolidation(
+                            &record_session_key,
+                            &record_turn_id,
+                            &report,
+                            result.err(),
+                        );
                     });
                 } else {
                     ::zeroclaw_log::record!(
@@ -2701,6 +2767,9 @@ async fn process_chat_message(
             let safeguard_notice = outcome.safeguard_fallback.as_ref();
             let mut done = build_done_frame_json(&meta, &usage_by_provider_vec);
             add_trim_to_done(&context_display, &mut done);
+            // The turn's id, also the `trace_id` of its log events, so a
+            // client can match its own turn record to them.
+            done["turn_id"] = serde_json::Value::String(turn_id.clone());
             for frame in success_terminal_ws_frames(safeguard_notice, done) {
                 let _ = sender.send(Message::Text(frame.to_string().into())).await;
             }
@@ -3936,9 +4005,19 @@ data: {\"type\":\"message_stop\"}\n\n",
         /// Open a chat socket on `session_id` and return it with the
         /// `session_start` frame the gateway greets it with.
         async fn connect(&self, session_id: &str) -> (WsClient, serde_json::Value) {
+            self.connect_with_query(session_id, "").await
+        }
+
+        /// [`Self::connect`] with extra query parameters, each starting
+        /// with `&`.
+        async fn connect_with_query(
+            &self,
+            session_id: &str,
+            extra_query: &str,
+        ) -> (WsClient, serde_json::Value) {
             let (mut client, _) = connect_async(format!(
                 // This URL connects only to the test's loopback listener.
-                "ws://{}/ws/chat?agent=web&session_id={session_id}", // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+                "ws://{}/ws/chat?agent=web&session_id={session_id}{extra_query}", // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
                 self.gateway_addr
             ))
             .await
@@ -4285,7 +4364,13 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .start_parked_turn(&mut client, "What did we decide about deploying?")
                 .await;
             fixture.release_next();
-            next_frame_of(&mut client, "done").await;
+            let done = next_frame_of(&mut client, "done").await;
+            // The done frame names the turn, so a client can match the
+            // consolidation record (logged with that id as `trace_id`).
+            let turn_id = done["turn_id"]
+                .as_str()
+                .expect("done frame carries turn_id");
+            assert!(uuid::Uuid::parse_str(turn_id).is_ok(), "{turn_id}");
 
             let config = fixture.state.config.read().clone();
             let memory = resolve_ws_memory_handle(&config, "web")
@@ -4329,6 +4414,74 @@ data: {\"type\":\"message_stop\"}\n\n",
                 assert_eq!(entry.kind, Some(kind));
                 assert_eq!(entry.agent_alias.as_deref(), Some("web"));
             }
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn websocket_consolidation_skips_opted_out_connections_and_short_messages() {
+        use zeroclaw_api::memory_traits::MemoryCategory;
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+
+        run_ws_regression("ws-consolidation-gates", || async {
+            let mut fixture = ParkedTurnFixture::spawn_with(None, None, |config| {
+                config.memory.backend = "sqlite.default".into();
+                config.memory.auto_save = true;
+                config.agents.get_mut("web").unwrap().memory.backend = MemoryBackendKind::Sqlite;
+            })
+            .await;
+
+            // A connection that opts out writes nothing, however long the
+            // message.
+            let (mut harness, _) = fixture
+                .connect_with_query("opted-out-session", "&consolidate_memory=false")
+                .await;
+            fixture
+                .start_parked_turn(&mut harness, "What did we decide about deploying?")
+                .await;
+            fixture.release_next();
+            next_frame_of(&mut harness, "done").await;
+
+            // A message under the length floor writes nothing either.
+            let (mut client, _) = fixture.connect("ordinary-session").await;
+            fixture.start_parked_turn(&mut client, "ok, thanks").await;
+            fixture.release_next();
+            next_frame_of(&mut client, "done").await;
+
+            // An ordinary turn still writes its daily row. It runs last, so
+            // once its row is there the earlier turns' background work has
+            // had its chance to run.
+            fixture
+                .start_parked_turn(&mut client, "And what about the rollback plan?")
+                .await;
+            fixture.release_next();
+            next_frame_of(&mut client, "done").await;
+
+            let config = fixture.state.config.read().clone();
+            let memory = resolve_ws_memory_handle(&config, "web")
+                .await
+                .unwrap()
+                .unwrap();
+            let daily_rows = || async {
+                memory
+                    .list(Some(&MemoryCategory::Daily), None)
+                    .await
+                    .unwrap()
+                    .len()
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while daily_rows().await == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the ordinary turn is consolidated");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(
+                daily_rows().await,
+                1,
+                "only the ordinary turn may be consolidated"
+            );
             fixture.shutdown();
         });
     }

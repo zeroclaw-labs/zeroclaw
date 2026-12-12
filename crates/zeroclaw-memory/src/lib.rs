@@ -250,6 +250,17 @@ pub fn should_autosave_origin(origin: zeroclaw_api::ingress::TurnOrigin) -> bool
     }
 }
 
+/// Minimum user-message length, in chars, for a turn to be autosaved or
+/// consolidated into memory. Shorter messages ("ok", "thanks") are skipped
+/// so they do not add noise to recall. Every autosave and consolidation site
+/// uses this one value so the gates cannot drift apart.
+pub const AUTOSAVE_MIN_MESSAGE_CHARS: usize = 20;
+
+/// Whether a user message is long enough to autosave or consolidate.
+pub fn meets_autosave_min_length(content: &str) -> bool {
+    content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
+}
+
 /// Filter known synthetic autosave noise patterns that should not be
 /// persisted as user conversation memories.
 pub fn should_skip_autosave_content(content: &str) -> bool {
@@ -1234,6 +1245,15 @@ mod tests {
     use tempfile::TempDir;
     use zeroclaw_config::schema::Config;
     use zeroclaw_config::schema::EmbeddingRouteConfig;
+
+    #[test]
+    fn autosave_length_floor_counts_chars_not_bytes() {
+        assert!(!meets_autosave_min_length("ok, thanks"));
+        assert!(!meets_autosave_min_length(&"a".repeat(19)));
+        assert!(meets_autosave_min_length(&"a".repeat(20)));
+        // 19 two-byte chars are 38 bytes but still under the floor.
+        assert!(!meets_autosave_min_length(&"é".repeat(19)));
+    }
 
     #[test]
     fn factory_sqlite() {

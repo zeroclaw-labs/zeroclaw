@@ -318,10 +318,6 @@ pub use super::history::{
     truncate_tool_result,
 };
 
-/// Minimum user-message length (in chars) for auto-save to memory.
-/// Matches the channel-side constant in `channels/mod.rs`.
-const AUTOSAVE_MIN_MESSAGE_CHARS: usize = 20;
-
 fn interactive_context_recovery_budget(
     context_limits: zeroclaw_config::schema::ResolvedContextLimits,
 ) -> usize {
@@ -344,7 +340,7 @@ fn should_autosave_user_message(
 ) -> bool {
     auto_save
         && zeroclaw_memory::should_autosave_origin(origin)
-        && content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
+        && zeroclaw_memory::meets_autosave_min_length(content)
         && !zeroclaw_memory::should_skip_autosave_content(content)
 }
 
