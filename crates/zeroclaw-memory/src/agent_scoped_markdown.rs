@@ -3,6 +3,7 @@
 use super::traits::{Memory, MemoryCategory, MemoryEntry};
 use anyhow::Result;
 use async_trait::async_trait;
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -75,6 +76,24 @@ impl AgentScopedMarkdownMemory {
                 categories.is_none_or(|allowed| allowed.contains(&entry.category.to_string()))
             })
             .collect()
+    }
+
+    fn rank_and_truncate(mut entries: Vec<MemoryEntry>, limit: usize) -> Vec<MemoryEntry> {
+        // Stable sorting preserves the original source order on exact ties.
+        entries.sort_by(|a, b| {
+            let score_order = match (
+                a.score.filter(|s| !s.is_nan()),
+                b.score.filter(|s| !s.is_nan()),
+            ) {
+                (Some(a), Some(b)) => b.total_cmp(&a),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            };
+            score_order.then_with(|| b.timestamp.cmp(&a.timestamp))
+        });
+        entries.truncate(limit);
+        entries
     }
 
     async fn recall_peer_with_category_refill(
@@ -196,8 +215,7 @@ impl Memory for AgentScopedMarkdownMemory {
                 ),
             }
         }
-        merged.truncate(limit);
-        Ok(merged)
+        Ok(Self::rank_and_truncate(merged, limit))
     }
 
     async fn recall_for_agents(
@@ -249,8 +267,7 @@ impl Memory for AgentScopedMarkdownMemory {
                 ),
             }
         }
-        merged.truncate(limit);
-        Ok(merged)
+        Ok(Self::rank_and_truncate(merged, limit))
     }
 
     async fn get(&self, key: &str) -> Result<Option<MemoryEntry>> {
@@ -498,6 +515,85 @@ mod tests {
             attribution_set.iter().any(|k| k.starts_with("[beta] ")),
             "merged recall must include beta-attributed rows"
         );
+    }
+
+    #[tokio::test]
+    async fn recall_ranks_higher_scoring_peer_before_own() {
+        let (_tmp_a, own) = make_md("alpha-ws");
+        let (_tmp_b, peer_mem) = make_md("beta-ws");
+        let query = "rust memory ranking";
+        own.store("note", "rust", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        peer_mem
+            .store("note", query, MemoryCategory::Core, None)
+            .await
+            .unwrap();
+
+        let scoped = AgentScopedMarkdownMemory::new(
+            "alpha",
+            Arc::new(own),
+            vec![MarkdownPeer {
+                alias: "beta".into(),
+                memory: Arc::new(peer_mem),
+                allowed_categories: None,
+            }],
+        );
+
+        let hits = scoped.recall(query, 1, None, None, None).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].agent_alias.as_deref(), Some("beta"));
+
+        let hits = scoped
+            .recall_for_agents(&["alpha", "beta"], query, 1, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].agent_alias.as_deref(), Some("beta"));
+    }
+
+    #[tokio::test]
+    async fn recent_recall_ranks_newer_peer_and_preserves_exact_ties() {
+        let (tmp_a, own) = make_md("alpha-ws");
+        let (tmp_b, peer_mem) = make_md("beta-ws");
+        let own_dir = tmp_a.path().join("alpha-ws/memory");
+        let peer_dir = tmp_b.path().join("beta-ws/memory");
+        for (dir, content) in [(&own_dir, "- own note\n"), (&peer_dir, "- peer note\n")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("2026-01-01.md"), content).unwrap();
+        }
+
+        let scoped = AgentScopedMarkdownMemory::new(
+            "alpha",
+            Arc::new(own),
+            vec![MarkdownPeer {
+                alias: "beta".into(),
+                memory: Arc::new(peer_mem),
+                allowed_categories: None,
+            }],
+        );
+
+        let hits = scoped.recall("*", 1, None, None, None).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].agent_alias.as_deref(), Some("alpha"));
+
+        std::fs::write(peer_dir.join("2026-01-02.md"), "- newer peer note\n").unwrap();
+        let hits = scoped.recall("*", 1, None, None, None).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].agent_alias.as_deref(), Some("beta"));
+        assert_eq!(hits[0].timestamp, "2026-01-02");
+    }
+
+    #[test]
+    fn rank_and_truncate_places_nan_after_real_scores() {
+        let mut nan_entry = namespaced_entry("nan", "default");
+        nan_entry.score = Some(f64::NAN);
+        let mut real_entry = namespaced_entry("real", "default");
+        real_entry.score = Some(0.5);
+
+        let ranked = AgentScopedMarkdownMemory::rank_and_truncate(vec![nan_entry, real_entry], 1);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].key, "real");
     }
 
     #[tokio::test]
