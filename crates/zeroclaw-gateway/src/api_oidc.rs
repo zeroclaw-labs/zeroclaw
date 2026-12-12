@@ -141,6 +141,7 @@ struct PendingPkce {
     /// keep it behind a dashboard session. Stored here, never read from the
     /// callback's query, so a callback cannot choose its own mode.
     mode: FlowMode,
+    provider_incarnation: Option<String>,
 }
 
 enum FlowMode {
@@ -604,19 +605,29 @@ async fn handle_device_start(
     };
     let body = body.map(|Json(body)| body).unwrap_or_default();
     let started = Instant::now();
+    let incarnation = relay.refresh_handoff.as_ref().and_then(|handoff| {
+        handoff
+            .eligible(&state.config.read(), &alias, &binding)
+            .then(|| handoff.current_incarnation(&state, &alias, &binding))
+            .flatten()
+    });
     match enrollment
         .device_grant_start_s256(body.code_challenge.as_deref())
         .await
     {
         Ok(start) => {
             if let Some(handoff) = &relay.refresh_handoff
-                && handoff.eligible(&state.config.read(), &alias, &binding)
+                && let Some(incarnation) = incarnation
             {
                 let lifetime =
                     Duration::from_secs(start.expires_in).min(MAX_PENDING_GRANT_LIFETIME);
-                handoff
-                    .devices
-                    .remember(&alias, &binding, &start.device_code, started + lifetime);
+                handoff.devices.remember(
+                    &alias,
+                    &binding,
+                    &start.device_code,
+                    started + lifetime,
+                    &incarnation,
+                );
             }
             Json(start).into_response()
         }
@@ -666,7 +677,7 @@ async fn handle_device_poll(
         return relay_busy();
     };
     let handoff = relay.refresh_handoff.as_deref();
-    let flow_deadline = handoff.and_then(|handoff| {
+    let witnessed = handoff.and_then(|handoff| {
         handoff
             .devices
             .deadline(&alias, &binding, &body.device_code)
@@ -688,7 +699,7 @@ async fn handle_device_poll(
         }
         Ok(DevicePollOutcome::Token(mut token)) => {
             if let Some(handoff) = handoff
-                && let Some(deadline) = flow_deadline
+                && let Some((deadline, incarnation)) = witnessed
                 && handoff
                     .devices
                     .consume(&alias, &binding, &body.device_code, deadline)
@@ -703,6 +714,7 @@ async fn handle_device_poll(
                         &mut token,
                         ClientAuthentication::DEVICE_GRANT,
                         deadline,
+                        &incarnation,
                     )
                     .await;
             } else {
@@ -907,8 +919,8 @@ async fn handle_pkce_login(
     if let Err(denied) = budget_gate(&relay, &key) {
         return *denied;
     }
-    let enrollment = match enrollment_for(&state, &alias) {
-        Ok((enrollment, _)) => enrollment,
+    let (enrollment, binding) = match enrollment_for(&state, &alias) {
+        Ok(found) => found,
         Err(response) => return *response,
     };
     let redirect_uri = match callback_uri(&state, &headers, via_relay) {
@@ -925,6 +937,10 @@ async fn handle_pkce_login(
         return too_many_requests(FLOW_STORE_FULL, CAPACITY_RETRY_AFTER_SECS);
     }
     relay.attempts.record_attempt(&key);
+    let incarnation = relay
+        .refresh_handoff
+        .as_ref()
+        .and_then(|handoff| handoff.current_incarnation(&state, &alias, &binding));
     let flow = {
         let Some(_permit) = outbound_permit(&relay) else {
             return relay_busy();
@@ -964,6 +980,7 @@ async fn handle_pkce_login(
             binding_hash: binding_hash(&secret),
             secure_cookie,
         },
+        provider_incarnation: incarnation,
     }) {
         return too_many_requests(full, CAPACITY_RETRY_AFTER_SECS);
     }
@@ -1166,6 +1183,7 @@ async fn handle_dashboard_sign_in(
                 .session_value(&headers)
                 .map(|value| dashboard_session::session_key(&value)),
         },
+        provider_incarnation: None,
     }) {
         return too_many_requests(full, CAPACITY_RETRY_AFTER_SECS);
     }
@@ -1686,7 +1704,9 @@ async fn finish_pkce_callback(
     };
     match (mode, dashboard) {
         (FlowMode::Enrollment { .. }, _) => {
-            if let Some(handoff) = &relay.refresh_handoff {
+            if let Some(handoff) = &relay.refresh_handoff
+                && let Some(incarnation) = pending.provider_incarnation.clone()
+            {
                 let deadline = token_deadline(started, created + relay.flows.ttl, token.expires_in);
                 handoff
                     .stage(
@@ -1696,6 +1716,7 @@ async fn finish_pkce_callback(
                         &mut token,
                         ClientAuthentication::AUTHORIZATION_CODE,
                         deadline,
+                        &incarnation,
                     )
                     .await;
             } else {

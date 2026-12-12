@@ -1192,6 +1192,7 @@ impl CertLedger {
         still_active: Option<&str>,
     ) -> Result<()> {
         self.publish_issuance(entry, renewal, still_active, None)
+            .map(|_| ())
     }
 
     /// [`CertLedger::record_issued`] for a first issuance whose sign-in
@@ -1206,6 +1207,18 @@ impl CertLedger {
     /// Only an active, first issuance carries a grant. A renewal keeps the
     /// device's existing grant, because the grant is keyed by `device_id`,
     /// which renewal preserves.
+    pub fn record_issued_with_witnessed_refresh_grant(
+        &self,
+        entry: &LedgerEntry,
+        grant: &SealedRefreshGrant,
+    ) -> Result<()> {
+        if entry.status != CertStatus::Active {
+            bail!("a refresh grant is stored only with an active certificate");
+        }
+        self.publish_issuance(entry, false, None, Some(grant))
+            .map(|_| ())
+    }
+
     pub fn record_issued_with_refresh_grant(
         &self,
         entry: &LedgerEntry,
@@ -1215,6 +1228,7 @@ impl CertLedger {
             bail!("a refresh grant is stored only with an active certificate");
         }
         self.publish_issuance(entry, false, None, Some(grant))
+            .map(|_| ())
     }
 
     fn publish_issuance(
@@ -1398,7 +1412,23 @@ impl CertLedger {
             );
         }
         if let Some(grant) = grant {
-            Self::insert_refresh_grant(&tx, &entry.device_id, grant)?;
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT incarnation FROM refresh_provider_bindings
+                     WHERE alias = ?1 AND issuer = ?2 AND client_id = ?3
+                       AND fence_ticket IS NULL",
+                    params![
+                        grant.binding().alias,
+                        grant.binding().issuer,
+                        grant.binding().client_id
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()
+                .context("recheck enrollment provider incarnation")?;
+            if current.as_deref() == Some(grant.provider_incarnation()) {
+                Self::insert_refresh_grant(&tx, &entry.device_id, grant)?;
+            }
         }
         tx.commit().context("commit issuance publication")
     }
@@ -1837,6 +1867,7 @@ impl CertLedger {
                             },
                             client_auth_from_db(&client_auth)?,
                             sealed,
+                            String::new(),
                         ),
                         grant_id,
                         version,
@@ -2265,6 +2296,7 @@ impl CertLedger {
             },
             client_auth_from_db(&client_auth)?,
             sealed_token,
+            String::new(),
         );
         tx.commit()
             .context("commit device refresh-grant sign-out")?;
@@ -2633,10 +2665,7 @@ impl CertLedger {
                  (alias, device_id, issuer, client_id, provider_incarnation,
                   principal, client_auth, refresh_token, created_at, grant_id,
                   version, in_flight, uncertain)
-             VALUES (?1, ?2, ?3, ?4,
-                     (SELECT incarnation FROM refresh_provider_bindings
-                      WHERE alias = ?1 AND issuer = ?3 AND client_id = ?4
-                        AND fence_ticket IS NULL),
+             VALUES (?1, ?2, ?3, ?4, ?10,
                      ?5, ?6, ?7, ?8, ?9, 1, 0, 0)",
             params![
                 binding.alias,
@@ -2648,6 +2677,7 @@ impl CertLedger {
                 grant.sealed_refresh_token(),
                 now_unix(),
                 uuid::Uuid::new_v4().simple().to_string(),
+                grant.provider_incarnation(),
             ],
         )
         .context("store the refresh grant")?;
@@ -5415,9 +5445,14 @@ mod tests {
         client_auth: ClientAuthentication,
         token: &str,
     ) -> SealedRefreshGrant {
-        PendingGrant::new(grant_binding(alias, sub), client_auth, token.into())
-            .seal(store)
-            .unwrap()
+        PendingGrant::new(
+            grant_binding(alias, sub),
+            client_auth,
+            token.into(),
+            "test-incarnation",
+        )
+        .seal(store)
+        .unwrap()
     }
 
     fn sealed(store: &SecretStore, alias: &str, sub: &str, token: &str) -> SealedRefreshGrant {
@@ -5461,13 +5496,27 @@ mod tests {
             .unwrap();
     }
 
+    fn stamp_test_incarnation(led: &CertLedger, grant: &SealedRefreshGrant) -> SealedRefreshGrant {
+        let incarnation: String = led
+            .conn
+            .lock()
+            .query_row(
+                "SELECT incarnation FROM refresh_provider_bindings WHERE alias = ?1",
+                params![grant.binding().alias],
+                |row| row.get(0),
+            )
+            .unwrap();
+        grant.clone().with_provider_incarnation(incarnation)
+    }
+
     fn attach_test_grant(
         led: &CertLedger,
         entry: &LedgerEntry,
         grant: &SealedRefreshGrant,
     ) -> Result<()> {
         configure_test_provider_binding(led, grant);
-        led.record_issued_with_refresh_grant(entry, grant)
+        let grant = stamp_test_incarnation(led, grant);
+        led.record_issued_with_refresh_grant(entry, &grant)
     }
 
     fn insert_test_grant(
@@ -5476,7 +5525,8 @@ mod tests {
         grant: &SealedRefreshGrant,
     ) -> Result<()> {
         configure_test_provider_binding(led, grant);
-        CertLedger::insert_refresh_grant(&led.conn.lock(), device_id, grant)
+        let grant = stamp_test_incarnation(led, grant);
+        CertLedger::insert_refresh_grant(&led.conn.lock(), device_id, &grant)
     }
 
     fn grant_rows(led: &CertLedger) -> Vec<(String, String)> {
@@ -5688,9 +5738,11 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
-        let grant = sealed(&store, "corp", "alice", "rt-unbound");
-        led.record_issued_with_refresh_grant(&live_entry("fp1", "dev_a"), &grant)
+        let grant =
+            sealed(&store, "corp", "alice", "rt-unbound").with_provider_incarnation(String::new());
+        led.record_issued(&live_entry("fp1", "dev_a"), false)
             .unwrap();
+        CertLedger::insert_refresh_grant(&led.conn.lock(), "dev_a", &grant).unwrap();
         assert!(led.load_refresh_grant("corp", "dev_a").unwrap().is_none());
         let bob = PrincipalId::for_oidc("https://idp.example", "bob");
         assert!(

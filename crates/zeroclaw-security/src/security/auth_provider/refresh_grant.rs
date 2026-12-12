@@ -72,6 +72,7 @@ pub struct PendingGrant {
     binding: GrantBinding,
     client_auth: ClientAuthentication,
     refresh_token: Zeroizing<String>,
+    provider_incarnation: String,
 }
 
 impl PendingGrant {
@@ -81,12 +82,23 @@ impl PendingGrant {
         binding: GrantBinding,
         client_auth: ClientAuthentication,
         refresh_token: String,
+        provider_incarnation: impl Into<String>,
     ) -> Self {
         Self {
             binding,
             client_auth,
             refresh_token: Zeroizing::new(refresh_token),
+            provider_incarnation: provider_incarnation.into(),
         }
+    }
+
+    pub fn provider_incarnation(&self) -> &str {
+        &self.provider_incarnation
+    }
+
+    pub fn with_provider_incarnation(mut self, provider_incarnation: impl Into<String>) -> Self {
+        self.provider_incarnation = provider_incarnation.into();
+        self
     }
 
     pub fn binding(&self) -> &GrantBinding {
@@ -109,6 +121,7 @@ impl PendingGrant {
             binding: self.binding,
             client_auth: self.client_auth,
             sealed_refresh_token: sealed,
+            provider_incarnation: self.provider_incarnation,
         })
     }
 }
@@ -131,6 +144,7 @@ pub struct SealedRefreshGrant {
     binding: GrantBinding,
     client_auth: ClientAuthentication,
     sealed_refresh_token: String,
+    provider_incarnation: String,
 }
 
 impl SealedRefreshGrant {
@@ -139,12 +153,23 @@ impl SealedRefreshGrant {
         binding: GrantBinding,
         client_auth: ClientAuthentication,
         sealed_refresh_token: String,
+        provider_incarnation: String,
     ) -> Self {
         Self {
             binding,
             client_auth,
             sealed_refresh_token,
+            provider_incarnation,
         }
+    }
+
+    pub fn provider_incarnation(&self) -> &str {
+        &self.provider_incarnation
+    }
+
+    pub fn with_provider_incarnation(mut self, provider_incarnation: impl Into<String>) -> Self {
+        self.provider_incarnation = provider_incarnation.into();
+        self
     }
 
     pub fn binding(&self) -> &GrantBinding {
@@ -1069,6 +1094,7 @@ fn seal_rotated(
         current.binding().clone(),
         current.client_auth(),
         refresh_token.to_owned(),
+        current.provider_incarnation().to_owned(),
     )
     .seal(store)
     .map_err(grant_error)?;
@@ -1132,6 +1158,7 @@ mod tests {
             binding("corp", sub),
             ClientAuthentication::ClientSecretBasic,
             token.into(),
+            "test-incarnation",
         )
     }
 
@@ -1338,6 +1365,7 @@ mod tests {
             binding("corp", "alice"),
             ClientAuthentication::ClientSecretBasic,
             "rt-plain".into(),
+            "test-incarnation".into(),
         );
         assert!(tampered.unseal(&store).is_err());
     }
@@ -1579,6 +1607,14 @@ mod machine {
                     client_id: "zerocode-cli".into(),
                 }])
                 .unwrap();
+            let incarnation = ledger
+                .lookup_refresh_provider_binding(&RefreshProviderBinding {
+                    alias: "corp".into(),
+                    issuer: "https://idp.example".into(),
+                    client_id: "zerocode-cli".into(),
+                })
+                .unwrap()
+                .unwrap();
             let grant = PendingGrant::new(
                 GrantBinding {
                     alias: "corp".into(),
@@ -1591,6 +1627,7 @@ mod machine {
                 },
                 ClientAuthentication::ClientSecretPost,
                 refresh_token.to_owned(),
+                incarnation,
             )
             .seal(&secrets)
             .unwrap();
