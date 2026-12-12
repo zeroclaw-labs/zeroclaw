@@ -15,6 +15,11 @@ through the migration boundary, while offline edits, including the
 backups preserve the old file; rollback to a V4 binary requires its
 pre-upgrade configuration backup.
 
+Check the end of the migrated file for comments from settings that moved
+or disappeared. For example, a note on a V4 profile could refer to either
+its new connection or its model. Migration keeps these notes together so
+you can place them beside the relevant V5 settings.
+
 ## Change one agent's default
 
 With the supervised daemon running, choose an exact chat model key from the

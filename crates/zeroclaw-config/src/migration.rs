@@ -1732,12 +1732,61 @@ pub fn migrate_file_with_notices(input: &str) -> Result<Option<(String, Vec<Migr
     // its `channels_config`, would be written into a file the schema cannot
     // read. Refuse it, as a save refuses it.
     refuse_spellings_left_in(migrated.as_table(), from)?;
-    Ok(Some((migrated.to_string(), notices)))
+    let mut output = migrated.to_string();
+    preserve_displaced_comments(input, &mut output);
+    Ok(Some((output, notices)))
+}
+
+/// A profile can split into several models and connections. Keep displaced
+/// notes together instead of guessing which new field each one describes.
+/// Only lexer comment tokens can move here. A quoted or multiline value can
+/// itself contain lines starting with '#', including secret material.
+pub(crate) fn preserve_displaced_comments(input: &str, output: &mut String) {
+    fn comments(text: &str) -> impl Iterator<Item = &str> {
+        let source = toml_parser::Source::new(text);
+        source
+            .lex()
+            .filter(|token| token.kind() == toml_parser::lexer::TokenKind::Comment)
+            .filter_map(move |token| source.get(token.span()).map(|raw| raw.as_str()))
+    }
+
+    if !input.contains('#') {
+        return;
+    }
+    const HEADER: &str = "# Comments carried over during config migration";
+    let mut kept = std::collections::HashMap::new();
+    for comment in comments(output) {
+        *kept.entry(comment.trim_end()).or_insert(0usize) += 1;
+    }
+    let mut has_header = kept.contains_key(HEADER);
+    let mut notes = String::new();
+    for comment in comments(input) {
+        has_header |= comment.trim_end() == HEADER;
+        if let Some(count) = kept.get_mut(comment.trim_end())
+            && *count > 0
+        {
+            *count -= 1;
+            continue;
+        }
+        notes.push_str(comment);
+        notes.push('\n');
+    }
+    if !notes.is_empty() {
+        if !output.ends_with('\n') {
+            output.push('\n');
+        }
+        if !has_header {
+            output.push('\n');
+            output.push_str(HEADER);
+            output.push('\n');
+        }
+        output.push_str(&notes);
+    }
 }
 
 /// Set `schema_version` to [`CURRENT_SCHEMA_VERSION`] in place, keeping the
 /// key's position and its surrounding comments.
-fn stamp_doc_schema_version(root: &mut toml_edit::Table) {
+pub(crate) fn stamp_doc_schema_version(root: &mut toml_edit::Table) {
     let version = i64::from(CURRENT_SCHEMA_VERSION);
     if let Some(existing) = root
         .get_mut("schema_version")
@@ -3197,18 +3246,33 @@ pub(crate) fn sync_table(doc: &mut toml_edit::Table, new: &toml::Table) {
             }
             continue;
         }
-        // Otherwise, replace the value while preserving the key's leading decor.
-        let new_item = toml_value_to_edit_item(new_value);
         match doc.get_mut(key.as_str()) {
-            Some(existing) => {
-                // Preserve the key's leading decor (comments) by mutating in place.
-                *existing = new_item;
-            }
+            Some(existing) => replace_preserving_comments(existing, new_value),
             None => {
-                doc.insert(key.as_str(), new_item);
+                doc.insert(key.as_str(), toml_value_to_edit_item(new_value));
             }
         }
     }
+}
+
+/// Shared by full and incremental writes. Leave unchanged containers intact
+/// because their elements can carry comments of their own. If comparison is
+/// inconclusive, the value chosen by the writer always wins.
+pub(crate) fn replace_preserving_comments(existing: &mut toml_edit::Item, value: &toml::Value) {
+    if (existing.is_array() || existing.is_inline_table() || existing.is_array_of_tables())
+        && let Ok(mut old) = existing.clone().into_value()
+    {
+        old.decor_mut().clear();
+        if old.to_string().parse::<toml::Value>().as_ref().ok() == Some(value) {
+            return;
+        }
+    }
+    let mut replacement = toml_value_to_edit_item(value);
+    // Leading comments belong to the key, inline ones to the value.
+    if let (Some(old), Some(new)) = (existing.as_value(), replacement.as_value_mut()) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    *existing = replacement;
 }
 
 /// Convert a `toml::Value` into a `toml_edit::Item` for insertion into

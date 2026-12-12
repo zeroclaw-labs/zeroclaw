@@ -28437,7 +28437,10 @@ impl Config {
         // sync_table preserves existing decor verbatim, so newly inserted
         // sections lack the blank-line gap before their header until the
         // post-processor runs.
-        let toml_str = ensure_blank_line_before_sections(&doc.to_string());
+        let mut toml_str = ensure_blank_line_before_sections(&doc.to_string());
+        if on_disk == OnDiskConfig::NeedsStructuralMigration {
+            crate::migration::preserve_displaced_comments(&existing, &mut toml_str);
+        }
 
         write_config_atomically(&config_path, &toml_str).await?;
         log_retirements_saved(&retired);
@@ -28581,12 +28584,7 @@ impl Config {
         // dirty path, so without this it keeps whatever an older binary first
         // wrote on disk. The resulting body-newer-than-label file then crashes
         // older binaries with an opaque `missing field ...` serde error.
-        // `insert` updates the existing key in place (preserving its
-        // position at the top of the file) or appends it when absent.
-        doc.as_table_mut().insert(
-            "schema_version",
-            toml_edit::value(i64::from(crate::migration::CURRENT_SCHEMA_VERSION)),
-        );
+        crate::migration::stamp_doc_schema_version(doc.as_table_mut());
 
         let toml_str = ensure_blank_line_before_sections(&doc.to_string());
 
@@ -29995,18 +29993,10 @@ fn set_path_in_doc(root: &mut toml_edit::Table, segs: &[&str], value: &toml::Val
             None => return,
         };
     }
-    let new_item = crate::migration::toml_value_to_edit_item(value);
     match cursor.get_mut(last) {
-        // Key already present: mutate the value in place so the key's leading
-        // decor (a full-line comment above it, blank lines) is preserved.
-        // `insert` would replace the whole key/value pair with a fresh key
-        // carrying default decor, silently dropping an operator's in-section
-        // comment on overwrite. Mirrors `migration::sync_table`'s decor-
-        // preserving update so the incremental (`save_dirty`) and full (`save`)
-        // write paths keep comments identically.
-        Some(existing) => *existing = new_item,
+        Some(existing) => crate::migration::replace_preserving_comments(existing, value),
         None => {
-            cursor.insert(last, new_item);
+            cursor.insert(last, crate::migration::toml_value_to_edit_item(value));
         }
     }
 }
@@ -48816,6 +48806,68 @@ channel = "notion"
              [providers.tts.elevenlabs.main]\napi_key = \"KEEP-ELEVEN-KEY\"\n",
         )
         .await;
+    }
+
+    #[test]
+    async fn v5_save_keeps_comments_when_splitting_provider_profiles() {
+        const INPUT: &str = "schema_version = 4 # version\n\n\
+            [tools]\noptional = [\n    '*' # tools note\n]\n\n\
+            [providers.models.openai.main]\nmodel = 'sample' # model note\n";
+        for full in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let path = tmp.path().join("config.toml");
+            std::fs::write(&path, INPUT).unwrap();
+            let mut config = crate::migration::migrate_to_current(INPUT).unwrap();
+            config.config_path = path.clone();
+            config.loaded_from = Some(path.clone());
+            config.observability.backend = ObservabilityBackend::Otel;
+            config.mark_dirty("observability.backend");
+            if full {
+                config.save().await.unwrap();
+            } else {
+                config.save_dirty().await.unwrap();
+            }
+            let written = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                written.contains("schema_version = 5 # version"),
+                "{written}"
+            );
+            assert_eq!(written.matches("# model note").count(), 1, "{written}");
+            assert!(written.contains("'*' # tools note"), "{written}");
+            assert!(crate::migration::migrate_file(&written).unwrap().is_none());
+            assert_eq!(
+                std::fs::read_to_string(path.with_extension("toml.v4.backup")).unwrap(),
+                INPUT
+            );
+        }
+    }
+
+    #[test]
+    async fn current_save_keeps_comments_without_a_migration_footer() {
+        let input = format!(
+            "schema_version = {} # version\n[tools]\noptional = [\n    '*' # tools note\n]\n\
+             [observability]\nbackend = 'none'  # monitor\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        for full in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let path = tmp.path().join("config.toml");
+            std::fs::write(&path, &input).unwrap();
+            let mut config = crate::migration::migrate_to_current(&input).unwrap();
+            config.config_path = path.clone();
+            config.loaded_from = Some(path.clone());
+            config.observability.backend = ObservabilityBackend::Otel;
+            config.mark_dirty("observability.backend");
+            if full {
+                config.save().await.unwrap();
+            } else {
+                config.save_dirty().await.unwrap();
+            }
+            let written = std::fs::read_to_string(&path).unwrap();
+            assert!(written.contains("'*' # tools note"), "{written}");
+            assert!(written.contains("\"otel\"  # monitor"), "{written}");
+            assert!(!written.contains("Comments carried over"), "{written}");
+        }
     }
 
     /// An incremental save that carries an older file through the structural

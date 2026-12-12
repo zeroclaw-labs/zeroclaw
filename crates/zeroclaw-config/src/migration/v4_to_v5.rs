@@ -485,8 +485,33 @@ mod tests {
 
     #[test]
     fn v4_to_v5_preserves_values_comments_and_secret_ciphertext() {
-        let input = "schema_version = 4 # released version\n\n[providers.models.openai.main]\napi_key = 'enc2:TEST_CIPHERTEXT'\nmodel = 'gpt-4o'\n\n[tools]\noptional = ['*']\n";
+        let input = r#"
+schema_version = 4 # released version
+
+# primary profile
+[providers.models.openai.main] # shared
+api_key = 'enc2:TEST_CIPHERTEXT' # rotate quarterly
+model = 'gpt-4o' # shared
+
+[agents.worker]
+model_provider = 'openai.main'  # keep this selection
+
+[tools]
+optional = [
+    '*' # all optional tools
+]
+"#;
         let output = migrate_file(input).unwrap().unwrap();
+        assert!(output.contains("schema_version = 5 # released version"));
+        assert!(output.contains("  # keep this selection"));
+        for note in [
+            "# primary profile",
+            "# rotate quarterly",
+            "# all optional tools",
+        ] {
+            assert_eq!(output.matches(note).count(), 1, "{output}");
+        }
+        assert_eq!(output.matches("# shared").count(), 2, "{output}");
         let value: toml::Value = toml::from_str(&output).unwrap();
         assert_eq!(value["schema_version"].as_integer(), Some(5));
         assert!(value["providers"].get("connections").is_some());
@@ -497,6 +522,55 @@ mod tests {
         assert!(output.contains("enc2:TEST_CIPHERTEXT"));
         assert!(value["providers"]["models"].get("openai").is_none());
         assert!(migrate_file(&output).unwrap().is_none());
+    }
+
+    #[test]
+    fn migration_only_recovers_missing_comment_tokens() {
+        let input = "old = '''retired\n# part of a value\n''' # repeat\r\n\
+                     \"a#key\" = \"abc\\\"#inside\"\n\
+                     words = \"\"\"multiline\n# also inside\n\"\"\"\n\
+                     key = 'abc#quoted' # first note\r\n\
+                     # repeat\r\n\
+                     # last note";
+        let mut output = String::from("key = 'new' # repeat\n");
+        super::super::preserve_displaced_comments(input, &mut output);
+        assert_eq!(output.matches("# repeat").count(), 2);
+        assert!(output.ends_with("# first note\n# repeat\n# last note\n"));
+        assert!(!output.contains("part of a value"));
+        assert!(!output.contains("quoted"));
+        assert!(!output.contains("inside"));
+        assert!(!output.contains("#key"));
+        let once = output.clone();
+        super::super::preserve_displaced_comments(input, &mut output);
+        assert_eq!(output, once);
+        assert_eq!(toml::from_str::<toml::Table>(&output).unwrap().len(), 1);
+
+        let mut next = String::from("key = 'updated'");
+        super::super::preserve_displaced_comments(&once, &mut next);
+        assert_eq!(next.matches("# Comments carried over").count(), 1);
+        assert_eq!(next.matches("# repeat").count(), 2);
+        let previous = format!("{next}\n# one more");
+        super::super::preserve_displaced_comments(&previous, &mut next);
+        assert_eq!(next.matches("# Comments carried over").count(), 1);
+        assert!(next.ends_with("# one more\n"));
+    }
+
+    #[test]
+    fn sync_table_retains_interior_comments_only_for_unchanged_containers() {
+        let input = "array = [1, # note\n2]\ninline = { n = 1 } # inline\n\
+                     [[list]] # item\nname = 'a' # name\n";
+        let mut doc = input.parse::<toml_edit::DocumentMut>().unwrap();
+        let mut table: toml::Table = toml::from_str(input).unwrap();
+        super::super::sync_table(doc.as_table_mut(), &table);
+        assert_eq!(doc.to_string(), input);
+        table["array"][0] = 3.into();
+        table["inline"]["n"] = 4.into();
+        table["list"][0]["name"] = "b".into();
+        super::super::sync_table(doc.as_table_mut(), &table);
+        assert_eq!(
+            toml::from_str::<toml::Table>(&doc.to_string()).unwrap(),
+            table
+        );
     }
 
     #[test]
