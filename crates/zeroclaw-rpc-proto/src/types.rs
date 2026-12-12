@@ -160,6 +160,50 @@ rpc_type! {
 }
 
 // ══════════════════════════════════════════════════════════════════════
+// ── Auth ─────────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════
+
+rpc_type! {
+    /// Request parameters for device-bound OIDC refresh and sign-out calls.
+    ///
+    /// Device identity is derived strictly from the transport's mTLS peer
+    /// certificate, never from request parameters, so unknown fields are
+    /// rejected on the wire.
+    #[serde(deny_unknown_fields)]
+    pub struct OidcDeviceAuthParams {
+        /// Configured OIDC auth provider selection key (for example `oidc.corp`).
+        pub auth_provider: String,
+    }
+}
+
+/// Response payload for a device-bound OIDC access token refresh.
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub struct OidcRefreshResult {
+    /// Fresh OIDC access token issued for the mTLS-bound device.
+    pub access_token: String,
+    /// Access token lifetime in seconds, when supplied by the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<u64>,
+}
+
+impl std::fmt::Debug for OidcRefreshResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcRefreshResult")
+            .field("access_token", &"<redacted>")
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
+}
+
+rpc_type! {
+    /// Empty acknowledgment object returned when a device-bound OIDC sign-out
+    /// completes.
+    pub struct OidcSignOutResult {}
+}
+
+// ══════════════════════════════════════════════════════════════════════
 // ── TUI ──────────────────────────────────────────────────────────────
 // ══════════════════════════════════════════════════════════════════════
 
@@ -2446,5 +2490,69 @@ mod tests {
         };
         let wire = serde_json::to_value(params).unwrap();
         assert!(wire.get("cursor").is_none());
+    }
+
+    #[test]
+    fn oidc_refresh_payload_is_closed_and_redacted() {
+        let params: OidcDeviceAuthParams =
+            serde_json::from_value(json!({ "auth_provider": "oidc.corp" })).unwrap();
+        assert_eq!(params.auth_provider, "oidc.corp");
+
+        let extra_device_id = serde_json::from_value::<OidcDeviceAuthParams>(json!({
+            "auth_provider": "oidc.corp",
+            "device_id": "device-spoof"
+        }));
+        assert!(
+            extra_device_id.is_err(),
+            "unexpected device_id field must be rejected"
+        );
+
+        let extra_credentials = serde_json::from_value::<OidcDeviceAuthParams>(json!({
+            "auth_provider": "oidc.corp",
+            "credentials": "client-secret"
+        }));
+        assert!(
+            extra_credentials.is_err(),
+            "unexpected credentials field must be rejected"
+        );
+
+        let token = "synthetic-oidc-access-token-do-not-log";
+        let with_expiry = OidcRefreshResult {
+            access_token: token.into(),
+            expires_in: Some(3600),
+        };
+        let debug_repr = format!("{with_expiry:?}");
+        assert!(
+            !debug_repr.contains(token),
+            "access_token leaked into Debug output: {debug_repr}"
+        );
+
+        let wire_with_expiry = serde_json::to_value(&with_expiry).unwrap();
+        assert_eq!(
+            wire_with_expiry,
+            json!({
+                "access_token": token,
+                "expires_in": 3600
+            })
+        );
+
+        let without_expiry = OidcRefreshResult {
+            access_token: token.into(),
+            expires_in: None,
+        };
+        let wire_without_expiry = serde_json::to_value(&without_expiry).unwrap();
+        assert_eq!(
+            wire_without_expiry,
+            json!({
+                "access_token": token
+            })
+        );
+        assert!(
+            wire_without_expiry.get("expires_in").is_none(),
+            "expires_in must be omitted when None: {wire_without_expiry}"
+        );
+
+        let sign_out = OidcSignOutResult {};
+        assert_eq!(serde_json::to_value(&sign_out).unwrap(), json!({}));
     }
 }

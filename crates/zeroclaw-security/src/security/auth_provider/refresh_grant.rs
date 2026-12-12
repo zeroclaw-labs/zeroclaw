@@ -72,6 +72,7 @@ pub struct PendingGrant {
     binding: GrantBinding,
     client_auth: ClientAuthentication,
     refresh_token: Zeroizing<String>,
+    provider_incarnation: String,
 }
 
 impl PendingGrant {
@@ -81,12 +82,23 @@ impl PendingGrant {
         binding: GrantBinding,
         client_auth: ClientAuthentication,
         refresh_token: String,
+        provider_incarnation: impl Into<String>,
     ) -> Self {
         Self {
             binding,
             client_auth,
             refresh_token: Zeroizing::new(refresh_token),
+            provider_incarnation: provider_incarnation.into(),
         }
+    }
+
+    pub fn provider_incarnation(&self) -> &str {
+        &self.provider_incarnation
+    }
+
+    pub fn with_provider_incarnation(mut self, provider_incarnation: impl Into<String>) -> Self {
+        self.provider_incarnation = provider_incarnation.into();
+        self
     }
 
     pub fn binding(&self) -> &GrantBinding {
@@ -109,6 +121,7 @@ impl PendingGrant {
             binding: self.binding,
             client_auth: self.client_auth,
             sealed_refresh_token: sealed,
+            provider_incarnation: self.provider_incarnation,
         })
     }
 }
@@ -131,6 +144,7 @@ pub struct SealedRefreshGrant {
     binding: GrantBinding,
     client_auth: ClientAuthentication,
     sealed_refresh_token: String,
+    provider_incarnation: String,
 }
 
 impl SealedRefreshGrant {
@@ -139,12 +153,23 @@ impl SealedRefreshGrant {
         binding: GrantBinding,
         client_auth: ClientAuthentication,
         sealed_refresh_token: String,
+        provider_incarnation: String,
     ) -> Self {
         Self {
             binding,
             client_auth,
             sealed_refresh_token,
+            provider_incarnation,
         }
+    }
+
+    pub fn provider_incarnation(&self) -> &str {
+        &self.provider_incarnation
+    }
+
+    pub fn with_provider_incarnation(mut self, provider_incarnation: impl Into<String>) -> Self {
+        self.provider_incarnation = provider_incarnation.into();
+        self
     }
 
     pub fn binding(&self) -> &GrantBinding {
@@ -384,12 +409,23 @@ pub struct GrantRefresher {
     _owner: RefreshOwner,
 }
 
+/// The exact ledger grant a released access token was checked against.
+#[derive(Clone, PartialEq, Eq)]
+struct RefreshStamp {
+    binding: GrantBinding,
+    device_id: String,
+    grant_id: String,
+    version: i64,
+}
+
 /// An access token released only after its refresh token was stored and the
 /// grant was still the one the attempt started from.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RefreshedAccess {
     access_token: Zeroizing<String>,
     expires_in: Option<u64>,
+    verification: RefreshVerification,
+    stamp: Arc<RefreshStamp>,
 }
 
 impl RefreshedAccess {
@@ -399,6 +435,16 @@ impl RefreshedAccess {
 
     pub fn expires_in(&self) -> Option<u64> {
         self.expires_in
+    }
+
+    /// Policy-neutral evidence returned by the access-token verifier.
+    pub fn verification(&self) -> &RefreshVerification {
+        &self.verification
+    }
+
+    /// The provider and principal binding verified for this refreshed token.
+    pub fn binding(&self) -> &GrantBinding {
+        &self.stamp.binding
     }
 }
 
@@ -468,6 +514,20 @@ pub trait RefreshExchange: Send + Sync {
     ) -> Result<RevocationOutcome>;
 }
 
+/// Policy-neutral verification evidence returned alongside a released token.
+///
+/// These values describe what the verifier established; they do not grant
+/// authority or change the decision to release the token.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RefreshVerification {
+    /// The authority snapshot generation used for verification, when known.
+    pub authority_generation: Option<u64>,
+    /// The verified access token's absolute Unix expiry time in seconds, when known.
+    pub expires_at: Option<u64>,
+    /// The absolute Unix time in seconds by which verification should be refreshed.
+    pub revalidate_by: Option<u64>,
+}
+
 /// Decides whether a refreshed access token may be released. A definitive
 /// refusal deletes the grant. An error does not: the refresh token is already
 /// stored, and the caller may retry the check with a new access token.
@@ -478,6 +538,22 @@ pub trait RefreshedAccessCheck: Send + Sync {
         binding: &GrantBinding,
         access_token: &str,
     ) -> Result<bool>;
+
+    /// Verify a refreshed token and return optional policy-neutral evidence.
+    /// The refresh flow treats this method as authoritative. Its default
+    /// implementation delegates to `accept_refreshed_access`, preserving
+    /// compatibility with existing checks: `true` maps to empty evidence,
+    /// `false` to a definitive refusal, and errors retain their retryable
+    /// semantics.
+    async fn verify_refreshed_access(
+        &self,
+        binding: &GrantBinding,
+        access_token: &str,
+    ) -> Result<Option<RefreshVerification>> {
+        self.accept_refreshed_access(binding, access_token)
+            .await
+            .map(|accepted| accepted.then(RefreshVerification::default))
+    }
 }
 
 #[async_trait::async_trait]
@@ -506,6 +582,7 @@ struct FlightKey {
 }
 
 struct FlightSlot {
+    expected_binding: Option<GrantBinding>,
     waiters: Vec<tokio::sync::oneshot::Sender<Result<RefreshAttempt, RefreshGrantError>>>,
 }
 
@@ -544,6 +621,26 @@ impl GrantRefresher {
         })
     }
 
+    /// Run `release` only while this refreshed token's exact grant version and
+    /// the presented certificate are live in the ledger.
+    pub fn release_to_device(
+        &self,
+        access: &RefreshedAccess,
+        certificate_fingerprint: &str,
+        release: impl FnOnce(),
+    ) -> Result<bool, RefreshGrantError> {
+        self.ledger
+            .with_live_refresh_for_certificate(
+                &access.stamp.binding.alias,
+                &access.stamp.device_id,
+                &access.stamp.grant_id,
+                access.stamp.version,
+                certificate_fingerprint,
+                release,
+            )
+            .map_err(grant_error)
+    }
+
     /// Refresh the grant `device_id` holds for `alias`.
     ///
     /// Concurrent calls for the same grant share the leader's result; waiters'
@@ -563,6 +660,40 @@ impl GrantRefresher {
         C: RefreshExchange + ?Sized,
         V: RefreshedAccessCheck + ?Sized,
     {
+        self.refresh_inner(client, check, alias, device_id, None)
+            .await
+    }
+
+    /// Refresh the grant for `device_id` only when its stored binding exactly
+    /// matches the already-admitted `binding`. The comparison happens before
+    /// any attempt mutation or OAuth operation, including best-effort revoke.
+    pub async fn refresh_bound<C, V>(
+        &self,
+        client: &C,
+        check: &V,
+        binding: &GrantBinding,
+        device_id: &str,
+    ) -> Result<RefreshAttempt, RefreshGrantError>
+    where
+        C: RefreshExchange + ?Sized,
+        V: RefreshedAccessCheck + ?Sized,
+    {
+        self.refresh_inner(client, check, &binding.alias, device_id, Some(binding))
+            .await
+    }
+
+    async fn refresh_inner<C, V>(
+        &self,
+        client: &C,
+        check: &V,
+        alias: &str,
+        device_id: &str,
+        expected_binding: Option<&GrantBinding>,
+    ) -> Result<RefreshAttempt, RefreshGrantError>
+    where
+        C: RefreshExchange + ?Sized,
+        V: RefreshedAccessCheck + ?Sized,
+    {
         let key = FlightKey {
             alias: alias.to_owned(),
             device_id: device_id.to_owned(),
@@ -570,6 +701,9 @@ impl GrantRefresher {
         let waiting = {
             let mut flights = self.flights.lock();
             if let Some(slot) = flights.get_mut(&key) {
+                if slot.expected_binding.as_ref() != expected_binding {
+                    return Ok(RefreshAttempt::Interrupted);
+                }
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 slot.waiters.push(tx);
                 Some(rx)
@@ -577,6 +711,7 @@ impl GrantRefresher {
                 flights.insert(
                     key.clone(),
                     FlightSlot {
+                        expected_binding: expected_binding.cloned(),
                         waiters: Vec::new(),
                     },
                 );
@@ -584,14 +719,23 @@ impl GrantRefresher {
             }
         };
         if let Some(rx) = waiting {
-            return rx.await.unwrap_or(Ok(RefreshAttempt::Interrupted));
+            let result = rx.await.unwrap_or(Ok(RefreshAttempt::Interrupted));
+            if let (Some(expected), Ok(RefreshAttempt::Released(access))) =
+                (expected_binding, &result)
+                && access.binding() != expected
+            {
+                return Ok(RefreshAttempt::Gone);
+            }
+            return result;
         }
         let mut flight = FlightGuard {
             refresher: self,
             key: key.clone(),
             result: None,
         };
-        let result = self.refresh_leader(client, check, &key).await;
+        let result = self
+            .refresh_leader(client, check, &key, expected_binding)
+            .await;
         flight.result = Some(result.clone());
         result
     }
@@ -601,6 +745,7 @@ impl GrantRefresher {
         client: &C,
         check: &V,
         key: &FlightKey,
+        expected_binding: Option<&GrantBinding>,
     ) -> Result<RefreshAttempt, RefreshGrantError>
     where
         C: RefreshExchange + ?Sized,
@@ -613,6 +758,9 @@ impl GrantRefresher {
         else {
             return Ok(RefreshAttempt::Gone);
         };
+        if expected_binding.is_some_and(|expected| stored.sealed().binding() != expected) {
+            return Ok(RefreshAttempt::Gone);
+        }
         // We hold the ledger's exclusive refresh ownership and this grant's
         // flight. Any remaining marker is from an attempt that stopped.
         if stored.in_flight() && stored.uncertain() {
@@ -763,15 +911,18 @@ impl GrantRefresher {
                 // the grant uncertain; a later refusal deletes explicitly.
                 attempt.settled = true;
                 attempt.version = committed;
-                let rejection = if access_token.trim().is_empty() {
-                    Some("empty_access_token")
+                let (rejection, verification) = if access_token.trim().is_empty() {
+                    (Some("empty_access_token"), RefreshVerification::default())
                 } else {
                     match check
-                        .accept_refreshed_access(stored.sealed().binding(), &access_token)
+                        .verify_refreshed_access(stored.sealed().binding(), &access_token)
                         .await
                     {
-                        Ok(true) => None,
-                        Ok(false) => Some("access_token_rejected"),
+                        Ok(Some(verification)) => (None, verification),
+                        Ok(None) => (
+                            Some("access_token_rejected"),
+                            RefreshVerification::default(),
+                        ),
                         Err(_) => return Ok(RefreshAttempt::Unverified),
                     }
                 };
@@ -796,6 +947,13 @@ impl GrantRefresher {
                 Ok(RefreshAttempt::Released(RefreshedAccess {
                     access_token,
                     expires_in: token.expires_in,
+                    verification,
+                    stamp: Arc::new(RefreshStamp {
+                        binding: stored.sealed().binding().clone(),
+                        device_id: attempt.device_id.clone(),
+                        grant_id: attempt.grant_id.clone(),
+                        version: committed,
+                    }),
                 }))
             }
         }
@@ -936,6 +1094,7 @@ fn seal_rotated(
         current.binding().clone(),
         current.client_auth(),
         refresh_token.to_owned(),
+        current.provider_incarnation().to_owned(),
     )
     .seal(store)
     .map_err(grant_error)?;
@@ -999,6 +1158,7 @@ mod tests {
             binding("corp", sub),
             ClientAuthentication::ClientSecretBasic,
             token.into(),
+            "test-incarnation",
         )
     }
 
@@ -1205,6 +1365,7 @@ mod tests {
             binding("corp", "alice"),
             ClientAuthentication::ClientSecretBasic,
             "rt-plain".into(),
+            "test-incarnation".into(),
         );
         assert!(tampered.unseal(&store).is_err());
     }
@@ -1236,7 +1397,9 @@ mod machine {
 
     use super::super::enrollment::{EnrolledToken, RefreshFailure, RefreshOutcome, RefreshRefusal};
     use super::*;
-    use crate::security::cert_ledger::{CertLedger, CertStatus, LedgerEntry};
+    use crate::security::cert_ledger::{
+        CertLedger, CertStatus, LedgerEntry, RefreshProviderBinding,
+    };
 
     struct Script {
         calls: Mutex<Vec<(String, ClientAuthentication)>>,
@@ -1312,6 +1475,31 @@ mod machine {
             _access_token: &str,
         ) -> Result<bool> {
             Ok(true)
+        }
+    }
+
+    struct WithVerification;
+
+    #[async_trait::async_trait]
+    impl RefreshedAccessCheck for WithVerification {
+        async fn accept_refreshed_access(
+            &self,
+            _binding: &GrantBinding,
+            _access_token: &str,
+        ) -> Result<bool> {
+            Ok(true)
+        }
+
+        async fn verify_refreshed_access(
+            &self,
+            _binding: &GrantBinding,
+            _access_token: &str,
+        ) -> Result<Option<RefreshVerification>> {
+            Ok(Some(RefreshVerification {
+                authority_generation: Some(7),
+                expires_at: Some(1_800_000_000),
+                revalidate_by: Some(1_799_999_000),
+            }))
         }
     }
 
@@ -1412,6 +1600,21 @@ mod machine {
         fn with_ledger(refresh_token: &str, keys: tempfile::TempDir, ledger: CertLedger) -> Self {
             let secrets = Arc::new(SecretStore::new(keys.path(), true));
             let ledger = Arc::new(ledger);
+            ledger
+                .reconcile_refresh_provider_bindings(&[RefreshProviderBinding {
+                    alias: "corp".into(),
+                    issuer: "https://idp.example".into(),
+                    client_id: "zerocode-cli".into(),
+                }])
+                .unwrap();
+            let incarnation = ledger
+                .lookup_refresh_provider_binding(&RefreshProviderBinding {
+                    alias: "corp".into(),
+                    issuer: "https://idp.example".into(),
+                    client_id: "zerocode-cli".into(),
+                })
+                .unwrap()
+                .unwrap();
             let grant = PendingGrant::new(
                 GrantBinding {
                     alias: "corp".into(),
@@ -1424,6 +1627,7 @@ mod machine {
                 },
                 ClientAuthentication::ClientSecretPost,
                 refresh_token.to_owned(),
+                incarnation,
             )
             .seal(&secrets)
             .unwrap();
@@ -1493,6 +1697,43 @@ mod machine {
     }
 
     #[tokio::test]
+    async fn a_fenced_grant_is_not_loaded_or_sent_to_the_idp() {
+        let harness = Harness::on_disk("rt-old");
+        harness
+            .ledger
+            .prepare_refresh_provider_bindings(&[RefreshProviderBinding {
+                alias: "corp".into(),
+                issuer: "https://idp.example".into(),
+                client_id: "replacement-client".into(),
+            }])
+            .unwrap();
+        let script = Script::new(vec![granted("at-never-released", Some("rt-rotated"))]);
+        let result = harness
+            .refresher
+            .refresh(&script, &AcceptAll, "corp", "dev_a")
+            .await
+            .unwrap();
+
+        assert_eq!(result, RefreshAttempt::Gone);
+        assert!(
+            script.calls().is_empty(),
+            "a fenced token must not reach the IdP"
+        );
+        assert!(
+            harness
+                .ledger
+                .load_refresh_grant("corp", "dev_a")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            harness.ledger.sweep_retired_refresh_grants().unwrap(),
+            0,
+            "fenced outgoing ciphertext waits for finalization"
+        );
+    }
+
+    #[tokio::test]
     async fn a_rotated_token_is_stored_before_the_access_token_is_released() {
         let harness = Harness::new("rt-old");
         let script = Script::new(vec![granted("at-new", Some("rt-new"))]);
@@ -1517,6 +1758,53 @@ mod machine {
         let printed = format!("{access:?}");
         assert!(!printed.contains("at-new"), "{printed}");
         assert!(!printed.contains("rt-new"), "{printed}");
+    }
+
+    #[tokio::test]
+    async fn a_matching_bound_refresh_can_release_checked_access() {
+        let harness = Harness::new("rt-old");
+        let binding = harness
+            .ledger
+            .refresh_grant("corp", "dev_a")
+            .unwrap()
+            .unwrap()
+            .binding()
+            .clone();
+        let script = Script::new(vec![granted("at-new", Some("rt-new"))]);
+        let attempt = harness
+            .refresher
+            .refresh_bound(&script, &AcceptAll, &binding, "dev_a")
+            .await
+            .unwrap();
+        let RefreshAttempt::Released(access) = attempt else {
+            panic!("expected release, got {attempt:?}");
+        };
+        assert_eq!(access.verification().authority_generation, None);
+        assert_eq!(access.verification().expires_at, None);
+        assert_eq!(access.verification().revalidate_by, None);
+        assert_eq!(script.calls().len(), 1);
+        assert_eq!(harness.stored_token().as_deref(), Some("rt-new"));
+    }
+
+    #[tokio::test]
+    async fn refreshed_access_carries_policy_neutral_verification_metadata() {
+        let harness = Harness::new("rt-old");
+        let script = Script::new(vec![granted("at-new", Some("rt-new"))]);
+        let attempt = harness
+            .refresher
+            .refresh(&script, &WithVerification, "corp", "dev_a")
+            .await
+            .unwrap();
+        let RefreshAttempt::Released(access) = attempt else {
+            panic!("expected release, got {attempt:?}");
+        };
+        assert_eq!(access.verification().authority_generation, Some(7));
+        assert_eq!(access.verification().expires_at, Some(1_800_000_000));
+        assert_eq!(access.verification().revalidate_by, Some(1_799_999_000));
+        let cloned = access.clone();
+        assert_eq!(cloned.verification().authority_generation, Some(7));
+        assert_eq!(cloned.verification().expires_at, Some(1_800_000_000));
+        assert_eq!(cloned.verification().revalidate_by, Some(1_799_999_000));
     }
 
     #[tokio::test]
@@ -1712,6 +2000,48 @@ mod machine {
     }
 
     #[tokio::test]
+    async fn a_bound_mismatch_does_not_touch_even_an_exhausted_grant() {
+        let harness = Harness::new("rt-old");
+        harness
+            .ledger
+            .testing_set_refresh_attempt_flags("corp", "dev_a", true, true)
+            .unwrap();
+        let before = harness
+            .ledger
+            .load_refresh_grant("corp", "dev_a")
+            .unwrap()
+            .unwrap();
+        let mut other_binding = before.sealed().binding().clone();
+        other_binding.principal =
+            zeroclaw_api::principal::PrincipalId::for_oidc("https://idp.example", "mallory");
+        let script = Script::new(vec![granted("at-never-released", Some("rt-rotated"))]);
+
+        let attempt = harness
+            .refresher
+            .refresh_bound(&script, &AcceptAll, &other_binding, "dev_a")
+            .await
+            .unwrap();
+
+        assert_eq!(attempt, RefreshAttempt::Gone);
+        assert!(script.calls().is_empty(), "mismatch reached the IdP");
+        assert!(
+            script.revoked.lock().unwrap().is_empty(),
+            "mismatch revoked a grant"
+        );
+        let after = harness
+            .ledger
+            .load_refresh_grant("corp", "dev_a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.grant_id(), before.grant_id());
+        assert_eq!(after.version(), before.version());
+        assert_eq!(after.in_flight(), before.in_flight());
+        assert_eq!(after.uncertain(), before.uncertain());
+        assert_eq!(after.sealed().binding(), before.sealed().binding());
+        assert_eq!(harness.stored_token().as_deref(), Some("rt-old"));
+    }
+
+    #[tokio::test]
     async fn a_second_refresh_owner_cannot_take_over_a_live_attempt() {
         for (in_flight, uncertain) in [(false, false), (false, true), (true, false)] {
             let harness = Harness::on_disk("rt-old");
@@ -1830,6 +2160,162 @@ mod machine {
     }
 
     #[tokio::test]
+    async fn a_matching_bound_call_is_interrupted_instead_of_joining_an_unbound_leader() {
+        let harness = Arc::new(Harness::new("rt-old"));
+        let script = Arc::new(Script::new(vec![granted("at-shared", Some("rt-new"))]));
+        let binding = harness
+            .ledger
+            .refresh_grant("corp", "dev_a")
+            .unwrap()
+            .unwrap()
+            .binding()
+            .clone();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *script.entered.lock().unwrap() = Some(entered_tx);
+        *script.hold.lock().unwrap() = Some(release_rx);
+
+        let leader_harness = Arc::clone(&harness);
+        let leader_script = Arc::clone(&script);
+        let leader = zeroclaw_spawn::spawn!(async move {
+            leader_harness
+                .refresher
+                .refresh(leader_script.as_ref(), &AcceptAll, "corp", "dev_a")
+                .await
+        });
+        entered_rx.await.unwrap();
+        let mut waiter = Box::pin(harness.refresher.refresh_bound(
+            script.as_ref(),
+            &AcceptAll,
+            &binding,
+            "dev_a",
+        ));
+        let waiter_poll = futures_util::poll!(&mut waiter);
+        let waiter_returned_while_leader_paused = waiter_poll.is_ready();
+        let waiter_initial_result = match waiter_poll {
+            std::task::Poll::Ready(result) => Some(result),
+            std::task::Poll::Pending => None,
+        };
+        let waiters_while_leader_paused = harness.refresher.testing_flight_waiters("corp", "dev_a");
+        release_tx.send(()).unwrap();
+
+        assert!(matches!(
+            leader.await.unwrap().unwrap(),
+            RefreshAttempt::Released(_)
+        ));
+        let waiter_result = match waiter_initial_result {
+            Some(result) => result.unwrap(),
+            None => waiter.await.unwrap(),
+        };
+        assert!(waiter_returned_while_leader_paused);
+        assert_eq!(waiters_while_leader_paused, 0);
+        assert_eq!(waiter_result, RefreshAttempt::Interrupted);
+        assert_eq!(script.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bound_waiters_coalesce_only_with_the_same_binding() {
+        let harness = Arc::new(Harness::new("rt-old"));
+        let script = Arc::new(Script::new(vec![granted("at-shared", Some("rt-new"))]));
+        let binding = harness
+            .ledger
+            .refresh_grant("corp", "dev_a")
+            .unwrap()
+            .unwrap()
+            .binding()
+            .clone();
+        let mut different_binding = binding.clone();
+        different_binding.client_id = "different-client".into();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *script.entered.lock().unwrap() = Some(entered_tx);
+        *script.hold.lock().unwrap() = Some(release_rx);
+
+        let leader_harness = Arc::clone(&harness);
+        let leader_script = Arc::clone(&script);
+        let leader = zeroclaw_spawn::spawn!(async move {
+            leader_harness
+                .refresher
+                .refresh_bound(leader_script.as_ref(), &AcceptAll, &binding, "dev_a")
+                .await
+        });
+        entered_rx.await.unwrap();
+        let first_waiter_binding = harness
+            .ledger
+            .refresh_grant("corp", "dev_a")
+            .unwrap()
+            .unwrap()
+            .binding()
+            .clone();
+        let second_waiter_binding = first_waiter_binding.clone();
+        let mut first_waiter = Box::pin(harness.refresher.refresh_bound(
+            script.as_ref(),
+            &AcceptAll,
+            &first_waiter_binding,
+            "dev_a",
+        ));
+        assert!(
+            futures_util::poll!(&mut first_waiter).is_pending(),
+            "first matching waiter unexpectedly completed before leader release"
+        );
+        assert_eq!(
+            harness.refresher.testing_flight_waiters("corp", "dev_a"),
+            1,
+            "first matching waiter was not registered"
+        );
+        let mut second_waiter = Box::pin(harness.refresher.refresh_bound(
+            script.as_ref(),
+            &AcceptAll,
+            &second_waiter_binding,
+            "dev_a",
+        ));
+        assert!(
+            futures_util::poll!(&mut second_waiter).is_pending(),
+            "second matching waiter unexpectedly completed before leader release"
+        );
+        assert_eq!(
+            harness.refresher.testing_flight_waiters("corp", "dev_a"),
+            2,
+            "both matching waiters were not registered"
+        );
+        let mut different = Box::pin(harness.refresher.refresh_bound(
+            script.as_ref(),
+            &AcceptAll,
+            &different_binding,
+            "dev_a",
+        ));
+        let different_poll = futures_util::poll!(&mut different);
+        let different_returned_while_leader_paused = different_poll.is_ready();
+        let different_initial_result = match different_poll {
+            std::task::Poll::Ready(result) => Some(result),
+            std::task::Poll::Pending => None,
+        };
+        let waiters_while_leader_paused = harness.refresher.testing_flight_waiters("corp", "dev_a");
+        release_tx.send(()).unwrap();
+
+        assert!(matches!(
+            leader.await.unwrap().unwrap(),
+            RefreshAttempt::Released(_)
+        ));
+        assert!(matches!(
+            first_waiter.await.unwrap(),
+            RefreshAttempt::Released(_)
+        ));
+        assert!(matches!(
+            second_waiter.await.unwrap(),
+            RefreshAttempt::Released(_)
+        ));
+        let different_result = match different_initial_result {
+            Some(result) => result.unwrap(),
+            None => different.await.unwrap(),
+        };
+        assert!(different_returned_while_leader_paused);
+        assert_eq!(different_result, RefreshAttempt::Interrupted);
+        assert_eq!(waiters_while_leader_paused, 2);
+        assert_eq!(script.calls().len(), 1);
+    }
+
+    #[tokio::test]
     async fn concurrent_refreshes_of_one_grant_send_one_request() {
         let harness = Arc::new(Harness::new("rt-old"));
         let script = Arc::new(Script::new(vec![granted("at-shared", Some("rt-new"))]));
@@ -1869,6 +2355,51 @@ mod machine {
             }
             other => panic!("both callers should share the release, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn release_to_device_fences_on_the_live_certificate_and_grant() {
+        let harness = Harness::on_disk("rt-old");
+        let other = CertLedger::open(harness.root.path(), None).unwrap();
+        let script = Script::new(vec![granted("at-new", Some("rt-new"))]);
+        let attempt = harness
+            .refresher
+            .refresh(&script, &AcceptAll, "corp", "dev_a")
+            .await
+            .unwrap();
+        let RefreshAttempt::Released(access) = attempt else {
+            panic!("expected release, got {attempt:?}");
+        };
+        let expected_binding = harness
+            .ledger
+            .refresh_grant("corp", "dev_a")
+            .unwrap()
+            .unwrap()
+            .binding()
+            .clone();
+        assert_eq!(access.binding(), &expected_binding);
+
+        let releases = std::cell::Cell::new(0);
+        assert!(
+            harness
+                .refresher
+                .release_to_device(&access, "fp1", || releases.set(releases.get() + 1))
+                .unwrap()
+        );
+        assert_eq!(releases.get(), 1);
+
+        assert!(other.delete_refresh_grant("corp", "dev_a").unwrap());
+        assert!(
+            !harness
+                .refresher
+                .release_to_device(&access, "fp1", || releases.set(releases.get() + 1))
+                .unwrap()
+        );
+        assert_eq!(releases.get(), 1);
+
+        let printed = format!("{access:?}");
+        assert!(!printed.contains("dev_a"), "{printed}");
+        assert!(!printed.contains("corp"), "{printed}");
     }
 
     #[tokio::test]
