@@ -1036,7 +1036,8 @@ export function AgentChatInner({
           the component's own scroll-to-bottom keeps following intact. */}
       <div
         ref={messagesContainerRef}
-        onScroll={handleMessagesScroll}
+        // A queued scroll can arrive after hiding, when all metrics are zero.
+        onScroll={visible ? handleMessagesScroll : undefined}
         className={`flex-1 overflow-y-auto p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
       >
         {messages.length === 0 && (

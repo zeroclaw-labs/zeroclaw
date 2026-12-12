@@ -649,10 +649,14 @@ test('revealing a chat follows history loaded while hidden unless the reader pau
     // happy-dom does not lay out the transcript. A hidden panel has no
     // scroll range, even after the history response populates its messages.
     let top = 0;
+    let height = 2000;
     Object.defineProperties(pane, {
       clientHeight: { get: () => panel.getAttribute('aria-hidden') === 'true' ? 0 : 500 },
-      scrollHeight: { get: () => pane.clientHeight ? 2000 : 0 },
-      scrollTop: { get: () => top, set: (value: number) => { top = Math.min(value, pane.scrollHeight - pane.clientHeight); } },
+      scrollHeight: { get: () => pane.clientHeight ? height : 0 },
+      scrollTop: {
+        get: () => pane.clientHeight ? top : 0,
+        set: (value: number) => { top = Math.min(value, pane.scrollHeight - pane.clientHeight); },
+      },
     });
     await chat.go('/agent/triage');
     assert.equal(pane.clientHeight, 0);
@@ -664,12 +668,24 @@ test('revealing a chat follows history loaded while hidden unless the reader pau
     assert.equal(chat.activePane(), panel);
     assert.equal(pane.scrollTop, 1500, 'the newly visible pane scrolls to its tail');
 
+    await chat.go('/agent/triage');
+    height += 200;
+    await act(async () => { chat.socket().emit({ type: 'chunk', content: 'Background update' }); });
+    assert.match(panel.textContent ?? '', /Background update/);
+    await chat.go('/agent/ops');
+    assert.equal(pane.scrollTop, 1700, 'a following pane catches up on reveal');
+
     pane.scrollTop = 300;
     await act(async () => { pane.dispatchEvent(new Event('scroll')); });
     await chat.go('/agent/triage');
-    await act(async () => { chat.socket().emit({ type: 'chunk', content: 'Background update' }); });
+    // A scroll queued just before the switch sees a collapsed pane.
+    assert.equal(pane.clientHeight, 0);
+    await act(async () => { pane.dispatchEvent(new Event('scroll')); });
+    height += 100;
+    await act(async () => { chat.socket().emit({ type: 'chunk', content: ' while paused' }); });
+    assert.match(panel.textContent ?? '', /while paused/);
     await chat.go('/agent/ops');
-    assert.equal(pane.scrollTop, 300, 'a paused pane stays put through background output');
+    assert.equal(pane.scrollTop, 300, 'reveal does not override a paused position');
   } finally { await chat.unmount(); }
 });
 
