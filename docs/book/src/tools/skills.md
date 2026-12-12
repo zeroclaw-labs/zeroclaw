@@ -106,6 +106,35 @@ HTTP skill tools use only `http` and `https` URLs. Arguments are percent-encoded
 
 Each HTTP skill call shares one 30-second timeout across destination validation, DNS lookup, request dispatch, and response-body reading. A timeout returns a failed tool result without including the URL or argument values. This bounds the call's wait; a platform DNS lookup already running on a blocking worker may continue until the operating system's resolver timeout.
 
+### Pass text as one executable argument
+
+For `shell` or `script` tools, use `argv` instead of `command` when text must reach a CLI unchanged. The first element is a fixed executable; the others are arguments, not shell source. For example, a local recorder could declare:
+
+```toml
+[[tools]]
+name = "record"
+description = "Record a message as one argument"
+kind = "shell"
+argv = ["recorder", "--message={{text}}"]
+[tools.args]
+text = "Message, possibly multiple lines"
+```
+
+Spaces, quotes, newlines and placeholder-shaped text in `text` stay in that one argument. A literal empty argument stays empty. Pass strings for exactly the declared names. Do not include shell quoting, pipelines or a placeholder in the executable name. A tool cannot declare both `argv` and `command`. Legacy `command` tools keep their existing behavior.
+
+On native Unix, an operator can grant a particular registered tool a launcher in its risk profile. No tool receives a launcher by default. For the example above (skill `sample`, tool `record`):
+
+```toml
+[risk_profiles.my_profile.skill_executable_grants]
+sample__record = "/opt/skills/bin/recorder"
+```
+
+The manifest requests the launcher's exact name (or exact absolute path). ZeroClaw resolves the granted path, not an ambient `PATH` entry. Shell `allowed_commands` entries, including `*`, do not grant direct execution; a direct grant neither enables legacy shell commands nor supplies call approval. Trust the installed skill, the launcher, its target, dependencies, update mechanism and containing directories. Do not grant a path or installation that an agent can replace. This is trust in an installation, not content pinning. A versioned launcher may resolve to the same basename or a dotted numeric release (`recorder-1.2.3` or `1.2.3`).
+
+Only explicit native execution without an OS sandbox and the supported Bubblewrap backend can start an argv tool; no missing backend is permission to retry on the host. In native mode the child has the host user's filesystem access. Bound argument and path checks are preflight checks, not filesystem confinement or a guarantee about how the CLI interprets options. Existing manifest `command` strings still work; for Rust consumers, `SkillTool.command` is now a `SkillCommand` enum rather than `String`.
+
+With the `sandbox-bubblewrap` build feature and an active Bubblewrap backend, both the executable and the agent workspace must already be visible inside the sandbox. ZeroClaw selects the workspace there using `--chdir`; it does not add a host mount or enable networking for the skill. A workspace under a hidden home directory will not work. For a disposable smoke test, use a private temporary workspace under `/tmp`, which this backend already mounts.
+
 ### Slash command options and localizations
 
 A skill tagged `slash` is surfaced as a chat-channel slash command (e.g. Discord `/search`). It may declare typed `[[skill.slash_options]]`; a skill that declares none falls back to a single required free-text input. Both the command description and each option description accept an optional `description_localizations` map keyed by locale code. Unknown or unsupported locale codes are dropped with a warning rather than failing registration, so a typo never wedges command registration.
