@@ -2427,6 +2427,8 @@ async fn run_quickstart_cli(
                 }
             }
             QuickstartChecklistAction::Memory => {
+                // MariaDB is config-driven (`[storage.mariadb.<alias>]`) and
+                // hidden from fresh onboarding until it can collect a db_url.
                 let kinds: [MemoryChoice; 6] = [
                     MemoryChoice::Sqlite,
                     MemoryChoice::Markdown,
@@ -2440,6 +2442,7 @@ async fn run_quickstart_cli(
                     MemoryChoice::Sqlite
                     | MemoryChoice::Markdown
                     | MemoryChoice::Postgres
+                    | MemoryChoice::Mariadb
                     | MemoryChoice::Qdrant
                     | MemoryChoice::Lucid
                     | MemoryChoice::None => (),

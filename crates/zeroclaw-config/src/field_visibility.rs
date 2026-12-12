@@ -14,6 +14,9 @@ pub fn memory_backend_excludes(backend: &str) -> Vec<&'static str> {
     if backend != "postgres" {
         out.push("postgres.");
     }
+    if backend != "mariadb" && backend != "mysql" {
+        out.push("mariadb.");
+    }
     out
 }
 

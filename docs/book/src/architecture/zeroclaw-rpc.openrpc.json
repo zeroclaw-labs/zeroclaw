@@ -2097,6 +2097,11 @@
             "type": "string"
           },
           {
+            "const": "mariadb",
+            "description": "MariaDB/MySQL (`crates/zeroclaw-memory/src/mariadb.rs`, feature\n`memory-mariadb`). Keyword recall only; no embeddings or vector search.",
+            "type": "string"
+          },
+          {
             "const": "qdrant",
             "description": "Qdrant vector store (`crates/zeroclaw-memory/src/qdrant.rs`).",
             "type": "string"

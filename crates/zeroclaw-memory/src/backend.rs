@@ -3,6 +3,7 @@ pub enum MemoryBackendKind {
     Sqlite,
     Lucid,
     Postgres,
+    Mariadb,
     Qdrant,
     Markdown,
     None,
@@ -49,6 +50,15 @@ const MARKDOWN_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
 const POSTGRES_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
     key: "postgres",
     label: "PostgreSQL — remote durable storage via [storage.model_provider.config]",
+    auto_save_default: true,
+    uses_sqlite_hygiene: false,
+    sqlite_based: false,
+    optional_dependency: true,
+};
+
+const MARIADB_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
+    key: "mariadb",
+    label: "MariaDB/MySQL — remote durable storage (keyword recall, no vector search)",
     auto_save_default: true,
     uses_sqlite_hygiene: false,
     sqlite_based: false,
@@ -103,6 +113,7 @@ pub fn classify_memory_backend(backend: &str) -> MemoryBackendKind {
         "sqlite" => MemoryBackendKind::Sqlite,
         "lucid" => MemoryBackendKind::Lucid,
         "postgres" => MemoryBackendKind::Postgres,
+        "mariadb" | "mysql" => MemoryBackendKind::Mariadb,
         "qdrant" => MemoryBackendKind::Qdrant,
         "markdown" => MemoryBackendKind::Markdown,
         "none" => MemoryBackendKind::None,
@@ -115,6 +126,7 @@ pub fn memory_backend_profile(backend: &str) -> MemoryBackendProfile {
         MemoryBackendKind::Sqlite => SQLITE_PROFILE,
         MemoryBackendKind::Lucid => LUCID_PROFILE,
         MemoryBackendKind::Postgres => POSTGRES_PROFILE,
+        MemoryBackendKind::Mariadb => MARIADB_PROFILE,
         MemoryBackendKind::Qdrant => QDRANT_PROFILE,
         MemoryBackendKind::Markdown => MARKDOWN_PROFILE,
         MemoryBackendKind::None => NONE_PROFILE,
@@ -133,6 +145,15 @@ mod tests {
         assert_eq!(
             classify_memory_backend("postgres"),
             MemoryBackendKind::Postgres
+        );
+        assert_eq!(
+            classify_memory_backend("mariadb"),
+            MemoryBackendKind::Mariadb
+        );
+        assert_eq!(
+            classify_memory_backend("mysql"),
+            MemoryBackendKind::Mariadb,
+            "mysql is accepted as a MariaDB alias"
         );
         assert_eq!(
             classify_memory_backend("markdown"),
@@ -155,6 +176,10 @@ mod tests {
         assert_eq!(backends[2].key, "postgres");
         assert_eq!(backends[3].key, "markdown");
         assert_eq!(backends[4].key, "none");
+        assert!(
+            !backends.iter().any(|backend| backend.key == "mariadb"),
+            "MariaDB is config-driven and must not be a fresh onboarding option"
+        );
     }
 
     #[test]
@@ -164,6 +189,20 @@ mod tests {
         assert!(profile.optional_dependency);
         assert!(!profile.uses_sqlite_hygiene);
         assert!(profile.auto_save_default);
+    }
+
+    #[test]
+    fn mariadb_profile_is_optional_non_sqlite_backend_without_vectors() {
+        let profile = memory_backend_profile("mariadb");
+        assert!(!profile.sqlite_based);
+        assert!(profile.optional_dependency);
+        assert!(!profile.uses_sqlite_hygiene);
+        assert!(profile.auto_save_default);
+        assert!(
+            profile.label.contains("no vector search"),
+            "the profile label must state the keyword-only contract: {}",
+            profile.label
+        );
     }
 
     #[test]
@@ -197,7 +236,9 @@ mod tests {
 
     #[test]
     fn each_known_backend_profile_carries_a_matching_key() {
-        for name in ["sqlite", "lucid", "postgres", "qdrant", "markdown", "none"] {
+        for name in [
+            "sqlite", "lucid", "postgres", "mariadb", "qdrant", "markdown", "none",
+        ] {
             assert_eq!(
                 memory_backend_profile(name).key,
                 name,
