@@ -1369,7 +1369,9 @@ mod machine {
 
     use super::super::enrollment::{EnrolledToken, RefreshFailure, RefreshOutcome, RefreshRefusal};
     use super::*;
-    use crate::security::cert_ledger::{CertLedger, CertStatus, LedgerEntry};
+    use crate::security::cert_ledger::{
+        CertLedger, CertStatus, LedgerEntry, RefreshProviderBinding,
+    };
 
     struct Script {
         calls: Mutex<Vec<(String, ClientAuthentication)>>,
@@ -1570,6 +1572,13 @@ mod machine {
         fn with_ledger(refresh_token: &str, keys: tempfile::TempDir, ledger: CertLedger) -> Self {
             let secrets = Arc::new(SecretStore::new(keys.path(), true));
             let ledger = Arc::new(ledger);
+            ledger
+                .reconcile_refresh_provider_bindings(&[RefreshProviderBinding {
+                    alias: "corp".into(),
+                    issuer: "https://idp.example".into(),
+                    client_id: "zerocode-cli".into(),
+                }])
+                .unwrap();
             let grant = PendingGrant::new(
                 GrantBinding {
                     alias: "corp".into(),
@@ -1648,6 +1657,43 @@ mod machine {
         Err(RefreshFailure::NotSent(anyhow::Error::msg(
             "connect failed",
         )))
+    }
+
+    #[tokio::test]
+    async fn a_fenced_grant_is_not_loaded_or_sent_to_the_idp() {
+        let harness = Harness::on_disk("rt-old");
+        harness
+            .ledger
+            .prepare_refresh_provider_bindings(&[RefreshProviderBinding {
+                alias: "corp".into(),
+                issuer: "https://idp.example".into(),
+                client_id: "replacement-client".into(),
+            }])
+            .unwrap();
+        let script = Script::new(vec![granted("at-never-released", Some("rt-rotated"))]);
+        let result = harness
+            .refresher
+            .refresh(&script, &AcceptAll, "corp", "dev_a")
+            .await
+            .unwrap();
+
+        assert_eq!(result, RefreshAttempt::Gone);
+        assert!(
+            script.calls().is_empty(),
+            "a fenced token must not reach the IdP"
+        );
+        assert!(
+            harness
+                .ledger
+                .load_refresh_grant("corp", "dev_a")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            harness.ledger.sweep_retired_refresh_grants().unwrap(),
+            0,
+            "fenced outgoing ciphertext waits for finalization"
+        );
     }
 
     #[tokio::test]

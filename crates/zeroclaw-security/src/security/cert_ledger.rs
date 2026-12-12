@@ -97,10 +97,10 @@ const SCHEMA_VERSION: i64 = 5;
 /// `in_flight` is written before the refresh request is sent, so a restarted
 /// daemon can tell that the outcome may be unknown. `uncertain` records that
 /// unknown outcome; the next attempt is the one retry.
-/// `provider_incarnation` is nullable in this schema-only groundwork so this
-/// intermediate build can retain its existing attachment behavior; later grant
-/// predicates must reject an absent incarnation, and attachment code may stamp
-/// one only from the accepted policy witness.
+/// `provider_incarnation` remains nullable for legacy or unbound rows, which
+/// every redemption path rejects. New attachment stamps it only from an exact,
+/// already configured and unfenced provider metadata row; the enrollment flow's
+/// start-time witness is intentionally a later integration boundary.
 const REFRESH_GRANTS_COLUMNS: &str = "
          alias         TEXT NOT NULL,
          device_id     TEXT NOT NULL,
@@ -137,6 +137,19 @@ const REFRESH_PROVIDER_BINDINGS_SCHEMA: &str = "
          fence_ticket  TEXT
      );
 ";
+
+/// A refresh grant is current only while its exact provider incarnation is
+/// configured and unfenced. Shared by sign-out's principal check and delete.
+const CURRENT_REFRESH_GRANT_PROVIDER_PREDICATE: &str = "
+       refresh_grants.provider_incarnation IS NOT NULL
+       AND EXISTS (
+           SELECT 1 FROM refresh_provider_bindings AS m
+           WHERE m.alias = refresh_grants.alias
+             AND m.issuer = refresh_grants.issuer
+             AND m.client_id = refresh_grants.client_id
+             AND m.incarnation = refresh_grants.provider_incarnation
+             AND m.fence_ticket IS NULL
+       )";
 
 /// The `issued_certs` column definitions at [`SCHEMA_VERSION`].
 ///
@@ -1769,9 +1782,18 @@ impl CertLedger {
         }
         let grant = tx
             .query_row(
-                "SELECT alias, issuer, client_id, principal, client_auth, refresh_token,
-                        grant_id, version, in_flight, uncertain
-                     FROM refresh_grants WHERE alias = ?1 AND device_id = ?2",
+                "SELECT g.alias, g.issuer, g.client_id, g.principal, g.client_auth,
+                        g.refresh_token, g.grant_id, g.version, g.in_flight, g.uncertain
+                     FROM refresh_grants AS g
+                     WHERE g.alias = ?1 AND g.device_id = ?2
+                       AND g.provider_incarnation IS NOT NULL
+                       AND EXISTS (
+                           SELECT 1 FROM refresh_provider_bindings AS m
+                           WHERE m.alias = g.alias AND m.issuer = g.issuer
+                             AND m.client_id = g.client_id
+                             AND m.incarnation = g.provider_incarnation
+                             AND m.fence_ticket IS NULL
+                       )",
                 params![alias, device_id],
                 |row| {
                     Ok((
@@ -1854,6 +1876,14 @@ impl CertLedger {
                      JOIN issued_certs AS c ON c.device_id = g.device_id
                      WHERE g.alias = ?1 AND g.device_id = ?2
                        AND g.grant_id = ?3 AND g.version = ?4
+                       AND g.provider_incarnation IS NOT NULL
+                       AND EXISTS (
+                           SELECT 1 FROM refresh_provider_bindings AS m
+                           WHERE m.alias = g.alias AND m.issuer = g.issuer
+                             AND m.client_id = g.client_id
+                             AND m.incarnation = g.provider_incarnation
+                             AND m.fence_ticket IS NULL
+                       )
                        AND c.fingerprint = ?5 AND c.status = 'active'
                        AND c.not_before <= ?6 AND ?6 < c.not_after
                  )",
@@ -1887,19 +1917,46 @@ impl CertLedger {
                 "UPDATE refresh_grants
                  SET in_flight = 1, version = version + 1
                  WHERE alias = ?1 AND device_id = ?2 AND grant_id = ?3 AND version = ?4
-                   AND in_flight = 0 AND uncertain = 0"
+                   AND in_flight = 0 AND uncertain = 0
+                   AND provider_incarnation IS NOT NULL
+                   AND EXISTS (
+                       SELECT 1 FROM refresh_provider_bindings AS m
+                       WHERE m.alias = refresh_grants.alias
+                         AND m.issuer = refresh_grants.issuer
+                         AND m.client_id = refresh_grants.client_id
+                         AND m.incarnation = refresh_grants.provider_incarnation
+                         AND m.fence_ticket IS NULL
+                   )"
             }
             RefreshBegin::Retry => {
                 "UPDATE refresh_grants
                  SET in_flight = 1, version = version + 1
                  WHERE alias = ?1 AND device_id = ?2 AND grant_id = ?3 AND version = ?4
-                   AND in_flight = 0 AND uncertain = 1"
+                   AND in_flight = 0 AND uncertain = 1
+                   AND provider_incarnation IS NOT NULL
+                   AND EXISTS (
+                       SELECT 1 FROM refresh_provider_bindings AS m
+                       WHERE m.alias = refresh_grants.alias
+                         AND m.issuer = refresh_grants.issuer
+                         AND m.client_id = refresh_grants.client_id
+                         AND m.incarnation = refresh_grants.provider_incarnation
+                         AND m.fence_ticket IS NULL
+                   )"
             }
             RefreshBegin::Takeover => {
                 "UPDATE refresh_grants
                  SET in_flight = 1, uncertain = 1, version = version + 1
                  WHERE alias = ?1 AND device_id = ?2 AND grant_id = ?3 AND version = ?4
-                   AND in_flight = 1 AND uncertain = 0"
+                   AND in_flight = 1 AND uncertain = 0
+                   AND provider_incarnation IS NOT NULL
+                   AND EXISTS (
+                       SELECT 1 FROM refresh_provider_bindings AS m
+                       WHERE m.alias = refresh_grants.alias
+                         AND m.issuer = refresh_grants.issuer
+                         AND m.client_id = refresh_grants.client_id
+                         AND m.incarnation = refresh_grants.provider_incarnation
+                         AND m.fence_ticket IS NULL
+                   )"
             }
         };
         self.cas_version(
@@ -1980,6 +2037,15 @@ impl CertLedger {
                 "UPDATE refresh_grants
                  SET refresh_token = ?5, version = version + 1, in_flight = 0, uncertain = 0
                  WHERE alias = ?1 AND device_id = ?2 AND grant_id = ?3 AND version = ?4
+                   AND provider_incarnation IS NOT NULL
+                   AND EXISTS (
+                       SELECT 1 FROM refresh_provider_bindings AS m
+                       WHERE m.alias = refresh_grants.alias
+                         AND m.issuer = refresh_grants.issuer
+                         AND m.client_id = refresh_grants.client_id
+                         AND m.incarnation = refresh_grants.provider_incarnation
+                         AND m.fence_ticket IS NULL
+                   )
                    AND EXISTS (
                        SELECT 1 FROM issued_certs
                        WHERE device_id = ?2 AND status = 'active'
@@ -2113,9 +2179,9 @@ impl CertLedger {
     /// Evaluates certificate validity (`status = 'active'` and
     /// `not_before <= now < not_after`) at the clock sampled inside the
     /// `IMMEDIATE` transaction, derives `device_id` from that certificate,
-    /// checks an initialized `principal` against any existing grant before
-    /// deleting, and decodes and commits the `DELETE ... RETURNING` row before
-    /// releasing it to the caller.
+    /// checks an initialized `principal` against any current-provider grant
+    /// before deleting, and decodes and commits the `DELETE ... RETURNING` row
+    /// before releasing it to the caller.
     pub fn take_device_refresh_grant(
         &self,
         fingerprint: &str,
@@ -2144,14 +2210,17 @@ impl CertLedger {
         };
 
         if let Some(expected_principal) = principal {
+            let principal_query = format!(
+                "SELECT principal FROM refresh_grants
+                 WHERE alias = ?1 AND device_id = ?2
+                   AND {CURRENT_REFRESH_GRANT_PROVIDER_PREDICATE}"
+            );
             let stored_principal: Option<String> = tx
-                .query_row(
-                    "SELECT principal FROM refresh_grants WHERE alias = ?1 AND device_id = ?2",
-                    params![alias, device_id],
-                    |row| row.get(0),
-                )
+                .query_row(&principal_query, params![alias, device_id], |row| {
+                    row.get(0)
+                })
                 .optional()
-                .context("check refresh-grant principal before sign-out")?;
+                .context("check current refresh-grant principal before sign-out")?;
             match stored_principal {
                 None => return Ok(DeviceSignOut::Absent),
                 Some(stored) if stored != expected_principal.as_str() => {
@@ -2161,23 +2230,23 @@ impl CertLedger {
             }
         }
 
+        let delete_query = format!(
+            "DELETE FROM refresh_grants
+             WHERE alias = ?1 AND device_id = ?2
+               AND {CURRENT_REFRESH_GRANT_PROVIDER_PREDICATE}
+             RETURNING alias, issuer, client_id, principal, client_auth, refresh_token"
+        );
         let deleted = tx
-            .query_row(
-                "DELETE FROM refresh_grants
-                 WHERE alias = ?1 AND device_id = ?2
-                 RETURNING alias, issuer, client_id, principal, client_auth, refresh_token",
-                params![alias, device_id],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                    ))
-                },
-            )
+            .query_row(&delete_query, params![alias, device_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
             .optional()
             .context("delete device refresh grant")?;
 
@@ -2500,53 +2569,33 @@ impl CertLedger {
         Ok(())
     }
 
-    /// Delete every refresh grant whose provider entry is gone or now names a
-    /// different issuer or client. `current` lists each configured
-    /// `(alias, issuer, client_id)`; a grant matching none of them was issued
-    /// by a provider this daemon no longer trusts under that alias. Returns
-    /// how many grants were deleted.
-    pub fn delete_refresh_grants_not_issued_by(
-        &self,
-        current: &[(&str, &str, &str)],
-    ) -> Result<usize> {
+    /// Explicitly remove rows whose provider incarnation is retired.
+    ///
+    /// Incarnation identity is `(alias, provider_incarnation)`, not the
+    /// provider's current tuple. A missing incarnation is unprovable and is
+    /// treated as retired. A fenced outgoing row remains attached to its
+    /// metadata row until finalization changes or removes that incarnation.
+    /// Repeating this sweep is safe and rows for a restored binding's fresh
+    /// incarnation are unaffected.
+    pub fn sweep_retired_refresh_grants(&self) -> Result<usize> {
         let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .context("begin refresh-grant provider sweep")?;
-        let stale: Vec<(String, String)> = {
-            let mut stmt = tx
-                .prepare("SELECT alias, device_id, issuer, client_id FROM refresh_grants")
-                .context("prepare refresh-grant provider sweep")?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                })
-                .context("query refresh grants")?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .context("collect refresh grants")?
-                .into_iter()
-                .filter(|(alias, _, issuer, client_id)| {
-                    !current
-                        .iter()
-                        .any(|(a, i, c)| a == alias && i == issuer && c == client_id)
-                })
-                .map(|(alias, device_id, _, _)| (alias, device_id))
-                .collect()
-        };
-        for (alias, device_id) in &stale {
-            tx.execute(
-                "DELETE FROM refresh_grants WHERE alias = ?1 AND device_id = ?2",
-                params![alias, device_id],
+            .context("begin retired refresh-grant sweep")?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM refresh_grants AS g
+                 WHERE g.provider_incarnation IS NULL
+                    OR NOT EXISTS (
+                        SELECT 1 FROM refresh_provider_bindings AS m
+                        WHERE m.alias = g.alias
+                          AND m.incarnation = g.provider_incarnation
+                    )",
+                [],
             )
-            .context("delete a refresh grant from a changed provider")?;
-        }
-        tx.commit().context("commit refresh-grant provider sweep")?;
-        Ok(stale.len())
+            .context("delete retired refresh grants")?;
+        tx.commit().context("commit retired refresh-grant sweep")?;
+        Ok(deleted)
     }
 
     /// Delete every refresh grant whose device holds no active, unexpired
@@ -2581,9 +2630,14 @@ impl CertLedger {
         let binding = grant.binding();
         conn.execute(
             "INSERT INTO refresh_grants
-                 (alias, device_id, issuer, client_id, principal, client_auth, refresh_token,
-                  created_at, grant_id, version, in_flight, uncertain)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, 0, 0)",
+                 (alias, device_id, issuer, client_id, provider_incarnation,
+                  principal, client_auth, refresh_token, created_at, grant_id,
+                  version, in_flight, uncertain)
+             VALUES (?1, ?2, ?3, ?4,
+                     (SELECT incarnation FROM refresh_provider_bindings
+                      WHERE alias = ?1 AND issuer = ?3 AND client_id = ?4
+                        AND fence_ticket IS NULL),
+                     ?5, ?6, ?7, ?8, ?9, 1, 0, 0)",
             params![
                 binding.alias,
                 device_id,
@@ -5376,6 +5430,55 @@ mod tests {
         )
     }
 
+    // Fixtures seed the exact incumbent metadata before attachment; grant data
+    // must never be used to invent its own trusted provider binding.
+    fn configure_test_provider_binding(led: &CertLedger, grant: &SealedRefreshGrant) {
+        let binding = grant.binding();
+        led.conn
+            .lock()
+            .execute(
+                "INSERT INTO refresh_provider_bindings
+                     (alias, issuer, client_id, incarnation, fence_ticket)
+                 VALUES (?1, ?2, ?3, ?4, NULL)
+                 ON CONFLICT(alias) DO UPDATE SET
+                     issuer = excluded.issuer,
+                     client_id = excluded.client_id,
+                     incarnation = CASE
+                         WHEN refresh_provider_bindings.issuer = excluded.issuer
+                          AND refresh_provider_bindings.client_id = excluded.client_id
+                          AND refresh_provider_bindings.fence_ticket IS NULL
+                         THEN refresh_provider_bindings.incarnation
+                         ELSE excluded.incarnation
+                     END,
+                     fence_ticket = NULL",
+                params![
+                    binding.alias,
+                    binding.issuer,
+                    binding.client_id,
+                    uuid::Uuid::new_v4().simple().to_string(),
+                ],
+            )
+            .unwrap();
+    }
+
+    fn attach_test_grant(
+        led: &CertLedger,
+        entry: &LedgerEntry,
+        grant: &SealedRefreshGrant,
+    ) -> Result<()> {
+        configure_test_provider_binding(led, grant);
+        led.record_issued_with_refresh_grant(entry, grant)
+    }
+
+    fn insert_test_grant(
+        led: &CertLedger,
+        device_id: &str,
+        grant: &SealedRefreshGrant,
+    ) -> Result<()> {
+        configure_test_provider_binding(led, grant);
+        CertLedger::insert_refresh_grant(&led.conn.lock(), device_id, grant)
+    }
+
     fn grant_rows(led: &CertLedger) -> Vec<(String, String)> {
         let conn = led.conn.lock();
         let mut stmt = conn
@@ -5396,7 +5499,8 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fp1", "dev_a"),
             &sealed(&store, "corp", "alice", "rt-1"),
         )
@@ -5420,6 +5524,202 @@ mod tests {
     }
 
     #[test]
+    fn fenced_and_retired_refresh_grants_never_cross_provider_incarnations() {
+        let keys = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(keys.path(), true);
+        let dir = tempfile::tempdir().unwrap();
+        let led = CertLedger::open(dir.path(), None).unwrap();
+        let binding_a = provider_binding("corp", "https://idp.example", "zerocode-cli");
+        let binding_b = provider_binding("corp", "https://idp.example", "replacement-client");
+        led.reconcile_refresh_provider_bindings(std::slice::from_ref(&binding_a))
+            .unwrap();
+        let incarnation_a = led
+            .lookup_refresh_provider_binding(&binding_a)
+            .unwrap()
+            .expect("configured provider has an incumbent incarnation");
+        attach_test_grant(
+            &led,
+            &live_entry("fpOld", "dev_old"),
+            &sealed(&store, "corp", "alice", "rt-old"),
+        )
+        .unwrap();
+        let bob = PrincipalId::for_oidc("https://idp.example", "bob");
+
+        // A matching, unfenced incumbent is usable before a policy edit.
+        let started = led.load_refresh_grant("corp", "dev_old").unwrap().unwrap();
+        let attempt_version = led
+            .begin_refresh_attempt(
+                "corp",
+                "dev_old",
+                started.grant_id(),
+                started.version(),
+                RefreshBegin::Fresh,
+            )
+            .unwrap()
+            .expect("matching incumbent admits an attempt");
+        let initially_released = std::cell::Cell::new(false);
+        assert!(
+            led.with_live_refresh_for_certificate(
+                "corp",
+                "dev_old",
+                started.grant_id(),
+                attempt_version,
+                "fpOld",
+                || initially_released.set(true),
+            )
+            .unwrap()
+        );
+        assert!(initially_released.get());
+
+        // The attempt's exact row becomes unavailable immediately after fence
+        // preparation, while its outgoing incarnation is retained until the
+        // fence finalizes.
+        let fence = led
+            .prepare_refresh_provider_bindings(std::slice::from_ref(&binding_b))
+            .unwrap();
+        assert!(
+            led.lookup_refresh_provider_binding(&binding_a)
+                .unwrap()
+                .is_none()
+        );
+        assert!(led.load_refresh_grant("corp", "dev_old").unwrap().is_none());
+        assert!(
+            led.begin_refresh_attempt(
+                "corp",
+                "dev_old",
+                started.grant_id(),
+                attempt_version,
+                RefreshBegin::Takeover,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            led.commit_refresh_attempt(
+                "corp",
+                "dev_old",
+                started.grant_id(),
+                attempt_version,
+                "enc2:rotated",
+            )
+            .unwrap()
+            .is_none()
+        );
+        let released = std::cell::Cell::new(false);
+        assert!(
+            !led.with_live_refresh_for_certificate(
+                "corp",
+                "dev_old",
+                started.grant_id(),
+                attempt_version,
+                "fpOld",
+                || released.set(true),
+            )
+            .unwrap()
+        );
+        assert!(!released.get());
+        assert!(matches!(
+            led.take_device_refresh_grant("fpOld", "corp", None)
+                .unwrap(),
+            DeviceSignOut::Absent
+        ));
+        assert!(
+            matches!(
+                led.take_device_refresh_grant("fpOld", "corp", Some(&bob))
+                    .unwrap(),
+                DeviceSignOut::Absent
+            ),
+            "a fenced grant is absent even when its stored principal differs"
+        );
+        assert_eq!(
+            provider_row(&led, "corp").unwrap(),
+            (
+                binding_a.issuer.clone(),
+                binding_a.client_id.clone(),
+                incarnation_a.clone(),
+                Some(fence.ticket.clone()),
+            ),
+            "the fenced outgoing incarnation remains recorded until finalization"
+        );
+        assert_eq!(led.sweep_retired_refresh_grants().unwrap(), 0);
+        assert_eq!(grant_rows(&led), vec![pair("corp", "dev_old")]);
+
+        led.finalize_refresh_provider_bindings(&fence, std::slice::from_ref(&binding_b))
+            .unwrap();
+        assert!(
+            matches!(
+                led.take_device_refresh_grant("fpOld", "corp", Some(&bob))
+                    .unwrap(),
+                DeviceSignOut::Absent
+            ),
+            "a retired grant is absent even when its stored principal differs"
+        );
+        assert_eq!(grant_rows(&led), vec![pair("corp", "dev_old")]);
+        let fence_back = led
+            .prepare_refresh_provider_bindings(std::slice::from_ref(&binding_a))
+            .unwrap();
+        led.finalize_refresh_provider_bindings(&fence_back, std::slice::from_ref(&binding_a))
+            .unwrap();
+        let restored_incarnation = led
+            .lookup_refresh_provider_binding(&binding_a)
+            .unwrap()
+            .expect("restored provider has a new incumbent incarnation");
+        assert_ne!(restored_incarnation, incarnation_a);
+
+        // Same alias, issuer, and effective client do not revive the old row.
+        // A newly attached grant is stamped from the restored incumbent and
+        // survives the explicit sweep that removes the retired ciphertext.
+        attach_test_grant(
+            &led,
+            &live_entry("fpNew", "dev_new"),
+            &sealed(&store, "corp", "alice", "rt-new"),
+        )
+        .unwrap();
+        assert!(led.load_refresh_grant("corp", "dev_old").unwrap().is_none());
+        assert!(led.load_refresh_grant("corp", "dev_new").unwrap().is_some());
+        assert_eq!(led.sweep_retired_refresh_grants().unwrap(), 1);
+        assert_eq!(led.sweep_retired_refresh_grants().unwrap(), 0);
+        assert_eq!(grant_rows(&led), vec![pair("corp", "dev_new")]);
+        assert!(led.load_refresh_grant("corp", "dev_new").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_grant_without_metadata_is_never_redeemable_or_later_stamped() {
+        let keys = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(keys.path(), true);
+        let led = CertLedger::open_in_memory(None).unwrap();
+        let grant = sealed(&store, "corp", "alice", "rt-unbound");
+        led.record_issued_with_refresh_grant(&live_entry("fp1", "dev_a"), &grant)
+            .unwrap();
+        assert!(led.load_refresh_grant("corp", "dev_a").unwrap().is_none());
+        let bob = PrincipalId::for_oidc("https://idp.example", "bob");
+        assert!(
+            matches!(
+                led.take_device_refresh_grant("fp1", "corp", Some(&bob))
+                    .unwrap(),
+                DeviceSignOut::Absent
+            ),
+            "an unbound grant is absent even when its stored principal differs"
+        );
+        assert_eq!(grant_rows(&led), vec![pair("corp", "dev_a")]);
+
+        let binding = provider_binding("corp", "https://idp.example", "zerocode-cli");
+        led.reconcile_refresh_provider_bindings(std::slice::from_ref(&binding))
+            .unwrap();
+        assert!(
+            led.load_refresh_grant("corp", "dev_a").unwrap().is_none(),
+            "later metadata must not stamp a previously unbound row"
+        );
+        assert_eq!(led.sweep_retired_refresh_grants().unwrap(), 1);
+        assert!(grant_rows(&led).is_empty());
+        assert!(matches!(
+            led.take_device_refresh_grant("fp1", "corp", Some(&bob))
+                .unwrap(),
+            DeviceSignOut::Absent
+        ));
+    }
+
+    #[test]
     fn a_refresh_grant_needs_an_active_certificate() {
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
@@ -5428,10 +5728,7 @@ mod tests {
             status: CertStatus::Revoked,
             ..live_entry("fp1", "dev_a")
         };
-        assert!(
-            led.record_issued_with_refresh_grant(&revoked, &sealed(&store, "corp", "alice", "rt"))
-                .is_err()
-        );
+        assert!(attach_test_grant(&led, &revoked, &sealed(&store, "corp", "alice", "rt")).is_err());
         assert!(grant_rows(&led).is_empty());
         assert_eq!(led.status_of("fp1").unwrap(), None);
     }
@@ -5452,7 +5749,8 @@ mod tests {
                 .unwrap();
         });
         assert!(
-            led.record_issued_with_refresh_grant(
+            attach_test_grant(
+                &led,
                 &live_entry("fp1", "dev_a"),
                 &sealed(&store, "corp", "alice", "rt")
             )
@@ -5468,14 +5766,10 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
-        CertLedger::insert_refresh_grant(
-            &led.conn.lock(),
-            "dev_a",
-            &sealed(&store, "corp", "alice", "rt-old"),
-        )
-        .unwrap();
+        insert_test_grant(&led, "dev_a", &sealed(&store, "corp", "alice", "rt-old")).unwrap();
         assert!(
-            led.record_issued_with_refresh_grant(
+            attach_test_grant(
+                &led,
                 &live_entry("fp1", "dev_a"),
                 &sealed(&store, "corp", "alice", "rt-new")
             )
@@ -5489,12 +5783,14 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fpL", "dev_laptop"),
             &sealed(&store, "corp", "alice", "rt-laptop"),
         )
         .unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fpP", "dev_phone"),
             &sealed(&store, "corp", "alice", "rt-phone"),
         )
@@ -5510,12 +5806,14 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fpOld", "dev_a"),
             &sealed(&store, "corp", "alice", "rt"),
         )
         .unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fpOther", "dev_b"),
             &sealed(&store, "corp", "bob", "rt-b"),
         )
@@ -5535,7 +5833,8 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fp1", "dev_a"),
             &sealed(&store, "corp", "alice", "rt"),
         )
@@ -5544,12 +5843,7 @@ mod tests {
         assert!(grant_rows(&led).is_empty());
 
         // A grant left behind a device with nothing active to revoke.
-        CertLedger::insert_refresh_grant(
-            &led.conn.lock(),
-            "dev_a",
-            &sealed(&store, "corp", "alice", "rt"),
-        )
-        .unwrap();
+        insert_test_grant(&led, "dev_a", &sealed(&store, "corp", "alice", "rt")).unwrap();
         assert_eq!(led.revoke_device("dev_a", "operator").unwrap(), 0);
         assert!(grant_rows(&led).is_empty());
     }
@@ -5560,7 +5854,8 @@ mod tests {
         let store = SecretStore::new(keys.path(), true);
         let dir = tempfile::tempdir().unwrap();
         let led = CertLedger::open(dir.path(), None).unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fp1", "dev_a"),
             &sealed(&store, "corp", "alice", "rt"),
         )
@@ -5584,20 +5879,15 @@ mod tests {
                 not_after: now_unix() - 60,
                 ..entry("fpExpired", "dev_expired")
             };
-            led.record_issued_with_refresh_grant(&expired, &sealed(&store, "corp", "alice", "rt"))
-                .unwrap();
+            attach_test_grant(&led, &expired, &sealed(&store, "corp", "alice", "rt")).unwrap();
             assert!(led.mark_delivered("fpExpired").unwrap());
             // Read at the point of use: lapsed, deleted, and not returned.
             assert!(led.refresh_grant("corp", "dev_expired").unwrap().is_none());
             assert!(grant_rows(&led).is_empty());
 
-            CertLedger::insert_refresh_grant(
-                &led.conn.lock(),
-                "dev_expired",
-                &sealed(&store, "corp", "alice", "rt"),
-            )
-            .unwrap();
-            led.record_issued_with_refresh_grant(
+            insert_test_grant(&led, "dev_expired", &sealed(&store, "corp", "alice", "rt")).unwrap();
+            attach_test_grant(
+                &led,
                 &live_entry("fpLive", "dev_live"),
                 &sealed(&store, "corp", "bob", "rt"),
             )
@@ -5615,7 +5905,8 @@ mod tests {
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
         for (fp, device) in [("fp1", "dev_a"), ("fp2", "dev_b")] {
-            led.record_issued_with_refresh_grant(
+            attach_test_grant(
+                &led,
                 &live_entry(fp, device),
                 &sealed(&store, "corp", "alice", "rt"),
             )
@@ -5633,7 +5924,8 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fpL", "dev_laptop"),
             &sealed_with_auth(
                 &store,
@@ -5644,7 +5936,8 @@ mod tests {
             ),
         )
         .unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fpP", "dev_phone"),
             &sealed_with_auth(
                 &store,
@@ -5686,7 +5979,8 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fpL", "dev_laptop"),
             &sealed(&store, "corp", "alice", "rt-laptop"),
         )
@@ -5715,7 +6009,8 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fpL", "dev_laptop"),
             &sealed(&store, "corp", "alice", "rt-laptop"),
         )
@@ -5735,7 +6030,8 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fpLive", "dev_a"),
             &sealed(&store, "corp", "alice", "rt-a"),
         )
@@ -5823,7 +6119,7 @@ mod tests {
     }
 
     #[test]
-    fn grants_from_a_removed_or_repointed_provider_are_deleted() {
+    fn retired_provider_incarnations_are_removed_by_explicit_sweep() {
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
@@ -5832,20 +6128,24 @@ mod tests {
             ("fp2", "dev_removed", "gone"),
             ("fp3", "dev_repointed", "moved"),
         ] {
-            led.record_issued_with_refresh_grant(
+            attach_test_grant(
+                &led,
                 &live_entry(fp, device),
                 &sealed(&store, alias, "alice", "rt"),
             )
             .unwrap();
         }
-        let deleted = led
-            .delete_refresh_grants_not_issued_by(&[
-                ("corp", "https://idp.example", "zerocode-cli"),
-                // Same alias, another issuer.
-                ("moved", "https://elsewhere.example", "zerocode-cli"),
-            ])
-            .unwrap();
-        assert_eq!(deleted, 2);
+
+        // Removing `gone` and repointing `moved` retire those incarnations;
+        // `corp` remains current. Cleanup follows incarnation identity, not a
+        // caller-provided alias/issuer tuple list.
+        led.reconcile_refresh_provider_bindings(&[
+            provider_binding("corp", "https://idp.example", "zerocode-cli"),
+            provider_binding("moved", "https://elsewhere.example", "zerocode-cli"),
+        ])
+        .unwrap();
+        assert_eq!(led.sweep_retired_refresh_grants().unwrap(), 2);
+        assert_eq!(led.sweep_retired_refresh_grants().unwrap(), 0);
         assert_eq!(grant_rows(&led), vec![pair("corp", "dev_kept")]);
     }
 
@@ -5886,7 +6186,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(delivered, None);
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fp1", "dev_a"),
             &sealed(&store, "corp", "alice", "rt"),
         )
@@ -6134,7 +6435,8 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fp1", "dev_a"),
             &sealed(&store, "corp", "alice", "rt"),
         )
@@ -6298,8 +6600,7 @@ mod tests {
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
         let original = sealed(&store, "corp", "alice", "rt-original");
-        led.record_issued_with_refresh_grant(&live_entry("fp1", "dev_a"), &original)
-            .unwrap();
+        attach_test_grant(&led, &live_entry("fp1", "dev_a"), &original).unwrap();
         let started = led.load_refresh_grant("corp", "dev_a").unwrap().unwrap();
         let attempt = led
             .begin_refresh_attempt(
@@ -6350,7 +6651,8 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fp1", "dev_a"),
             &sealed(&store, "corp", "alice", "rt-original"),
         )
@@ -6396,7 +6698,8 @@ mod tests {
         let keys = tempfile::tempdir().unwrap();
         let store = SecretStore::new(keys.path(), true);
         let led = CertLedger::open_in_memory(None).unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fp1", "dev_a"),
             &sealed(&store, "corp", "alice", "rt-old"),
         )
@@ -6413,8 +6716,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(led.delete_refresh_grant("corp", "dev_a").unwrap());
-        CertLedger::insert_refresh_grant(
-            &led.conn.lock(),
+        insert_test_grant(
+            &led,
             "dev_a",
             &sealed(&store, "corp", "alice", "rt-replacement"),
         )
@@ -6448,7 +6751,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let led = CertLedger::open(dir.path(), None).unwrap();
-            led.record_issued_with_refresh_grant(
+            attach_test_grant(
+                &led,
                 &live_entry("fp1", "dev_a"),
                 &sealed(&store, "corp", "alice", "rt"),
             )
@@ -6499,7 +6803,8 @@ mod tests {
         let store = SecretStore::new(keys.path(), true);
         let dir = tempfile::tempdir().unwrap();
         let led = CertLedger::open(dir.path(), None).unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fpLive", "dev_a"),
             &sealed(&store, "corp", "alice", "rt"),
         )
@@ -6552,7 +6857,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let led = CertLedger::open(dir.path(), None).unwrap();
         let other = CertLedger::open(dir.path(), None).unwrap();
-        led.record_issued_with_refresh_grant(
+        attach_test_grant(
+            &led,
             &live_entry("fpLive", "dev_a"),
             &sealed(&store, "corp", "alice", "rt"),
         )
