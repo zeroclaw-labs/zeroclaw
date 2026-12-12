@@ -263,6 +263,7 @@ fn default_eval_max_retries() -> u32 {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "agent.eval"]
 pub struct EvalConfig {
+    /// Reserved for in-loop response scoring. Only false is supported.
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_min_quality_score")]

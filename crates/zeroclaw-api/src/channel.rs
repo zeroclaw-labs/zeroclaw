@@ -150,6 +150,15 @@ pub enum ChannelApprovalResponse {
     DenyWithEdit { replacement: String },
 }
 
+/// How a person closed a question shown by [`Channel::request_answer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskOutcome {
+    /// The reply text, or the chosen option.
+    Answered(String),
+    /// The question was closed without an answer.
+    Dismissed,
+}
+
 /// An approval response together with the back-channel that produced it.
 ///
 /// When a channel fans one approval request out to several back-channels,
@@ -1528,6 +1537,30 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// show a choice prompt at all.
     fn supports_free_form_ask(&self) -> bool {
         true
+    }
+
+    /// Whether this channel handles questions through
+    /// [`Self::request_answer`]. Callers then use it instead of
+    /// [`Self::request_choice`] and the `send` + `listen` flow.
+    fn supports_request_answer(&self) -> bool {
+        false
+    }
+
+    /// Show a question and wait for the reply. Empty `choices` means
+    /// free-form. Only called when [`Self::supports_request_answer`] is true.
+    ///
+    /// Unlike `send` + `listen`, the implementation ties each reply to its own
+    /// question, so concurrent questions cannot swap answers.
+    ///
+    /// When `timeout` elapses without a reply, return an error that downcasts
+    /// to `tokio::time::error::Elapsed`, so callers can report a timeout.
+    async fn request_answer(
+        &self,
+        _question: &str,
+        _choices: &[String],
+        _timeout: std::time::Duration,
+    ) -> anyhow::Result<AskOutcome> {
+        anyhow::bail!("channel does not support request_answer")
     }
 }
 

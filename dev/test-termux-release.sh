@@ -181,7 +181,28 @@ fi
 info "Verifying SHA256 checksum"
 CHECKSUMS_URL="https://github.com/zeroclaw-labs/zeroclaw/releases/download/${TAG}/SHA256SUMS"
 if curl -fsSL "$CHECKSUMS_URL" -o "$TEMP_DIR/SHA256SUMS" 2>/dev/null; then
-  EXPECTED=$(grep "$ASSET_NAME" "$TEMP_DIR/SHA256SUMS" | awk '{print $1}')
+  EXPECTED=$(awk -v asset="$ASSET_NAME" '
+    {
+      sub(/\r$/, "")
+      if (NF == 2) {
+        digest = tolower($1)
+        name = $2
+        sub(/^\*/, "", name)
+        sub(/^\.\//, "", name)
+        # Length check, not an interval expression: the mawk that Ubuntu 22.04
+        # and Debian 12 ship as awk reads {64} as literal text.
+        if (name == asset && length(digest) == 64 && digest !~ /[^0-9a-f]/) {
+          count++
+          found = digest
+        }
+      }
+    }
+    END {
+      if (count == 1) {
+        print found
+      }
+    }
+  ' "$TEMP_DIR/SHA256SUMS")
   if [[ -n "$EXPECTED" ]]; then
     if command -v sha256sum >/dev/null 2>&1; then
       ACTUAL=$(sha256sum "$TEMP_DIR/$ASSET_NAME" | awk '{print $1}')
