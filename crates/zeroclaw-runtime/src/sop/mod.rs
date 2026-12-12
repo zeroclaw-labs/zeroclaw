@@ -4636,8 +4636,8 @@ mod tests {
         ]
     }
 
-    /// The audit repro (tables-mirror-M1): a hand-written SOP.md with an
-    /// approval gate and a capability step, rendered back the way a save does.
+    /// A hand-written SOP.md with an approval gate and a capability step,
+    /// rendered back the way a save does.
     #[test]
     fn render_steps_round_trips_gate_and_capability_bullets() {
         let steps = parse_steps(
@@ -4979,7 +4979,7 @@ Not part of any step.
                 .all(|call| call.pinned != Some(serde_json::Value::Null))
     }
 
-    /// Finding 3: a body line after the first that SOP.md reads as a
+    /// A body line after the first that SOP.md reads as a
     /// heading, a new step or a step key. A strict save refuses it, names the
     /// step and the field but not the text, and leaves both files as they
     /// were. As the first body line, which shares the title's line, the same
@@ -5043,7 +5043,7 @@ Not part of any step.
         }
     }
 
-    /// Finding 4: the writer joins a port's parts with `>` and ports with
+    /// The writer joins a port's parts with `>` and ports with
     /// `;`, and the parser splits on both, so a port name or condition that
     /// contains either, or a port with no name, cannot be carried.
     #[test]
@@ -5106,7 +5106,7 @@ Not part of any step.
         }
     }
 
-    /// Finding 5: the parser takes the first closing `**`, so a bold title
+    /// The parser takes the first closing `**`, so a bold title
     /// cannot end in `*` or hold `**`. The parser also reads an unbolded
     /// numbered line as the title, which carries such titles exactly.
     #[test]
@@ -5425,7 +5425,8 @@ Not part of any step.
     }
 
     /// SOP.md as written, and the SHA-256 of SOP.toml as written, for each of
-    /// `byte_pinned_sops`, recorded from the writer at 476e08fa5f.
+    /// `byte_pinned_sops`, recorded from the writer before the reload check
+    /// was added.
     const BYTE_PINS: &[(&str, &str)] = &[
         (
             "## Steps\n\n1. **Check** - Do it.\n",

@@ -2674,7 +2674,7 @@ mod tests {
         assert!(pane.claims_pane_navigation(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT,)));
     }
 
-    /// Finding 1: the editor's draft types held only the fields it edits, so
+    /// The editor's draft types held only the fields it edits, so
     /// saving a loaded procedure sent a payload without the step's approval
     /// policy, its capability, or the SOP's decision settings. Load a
     /// definition shaped like `sops/get`'s answer that sets every field

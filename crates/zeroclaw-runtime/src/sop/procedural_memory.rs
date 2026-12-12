@@ -917,9 +917,9 @@ mod tests {
         last_run.expect("the run dispatched at least one step")
     }
 
-    /// Finding 2: with no SOP.md to copy, capture wrote its own Markdown with
-    /// titles and bodies only, so a checkpoint loaded back as a plain step
-    /// with no named policy.
+    /// With no SOP.md to copy, capture wrote its own Markdown, which left out
+    /// most step fields, so a checkpoint loaded back as a plain step with no
+    /// named policy.
     #[test]
     fn capture_without_sop_md_writes_every_step_field() {
         let mut sop = test_sop("source");
