@@ -5,7 +5,7 @@ Python 3.11+, Unix, and a binary with agent-runtime and gateway. Example:
     python3 scripts/dev/test_live_model_switch.py target/debug/zeroclaw --expect live
 
 Use --expect timeout for v0.9.0 (the CLI times out before a late commit)
-or --expect busy for the V4 build that rejects a busy edit with -32002.
+or --expect busy for V4 master or the V5 registry-only build (-32002).
 All three runs start from one synthetic V4 fixture and two loopback providers.
 """
 

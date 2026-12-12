@@ -45236,7 +45236,10 @@ model = "before"
             let sessions = &dispatcher.ctx.sessions;
             let turn = sessions.lock_model_provider_update(&sid).await.unwrap();
             let agent = sessions.get_agent(&sid).await.unwrap();
-            let pinned = agent.lock().await.turn_model_pinned.clone().unwrap();
+            // Streaming holds both locks. A write must finish without
+            // acquiring the active agent, including an identical retry.
+            let streaming = agent.lock().await;
+            let pinned = streaming.turn_model_pinned.clone().unwrap();
             let params = json!({
                 "prop": "agents.test-agent.model_provider",
                 "value": "openai.tool_provider",
@@ -45244,16 +45247,18 @@ model = "before"
             // The writer arrives between admission and route selection.
             let waiting = sessions.model_provider_update_waiting();
             let mut write = Box::pin(dispatcher.handle_config_set(&params));
-            tokio::select! {
-                result = &mut write => panic!("write before pin: {result:?}"),
-                _ = waiting.notified() => {}
-            }
-            pinned.send_replace(Some(Default::default()));
-            write
-                .await
-                .expect("edit must finish before the turn guard drops");
-            assert_eq!(model_name_for_session(&dispatcher, &sid).await, "old-model");
-            let session_outcome = |status: &Value| {
+            let limit = SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT + std::time::Duration::from_secs(2);
+            tokio::time::timeout(limit, async {
+                tokio::select! {
+                    result = &mut write => panic!("write before pin: {result:?}"),
+                    _ = waiting.notified() => {}
+                }
+                pinned.send_replace(Some(Default::default()));
+                write.await.unwrap();
+            })
+            .await
+            .expect("the edit must not wait for the streaming agent");
+            let receipt = |status: &Value| {
                 status["application"]["records"]
                     .as_array()
                     .unwrap()
@@ -45262,11 +45267,23 @@ model = "before"
                         record["target"]["id"] == sid
                             && record["path"] == json!(["agents", "test-agent", "model_provider"])
                     })
-                    .map(|record| record["outcome"].clone())
+                    .cloned()
             };
             let pending = dispatcher.handle_config_status().await.unwrap();
-            assert_eq!(session_outcome(&pending), Some(json!("pending")));
-            dispatcher.handle_config_set(&params).await.unwrap();
+            let original = receipt(&pending).unwrap();
+            assert_eq!(original["outcome"], "pending");
+            assert_eq!(
+                original["revision"],
+                pending["application"]["published_revision"]
+            );
+            tokio::time::timeout(limit, dispatcher.handle_config_set(&params))
+                .await
+                .expect("a retry must not wait for the streaming agent")
+                .unwrap();
+            let retried = dispatcher.handle_config_status().await.unwrap();
+            assert_eq!(receipt(&retried).as_ref(), Some(&original));
+            drop(streaming);
+            assert_eq!(model_name_for_session(&dispatcher, &sid).await, "old-model");
             if explicit_switch {
                 switch_model_for_session(
                     &dispatcher,
@@ -45286,12 +45303,69 @@ model = "before"
             };
             assert_eq!(model_name_for_session(&dispatcher, &sid).await, expected);
             let settled = dispatcher.handle_config_status().await.unwrap();
-            assert_eq!(
-                session_outcome(&settled),
-                (!explicit_switch).then(|| json!("applied_live")),
-                "only a session inheriting the default should acknowledge it"
-            );
+            if explicit_switch {
+                assert!(receipt(&settled).is_none());
+            } else {
+                let applied = receipt(&settled).unwrap();
+                assert_eq!(applied["outcome"], "applied_live");
+                assert_eq!(applied["revision"], original["revision"]);
+                assert_eq!(applied["target"], original["target"]);
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn batch_with_one_agent_default_still_requires_an_idle_session() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_model_refresh_test_config(&tmp);
+        add_tool_switch_test_provider(&mut config);
+        let dispatcher = make_config_set_test_dispatcher(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let sessions = &dispatcher.ctx.sessions;
+        let turn = sessions.lock_model_provider_update(&sid).await.unwrap();
+        let agent = sessions.get_agent(&sid).await.unwrap();
+        let streaming = agent.lock().await;
+        let pinned = streaming.turn_model_pinned.clone().unwrap();
+        pinned.send_replace(Some(Default::default()));
+        let before = dispatcher.ctx.config_authority.published_revision();
+        let path = dispatcher.ctx.config.read().config_path.clone();
+        let saved = || path.exists().then(|| std::fs::read(&path).unwrap());
+        let before_file = saved();
+        let result = tokio::time::timeout(
+            SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT + std::time::Duration::from_secs(2),
+            dispatcher.handle_config_set_many(&json!({
+                "sets": [{
+                    "prop": "agents.test-agent.model_provider",
+                    "value": "openai.tool_provider"
+                }]
+            })),
+        )
+        .await
+        .expect("batch must return a bounded refusal")
+        .expect_err("even a one-item batch must not reserve a live update");
+        assert_eq!(result.code, SESSION_BUSY, "{}", result.message);
+        assert_eq!(dispatcher.ctx.config_authority.published_revision(), before);
+        assert_eq!(saved(), before_file);
+        assert_eq!(
+            dispatcher.ctx.config.read().agents["test-agent"]
+                .model_provider
+                .as_str(),
+            "openai.test-provider"
+        );
+        let status = dispatcher.handle_config_status().await.unwrap();
+        assert!(
+            !status["application"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|record| record["target"]["id"] == sid && record["outcome"] == "pending"),
+            "a refused batch must not leave a pending receipt"
+        );
+        pinned.send_replace(None);
+        drop(streaming);
+        drop(turn);
+        let _next = sessions.lock_model_provider_update(&sid).await.unwrap();
+        assert_eq!(model_name_for_session(&dispatcher, &sid).await, "old-model");
     }
 
     #[tokio::test]
