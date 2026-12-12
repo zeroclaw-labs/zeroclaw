@@ -32,6 +32,7 @@ members = [
   "crates/zeroclaw-plugins",
   "crates/zeroclaw-plugins/tests/fixtures/channel-fixture",
   "crates/zeroclaw-plugins/tests/fixtures/channel-egress-fixture",
+  "crates/zeroclaw-plugins/tests/fixtures/channel-open-request-fixture",
   "crates/zeroclaw-plugins/tests/fixtures/channel-websocket-fixture",
   "crates/zeroclaw-plugins/tests/fixtures/egress-fixture",
   "crates/zeroclaw-plugins/tests/fixtures/memory-fixture",
