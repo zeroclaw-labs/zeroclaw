@@ -27,19 +27,11 @@ registry. For an agent named `research` and a configured model named
 `chat.local`, run `zeroclaw config set agents.research.model_provider chat.local`.
 The CLI routes the edit to the daemon's `config/set` handler.
 
-An active RPC turn finishes with its current provider, including replies to
-tools and retries. The session can accept the replacement while the turn
-streams. Its `config/status` record for the saved revision stays `pending`
-until the agent installs the binding. An `applied_live` record means the
-session can use that binding on the next turn. An explicit selection in the
-session takes precedence over its agent's default. Check the session's own
-record when the daemon also reports a queued reload for other consumers.
-
-Repeating the same edit while the turn runs keeps the original pending
-acknowledgement. If a tool switches the session to an explicit model during
-that turn, the pending default ceases to apply to that session. If the editor
-removes an explicitly selected model, choose an existing model with
-`/model-provider` in ZeroCode before sending another prompt.
+If a session is using the selected model, the daemon can return
+`SESSION_BUSY` before saving. Wait for that turn to finish and retry.
+An explicit selection in the session takes precedence over the default.
+If the editor removes an explicitly selected model, choose an existing
+model with `/model-provider` in ZeroCode before sending another prompt.
 
 The Web editor saves a changed connection for reload. Existing RPC sessions
 can keep using the installed connection. A new binding that needs the
@@ -49,9 +41,7 @@ editor, or select a model on another connection. A successful registry edit
 through RPC can instead refresh idle sessions. A busy registry write can
 return `SESSION_BUSY` before anything is saved.
 
-This handoff covers a direct agent-default edit. A change to a shared
-connection, a route, or several fields together can still require an idle
-session or a full reload. A hand edit to the file takes effect on the next
+A hand edit to the file takes effect on the next
 load or reload. If the on-disk agent selection, model registry or hint
 routes have changed outside the daemon, reconcile the edits and reload
 before retrying. See [application status](./config-lifecycle.md#application-status).

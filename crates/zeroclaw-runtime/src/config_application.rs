@@ -105,25 +105,6 @@ impl ConfigApplicationLedger {
         }
     }
 
-    /// An explicit selection made during the turn can take a session out of
-    /// scope for a staged default. Only that pending attempt becomes obsolete.
-    pub(crate) fn withdraw_pending(
-        &mut self,
-        revision: ConfigRevision,
-        target: &ConfigApplicationTarget,
-        paths: &[Vec<String>],
-    ) {
-        for path in paths {
-            if let std::collections::btree_map::Entry::Occupied(entry) =
-                self.records.entry((path.clone(), target.clone()))
-                && entry.get().revision == revision
-                && entry.get().outcome == ConfigApplicationOutcome::Pending
-            {
-                entry.remove();
-            }
-        }
-    }
-
     pub(crate) fn retire_targets(&mut self, current: impl Fn(&ConfigApplicationTarget) -> bool) {
         self.records.retain(|(_, target), _| current(target));
     }
@@ -236,50 +217,6 @@ mod tests {
                 .records
                 .iter()
                 .all(|record| record.target != a)
-        );
-    }
-
-    #[test]
-    fn withdrawing_a_superseded_default_only_removes_its_pending_attempt() {
-        let live = LiveConfig::new(Config::default());
-        let first = next(&live);
-        let current = next(&live);
-        let path = vec!["agents".into(), "worker".into(), "model_provider".into()];
-        let other = vec!["model_routes".into()];
-        let session = |generation| ConfigApplicationTarget::Session {
-            id: "worker".into(),
-            generation,
-        };
-        let mut ledger = ConfigApplicationLedger::default();
-        ledger.published(
-            current,
-            Some(&[path.clone(), other.clone()]),
-            &[(session(2), vec![path.clone(), other.clone()])],
-        );
-        let selection = std::slice::from_ref(&path);
-        ledger.withdraw_pending(first, &session(2), selection);
-        ledger.withdraw_pending(current, &session(1), selection);
-        assert_eq!(ledger.status(current, |_| true).records.len(), 4);
-
-        ledger.withdraw_pending(current, &session(2), selection);
-        let records = ledger.status(current, |_| true).records;
-        assert_eq!(records.len(), 3);
-        assert!(
-            records
-                .iter()
-                .all(|r| r.target != session(2) || r.path == other)
-        );
-
-        let remaining = std::slice::from_ref(&other);
-        ledger.complete(current, &session(2), remaining, true);
-        ledger.withdraw_pending(current, &session(2), remaining);
-        let session_records = ledger
-            .status(current, |target| *target == session(2))
-            .records;
-        assert_eq!(session_records.len(), 1);
-        assert_eq!(
-            session_records[0].outcome,
-            ConfigApplicationOutcome::AppliedLive
         );
     }
 

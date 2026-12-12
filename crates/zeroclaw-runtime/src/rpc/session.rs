@@ -1,6 +1,6 @@
 //! RPC session state.
 
-use crate::agent::agent::{Agent, PinnedSelection, PreparedModelUpdate, TurnEvent};
+use crate::agent::agent::{Agent, TurnEvent};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -98,18 +98,6 @@ impl Drop for SessionOwnerBinding {
     }
 }
 
-pub(crate) struct NextModel {
-    pub(crate) update: PreparedModelUpdate,
-    pub(crate) authority: crate::live_config_authority::LiveConfigAuthority,
-    pub(crate) revision: Option<zeroclaw_config::live::ConfigRevision>,
-    pub(crate) paths: Vec<Vec<String>>,
-}
-
-pub(crate) struct NextModelReservation {
-    pub(crate) slot: tokio::sync::OwnedMutexGuard<Option<NextModel>>,
-    pub(crate) selection: PinnedSelection,
-}
-
 pub struct RpcSession {
     pub agent: Arc<Mutex<Agent>>,
     lifecycle_lease: Option<crate::live_config_authority::AgentSessionLease>,
@@ -121,11 +109,6 @@ pub struct RpcSession {
     reaction_channels: crate::tools::PerToolChannelHandle,
     /// Orders provider refreshes and configuration within this session.
     model_provider_update: Arc<Mutex<()>>,
-    turn_model_pinned: tokio::sync::watch::Receiver<Option<PinnedSelection>>,
-    // One replaceable next-turn binding per incarnation. A writer owns the
-    // slot through publication. The next model guard holder drains it before
-    // reading the agent, including session/configure and later config edits.
-    next_model: Arc<Mutex<Option<NextModel>>>,
     pub created_at: Instant,
     pub last_active: Instant,
     pub agent_alias: String,
@@ -233,16 +216,12 @@ impl RpcSession {
     }
 
     pub fn new(
-        mut agent: Agent,
+        agent: Agent,
         alias: &str,
         workspace: &str,
         chat_mode: crate::rpc::types::ChatMode,
     ) -> Self {
-        let (signal, pinned) = tokio::sync::watch::channel(None);
-        agent.turn_model_pinned = Some(signal);
         Self {
-            turn_model_pinned: pinned,
-            next_model: Arc::default(),
             forwarded_environment: agent.forwarded_environment(),
             reaction_channels: Arc::clone(&agent.channel_handles().reaction),
             agent: Arc::new(Mutex::new(agent)),
@@ -938,95 +917,39 @@ impl SessionStore {
         ))
     }
 
-    /// Reserve the next admission for an edit to a streaming agent's default.
-    /// Recheck the pin while holding the slot. If the turn ended first, the
-    /// ordinary per-session lock orders this edit against its successor.
-    pub(crate) async fn reserve_next_model(
-        &self,
-        id: &str,
-        generation: u64,
-    ) -> Option<NextModelReservation> {
-        let (slot, mut pinned) = {
-            let sessions = self.sessions.lock().await;
-            let session = sessions.get(id).filter(|s| s.generation == generation)?;
-            (
-                Arc::clone(&session.next_model),
-                session.turn_model_pinned.clone(),
-            )
-        };
-        loop {
-            pinned.wait_for(Option::is_some).await.ok()?;
-            let guard = slot.clone().lock_owned().await;
-            if let Some(selection) = pinned.borrow().clone() {
-                return Some(NextModelReservation {
-                    slot: guard,
-                    selection,
-                });
-            }
-        }
-    }
-
-    pub(crate) async fn install_next_model(
-        &self,
-        id: &str,
-        boundary: &tokio::sync::OwnedMutexGuard<()>,
-    ) {
-        let (slot, agent, overrides, generation) = {
-            let sessions = self.sessions.lock().await;
-            let Some(session) = sessions.get(id) else {
-                return;
-            };
-            if !Arc::ptr_eq(
-                &session.model_provider_update,
-                tokio::sync::OwnedMutexGuard::mutex(boundary),
-            ) {
-                return;
-            }
-            (
-                Arc::clone(&session.next_model),
-                Arc::clone(&session.agent),
-                session.overrides.clone(),
-                session.generation,
-            )
-        };
-        let mut slot = slot.lock().await;
-        if slot.is_some() {
-            // Acquire the agent before consuming the binding so cancellation
-            // while waiting cannot lose a committed update.
-            let mut agent = agent.lock().await;
-            // A tool may have made an explicit selection after the default
-            // was staged. Preserve it just as the idle refresh path does.
-            let Some(next) = slot.take() else { return };
-            let inherited = agent
-                .model_selection_override(
-                    overrides.model_provider.as_deref(),
-                    overrides.model.as_deref(),
-                )
-                .is_none();
-            if inherited {
-                agent.install_model_update(next.update);
-            }
-            if let Some(revision) = next.revision {
-                let target = crate::config_application::ConfigApplicationTarget::Session {
-                    id: id.to_owned(),
-                    generation,
-                };
-                if inherited {
-                    next.authority
-                        .complete_application(revision, &target, &next.paths, true);
-                } else {
-                    next.authority
-                        .withdraw_pending_application(revision, &target, &next.paths);
-                }
-            }
-        }
-    }
-
     pub(crate) async fn lock_model_provider_update(
         &self,
         id: &str,
     ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        self.acquire_model_provider_update(id).await
+        let lock = self
+            .sessions
+            .lock()
+            .await
+            .get(id)
+            .map(|session| Arc::clone(&session.model_provider_update))?;
+        #[cfg(test)]
+        {
+            let waiting = Arc::clone(&self.model_provider_update_waiting);
+            let mut lock = Box::pin(lock.lock_owned());
+            let mut notified = false;
+            return Some(
+                std::future::poll_fn(move |cx| {
+                    match std::future::Future::poll(lock.as_mut(), cx) {
+                        std::task::Poll::Pending => {
+                            if !notified {
+                                waiting.notify_one();
+                                notified = true;
+                            }
+                            std::task::Poll::Pending
+                        }
+                        std::task::Poll::Ready(guard) => std::task::Poll::Ready(guard),
+                    }
+                })
+                .await,
+            );
+        }
+        #[cfg(not(test))]
+        Some(lock.lock_owned().await)
     }
 
     #[cfg(test)]
@@ -1190,22 +1113,13 @@ impl SessionStore {
         id: &str,
         timeout: std::time::Duration,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>, WaitForProviderUpdateError> {
-        tokio::time::timeout(timeout, self.acquire_model_provider_update(id))
-            .await
-            .map_err(|_| WaitForProviderUpdateError::Timeout)?
-            .ok_or(WaitForProviderUpdateError::SessionNotFound)
-    }
-
-    async fn acquire_model_provider_update(
-        &self,
-        id: &str,
-    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let lock = self
             .sessions
             .lock()
             .await
             .get(id)
-            .map(|session| Arc::clone(&session.model_provider_update))?;
+            .map(|session| Arc::clone(&session.model_provider_update))
+            .ok_or(WaitForProviderUpdateError::SessionNotFound)?;
 
         #[cfg(test)]
         let acquire = {
@@ -1228,9 +1142,9 @@ impl SessionStore {
         #[cfg(not(test))]
         let acquire = lock.lock_owned();
 
-        let boundary = acquire.await;
-        self.install_next_model(id, &boundary).await;
-        Some(boundary)
+        tokio::time::timeout(timeout, acquire)
+            .await
+            .map_err(|_| WaitForProviderUpdateError::Timeout)
     }
 
     /// Return the current generation for the session with `id`, or `None` if

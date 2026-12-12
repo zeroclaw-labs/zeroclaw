@@ -114,19 +114,6 @@ impl Default for AgentBuildContext<'_> {
     }
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct PinnedSelection {
-    pub(crate) active_override: Option<(String, Option<String>)>,
-}
-
-struct StreamModelPin(tokio::sync::watch::Sender<Option<PinnedSelection>>);
-
-impl Drop for StreamModelPin {
-    fn drop(&mut self) {
-        self.0.send_replace(None);
-    }
-}
-
 /// One prepared replacement, bound to the exact config used for construction.
 pub(crate) struct PreparedModelUpdate {
     runtime: ModelRuntime,
@@ -592,9 +579,6 @@ async fn forward_history_trim_notice(
 }
 
 pub struct Agent {
-    /// RPC writers may prepare the next default only after the streamed turn
-    /// has pinned this turn's routing and config generation.
-    pub(crate) turn_model_pinned: Option<tokio::sync::watch::Sender<Option<PinnedSelection>>>,
     model_provider: Box<dyn ModelProvider>,
     /// Shared with the shell tool and RPC session admission; this is the
     /// immutable execution environment, not a cached authorization decision.
@@ -1542,7 +1526,6 @@ impl AgentBuilder {
             image_cache: zeroclaw_providers::multimodal::LocalImageCache::new(),
             provider_image_state: crate::agent::turn::ProviderImageState::default(),
             config_generation: self.config_generation,
-            turn_model_pinned: None,
             provider_switch_config: self.provider_switch_config,
             supplied_capabilities: self.supplied_capabilities,
             channel_name: self.channel_name.unwrap_or_else(|| "agent".to_string()),
@@ -5195,14 +5178,6 @@ impl Agent {
         let mut effective_model = model_selection.selector;
         let attempt_allowlist = model_selection.allowed_provider_refs;
         let mut selected_route = self.model_route_resolver.resolve(&effective_model);
-        // Wake a writer that reached admission while the turn was still
-        // selecting its route. Drop clears the signal even on cancellation.
-        let _pin = self.turn_model_pinned.as_ref().map(|pinned| {
-            pinned.send_replace(Some(PinnedSelection {
-                active_override: self.model_selection_override(None, None),
-            }));
-            StreamModelPin(pinned.clone())
-        });
         let turn_id = Self::new_turn_id();
         // This frame owns the turn id and the model-switch round loop, so it
         // backstops the turn's elicitation hint record on every exit — a
