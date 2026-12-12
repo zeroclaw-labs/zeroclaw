@@ -5354,14 +5354,14 @@ impl Config {
 
     /// Whether an agent's skills include the ones built into ZeroClaw. The
     /// agent's runtime profile decides through `builtin_skills`; an agent
-    /// without a profile, or whose profile leaves it unset, keeps them. The
-    /// skill loader reads this directly, so it is not copied into
+    /// without a profile, or whose profile leaves it unset, goes without them.
+    /// The skill loader reads this directly, so it is not copied into
     /// [`ResolvedRuntime`].
     #[must_use]
     pub fn effective_builtin_skills(&self, agent_alias: &str) -> bool {
         self.runtime_profile_for_agent(agent_alias)
             .and_then(|p| p.builtin_skills)
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 
     /// Resolve an agent's `model_provider` reference (`"<type>.<alias>"`) to
@@ -9876,7 +9876,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), or "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), or "sofya" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Brave Search API key (required if search_provider is "brave")
@@ -9936,6 +9936,12 @@ pub struct WebSearchConfig {
     /// Engine Autom queries when search_provider is `"autom"`: `"google"` (default), `"google_news"`, `"bing"`, `"brave"`, `"duckduckgo"` or `"yahoo"`.
     #[serde(default)]
     pub autom_engine: Option<String>,
+    /// Sofya API key (required if search_provider is `"sofya"`). Obtain at <https://sofya.co/dashboard>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub sofya_api_key: Option<String>,
     /// SearXNG instance URL (required if search_provider is `"searxng"`), e.g. `"https://searx.example.com"`.
     #[serde(default)]
     pub searxng_instance_url: Option<String>,
@@ -9981,6 +9987,7 @@ impl Default for WebSearchConfig {
             firecrawl_api_key: None,
             autom_api_key: None,
             autom_engine: None,
+            sofya_api_key: None,
             searxng_instance_url: None,
             searxng_tls_ca_cert_path: None,
             max_results: default_web_search_max_results(),
@@ -16097,10 +16104,9 @@ pub struct RuntimeProfileConfig {
     /// consult so they always agree on the effective mode.
     pub prompt_injection_mode: Option<SkillsPromptInjectionMode>,
     /// Whether agents on this profile get the skills built into ZeroClaw
-    /// (today the `zeroclaw-docs` guide). `None` keeps them; `false` leaves
-    /// them out of the agent's skills, for agents that never operate ZeroClaw
-    /// itself, such as a coding agent limited to the shell. A workspace or
-    /// bundle skill with the same name still loads. Resolved through
+    /// (today the `zeroclaw-docs` guide). `true` adds them to the agent's
+    /// skills; `None` and `false` leave them out. A workspace or bundle skill
+    /// with the same name loads either way. Resolved through
     /// [`Config::effective_builtin_skills`].
     pub builtin_skills: Option<bool>,
     pub strict_tool_parsing: bool,
@@ -34292,12 +34298,18 @@ runtime_profile = "fast"
     }
 
     #[test]
-    async fn runtime_profile_builtin_skills_defaults_on_and_can_be_turned_off() {
+    async fn runtime_profile_builtin_skills_default_off_and_can_be_turned_on() {
         let raw = r#"
+[runtime_profiles.docs]
+builtin_skills = true
+
 [runtime_profiles.lean]
 builtin_skills = false
 
 [runtime_profiles.plain]
+
+[agents.admin]
+runtime_profile = "docs"
 
 [agents.coder]
 runtime_profile = "lean"
@@ -34309,15 +34321,16 @@ runtime_profile = "plain"
 "#;
         let mut parsed = parse_test_config(raw);
 
+        assert!(parsed.effective_builtin_skills("admin"));
         assert!(!parsed.effective_builtin_skills("coder"));
-        assert!(parsed.effective_builtin_skills("assistant"));
-        assert!(parsed.effective_builtin_skills("bare"));
-        assert!(parsed.effective_builtin_skills("missing"));
+        assert!(!parsed.effective_builtin_skills("assistant"));
+        assert!(!parsed.effective_builtin_skills("bare"));
+        assert!(!parsed.effective_builtin_skills("missing"));
 
         parsed
-            .set_prop("runtime_profiles.plain.builtin_skills", "false")
+            .set_prop("runtime_profiles.plain.builtin_skills", "true")
             .expect("builtin_skills is settable on a runtime profile");
-        assert!(!parsed.effective_builtin_skills("assistant"));
+        assert!(parsed.effective_builtin_skills("assistant"));
     }
 
     #[test]
@@ -34480,7 +34493,7 @@ enabled = true
     #[test]
     async fn validate_rejects_unknown_web_search_provider_while_enabled() {
         let mut config = Config::default();
-        for name in ["keenable", "Keenable", " ddg ", "default", ""] {
+        for name in ["keenable", "Keenable", " ddg ", "default", "", "sofya"] {
             config.web_search.search_provider = name.into();
             config
                 .validate()
