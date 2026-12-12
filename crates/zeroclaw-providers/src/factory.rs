@@ -1257,7 +1257,7 @@ impl FamilyProviderFactory for AnthropicModelProviderConfig {
             .credential(key)
             .server_fallback_models(self.server_fallback_models.clone())
             .single_tool_rounds_supported(
-                api_url.is_none_or(|url| url.trim_end_matches('/') == crate::anthropic::BASE_URL),
+                api_url.is_none_or(crate::anthropic::is_first_party_endpoint),
             )
             .base_url(api_url.unwrap_or(fixed_family_endpoint::<Self>()));
         if let Some(mt) = opts.provider_max_tokens {

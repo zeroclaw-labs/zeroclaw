@@ -732,7 +732,8 @@ pub struct ModelProviderRuntimeOptions {
     /// `ModelProviderConfig::reasoning_effort_passthrough`.
     pub reasoning_effort_passthrough: bool,
     /// HTTP request timeout in seconds for LLM model_provider API calls.
-    /// `None` uses the model_provider's built-in default (120s for compatible model_providers).
+    /// `None` uses the model_provider's built-in default (120s for compatible
+    /// model_providers, 600s for a non-streamed call to Anthropic's own API).
     pub provider_timeout_secs: Option<u64>,
     /// Extra HTTP headers to include in model_provider API requests.
     pub extra_headers: std::collections::HashMap<String, String>,
@@ -888,7 +889,7 @@ pub fn model_provider_runtime_options_from_model_provider_entry(
         reasoning_enabled: config.runtime.reasoning_enabled,
         reasoning_effort: config.runtime.reasoning_effort.clone(),
         reasoning_effort_passthrough: entry.is_some_and(|e| e.reasoning_effort_passthrough),
-        provider_timeout_secs: Some(entry.and_then(|e| e.timeout_secs).unwrap_or(120)),
+        provider_timeout_secs: entry.and_then(|e| e.timeout_secs),
         extra_headers: entry.map(|e| e.extra_headers.clone()).unwrap_or_default(),
         api_path: None,
         provider_max_tokens: entry.and_then(|e| e.max_tokens),
@@ -3542,6 +3543,32 @@ model = "{MODEL}"
             Some(true),
             "native_tools must propagate from the active model_provider entry to runtime options"
         );
+    }
+
+    /// An unset `timeout_secs` stays `None`, so each family's builder applies
+    /// its own default instead of a 120-second value filled in here.
+    #[test]
+    fn provider_runtime_options_from_config_leaves_unset_timeout_to_the_family() {
+        use zeroclaw_config::schema::{AnthropicModelProviderConfig, ModelProviderConfig};
+        let mut config = zeroclaw_config::schema::Config::default();
+        for (alias, timeout_secs) in [("unset", None), ("set", Some(45))] {
+            config.providers.models.anthropic.insert(
+                alias.to_string(),
+                AnthropicModelProviderConfig {
+                    base: ModelProviderConfig {
+                        timeout_secs,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+
+        for (alias, expected) in [("unset", None), ("set", Some(45))] {
+            let entry = config.providers.models.find("anthropic", alias);
+            let options = model_provider_runtime_options_from_model_provider_entry(&config, entry);
+            assert_eq!(options.provider_timeout_secs, expected, "alias {alias}");
+        }
     }
 
     #[test]
