@@ -790,12 +790,15 @@ fn extract_host(url: &str) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::Error::msg("URL must include a host"))?;
 
     let trimmed = host.trim();
-    let host_no_brackets = match (trimmed.starts_with('['), trimmed.ends_with(']')) {
-        (true, true) => &trimmed[1..trimmed.len() - 1],
-        (false, false) => trimmed,
-        _ => {
-            anyhow::bail!("URL host has unmatched IPv6 brackets");
-        }
+    let host_no_brackets = if let Some(inner) = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        inner
+    } else if trimmed.starts_with('[') || trimmed.ends_with(']') {
+        anyhow::bail!("URL host has unmatched IPv6 brackets");
+    } else {
+        trimmed
     };
     let host = host_no_brackets.trim_end_matches('.').to_lowercase();
 

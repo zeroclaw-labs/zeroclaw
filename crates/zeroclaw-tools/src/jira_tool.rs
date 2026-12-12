@@ -1560,9 +1560,12 @@ fn parse_inline(text: &str, mentions: &HashMap<String, (String, String)>) -> Vec
             let email = clean_email(&raw);
             // Compute the end position of `email` within `raw` via pointer
             // arithmetic so the suffix is correct even when leading chars were
-            // stripped by clean_email.
+            // stripped by clean_email. `email` is a sub-slice of `raw`, so
+            // `email_end` is a char boundary and the split always succeeds.
             let email_end = (email.as_ptr() as usize - raw.as_ptr() as usize) + email.len();
-            let suffix = &raw[email_end..];
+            let suffix = raw
+                .split_at_checked(email_end)
+                .map_or("", |(_, suffix)| suffix);
             if email.contains('@') {
                 if let Some((account_id, display_name)) = mentions.get(email) {
                     if !current.is_empty() {

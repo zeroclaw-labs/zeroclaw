@@ -148,8 +148,9 @@ fn is_invisible_format(c: char) -> bool {
 fn cap_chars(text: String, max_chars: usize) -> String {
     match text.char_indices().nth(max_chars) {
         None => text,
-        Some((cut, _)) => {
-            let mut capped = text[..cut].trim_end().to_string();
+        Some(_) => {
+            let head: String = text.chars().take(max_chars).collect();
+            let mut capped = head.trim_end().to_string();
             capped.push('…');
             capped
         }

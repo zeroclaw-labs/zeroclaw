@@ -486,7 +486,8 @@ fn date_prefix(filename: &str) -> Option<NaiveDate> {
         }
         i
     };
-    NaiveDate::parse_from_str(&filename[..boundary], "%Y-%m-%d").ok()
+    let (date, _) = filename.split_at_checked(boundary)?;
+    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
 }
 
 fn is_older_than(path: &Path, cutoff: SystemTime) -> bool {

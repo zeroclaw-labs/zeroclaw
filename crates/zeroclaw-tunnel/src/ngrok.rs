@@ -1,4 +1,4 @@
-use super::{SharedProcess, Tunnel, TunnelProcess, kill_shared, new_shared_process};
+use super::{SharedProcess, Tunnel, TunnelProcess, kill_shared, new_shared_process, token_after};
 use anyhow::{Result, bail};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
@@ -85,13 +85,8 @@ impl Tunnel for NgrokTunnel {
                         "ngrok: "
                     );
                     // ngrok logfmt: url=https://xxxx.ngrok-free.app
-                    if let Some(idx) = l.find("url=https://") {
-                        let url_start = idx + 4; // skip "url="
-                        let url_part = &l[url_start..];
-                        let end = url_part
-                            .find(|c: char| c.is_whitespace())
-                            .unwrap_or(url_part.len());
-                        public_url = url_part[..end].to_string();
+                    if let Some(rest) = token_after(&l, "url=https://") {
+                        public_url = format!("https://{rest}");
                         break;
                     }
                 }

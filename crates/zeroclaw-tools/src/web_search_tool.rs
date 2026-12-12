@@ -24,10 +24,13 @@ const ANYSEARCH_RESPONSE_LIMIT_BYTES: usize = 1024 * 1024;
 const ANYSEARCH_CONFIG_PARSE_ERROR: &str = "anysearch_config_parse_failed";
 
 fn anysearch_config_parse_line(contents: &str, error: &toml::de::Error) -> Option<usize> {
+    // The span is a byte offset from the parser; counting newline bytes needs
+    // no char boundary.
     let offset = error.span()?.start.min(contents.len());
     Some(
-        contents[..offset]
+        contents
             .bytes()
+            .take(offset)
             .filter(|byte| *byte == b'\n')
             .count()
             + 1,
@@ -2569,8 +2572,7 @@ impl ScrapeThrottle {
 static DUCKDUCKGO_THROTTLE: LazyLock<ScrapeThrottle> = LazyLock::new(ScrapeThrottle::default);
 
 fn decode_ddg_redirect_url(raw_url: &str) -> String {
-    if let Some(index) = raw_url.find("uddg=") {
-        let encoded = &raw_url[index + 5..];
+    if let Some((_, encoded)) = raw_url.split_once("uddg=") {
         let encoded = encoded.split('&').next().unwrap_or(encoded);
         if let Ok(decoded) = urlencoding::decode(encoded) {
             return decoded.into_owned();
@@ -2783,7 +2785,8 @@ fn collapse_whitespace(text: &str) -> String {
 /// has its whitespace collapsed, so no line break survives.
 fn single_line(line: &str) -> String {
     let text = line.trim_start_matches(' ');
-    let indent = &line[..line.len() - text.len()];
+    // The trimmed indent is all spaces, so rebuild it instead of slicing.
+    let indent = " ".repeat(line.len() - text.len());
     format!("{indent}{}", collapse_whitespace(text))
 }
 

@@ -3201,7 +3201,10 @@ impl AcpSessionStore {
         while end > 0 && !output.is_char_boundary(end) {
             end -= 1;
         }
-        format!("{}…[truncated]", &output[..end])
+        // The loop leaves `end` on a char boundary, so the split always
+        // succeeds; were it to fail, nothing is kept rather than too much.
+        let head = output.split_at_checked(end).map_or("", |(head, _)| head);
+        format!("{head}…[truncated]")
     }
 
     /// Produce provider-safe ACP history while preserving client-visible text.
@@ -3995,11 +3998,16 @@ fn decode_cursor(encoded: &str) -> Result<AcpSessionCursor> {
     if !hex.is_ascii() || hex.len() % 2 != 0 || hex.len() > 2048 {
         return Err(anyhow::Error::msg("invalid ACP session cursor"));
     }
+    // `hex` is checked ASCII above, so `get` never misses; a miss would be
+    // rejected like any other malformed cursor.
     let bytes = (0..hex.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| anyhow::Error::msg("invalid ACP session cursor"))?;
+        .map(|i| {
+            hex.get(i..i + 2)
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| anyhow::Error::msg("invalid ACP session cursor"))?;
     serde_json::from_slice(&bytes).map_err(|_| anyhow::Error::msg("invalid ACP session cursor"))
 }
 

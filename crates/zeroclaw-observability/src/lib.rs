@@ -23,6 +23,8 @@
 //! and `zeroclaw-gateway`, without pulling in the agent loop or tool
 //! dispatch.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 pub mod cost;
 pub mod observability;
 pub mod process_stats;

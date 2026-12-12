@@ -567,8 +567,11 @@ impl Visit for ScopeSpanCollector {
 
 fn strip_outer_quotes(s: &str) -> String {
     let trimmed = s.trim();
-    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
-        return trimmed[1..trimmed.len() - 1].to_string();
+    if let Some(inner) = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        return inner.to_string();
     }
     trimmed.to_string()
 }

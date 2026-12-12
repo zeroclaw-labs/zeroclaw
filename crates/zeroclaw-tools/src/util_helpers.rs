@@ -1,7 +1,11 @@
 /// Truncate a string to `max_chars` Unicode characters, appending "..." if truncated.
 pub fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => format!("{}...", s[..idx].trim_end()),
+    match s
+        .char_indices()
+        .nth(max_chars)
+        .and_then(|(idx, _)| s.split_at_checked(idx))
+    {
+        Some((head, _)) => format!("{}...", head.trim_end()),
         None => s.to_string(),
     }
 }

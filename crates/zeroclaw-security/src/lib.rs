@@ -11,5 +11,7 @@
 //! - [`approval`] — Interactive and non-interactive tool-approval policy and
 //!   prompt management.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 pub mod approval;
 pub mod security;

@@ -507,10 +507,11 @@ pub fn current_log_path() -> Option<PathBuf> {
 /// Split `foo.jsonl` into `("foo", ".jsonl")`. A name with no dot, or one
 /// whose only dot is leading, keeps an empty extension.
 pub(crate) fn split_base_ext(file_name: &str) -> (&str, &str) {
-    match file_name.rfind('.') {
-        Some(i) if i > 0 => (&file_name[..i], &file_name[i..]),
-        _ => (file_name, ""),
-    }
+    file_name
+        .rfind('.')
+        .filter(|&i| i > 0)
+        .and_then(|i| file_name.split_at_checked(i))
+        .unwrap_or((file_name, ""))
 }
 
 /// True when `s` is exactly a `YYYYMMDD-HHMMSS` stamp: 8 digits, `-`, 6 digits.

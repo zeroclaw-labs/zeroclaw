@@ -131,7 +131,8 @@ impl FileUploadTool {
         while end > 0 && !body.is_char_boundary(end) {
             end -= 1;
         }
-        format!("{}... [truncated]", &body[..end])
+        let head = body.split_at_checked(end).map_or("", |(head, _)| head);
+        format!("{head}... [truncated]")
     }
 }
 

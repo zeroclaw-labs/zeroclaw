@@ -22,9 +22,12 @@ pub fn is_serial_path_allowed(path: &str) -> bool {
 }
 
 pub fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => {
-            let truncated = &s[..idx];
+    match s
+        .char_indices()
+        .nth(max_chars)
+        .and_then(|(idx, _)| s.split_at_checked(idx))
+    {
+        Some((truncated, _)) => {
             // Trim trailing whitespace for cleaner output
             format!("{}...", truncated.trim_end())
         }
@@ -55,10 +58,10 @@ pub fn truncate_field(s: &str, max_chars: usize) -> Option<String> {
 
 /// Return the leading `n` chars of `s` as a `&str` slice (char-boundary safe).
 fn take_first_chars(s: &str, n: usize) -> &str {
-    match s.char_indices().nth(n) {
-        Some((idx, _)) => &s[..idx],
-        None => s,
-    }
+    s.char_indices()
+        .nth(n)
+        .and_then(|(idx, _)| s.split_at_checked(idx))
+        .map_or(s, |(head, _)| head)
 }
 
 pub fn truncate_json_leaves(v: &serde_json::Value, max_chars: usize) -> Option<serde_json::Value> {

@@ -1,5 +1,7 @@
 //! Memory subsystem: backends, embeddings, consolidation, retrieval.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 /// Opening delimiter for recalled memory injected into provider context.
 pub const MEMORY_CONTEXT_OPEN: &str = "[Memory context]";
 /// Closing delimiter for recalled memory injected into provider context.

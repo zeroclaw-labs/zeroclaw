@@ -2997,8 +2997,8 @@ fn validate_skill_md_frontmatter(
             skill_md.display()
         ))
     })?;
-    let frontmatter = if let Some(idx) = rest.find("\n---\n") {
-        &rest[..idx]
+    let frontmatter = if let Some((frontmatter, _)) = rest.split_once("\n---\n") {
+        frontmatter
     } else if let Some(stripped) = rest.strip_suffix("\n---") {
         stripped
     } else {

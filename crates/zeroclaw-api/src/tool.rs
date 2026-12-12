@@ -542,27 +542,32 @@ pub fn invocation_trigger_matches(haystack_lower: &str, trigger_lower: &str) -> 
         return false;
     }
     // `find` returns a byte offset of a valid substring, so `start` and
-    // `start + trigger.len()` are always char boundaries — the surrounding
-    // slices below are safe to index.
+    // `start + trigger.len()` are always char boundaries and every split below
+    // succeeds; a failed split would end the search as "no match".
     let mut search_start = 0;
-    while let Some(rel) = haystack_lower[search_start..].find(trigger_lower) {
+    while let Some(rel) = haystack_lower
+        .split_at_checked(search_start)
+        .and_then(|(_, rest)| rest.find(trigger_lower))
+    {
         let start = search_start + rel;
-        let end = start + trigger_lower.len();
-        let left_ok = haystack_lower[..start]
+        let Some((before, from_start)) = haystack_lower.split_at_checked(start) else {
+            break;
+        };
+        let Some(after) = from_start.strip_prefix(trigger_lower) else {
+            break;
+        };
+        let left_ok = before
             .chars()
             .next_back()
             .is_none_or(|c| !c.is_alphanumeric());
-        let right_ok = haystack_lower[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = after.chars().next().is_none_or(|c| !c.is_alphanumeric());
         if left_ok && right_ok {
             return true;
         }
         // Advance one whole character past this occurrence's start so the next
-        // slice index stays on a boundary (byte + 1 could split a multibyte
-        // character and panic).
-        match haystack_lower[start..].chars().next() {
+        // search starts on a boundary (byte + 1 could split a multibyte
+        // character).
+        match from_start.chars().next() {
             Some(c) => search_start = start + c.len_utf8(),
             None => break,
         }
