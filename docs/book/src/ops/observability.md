@@ -249,6 +249,30 @@ disabling and re-enabling persistence via `init_from_config` drops the
 old worker (channel close triggers its final sync and thread exit) and
 spawns a fresh one.
 
+The worker is a detached thread, so events still in its queue when the
+process ends would never be written. A process that exits normally
+therefore first gives the worker up to 5 seconds to write what is
+queued. If that time runs out, or a write has failed, it prints a
+warning on stderr with the cause and exits anyway. The wait covers the
+events that had reached the queue before it began. A command that
+reports its errors as JSON on stderr leaves the warning out, to keep
+that output one JSON document. A process that is killed loses what was
+queued.
+
+A daemon's exit also syncs the active file, within the same 5 seconds,
+so that its last events survive the machine going down. Other commands
+do not sync: what they wrote outlives the process, and a sync on every
+exit would cost each command a disk flush. A segment that rotation
+moved aside since its last sync is not covered by that sync. A daemon
+or standalone gateway that restarts itself after an upgrade first
+writes its backlog, as far as 5 more seconds allow, and then starts its
+successor.
+
+The 5 seconds come out of the time a supervisor allows a stopping
+daemon: 10 seconds under the launchd service wrapper, 600 under the
+generated systemd and OpenRC units, 15 under the Nix module. A daemon
+whose own teardown uses up that time is killed before the wait ends.
+
 Line shape mirrors `zeroclaw_log::event::LogEvent`. Top-level keys:
 
 | Key | Type | Notes |

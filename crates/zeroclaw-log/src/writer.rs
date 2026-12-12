@@ -102,6 +102,13 @@ enum WriterJob {
     /// Block until the worker has drained all previously-queued jobs and
     /// completed a `sync_all`. Acks via a rendezvous channel.
     Flush(SyncSender<Result<()>>),
+    /// Acks once every earlier job has been handled. With `sync`, the active
+    /// file is synced first if a write has landed since its last sync; unlike
+    /// `Flush`, a file with nothing unsynced is not touched.
+    Drain {
+        ack: SyncSender<Result<()>>,
+        sync: bool,
+    },
     /// Drain all earlier jobs, sync the active file, and exit. Re-init uses
     /// the acknowledgement to establish a quiescent migration boundary.
     Shutdown(SyncSender<()>),
@@ -146,6 +153,17 @@ struct WorkerState {
     /// removes older archives. Under any other policy nothing reads it and it
     /// holds a placeholder (see `initial_archive_seq`).
     next_archive_seq: AtomicU64,
+    unsettled: Arc<Unsettled>,
+    /// How many times `sync_active_file` has run for this worker.
+    #[cfg(test)]
+    sync_attempts: AtomicU64,
+    /// Test seam: while set, `sync_active_file` fails.
+    #[cfg(test)]
+    fail_syncs: AtomicBool,
+    /// Test seam: while set, the worker does not sync on its own, so that a
+    /// test can count the syncs it asked for.
+    #[cfg(test)]
+    no_periodic_sync: AtomicBool,
 }
 
 /// Producer-facing state. The `tx` sender is NOT shared with the worker
@@ -159,6 +177,50 @@ struct WriterState {
 
 static WRITER: OnceLock<parking_lot::RwLock<Option<Arc<WriterState>>>> = OnceLock::new();
 static REINIT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// What the log writers owe a caller that asks: writes that failed and that
+/// no delivered answer has reported, and a file a writer left unsynced when
+/// it exited. The installed writers share one of these for the process
+/// (`process_unsettled`), so that a reload replacing the worker loses
+/// neither.
+#[derive(Default)]
+struct Unsettled {
+    /// Writes that failed since the last answer that was delivered.
+    failed_writes: AtomicU64,
+    /// What the most recent of them failed with.
+    last_failure: parking_lot::Mutex<Option<String>>,
+    /// The active files of writers that exited with writes on them that
+    /// their last sync did not cover. The next writer of one of these files
+    /// takes that sync over.
+    unsynced_at_exit: parking_lot::Mutex<Vec<PathBuf>>,
+}
+
+impl Unsettled {
+    fn write_failed(&self, cause: String) {
+        *self.last_failure.lock() = Some(cause);
+        self.failed_writes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// For a test that installs a writer: what an earlier test left in the
+    /// process's ledger is not this one's to report.
+    #[cfg(test)]
+    fn clear(&self) {
+        self.failed_writes.store(0, Ordering::Release);
+        *self.last_failure.lock() = None;
+        self.unsynced_at_exit.lock().clear();
+    }
+
+    /// What a caller is told while `failed` writes are outstanding.
+    fn failed_writes_error(&self, failed: u64) -> anyhow::Error {
+        let last = self.last_failure.lock().clone().unwrap_or_default();
+        anyhow::anyhow!("{failed} write(s) to the log failed; the last error was: {last}")
+    }
+}
+
+fn process_unsettled() -> Arc<Unsettled> {
+    static UNSETTLED: OnceLock<Arc<Unsettled>> = OnceLock::new();
+    Arc::clone(UNSETTLED.get_or_init(Arc::default))
+}
 static HANDOFF_BUFFER: OnceLock<parking_lot::Mutex<Option<Vec<Value>>>> = OnceLock::new();
 
 fn slot() -> &'static parking_lot::RwLock<Option<Arc<WriterState>>> {
@@ -233,6 +295,13 @@ fn init_from_config_with_migration_and_shutdown_warning<F>(
             line_count: AtomicU64::new(initial_line_count),
             rolling_rows: AtomicU64::new(ROLLING_ROWS_UNKNOWN),
             next_archive_seq: AtomicU64::new(initial_archive_seq(&policy)),
+            unsettled: process_unsettled(),
+            #[cfg(test)]
+            sync_attempts: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_syncs: AtomicBool::new(false),
+            #[cfg(test)]
+            no_periodic_sync: AtomicBool::new(false),
         });
         spawn_worker(rx, worker_state);
     } else {
@@ -338,12 +407,29 @@ fn spawn_worker(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
 }
 
 fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
+    // Writes that landed since the last sync that succeeded. A failed sync
+    // leaves the count alone: those writes are still not known to be durable.
     let mut writes_since_sync: u64 = 0;
     let mut last_sync = Instant::now();
+    let mut last_sync_failed = false;
     let mut shutdown_ack = None;
     // A previous writer, or a write that failed partway, may have left a
     // record without its line terminator.
     let mut check_tail = true;
+
+    // A writer that exited with writes on this file that its last sync did
+    // not cover leaves that sync to this one. Other files stay noted, each
+    // for a writer of that file: syncing one from here would make this
+    // file's events wait on the other one's disk.
+    {
+        let mut left = state.unsettled.unsynced_at_exit.lock();
+        if let Some(own) = left.iter().position(|path| *path == state.policy.path) {
+            left.swap_remove(own);
+            // Unsynced, as after a failed sync.
+            writes_since_sync = 1;
+            last_sync_failed = true;
+        }
+    }
 
     loop {
         let job = match rx.recv_timeout(IDLE_TICK) {
@@ -367,6 +453,11 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
                             path = %state.policy.path.display(),
                             "log: worker write failed"
                         );
+                        state.unsettled.write_failed(format!("{err:#}"));
+                        // The row may be in the file all the same: the
+                        // failure can come from the trim or rotation that
+                        // follows the append. It counts as unsynced.
+                        writes_since_sync += 1;
                     } else {
                         check_tail = false;
                         writes_since_sync += 1;
@@ -381,9 +472,51 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
                             "log: worker flush sync_all failed"
                         );
                     }
-                    writes_since_sync = 0;
+                    last_sync_failed = result.is_err();
+                    if result.is_ok() {
+                        writes_since_sync = 0;
+                    }
                     last_sync = Instant::now();
                     let _ = ack.send(result);
+                }
+                WriterJob::Drain { ack, sync } => {
+                    // Every job queued before this one has been handled.
+                    // With nothing unsynced there is nothing a sync would
+                    // add, and no reason to create a file never written to.
+                    let synced = if sync && writes_since_sync > 0 {
+                        let synced = sync_active_file(&state);
+                        if let Err(err) = &synced {
+                            tracing::warn!(
+                                target: "zeroclaw_log_internal",
+                                error = ?err,
+                                "log: worker drain sync_all failed"
+                            );
+                        }
+                        last_sync_failed = synced.is_err();
+                        if synced.is_ok() {
+                            writes_since_sync = 0;
+                        }
+                        last_sync = Instant::now();
+                        synced
+                    } else {
+                        Ok(())
+                    };
+                    // The answer is about the writes, not only the sync: one
+                    // that failed is not made good by a sync.
+                    let failed = state.unsettled.failed_writes.load(Ordering::Acquire);
+                    let result = if failed > 0 {
+                        Err(state.unsettled.failed_writes_error(failed))
+                    } else {
+                        synced
+                    };
+                    // A requester that stopped waiting did not hear this, so
+                    // the count stays for the next one that asks.
+                    if ack.send(result).is_ok() {
+                        state
+                            .unsettled
+                            .failed_writes
+                            .fetch_sub(failed, Ordering::AcqRel);
+                    }
                 }
                 WriterJob::Shutdown(ack) => {
                     shutdown_ack = Some(ack);
@@ -397,24 +530,44 @@ fn worker_main(rx: Receiver<WriterJob>, state: Arc<WorkerState>) {
             }
         }
 
-        if writes_since_sync > 0
-            && (writes_since_sync >= SYNC_EVERY_N_WRITES || last_sync.elapsed() >= SYNC_INTERVAL)
-        {
-            if let Err(err) = sync_active_file(&state) {
-                tracing::warn!(
-                    target: "zeroclaw_log_internal",
-                    error = ?err,
-                    "log: worker periodic sync_all failed"
-                );
+        // After a failed sync the count stays above the threshold, so the
+        // next attempt waits for the interval instead of running on every job.
+        let sync_due = if last_sync_failed {
+            last_sync.elapsed() >= SYNC_INTERVAL
+        } else {
+            writes_since_sync >= SYNC_EVERY_N_WRITES || last_sync.elapsed() >= SYNC_INTERVAL
+        };
+        #[cfg(test)]
+        let sync_due = sync_due && !state.no_periodic_sync.load(Ordering::Acquire);
+        if writes_since_sync > 0 && sync_due {
+            match sync_active_file(&state) {
+                Ok(()) => {
+                    writes_since_sync = 0;
+                    last_sync_failed = false;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "zeroclaw_log_internal",
+                        error = ?err,
+                        "log: worker periodic sync_all failed"
+                    );
+                    last_sync_failed = true;
+                }
             }
-            writes_since_sync = 0;
             last_sync = Instant::now();
         }
     }
 
     // Channel closed or an ordered shutdown was requested. Final sync so any
     // writes pulled from the queue land on disk before exit is acknowledged.
-    let _ = sync_active_file(&state);
+    // If it fails with writes still unsynced, the writer that replaces this
+    // one takes the sync over.
+    if sync_active_file(&state).is_err() && writes_since_sync > 0 {
+        let mut left = state.unsettled.unsynced_at_exit.lock();
+        if !left.contains(&state.policy.path) {
+            left.push(state.policy.path.clone());
+        }
+    }
     state.worker_dead.store(true, Ordering::Release);
     if let Some(ack) = shutdown_ack {
         let _ = ack.send(());
@@ -494,6 +647,13 @@ fn write_one(state: &Arc<WorkerState>, value: &Value, check_tail: bool) -> Resul
 /// Open or create the active file, then call `sync_all`. Used by explicit
 /// flush, periodic sync after successful writes, and best-effort shutdown sync.
 fn sync_active_file(state: &Arc<WorkerState>) -> Result<()> {
+    #[cfg(test)]
+    {
+        state.sync_attempts.fetch_add(1, Ordering::AcqRel);
+        if state.fail_syncs.load(Ordering::Acquire) {
+            anyhow::bail!("injected sync failure");
+        }
+    }
     let file = open_active_file(state)?;
     file.sync_all()
         .with_context(|| format!("syncing log file {}", state.policy.path.display()))?;
@@ -594,6 +754,120 @@ pub fn flush() -> Result<()> {
 /// Compatibility entry point for callers using the original test helper.
 pub fn flush_for_test() -> Result<()> {
     flush()
+}
+
+/// Give the writer at most `limit` to handle everything queued for it.
+///
+/// For a process that is about to exit. The worker is a detached thread, so
+/// events still in its queue when the process ends are never written. This
+/// does not sync: what has been written survives the process ending, and a
+/// sync on every exit would cost each short-lived command a disk flush. Use
+/// [`flush_within`] where the rows should also survive the machine going
+/// down.
+///
+/// `Ok` means the worker has handled every job queued before the call, and
+/// no write has failed since the last answer a caller received. It is an
+/// error if one has: a write that could not put its row in the file, or
+/// whose trim or rotation failed afterwards. The error carries the count and
+/// the most recent cause. It says nothing about an event that never reached
+/// the queue. A reload in progress is waited for first, within the limit,
+/// so that events it is carrying over are covered too. Events recorded by
+/// other threads after the call are not: stop what records them first.
+/// When the limit passes it returns an error and the caller decides what to
+/// do; it cannot hang on a disk that has stalled.
+///
+/// Disabled persistence is a no-op: it answers `Ok`, and what a writer left
+/// unreported before persistence was turned off stays as it is.
+pub fn drain_within(limit: Duration) -> Result<()> {
+    barrier_within(limit, false)
+}
+
+/// [`drain_within`], and then a sync of the active file if a write has landed
+/// since its last sync that succeeded. Unlike [`flush`] it is bounded, and
+/// it does not sync when nothing is unsynced.
+///
+/// The sync is of the active file, which it opens, and so creates if
+/// rotation has just moved the last rows aside. A segment that a rotation
+/// moved aside since its last sync is not synced by this, as it is not by
+/// the periodic sync. A failed sync is an error, and the next call tries
+/// again; so does the writer a reload puts in this one's place, when it
+/// writes to the same file. When it writes to another, the old file stays
+/// unsynced.
+pub fn flush_within(limit: Duration) -> Result<()> {
+    barrier_within(limit, true)
+}
+
+/// The error [`drain_within`] and [`flush_within`] return when they cannot
+/// say whether the events queued before the call were written: the limit
+/// passed before the writer answered, or the writer is gone and gave no
+/// answer. Every error these calls produce themselves is this one; any other
+/// is the writer's answer. A write the writer had failed and not yet
+/// reported stays unreported, for a later call to hear. A caller that needs
+/// to tell the two apart can `downcast_ref` to it.
+#[derive(Debug)]
+pub struct Unconfirmed(pub String);
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unconfirmed {}
+
+fn unconfirmed(what: String) -> anyhow::Error {
+    anyhow::Error::new(Unconfirmed(what))
+}
+
+fn barrier_within(limit: Duration, sync: bool) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    // A reload takes the old writer out before the new one is in, and holds
+    // the events recorded meanwhile. Asking now would find no writer, or put
+    // the request ahead of those events.
+    let Some(_no_reload) = REINIT_LOCK.try_lock_until(deadline) else {
+        return Err(unconfirmed(format!(
+            "a reload of the log writer had not finished after {limit:?}"
+        )));
+    };
+    let Some(state) = current_state() else {
+        return Ok(());
+    };
+    if !state.policy.storage.is_enabled() {
+        return Ok(());
+    }
+    if state.worker_dead.load(Ordering::Acquire) {
+        return Err(unconfirmed("log writer worker is not running".to_string()));
+    }
+    let (ack_tx, ack_rx) = sync_channel(0);
+    let mut request = WriterJob::Drain { ack: ack_tx, sync };
+    loop {
+        match state.tx.try_send(request) {
+            Ok(()) => break,
+            Err(TrySendError::Full(returned)) if Instant::now() < deadline => {
+                request = returned;
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(TrySendError::Full(_)) => {
+                return Err(unconfirmed(format!(
+                    "log writer queue was still full after {limit:?}"
+                )));
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                return Err(unconfirmed(
+                    "log writer worker disconnected before the drain request".to_string(),
+                ));
+            }
+        }
+    }
+    match ack_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(unconfirmed(format!(
+            "log writer had not written its queue after {limit:?}"
+        ))),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(unconfirmed(
+            "log writer worker disconnected before reporting the drain result".to_string(),
+        )),
+    }
 }
 
 /// Resolved LLM-request-payload capture policy + the truncate cap, for the
@@ -1291,6 +1565,11 @@ mod tests {
             log_persistence_max_entries: max_entries,
             ..LogConfig::default()
         };
+        // The writer this replaces exits first, so that nothing it leaves
+        // is added after the ledger is cleared, and the new one starts
+        // after, so that nothing of its own is cleared.
+        shutdown_current_writer(SHUTDOWN_WARN_AFTER);
+        process_unsettled().clear();
         init_from_config(&cfg, dir);
     }
 
@@ -1442,6 +1721,461 @@ mod tests {
         );
     }
 
+    /// Holds the installed writer's worker inside a job until the returned
+    /// sender is used, so that whatever is recorded meanwhile stays queued.
+    fn hold_the_worker() -> SyncSender<()> {
+        let (entered_tx, entered_rx) = sync_channel(0);
+        let (release_tx, release_rx) = sync_channel(0);
+        current_state()
+            .unwrap()
+            .tx
+            .send(WriterJob::Pause {
+                entered: entered_tx,
+                release: release_rx,
+            })
+            .unwrap();
+        entered_rx.recv().unwrap();
+        release_tx
+    }
+
+    #[test]
+    fn flush_within_without_writer_is_noop() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        shutdown_current_writer(SHUTDOWN_WARN_AFTER);
+
+        flush_within(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn flush_within_writes_what_is_still_queued() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        install_writer(tmp.path(), 100);
+        let path = current_state().unwrap().policy.path.clone();
+
+        let release = hold_the_worker();
+        for i in 0..5 {
+            let mut ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+            ev.message = Some(format!("queued-{i}"));
+            record_event(ev);
+        }
+        // What a process that exited now would lose.
+        assert!(
+            !path.exists() || !logged_messages(&path).iter().any(|m| m == "queued-0"),
+            "the events should still be queued, not written"
+        );
+
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            release.send(()).unwrap();
+        });
+        flush_within(Duration::from_secs(60)).unwrap();
+        releaser.join().unwrap();
+
+        let written = logged_messages(&path);
+        for i in 0..5 {
+            let message = format!("queued-{i}");
+            assert!(written.contains(&message), "{message} was not written");
+        }
+        shutdown_current_writer(SHUTDOWN_WARN_AFTER);
+    }
+
+    #[test]
+    fn flush_within_gives_up_when_the_worker_does_not_finish() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        install_writer(tmp.path(), 100);
+        let release = hold_the_worker();
+
+        let limit = Duration::from_millis(150);
+        let started = Instant::now();
+        let err = flush_within(limit).unwrap_err();
+        assert!(err.downcast_ref::<Unconfirmed>().is_some(), "{err:#}");
+        assert!(started.elapsed() >= limit, "gave up before the limit");
+        assert_eq!(
+            err.to_string(),
+            format!("log writer had not written its queue after {limit:?}")
+        );
+
+        // The abandoned request does not get in the way of a later one.
+        release.send(()).unwrap();
+        flush_within(Duration::from_secs(60)).unwrap();
+        shutdown_current_writer(SHUTDOWN_WARN_AFTER);
+    }
+
+    #[test]
+    fn flush_within_gives_up_on_a_queue_that_stays_full() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = detached_enabled_policy(tmp.path());
+        let (tx, rx) = sync_channel(1);
+        // One job fills the queue, and nothing takes it.
+        tx.send(WriterJob::Write(Value::Null)).unwrap();
+        install_test_state(policy, tx, Arc::new(AtomicBool::new(false)));
+
+        let limit = Duration::from_millis(150);
+        let started = Instant::now();
+        let err = flush_within(limit).unwrap_err();
+        assert!(err.downcast_ref::<Unconfirmed>().is_some(), "{err:#}");
+        assert!(started.elapsed() >= limit, "gave up before the limit");
+        assert_eq!(
+            err.to_string(),
+            format!("log writer queue was still full after {limit:?}")
+        );
+        slot().write().take();
+        drop(rx);
+    }
+
+    #[test]
+    fn drain_syncs_only_when_asked_and_only_when_something_was_written() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 100);
+        let path = state.policy.path.clone();
+        // Every sync counted below is one a drain made.
+        state.no_periodic_sync.store(true, Ordering::Release);
+        // Start from no file at all: a sync would create one.
+        let _ = fs::remove_file(&path);
+        let (tx, worker, drain) = draining_worker(&state);
+        let drain_without_sync = || -> Result<()> {
+            let (ack_tx, ack_rx) = sync_channel(0);
+            tx.send(WriterJob::Drain {
+                ack: ack_tx,
+                sync: false,
+            })
+            .unwrap();
+            ack_rx.recv().unwrap()
+        };
+        let syncs = || state.sync_attempts.load(Ordering::Acquire);
+
+        drain().unwrap();
+        assert!(
+            !path.exists(),
+            "a drain with nothing written touched the log"
+        );
+        assert_eq!(syncs(), 0);
+
+        // Asked only to get the row written: it is in the file, unsynced.
+        tx.send(write_job("written")).unwrap();
+        drain_without_sync().unwrap();
+        assert_eq!(logged_messages(&path), vec!["written".to_string()]);
+        assert_eq!(syncs(), 0);
+
+        // Asked to sync as well: once, and not again with nothing new.
+        drain().unwrap();
+        assert_eq!(syncs(), 1);
+        drain().unwrap();
+        assert_eq!(syncs(), 1);
+
+        drop(drain);
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    /// Runs the worker loop on a channel of the test's own. The closure asks
+    /// it to drain and returns its answer.
+    fn draining_worker(
+        state: &Arc<WorkerState>,
+    ) -> (
+        SyncSender<WriterJob>,
+        thread::JoinHandle<()>,
+        impl Fn() -> Result<()>,
+    ) {
+        let (tx, rx) = sync_channel::<WriterJob>(4);
+        let worker = {
+            let state = Arc::clone(state);
+            thread::spawn(move || worker_main(rx, state))
+        };
+        let drain = {
+            let tx = tx.clone();
+            move || -> Result<()> {
+                let (ack_tx, ack_rx) = sync_channel(0);
+                tx.send(WriterJob::Drain {
+                    ack: ack_tx,
+                    sync: true,
+                })
+                .unwrap();
+                ack_rx.recv().unwrap()
+            }
+        };
+        (tx, worker, drain)
+    }
+
+    fn write_job(msg: &str) -> WriterJob {
+        let mut ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
+        ev.message = Some(msg.to_string());
+        WriterJob::Write(serde_json::to_value(&ev).unwrap())
+    }
+
+    #[test]
+    fn drain_reports_a_write_that_failed_to_the_caller_that_hears_it() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 100);
+        let path = state.policy.path.clone();
+        let (tx, worker, drain) = draining_worker(&state);
+
+        // A directory where the log should be: the write cannot open it.
+        let _ = fs::remove_file(&path);
+        fs::create_dir(&path).unwrap();
+        tx.send(write_job("unwritable")).unwrap();
+
+        // A requester that gave up before the answer came does not use the
+        // report up: the next one still hears it.
+        let (abandoned_tx, abandoned_rx) = sync_channel(0);
+        drop(abandoned_rx);
+        tx.send(WriterJob::Drain {
+            ack: abandoned_tx,
+            sync: false,
+        })
+        .unwrap();
+        let err = drain().unwrap_err().to_string();
+        // The count, and the cause with the file it was about.
+        assert!(
+            err.starts_with("1 write(s) to the log failed; the last error was: opening log file"),
+            "{err}"
+        );
+        assert!(err.contains(&path.display().to_string()), "{err}");
+
+        // Reported once: with nothing new since, the next answer is clean.
+        fs::remove_dir(&path).unwrap();
+        drain().unwrap();
+
+        drop(drain);
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_write_that_failed_under_one_writer_is_reported_by_the_next() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let first = trim_state(tmp.path(), 100);
+        let path = first.policy.path.clone();
+
+        // The first writer fails a write and is replaced before anyone asks.
+        let _ = fs::remove_file(&path);
+        fs::create_dir(&path).unwrap();
+        {
+            let (tx, worker, drain) = draining_worker(&first);
+            tx.send(write_job("unwritable")).unwrap();
+            drop(drain);
+            drop(tx);
+            worker.join().unwrap();
+        }
+        fs::remove_dir(&path).unwrap();
+
+        // Its replacement shares the ledger, as two installed writers do.
+        let mut second = trim_state(tmp.path(), 100);
+        Arc::get_mut(&mut second).unwrap().unsettled = Arc::clone(&first.unsettled);
+        let (tx, worker, drain) = draining_worker(&second);
+        let err = drain().unwrap_err().to_string();
+        assert!(err.starts_with("1 write(s) to the log failed"), "{err}");
+        drain().unwrap();
+
+        drop(drain);
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_sync_leaves_the_write_unsynced_for_the_next_drain() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 100);
+        state.no_periodic_sync.store(true, Ordering::Release);
+        let (tx, worker, drain) = draining_worker(&state);
+        let syncs = || state.sync_attempts.load(Ordering::Acquire);
+
+        tx.send(write_job("written")).unwrap();
+        state.fail_syncs.store(true, Ordering::Release);
+        let err = drain().unwrap_err().to_string();
+        assert_eq!(err, "injected sync failure");
+        assert_eq!(syncs(), 1);
+        // Still unsynced, so the next drain tries again rather than
+        // answering that there is nothing to do.
+        assert!(drain().is_err());
+        assert_eq!(syncs(), 2);
+
+        state.fail_syncs.store(false, Ordering::Release);
+        drain().unwrap();
+        assert_eq!(syncs(), 3);
+        drain().unwrap();
+        assert_eq!(syncs(), 3);
+
+        drop(drain);
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_file_one_writer_left_unsynced_is_synced_by_the_next() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let first = trim_state(tmp.path(), 100);
+        first.no_periodic_sync.store(true, Ordering::Release);
+
+        // The first writer exits with a row its final sync did not cover.
+        {
+            let (tx, worker, drain) = draining_worker(&first);
+            tx.send(write_job("written")).unwrap();
+            first.fail_syncs.store(true, Ordering::Release);
+            drop(drain);
+            drop(tx);
+            worker.join().unwrap();
+        }
+        assert_eq!(
+            first.unsettled.unsynced_at_exit.lock().clone(),
+            vec![first.policy.path.clone()]
+        );
+
+        // Its replacement, on the same file, has written nothing itself and
+        // still has a sync to make.
+        let mut second = trim_state(tmp.path(), 100);
+        assert_eq!(second.policy.path, first.policy.path);
+        Arc::get_mut(&mut second).unwrap().unsettled = Arc::clone(&first.unsettled);
+        second.no_periodic_sync.store(true, Ordering::Release);
+        let (tx, worker, drain) = draining_worker(&second);
+        drain().unwrap();
+        assert_eq!(second.sync_attempts.load(Ordering::Acquire), 1);
+        assert!(second.unsettled.unsynced_at_exit.lock().is_empty());
+        drain().unwrap();
+        assert_eq!(second.sync_attempts.load(Ordering::Acquire), 1);
+
+        drop(drain);
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn each_file_left_unsynced_waits_for_a_writer_of_its_own() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let here = tempfile::tempdir().unwrap();
+        let there = tempfile::tempdir().unwrap();
+        let ledger: Arc<Unsettled> = Arc::default();
+        // A writer on a file, sharing `ledger`, with only the syncs a test
+        // asks for.
+        let writer_on = |dir: &Path| {
+            let mut state = trim_state(dir, 100);
+            Arc::get_mut(&mut state).unwrap().unsettled = Arc::clone(&ledger);
+            state.no_periodic_sync.store(true, Ordering::Release);
+            state
+        };
+        // Writes one row and exits with a final sync that fails.
+        let leave_unsynced = |state: &Arc<WorkerState>| {
+            let (tx, worker, drain) = draining_worker(state);
+            tx.send(write_job("written")).unwrap();
+            state.fail_syncs.store(true, Ordering::Release);
+            drop(drain);
+            drop(tx);
+            worker.join().unwrap();
+        };
+
+        // First one file is left unsynced, then another.
+        let first_here = writer_on(here.path());
+        leave_unsynced(&first_here);
+        let first_there = writer_on(there.path());
+        assert_ne!(first_here.policy.path, first_there.policy.path);
+        leave_unsynced(&first_there);
+        assert_eq!(ledger.unsynced_at_exit.lock().len(), 2);
+
+        // A writer back on the first file still has its sync to make, and
+        // leaves the other file's note alone.
+        let back_here = writer_on(here.path());
+        let (tx, worker, drain) = draining_worker(&back_here);
+        drain().unwrap();
+        assert_eq!(back_here.sync_attempts.load(Ordering::Acquire), 1);
+        assert_eq!(
+            ledger.unsynced_at_exit.lock().clone(),
+            vec![first_there.policy.path.clone()]
+        );
+        drop(drain);
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_writer_of_another_file_does_not_take_over_the_sync() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 100);
+        state.no_periodic_sync.store(true, Ordering::Release);
+        // A writer of some other file exited with it unsynced.
+        let elsewhere = other.path().join("elsewhere.jsonl");
+        state
+            .unsettled
+            .unsynced_at_exit
+            .lock()
+            .push(elsewhere.clone());
+
+        let (tx, worker, drain) = draining_worker(&state);
+        drain().unwrap();
+        // This writer has nothing of its own to sync and does not touch the
+        // other file. The note stays for a writer of that file.
+        assert_eq!(state.sync_attempts.load(Ordering::Acquire), 0);
+        assert!(!elsewhere.exists());
+        assert_eq!(
+            state.unsettled.unsynced_at_exit.lock().clone(),
+            vec![elsewhere]
+        );
+
+        drop(drain);
+        drop(tx);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_writer_that_is_gone_leaves_the_caller_unconfirmed() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = detached_enabled_policy(tmp.path());
+
+        // The worker thread has stopped: nothing will answer.
+        let (tx, rx) = sync_channel::<WriterJob>(1);
+        install_test_state(policy.clone(), tx, Arc::new(AtomicBool::new(true)));
+        let err = drain_within(Duration::from_secs(60)).unwrap_err();
+        assert_eq!(err.to_string(), "log writer worker is not running");
+        assert!(err.downcast_ref::<Unconfirmed>().is_some());
+        drop(rx);
+
+        // The worker takes the request and goes away without answering.
+        let (tx, rx) = sync_channel::<WriterJob>(1);
+        install_test_state(policy, tx, Arc::new(AtomicBool::new(false)));
+        let gone = thread::spawn(move || drop(rx.recv()));
+        let err = flush_within(Duration::from_secs(60)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "log writer worker disconnected before reporting the drain result"
+        );
+        assert!(err.downcast_ref::<Unconfirmed>().is_some());
+        gone.join().unwrap();
+        slot().write().take();
+    }
+
+    #[test]
+    fn flush_within_waits_for_a_reload_and_gives_up_at_the_limit() {
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        install_writer(tmp.path(), 100);
+
+        // What a reload holds for as long as it runs.
+        let reload = REINIT_LOCK.lock();
+        let limit = Duration::from_millis(150);
+        let started = Instant::now();
+        let err = flush_within(limit).unwrap_err();
+        assert!(err.downcast_ref::<Unconfirmed>().is_some(), "{err:#}");
+        assert!(started.elapsed() >= limit, "gave up before the limit");
+        assert_eq!(
+            err.to_string(),
+            format!("a reload of the log writer had not finished after {limit:?}")
+        );
+
+        drop(reload);
+        flush_within(Duration::from_secs(60)).unwrap();
+        shutdown_current_writer(SHUTDOWN_WARN_AFTER);
+    }
+
     #[test]
     fn append_and_rolling_keeps_only_max_entries() {
         let _guard = WRITER_TEST_LOCK.lock();
@@ -1546,6 +2280,12 @@ mod tests {
             line_count: AtomicU64::new(0),
             rolling_rows: AtomicU64::new(ROLLING_ROWS_UNKNOWN),
             next_archive_seq: AtomicU64::new(1),
+            // A ledger of its own: what another test left unsettled is not
+            // this fixture's to report.
+            unsettled: Arc::default(),
+            sync_attempts: AtomicU64::new(0),
+            fail_syncs: AtomicBool::new(false),
+            no_periodic_sync: AtomicBool::new(false),
         })
     }
 
@@ -2637,6 +3377,10 @@ mod tests {
                 line_count: AtomicU64::new(0),
                 rolling_rows: AtomicU64::new(ROLLING_ROWS_UNKNOWN),
                 next_archive_seq: AtomicU64::new(1),
+                unsettled: Arc::default(),
+                sync_attempts: AtomicU64::new(0),
+                fail_syncs: AtomicBool::new(false),
+                no_periodic_sync: AtomicBool::new(false),
             });
 
             let err = rotate_active(&state, Utc::now())
