@@ -78,16 +78,12 @@ zc-zerocode-tab-bindings = Keybindings
 zc-zerocode-tab-locale = Locale
 zc-zerocode-tab-connection = Connection
 zc-zerocode-tab-todo-tracker = Todo tracker
-zc-zerocode-conn-title = Connection ([wss] — Enter to edit)
 zc-zerocode-conn-uri = WSS URI
 zc-zerocode-conn-skip-verify = TLS skip verify
 zc-zerocode-conn-skip-verify-routes = Skip-verify routes
 zc-zerocode-conn-unset = unset
 zc-zerocode-conn-no-routes = none
 zc-zerocode-conn-saved = Saved
-zc-zerocode-conn-edit-text = { $save } or { $confirm } to save, { $cancel } to cancel.
-zc-zerocode-conn-edit-bool = Enter toggles; this field saves on toggle.
-zc-zerocode-conn-edit-routes = One route per line. { $confirm } for a new line, { $save } to save, { $cancel } to cancel.
 
 zc-config-draft-pending = Pending edits
 zc-config-draft-unchanged = No pending edits
@@ -98,7 +94,6 @@ zc-config-action-discard = Discard
 zc-config-external-editor-title = Open external editor?
 zc-config-external-editor-explanation = After the external editor exits successfully, changed content is imported and saved. Cancel now to keep using the inline editor.
 zc-config-action-launch-editor = Open editor
-zc-zerocode-tracker-title = Todo tracker ([todotracker] — Enter to edit)
 zc-zerocode-tracker-enabled = Enabled
 zc-zerocode-tracker-enabled-at-start = Visible at start
 zc-zerocode-tracker-location = Location
@@ -117,7 +112,6 @@ zc-zerocode-config-invalid-number = Enter a valid positive whole number.
 zc-zerocode-config-positive-required = Numeric values must be greater than zero.
 zc-zerocode-config-save-failed = Save failed: { $error }
 zc-zerocode-config-save-mismatch = Saved values differ from what new sessions will use.
-zc-zerocode-help-todo-tracker = edit todo tracker field
 zc-zerocode-locale-loading = loading locales…
 zc-zerocode-locale-download = ⬇ Download selected locale file
 zc-zerocode-locale-set = Locale set to { $locale }. Download its locale file if needed, then restart to apply.
@@ -126,8 +120,6 @@ zc-zerocode-locale-downloaded = Downloaded { $written } for { $locale }. Skipped
 zc-zerocode-locale-fetch-failed = Locale download failed for { $locale }: { $err }
 zc-zerocode-locale-list-failed = Failed to load locale list: { $err }
 zc-zerocode-locale-pick-first = Select a locale row first, then download its locale file.
-zc-zerocode-help-locale = select / download locale
-zc-zerocode-help-conn = edit connection field
 
 zc-zerocode-capture-prompt = Press a key combination…
 zc-zerocode-capture-modal-title = Assign Key
@@ -138,19 +130,11 @@ zc-zerocode-capture-cancel = Cancel capture
 
 zc-zerocode-help-switch-pane = Switch pane (Theme/Presets/Keybindings)
 zc-zerocode-help-navigate = Navigate
-zc-zerocode-help-apply-theme = Apply theme (live + saved)
-zc-zerocode-help-assign-agent-theme = Assign theme to the selected agent
-zc-zerocode-help-pick-agent = Choose theme for this agent
-zc-zerocode-help-clear-agent-theme = Clear the agent's override
-zc-zerocode-help-apply-preset = Apply preset (overwrites keybindings)
-zc-zerocode-help-rebind = Rebind selected action
-zc-zerocode-help-reset-default = Reset action to default
 zc-zerocode-help-mouse-label = Mouse
 zc-zerocode-help-mouse-desc = Click pane / row, scroll, click section tab
 zc-zerocode-help-choose-section = Choose section
 zc-zerocode-help-open-section = Open section
 zc-zerocode-help-navigate-rows = Navigate rows
-zc-zerocode-help-back-to-sections = Back to sections
 
 zc-zerocode-agent-modal-title = Select Agent
 zc-zerocode-agent-modal-pick = Pick agent, then choose a theme
@@ -159,7 +143,6 @@ zc-zerocode-agent-theme-no-agents = No agents configured
 zc-zerocode-agent-theme-none = No override on this agent
 zc-zerocode-agent-theme-set = Override set: { $agent } → { $theme }
 zc-zerocode-agent-theme-cleared = Override cleared for { $agent }
-zc-zerocode-agent-theme-hint = { $assign } assign theme   ·   { $clear } clear override
 
 zc-input-no-pending-attachments = No pending attachments.
 zc-input-no-clipboard-image = Clipboard is empty.
@@ -195,6 +178,8 @@ zc-queue-missing-completion-single-key-ghost = Completion unconfirmed. { $key } 
 zc-queue-paused-no-key-ghost = Queue paused. Set a send or resume key.
 zc-queue-item-injected = (inject)
 zc-queue-resumed = Queue resumed.
+zc-steer-unconfirmed = Couldn't confirm the running turn got your message; it's back in the input. It may already have arrived, so check before sending again.
+zc-steer-ended-early = This turn ended early; a message you sent into it may not have been read. Check before sending it again.
 zc-queue-clear-empty = Queue is already empty.
 zc-queue-cleared-all = Cleared { $count } queued message(s).
 zc-queue-cleared-one = Cleared queued message { $index }.
@@ -544,6 +529,9 @@ zc-chat-load-session-not-found = No saved session matches "{ $query }".
 zc-chat-load-session-list-error = Failed to list saved sessions: { $error }
 zc-chat-load-session-already-active = That session is already open in this pane.
 zc-chat-resume-dropped = { $count } prior session(s) could not be re-attached and were retained for retry.
+zc-app-restore-sessions-dropped = { $count } saved session(s) no longer exist and were not reopened.
+zc-app-restore-sessions-save-failed = Could not save the open-session list: { $error }
+zc-app-restore-sessions-other-window = { $count } saved session(s) are open in another zerocode window and were not reopened here.
 zc-chat-reconnect-interrupted = The connection was rebuilt and queued messages were preserved. Waiting for the prior turn to stop before reloading the durable transcript.
 zc-chat-resyncing = Some live updates were missed. Reloading this session before sending queued messages…
 zc-chat-resynced = Live updates were missed, so the durable transcript was reloaded. Any in-progress approval or question was cancelled.
@@ -580,6 +568,10 @@ zc-model-switch-applying = Applying model change…
 zc-model-switch-model-ok = Model switched to { $model }.
 zc-model-switch-provider-ok = model_provider switched to { $provider } (model: { $model }).
 zc-model-switch-failed = Model switch failed: { $error }
+zc-reload-context-changed = Context reloaded. The changed prompt may reduce cache reuse on the next request.
+zc-reload-context-unchanged = Context unchanged; nothing to reload.
+zc-reload-context-idle = Session not loaded; its next turn reads the current files.
+zc-reload-context-failed = Context reload failed: { $error }
 zc-model-catalog-no-provider = Could not resolve this agent's model_provider from config.
 zc-model-catalog-empty = No models available for the active model_provider.
 zc-model-catalog-failed = Could not load models for the active model_provider: { $error }
@@ -613,7 +605,7 @@ zc-chat-help-yank-selection = Yank selection
 zc-chat-help-return-to-input = Return to input
 zc-chat-help-browse-mode = Browse mode
 zc-chat-help-scroll-conversation = Scroll conversation
-zc-chat-help-open-link = Click a link to open it; drag from elsewhere to select text
+zc-chat-help-open-link = Click a link or file path to open it; drag from elsewhere to select text
 zc-chat-help-toggle-thoughts = Toggle thoughts
 zc-chat-help-new-session = New session
 zc-chat-help-change-directory = Choose a directory and start a new Code session
@@ -645,7 +637,18 @@ zc-chat-context-menu-copy = Copy
 zc-chat-context-menu-copy-selection = Copy selection
 zc-chat-context-menu-open-link = Open link
 zc-chat-context-menu-copy-link = Copy link
+zc-chat-context-menu-open-path = Open
+zc-chat-context-menu-reveal-path = Show in folder
+zc-chat-context-menu-reveal-path-finder = Reveal in Finder
+zc-chat-context-menu-copy-path = Copy path
+zc-chat-context-menu-add-path-to-chat = Add path to chat
+zc-chat-open-path-failed = Could not open path: { $error }
+zc-chat-path-revealed-instead = This file could run code when opened, so it was revealed instead.
 zc-chat-open-link-failed = Could not open link: { $error }
+zc-chat-path-open-unsupported = Opening transcript paths is not supported on this platform.
+zc-chat-path-not-absolute = Only absolute paths can be opened.
+zc-chat-path-control-characters = The path contains control characters.
+zc-chat-path-not-display-text = The resolved path is not valid display text.
 zc-chat-context-menu-add-to-chat = Add to Chat
 zc-chat-context-menu-send-now = Send now
 zc-chat-context-menu-edit = Edit
@@ -661,6 +664,9 @@ zc-chat-tool-target = Target
 zc-chat-tool-response = Response
 zc-chat-tool-details = Details
 zc-chat-tool-result-not-recorded = Result not recorded
+zc-chat-tool-child-calls = { $count } child tool calls
+zc-chat-tool-child-now = now: { $tool }
+zc-chat-tool-waiting-for-response = Waiting for response
 
 zc-config-breadcrumb-root = Config
 zc-config-section-detail-hint = { $open } or { $into } to open this section
@@ -721,6 +727,28 @@ zc-config-help-save-array = Save array
 zc-config-help-save-value = Save value
 zc-config-help-reset-default = Reset to default
 
+zc-config-confirm-delete-title = Confirm deletion
+zc-config-confirm-reset-title = Confirm reset
+zc-config-confirm-result-title = Config mutation result
+zc-config-confirm-result-hint = { $confirm }/{ $cancel }=dismiss  { $navigate }=scroll
+zc-config-confirm-reset-effect = Remove this configured value. Defaults or environment overrides may still determine its effective value.
+zc-config-confirm-preview-unavailable = This daemon cannot preview the cascade over RPC. Deleting may remove references or owned state. The daemon still checks the mutation when confirmed.
+zc-config-confirm-rechecked = The daemon checks current references and permissions again when confirmed.
+zc-config-confirm-blocked = Deletion is blocked. Resolve the blockers before trying again.
+zc-config-confirm-blocker = Blocked by: { $path }
+zc-config-confirm-scrub = Reference to remove: { $path }
+zc-config-confirm-live-sessions = Blocked by { $count } live ACP sessions.
+zc-config-confirm-owned-state = Agent deletion also archives and removes its workspace, memory, cron jobs and session history.
+zc-config-confirm-action-hint = { $confirm }=confirm  { $cancel }=cancel  { $navigate }=scroll
+zc-config-confirm-cancel-hint = { $cancel }=cancel  { $navigate }=scroll
+zc-config-confirm-preview-failed = Could not preview deletion: { $err }
+zc-config-confirm-target-mismatch = The daemon returned a different target. Reopen the section to reload before trying again.
+zc-config-confirm-not-applied = The daemon did not change { $target }.
+zc-config-confirm-deleted = Deleted { $target }
+zc-config-confirm-deleted-refresh-failed = Deleted { $target }, but refreshing the list failed: { $err }. Reopen the section to reload.
+zc-config-confirm-reset-refresh-failed = Reset { $target }, but refreshing the fields failed: { $err }. Reopen the section to reload.
+zc-config-confirm-warnings = Warnings: { $warnings }
+
 zc-config-status-alias-empty = Alias name cannot be empty
 zc-config-status-alias-rename-unchanged = Alias name is unchanged
 zc-config-status-alias-renamed = Renamed { $from } to { $to }
@@ -737,10 +765,10 @@ zc-config-alias-rename-input-title = New alias name
 zc-config-alias-rename-confirm-hint = Confirm this rename. The daemon updates existing references to the alias.
 zc-config-alias-rename-confirm-title = Confirm provider alias rename
 zc-config-alias-rename-confirm-target = { $path }: { $from } → { $to }
-zc-config-status-alias-deleted = Deleted { $alias }
 zc-config-status-alias-create-failed = Create failed: { $err }
 zc-config-status-delete-failed = Delete failed: { $err }
 zc-config-status-field-reset = Reset { $prop }
+zc-config-status-reset-unavailable = Reset is unavailable for this field. Edit its value instead.
 zc-config-status-load-failed = Load failed: { $err }
 zc-config-status-save-failed = Save failed: { $err }
 zc-config-status-personality-loading-file = Loading { $filename }...
@@ -775,16 +803,13 @@ zc-config-footer-action-review-rename = review rename
 zc-config-footer-action-cancel = cancel
 zc-config-footer-action-save = save
 zc-config-footer-action-edit = edit
+zc-config-footer-action-delete = delete
 zc-config-footer-action-reset = reset
 zc-config-footer-action-clear-filter = clear filter
 zc-config-footer-action-back-to-files = back to files
 zc-config-footer-action-back-to-skills = back to skills
 zc-config-footer-action-help = help
 zc-config-footer-action-new-line = new line
-
-## Inline hint shown on the selected config field row. The { $keys } placeholder
-## is resolved from the current keybinding for ConfigTabAction::Enter.
-zc-config-field-edit-hint = { $keys } → press to edit
 
 zc-doctor-log-path = log: { $path }
 
@@ -903,6 +928,42 @@ zc-config-application-scope-unavailable = Change scope unavailable
 zc-config-application-retired = Target retired
 zc-config-application-whole-config = Whole configuration; individual changed paths are unavailable
 
+zc-zerocode-bindings-title = Keybindings
+zc-zerocode-locale-title = Locale
+zc-zerocode-binding-query = Search: { $query } ({ $matched }/{ $total })
+zc-zerocode-binding-no-results = No matching actions
+zc-zerocode-binding-unbound = (unbound)
+zc-zerocode-hint-browse-matches = browse matches
+zc-zerocode-hint-back = back
+zc-zerocode-hint-apply-theme = apply theme
+zc-zerocode-hint-assign-theme = assign theme
+zc-zerocode-hint-pick-theme = choose theme
+zc-zerocode-hint-clear-theme = clear override
+zc-zerocode-hint-apply-preset = apply preset
+zc-zerocode-hint-rebind = rebind
+zc-zerocode-hint-search = search
+zc-zerocode-hint-locale = select/download
+zc-zerocode-hint-connection = edit/toggle
+zc-zerocode-hint-toggle = toggle
+zc-zerocode-hint-section = section
+
+zc-zerocode-connection-panel-title = Connection ([wss])
+zc-zerocode-tracker-panel-title = Todo tracker ([todotracker])
+zc-zerocode-footer-context = ZeroCode { $level }/{ $page }
+zc-zerocode-context-sections = Sections
+zc-zerocode-context-detail = Detail
+
+# Config field details use schema-owned descriptions and values.
+zc-config-footer-action-field-details = field details
+zc-config-field-path = Path: { $path }
+zc-config-field-current-value = Current value:
+zc-config-field-unset = <unset>
+zc-config-field-secret-set = Set (hidden)
+zc-config-field-value-unavailable = Unavailable
+zc-config-field-environment-override = Environment override is active.
+zc-config-field-precheck-timeout-secs-label = Precheck timeout (seconds)
+zc-config-field-max-cost-per-day-cents-label = Maximum cost per day (cents)
+
 # Config setup guidance. Requirements arrive from the daemon's typed schema.
 zc-config-setup-model-providers = A model profile stores connection and model settings. Authentication may use an API key, an external login, or a local server.
 zc-config-setup-tts-providers = Text-to-speech is optional. Add an alias to use spoken output. Cloud backends require credentials; local backends need their executable or server.
@@ -914,6 +975,9 @@ zc-config-setup-required = required
 zc-config-setup-required-missing = missing
 zc-config-setup-no-filter-matches = No matches. Clear filter.
 
+zc-chat-restore-environment-refused = This saved session cannot be reattached from this terminal environment. The daemon still keeps the old conversation. Starting a new conversation will replace this tab with an empty conversation.
+zc-chat-restore-start-new = Press { $key } to start a new conversation.
+zc-chat-restore-new-conversation = Start a new conversation
 zc-chat-tool-question = question
 
 # URL-scoped remote OIDC login

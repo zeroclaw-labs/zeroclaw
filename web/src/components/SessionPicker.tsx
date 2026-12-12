@@ -14,6 +14,8 @@ interface SessionRow {
   /** Bare session id — what `/ws/chat`, rename and abort all take. */
   id: string;
   name?: string;
+  /** Generated topic title; a `name` always wins over it. */
+  title?: string;
   messageCount: number;
   lastActivity: string | null;
   /** False for the active conversation before its first persisted turn. */
@@ -22,6 +24,7 @@ interface SessionRow {
 
 function rowLabel(row: SessionRow): string {
   if (row.name) return row.name;
+  if (row.title) return row.title;
   return `${t('agent.session_untitled')} ${row.id.slice(0, 8)}`;
 }
 
@@ -43,6 +46,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
     goToSession,
     removeSession,
     renameConversation,
+    sessionListVersion,
   } = useAgent();
 
   // Conversations another pane of this agent is showing. Opening one here would
@@ -110,6 +114,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
         .map<SessionRow>((s) => ({
           id: s.session_id,
           name: s.name,
+          title: s.title,
           messageCount: s.message_count,
           lastActivity: s.last_activity,
           persisted: true,
@@ -139,11 +144,13 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
     }
   }, [agentAlias, sessionId]);
 
-  // Load on mount and after every session switch. Opening the menu reloads
-  // separately (see the trigger's onClick) to refresh names and message counts.
+  // Load on mount, after every session switch, and when the gateway reports a
+  // newly generated title for the active conversation. Opening the menu
+  // reloads separately (see the trigger's onClick) to refresh names and
+  // message counts.
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, sessionListVersion]);
 
   // Close on outside click, mirroring the model dropdown in the same header.
   useEffect(() => {
@@ -458,7 +465,7 @@ export function SessionPicker({ agentAlias }: { agentAlias: string }) {
                         setConfirmingDeleteId(null);
                         setRenameFailed(false);
                         setRenamingId(row.id);
-                        setRenameDraft(row.name ?? '');
+                        setRenameDraft(row.name ?? row.title ?? '');
                       }}
                       // Renaming is safe from either pane; only opening and
                       // deleting would collide.

@@ -1233,7 +1233,6 @@ mod tests {
         assert_eq!(payload["extension"], "json");
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn invalid_glob_rejection_is_span_attributed() {
         use std::sync::Arc;
