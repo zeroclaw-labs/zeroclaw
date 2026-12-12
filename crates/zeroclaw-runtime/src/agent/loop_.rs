@@ -409,11 +409,9 @@ fn discard_until_newline<R: std::io::BufRead>(reader: &mut R) -> std::io::Result
 }
 
 fn glob_match(pattern: &str, name: &str) -> bool {
-    match pattern.find('*') {
+    match pattern.split_once('*') {
         None => pattern == name,
-        Some(star) => {
-            let prefix = &pattern[..star];
-            let suffix = &pattern[star + 1..];
+        Some((prefix, suffix)) => {
             name.starts_with(prefix)
                 && name.ends_with(suffix)
                 && name.len() >= prefix.len() + suffix.len()

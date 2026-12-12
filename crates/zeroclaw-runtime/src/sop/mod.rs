@@ -1699,10 +1699,9 @@ fn ensure_scope(scope: &mut Option<StepToolScope>) -> &mut StepToolScope {
 
 /// Try to parse `N. rest` from a line, returning `rest` if successful.
 fn parse_numbered_item(line: &str) -> Option<&str> {
-    let dot_pos = line.find(". ")?;
-    let prefix = &line[..dot_pos];
+    let (prefix, item) = line.split_once(". ")?;
     if prefix.chars().all(|c| c.is_ascii_digit()) && !prefix.is_empty() {
-        Some(line[dot_pos + 2..].trim())
+        Some(item.trim())
     } else {
         None
     }
@@ -1710,14 +1709,12 @@ fn parse_numbered_item(line: &str) -> Option<&str> {
 
 /// Extract `**title**` from the beginning of text, returning (title, rest).
 pub fn extract_bold_title(text: &str) -> Option<(String, String)> {
-    let start = text.find("**")?;
-    let after_start = start + 2;
-    let end = text[after_start..].find("**")?;
-    let title = text[after_start..after_start + end].to_string();
+    let (_, after_start) = text.split_once("**")?;
+    let (title, rest) = after_start.split_once("**")?;
+    let title = title.to_string();
 
     // Rest is everything after the closing ** and any separator (— or -)
-    let rest_start = after_start + end + 2;
-    let rest = text[rest_start..].trim();
+    let rest = rest.trim();
     let rest = rest
         .strip_prefix("—")
         .or_else(|| rest.strip_prefix("–"))

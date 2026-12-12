@@ -154,8 +154,8 @@ pub fn validate_skill_content(content: &str) -> Result<()> {
 fn split_front_matter(content: &str) -> Option<(String, String)> {
     let normalized = content.replace("\r\n", "\n");
     let rest = normalized.strip_prefix("---\n")?;
-    if let Some(idx) = rest.find("\n---\n") {
-        Some((rest[..idx].to_string(), rest[idx + 5..].to_string()))
+    if let Some((front, body)) = rest.split_once("\n---\n") {
+        Some((front.to_string(), body.to_string()))
     } else {
         rest.strip_suffix("\n---")
             .map(|front| (front.to_string(), String::new()))
@@ -273,23 +273,17 @@ pub fn extract_skill_executions_from_history(history: &[ChatMessage]) -> Vec<(St
         // Format 1: XML <tool_result name="slug.tool">…</tool_result>.
         let open_marker = "<tool_result name=\"";
         let close_marker = "</tool_result>";
-        let mut pos = 0;
-        while pos < content.len() {
-            let Some(start) = content[pos..].find(open_marker) else {
+        let mut rest = content.as_str();
+        while let Some((_, after_open)) = rest.split_once(open_marker) {
+            let Some((name, after_tag)) = after_open.split_once('"') else {
                 break;
             };
-            let abs = pos + start + open_marker.len();
-            let Some(end) = content[abs..].find('"') else {
-                break;
-            };
-            let name = &content[abs..abs + end];
-            if let Some(dot_pos) = name.find('.') {
-                let slug = name[..dot_pos].to_string();
-                let after_tag = abs + end + 1;
-                let body_start = content[after_tag..].find('>').map(|p| after_tag + p + 1);
-                let body_end = content[after_tag..].find(close_marker);
-                let body = match (body_start, body_end) {
-                    (Some(s), Some(e)) if s <= after_tag + e => &content[s..after_tag + e],
+            if let Some((slug, _)) = name.split_once('.') {
+                let slug = slug.to_string();
+                let body = match (after_tag.find('>'), after_tag.find(close_marker)) {
+                    (Some(gt), Some(close)) if gt < close => {
+                        after_tag.get(gt + 1..close).unwrap_or("")
+                    }
                     _ => "",
                 };
                 let succeeded = !looks_like_failure(body);
@@ -298,7 +292,7 @@ pub fn extract_skill_executions_from_history(history: &[ChatMessage]) -> Vec<(St
                     results.push((slug, succeeded));
                 }
             }
-            pos = abs + end + 1;
+            rest = after_tag;
         }
 
         // Format 2: native tool-role message preceded by an assistant message
@@ -306,44 +300,47 @@ pub fn extract_skill_executions_from_history(history: &[ChatMessage]) -> Vec<(St
         if msg.role == "tool" && i > 0 {
             let prev = &history[i - 1];
             if prev.role == "assistant" {
-                let prev_content = &prev.content;
                 let name_marker = "\"name\"";
-                let mut pos = 0;
-                while pos < prev_content.len() {
-                    let Some(start) = prev_content[pos..].find(name_marker) else {
-                        break;
-                    };
-                    let after = pos + start + name_marker.len();
-                    let rest = prev_content[after..].trim_start();
+                let mut scan = prev.content.as_str();
+                while let Some((_, after_marker)) = scan.split_once(name_marker) {
+                    let rest = after_marker.trim_start();
                     let Some(rest) = rest.strip_prefix(':') else {
-                        pos = after + 1;
+                        scan = skip_first_char(after_marker);
                         continue;
                     };
                     let rest = rest.trim_start();
                     let Some(rest) = rest.strip_prefix('"') else {
-                        pos = after + 1;
+                        scan = skip_first_char(after_marker);
                         continue;
                     };
-                    let Some(end) = rest.find('"') else {
+                    let Some((name, after_name)) = rest.split_once('"') else {
                         break;
                     };
-                    let name = &rest[..end];
-                    if let Some(dot_pos) = name.find('.') {
-                        let slug = name[..dot_pos].to_string();
+                    if let Some((slug, _)) = name.split_once('.') {
+                        let slug = slug.to_string();
                         let succeeded = !looks_like_failure(content);
                         let key = (slug.clone(), succeeded);
                         if seen.insert(key) {
                             results.push((slug, succeeded));
                         }
                     }
-                    let consumed = prev_content.len() - rest.len() + end + 1;
-                    pos = consumed;
+                    scan = after_name;
                 }
             }
         }
     }
 
     results
+}
+
+/// `s` without its first character. A rejected `"name"` match resumes the
+/// scan one whole character later: model text may put a multi-byte character
+/// (a fullwidth colon, an ideographic space) right after the key, and resuming
+/// one byte later would land inside it.
+fn skip_first_char(s: &str) -> &str {
+    let mut chars = s.chars();
+    chars.next();
+    chars.as_str()
 }
 
 /// Unique skill slugs seen in `history`, regardless of success/failure.
@@ -673,6 +670,38 @@ mod tests {
                 content: "Error: connection refused".into(),
             },
         ];
+        let executions = extract_skill_executions_from_history(&history);
+        assert_eq!(executions, vec![("deploy".to_string(), false)]);
+    }
+
+    /// History in which `assistant` is answered by a failed tool-role result.
+    fn native_history_after(assistant: &str) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::user("run it"),
+            ChatMessage::assistant(assistant),
+            ChatMessage {
+                role: "tool".into(),
+                content: "Error: connection refused".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn extract_executions_native_format_skips_multibyte_char_after_name_key() {
+        // U+FF1A FULLWIDTH COLON, as CJK model output writes it. The rejected
+        // match used to resume one byte into it and panic on the next slice.
+        let history = native_history_after(
+            "{\"name\"\u{ff1a}\"deploy.run\"} retry: {\"name\": \"deploy.run\"}",
+        );
+        let executions = extract_skill_executions_from_history(&history);
+        assert_eq!(executions, vec![("deploy".to_string(), false)]);
+    }
+
+    #[test]
+    fn extract_executions_native_format_skips_multibyte_space_before_unquoted_value() {
+        // U+3000 IDEOGRAPHIC SPACE before the colon, then an unquoted value:
+        // the second rejection branch resumed one byte into the space.
+        let history = native_history_after("{\"name\"\u{3000}:1, \"name\": \"deploy.run\"}");
         let executions = extract_skill_executions_from_history(&history);
         assert_eq!(executions, vec![("deploy".to_string(), false)]);
     }

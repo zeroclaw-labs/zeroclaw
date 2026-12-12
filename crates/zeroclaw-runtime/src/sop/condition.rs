@@ -83,9 +83,9 @@ fn parse_order() -> [ConditionOp; 6] {
 fn parse_path_op_value(input: &str) -> Option<(Vec<&str>, ConditionOp, String)> {
     // Input starts after `$`, e.g. `.value > 85` or `.data.temp >= 100`
     for op in parse_order() {
-        if let Some(pos) = input.find(op.token()) {
-            let path_part = input[..pos].trim();
-            let value_part = input[pos + op.token().len()..].trim();
+        if let Some((path_part, value_part)) = input.split_once(op.token()) {
+            let path_part = path_part.trim();
+            let value_part = value_part.trim();
 
             if value_part.is_empty() {
                 return None;
@@ -254,9 +254,9 @@ impl ConditionParts {
         let mut tokens: Vec<&'static str> = ConditionOp::catalog_tokens();
         tokens.sort_by_key(|b| std::cmp::Reverse(b.len()));
         for token in tokens {
-            if let Some(at) = scan_from.find(token) {
-                let left = scan_from[..at].trim().to_string();
-                let right = scan_from[at + token.len()..].trim().to_string();
+            if let Some((left, right)) = scan_from.split_once(token) {
+                let left = left.trim().to_string();
+                let right = right.trim().to_string();
                 return Self {
                     path: has_path.then_some(left),
                     op: token.to_string(),

@@ -7384,9 +7384,11 @@ fn decision_skip_reason(
         && *p < threshold
     {
         // The question can carry long context; the reason names it, not repeats it.
-        let question = match question.char_indices().nth(80) {
-            Some((cut, _)) => format!("{}…", &question[..cut]),
-            None => question.clone(),
+        let question = if question.chars().nth(80).is_some() {
+            let head: String = question.chars().take(80).collect();
+            format!("{head}…")
+        } else {
+            question.clone()
         };
         return Some(format!(
             "{DECISION_SKIP_PREFIX} answered no to \"{question}\" (p(yes) {p:.2} < {threshold:.2})"
