@@ -376,6 +376,7 @@ brave_api_key = "brave-from-disk"
             "proxy_config.rs",
             "web_search_tool.rs",
             "web_search_tool/autom.rs",
+            "web_search_tool/sofya.rs",
         ] {
             assert!(
                 sources.iter().any(|(file, _)| file == reader),

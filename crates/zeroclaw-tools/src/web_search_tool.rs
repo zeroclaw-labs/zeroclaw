@@ -8254,6 +8254,7 @@ firecrawl_api_key = "firecrawl-from-disk"
 searxng_instance_url = "https://searx.example"
 autom_api_key = "autom-from-disk"
 autom_engine = "bing"
+sofya_api_key = "sofya-from-disk"
 "#;
 
     /// Run every resolver that re-reads `config_path`, with no boot-time
@@ -8287,6 +8288,7 @@ autom_engine = "bing"
             ("firecrawl", required(tool.resolve_firecrawl_api_key())),
             ("searxng", required(tool.resolve_searxng_instance_url())),
             ("autom", required(tool.resolve_autom_engine_and_key())),
+            ("sofya", required(tool.resolve_sofya_api_key())),
         ]
     }
 
