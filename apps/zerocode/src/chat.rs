@@ -30980,7 +30980,10 @@ mod tests {
                     ));
                 }
                 GoalReconnectPath::AttachEntry | GoalReconnectPath::AttachAcp => {
-                    let attached = chat.attach_resume_entry(&mut entry).await.expect("reattach");
+                    let attached = chat
+                        .attach_resume_entry(&mut entry)
+                        .await
+                        .expect("reattach");
                     chat.phase = ChatPhase::Active(Box::new(attached));
                 }
                 GoalReconnectPath::StartFreshChat => {
