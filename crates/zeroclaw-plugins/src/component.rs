@@ -98,6 +98,38 @@ pub(crate) fn test_limits(call_fuel: u64) -> PluginLimits {
     }
 }
 
+/// Raised when one of a channel's `wasi:http` requests has an answer.
+///
+/// A channel guest may leave a receive request open when a call returns: a
+/// long poll for new messages is the usual one. The answer then arrives
+/// while no call is running, and the guest only learns of it on its next
+/// `poll-message`. The channel's poll loop waits on this signal as well as on
+/// its pause, so that call happens when the answer does instead of up to a
+/// pause later.
+///
+/// One signal serves every store a channel builds, so a request made while
+/// sending or while parsing a webhook raises it too. It is raised when a
+/// request's response head, or its failure, is in: before the guest is sure
+/// to see either, and before any of the body. It says a poll is worth
+/// making, not what the poll will find.
+///
+/// It carries no data and grants nothing. A raise with nobody waiting is
+/// kept for the next wait, and several are kept as one.
+#[derive(Clone, Default)]
+pub(crate) struct ResponseSignal {
+    inner: Arc<tokio::sync::Notify>,
+}
+
+impl ResponseSignal {
+    pub(crate) fn raise(&self) {
+        self.inner.notify_one();
+    }
+
+    pub(crate) async fn raised(&self) {
+        self.inner.notified().await;
+    }
+}
+
 /// Complete host-side inputs for constructing one scoped plugin store.
 ///
 /// The immutable instance scope supplies identity and effective grants. Limits
@@ -111,6 +143,7 @@ pub(crate) struct PluginStoreSpec {
     http: bool,
     egress: Option<EgressHostService>,
     caller_alias: Option<String>,
+    responses: ResponseSignal,
 }
 
 impl PluginStoreSpec {
@@ -129,7 +162,17 @@ impl PluginStoreSpec {
             http: false,
             egress: None,
             caller_alias: None,
+            responses: ResponseSignal::default(),
         }
+    }
+
+    /// Share the signal this store's `wasi:http` answers raise.
+    ///
+    /// The default is a signal nobody waits on.
+    #[must_use]
+    pub(crate) fn with_response_signal(mut self, responses: ResponseSignal) -> Self {
+        self.responses = responses;
+        self
     }
 
     /// Attach the host-owned alias of the agent whose turn runs this tool.
@@ -307,7 +350,8 @@ impl PluginState {
     pub(crate) fn new(spec: PluginStoreSpec) -> Self {
         let http = spec.http.then(|| HttpSurface {
             ctx: WasiHttpCtx::new(),
-            hooks: PluginEgressHooks::new(spec.scope.clone(), spec.egress.clone()),
+            hooks: PluginEgressHooks::new(spec.scope.clone(), spec.egress.clone())
+                .with_response_signal(spec.responses.clone()),
         });
         Self {
             scope: spec.scope,
