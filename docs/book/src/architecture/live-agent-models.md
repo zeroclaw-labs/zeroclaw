@@ -36,12 +36,18 @@ Check dependencies through shared presets, routes and fallbacks, including acros
 | Step | Owner and work | Evidence to move on |
 | --- | --- | --- |
 | 1. Publish the proposal | The maintainer links the feature, design draft and roadmap. | The v0.10 roadmap entry points to the feature checklist. |
-| 2. Set the review path | Review the migration and supervised handoff through the implementation PR. Core reviews the [runtime placement request](https://github.com/zeroclaw-labs/zeroclaw/pull/13282) separately. | Record the placement approval and merge its entry before merging the covered runtime changes. |
+| 2. Set the review path | Review the [V5 registry and migration](https://github.com/zeroclaw-labs/zeroclaw/pull/13283) first, then the [dependent live switch](https://github.com/zeroclaw-labs/zeroclaw/pull/13290). Core reviews the [runtime placement request](https://github.com/zeroclaw-labs/zeroclaw/pull/13282) separately. | Record the placement approval and merge its entry before merging the covered runtime changes. |
 | 3. Prepare the integration | The maintainer coordinates the port with the registry author and original reviewers. Identify parent-relative changes, preserve attribution, freeze V4 fixtures and reproduce the busy-session boundary. Review the fixtures and source changes together. | The integration PR maps each source change and review finding to a retained commit, test or documented disposition. Independently useful changes can land through their original PRs. |
-| 4. Integrate V5 and the live binding | The maintainer brings structural migration, exact model resolution, the supervised agent-default handoff and safe editor writes together. | A candidate uses one V5 format and can install a new binding while an old turn is still running. |
+| 4. Integrate V5 and the live binding | Keep the version stamp, structural conversion, exact model resolution and editor writes together in the first PR. The second adds the session handoff. Evaluate both as one release candidate. | Run the [same two-agent test](https://github.com/zeroclaw-labs/zeroclaw/blob/21d75e15052628478ba4c9f39ffb6ccf1361e312/scripts/dev/test_live_model_switch.py) with both binaries. The registry alone must refuse the busy edit without saving. The full candidate must accept it before the stream ends. |
 | 5. Prove concurrent operation | Runtime and client reviewers exercise the two-agent scenario and failure cases below on the candidate. Record evidence for each advertised surface. | Provider requests, one-time tool execution, session IDs, listener continuity and the daemon epoch demonstrate adoption and isolation. |
 | 6. Rehearse upgrade and recovery | Config and client reviewers use the released V4 binary and the same candidate. Rehearse migration and downgrade, test all shipped editors, and measure repeated edits on a lightweight build. This can run alongside step 5. | Attach fixtures, round-trip results, backup restoration, before/after resource measurements and operator upgrade notes. |
 | 7. Decide the release | The maintainer brings both sets of evidence, current-head CI and the disposition of outstanding review requests to an independent Core reviewer. | Record the release decision on the [v1.0.0 roadmap](https://github.com/zeroclaw-labs/zeroclaw/issues/12712). |
+
+### How to review the evidence
+
+Start with the [ZeroCode recording](https://github.com/JordanTheJet/zeroclaw/blob/91109f7e02c0b396c220699b16136059443df7f6/zerocode/README.md). Saving a shared registry entry can require a reload. Choosing a model explicitly in one chat leaves the agent's saved default unchanged.
+
+Then compare the [recorded CLI and RPC events](https://github.com/JordanTheJet/zeroclaw/blob/91109f7e02c0b396c220699b16136059443df7f6/live/README.md). A direct default edit can reach an idle session immediately while a streaming session of the same agent still reports `pending`. Check the application record for each session against the revision that changed the setting. An identical retry can advance the global revision while those records still refer to the original change.
 
 ### Source changes and code entry points
 
