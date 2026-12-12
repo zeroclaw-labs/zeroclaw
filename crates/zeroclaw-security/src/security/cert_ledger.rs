@@ -32,6 +32,7 @@
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -257,6 +258,24 @@ pub enum DeviceSignOut {
     /// The device's grant for that alias was deleted and its sealed record was
     /// committed out of the ledger before release.
     Taken(SealedRefreshGrant),
+}
+
+/// A policy-neutral OIDC provider binding persisted by the certificate ledger.
+/// These identifiers are equality witnesses only; the accepted authorization
+/// policy remains the source of truth for provider behavior. No credentials or
+/// other secrets belong in this type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshProviderBinding {
+    pub alias: String,
+    pub issuer: String,
+    pub client_id: String,
+}
+
+/// The opaque compare-and-set capability returned by durable fence preparation.
+/// Its ticket and alias set must be carried unchanged into finalization.
+pub struct RefreshProviderFence {
+    ticket: String,
+    touched_aliases: Vec<String>,
 }
 
 /// How an issuance was authorized; controls the audit `actor` semantics so the
@@ -2181,6 +2200,304 @@ impl CertLedger {
         tx.commit()
             .context("commit device refresh-grant sign-out")?;
         Ok(DeviceSignOut::Taken(grant))
+    }
+
+    /// Look up the current provider incarnation only when the exact binding is
+    /// present and not fenced. This is a metadata read; accepted provider policy
+    /// remains owned by its caller.
+    pub fn lookup_refresh_provider_binding(
+        &self,
+        binding: &RefreshProviderBinding,
+    ) -> Result<Option<String>> {
+        self.conn
+            .lock()
+            .query_row(
+                "SELECT incarnation FROM refresh_provider_bindings
+                     WHERE alias = ?1 AND issuer = ?2 AND client_id = ?3
+                       AND fence_ticket IS NULL",
+                params![binding.alias, binding.issuer, binding.client_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("look up current refresh-provider binding")
+    }
+
+    /// Reconcile persisted binding witnesses against the accepted policy at
+    /// startup. Unchanged, unfenced rows retain their incarnation; changed,
+    /// restored, new, or fenced rows receive a fresh random incarnation. Rows
+    /// for aliases no longer accepted are removed. This deliberately does not
+    /// inspect or mutate refresh grants.
+    pub fn reconcile_refresh_provider_bindings(
+        &self,
+        accepted: &[RefreshProviderBinding],
+    ) -> Result<()> {
+        let accepted_by_alias = Self::validated_refresh_bindings(accepted)?;
+        let mut conn = self.conn.lock();
+        Self::configure_refresh_metadata_writer(&conn)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .context("begin refresh-provider reconciliation")?;
+        let existing: Vec<(String, String, String, Option<String>)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT alias, issuer, client_id, fence_ticket
+                         FROM refresh_provider_bindings ORDER BY alias",
+                )
+                .context("prepare refresh-provider reconciliation")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .context("query refresh-provider bindings")?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .context("collect refresh-provider bindings")?
+        };
+        let existing_aliases: HashSet<String> = existing.iter().map(|row| row.0.clone()).collect();
+
+        for (alias, issuer, client_id, fence_ticket) in existing {
+            match accepted_by_alias.get(alias.as_str()) {
+                Some(binding)
+                    if issuer == binding.issuer
+                        && client_id == binding.client_id
+                        && fence_ticket.is_none() => {}
+                Some(binding) => {
+                    tx.execute(
+                        "UPDATE refresh_provider_bindings
+                             SET issuer = ?1, client_id = ?2, incarnation = ?3,
+                                 fence_ticket = NULL
+                             WHERE alias = ?4",
+                        params![
+                            binding.issuer,
+                            binding.client_id,
+                            uuid::Uuid::new_v4().simple().to_string(),
+                            alias
+                        ],
+                    )
+                    .with_context(|| format!("reconcile refresh-provider alias {alias}"))?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM refresh_provider_bindings WHERE alias = ?1",
+                        params![alias],
+                    )
+                    .with_context(|| format!("remove absent refresh-provider alias {alias}"))?;
+                }
+            }
+        }
+
+        for binding in accepted {
+            if !existing_aliases.contains(&binding.alias) {
+                tx.execute(
+                    "INSERT INTO refresh_provider_bindings
+                         (alias, issuer, client_id, incarnation, fence_ticket)
+                     VALUES (?1, ?2, ?3, ?4, NULL)",
+                    params![
+                        binding.alias,
+                        binding.issuer,
+                        binding.client_id,
+                        uuid::Uuid::new_v4().simple().to_string()
+                    ],
+                )
+                .with_context(|| format!("initialize refresh-provider alias {}", binding.alias))?;
+            }
+        }
+        tx.commit()
+            .context("commit refresh-provider reconciliation")
+    }
+
+    /// Durably fence aliases whose recorded issuer/client binding differs
+    /// from the validated candidate policy, including aliases removed from
+    /// that policy. Candidate-only aliases are inserted as fenced placeholders
+    /// with a fresh incarnation and this operation's ticket, so finalization
+    /// owns additions through the same compare-and-set path. Existing unchanged
+    /// rows, including someone else's pending fence, are left untouched.
+    pub fn prepare_refresh_provider_bindings(
+        &self,
+        candidate: &[RefreshProviderBinding],
+    ) -> Result<RefreshProviderFence> {
+        let candidate_by_alias = Self::validated_refresh_bindings(candidate)?;
+        let ticket = uuid::Uuid::new_v4().simple().to_string();
+        let mut conn = self.conn.lock();
+        Self::configure_refresh_metadata_writer(&conn)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .context("begin refresh-provider fence preparation")?;
+        let existing: Vec<(String, String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT alias, issuer, client_id FROM refresh_provider_bindings ORDER BY alias",
+                )
+                .context("prepare refresh-provider fence candidates")?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .context("query refresh-provider fence candidates")?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .context("collect refresh-provider fence candidates")?
+        };
+        let existing_aliases: HashSet<String> =
+            existing.iter().map(|(alias, _, _)| alias.clone()).collect();
+        let mut touched_aliases = Vec::new();
+        for (alias, issuer, client_id) in existing {
+            let unchanged = candidate_by_alias
+                .get(alias.as_str())
+                .is_some_and(|binding| binding.issuer == issuer && binding.client_id == client_id);
+            if !unchanged {
+                tx.execute(
+                    "UPDATE refresh_provider_bindings SET fence_ticket = ?1 WHERE alias = ?2",
+                    params![ticket, alias],
+                )
+                .with_context(|| format!("fence refresh-provider alias {alias}"))?;
+                touched_aliases.push(alias);
+            }
+        }
+
+        for binding in candidate {
+            if !existing_aliases.contains(&binding.alias) {
+                tx.execute(
+                    "INSERT INTO refresh_provider_bindings
+                         (alias, issuer, client_id, incarnation, fence_ticket)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        binding.alias,
+                        binding.issuer,
+                        binding.client_id,
+                        uuid::Uuid::new_v4().simple().to_string(),
+                        ticket
+                    ],
+                )
+                .with_context(|| format!("prepare new refresh-provider alias {}", binding.alias))?;
+                touched_aliases.push(binding.alias.clone());
+            }
+        }
+        tx.commit().context("commit refresh-provider fences")?;
+        Ok(RefreshProviderFence {
+            ticket,
+            touched_aliases,
+        })
+    }
+
+    /// Finalize only rows still carrying this fence's exact ticket. Every
+    /// association is checked before the first row is changed, so a stale
+    /// finalizer fails atomically and cannot clear a newer fence. Ticketed rows
+    /// are rotated when present in the policy that actually became accepted,
+    /// and removed when absent. Finalization never creates or mutates an
+    /// unticketed row.
+    pub fn finalize_refresh_provider_bindings(
+        &self,
+        fence: &RefreshProviderFence,
+        accepted: &[RefreshProviderBinding],
+    ) -> Result<()> {
+        let accepted_by_alias = Self::validated_refresh_bindings(accepted)?;
+        let mut conn = self.conn.lock();
+        Self::configure_refresh_metadata_writer(&conn)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .context("begin refresh-provider fence finalization")?;
+
+        for alias in &fence.touched_aliases {
+            let stored_ticket: Option<String> = tx
+                .query_row(
+                    "SELECT fence_ticket FROM refresh_provider_bindings WHERE alias = ?1",
+                    params![alias],
+                    |row| row.get(0),
+                )
+                .optional()
+                .context("verify refresh-provider fence association")?
+                .flatten();
+            if stored_ticket.as_deref() != Some(fence.ticket.as_str()) {
+                bail!("refresh-provider fence for alias {alias} is stale or absent");
+            }
+        }
+
+        for alias in &fence.touched_aliases {
+            if let Some(binding) = accepted_by_alias.get(alias.as_str()) {
+                let changed = tx
+                    .execute(
+                        "UPDATE refresh_provider_bindings
+                             SET issuer = ?1, client_id = ?2, incarnation = ?3,
+                                 fence_ticket = NULL
+                             WHERE alias = ?4 AND fence_ticket = ?5",
+                        params![
+                            binding.issuer,
+                            binding.client_id,
+                            uuid::Uuid::new_v4().simple().to_string(),
+                            alias,
+                            fence.ticket
+                        ],
+                    )
+                    .with_context(|| format!("finalize refresh-provider alias {alias}"))?;
+                if changed != 1 {
+                    bail!("refresh-provider fence for alias {alias} changed during finalization");
+                }
+            } else {
+                let changed = tx
+                    .execute(
+                        "DELETE FROM refresh_provider_bindings
+                             WHERE alias = ?1 AND fence_ticket = ?2",
+                        params![alias, fence.ticket],
+                    )
+                    .with_context(|| format!("remove finalized refresh-provider alias {alias}"))?;
+                if changed != 1 {
+                    bail!("refresh-provider fence for alias {alias} changed during finalization");
+                }
+            }
+        }
+        tx.commit()
+            .context("commit refresh-provider fence finalization")
+    }
+
+    fn validated_refresh_bindings(
+        bindings: &[RefreshProviderBinding],
+    ) -> Result<BTreeMap<&str, &RefreshProviderBinding>> {
+        let mut by_alias = BTreeMap::new();
+        for binding in bindings {
+            if binding.alias.trim().is_empty()
+                || binding.issuer.trim().is_empty()
+                || binding.client_id.trim().is_empty()
+            {
+                bail!("refresh-provider alias, issuer, and client ID must be non-empty");
+            }
+            if by_alias.insert(binding.alias.as_str(), binding).is_some() {
+                bail!("duplicate refresh-provider alias {}", binding.alias);
+            }
+        }
+        Ok(by_alias)
+    }
+
+    /// Configure and verify metadata-writer durability before any write
+    /// transaction begins. SQLite's synchronous setting is connection-local;
+    /// on-disk ledgers must use WAL and FULL synchronization. SQLite reports
+    /// `memory` for an in-memory test database, which is the permitted
+    /// non-durable exception.
+    fn configure_refresh_metadata_writer(conn: &Connection) -> Result<()> {
+        let database_path: String = conn
+            .query_row("PRAGMA database_list", [], |row| row.get(2))
+            .context("inspect refresh-provider ledger database")?;
+        if database_path.is_empty() {
+            let journal_mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .context("read in-memory refresh-provider journal mode")?;
+            if !journal_mode.eq_ignore_ascii_case("memory") {
+                bail!("in-memory refresh-provider ledger must use SQLite memory journal mode");
+            }
+        } else {
+            let journal_mode: String = conn
+                .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                .context("enable WAL for refresh-provider metadata")?;
+            if !journal_mode.eq_ignore_ascii_case("wal") {
+                bail!("on-disk refresh-provider ledger could not enable SQLite WAL mode");
+            }
+        }
+
+        conn.execute_batch("PRAGMA synchronous = FULL;")
+            .context("set FULL synchronization for refresh-provider metadata")?;
+        let synchronous: i64 = conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .context("verify FULL synchronization for refresh-provider metadata")?;
+        if synchronous != 2 {
+            bail!("SQLite did not enable FULL synchronization for refresh-provider metadata");
+        }
+        Ok(())
     }
 
     /// Delete every refresh grant whose provider entry is gone or now names a
@@ -4636,6 +4953,380 @@ mod tests {
             }
             .label(),
             "enroll:01234567"
+        );
+    }
+
+    // ── Refresh provider bindings (ADR-017) ──
+
+    fn provider_binding(alias: &str, issuer: &str, client_id: &str) -> RefreshProviderBinding {
+        RefreshProviderBinding {
+            alias: alias.to_string(),
+            issuer: issuer.to_string(),
+            client_id: client_id.to_string(),
+        }
+    }
+
+    fn provider_row(
+        led: &CertLedger,
+        alias: &str,
+    ) -> Option<(String, String, String, Option<String>)> {
+        led.conn
+            .lock()
+            .query_row(
+                "SELECT issuer, client_id, incarnation, fence_ticket
+                     FROM refresh_provider_bindings WHERE alias = ?1",
+                params![alias],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    #[test]
+    fn refresh_binding_reconciliation_preserves_only_unchanged_unfenced_incarnations() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = CertLedger::open(dir.path(), None).unwrap();
+        let accepted = [provider_binding("corp", "https://idp.example", "client-a")];
+
+        led.reconcile_refresh_provider_bindings(&accepted).unwrap();
+        let first = led
+            .lookup_refresh_provider_binding(&accepted[0])
+            .unwrap()
+            .expect("initial binding has an incarnation");
+        assert!(
+            led.lookup_refresh_provider_binding(&provider_binding(
+                "corp",
+                "https://other.example",
+                "client-a"
+            ))
+            .unwrap()
+            .is_none()
+        );
+
+        led.reconcile_refresh_provider_bindings(&accepted).unwrap();
+        assert_eq!(
+            led.lookup_refresh_provider_binding(&accepted[0]).unwrap(),
+            Some(first),
+            "an unchanged unfenced binding keeps its incarnation"
+        );
+    }
+
+    #[test]
+    fn managed_provider_binding_a_to_b_to_a_mints_distinct_incarnations() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = CertLedger::open(dir.path(), None).unwrap();
+        let a = provider_binding("corp", "https://idp.example", "client-a");
+        let b = provider_binding("corp", "https://idp.example", "client-b");
+        led.reconcile_refresh_provider_bindings(std::slice::from_ref(&a))
+            .unwrap();
+        let incarnation_a = led.lookup_refresh_provider_binding(&a).unwrap().unwrap();
+
+        let fence_ab = led
+            .prepare_refresh_provider_bindings(std::slice::from_ref(&b))
+            .unwrap();
+        assert!(led.lookup_refresh_provider_binding(&a).unwrap().is_none());
+        led.finalize_refresh_provider_bindings(&fence_ab, std::slice::from_ref(&b))
+            .unwrap();
+        let incarnation_b = led.lookup_refresh_provider_binding(&b).unwrap().unwrap();
+        assert_ne!(incarnation_a, incarnation_b);
+
+        let fence_ba = led
+            .prepare_refresh_provider_bindings(std::slice::from_ref(&a))
+            .unwrap();
+        led.finalize_refresh_provider_bindings(&fence_ba, std::slice::from_ref(&a))
+            .unwrap();
+        let restored = led.lookup_refresh_provider_binding(&a).unwrap().unwrap();
+        assert_ne!(incarnation_a, restored);
+        assert_ne!(incarnation_b, restored);
+    }
+
+    #[test]
+    fn restart_reconciliation_retires_a_pending_fence_even_when_original_binding_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = provider_binding("corp", "https://idp.example", "client-a");
+        let b = provider_binding("corp", "https://idp.example", "client-b");
+        let original_incarnation;
+        {
+            let led = CertLedger::open(dir.path(), None).unwrap();
+            led.reconcile_refresh_provider_bindings(std::slice::from_ref(&a))
+                .unwrap();
+            original_incarnation = led.lookup_refresh_provider_binding(&a).unwrap().unwrap();
+            led.prepare_refresh_provider_bindings(std::slice::from_ref(&b))
+                .unwrap();
+            assert!(led.lookup_refresh_provider_binding(&a).unwrap().is_none());
+        }
+
+        let restarted = CertLedger::open(dir.path(), None).unwrap();
+        restarted
+            .reconcile_refresh_provider_bindings(std::slice::from_ref(&a))
+            .unwrap();
+        let after_restart = restarted
+            .lookup_refresh_provider_binding(&a)
+            .unwrap()
+            .unwrap();
+        assert_ne!(original_incarnation, after_restart);
+        assert_eq!(provider_row(&restarted, "corp").unwrap().3, None);
+    }
+
+    #[test]
+    fn stale_refresh_provider_finalizer_cannot_clear_a_newer_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = CertLedger::open(dir.path(), None).unwrap();
+        let corp_a = provider_binding("corp", "https://idp.example", "client-a");
+        let corp_b = provider_binding("corp", "https://idp.example", "client-b");
+        let work_a = provider_binding("work", "https://work.example", "client-a");
+        let work_b = provider_binding("work", "https://work.example", "client-b");
+        let work_c = provider_binding("work", "https://work.example", "client-c");
+        led.reconcile_refresh_provider_bindings(&[corp_a.clone(), work_a.clone()])
+            .unwrap();
+        let incarnation_corp = led
+            .lookup_refresh_provider_binding(&corp_a)
+            .unwrap()
+            .unwrap();
+        let incarnation_work = led
+            .lookup_refresh_provider_binding(&work_a)
+            .unwrap()
+            .unwrap();
+        let stale = led
+            .prepare_refresh_provider_bindings(&[corp_b.clone(), work_b.clone()])
+            .unwrap();
+        // This newer preparation supersedes only `work`'s ticket, leaving the
+        // stale fence valid on the first alias in lexical order (`corp`).
+        let current = led
+            .prepare_refresh_provider_bindings(&[corp_a.clone(), work_c.clone()])
+            .unwrap();
+
+        assert!(
+            led.finalize_refresh_provider_bindings(&stale, &[corp_b, work_b])
+                .is_err()
+        );
+        assert_eq!(
+            provider_row(&led, "corp"),
+            Some((
+                "https://idp.example".to_string(),
+                "client-a".to_string(),
+                incarnation_corp,
+                Some(stale.ticket.clone()),
+            )),
+            "all ticket associations must validate before any row is changed"
+        );
+        assert_eq!(
+            provider_row(&led, "work"),
+            Some((
+                "https://work.example".to_string(),
+                "client-a".to_string(),
+                incarnation_work,
+                Some(current.ticket.clone()),
+            )),
+            "the newer fence remains untouched by stale finalization"
+        );
+        assert!(
+            led.lookup_refresh_provider_binding(&work_a)
+                .unwrap()
+                .is_none()
+        );
+
+        led.finalize_refresh_provider_bindings(&current, &[corp_a, work_c.clone()])
+            .unwrap();
+        assert!(
+            led.lookup_refresh_provider_binding(&work_c)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            led.lookup_refresh_provider_binding(&work_a)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reconciliation_removes_missing_aliases_and_restoration_rotates() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = CertLedger::open(dir.path(), None).unwrap();
+        let corp = provider_binding("corp", "https://idp.example", "client-a");
+        let work = provider_binding("work", "https://work.example", "client-a");
+        led.reconcile_refresh_provider_bindings(&[corp.clone(), work.clone()])
+            .unwrap();
+        let original = led.lookup_refresh_provider_binding(&corp).unwrap().unwrap();
+
+        led.reconcile_refresh_provider_bindings(std::slice::from_ref(&work))
+            .unwrap();
+        assert!(
+            led.lookup_refresh_provider_binding(&corp)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(provider_row(&led, "corp"), None);
+
+        led.reconcile_refresh_provider_bindings(&[corp.clone(), work])
+            .unwrap();
+        let restored = led.lookup_refresh_provider_binding(&corp).unwrap().unwrap();
+        assert_ne!(original, restored);
+    }
+
+    #[test]
+    fn managed_finalization_does_not_retire_another_pending_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = CertLedger::open(dir.path(), None).unwrap();
+        let corp_a = provider_binding("corp", "https://idp.example", "client-a");
+        let corp_b = provider_binding("corp", "https://idp.example", "client-b");
+        let work_a = provider_binding("work", "https://work.example", "client-a");
+        let work_b = provider_binding("work", "https://work.example", "client-b");
+        led.reconcile_refresh_provider_bindings(&[corp_a.clone(), work_a.clone()])
+            .unwrap();
+        let other_fence = led
+            .prepare_refresh_provider_bindings(&[corp_a.clone(), work_b])
+            .unwrap();
+        let own_fence = led
+            .prepare_refresh_provider_bindings(&[corp_b.clone(), work_a.clone()])
+            .unwrap();
+
+        led.finalize_refresh_provider_bindings(&own_fence, &[corp_b.clone(), work_a.clone()])
+            .unwrap();
+        assert!(
+            led.lookup_refresh_provider_binding(&corp_b)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            led.lookup_refresh_provider_binding(&work_a)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            provider_row(&led, "work").unwrap().3,
+            Some(other_fence.ticket),
+            "finalizing one operation cannot clear a different pending fence"
+        );
+    }
+
+    #[test]
+    fn preparation_fences_additions_until_finalization_and_metadata_writes_are_full_sync_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = CertLedger::open(dir.path(), None).unwrap();
+        let addition = provider_binding("new", "https://idp.example", "client-a");
+        let fence = led
+            .prepare_refresh_provider_bindings(std::slice::from_ref(&addition))
+            .unwrap();
+
+        let placeholder = provider_row(&led, "new").expect("addition is durably prepared");
+        assert_eq!(placeholder.0, addition.issuer);
+        assert_eq!(placeholder.1, addition.client_id);
+        assert!(!placeholder.2.is_empty(), "placeholder has an incarnation");
+        assert_eq!(placeholder.3.as_deref(), Some(fence.ticket.as_str()));
+        assert!(
+            led.lookup_refresh_provider_binding(&addition)
+                .unwrap()
+                .is_none(),
+            "a fenced placeholder must not be visible as a current binding"
+        );
+        assert_eq!(fence.touched_aliases, std::slice::from_ref(&addition.alias));
+
+        led.finalize_refresh_provider_bindings(&fence, std::slice::from_ref(&addition))
+            .unwrap();
+        let current_incarnation = led
+            .lookup_refresh_provider_binding(&addition)
+            .unwrap()
+            .expect("finalized addition has a current incarnation");
+        assert_ne!(current_incarnation, placeholder.2);
+        assert_eq!(provider_row(&led, "new").unwrap().3, None);
+
+        let conn = led.conn.lock();
+        let sync: i64 = conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        let journal: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sync, 2, "metadata writer must verify synchronous=FULL");
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+    }
+
+    #[test]
+    fn replaying_finalized_add_after_removal_cannot_resurrect_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = CertLedger::open(dir.path(), None).unwrap();
+        let addition = provider_binding("new", "https://idp.example", "client-a");
+        let add_fence = led
+            .prepare_refresh_provider_bindings(std::slice::from_ref(&addition))
+            .unwrap();
+        led.finalize_refresh_provider_bindings(&add_fence, std::slice::from_ref(&addition))
+            .unwrap();
+        assert!(provider_row(&led, "new").is_some());
+
+        let remove_fence = led.prepare_refresh_provider_bindings(&[]).unwrap();
+        assert_eq!(
+            remove_fence.touched_aliases,
+            std::slice::from_ref(&addition.alias)
+        );
+        led.finalize_refresh_provider_bindings(&remove_fence, &[])
+            .unwrap();
+        assert_eq!(provider_row(&led, "new"), None);
+
+        assert!(
+            led.finalize_refresh_provider_bindings(&add_fence, std::slice::from_ref(&addition))
+                .is_err(),
+            "the old addition finalizer no longer owns a touched row"
+        );
+        assert_eq!(provider_row(&led, "new"), None);
+        assert!(
+            led.lookup_refresh_provider_binding(&addition)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn restart_reconciles_crashed_pending_addition_against_accepted_policy() {
+        let addition = provider_binding("new", "https://idp.example", "client-a");
+
+        let absent_dir = tempfile::tempdir().unwrap();
+        {
+            let led = CertLedger::open(absent_dir.path(), None).unwrap();
+            let fence = led
+                .prepare_refresh_provider_bindings(std::slice::from_ref(&addition))
+                .unwrap();
+            assert_eq!(provider_row(&led, "new").unwrap().3, Some(fence.ticket));
+            assert!(
+                led.lookup_refresh_provider_binding(&addition)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let absent_restart = CertLedger::open(absent_dir.path(), None).unwrap();
+        absent_restart
+            .reconcile_refresh_provider_bindings(&[])
+            .unwrap();
+        assert_eq!(provider_row(&absent_restart, "new"), None);
+
+        let accepted_dir = tempfile::tempdir().unwrap();
+        let prepared_incarnation;
+        {
+            let led = CertLedger::open(accepted_dir.path(), None).unwrap();
+            led.prepare_refresh_provider_bindings(std::slice::from_ref(&addition))
+                .unwrap();
+            prepared_incarnation = provider_row(&led, "new").unwrap().2;
+            assert!(
+                led.lookup_refresh_provider_binding(&addition)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let accepted_restart = CertLedger::open(accepted_dir.path(), None).unwrap();
+        accepted_restart
+            .reconcile_refresh_provider_bindings(std::slice::from_ref(&addition))
+            .unwrap();
+        let accepted_row = provider_row(&accepted_restart, "new").unwrap();
+        assert_eq!(accepted_row.0, addition.issuer);
+        assert_eq!(accepted_row.1, addition.client_id);
+        assert_ne!(accepted_row.2, prepared_incarnation);
+        assert_eq!(accepted_row.3, None);
+        assert!(
+            accepted_restart
+                .lookup_refresh_provider_binding(&addition)
+                .unwrap()
+                .is_some()
         );
     }
 
