@@ -800,6 +800,11 @@ impl LiveSessionRefreshScope {
     }
 }
 
+enum RefreshBoundary {
+    Idle(tokio::sync::OwnedMutexGuard<()>),
+    NextTurn(super::session::NextModelReservation),
+}
+
 /// A provider/resolver view built from a candidate `Config` while the
 /// corresponding session generation lock is held. The guard deliberately
 /// travels with the values until they are published after the config commit.
@@ -811,7 +816,7 @@ struct PreparedLiveSessionRefresh {
     /// under the same ID in the meantime (`session/new`, ACP rehydration), so
     /// stale work cannot mutate a successor session.
     session_generation: u64,
-    _model_provider_update: tokio::sync::OwnedMutexGuard<()>,
+    boundary: RefreshBoundary,
     // None retains ordering through publication without rebuilding an unchanged model.
     model_update: Option<crate::agent::agent::PreparedModelUpdate>,
     /// New `model_provider` override value for a session whose stored override
@@ -7708,6 +7713,14 @@ impl RpcDispatcher {
         // measures idle time from here, not from the turn's start.
         self.ctx.sessions.touch(sid).await;
 
+        // Provider work and checkpointing have drained. Acknowledge a
+        // replacement only after installation, before the terminal event.
+        // If this task drops early, the next admission drains the same slot.
+        self.ctx
+            .sessions
+            .install_next_model(sid, &_model_provider_generation)
+            .await;
+
         // Keep the terminal count aligned with session/new and session/messages:
         // it is the durable projected conversation length, not the number of
         // visible TUI bubbles or local user turns. The store maintains this
@@ -10338,9 +10351,9 @@ impl RpcDispatcher {
         for verb in [Verb::Create, Verb::Delete] {
             self.require_additional_grant(method, Resource::Config, verb)?;
         }
-        let previous = self.ctx.config.read().clone();
-        let mut candidate = Box::new(previous.clone());
-        editor::stage_persisted(&mut candidate, edit)
+        let previous = Box::new(self.ctx.config.read().clone());
+        let mut candidate = previous.clone();
+        Box::pin(editor::stage_persisted(&mut candidate, edit))
             .await
             .map_err(|error| rpc_err(INVALID_PARAMS, format!("{error:#}")))?;
         // A model can change without its connection changing. Match the real
@@ -10812,37 +10825,31 @@ impl RpcDispatcher {
                 continue;
             }
 
-            // Acquire the per-session ordering boundary. This serialises
-            // with session/configure so the state we read afterwards
-            // reflects any configure that committed before this point.
-            // The guard is BOUND (not dropped): it is moved into
-            // `PreparedLiveSessionRefresh` and held through publication, so
-            // preparation and apply are one ordered transition.
-            //
-            // The wait is bounded: a session in scope that is mid-turn holds
-            // this guard until the turn ends, and parking here would stall
-            // the issuing connection's dispatcher and every config writer
-            // behind `config_write_lock`. Refusing drops the candidate
-            // config and every guard acquired so far, so nothing commits.
-            let model_provider_update = match ctx
-                .sessions
-                .lock_model_provider_update_with_timeout(
-                    &session_id,
-                    SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT,
-                )
-                .await
-            {
-                Ok(guard) => guard,
-                Err(crate::rpc::session::WaitForProviderUpdateError::SessionNotFound) => continue,
-                Err(crate::rpc::session::WaitForProviderUpdateError::Timeout) => {
-                    return Err(rpc_err(
-                        SESSION_BUSY,
-                        format!(
-                            "Config update cannot refresh live session `{session_id}` while it \
-                             is running a turn; retry after the turn finishes"
-                        ),
-                    ));
-                }
+            // Only an agent-default edit can bypass the running turn. The
+            // session override is stable under the config writer lock. A
+            // registry or route rewrite still needs the active selection.
+            let boundary = tokio::select! {
+                biased;
+                result = ctx.sessions.lock_model_provider_update_with_timeout(
+                    &session_id, SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT,
+                ) => match result {
+                    Ok(guard) => RefreshBoundary::Idle(guard),
+                    Err(crate::rpc::session::WaitForProviderUpdateError::SessionNotFound) => continue,
+                    Err(crate::rpc::session::WaitForProviderUpdateError::Timeout) => {
+                        return Err(rpc_err(
+                            SESSION_BUSY,
+                            format!(
+                                "Config update cannot refresh live session `{session_id}` while it \
+                                 is running a turn; retry after the turn finishes"
+                            ),
+                        ));
+                    }
+                },
+                reservation = ctx.sessions.reserve_next_model(&session_id, session_generation),
+                    if matches!(scope, LiveSessionRefreshScope::Agent(_)) => match reservation {
+                        Some(slot) => RefreshBoundary::NextTurn(slot),
+                        None => continue,
+                    },
             };
 
             // Re-verify the session has not been replaced while we waited
@@ -10868,12 +10875,19 @@ impl RpcDispatcher {
                 continue;
             };
             let mut binding_overrides = overrides.clone();
-            if let Some((active_ref, active_model_override)) =
-                agent.lock().await.model_selection_override(
+            let active_selection = match &boundary {
+                RefreshBoundary::Idle(_) => agent.lock().await.model_selection_override(
                     overrides.model_provider.as_deref(),
                     overrides.model.as_deref(),
-                )
-            {
+                ),
+                RefreshBoundary::NextTurn(reservation)
+                    if overrides.model_provider.is_none() && overrides.model.is_none() =>
+                {
+                    reservation.selection.active_override.clone()
+                }
+                RefreshBoundary::NextTurn(_) => None,
+            };
+            if let Some((active_ref, active_model_override)) = active_selection {
                 binding_overrides.model_provider = Some(active_ref);
                 binding_overrides.model = active_model_override;
             }
@@ -10917,7 +10931,7 @@ impl RpcDispatcher {
                     session_id,
                     application_paths: Vec::new(),
                     session_generation,
-                    _model_provider_update: model_provider_update,
+                    boundary,
                     model_update: None,
                     override_migration: None,
                 });
@@ -10980,7 +10994,7 @@ impl RpcDispatcher {
                     .collect(),
                 session_id,
                 session_generation,
-                _model_provider_update: model_provider_update,
+                boundary,
                 model_update: Some(model_update),
                 override_migration,
             });
@@ -10998,18 +11012,32 @@ impl RpcDispatcher {
                 session_id,
                 application_paths,
                 session_generation,
-                _model_provider_update,
+                boundary,
                 model_update,
                 override_migration,
             } = refresh;
-            let Some(model_update) = model_update else {
-                continue;
-            };
             if revision
                 .is_some_and(|revision| ctx.config_authority.published_revision() != revision)
             {
                 continue;
             }
+            let boundary = match boundary {
+                RefreshBoundary::NextTurn(mut reservation) => {
+                    // The slot belongs to this incarnation. A later write
+                    // replaces it, and the ledger ignores stale completions.
+                    *reservation.slot = model_update.map(|update| super::session::NextModel {
+                        update,
+                        authority: ctx.config_authority.clone(),
+                        revision,
+                        paths: application_paths,
+                    });
+                    continue;
+                }
+                RefreshBoundary::Idle(guard) => guard,
+            };
+            let Some(model_update) = model_update else {
+                continue;
+            };
             // Migrate the stored override first so the session's own reference
             // and the provider box it is about to receive name the same alias
             // for the whole publication, still under this session's guard.
@@ -11022,6 +11050,7 @@ impl RpcDispatcher {
                 .sessions
                 .apply_model_provider(&session_id, session_generation, model_update)
                 .await;
+            drop(boundary);
             if let Some(revision) = revision {
                 ctx.config_authority.complete_application(
                     revision,
@@ -45099,6 +45128,55 @@ model = "before"
             "fast-model",
             "provider-scoped refresh must not collapse the selected nested model to models.default"
         );
+    }
+
+    #[tokio::test]
+    async fn config_set_agent_default_waits_for_pin_and_preserves_an_explicit_switch() {
+        for explicit_switch in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = make_model_refresh_test_config(&tmp);
+            add_tool_switch_test_provider(&mut config);
+            let dispatcher = make_config_set_test_dispatcher(config);
+            let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+            let sessions = &dispatcher.ctx.sessions;
+            let turn = sessions.lock_model_provider_update(&sid).await.unwrap();
+            let agent = sessions.get_agent(&sid).await.unwrap();
+            let pinned = agent.lock().await.turn_model_pinned.clone().unwrap();
+            let params = json!({
+                "prop": "agents.test-agent.model_provider",
+                "value": "openai.tool_provider",
+            });
+            // The writer arrives between admission and route selection.
+            let waiting = sessions.model_provider_update_waiting();
+            let mut write = Box::pin(dispatcher.handle_config_set(&params));
+            tokio::select! {
+                result = &mut write => panic!("write before pin: {result:?}"),
+                _ = waiting.notified() => {}
+            }
+            pinned.send_replace(Some(Default::default()));
+            write
+                .await
+                .expect("edit must finish before the turn guard drops");
+            assert_eq!(model_name_for_session(&dispatcher, &sid).await, "old-model");
+            if explicit_switch {
+                switch_model_for_session(
+                    &dispatcher,
+                    &sid,
+                    "openai.tool_provider",
+                    "explicit-tool-model",
+                )
+                .await;
+            }
+            pinned.send_replace(None);
+            drop(turn);
+            let _next = sessions.lock_model_provider_update(&sid).await.unwrap();
+            let expected = if explicit_switch {
+                "explicit-tool-model"
+            } else {
+                "tool-model"
+            };
+            assert_eq!(model_name_for_session(&dispatcher, &sid).await, expected);
+        }
     }
 
     #[tokio::test]

@@ -14,3 +14,34 @@ through the migration boundary, while offline edits, including the
 `model_routing_config` agent tool, require the current V5 file. Versioned
 backups preserve the old file; rollback to a V4 binary requires its
 pre-upgrade configuration backup.
+
+## Change one agent's default
+
+With the supervised daemon running, choose an exact chat model key from the
+registry. For an agent named `research` and a configured model named
+`chat.local`, run `zeroclaw config set agents.research.model_provider chat.local`.
+The CLI routes the edit to the daemon's `config/set` handler.
+
+An active RPC turn finishes with its current provider, including replies to
+tools and retries. The session can accept the replacement while the turn
+streams. Its `config/status` record for the saved revision stays `pending`
+until the agent installs the binding. An `applied_live` record means the
+session can use that binding on the next turn. An explicit selection in the
+session takes precedence over its agent's default. Check the session's own
+record when the daemon also reports a queued reload for other consumers.
+
+This handoff covers a direct agent-default edit. A change to a shared
+connection, a route, or several fields together can still require an idle
+session or a full reload. A hand edit to the file takes effect on the next
+load or reload. See [application status](./config-lifecycle.md#application-status).
+
+## Restore a V4 installation
+
+Before upgrading, keep the old binary and a private copy of the config.
+Record the path of the versioned backup created on the first rewrite,
+normally `config.toml.v4.backup`. If a backup already exists, use the path
+reported for this migration. To downgrade, stop the new daemon, preserve
+the V5 file separately, restore the V4 backup as `config.toml` with its
+owner-only permissions, and start the V4 binary. Reapply any later edits
+using V4 profile names. Clear or reselect any session overrides that only
+exist in V5. See [rollback and repair](./config-lifecycle.md#rollback-and-repair).
