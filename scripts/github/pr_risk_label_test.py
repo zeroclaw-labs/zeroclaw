@@ -27,9 +27,9 @@ HEAD = "a" * 40
 BASE = "b" * 40
 MERGE_BASE = "d" * 40
 EXPECTED_HIGH_GLOBS = (
-    "crates/zeroclaw-runtime/src/security/**",
-    "crates/zeroclaw-runtime/src/approval/**",
-    "crates/zeroclaw-runtime/src/trust/**",
+    "crates/zeroclaw-security/src/security/**",
+    "crates/zeroclaw-security/src/approval/**",
+    "src/trust/**",
     "crates/zeroclaw-providers/src/auth/**",
     "wit/**",
     ".cargo/**",
@@ -748,7 +748,7 @@ class RiskClassifierTest(unittest.TestCase):
             self.assertIn('"path": "wit/```escape.wit"', text)
 
     def test_9530_positive_test_only_rust_high_path_proposes_medium(self) -> None:
-        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        path = "crates/zeroclaw-security/src/security/policy.rs"
         api = FakeAPI(pull(), [changed_file(path, 1, 1, TEST_PATCH)])
         api.add_source(path, BASE, TEST_SOURCE)
         api.add_source(path, HEAD, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(1, 2)"))
@@ -757,7 +757,7 @@ class RiskClassifierTest(unittest.TestCase):
         self.assertTrue(report["exception_9530"]["applied"])
 
     def test_9530_negative_cases_propose_high(self) -> None:
-        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        path = "crates/zeroclaw-security/src/security/policy.rs"
         cases = [
             ("missing patch", changed_file(path, 1, 1, None), TEST_SOURCE, TEST_SOURCE),
             (
@@ -878,7 +878,7 @@ pub fn allowed() -> bool {
                 self.assertFalse(report["exception_9530"]["applied"])
 
     def test_9530_negative_statuses_and_mixed_files_propose_high(self) -> None:
-        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        path = "crates/zeroclaw-security/src/security/policy.rs"
         for status in ("added", "removed", "renamed", "copied"):
             with self.subTest(status=status):
                 file = changed_file(path, 1, 1, TEST_PATCH, status=status)
@@ -904,7 +904,7 @@ pub fn allowed() -> bool {
 
     def test_9530_source_proof_has_bounded_file_count(self) -> None:
         files = [
-            changed_file(f"crates/zeroclaw-runtime/src/security/policy_{index}.rs", 1, 1, TEST_PATCH)
+            changed_file(f"crates/zeroclaw-security/src/security/policy_{index}.rs", 1, 1, TEST_PATCH)
             for index in range(classifier.MAX_TEST_ONLY_SOURCE_FILES + 1)
         ]
         report = evaluate(FakeAPI(pull(), files))
@@ -913,7 +913,7 @@ pub fn allowed() -> bool {
         self.assertIn("too many high-risk Rust files", report["exception_9530"]["detail"])
 
     def test_9530_malformed_source_and_patch_mismatch_propose_high(self) -> None:
-        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        path = "crates/zeroclaw-security/src/security/policy.rs"
         report = evaluate(FakeAPI(pull(), [changed_file(path, 1, 1, TEST_PATCH)]))
         self.assertEqual(report["proposed_risk"], "risk:high")
 
@@ -924,7 +924,7 @@ pub fn allowed() -> bool {
         self.assertEqual(report["proposed_risk"], "risk:high")
 
     def test_9530_lexer_does_not_extend_test_scope_through_literals_or_comments(self) -> None:
-        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        path = "crates/zeroclaw-security/src/security/policy.rs"
         base_source = '''mod outer {
     #[cfg(test)]
     mod tests {

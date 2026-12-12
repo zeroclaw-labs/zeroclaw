@@ -9,6 +9,10 @@ against regression.
 Set the default suite directory and execution mode in the top-level `[eval]`
 table in `config.toml`.
 
+Leave `runtime_profiles.<alias>.eval.enabled` set to false. Enabling this
+reserved option fails configuration validation because agent turns do not
+perform response-quality scoring or retries based on a quality threshold.
+
 ## Modes
 
 | Mode | What it does | Cost | CI |

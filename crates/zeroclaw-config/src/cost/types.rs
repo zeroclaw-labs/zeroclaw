@@ -110,7 +110,6 @@ impl TokenUsage {
     /// A non-positive write rate keeps the historical behavior — cache
     /// writes stay inside the plain uncached-input band at the input rate —
     /// so sheets without a write rate reproduce yesterday's totals exactly.
-    #[allow(clippy::too_many_arguments)]
     pub fn new_with_cache_write(
         model: impl Into<String>,
         input_tokens: u64,
