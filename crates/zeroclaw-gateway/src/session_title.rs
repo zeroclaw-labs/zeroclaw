@@ -99,13 +99,15 @@ pub(crate) struct TitleRequest {
     session_id: String,
     route: TitleRoute,
     excerpt: String,
+    /// The transcript the excerpt was read from; a reset replaces it.
+    transcript: Option<i64>,
 }
 
 /// How a title request ended.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TitleOutcome {
     Stored(String),
-    /// A rename, an earlier title or a delete reached the session first.
+    /// A rename, an earlier title, a reset or a delete reached the session first.
     Superseded,
     /// The model answered with nothing usable as a title.
     Unusable,
@@ -148,6 +150,7 @@ pub(crate) fn plan_title<'a>(
         return TitlePlan::NotYet;
     };
     TitlePlan::Request(TitleRequest {
+        transcript: backend.transcript_token(session_key),
         backend: Arc::clone(backend),
         session_key: session_key.to_string(),
         session_id: session_id.to_string(),
@@ -196,7 +199,7 @@ impl TitleRequest {
         };
         match self
             .backend
-            .set_generated_session_title(&self.session_key, &title)
+            .set_generated_session_title(&self.session_key, &title, self.transcript)
         {
             Ok(true) => TitleOutcome::Stored(title),
             Ok(false) => TitleOutcome::Superseded,
@@ -510,6 +513,51 @@ mod tests {
         let meta = backend.get_session_metadata(KEY).unwrap();
         assert_eq!(meta.name.as_deref(), Some("Billing DB"));
         assert_eq!(meta.title, None);
+    }
+
+    #[tokio::test]
+    async fn a_title_that_arrives_after_a_reset_is_discarded() {
+        let (_tmp, backend) = backend_with_turn();
+        let pending = request(&backend);
+        assert_eq!(backend.clear_messages(KEY).unwrap(), 2);
+
+        let outcome = pending
+            .run_with(&answering("Postgres migration"), "test-model", None)
+            .await;
+
+        assert_eq!(outcome, TitleOutcome::Superseded);
+        assert_eq!(listed_title(&backend), None);
+
+        // The cleared session is titled from its own next messages.
+        backend.append(KEY, &ChatMessage::user(OPENING)).unwrap();
+        assert!(matches!(plan(&backend, true), TitlePlan::Request(_)));
+    }
+
+    #[tokio::test]
+    async fn a_title_still_lands_when_a_later_turn_rewrites_the_transcript() {
+        let (_tmp, backend) = backend_with_turn();
+        let pending = request(&backend);
+        let later_turn = [
+            ChatMessage::user(OPENING),
+            ChatMessage::assistant("Start with a dry run."),
+            ChatMessage::user("And the rollback plan?"),
+            ChatMessage::assistant("Keep the old cluster for a week."),
+        ];
+        assert!(
+            backend
+                .replace_conversation_state_if_exists(KEY, &later_turn, false)
+                .unwrap()
+        );
+
+        let outcome = pending
+            .run_with(&answering("Postgres migration"), "test-model", None)
+            .await;
+
+        assert_eq!(outcome, TitleOutcome::Stored("Postgres migration".into()));
+        assert_eq!(
+            listed_title(&backend).as_deref(),
+            Some("Postgres migration")
+        );
     }
 
     #[tokio::test]

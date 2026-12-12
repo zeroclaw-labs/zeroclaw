@@ -260,15 +260,26 @@ pub trait SessionBackend: Send + Sync {
         false
     }
 
+    /// Identifies the session's current transcript: it changes only when the
+    /// transcript is cleared, not when a turn appends to or rewrites it, so a
+    /// caller can tell later that the conversation it read is gone. `None`
+    /// for a missing session and for backends that don't track one.
+    fn transcript_token(&self, _session_key: &str) -> Option<i64> {
+        None
+    }
+
     /// Record a generated topic title for an existing session that has
-    /// neither a name nor a title yet, in one conditional write so a rename
-    /// or delete that lands first wins. Returns whether the title was stored.
-    /// Never creates a session row. Backends without title storage store
-    /// nothing and return `Ok(false)`.
+    /// neither a name nor a title yet, in one conditional write so a rename,
+    /// delete or transcript reset that lands first wins. `transcript` is the
+    /// [`Self::transcript_token`] read when the title was requested; a title
+    /// written for another transcript is discarded. Returns whether the title
+    /// was stored. Never creates a session row. Backends without title
+    /// storage store nothing and return `Ok(false)`.
     fn set_generated_session_title(
         &self,
         _session_key: &str,
         _title: &str,
+        _transcript: Option<i64>,
     ) -> std::io::Result<bool> {
         Ok(false)
     }

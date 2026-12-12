@@ -4441,7 +4441,11 @@ pub(crate) mod tests {
         }
         assert!(
             backend
-                .set_generated_session_title("gw_titled", "Postgres migration")
+                .set_generated_session_title(
+                    "gw_titled",
+                    "Postgres migration",
+                    backend.transcript_token("gw_titled"),
+                )
                 .unwrap()
         );
         backend.set_session_name("gw_named", "Billing DB").unwrap();

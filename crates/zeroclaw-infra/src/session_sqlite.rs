@@ -227,6 +227,10 @@ impl SqliteSessionBackend {
                 "title",
                 "ALTER TABLE session_metadata ADD COLUMN title TEXT",
             ),
+            (
+                "transcript_generation",
+                "ALTER TABLE session_metadata ADD COLUMN transcript_generation INTEGER NOT NULL DEFAULT 0",
+            ),
         ] {
             Self::ensure_metadata_column(&tx, column, ddl)?;
         }
@@ -1319,7 +1323,7 @@ impl SessionBackend for SqliteSessionBackend {
         // survive to misclassify the next first message. A generated title
         // described the cleared transcript, so it goes too; a name stays.
         conn.execute(
-            "UPDATE session_metadata SET message_count = 0, last_activity = ?1, trim_breadcrumb = NULL, title = NULL WHERE session_key = ?2",
+            "UPDATE session_metadata SET message_count = 0, last_activity = ?1, trim_breadcrumb = NULL, title = NULL, transcript_generation = transcript_generation + 1 WHERE session_key = ?2",
             params![Utc::now().to_rfc3339(), session_key],
         )
         .map_err(std::io::Error::other)?;
@@ -1544,21 +1548,37 @@ impl SessionBackend for SqliteSessionBackend {
         true
     }
 
-    fn set_generated_session_title(&self, session_key: &str, title: &str) -> std::io::Result<bool> {
+    fn transcript_token(&self, session_key: &str) -> Option<i64> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT transcript_generation FROM session_metadata WHERE session_key = ?1",
+            params![session_key],
+            |row| row.get(0),
+        )
+        .ok()
+    }
+
+    fn set_generated_session_title(
+        &self,
+        session_key: &str,
+        title: &str,
+        transcript: Option<i64>,
+    ) -> std::io::Result<bool> {
         if title.is_empty() {
             return Ok(false);
         }
         let conn = self.conn.lock();
-        // One conditional UPDATE: a rename, an earlier title or a delete that
-        // reached the row first leaves it untouched, and a missing row is
-        // never created.
+        // One conditional UPDATE: a rename, an earlier title, a delete or a
+        // transcript reset that reached the row first leaves it untouched,
+        // and a missing row is never created.
         let changed = conn
             .execute(
                 "UPDATE session_metadata SET title = ?1
                  WHERE session_key = ?2
                    AND (name IS NULL OR name = '')
-                   AND (title IS NULL OR title = '')",
-                params![title, session_key],
+                   AND (title IS NULL OR title = '')
+                   AND transcript_generation IS ?3",
+                params![title, session_key, transcript],
             )
             .map_err(std::io::Error::other)?;
         Ok(changed > 0)
@@ -3738,13 +3758,27 @@ mod tests {
         assert!(backend.stores_generated_titles());
 
         // No row: nothing is created.
-        assert!(!backend.set_generated_session_title("missing", "T").unwrap());
+        assert!(
+            !backend
+                .set_generated_session_title("missing", "T", None)
+                .unwrap()
+        );
         assert!(!backend.session_exists("missing"));
 
         backend.append("s1", &ChatMessage::user("hello")).unwrap();
-        assert!(!backend.set_generated_session_title("s1", "").unwrap());
-        assert!(backend.set_generated_session_title("s1", "First").unwrap());
-        assert!(!backend.set_generated_session_title("s1", "Second").unwrap());
+        let t1 = backend.transcript_token("s1");
+        assert!(t1.is_some());
+        assert!(!backend.set_generated_session_title("s1", "", t1).unwrap());
+        assert!(
+            backend
+                .set_generated_session_title("s1", "First", t1)
+                .unwrap()
+        );
+        assert!(
+            !backend
+                .set_generated_session_title("s1", "Second", t1)
+                .unwrap()
+        );
         let meta = backend.get_session_metadata("s1").unwrap();
         assert_eq!(meta.title.as_deref(), Some("First"));
         assert_eq!(meta.name, None);
@@ -3753,7 +3787,7 @@ mod tests {
         backend.set_session_name("s2", "Named").unwrap();
         assert!(
             !backend
-                .set_generated_session_title("s2", "Generated")
+                .set_generated_session_title("s2", "Generated", backend.transcript_token("s2"))
                 .unwrap()
         );
         let meta = backend.get_session_metadata("s2").unwrap();
@@ -3768,7 +3802,7 @@ mod tests {
         backend.append("s1", &ChatMessage::user("hello")).unwrap();
         assert!(
             backend
-                .set_generated_session_title("s1", "Old topic")
+                .set_generated_session_title("s1", "Old topic", backend.transcript_token("s1"))
                 .unwrap()
         );
         backend.append("s2", &ChatMessage::user("hello")).unwrap();
@@ -3785,9 +3819,73 @@ mod tests {
         // The cleared session can be titled again.
         assert!(
             backend
-                .set_generated_session_title("s1", "New topic")
+                .set_generated_session_title("s1", "New topic", backend.transcript_token("s1"))
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn a_generated_title_for_a_cleared_transcript_is_not_stored() {
+        let tmp = TempDir::new().unwrap();
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        backend.append("s1", &ChatMessage::user("hello")).unwrap();
+        backend.append("s2", &ChatMessage::user("hello")).unwrap();
+        let requested = backend.transcript_token("s1");
+        assert!(requested.is_some());
+
+        // Appending and rewriting the transcript, as every turn does, keep it.
+        backend.append("s1", &ChatMessage::assistant("hi")).unwrap();
+        let turn = [ChatMessage::user("hello"), ChatMessage::assistant("hi")];
+        assert!(
+            backend
+                .replace_conversation_state_if_exists("s1", &turn, false)
+                .unwrap()
+        );
+        assert_eq!(backend.transcript_token("s1"), requested);
+
+        // Clearing it replaces it, even when the next message follows at once.
+        backend.clear_messages("s1").unwrap();
+        backend.append("s1", &ChatMessage::user("new")).unwrap();
+        assert_ne!(backend.transcript_token("s1"), requested);
+        assert!(
+            !backend
+                .set_generated_session_title("s1", "Stale", requested)
+                .unwrap()
+        );
+        assert_eq!(backend.get_session_metadata("s1").unwrap().title, None);
+        assert!(
+            backend
+                .set_generated_session_title("s1", "Fresh", backend.transcript_token("s1"))
+                .unwrap()
+        );
+        // Another session's reset does not change this one's token.
+        let before = backend.transcript_token("s2");
+        backend.clear_messages("s1").unwrap();
+        assert_eq!(backend.transcript_token("s2"), before);
+    }
+
+    #[test]
+    fn schema_migration_adds_the_transcript_generation_column() {
+        let tmp = TempDir::new().unwrap();
+        let sessions_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let conn = Connection::open(sessions_dir.join("sessions.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_metadata (
+                session_key TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                last_activity TEXT NOT NULL,
+                message_count INTEGER NOT NULL DEFAULT 0,
+                name TEXT
+            );
+            INSERT INTO session_metadata VALUES
+                ('legacy', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', 0, NULL);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
+        assert_eq!(backend.transcript_token("legacy"), Some(0));
     }
 
     #[test]
