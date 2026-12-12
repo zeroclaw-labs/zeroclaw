@@ -21,6 +21,28 @@ model = "my-model"
 tool_result_image_policy = "omit"
 ```
 
+### Example: Rapid-MLX on Apple Silicon
+
+[Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) serves MLX models on Apple Silicon Macs behind an OpenAI-compatible API, so it uses the `custom` slot. Start the server:
+
+<div class="os-tabs-src">
+
+#### sh
+
+```sh
+rapid-mlx serve qwen3.5-4b-4bit --port 8000
+```
+
+</div>
+
+Then point a `custom` alias at it and reference that alias from an agent's `model_provider` (here `custom.rapidmlx`). No API key is needed for the default localhost server:
+
+```toml
+[providers.models.custom.rapidmlx]
+uri = "http://127.0.0.1:8000/v1"
+model = "qwen3.5-4b-4bit"
+```
+
 ### Native tool calling
 
 This section applies to `custom` aliases on the **chat-completions** wire (`wire_api` unset or `"chat_completions"`). The `custom` slot defaults to **text-fallback**: ZeroClaw describes the tools in the system prompt and parses the model's `<tool_call>` XML from the reply instead of sending OpenAI `tools` in the request. A gateway that speaks the OpenAI tool-calling protocol should opt in per alias:

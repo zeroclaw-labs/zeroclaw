@@ -195,10 +195,7 @@ pub fn load_routines_from_file(path: &std::path::Path) -> Vec<Routine> {
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                         .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                    &format!(
-                        "Failed to parse routines file {}",
-                        path.display().to_string()
-                    )
+                    &format!("Failed to parse routines file {}", path.display())
                 );
                 Vec::new()
             }
@@ -208,7 +205,7 @@ pub fn load_routines_from_file(path: &std::path::Path) -> Vec<Routine> {
                 DEBUG,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                &format!("Routines file not found at {}", path.display().to_string())
+                &format!("Routines file not found at {}", path.display())
             );
             Vec::new()
         }
