@@ -3614,7 +3614,11 @@ fn soft_wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.min(u16::MAX as usize) as u16;
     crate::input_bar::wrap_visual_lines(text, width)
         .into_iter()
-        .map(|line| text[line.start..line.end].to_string())
+        .map(|line| {
+            text.get(line.start..line.end)
+                .unwrap_or_default()
+                .to_string()
+        })
         .collect()
 }
 
