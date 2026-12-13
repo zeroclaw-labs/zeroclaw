@@ -1619,12 +1619,8 @@ impl CostStorage {
 
         self.fold_appended_record(&record);
 
-        let sync_result = sync_file(&file).with_context(|| {
-            format!(
-                "Failed to sync cost storage at {}",
-                self.path.display().to_string()
-            )
-        });
+        let sync_result = sync_file(&file)
+            .with_context(|| format!("Failed to sync cost storage at {}", self.path.display()));
 
         Ok(match sync_result {
             Ok(()) => AppendOutcome::Synced,
@@ -1671,22 +1667,14 @@ impl CostStorage {
             .create(true)
             .append(true)
             .open(&self.path)
-            .with_context(|| {
-                format!(
-                    "Failed to open cost storage at {}",
-                    self.path.display().to_string()
-                )
-            })?;
+            .with_context(|| format!("Failed to open cost storage at {}", self.path.display()))?;
         if let Err(error) = file.write_all(&encoded) {
             // A short append may have reached the file but is not represented
             // by process-local aggregates. Rebuild before any later summary
             // rather than treating those aggregates as authoritative.
             self.aggregates_current = false;
             return Err(error).with_context(|| {
-                format!(
-                    "Failed to write cost records to {}",
-                    self.path.display().to_string()
-                )
+                format!("Failed to write cost records to {}", self.path.display())
             });
         }
 
