@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
@@ -10,7 +11,41 @@ use tokio_tungstenite::{
 
 use super::{MAX_FRAME, RPC_TIMEOUT};
 
-pub(super) struct Cli(WebSocketStream<MaybeTlsStream<TcpStream>>);
+const MAX_IN_FLIGHT: usize = 32;
+
+struct Request {
+    id: String,
+    frame: String,
+    reply: oneshot::Sender<Result<Value>>,
+}
+
+pub(super) struct Cli {
+    commands: mpsc::Sender<Request>,
+    events: Option<mpsc::Receiver<Result<Value>>>,
+}
+
+/// Only the listener owns the event stream. Its command route cannot keep a
+/// disconnected listener alive or route a request to a changed CLI endpoint.
+pub(super) struct Route {
+    endpoint: String,
+    commands: mpsc::WeakSender<Request>,
+}
+
+impl Route {
+    pub(super) fn client(&self, endpoint: &str) -> Result<Option<Cli>> {
+        let Some(commands) = self.commands.upgrade() else {
+            return Ok(None);
+        };
+        if commands.is_closed() {
+            return Ok(None);
+        }
+        ensure!(self.endpoint == endpoint, "simplex_cli_endpoint_changed");
+        Ok(Some(Cli {
+            commands,
+            events: None,
+        }))
+    }
+}
 
 impl Cli {
     pub(super) async fn register_bot_menu(&mut self, expected: &[Value]) -> Result<()> {
@@ -87,37 +122,83 @@ impl Cli {
         .await
         .context("simplex_cli_connect_timeout")?
         .map_err(|_| anyhow::Error::msg("simplex_cli_connect_failed"))?;
-        Ok(Self(socket))
+        let (commands, requests) = mpsc::channel(16);
+        let (events, receiver) = mpsc::channel(16);
+        zeroclaw_spawn::spawn!(async move {
+            if let Err(error) = Self::serve(socket, requests, &events).await {
+                let _ = events.try_send(Err(error));
+            }
+        });
+        Ok(Self {
+            commands,
+            events: Some(receiver),
+        })
+    }
+
+    pub(super) fn route(&self, endpoint: String) -> Route {
+        Route {
+            endpoint,
+            commands: self.commands.downgrade(),
+        }
+    }
+
+    /// Every WebSocket client consumes from the same SimpleX output queue.
+    /// Route unsolicited frames and correlated replies on one socket so a
+    /// profile read or outgoing message cannot steal a call or file event.
+    async fn serve(
+        mut socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+        mut requests: mpsc::Receiver<Request>,
+        events: &mpsc::Sender<Result<Value>>,
+    ) -> Result<()> {
+        let mut pending =
+            std::collections::HashMap::<String, oneshot::Sender<Result<Value>>>::new();
+        loop {
+            tokio::select! {
+                () = events.closed() => return Ok(()),
+                request = requests.recv() => {
+                    let Some(request) = request else { return Ok(()) };
+                    if request.reply.is_closed() {
+                        continue;
+                    }
+                    pending.retain(|_, reply| !reply.is_closed());
+                    if pending.len() >= MAX_IN_FLIGHT {
+                        let _ = request.reply.send(Err(anyhow::Error::msg("simplex_cli_too_many_requests")));
+                        continue;
+                    }
+                    tokio::time::timeout(RPC_TIMEOUT, socket.send(Message::Text(request.frame.into())))
+                        .await.context("simplex_cli_send_timeout")?
+                        .map_err(|_| anyhow::Error::msg("simplex_cli_send_failed"))?;
+                    pending.insert(request.id, request.reply);
+                }
+                frame = socket.next() => match frame.context("simplex_cli_disconnected")?.map_err(|_| anyhow::Error::msg("simplex_cli_read_failed"))? {
+                    Message::Text(text) => {
+                        let mut frame: Value = serde_json::from_str(&text).map_err(|_| anyhow::Error::msg("simplex_cli_invalid_json"))?;
+                        if frame["corrId"].is_null() {
+                            let event = frame.get_mut("resp").context("simplex_cli_invalid_response")?.take();
+                            // Never block the reader behind an event whose handler needs a reply.
+                            events.try_send(Ok(event)).map_err(|_| anyhow::Error::msg("simplex_cli_event_overflow"))?;
+                        } else if let Some(reply) = frame["corrId"].as_str().and_then(|id| pending.remove(id)) {
+                            let _ = reply.send(Ok(frame["resp"].take()));
+                        }
+                    }
+                    Message::Ping(_) => socket.flush().await.map_err(|_| anyhow::Error::msg("simplex_cli_send_failed"))?,
+                    Message::Close(_) => anyhow::bail!("simplex_cli_disconnected"),
+                    Message::Binary(_) => anyhow::bail!("simplex_cli_unexpected_binary"),
+                    _ => {}
+                }
+            }
+        }
     }
 
     pub(super) async fn next_event(&mut self) -> Result<Value> {
-        while let Some(message) = self.0.next().await {
-            match message.map_err(|_| anyhow::Error::msg("simplex_cli_read_failed"))? {
-                Message::Text(text) => {
-                    let frame: Value = serde_json::from_str(&text)
-                        .map_err(|_| anyhow::Error::msg("simplex_cli_invalid_json"))?;
-                    if frame["corrId"].is_null() {
-                        return frame
-                            .get("resp")
-                            .cloned()
-                            .context("simplex_cli_invalid_response");
-                    }
-                }
-                Message::Ping(_) => self
-                    .0
-                    .flush()
-                    .await
-                    .map_err(|_| anyhow::Error::msg("simplex_cli_send_failed"))?,
-                Message::Close(_) => break,
-                Message::Binary(_) => anyhow::bail!("simplex_cli_unexpected_binary"),
-                _ => {}
-            }
-        }
-        anyhow::bail!("simplex_cli_disconnected")
+        self.events
+            .as_mut()
+            .context("simplex_cli_not_listener")?
+            .recv()
+            .await
+            .context("simplex_cli_disconnected")?
     }
 
-    /// A short-lived command connection has no subscriber. Unsolicited events
-    /// belong to the listener and must never be mistaken for acknowledgements.
     pub(super) async fn command(&mut self, command: &str) -> Result<Value> {
         let id = uuid::Uuid::new_v4().to_string();
         let frame = json!({"corrId": id, "cmd": command}).to_string();
@@ -125,43 +206,22 @@ impl Cli {
             frame.len() <= MAX_FRAME as usize,
             "simplex_cli_command_too_large"
         );
-        tokio::time::timeout(RPC_TIMEOUT, async {
-            self.0
-                .send(Message::Text(frame.into()))
+        let (reply, response) = oneshot::channel();
+        let value = tokio::time::timeout(RPC_TIMEOUT, async {
+            self.commands
+                .send(Request { id, frame, reply })
                 .await
-                .map_err(|_| anyhow::Error::msg("simplex_cli_send_failed"))?;
-            while let Some(message) = self.0.next().await {
-                match message.map_err(|_| anyhow::Error::msg("simplex_cli_read_failed"))? {
-                    Message::Text(text) => {
-                        let response: Value = serde_json::from_str(&text)
-                            .map_err(|_| anyhow::Error::msg("simplex_cli_invalid_json"))?;
-                        if response["corrId"].as_str() != Some(id.as_str()) {
-                            continue;
-                        }
-                        let reply = response
-                            .get("resp")
-                            .filter(|r| r["type"].is_string())
-                            .context("simplex_cli_invalid_response")?;
-                        ensure!(
-                            !matches!(reply["type"].as_str(), Some("chatCmdError" | "chatError")),
-                            "simplex_cli_command_rejected"
-                        );
-                        return Ok(reply.clone());
-                    }
-                    Message::Ping(_) => self
-                        .0
-                        .flush()
-                        .await
-                        .map_err(|_| anyhow::Error::msg("simplex_cli_send_failed"))?,
-                    Message::Close(_) => break,
-                    Message::Binary(_) => anyhow::bail!("simplex_cli_unexpected_binary"),
-                    _ => {}
-                }
-            }
-            anyhow::bail!("simplex_cli_closed_before_reply")
+                .map_err(|_| anyhow::Error::msg("simplex_cli_disconnected"))?;
+            response.await.context("simplex_cli_closed_before_reply")?
         })
         .await
-        .context("simplex_cli_command_timeout")?
+        .context("simplex_cli_command_timeout")??;
+        ensure!(value["type"].is_string(), "simplex_cli_invalid_response");
+        ensure!(
+            !matches!(value["type"].as_str(), Some("chatCmdError" | "chatError")),
+            "simplex_cli_command_rejected"
+        );
+        Ok(value)
     }
 }
 
@@ -205,6 +265,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_socket_routes_reordered_replies_and_expires_with_listener() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let settings = zeroclaw_config::simplex::SimplexConfig {
+            enabled: true,
+            // The test server is bound to loopback only.
+            websocket_url: format!("ws://{}", listener.local_addr().unwrap()), // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+            ..Default::default()
+        };
+        let server = zeroclaw_spawn::spawn!(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut commands = Vec::new();
+            for _ in 0..2 {
+                let frame = socket.next().await.unwrap().unwrap();
+                commands.push(serde_json::from_str::<Value>(frame.to_text().unwrap()).unwrap());
+            }
+            socket
+                .send(Message::Text(
+                    json!({"resp":{"type":"callInvitation"}}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            for command in commands.into_iter().rev() {
+                socket
+                    .send(Message::Text(
+                        json!({"corrId":command["corrId"],"resp":{"type":command["cmd"]}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut events = Cli::connect(&settings, "test").await.unwrap();
+            let route = events.route(settings.websocket_url.clone());
+            assert!(route.client("changed").is_err());
+            let client = || route.client(&settings.websocket_url).unwrap().unwrap();
+            let (mut first, mut second) = (client(), client());
+            let (one, two, event) = tokio::join!(
+                first.command("/p"),
+                second.command("/u"),
+                events.next_event()
+            );
+            assert_eq!(one.unwrap()["type"], "/p");
+            assert_eq!(two.unwrap()["type"], "/u");
+            assert_eq!(event.unwrap()["type"], "callInvitation");
+            drop(events);
+            server.await.unwrap();
+            assert!(route.client(&settings.websocket_url).unwrap().is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn cli_correlates_reply_and_rejects_explicit_command_failure() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -241,6 +358,7 @@ mod tests {
         };
         let mut cli = Cli::connect(&settings, "test").await.unwrap();
         assert_eq!(cli.command("/u").await.unwrap()["type"], "activeUser");
+        assert_eq!(cli.next_event().await.unwrap()["type"], "newChatItems");
         assert_eq!(
             cli.command("/u").await.unwrap_err().to_string(),
             "simplex_cli_command_rejected"

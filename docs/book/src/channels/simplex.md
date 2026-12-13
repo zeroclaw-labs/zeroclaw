@@ -56,8 +56,14 @@ umask 077
   --create-bot-display-name Assistant
 ```
 
-Create a one-time invitation with the CLI's `/_connect <userId>` API, connect
-from Android, and retrieve the resulting numeric contact ID with
+The CLI distributes events across connected WebSocket clients. The running
+adapter shares its listener connection with commands, including health checks
+and file transfers. Use a dedicated CLI profile and avoid connecting a second
+WebSocket client while the adapter is running. A second client can consume
+incoming messages, call signaling or file completion events.
+
+Before starting the adapter, create a one-time invitation with the CLI's
+`/_connect <userId>` API, connect from Android, and retrieve the numeric contact ID with
 `/_contacts <userId>`. Keep the invitation private. Use the actual local contact
 ID in the configuration below; display names never authorize access.
 
