@@ -58,6 +58,7 @@ interface RouteGateway {
   loadMessages?: (id: string) => Promise<void> | undefined;
   writes: Array<{ path: string; method: string }>;
   sockets: RoutedChatSocket[];
+  workspaceReads: string[];
 }
 
 let gateway: RouteGateway | undefined;
@@ -85,7 +86,16 @@ globalThis.fetch = async (input, init) => {
   else if (url.includes('/api/status')) body = { model: 'fixture-model' };
   else if (url.includes('/api/config/prop')) body = { path: '', value: '<unset>' };
   else if (url.includes('/api/config/list')) body = { entries: [] };
-  else if (fixture && sessionRequest) {
+  else if (fixture && path === `${prefix}/api/agents/ops/workspace/list`) {
+    const dir = new URL(url, dom.location.href).searchParams.get('path');
+    const entries = dir === 'tasks/demo' ? [{ name: 'second', kind: 'file' }] :
+      dir === 'tasks' ? [{ name: 'demo', kind: 'dir' }] : [];
+    body = { path: dir, entries };
+  } else if (fixture && path === `${prefix}/api/agents/ops/workspace/read`) {
+    const file = new URL(url, dom.location.href).searchParams.get('path')!;
+    fixture.workspaceReads.push(file);
+    body = { path: file, is_text: true, content: `Preview: ${file}`, size: 24, encoding: 'utf8' };
+  } else if (fixture && sessionRequest) {
     const id = sessionRequest[1]!;
     if (sessionRequest[2] === 'state') body = { session_id: id, state: 'idle' };
     else {
@@ -462,16 +472,18 @@ test('with nothing else focused, the caret goes to the end of the prompt', async
   } finally { await chat.unmount(); }
 });
 
-async function mountChatRoute(path: string, options: Partial<Pick<RouteGateway, 'stored' | 'scoped' | 'loadMessages'>> = {}) {
-  const fixture: RouteGateway = { stored: true, scoped: false, writes: [], sockets: [], ...options };
+async function mountChatRoute(path: string, options: Partial<Pick<RouteGateway, 'stored' | 'scoped' | 'loadMessages'>> & { split?: boolean } = {}) {
+  const fixture: RouteGateway = { stored: true, scoped: false, writes: [], sockets: [], workspaceReads: [], ...options };
   gateway = fixture;
   localStorage.clear();
+  const tabs = [{ key: 'ops-pane', alias: 'ops', sessionId: previousOps }];
+  if (options.split) tabs.push({ key: 'docs-pane', alias: 'docs', sessionId: 'docs-session' });
   localStorage.setItem(STORAGE_KEY, JSON.stringify({
     version: 2,
-    tabs: [{ key: 'ops-pane', alias: 'ops', sessionId: previousOps }],
+    tabs,
     activeKey: 'ops-pane',
-    layout: 'tabs',
-    splitKeys: ['ops-pane', null],
+    layout: options.split ? 'split' : 'tabs',
+    splitKeys: ['ops-pane', options.split ? 'docs-pane' : null],
   }));
   localStorage.setItem('zeroclaw_active_session.ops', previousOps);
   setOidcSession(fixture.scoped ? scopedSession : null);
@@ -513,6 +525,8 @@ async function mountChatRoute(path: string, options: Partial<Pick<RouteGateway, 
   await act(async () => { render(true); });
   await settle();
   return {
+    host,
+    workspaceReads: fixture.workspaceReads,
     sockets: fixture.sockets,
     writes: fixture.writes,
     deferMessages(load: RouteGateway['loadMessages']) { fixture.loadMessages = load; },
@@ -690,6 +704,107 @@ test('a scoped per-socket conversation survives a fresh link with q', async () =
     assert.deepEqual(socket.sent, [{ type: 'message', content: 'Earlier draft' }]);
     assert.match(chat.activePane().textContent ?? '', /Response on this socket/);
     assert.equal(chat.box().value, 'hello');
+  } finally { await chat.unmount(); }
+});
+
+test('split chat links use their own pane’s agent even when the URL names the other agent', async () => {
+  const chat = await mountChatRoute('/agent/ops', { split: true });
+  try {
+    await act(async () => {
+      for (const alias of ['ops', 'docs']) {
+        chat.socket(alias).emit({ type: 'done', full_response: `[${alias}](tasks/report)` });
+      }
+    });
+    await settle();
+    chat.assertAddress('/agent/ops');
+    const links = chat.host.querySelectorAll<HTMLAnchorElement>('[role="tabpanel"][aria-hidden="false"] .chat-markdown a');
+    assert.deepEqual(Array.from(links, a => [a.textContent, a.pathname + a.hash]), [
+      ['ops', `${prefix}/agent/ops/workspace#file=tasks%2Freport`],
+      ['docs', `${prefix}/agent/docs/workspace#file=tasks%2Freport`],
+    ]);
+    assert.deepEqual(chat.workspaceReads, []);
+  } finally { await chat.unmount(); }
+});
+
+test('a relative link opens the pane’s workspace preview under the router prefix, without reading on render', async () => {
+  const chat = await mountChatRoute('/agent/ops');
+  try {
+    await act(async () => { chat.socket().emit({ type: 'done', full_response:
+      '[report](tasks/demo/upgrade-status) [site](https://example.org/) [note](#note)' }); });
+    await settle();
+    const [file, site, note] = chat.activePane().querySelectorAll<HTMLAnchorElement>('.chat-markdown a');
+    assert.ok(file && site && note);
+    assert.equal(file.pathname, `${prefix}/agent/ops/workspace`);
+    assert.equal(file.target, '_blank');
+    assert.equal(file.rel, 'noopener noreferrer');
+    assert.equal(site.href, 'https://example.org/');
+    assert.equal(site.target, '_blank');
+    assert.equal(note.getAttribute('href'), '#note');
+    assert.equal(note.target, '');
+    assert.deepEqual(chat.workspaceReads, []);
+
+    await chat.go(file.pathname.slice(prefix.length) + file.hash);
+    // happy-dom has no media queries or layout. Check the mobile ordering
+    // class on the card that actually contains the current preview.
+    const previewFirst = (name: string) => {
+      const preview = chat.host.querySelector('main pre');
+      assert.equal(preview?.textContent, `Preview: tasks/demo/${name}`);
+      assert.ok(preview?.closest('[class~="max-lg:order-first"]'));
+    };
+    const select = async (label: string) => {
+      const entry = Array.from(chat.host.querySelectorAll<HTMLButtonElement>('main li button'))
+        .find(b => b.textContent?.trim() === label);
+      assert.ok(entry, label);
+      await act(async () => { entry.click(); });
+      await settle();
+    };
+    previewFirst('upgrade-status');
+    await select('second');
+    previewFirst('second');
+    await select(t('workspace.up_one_level'));
+    previewFirst('second');
+    await select('demo');
+    previewFirst('second');
+    const count = chat.workspaceReads.length;
+    await chat.go('/agent/ops/workspace#file=%2e%2e%2Fother');
+    assert.equal(chat.host.querySelector('main pre'), null);
+    assert.equal(chat.workspaceReads.length, count);
+    assert.deepEqual(chat.writes, []);
+  } finally { await chat.unmount(); }
+});
+
+test('a timestamped chat link still opens the file on a full-page sign-in return', async () => {
+  const chat = await mountChatRoute('/agent/ops');
+  try {
+    const path = 'logs/2026-12-13T03:20:26.log';
+    await act(async () => { chat.socket().emit({ type: 'done', full_response: `[log](${path})` }); });
+    await settle();
+    const link = chat.activePane().querySelector<HTMLAnchorElement>('.chat-markdown a');
+    assert.ok(link);
+    assert.equal(link.pathname, `${prefix}/agent/ops/workspace`);
+    // BrowserRouter's snapshot includes the suffix even after history.replaceState.
+    const notice = '#zeroclaw-signed-in=12345678-abcd-4abc-8123-123456789abc';
+    await chat.go(link.pathname.slice(prefix.length) + link.hash + notice);
+    assert.equal(chat.host.querySelector('main pre')?.textContent, `Preview: ${path}`);
+    assert.deepEqual(chat.writes, []);
+  } finally { await chat.unmount(); }
+});
+
+test('a chat-only user gets the report label without a workspace link', async () => {
+  const chat = await mountChatRoute('/agent/ops', { stored: false, scoped: true });
+  try {
+    await pressEnter(chat.box());
+    await act(async () => {
+      chat.socket().emit({ type: 'session_start', session_id: 'scoped-conversation' });
+      chat.socket().emit({ type: 'done', full_response: '[report](tasks/demo/upgrade-status) [site](https://example.org/) [note](#note)' });
+    });
+    await settle();
+    assert.match(chat.activePane().textContent ?? '', /report/);
+    const links = chat.activePane().querySelectorAll<HTMLAnchorElement>('.chat-markdown a');
+    assert.deepEqual(Array.from(links, a => a.getAttribute('href')), ['https://example.org/', '#note']);
+    await chat.go('/agent/ops/workspace#file=tasks%2Fdemo%2Fupgrade-status');
+    assert.ok(chat.host.querySelector('[data-not-available="not-available"]'));
+    assert.deepEqual(chat.workspaceReads, []);
   } finally { await chat.unmount(); }
 });
 
