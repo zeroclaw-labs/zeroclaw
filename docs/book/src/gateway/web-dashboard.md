@@ -88,7 +88,7 @@ You have three options. Pick whichever matches how you installed ZeroClaw.
 git clone https://github.com/zeroclaw-labs/zeroclaw.git
 cd zeroclaw
 cargo web build           # alias for `cargo run -p xtask --bin web -- build`
-                          # auto-runs `npm install` on first run
+                          # auto-runs `npm ci --ignore-scripts` on first run
 ```
 
 </div>
