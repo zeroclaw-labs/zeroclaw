@@ -156,14 +156,23 @@ button:disabled { opacity: 0.5; cursor: default; }
   white-space: pre-wrap;
   word-break: break-word;
   overflow-wrap: anywhere;
+  /* Clamp to the row: a non-wrapping <pre> then scrolls inside itself
+     instead of widening the whole message list. */
+  max-width: 100%;
 }
 
 .msg.out .bubble { background: var(--bubble-out); border-bottom-left-radius: 4px; }
 .msg.in .bubble { background: var(--bubble-in); border-bottom-right-radius: 4px; }
 
+.bubble a { color: var(--accent); }
+.bubble code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; background: rgb(255 255 255 / 0.08); border-radius: 4px; padding: 1px 4px; }
+.bubble pre { margin: 6px 0; padding: 8px 10px; background: rgb(0 0 0 / 0.25); border-radius: 8px; overflow-x: auto; white-space: pre; }
+.bubble pre code { background: none; padding: 0; font-size: 0.85rem; }
+.bubble ul, .bubble ol { margin: 6px 0; padding-left: 20px; }
+
 .meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
 
-.reaction { font-size: 14px; margin-top: 2px; }
+.reaction { font-size: 24px; margin-top: 2px; }
 
 .pending-mark { color: var(--muted); font-style: italic; }
 

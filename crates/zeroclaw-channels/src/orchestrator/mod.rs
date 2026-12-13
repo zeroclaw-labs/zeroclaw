@@ -2188,7 +2188,7 @@ fn channel_delivery_instructions(channel_name: &str) -> Option<&'static str> {
              - Keep normal text outside markers and never wrap markers in code fences.\n",
         ),
         "webapp" => Some(
-            "When responding in the web app: it shows plain text only, so do not use Markdown syntax (no **, #, tables or [label](url)); write URLs bare. It cannot receive files: refer to files by name instead of using markers.\n",
+            "When responding in the web app: it renders a light Markdown subset — **bold**, *italic*, `inline code`, fenced code blocks, bullet and numbered lists, and [label](url) links (http, https or mailto only). Raw HTML never renders, so stray tags stay literal. It cannot receive files: refer to files by name instead of using markers.\n",
         ),
         "lark" | "feishu" => Some(
             "When responding on Lark/Feishu:\n\
