@@ -87,9 +87,19 @@ container stopped. Cancellation cleanup continues while the async runtime is
 running; abrupt ZeroClaw process termination cannot guarantee cleanup.
 A zero exit status from forced removal alone does not confirm removal: an
 absent container is accepted only after its launcher has finished creation.
-Runtime-owned cleanup currently requires the unconfined host boundary used by
-the Docker-runtime factory. Combining it with a host sandbox that cannot
-authorize the same cleanup boundary is refused before spawning the launcher.
+Runtime-owned cleanup currently requires a sandbox that explicitly authorizes
+cleanup in the same unconfined host boundary as the launcher. The production
+factory does not always select `NoopSandbox`: `sandbox_backend = "auto"` can
+select a confining host sandbox on Linux or macOS. Combining that sandbox with
+runtime-owned cleanup is refused before spawning the launcher; cleanup does
+not bypass the selected sandbox.
+
+With `[runtime] kind = "docker"` and `sandbox_backend = "docker"`, the factory
+uses the runtime's container boundary (`docker-runtime`) and adds no second
+sandbox container. Disabling the additional wrapper with
+`sandbox_enabled = false` or `sandbox_backend = "none"`, or falling back to
+`docker-runtime` when no host backend is available, also retains that container
+boundary. These cases use `NoopSandbox` for the host wrapper and permit cleanup.
 Docker-specific limits (memory, CPU) live on `[runtime.docker]` when the agent's
 runtime kind is set to `docker`.
 
