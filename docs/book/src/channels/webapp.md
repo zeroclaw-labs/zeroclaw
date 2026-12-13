@@ -99,8 +99,10 @@ zeroclaw channel webapp-devices --alias home --revoke <device_id>
   on any other address, messages and device tokens cross the network
   unencrypted unless a reverse proxy terminates TLS for you.
 - Message history lives in a SQLite file under the data directory
-  (`channels/webapp/<alias>.db`) and is not pruned automatically; remove the
-  file, or the rows you want gone, by hand.
+  (`channels/webapp/<alias>.db`). Each message is kept for a retention
+  window (default 24 hours; 1 hour to 7 days, adjustable in the app menu)
+  that starts when the message is first delivered to any device; messages
+  no device has received yet are kept.
 
 ## Not yet supported
 
