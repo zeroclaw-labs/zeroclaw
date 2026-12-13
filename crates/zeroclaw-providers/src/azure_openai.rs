@@ -354,6 +354,14 @@ impl AzureOpenAiBuilder {
             "https://{}.openai.azure.com/openai/deployments/{}",
             resource_name, deployment_name
         );
+        #[cfg(test)]
+        let base_url = match std::env::var("ZEROCLAW_TEST_AZURE_CHAT_PORT") {
+            Ok(port) => {
+                let port = port.parse::<u16>().expect("test server port");
+                format!("http://127.0.0.1:{port}/openai/deployments/{deployment_name}")
+            }
+            Err(_) => base_url,
+        };
         AzureOpenAiModelProvider {
             alias: self.alias,
             auth: self.auth,
@@ -941,6 +949,80 @@ impl ::zeroclaw_api::attribution::Attributable for AzureOpenAiModelProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn managed_identity_alias_authenticates_chat_through_factory() -> anyhow::Result<()> {
+        use serde_json::json;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Keep the App Service environment isolated from parallel provider tests.
+        if std::env::var_os("ZEROCLAW_TEST_AZURE_CHAT_PORT").is_none() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/token"))
+                .and(header("X-IDENTITY-HEADER", "test-header"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "access_token": "synthetic-chat-token",
+                    "expires_on": (chrono::Utc::now().timestamp() + 3600).to_string(),
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path(
+                    "/openai/deployments/example-deployment/chat/completions",
+                ))
+                .and(header("Authorization", "Bearer synthetic-chat-token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "choices": [{"message": {"content": "hello from Azure"}}]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            const TEST_NAME: &str =
+                "azure_openai::tests::managed_identity_alias_authenticates_chat_through_factory";
+            let status = tokio::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env("IDENTITY_ENDPOINT", format!("{}/token", server.uri()))
+                .env("IDENTITY_HEADER", "test-header")
+                .env(
+                    "ZEROCLAW_TEST_AZURE_CHAT_PORT",
+                    server.address().port().to_string(),
+                )
+                .env("NO_PROXY", "127.0.0.1")
+                .status()
+                .await?;
+            assert!(
+                status.success(),
+                "Azure identity subprocess failed: {status}"
+            );
+            return Ok(());
+        }
+
+        let config = toml::from_str(
+            r#"
+[providers.models.azure.example]
+model = "gpt-4o"
+resource = "example-resource"
+deployment = "example-deployment"
+auth_method = "managed_identity"
+"#,
+        )?;
+        let provider = crate::create_model_provider_for_alias(
+            &config,
+            "azure",
+            "example",
+            None,
+            &crate::ModelProviderRuntimeOptions::default(),
+        )?;
+        let response = provider
+            .chat_with_system(None, "hello", "gpt-4o", None)
+            .await?;
+        assert_eq!(response, "hello from Azure");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn sends_inline_user_images_and_preserves_tool_result_text() -> anyhow::Result<()> {
