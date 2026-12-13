@@ -13837,9 +13837,9 @@ impl ChatState {
                 self.turn_had_tool_calls = true;
                 self.set_turn_activity(TurnStatus::CallingTool(name.clone()));
                 let tool_call_id = Arc::<str>::from(tool_call_id);
-                if self.turn_in_flight {
-                    self.live_tool_calls.insert(Arc::clone(&tool_call_id));
-                }
+                // Live notifications also arrive for Goals, which do not own
+                // the ordinary prompt flag. History hydration bypasses this path.
+                self.live_tool_calls.insert(Arc::clone(&tool_call_id));
                 self.entries.push(ChatEntry::Tool {
                     tool_call_id,
                     name: Arc::<str>::from(name),
@@ -14169,6 +14169,7 @@ impl ChatState {
     // Finishing the Goal's presentation cannot settle an ordinary prompt
     // that the UI has submitted but the daemon has not yet admitted.
     fn finish_goal_output(&mut self, fallback: &str, occurrence: Option<&str>) {
+        self.retire_live_tool_calls();
         if let GoalJoinState::Joined { presentation_from } =
             std::mem::take(&mut self.goal_join_state)
             && !fallback.is_empty()
@@ -14293,12 +14294,16 @@ impl ChatState {
         self.settle_turn_lifecycle(false, pause_reason);
     }
 
-    fn settle_turn_lifecycle(&mut self, clean: bool, pause_reason: QueuePauseReason) {
-        self.turn_in_flight = false;
+    fn retire_live_tool_calls(&mut self) {
         if !self.live_tool_calls.is_empty() {
             self.live_tool_calls.clear();
             self.mark_dirty_full();
         }
+    }
+
+    fn settle_turn_lifecycle(&mut self, clean: bool, pause_reason: QueuePauseReason) {
+        self.turn_in_flight = false;
+        self.retire_live_tool_calls();
         self.optimistic_user_message = None;
         self.turn_status = TurnStatus::Idle;
         self.cancel_started_at = None;
@@ -34438,9 +34443,19 @@ mod tests {
 
     #[test]
     fn cancelled_delegate_card_stops_naming_a_running_child_tool() {
+        check_live_delegate_card(true, false);
+    }
+
+    #[test]
+    fn goal_delegate_card_tracks_live_activity_without_settling_an_ordinary_prompt() {
+        check_live_delegate_card(false, true);
+        check_live_delegate_card(true, true);
+    }
+
+    fn check_live_delegate_card(ordinary_pending: bool, goal_owned: bool) {
         use zeroclaw_api::agent::{DelegateActivity, DelegateActivityPhase};
         let mut s = state();
-        s.turn_in_flight = true;
+        s.turn_in_flight = ordinary_pending;
         s.apply_update(SessionUpdate::ToolCall {
             session_id: "sess-1".into(),
             tool_call_id: "parent".into(),
@@ -34471,7 +34486,19 @@ mod tests {
         assert!(running.contains("… researcher: web_fetch"), "{running}");
 
         // Cancelled: no parent result, no child finish.
-        s.settle_turn_lifecycle(false, QueuePauseReason::Generic);
+        if goal_owned {
+            s.apply_update(SessionUpdate::TurnComplete {
+                session_id: "sess-1".into(),
+                client_turn_generation: None,
+                message_count: None,
+                goal_owned: true,
+                outcome: TurnEndOutcome::Failed,
+                content: "interrupted".into(),
+            });
+            assert_eq!(s.turn_in_flight, ordinary_pending);
+        } else {
+            s.settle_turn_lifecycle(false, QueuePauseReason::Generic);
+        }
         let settled = render(&mut s);
         assert!(settled.contains("1 child tool calls"), "{settled}");
         assert!(!settled.contains("now:"), "{settled}");
