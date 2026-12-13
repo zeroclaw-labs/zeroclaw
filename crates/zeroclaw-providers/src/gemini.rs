@@ -2,7 +2,7 @@
 //! - Direct API key (`x-goog-api-key`) or managed/CLI OAuth tokens
 //! - Native function calling (with Gemini 3/4 `thoughtSignature` round-tripping)
 //! - Extended thinking (`thinkingConfig`: `thinkingLevel`, `thinkingBudget`, `includeThoughts`)
-//! - Explicit and implicit prompt caching (`cachedContent`, `cachedContentTokenCount`)
+//! - Implicit prompt caching usage accounting (`cachedContentTokenCount`)
 //! - Runtime options (`base_url`, `timeout_secs`, `extra_headers`, `provider_extra`, `vision`, `native_tools`)
 
 use crate::auth::AuthService;
@@ -95,8 +95,6 @@ pub struct GeminiModelProvider {
     alias: String,
     /// Public Gemini API base URL (defaults to `BASE_URL`).
     base_url: String,
-    /// Optional explicit Gemini context cache resource name (`cachedContents/...`).
-    cached_content: Option<String>,
     max_output_tokens: u32,
     timeout_secs: u64,
     extra_headers: HashMap<String, String>,
@@ -167,8 +165,6 @@ struct GenerateContentRequest {
     tools: Option<Vec<GeminiTool>>,
     #[serde(rename = "toolConfig", skip_serializing_if = "Option::is_none")]
     tool_config: Option<GeminiToolConfig>,
-    #[serde(rename = "cachedContent", skip_serializing_if = "Option::is_none")]
-    cached_content: Option<String>,
     #[serde(rename = "generationConfig")]
     generation_config: GenerationConfig,
 }
@@ -802,7 +798,6 @@ async fn refresh_gemini_cli_token_async(
 pub struct GeminiBuilder {
     alias: String,
     base_url: Option<String>,
-    cached_content: Option<String>,
     max_output_tokens: u32,
     timeout_secs: Option<u64>,
     extra_headers: HashMap<String, String>,
@@ -827,14 +822,6 @@ impl GeminiBuilder {
         self.base_url = url
             .and_then(GeminiModelProvider::normalize_non_empty)
             .map(|u| u.trim_end_matches('/').to_string());
-        self
-    }
-
-    /// Optional explicit Gemini context cache resource name (`cachedContents/...`).
-    pub fn cached_content(mut self, cached_content: Option<String>) -> Self {
-        self.cached_content = cached_content
-            .as_deref()
-            .and_then(GeminiModelProvider::normalize_non_empty);
         self
     }
 
@@ -1003,7 +990,6 @@ impl GeminiBuilder {
         GeminiModelProvider {
             alias: self.alias,
             base_url: self.base_url.unwrap_or_else(|| BASE_URL.to_string()),
-            cached_content: self.cached_content,
             max_output_tokens: self.max_output_tokens,
             timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
             extra_headers: self.extra_headers,
@@ -1042,7 +1028,6 @@ impl GeminiModelProvider {
         GeminiBuilder {
             alias: alias.to_string(),
             base_url: None,
-            cached_content: None,
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             timeout_secs: None,
             extra_headers: HashMap::new(),
@@ -1356,15 +1341,24 @@ impl GeminiModelProvider {
         model: &str,
         thinking: Option<NativeThinkingParams>,
     ) -> Option<ThinkingConfig> {
+        let is_budget_model = model.contains("2.5");
+
         if self.think == Some(false) {
-            return Some(ThinkingConfig {
-                include_thoughts: Some(false),
-                thinking_level: None,
-                thinking_budget: Some(0),
+            return Some(if is_budget_model {
+                ThinkingConfig {
+                    include_thoughts: Some(false),
+                    thinking_level: None,
+                    thinking_budget: Some(0),
+                }
+            } else {
+                ThinkingConfig {
+                    include_thoughts: Some(false),
+                    thinking_level: Some("minimal".to_string()),
+                    thinking_budget: None,
+                }
             });
         }
 
-        let is_budget_model = model.contains("2.5");
         let effort = self
             .reasoning_effort
             .as_deref()
@@ -1392,10 +1386,18 @@ impl GeminiModelProvider {
         }
 
         if let Some(level) = effort {
-            return Some(ThinkingConfig {
-                include_thoughts: Some(true),
-                thinking_level: Some(level.to_string()),
-                thinking_budget: None,
+            return Some(if is_budget_model {
+                ThinkingConfig {
+                    include_thoughts: Some(level != "minimal"),
+                    thinking_level: None,
+                    thinking_budget: Some(Self::thinking_level_to_budget(level)),
+                }
+            } else {
+                ThinkingConfig {
+                    include_thoughts: Some(true),
+                    thinking_level: Some(level.to_string()),
+                    thinking_budget: None,
+                }
             });
         }
 
@@ -1426,6 +1428,15 @@ impl GeminiModelProvider {
             "medium"
         } else {
             "high"
+        }
+    }
+
+    fn thinking_level_to_budget(level: &str) -> u32 {
+        match level {
+            "minimal" => 0,
+            "low" => 2_048,
+            "high" => 24_576,
+            _ => 8_192,
         }
     }
 
@@ -1892,7 +1903,6 @@ impl GeminiModelProvider {
             system_instruction,
             tools,
             tool_config,
-            cached_content: self.cached_content.clone(),
             generation_config: GenerationConfig {
                 temperature,
                 max_output_tokens: self.max_output_tokens,
@@ -2473,7 +2483,6 @@ pub(crate) mod tests {
         GeminiModelProvider {
             alias: "test".to_string(),
             base_url: BASE_URL.to_string(),
-            cached_content: None,
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             timeout_secs: BASELINE_TIMEOUT_SECS,
             extra_headers: HashMap::new(),
@@ -2804,7 +2813,6 @@ pub(crate) mod tests {
             system_instruction: None,
             tools: None,
             tool_config: None,
-            cached_content: None,
             generation_config: GenerationConfig {
                 temperature: Some(0.7),
                 max_output_tokens: 8192,
@@ -2848,7 +2856,6 @@ pub(crate) mod tests {
             system_instruction: None,
             tools: None,
             tool_config: None,
-            cached_content: None,
             generation_config: GenerationConfig {
                 temperature: Some(0.7),
                 max_output_tokens: 8192,
@@ -2935,7 +2942,6 @@ pub(crate) mod tests {
             system_instruction: None,
             tools: None,
             tool_config: None,
-            cached_content: None,
             generation_config: GenerationConfig {
                 temperature: Some(0.7),
                 max_output_tokens: 8192,
@@ -3031,7 +3037,6 @@ pub(crate) mod tests {
             }),
             tools: None,
             tool_config: None,
-            cached_content: None,
             generation_config: GenerationConfig {
                 temperature: Some(0.7),
                 max_output_tokens: 8192,
@@ -3964,10 +3969,19 @@ pub(crate) mod tests {
                     body["tools"][0]["functionDeclarations"][0]["name"],
                     "read_file"
                 );
-                assert_eq!(body["cachedContent"], "cachedContents/ctx-1");
+                assert!(
+                    body.get("cachedContent").is_none(),
+                    "explicit cachedContent must not be sent alongside live systemInstruction/tools"
+                );
                 assert_eq!(
                     body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
                     "high"
+                );
+                assert!(
+                    body["generationConfig"]["thinkingConfig"]
+                        .get("thinkingBudget")
+                        .is_none(),
+                    "Gemini 3/4 models must use thinkingLevel, not thinkingBudget"
                 );
                 assert_eq!(
                     body["generationConfig"]["thinkingConfig"]["includeThoughts"],
@@ -4012,7 +4026,6 @@ pub(crate) mod tests {
         let provider = GeminiModelProvider::builder("default")
             .base_url(Some(&base_url))
             .api_key(Some("test-key"))
-            .cached_content(Some("cachedContents/ctx-1".into()))
             .build();
 
         let tool = ToolSpec {
@@ -4055,5 +4068,118 @@ pub(crate) mod tests {
         assert_eq!(usage.input_tokens, Some(200));
         assert_eq!(usage.output_tokens, Some(50));
         assert_eq!(usage.cached_input_tokens, Some(150));
+    }
+
+    #[tokio::test]
+    async fn generate_content_reasoning_effort_uses_thinking_budget_for_gemini_25_and_level_for_3_4()
+     {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        struct BudgetResponder;
+        impl Respond for BudgetResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let thinking = &body["generationConfig"]["thinkingConfig"];
+                assert_eq!(thinking["thinkingBudget"], 24_576);
+                assert!(
+                    thinking.get("thinkingLevel").is_none(),
+                    "Gemini 2.5 models must not emit thinkingLevel: {thinking}"
+                );
+                assert_eq!(thinking["includeThoughts"], true);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "candidates": [{
+                        "content": { "role": "model", "parts": [{ "text": "ok-25" }] }
+                    }]
+                }))
+            }
+        }
+
+        struct LevelResponder;
+        impl Respond for LevelResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let thinking = &body["generationConfig"]["thinkingConfig"];
+                assert_eq!(thinking["thinkingLevel"], "high");
+                assert!(
+                    thinking.get("thinkingBudget").is_none(),
+                    "Gemini 3/4 models must not emit thinkingBudget for reasoning_effort: {thinking}"
+                );
+                assert_eq!(thinking["includeThoughts"], true);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "candidates": [{
+                        "content": { "role": "model", "parts": [{ "text": "ok-3" }] }
+                    }]
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-2.5-flash-lite:generateContent"))
+            .and(header("x-goog-api-key", "test-key"))
+            .respond_with(BudgetResponder)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-3-pro-preview:generateContent"))
+            .and(header("x-goog-api-key", "test-key"))
+            .respond_with(LevelResponder)
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1beta", server.uri());
+        let provider = GeminiModelProvider::builder("default")
+            .base_url(Some(&base_url))
+            .api_key(Some("test-key"))
+            .reasoning_effort(Some("high".into()))
+            .build();
+
+        let messages = vec![ChatMessage::user("Hello")];
+        let resp_25 = provider
+            .chat(
+                ProviderChatRequest::new(&messages),
+                "gemini-2.5-flash-lite",
+                None,
+            )
+            .await
+            .expect("Gemini 2.5 reasoning_effort request should succeed");
+        assert_eq!(resp_25.text.as_deref(), Some("ok-25"));
+
+        let resp_3 = provider
+            .chat(
+                ProviderChatRequest::new(&messages),
+                "gemini-3-pro-preview",
+                None,
+            )
+            .await
+            .expect("Gemini 3 reasoning_effort request should succeed");
+        assert_eq!(resp_3.text.as_deref(), Some("ok-3"));
+    }
+
+    #[test]
+    fn think_false_uses_budget_zero_for_gemini_25_and_minimal_level_for_3_4() {
+        let provider = GeminiModelProvider::builder("default")
+            .api_key(Some("test-key"))
+            .think(Some(false))
+            .build();
+
+        let cfg_25 = provider
+            .resolve_thinking_for_generate_content("gemini-2.5-flash", None)
+            .expect("thinking config for 2.5");
+        let json_25 = serde_json::to_value(&cfg_25).unwrap();
+        assert_eq!(json_25["thinkingBudget"], 0);
+        assert!(json_25.get("thinkingLevel").is_none());
+        assert_eq!(json_25["includeThoughts"], false);
+
+        let cfg_3 = provider
+            .resolve_thinking_for_generate_content("gemini-3-pro-preview", None)
+            .expect("thinking config for 3");
+        let json_3 = serde_json::to_value(&cfg_3).unwrap();
+        assert_eq!(json_3["thinkingLevel"], "minimal");
+        assert!(json_3.get("thinkingBudget").is_none());
+        assert_eq!(json_3["includeThoughts"], false);
     }
 }
