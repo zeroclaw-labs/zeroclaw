@@ -1578,8 +1578,11 @@ pub fn run(
 /// `capabilities`; `principal` reaches the provider source with each provider
 /// request. An `overrides.memory` handle still takes precedence over the
 /// memory source, as it does for [`run`].
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-pub async fn run_with_capabilities(
+///
+/// Like [`run`], return the turn future directly to keep the supplied-tools
+/// CLI path within the normal thread stack budget.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_capabilities(
     config: Config,
     capabilities: RuntimeCapabilities,
     principal: Option<PrincipalId>,
@@ -1594,7 +1597,7 @@ pub async fn run_with_capabilities(
     allowed_tools: Option<Vec<String>>,
     origin: TurnOrigin,
     overrides: AgentRunOverrides,
-) -> Result<String> {
+) -> impl std::future::Future<Output = Result<String>> + '_ {
     run_with_capability_source(
         config,
         AgentCapabilitySource::Supplied(capabilities),
@@ -1611,7 +1614,6 @@ pub async fn run_with_capabilities(
         origin,
         overrides,
     )
-    .await
 }
 
 fn config_for_run(
