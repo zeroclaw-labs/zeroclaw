@@ -64,9 +64,11 @@
 /src/rag/**               @tidux @Audacity88
 /src/routines/**          @tidux @Audacity88
 /src/service/**           @tidux @Audacity88
+/crates/zeroclaw-service/** @tidux @Audacity88
 /src/sop/**               @tidux @Audacity88
 /src/trust/**             @tidux @Audacity88
 /src/tunnel/**            @tidux @Audacity88
+/crates/zeroclaw-tunnel/** @tidux @Audacity88
 /src/config/**            @Audacity88 @tidux
 /src/cost/**              @Audacity88
 /src/cli_input.rs         @Audacity88
@@ -192,7 +194,7 @@
 /SECURITY.md                             @Audacity88 @tidux @JordanTheJet
 /deny.toml                               @Audacity88 @tidux @JordanTheJet
 /src/security/**                         @Audacity88 @tidux @JordanTheJet
-/crates/zeroclaw-runtime/src/security/** @Audacity88 @tidux @JordanTheJet
+/crates/zeroclaw-security/**             @Audacity88 @tidux @JordanTheJet
 /.github/codeql/**                       @Audacity88 @tidux @JordanTheJet
 /.github/dependabot.yml                  @Audacity88 @tidux @JordanTheJet
 
