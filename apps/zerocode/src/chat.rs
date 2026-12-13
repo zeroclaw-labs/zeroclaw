@@ -7076,6 +7076,21 @@ fn picker_nav_keys() -> String {
     parts.join("/")
 }
 
+/// Width at which the picker's question and its key hint share one line.
+fn picker_header_inline_min_width() -> u16 {
+    crate::display_width::display_width(&format!(
+        "{}  {}",
+        crate::i18n::t("zc-chat-picker-header"),
+        crate::i18n::t_args(
+            "zc-chat-picker-header-hint",
+            &[("keys", &picker_nav_keys())]
+        )
+    )) as u16
+}
+
+/// Marker column shared by every agent-picker row.
+const PICKER_SELECTED_MARK: &str = "\u{258c} ";
+
 fn draw_agent_picker(
     frame: &mut Frame,
     area: Rect,
@@ -7085,12 +7100,10 @@ fn draw_agent_picker(
     tab_title: &str,
     acp_memory_note: Option<String>,
 ) -> Rect {
-    let block = Block::default()
-        .title(Span::styled(format!(" {tab_title} "), theme::title_style()))
-        .borders(Borders::ALL)
-        .border_style(theme::dim_style());
+    let block = theme::panel_block(&format!(" {tab_title} ")).style(theme::fill_style());
 
     let inner = block.inner(area);
+    frame.render_widget(Clear, area);
     frame.render_widget(block, area);
 
     if loading {
@@ -7122,27 +7135,55 @@ fn draw_agent_picker(
         ])
         .split(inner);
 
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            format!("{} ", crate::i18n::t("zc-chat-picker-header")),
-            theme::body_style(),
-        ),
-        Span::styled(
-            crate::i18n::t_args(
-                "zc-chat-picker-header-hint",
-                &[("keys", &picker_nav_keys())],
+    let header_line = if chunks[0].width >= picker_header_inline_min_width() {
+        // One line when it fits: the hint rides beside the question instead of
+        // borrowing a row from the answer list.
+        vec![
+            Span::styled(
+                format!("{}  ", crate::i18n::t("zc-chat-picker-header")),
+                theme::heading_style(),
             ),
-            theme::dim_style(),
-        ),
-    ]));
-    frame.render_widget(header, chunks[0]);
+            Span::styled(
+                crate::i18n::t_args(
+                    "zc-chat-picker-header-hint",
+                    &[("keys", &picker_nav_keys())],
+                ),
+                theme::dim_style(),
+            ),
+        ]
+    } else {
+        vec![
+            Span::styled(
+                crate::i18n::t("zc-chat-picker-header"),
+                theme::heading_style(),
+            ),
+            Span::raw("\n"),
+            Span::styled(
+                crate::i18n::t_args(
+                    "zc-chat-picker-header-hint",
+                    &[("keys", &picker_nav_keys())],
+                ),
+                theme::dim_style(),
+            ),
+        ]
+    };
+    frame.render_widget(Paragraph::new(Line::from(header_line)), chunks[0]);
 
+    // A selection mark in the marker column keeps every row aligned; the text
+    // of the focused row is painted over the theme's surface fill.
     let items: Vec<ListItem> = agents
         .iter()
-        .map(|a| ListItem::new(Span::styled(a.as_str(), theme::body_style())))
+        .map(|a| ListItem::new(Line::from(Span::styled(a.as_str(), theme::body_style()))))
         .collect();
-    let list = List::new(items).highlight_style(theme::list_highlight_style());
-    frame.render_stateful_widget(list, chunks[1], list_state);
+    let list = List::new(items)
+        .highlight_symbol(PICKER_SELECTED_MARK)
+        .highlight_style(theme::selected_style());
+    let mut state = ListState::default().with_offset(list_state.offset());
+    state.select(list_state.selected());
+    frame.render_stateful_widget(list, chunks[1], &mut state);
+    // Keep the offset this frame computed so clicks after a scroll resolve to
+    // the row the user sees.
+    *list_state = state;
 
     // On the ACP no-saved-session path (a fresh Code start with nothing to
     // resume) the resume picker never appears, so surface the same
@@ -7560,11 +7601,7 @@ fn chord_label_pair(
 
 fn render_queue_shell(f: &mut Frame, area: Rect, count: usize) -> Rect {
     let title = crate::i18n::t_args("zc-queue-title", &[("count", &count.to_string())]);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::dim_style())
-        .title(Span::styled(format!(" {title} "), theme::title_style()))
-        .style(theme::fill_style());
+    let block = theme::panel_block(&format!(" {title} ")).style(theme::fill_style());
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
@@ -9015,10 +9052,34 @@ struct VisibleCachedWindow {
     screen_lo: u16,
 }
 
+/// Longest transcript line before the remaining columns become gutters.
+const MAX_TRANSCRIPT_WIDTH: u16 = 120;
+
 #[cfg(test)]
 type ConversationRenderResult = ConversationRenderWork;
 #[cfg(not(test))]
 type ConversationRenderResult = ();
+
+/// Centred placeholder for a session that has not exchanged a message yet.
+fn empty_transcript_lines(height: u16) -> Vec<Line<'static>> {
+    let blank = usize::from(height.saturating_sub(3) / 2);
+    let mut lines = vec![Line::from(""); blank];
+    lines.push(
+        Line::from(Span::styled(
+            crate::i18n::t("zc-chat-transcript-empty"),
+            theme::heading_style(),
+        ))
+        .centered(),
+    );
+    lines.push(
+        Line::from(Span::styled(
+            crate::i18n::t("zc-chat-transcript-empty-hint"),
+            theme::dim_style(),
+        ))
+        .centered(),
+    );
+    lines
+}
 
 #[cfg(test)]
 fn render_conversation(
@@ -9039,8 +9100,15 @@ fn render_conversation_with_path_links(
     state.expire_copy_feedback();
 
     // Width must be computed before cache rebuild — table column budgets
-    // depend on it, and a width change invalidates cached layouts.
-    let inner_width = area.width.saturating_sub(2);
+    // depend on it, and a width change invalidates cached layouts. A wide pane
+    // keeps long lines readable by turning the surplus columns into gutters.
+    let full_inner_width = area.width.saturating_sub(2);
+    let outer_gutter = if full_inner_width > MAX_TRANSCRIPT_WIDTH {
+        (full_inner_width - MAX_TRANSCRIPT_WIDTH) / 2
+    } else {
+        0
+    };
+    let inner_width = full_inner_width.saturating_sub(outer_gutter * 2);
 
     // ── Rebuild cached lines only when entries changed ────────
     let width_changed = state.transcript_layout.view().cached_render_width != inner_width;
@@ -9074,37 +9142,9 @@ fn render_conversation_with_path_links(
         state.clear_transcript_selection();
     }
 
-    // Reserve a pinned top row inside the panel for the session's first user
-    // message — a recovery reminder that stays put across scroll and reload.
-    let show_first = state
-        .first_message
-        .as_deref()
-        .is_some_and(|m| !m.is_empty());
-    let first_row_h: u16 = if show_first && area.height > 2 { 1 } else { 0 };
-
-    let inner_height = area.height.saturating_sub(2).saturating_sub(first_row_h);
-
-    let block = theme::panel_block(&format!(" {} ", state.title()));
+    let block = theme::panel_block(&format!(" {} ", state.title())).style(theme::fill_style());
     let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    if first_row_h == 1 {
-        let first_row = Rect::new(inner.x, inner.y, inner.width, 1);
-        let msg = state.first_message.as_deref().unwrap_or_default();
-        let line = Line::from(Span::styled(
-            pinned_preview_source(msg, first_row.width),
-            theme::dim_style(),
-        ));
-        f.render_widget(Paragraph::new(line).wrap(Wrap { trim: true }), first_row);
-    }
-
-    // Conversation paragraph fills the inner area below the pinned row.
-    let body_area = Rect::new(
-        inner.x,
-        inner.y + first_row_h,
-        inner.width,
-        inner.height.saturating_sub(first_row_h),
-    );
+    let body_x = inner.x + outer_gutter;
 
     // Build the overlay-only line buffer (streaming text / thinking /
     // approval padding) on transient frames. History is never cloned here —
@@ -9116,12 +9156,18 @@ fn render_conversation_with_path_links(
     } else {
         Vec::new()
     };
-    let transient_row_breaks = if transient {
+    // A fresh session has nothing to read yet; say so where the reply will
+    // appear instead of leaving a dark expanse under the title.
+    if !transient && state.entries.is_empty() && state.first_message.is_none() {
+        overlay_lines.extend(empty_transcript_lines(inner.height));
+    }
+    let overlay_present = transient || !overlay_lines.is_empty();
+    let transient_row_breaks = if overlay_present {
         row_breaks_for_lines(&overlay_lines, inner_width)
     } else {
         Vec::new()
     };
-    let transient_url_regions = if transient {
+    let transient_url_regions = if overlay_present {
         let mut regions = finalize_url_line_regions(&mut overlay_lines, inner_width, path_links);
         offset_url_line_regions(
             &mut regions,
@@ -9132,7 +9178,7 @@ fn render_conversation_with_path_links(
         Vec::new()
     };
 
-    let total_rows = if transient {
+    let total_rows = if overlay_present {
         let overlay_rows = Paragraph::new(overlay_lines.iter().map(borrow_line).collect::<Vec<_>>())
             .wrap(Wrap { trim: false })
             .line_count(inner_width) as u16;
@@ -9144,6 +9190,46 @@ fn render_conversation_with_path_links(
     } else {
         state.transcript_layout.view().cached_total_rows
     };
+
+    // Reserve a pinned top row inside the panel for the session's first user
+    // message — a recovery reminder that stays put across scroll and reload.
+    // It only earns that row when the transcript actually overflows: on a
+    // short conversation the pin would repeat the message sitting right
+    // beneath it.
+    let first_row_h: u16 = if state
+        .first_message
+        .as_deref()
+        .is_some_and(|m| !m.is_empty())
+        && total_rows > inner.height
+        && inner.height > 1
+    {
+        1
+    } else {
+        0
+    };
+    let inner_height = inner.height.saturating_sub(first_row_h);
+
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+
+    if first_row_h == 1 {
+        let first_row = Rect::new(body_x, inner.y, inner_width, 1);
+        let msg = state.first_message.as_deref().unwrap_or_default();
+        let line = Line::from(Span::styled(
+            pinned_preview_source(msg, first_row.width),
+            theme::title_style().add_modifier(Modifier::DIM),
+        ));
+        f.render_widget(Paragraph::new(line).wrap(Wrap { trim: true }), first_row);
+    }
+
+    // Conversation paragraph fills the inner area below the pinned row.
+    let body_area = Rect::new(
+        body_x,
+        inner.y + first_row_h,
+        inner_width,
+        inner.height.saturating_sub(first_row_h),
+    );
+
     let max_scroll = total_rows.saturating_sub(inner_height);
     let scroll = if state.pinned_to_bottom {
         max_scroll
@@ -9161,7 +9247,7 @@ fn render_conversation_with_path_links(
     // work stays O(log history + visible) instead of O(history), including
     // on transient frames (live streaming, approval overlay) where only the
     // small overlay buffer above is materialized in full.
-    let (render_lines, render_scroll) = if transient {
+    let (render_lines, render_scroll) = if transient || !overlay_lines.is_empty() {
         state.visible_transient_slice(scroll, inner_height, &visible_cached_window, overlay_lines)
     } else {
         state.visible_line_slice(scroll, &visible_cached_window)
@@ -9190,7 +9276,7 @@ fn render_conversation_with_path_links(
         scroll,
         body_area,
     );
-    if transient {
+    if overlay_present {
         state.url_hit_regions.extend(project_url_hit_regions(
             &transient_url_regions,
             scroll,
@@ -9272,6 +9358,10 @@ fn render_conversation_with_path_links(
     }
     render_copy_feedback(f, state);
     render_message_copy_overlay(f, state, body_rect);
+    // A track without a thumb (nothing overflows yet) would paint a
+    // misleading full-height bar, so it only appears once history scrolls.
+    // `scrollbar_state` owns that threshold; mouse seek/drag rely on the track
+    // rect existing from the first full-height frame.
     if area.height > 2 {
         let track = Rect::new(
             area.x + area.width.saturating_sub(1),
@@ -33413,6 +33503,38 @@ mod tests {
     }
 
     #[test]
+    fn empty_session_renders_a_centred_placeholder() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        // A fresh session used to paint an empty panel; the placeholder marks
+        // where the conversation will appear without showing a scrollbar.
+        let _theme_guard = theme::set_active_for_test(theme::default_theme());
+        let mut state = state();
+        let area = Rect::new(0, 0, 80, 20);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                render_conversation(frame, &mut state, area);
+            })
+            .expect("draw empty session");
+
+        let text = overlay_text(&terminal, area);
+        assert!(
+            text.contains(&crate::i18n::t("zc-chat-transcript-empty")),
+            "an empty transcript must explain itself: {text:?}"
+        );
+        assert!(
+            text.contains(&crate::i18n::t("zc-chat-transcript-empty-hint")),
+            "the placeholder keeps its hint under the headline: {text:?}"
+        );
+        // The track rect stays available for seek/drag; nothing scrolls yet,
+        // so its state reports no overflow to paint.
+        let track = state.scrollbar_track_rect.expect("track rect for seek");
+        assert_eq!(track.width, 1);
+    }
+
+    #[test]
     fn agent_picker_renders_memory_isolation_note_on_acp_pane() {
         use ratatui::{Terminal, backend::TestBackend};
 
@@ -33487,6 +33609,58 @@ mod tests {
         assert!(
             crate::mouse::list_click_index(footer_row, list_area, 0, agents.len()).is_none(),
             "the disclosure footer must remain outside agent-list hit testing"
+        );
+    }
+
+    #[test]
+    fn agent_picker_marks_the_selection_in_its_own_column() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        // Every row is painted on the theme fill, and the focus mark lives in a
+        // dedicated marker column so a selected row never reflows.
+        let _theme_guard = theme::set_active_for_test(theme::default_theme());
+        let agents = vec!["alpha".to_string(), "beta".to_string()];
+        let mut list_state = ListState::default();
+        list_state.select(Some(1));
+        let area = Rect::new(0, 0, 60, 20);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut list_area = Rect::default();
+        terminal
+            .draw(|frame| {
+                list_area = draw_agent_picker(
+                    frame,
+                    area,
+                    &agents,
+                    &mut list_state,
+                    false,
+                    &PaneKind::Chat.name(),
+                    None,
+                );
+            })
+            .expect("draw agent picker");
+
+        let text = overlay_text(&terminal, area);
+        let marker_row = text
+            .lines()
+            .find(|line| line.contains("beta"))
+            .expect("selected agent rendered");
+        assert!(
+            marker_row.contains(PICKER_SELECTED_MARK.trim_end()),
+            "the focused row carries the selection mark: {marker_row:?}"
+        );
+        let first_row = text
+            .lines()
+            .find(|line| line.contains("alpha"))
+            .expect("first agent rendered");
+        assert!(
+            !first_row.contains(PICKER_SELECTED_MARK.trim_end()),
+            "unfocused rows keep the marker column blank: {first_row:?}"
+        );
+        assert_eq!(list_state.selected(), Some(1));
+        assert!(
+            !list_area.is_empty(),
+            "the returned list rect keeps click mapping: {list_area:?}"
         );
     }
 

@@ -2369,11 +2369,23 @@ impl InputBarState {
 
         let label_owned = turn_status.label(turn_started_at);
         let label: &str = &label_owned;
+        // The composer is the place you act, so its border carries the theme's
+        // title colour while it accepts input. During a turn it recedes to the
+        // quiet border; the turn label still reports the live state.
+        let border_style = if turn_in_flight {
+            theme::dim_style()
+        } else {
+            theme::input_border_style()
+        };
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(theme::dim_style())
+            .border_style(border_style)
             .title(Span::styled(label, theme::title_style()))
             .title_bottom(Span::styled("?=help", theme::dim_style()));
+        f.render_widget(
+            ratatui::widgets::Block::default().style(theme::fill_style()),
+            input_area,
+        );
 
         if self.input.is_empty() && !turn_in_flight {
             // A paused queue takes the empty input line as ghost text in the

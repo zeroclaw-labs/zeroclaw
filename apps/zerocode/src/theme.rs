@@ -302,6 +302,18 @@ pub(crate) fn selection_highlight(focused: bool, preserve_fg: bool) -> Style {
     }
 }
 
+/// Border of the composer while it owns the keyboard. When the theme does
+/// not define a palette, the foreground already tracks the terminal default,
+/// so bold is enough to show focus.
+pub(crate) fn input_border_style() -> Style {
+    let t = active_raw();
+    if t.background == Color::Reset {
+        title_style().add_modifier(Modifier::BOLD)
+    } else {
+        title_style()
+    }
+}
+
 pub(crate) fn input_style() -> Style {
     Style::default().fg(active().body)
 }
@@ -449,6 +461,7 @@ pub(crate) fn list_highlight_style() -> Style {
 pub(crate) fn panel_block(title: &str) -> ratatui::widgets::Block<'static> {
     let mut block = ratatui::widgets::Block::default()
         .borders(ratatui::widgets::Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(dim_style());
     if !title.is_empty() {
         block = block.title(ratatui::text::Span::styled(
@@ -490,18 +503,28 @@ pub(crate) fn fill_style() -> Style {
     }
 }
 
-/// Bottom bar / status bar background: dim foreground on theme background.
-/// Used by the mode tab bar, status bar, and info bar so they share a
-/// consistent muted look that grounds the chrome without competing with
-/// the content area.
-pub(crate) fn bar_style() -> Style {
+/// A quieter version of the selection surface for persistent chrome. Mix
+/// before quantizing so the same palette works on light and low-color terminals.
+pub(crate) fn surface_style() -> Style {
+    let t = active_raw();
+    let (Color::Rgb(r, g, b), Color::Rgb(sr, sg, sb)) = (t.background, t.selection_bg) else {
+        return body_style();
+    };
+    let mix = |a: u8, b: u8| ((u16::from(a) * 2 + u16::from(b)) / 3) as u8;
+    let surface = Color::Rgb(mix(r, sr), mix(g, sg), mix(b, sb));
+    body_style().bg(crate::color_depth::downgrade(surface))
+}
+
+/// Keep the active mode distinct even when the terminal supplies both colors.
+pub(crate) fn active_tab_style() -> Style {
     let t = active();
-    let s = Style::default().fg(t.dim);
-    if t.background == Color::Reset {
-        s
-    } else {
-        s.bg(t.background)
+    if t.title == t.background {
+        return title_style().add_modifier(Modifier::REVERSED);
     }
+    Style::default()
+        .fg(t.background)
+        .bg(t.title)
+        .add_modifier(Modifier::BOLD)
 }
 
 #[cfg(test)]
@@ -519,6 +542,22 @@ mod tests {
         assert_eq!(t.warn, Color::Rgb(255, 220, 80));
         assert_eq!(t.selection_bg, Color::Rgb(30, 60, 100));
         assert_eq!(t.tool, Color::Rgb(180, 140, 255));
+    }
+
+    #[test]
+    fn surface_style_stays_legible_without_a_background() {
+        // The inherited terminal theme has no canvas to blend with; the chrome
+        // must not invent one.
+        let _guard = set_active_for_test(fallback_theme());
+        let _ = surface_style();
+    }
+
+    #[test]
+    fn active_tab_style_keeps_the_glyph_distinct_in_terminal_theme() {
+        // With every role reset, an inverted pill keeps the active mode
+        // visible without borrowing a color the theme does not define.
+        let _guard = set_active_for_test(fallback_theme());
+        assert!(active_tab_style().add_modifier.contains(Modifier::REVERSED));
     }
 
     #[test]

@@ -29,6 +29,9 @@ const POLL_INTERVAL_SECS: u64 = 5;
 /// of the conversation. Long sessions never load the full history.
 const SESSION_MESSAGES_PAGE_SIZE: usize = 100;
 
+/// Width at which the overview can put its two short panels side by side.
+const OVERVIEW_TWO_COLUMN_MIN_WIDTH: u16 = 96;
+
 struct CronTriggerUpdate {
     job_id: String,
     result: Result<CronTriggerResult, String>,
@@ -638,33 +641,24 @@ impl Dashboard {
         });
         let line_count =
             u16::try_from(status_lines.as_ref().map_or(1, Vec::len)).unwrap_or(u16::MAX);
-        // The status box comes first. On a short terminal it keeps all but
-        // three rows (the Agents box's borders and one agent) and scrolls
-        // instead of pushing its lower rows out of reach.
+        // Two readable columns instead of three stacked slabs: the sidebar data
+        // is short, so sharing a row keeps everything above the fold.
+        let two_column = area.width >= OVERVIEW_TWO_COLUMN_MIN_WIDTH && area.height >= 10;
         let status_height = line_count
             .saturating_add(2)
             .min(area.height.saturating_sub(3).max(3));
-        let agents_height =
-            (4 + self.agents.len() as u16).min(area.height.saturating_sub(status_height));
-        let chunks = Layout::default()
+        let rows = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(status_height), // status box
-                Constraint::Length(agents_height), // agents
-                Constraint::Min(0),                // connected TUIs
-            ])
+            .constraints([Constraint::Length(status_height), Constraint::Min(0)])
             .split(area);
         let max_scroll = line_count.saturating_sub(status_height.saturating_sub(2));
         self.overview_scroll = self.overview_scroll.min(max_scroll);
-        self.overview_status_area = chunks[0];
+        self.overview_status_area = rows[0];
 
         // Status box
-        let status_block = Block::default()
-            .title(Span::styled(" Status ", theme::title_style()))
-            .borders(Borders::ALL)
-            .border_style(theme::dim_style());
-        let inner = status_block.inner(chunks[0]);
-        frame.render_widget(status_block, chunks[0]);
+        let status_block = theme::panel_block(" Status ").style(theme::fill_style());
+        let inner = status_block.inner(rows[0]);
+        frame.render_widget(status_block, rows[0]);
 
         if let Some(lines) = status_lines {
             frame.render_widget(
@@ -681,33 +675,53 @@ impl Dashboard {
             );
         }
 
-        // Agents
-        let agents_block = Block::default()
-            .title(Span::styled(" Agents ", theme::title_style()))
-            .borders(Borders::ALL)
-            .border_style(theme::dim_style());
-        let agents_inner = agents_block.inner(chunks[1]);
-        self.overview_agents_area = chunks[1];
-        frame.render_widget(agents_block, chunks[1]);
+        let lower = if two_column {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(rows[1])
+        } else {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(0), Constraint::Min(0)])
+                .split(rows[1])
+        };
+        self.draw_overview_agents(frame, lower[0]);
+        self.draw_tuis_panel(frame, lower[1]);
+    }
+
+    fn draw_overview_agents(&mut self, frame: &mut ratatui::Frame, area: Rect) {
+        let block = theme::panel_block(" Agents ").style(theme::fill_style());
+        let agents_inner = block.inner(area);
+        self.overview_agents_area = area;
+        frame.render_widget(block, area);
+
+        if self.agents.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    crate::i18n::t("zc-dashboard-no-agent"),
+                    theme::dim_style(),
+                )),
+                agents_inner,
+            );
+            return;
+        }
 
         let items: Vec<ListItem> = self
             .agents
             .iter()
             .map(|a| {
-                let status_style = if a.enabled {
-                    Style::default().fg(Color::Green)
+                let (dot, status_style) = if a.enabled {
+                    ("\u{25cf} ", theme::status_ready_style())
                 } else {
-                    theme::dim_style()
+                    ("\u{25cb} ", theme::dim_style())
                 };
                 ListItem::new(Line::from(vec![
-                    Span::styled(
-                        if a.enabled { "\u{25cf} " } else { "\u{25cb} " },
-                        status_style,
-                    ),
+                    Span::styled(dot, status_style),
                     Span::styled(&a.alias, theme::body_style()),
                     Span::styled(
                         format!(
-                            "  ({} live, {} persisted)",
+                            "  {} live · {} saved",
                             a.live_sessions, a.persisted_sessions
                         ),
                         theme::dim_style(),
@@ -717,9 +731,6 @@ impl Dashboard {
             .collect();
 
         frame.render_widget(List::new(items), agents_inner);
-
-        // Connected TUIs
-        self.draw_tuis_panel(frame, chunks[2]);
     }
 
     fn draw_tuis_panel(&self, frame: &mut ratatui::Frame, area: Rect) {
@@ -729,6 +740,7 @@ impl Dashboard {
                 theme::title_style(),
             ))
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(theme::dim_style());
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -830,6 +842,7 @@ impl Dashboard {
                 Block::default()
                     .title(Span::styled(title, theme::title_style()))
                     .borders(Borders::ALL)
+                    .border_type(ratatui::widgets::BorderType::Rounded)
                     .border_style(theme::dim_style()),
             )
             .highlight_style(theme::selected_style());
@@ -841,6 +854,7 @@ impl Dashboard {
         let block = Block::default()
             .title(Span::styled(" Session Detail ", theme::title_style()))
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(theme::dim_style());
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -1015,6 +1029,7 @@ impl Dashboard {
                         theme::title_style(),
                     ))
                     .borders(Borders::ALL)
+                    .border_type(ratatui::widgets::BorderType::Rounded)
                     .border_style(theme::dim_style()),
             )
             .highlight_style(theme::selected_style());
@@ -1027,6 +1042,7 @@ impl Dashboard {
         let block = Block::default()
             .title(Span::styled(" Agent Detail ", theme::title_style()))
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(theme::dim_style());
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -1187,6 +1203,7 @@ impl Dashboard {
                         theme::title_style(),
                     ))
                     .borders(Borders::ALL)
+                    .border_type(ratatui::widgets::BorderType::Rounded)
                     .border_style(theme::dim_style()),
             )
             .highlight_style(theme::selected_style());
@@ -1198,6 +1215,7 @@ impl Dashboard {
         let block = Block::default()
             .title(Span::styled(" Memory Detail ", theme::title_style()))
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(theme::dim_style());
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -1293,6 +1311,7 @@ impl Dashboard {
         let block = Block::default()
             .title(Span::styled(" Health ", theme::title_style()))
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(theme::dim_style());
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -1453,6 +1472,7 @@ impl Dashboard {
         let block = Block::default()
             .title(Span::styled(" Cost ", theme::title_style()))
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(theme::dim_style());
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -1684,6 +1704,7 @@ impl Dashboard {
                         theme::title_style(),
                     ))
                     .borders(Borders::ALL)
+                    .border_type(ratatui::widgets::BorderType::Rounded)
                     .border_style(theme::dim_style()),
             )
             .highlight_style(theme::selected_style());
@@ -1695,6 +1716,7 @@ impl Dashboard {
         let block = Block::default()
             .title(Span::styled(" Cron Detail ", theme::title_style()))
             .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(theme::dim_style());
         let inner = block.inner(area);
         frame.render_widget(block, area);

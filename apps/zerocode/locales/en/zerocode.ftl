@@ -148,6 +148,10 @@ zc-input-no-pending-attachments = No pending attachments.
 zc-input-no-clipboard-image = Clipboard is empty.
 zc-input-placeholder-chat = Type to chat
 
+# ── Empty conversation ────────────────────────────────────────────
+zc-chat-transcript-empty = Nothing here yet
+zc-chat-transcript-empty-hint = Your first message starts the transcript.
+
 zc-input-help-completions-navigate = Navigate completions
 zc-input-help-completions-accept = Accept
 zc-input-help-completions-dismiss = Dismiss

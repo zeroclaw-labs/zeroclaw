@@ -105,16 +105,32 @@ impl ConversationDock {
 
     fn layout(&mut self, content: Rect, mode: Mode, plan_visible: bool) -> DockLayout {
         let active_conversation = matches!(mode, Mode::Acp | Mode::Chat);
-        let show_sessions = active_conversation && self.sessions_visible;
-        let show_queue = active_conversation && self.queue_visible;
-        let show_plan = active_conversation && plan_visible && self.plan_visible;
+        // Below this width the open dock would leave the conversation under
+        // the pane's minimum and drop the whole split at the last moment. Fold
+        // it instead, and restore it when the terminal grows again: the
+        // visibility flags are preferences, not transient frame state.
+        let dock_fits = content.width
+            >= self
+                .width
+                .clamp(config::SIDEBAR_WIDTH_MIN, config::SIDEBAR_WIDTH_MAX)
+                .saturating_add(crate::agent_sidebar::CONTENT_MIN_COLS);
+        let show_sessions = active_conversation && self.sessions_visible && dock_fits;
+        let show_queue = active_conversation && self.queue_visible && dock_fits;
+        let show_plan = active_conversation && plan_visible && self.plan_visible && dock_fits;
         let mut layout = DockLayout {
             content,
             conversation: content,
             ..DockLayout::default()
         };
         let mut content = content;
-        if active_conversation && content.height > 1 {
+        // The prefix chips are only useful when a chip's label still fits;
+        // narrower terminals spend that row on conversation instead.
+        let shortest_chip = Self::section_labels()
+            .iter()
+            .map(|label| unicode_width::UnicodeWidthStr::width(label.as_str()) as u16 + 4)
+            .min()
+            .unwrap_or(0);
+        if active_conversation && content.height > 1 && content.width >= shortest_chip {
             let mut x = content.x;
             for (index, label) in Self::section_labels().iter().enumerate() {
                 let width = (unicode_width::UnicodeWidthStr::width(label.as_str()) as u16 + 4)
@@ -236,10 +252,13 @@ impl ConversationDock {
             .into_iter()
             .enumerate()
         {
-            if let Some(area) = area {
-                // Sessions keeps its existing plus control at the right edge.
-                let inset = if index == 0 { 8 } else { 4 };
-                layout.close[index] = Rect::new(area.right().saturating_sub(inset), area.y, 3, 1);
+            // The Sessions panel already carries the sidebar's `[-]`/`[+]`
+            // pair on the same border cells, so only Queue and Plan get a
+            // shell-owned close control.
+            if let Some(area) = area
+                && index > 0
+            {
+                layout.close[index] = Rect::new(area.right().saturating_sub(3), area.y, 1, 1);
             }
         }
         if self.capture.is_some_and(|capture| match capture {
@@ -283,24 +302,40 @@ impl ConversationDock {
 
     fn draw_shell(&self, frame: &mut ratatui::Frame) {
         for (index, label) in Self::section_labels().into_iter().enumerate() {
-            let visible = [self.sessions_visible, self.queue_visible, self.plan_visible][index];
-            let marker = if visible { "−" } else { "+" };
+            let toggle = self.layout.toggles[index];
+            if toggle.is_empty() {
+                continue;
+            }
+            // `▾` reads as "expanded" for an open section; `▸` as "collapsed".
+            let open = [self.sessions_visible, self.queue_visible, self.plan_visible][index];
+            let marker = if open { "\u{25be}" } else { "\u{25b8}" };
+            let chip = format!("{marker} {label} ");
+            let style = if open {
+                theme::surface_style()
+            } else {
+                theme::dim_style()
+            };
             frame.render_widget(
-                Paragraph::new(format!("[{marker} {label}]")).style(if visible {
-                    theme::accent_style()
-                } else {
-                    theme::dim_style()
-                }),
-                self.layout.toggles[index],
+                Paragraph::new(Span::styled(
+                    crate::widgets::truncate_to_width(&chip, toggle.width as usize),
+                    style,
+                )),
+                toggle,
             );
         }
         let Some(dock) = self.layout.dock else {
             return;
         };
         frame.render_widget(
-            ratatui::widgets::Block::default().style(theme::fill_style()),
+            ratatui::widgets::Block::default()
+                .borders(Borders::LEFT)
+                .border_style(theme::dim_style())
+                .style(theme::fill_style()),
             dock,
         );
+        if self.layout.header.height == 0 {
+            return;
+        }
         let side = match self.side {
             config::SidebarSide::Left => crate::i18n::t("zc-dock-side-left"),
             config::SidebarSide::Right => crate::i18n::t("zc-dock-side-right"),
@@ -317,25 +352,41 @@ impl ConversationDock {
             self.layout.header.height,
         );
         frame.render_widget(
-            Paragraph::new(Span::styled(label, theme::title_style())),
+            Paragraph::new(Span::styled(
+                crate::widgets::truncate_to_width(&label, label_area.width as usize),
+                theme::dim_style(),
+            )),
             label_area,
         );
         frame.render_widget(
             Paragraph::new(Span::styled(
                 crate::i18n::t("zc-dock-switch-side"),
-                theme::accent_style(),
+                // Quiet until the user points at it; the keyboard path is `?`.
+                theme::dim_style(),
             )),
             self.layout.side_switch,
         );
     }
 
     fn draw_resize_handles(&self, frame: &mut ratatui::Frame) {
+        if self.layout.dock.is_none() {
+            return;
+        }
+        // Section close controls sit on each panel's top border. Painting them
+        // in the accent colour made the dock read as a set of warnings, so
+        // they stay quiet: the border rule already locates them.
         for close in self.layout.close {
-            frame.render_widget(Paragraph::new("[×]").style(theme::accent_style()), close);
+            if close.is_empty() {
+                continue;
+            }
+            frame.render_widget(
+                Paragraph::new(Span::styled("\u{00d7}", theme::dim_style())),
+                close,
+            );
         }
         if self.layout.width_edge.width > 0 {
             frame.render_widget(
-                Paragraph::new(Span::styled("│", theme::dim_style())),
+                Paragraph::new(Span::styled("\u{2502}", theme::dim_style())),
                 self.layout.width_edge,
             );
             let handle = Rect::new(
@@ -348,52 +399,22 @@ impl ConversationDock {
                 1,
             );
             frame.render_widget(
-                Paragraph::new(Span::styled("↔", theme::accent_style())),
+                Paragraph::new(Span::styled("\u{2502}", theme::dim_style())),
                 handle,
             );
         }
-        if self.layout.divider.height > 0 {
+        // A plain rule: the dock's left border stays its own column above,
+        // below, and between sections, so the split reads as one panel.
+        for divider in [self.layout.divider, self.layout.plan_divider] {
+            if divider.height == 0 {
+                continue;
+            }
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    "─".repeat(self.layout.divider.width as usize),
+                    "\u{2500}".repeat(divider.width as usize),
                     theme::dim_style(),
                 )),
-                self.layout.divider,
-            );
-            let handle = Rect::new(
-                self.layout
-                    .divider
-                    .x
-                    .saturating_add(self.layout.divider.width / 2),
-                self.layout.divider.y,
-                1,
-                1,
-            );
-            frame.render_widget(
-                Paragraph::new(Span::styled("↕", theme::accent_style())),
-                handle,
-            );
-        }
-        if self.layout.plan_divider.height > 0 {
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "─".repeat(self.layout.plan_divider.width as usize),
-                    theme::dim_style(),
-                )),
-                self.layout.plan_divider,
-            );
-            let handle = Rect::new(
-                self.layout
-                    .plan_divider
-                    .x
-                    .saturating_add(self.layout.plan_divider.width / 2),
-                self.layout.plan_divider.y,
-                1,
-                1,
-            );
-            frame.render_widget(
-                Paragraph::new(Span::styled("↕", theme::accent_style())),
-                handle,
+                divider,
             );
         }
     }
@@ -1550,7 +1571,7 @@ impl ChromeStatus {
     fn summary_line(&self) -> Option<Line<'static>> {
         let status = self.status.as_ref()?;
         let mut text = format!(
-            " v{} {}:{}",
+            " v{}  {}:{}",
             status.server_version,
             crate::i18n::t("zc-chrome-summary-sessions"),
             status.active_sessions
@@ -3372,9 +3393,11 @@ fn draw_mode_bar(
 
     let tabs = Tabs::new(titles)
         .select(selected)
-        .style(theme::bar_style())
-        .highlight_style(theme::selected_style().add_modifier(Modifier::BOLD))
-        .divider("│")
+        // No divider glyph: the padding alone separates modes, and gaining a
+        // second border stops the active pill from reading as a button.
+        .style(theme::dim_style())
+        .highlight_style(theme::active_tab_style())
+        .divider(" ")
         .padding("", "");
 
     frame.render_widget(tabs, tab_area);
@@ -3463,14 +3486,17 @@ fn draw_status_bar(
     // Show TUI ID prefix when connected and assigned.
     let id_span = match (state, tui_id) {
         (ConnectionState::Connected, Some(id)) => Some(Span::styled(
-            format!("{id} "),
+            format!("{id} · "),
             Style::default().fg(HEALTHY_GREEN),
         )),
         _ => None,
     };
 
+    // The right column needs to fit the connection state. When it does not,
+    // keep the dot and let the paragraph clip the explanatory tail instead of
+    // painting the context meter on top of it.
     let id_len = id_span.as_ref().map(|s| s.width()).unwrap_or(0);
-    let conn_text_len = (id_len + 1 + label.len()) as u16; // id + dot + label
+    let conn_text_len = (id_len + 1 + crate::display_width::display_width(&label)) as u16;
 
     // Split the row: ctx bar on the left, connection status on the right.
     // Right column is sized to exactly fit the conn text; left gets the rest.
@@ -3489,7 +3515,10 @@ fn draw_status_bar(
     }
     spans.push(Span::styled(dot, style));
     spans.push(Span::styled(label, style));
-    frame.render_widget(Paragraph::new(Line::from(spans)), right_area);
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(theme::fill_style()),
+        right_area,
+    );
 
     // Left: ctx bar, possibly preceded by a browse-mode badge.
     // The ctx bar is held back until the context-accounting feature is
@@ -4508,6 +4537,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dock_folds_below_its_minimum_and_returns_when_the_terminal_grows() {
+        let mut dock = test_dock();
+        // 64 columns is exactly the min sidebar width plus the pane minimum.
+        let folded = dock.layout(Rect::new(0, 0, 63, 30), Mode::Chat, true);
+        assert!(
+            folded.dock.is_none(),
+            "a dock that would leave the conversation under its minimum must fold: {folded:?}"
+        );
+        assert_eq!(folded.conversation.width, 63);
+        assert!(folded.sessions.is_none() && folded.queue.is_none());
+
+        let grown = dock.layout(Rect::new(0, 0, 64, 30), Mode::Chat, true);
+        assert!(
+            grown.dock.is_some(),
+            "the same preference must come back once there is room: {grown:?}"
+        );
+        assert_eq!(grown.dock.unwrap().width, 24);
+        assert!(dock.sessions_visible && dock.queue_visible);
+    }
+
+    #[test]
+    fn dock_section_chips_collapse_entirely_in_narrow_terminal() {
+        let mut dock = test_dock();
+        // 7 columns: below the shortest chip (`▸ Plan ` is 8 cells including
+        // its marker), so the row belongs to the conversation instead of
+        // clipped fragments.
+        let layout = dock.layout(Rect::new(0, 0, 7, 30), Mode::Chat, true);
+        assert!(layout.toggles.iter().all(|rect| rect.is_empty()));
+        assert_eq!(layout.conversation, Rect::new(0, 0, 7, 30));
+    }
+
+    #[test]
     fn dock_collapses_as_a_unit_and_drops_stale_hit_targets() {
         for area in [Rect::new(0, 0, 24, 40), Rect::new(0, 0, 120, 7)] {
             let mut dock = test_dock();
@@ -4558,12 +4619,15 @@ pub(crate) mod tests {
                 dock.draw_resize_handles(frame);
             })
             .unwrap();
-        let close = layout.close[0];
+        // The Sessions panel's border belongs to the sidebar: `[-]` and `[+]`
+        // are its own controls, and the shell must not lay a duplicate close
+        // target over the `+` cell.
+        let minus = Rect::new(sessions.right() - 8, sessions.y, 3, 1);
         let plus = Rect::new(sessions.right() - 4, sessions.y, 3, 1);
-        assert!(close.intersection(plus).is_empty());
+        assert!(layout.close[0].is_empty());
         assert_eq!(
-            terminal.backend().buffer()[(close.x + 1, close.y)].symbol(),
-            "×"
+            terminal.backend().buffer()[(minus.x + 1, minus.y)].symbol(),
+            "-"
         );
         assert_eq!(
             terminal.backend().buffer()[(plus.x + 1, plus.y)].symbol(),
@@ -4575,14 +4639,22 @@ pub(crate) mod tests {
             sidebar.handle_mouse(&add),
             Some(crate::agent_sidebar::SidebarEvent::OpenPicker)
         );
+        // Queue and Plan keep a shell-owned close control on their borders.
+        let queue = layout.queue.expect("queue section");
+        let queue_close = layout.close[1];
+        assert_eq!(queue_close.y, queue.y);
+        assert_eq!(
+            terminal.backend().buffer()[(queue_close.x, queue_close.y)].symbol(),
+            "×"
+        );
         let hide = dock_mouse(
             MouseEventKind::Down(MouseButton::Left),
-            close.x + 1,
-            close.y,
+            queue_close.x,
+            queue_close.y,
         );
         assert_eq!(
             dock.handle_mouse(&hide),
-            (true, Some(DockAction::ToggleSessions))
+            (true, Some(DockAction::ToggleQueue))
         );
     }
 
