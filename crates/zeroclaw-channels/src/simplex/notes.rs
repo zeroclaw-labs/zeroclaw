@@ -941,7 +941,11 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             };
-            let commands = Cli::connect(&settings, name).await.unwrap();
+            let commands = events
+                .route(settings.websocket_url.clone())
+                .client(&settings.websocket_url)
+                .unwrap()
+                .unwrap();
             (child, events, commands)
         }
 

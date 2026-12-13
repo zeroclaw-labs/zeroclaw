@@ -74,6 +74,7 @@ struct Inner {
     native_live: Mutex<HashMap<String, Arc<tokio::sync::Mutex<live_text::LiveText>>>>,
     #[cfg(feature = "simplex-native-call")]
     native_call: Mutex<Option<Arc<native_call::Call>>>,
+    cli_route: Mutex<Option<cli::Route>>,
     native_notes: Mutex<notes::Notes>,
     native_note_uploads: tokio::sync::Semaphore,
     recognition: Mutex<HashMap<String, CallRecognition>>,
@@ -172,6 +173,7 @@ impl SimplexChannel {
                 native_live: Mutex::new(HashMap::new()),
                 #[cfg(feature = "simplex-native-call")]
                 native_call: Mutex::default(),
+                cli_route: Mutex::default(),
                 native_notes: Mutex::default(),
                 native_note_uploads: tokio::sync::Semaphore::new(2),
                 recognition: Mutex::new(HashMap::new()),
@@ -207,16 +209,7 @@ impl SimplexChannel {
             )
     }
     async fn send_native_text(&self, message: &SendMessage) -> Result<()> {
-        let settings = self
-            .inner
-            .config
-            .read()
-            .channels
-            .simplex
-            .get(&self.inner.alias)
-            .cloned()
-            .context("simplex_alias_missing")?;
-        let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
+        let mut cli = self.native_cli().await?;
         for (delivered, text) in format::simplex_text_messages(&message.content)
             .into_iter()
             .enumerate()
@@ -296,17 +289,8 @@ impl SimplexChannel {
                 .context("simplex_live_scope_missing")?
         };
         let result = async {
-            let settings = self
-                .inner
-                .config
-                .read()
-                .channels
-                .simplex
-                .get(&self.inner.alias)
-                .cloned()
-                .context("simplex_alias_missing")?;
             let mut state = state.lock().await;
-            let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
+            let mut cli = self.native_cli().await?;
             state.apply(self, &mut cli, request).await
         }
         .await;
@@ -328,6 +312,13 @@ impl SimplexChannel {
             .get(&self.inner.alias)
             .cloned()
             .context("simplex_alias_missing")?;
+        ensure!(settings.enabled, "simplex_disabled");
+        settings.validate(&self.inner.alias)?;
+        if let Some(route) = self.inner.cli_route.lock().as_ref()
+            && let Some(cli) = route.client(&settings.websocket_url)?
+        {
+            return Ok(cli);
+        }
         cli::Cli::connect(&settings, &self.inner.alias).await
     }
 
@@ -1401,18 +1392,7 @@ impl Channel for SimplexChannel {
         *self.inner.cancel.lock() = token;
     }
     async fn health_check(&self) -> bool {
-        let settings = self
-            .inner
-            .config
-            .read()
-            .channels
-            .simplex
-            .get(&self.inner.alias)
-            .cloned();
-        let Some(settings) = settings else {
-            return false;
-        };
-        match cli::Cli::connect(&settings, &self.inner.alias).await {
+        match self.native_cli().await {
             Ok(mut cli) => cli.command("/u").await.is_ok(),
             Err(_) => false,
         }
@@ -1443,16 +1423,14 @@ impl Channel for SimplexChannel {
         let cancel = self.inner.cancel.lock().clone();
         let mut ingress =
             OrderedMessageIngress::new(self.clone(), tx, MAX_CONCURRENT_BATCH_TRANSCRIPTIONS);
-        // Profile commands use their own socket so a slow registration
-        // cannot delay incoming messages or consume their events.
+        *self.inner.cli_route.lock() = Some(cli.route(settings.websocket_url));
         let menu = async {
-            if let Ok(mut cli) = cli::Cli::connect(&settings, &self.inner.alias).await {
-                let _ = cli.register_bot_menu(&simplex_bot_commands()).await;
-                let _ = recovery::recover(self, &mut cli).await;
-                notes::Notes::recover(&mut cli).await.unwrap_or_default()
-            } else {
-                Vec::new()
-            }
+            let Ok(mut cli) = self.native_cli().await else {
+                return Vec::new();
+            };
+            let _ = cli.register_bot_menu(&simplex_bot_commands()).await;
+            let _ = recovery::recover(self, &mut cli).await;
+            notes::Notes::recover(&mut cli).await.unwrap_or_default()
         };
         tokio::pin!(menu);
         let mut menu_pending = true;
@@ -2231,8 +2209,7 @@ mod tests {
             assert_eq!(msg.content, "hello");
             assert_eq!(msg.reply_target, "17");
 
-            let (stream, _) = socket.accept().await.unwrap();
-            let mut profile = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let profile = &mut incoming;
             let expected = simplex_bot_commands();
             for (command, response) in [
                 ("/p".to_owned(), json!({"type":"userProfile","profile":{"peerType":"bot","preferences":{"voice":{"allow":"yes"},"commands":[]}}})),
@@ -2251,11 +2228,16 @@ mod tests {
                     "corrId":frame["corrId"],"resp":response
                 }).to_string().into())).await.unwrap();
             }
+            for _ in 0..2 {
+                let frame = profile.next().await.unwrap().unwrap();
+                let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(frame["cmd"], "/u");
+                profile.send(Message::Text(json!({"corrId":frame["corrId"], "resp":{"type":"activeUser"}}).to_string().into())).await.unwrap();
+            }
             let sending = zeroclaw_spawn::spawn!(async move {
                 channel.send(&SendMessage::new("**Hi**", "17")).await
             });
-            let (stream, _) = socket.accept().await.unwrap();
-            let mut outgoing = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let outgoing = &mut incoming;
             let frame = outgoing.next().await.unwrap().unwrap();
             let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
             assert_eq!(
