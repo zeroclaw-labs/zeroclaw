@@ -224,3 +224,32 @@ button:disabled { opacity: 0.5; cursor: default; }
 }
 
 .menu .status-heading { color: var(--text); font-weight: 600; margin-bottom: 4px; }
+
+/* Retention preset inside the chat menu: a labelled select matching the
+   pairing-card input styling. */
+.menu .menu-retention {
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--border);
+}
+
+.menu .menu-retention .retention-label {
+  font-size: 13px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+
+.menu .menu-retention select {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 15px;
+}
+
+.menu .menu-retention .retention-error {
+  color: var(--error);
+  font-size: 12px;
+  margin-top: 6px;
+}

@@ -12,7 +12,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 /// Schema version recorded in `kv('schema_version')`.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// kv key holding the channel's message-retention window, in hours.
+const RETENTION_KV_KEY: &str = "retention_hours";
+
+/// Retention bounds in hours: minimum 1, maximum 168 (one week).
+pub const RETENTION_MIN_HOURS: i64 = 1;
+pub const RETENTION_MAX_HOURS: i64 = 168;
+/// Window used when the setting was never written.
+pub const RETENTION_DEFAULT_HOURS: i64 = 24;
+
+/// Clamps a requested retention window into the server-side bounds.
+pub fn clamp_retention_hours(hours: i64) -> i64 {
+    hours.clamp(RETENTION_MIN_HOURS, RETENTION_MAX_HOURS)
+}
 
 const SCHEMA_SQL: &str = r"
 CREATE TABLE IF NOT EXISTS kv (
@@ -45,6 +59,7 @@ CREATE TABLE IF NOT EXISTS messages (
   reaction      TEXT,
   client_msg_id TEXT,
   created_at    INTEGER NOT NULL,
+  first_seen_at INTEGER,
   UNIQUE (user, client_msg_id)
 );
 
@@ -129,6 +144,7 @@ impl Store {
         self.conn
             .execute_batch(SCHEMA_SQL)
             .context("failed to create webapp store schema")?;
+        self.migrate_first_seen_at()?;
         self.conn
             .execute(
                 "INSERT INTO kv (key, value) VALUES ('schema_version', ?1)
@@ -136,6 +152,27 @@ impl Store {
                 params![SCHEMA_VERSION.to_string()],
             )
             .context("failed to record webapp store schema version")?;
+        Ok(())
+    }
+
+    /// Adds `messages.first_seen_at` to stores created before the column
+    /// existed. Fresh stores get it from [`SCHEMA_SQL`]; this step is then a
+    /// no-op, so migrating repeatedly is safe.
+    fn migrate_first_seen_at(&self) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("PRAGMA table_info(messages)")
+            .context("failed to inspect webapp messages columns")?;
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to read webapp messages columns")?;
+        let has_column = columns.iter().any(|name| name == "first_seen_at");
+        if !has_column {
+            self.conn
+                .execute("ALTER TABLE messages ADD COLUMN first_seen_at INTEGER", [])
+                .context("failed to add webapp first_seen_at column")?;
+        }
         Ok(())
     }
 
@@ -454,6 +491,77 @@ impl Store {
             )
             .context("failed to read latest webapp event seq")
     }
+    // ── retention ─────────────────────────────────────────────────
+
+    /// The channel's retention window in hours: the stored setting clamped
+    /// into bounds, or [`RETENTION_DEFAULT_HOURS`] when unset or unreadable.
+    pub fn retention_hours(&self) -> Result<i64> {
+        let stored = self.get_kv(RETENTION_KV_KEY)?;
+        let hours = stored
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| text.trim().parse::<i64>().ok());
+        Ok(clamp_retention_hours(
+            hours.unwrap_or(RETENTION_DEFAULT_HOURS),
+        ))
+    }
+
+    /// Persists the retention window, clamped into the server-side bounds.
+    pub fn set_retention_hours(&self, hours: i64) -> Result<()> {
+        self.set_kv(
+            RETENTION_KV_KEY,
+            clamp_retention_hours(hours).to_string().as_bytes(),
+        )
+    }
+
+    /// Starts the retention clock for messages delivered to a client: sets
+    /// `first_seen_at` on first delivery only, so a later delivery never
+    /// moves an already-set anchor. An empty slice is a no-op.
+    pub fn mark_messages_seen(&self, message_ids: &[i64]) -> Result<()> {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        let placeholders = std::iter::repeat_n("?", message_ids.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut stmt = self
+            .conn
+            .prepare(&format!(
+                "UPDATE messages SET first_seen_at = ?1
+                 WHERE first_seen_at IS NULL AND id IN ({placeholders})"
+            ))
+            .context("failed to prepare webapp first-seen update")?;
+        let mut values: Vec<Box<dyn rusqlite::types::ToSql>> =
+            Vec::with_capacity(message_ids.len() + 1);
+        values.push(Box::new(now_millis()));
+        values.extend(
+            message_ids
+                .iter()
+                .copied()
+                .map(|id| Box::new(id) as Box<dyn rusqlite::types::ToSql>),
+        );
+        let references: Vec<&dyn rusqlite::types::ToSql> =
+            values.iter().map(|value| value.as_ref()).collect();
+        stmt.execute(rusqlite::params_from_iter(references))
+            .context("failed to mark webapp messages first-seen")?;
+        Ok(())
+    }
+
+    /// Delete messages whose retention clock expired — rows whose
+    /// `first_seen_at` is older than the configured window (their events
+    /// cascade). Messages never delivered to any client (`first_seen_at`
+    /// NULL) are kept: the clock starts at first delivery, so undelivered
+    /// rows wait indefinitely.
+    pub fn retain(&mut self) -> Result<()> {
+        let cutoff = now_millis().saturating_sub(self.retention_hours()?.saturating_mul(3_600_000));
+        self.conn
+            .execute(
+                "DELETE FROM messages WHERE first_seen_at IS NOT NULL AND first_seen_at < ?1",
+                params![cutoff],
+            )
+            .context("failed to purge expired webapp messages")?;
+        Ok(())
+    }
 }
 
 fn insert_event(
@@ -623,6 +731,152 @@ mod tests {
                 .expect("redeem twice")
                 .is_none()
         );
+    }
+
+    fn first_seen_of(store: &Store, id: i64) -> Option<i64> {
+        store
+            .conn
+            .query_row(
+                "SELECT first_seen_at FROM messages WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .expect("query first_seen_at")
+    }
+
+    #[test]
+    fn first_seen_anchor_is_set_once() {
+        let (_dir, mut store) = temp_store();
+        let (id, _) = store
+            .insert_inbound_message("alex", "hi", "c1")
+            .expect("insert");
+        // Undelivered rows carry no anchor.
+        assert_eq!(first_seen_of(&store, id), None);
+        // First delivery anchors the row.
+        store.mark_messages_seen(&[id]).expect("mark");
+        assert!(first_seen_of(&store, id).is_some());
+        // A later delivery never moves an already-set anchor.
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET first_seen_at = 42 WHERE id = ?1",
+                params![id],
+            )
+            .expect("sentinel");
+        store.mark_messages_seen(&[id]).expect("re-mark");
+        assert_eq!(first_seen_of(&store, id), Some(42));
+        // Unknown ids and empty batches are harmless.
+        store.mark_messages_seen(&[999_999]).expect("unknown id");
+        store.mark_messages_seen(&[]).expect("empty batch");
+    }
+
+    #[test]
+    fn retain_prunes_expired_anchors_and_keeps_undelivered_rows() {
+        let (_dir, mut store) = temp_store();
+        let (delivered, _) = store
+            .insert_inbound_message("alex", "seen", "c1")
+            .expect("delivered");
+        let (never, _) = store
+            .insert_inbound_message("alex", "never seen", "c2")
+            .expect("never");
+        // Both predate any window by created_at, but only the delivered one
+        // has its clock started — and that clock expired long ago.
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET created_at = 1, first_seen_at = 1 WHERE id = ?1",
+                params![delivered],
+            )
+            .expect("age delivered");
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET created_at = 1 WHERE id = ?1",
+                params![never],
+            )
+            .expect("age undelivered");
+        store.retain().expect("retain");
+        let events = store.sync_events("alex", 0, 10).expect("sync");
+        assert!(events.iter().all(|e| e.message_id != delivered));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].message_id, never);
+    }
+
+    #[test]
+    fn retention_setting_round_trips_within_bounds() {
+        let (_dir, store) = temp_store();
+        // Unset: the documented default.
+        assert_eq!(store.retention_hours().expect("default"), 24);
+        assert_eq!(RETENTION_DEFAULT_HOURS, 24);
+        // Round trip through the stored setting.
+        store.set_retention_hours(72).expect("set");
+        assert_eq!(store.retention_hours().expect("get"), 72);
+        // Out-of-range writes clamp instead of being rejected.
+        store.set_retention_hours(0).expect("set low");
+        assert_eq!(store.retention_hours().expect("low"), RETENTION_MIN_HOURS);
+        store.set_retention_hours(10_000).expect("set high");
+        assert_eq!(store.retention_hours().expect("high"), RETENTION_MAX_HOURS);
+        // Bounds themselves: min 1 h, max 168 h (one week).
+        assert_eq!(RETENTION_MIN_HOURS, 1);
+        assert_eq!(RETENTION_MAX_HOURS, 168);
+        assert_eq!(clamp_retention_hours(i64::MIN), RETENTION_MIN_HOURS);
+        assert_eq!(clamp_retention_hours(i64::MAX), RETENTION_MAX_HOURS);
+        // An unreadable stored value falls back to the default.
+        store
+            .set_kv(RETENTION_KV_KEY, b"not-a-number")
+            .expect("corrupt");
+        assert_eq!(store.retention_hours().expect("fallback"), 24);
+    }
+
+    #[test]
+    fn pre_migration_database_gains_first_seen_at_on_open() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("channels").join("webapp").join("old.db");
+        // Build a pre-migration database by hand: the current schema minus
+        // the first_seen_at column, plus one delivered-looking row. This is
+        // what a store created before the column existed looks like.
+        let old_schema = SCHEMA_SQL.replace("  first_seen_at INTEGER,\n", "");
+        assert_ne!(old_schema, SCHEMA_SQL, "the fixture must lack the column");
+        // Raw rusqlite does not create parent directories: make them the
+        // way Store::open would.
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("directories");
+        let seeded_id = {
+            let conn = Connection::open(&path).expect("open pre-migration db");
+            conn.execute_batch(&old_schema).expect("old schema");
+            conn.execute(
+                "INSERT INTO messages (user, direction, body, created_at)
+                 VALUES ('alex', 'in', 'ancient', 1)",
+                [],
+            )
+            .expect("seed message");
+            let id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO events (user, kind, message_id) VALUES ('alex', 'message', ?1)",
+                params![id],
+            )
+            .expect("seed event");
+            id
+        }; // conn drops here: the file is closed before the reopen.
+        // Reopen through the normal path: the migration must add the column.
+        let mut store = Store::open(&path).expect("reopen migrated store");
+        // The pre-existing row reads back with a NULL anchor ...
+        assert_eq!(first_seen_of(&store, seeded_id), None);
+        // ... anchor updates work on the migrated table ...
+        store.mark_messages_seen(&[seeded_id]).expect("mark");
+        assert!(first_seen_of(&store, seeded_id).is_some());
+        // ... and prune works: an expired anchor deletes the row and its
+        // cascaded event.
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET first_seen_at = 1 WHERE id = ?1",
+                params![seeded_id],
+            )
+            .expect("expire anchor");
+        store.retain().expect("retain");
+        assert!(store.sync_events("alex", 0, 10).expect("sync").is_empty());
+        // Migrating again is a no-op, not an error.
+        store.migrate().expect("second migrate");
     }
 
     #[cfg(unix)]

@@ -31,6 +31,11 @@ use zeroclaw_config::schema::WebAppConfig;
 /// Longest reaction emoji accepted (bytes, not chars).
 const MAX_REACTION_BYTES: usize = 16;
 
+/// How often the retention sweep reruns after startup. Kept short on
+/// purpose: windows can be as small as an hour, and a daily tick would
+/// leave expired rows on screen for most of a day between restarts.
+const RETENTION_INTERVAL_SECS: u64 = 5 * 60;
+
 // ── Embedded chat page assets ────────────────────────────────────
 
 const INDEX_HTML: &str = include_str!("static/index.html");
@@ -149,7 +154,17 @@ impl Channel for WebAppChannel {
             err
         })?;
 
-        let store = self.open_store()?;
+        let mut store = self.open_store()?;
+        if let Err(err) = store.retain() {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"error": format!("{err:#}")})),
+                "webapp: startup retention sweep failed; continuing"
+            );
+        }
+
         let listener = tokio::net::TcpListener::bind(&self.listen_addr)
             .await
             .with_context(|| format!("failed to bind webapp listen_addr {}", self.listen_addr))?;
@@ -177,6 +192,7 @@ impl Channel for WebAppChannel {
         }
 
         let cancel = self.cancel_token();
+        spawn_retention_sweep(self.data_dir.clone(), self.alias.clone(), cancel.clone());
         let state = http::AppState {
             alias: self.alias.clone(),
             store: Arc::new(tokio::sync::Mutex::new(store)),
@@ -301,6 +317,44 @@ impl ::zeroclaw_api::attribution::Attributable for WebAppChannel {
     fn alias(&self) -> &str {
         &self.alias
     }
+}
+
+/// Retention sweep for a running listener: deletes expired messages every
+/// [`RETENTION_INTERVAL_SECS`] until cancelled. Uses its own store handle —
+/// rows written by other processes are picked up because the sweep reads
+/// committed state. The window is re-read from the store each interval, so
+/// a change through the API applies without a restart.
+fn spawn_retention_sweep(data_dir: PathBuf, alias: String, cancel: CancellationToken) {
+    zeroclaw_spawn::spawn!(async move {
+        let mut store = match store::Store::open(&store::Store::db_path(&data_dir, &alias)) {
+            Ok(store) => store,
+            Err(err) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"error": format!("{err:#}")})),
+                    "webapp: retention sweep could not open the store; disabled"
+                );
+                return;
+            }
+        };
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(std::time::Duration::from_secs(RETENTION_INTERVAL_SECS)) => {}
+            }
+            if let Err(err) = store.retain() {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"error": format!("{err:#}")})),
+                    "webapp: retention sweep failed; will retry next interval"
+                );
+            }
+        }
+    });
 }
 
 #[cfg(test)]
