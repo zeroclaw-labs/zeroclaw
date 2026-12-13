@@ -95,9 +95,16 @@ config_write_paths = ["runtime_profiles.assistant.max_context_tokens"]
 
 Obtain an access token for that service client from the IdP and store it in an
 owner-only regular file outside the repository (mode `0600`). Do not paste it
-into chat, command arguments or the MCP server's configuration. Configure the
-server and grant its bundle only to the intended agent; merge the bundle into
-any existing grants:
+into chat, command arguments or the MCP server's configuration.
+
+The operator must arrange for an external token refresher to replace the file
+before the token expires, keeping the same owner and permissions. The bridge
+rereads the file for each request, including deferred writes. If the gateway
+returns HTTP 401, the job fails. Refresh the token and check the job status
+before submitting a new request.
+
+Configure the server and grant its bundle only to the intended agent.
+Merge the bundle into any existing grants.
 
 ```toml
 [[mcp.servers]]

@@ -98,6 +98,8 @@ class Gateway:
                     code = candidate
             except (ValueError, AttributeError, OSError, http.client.HTTPException):
                 pass
+            finally:
+                error.close()
             raise BridgeError("gateway_rejected_request", status=error.code, code=code,
                               outcome_unknown=method != "GET" and (error.code == 408 or error.code >= 500)) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, json.JSONDecodeError):

@@ -6844,16 +6844,15 @@ impl RpcDispatcher {
         // deliberately not activity. Retain the ordinary turn lease until the
         // provider/tool future and terminal writes finish so deferred config
         // work cannot reload the daemon under an active RPC caller.
-        let _lifecycle_turn = self
-            .ctx
-            .agent_lifecycle
-            .reserve_turn(agent_alias.clone())
-            .map_err(|_| {
-                rpc_err(
-                    SESSION_BUSY,
-                    format!("Agent `{agent_alias}` changed while the prompt was being admitted"),
-                )
-            })?;
+        let _lifecycle_turn = match self.ctx.agent_lifecycle.reserve_turn(agent_alias.clone()) {
+            Ok(lease) => lease,
+            Err(error) => {
+                let denied = rpc_err(SESSION_BUSY, error.to_string());
+                return Err(self
+                    .refuse_admitted_prompt(sid, req.client_turn_generation, denied)
+                    .await);
+            }
+        };
         let workspace = self.ctx.sessions.get_workspace_dir(sid).await;
         self.ensure_transport_can_use_session_agent(&agent).await?;
         let has_environment = self
@@ -19097,6 +19096,48 @@ mod tests {
 
         let (response, notifications) = response_and_notifications(&mut rx, 7).await;
         assert_eq!(response["error"]["code"], json!(FORBIDDEN), "{response}");
+        assert_turn_refused(&notifications, sid, 3);
+        assert!(
+            started_rx.try_recv().is_err(),
+            "a refused prompt must never reach the provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_prompt_generation_closing_after_admission_ends_the_turn() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = session_cwd_config(&tmp, 4242, None);
+        let agent_workspace = config.agent_workspace_dir("test-agent");
+        let (ctx, chat_backend, _acp_store) = persistence_enforcement_ctx(config);
+        let (provider, mut started_rx, _release_tx) = gated_provider();
+        let sid = "s-prompt-closing";
+        install_state_test_session_owned_at(
+            &ctx.sessions,
+            &chat_backend,
+            sid,
+            provider,
+            None,
+            Some("user:alice"),
+            &agent_workspace,
+        )
+        .await;
+        let (mut alice, mut rx) = roster_peer(&ctx, 4242).await;
+        let (admitted, release_admitted) = ctx.sessions.set_test_prompt_registration_pause();
+
+        send_prompt(&mut alice, 7, sid, 3).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), admitted.notified())
+            .await
+            .expect("the prompt must pass the gate and be admitted");
+        ctx.agent_lifecycle.close_generation();
+        release_admitted.notify_one();
+
+        let (response, notifications) = response_and_notifications(&mut rx, 7).await;
+        assert_eq!(response["error"]["code"], json!(SESSION_BUSY), "{response}");
+        assert_eq!(
+            response["error"]["message"],
+            "agent lifecycle generation is closing"
+        );
+        assert_eq!(ctx.agent_lifecycle.active_turn_count("test-agent"), 0);
         assert_turn_refused(&notifications, sid, 3);
         assert!(
             started_rx.try_recv().is_err(),
