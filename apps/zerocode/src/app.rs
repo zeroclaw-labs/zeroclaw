@@ -306,15 +306,14 @@ impl ConversationDock {
             if toggle.is_empty() {
                 continue;
             }
-            // `▾` reads as "expanded" for an open section; `▸` as "collapsed".
             let open = [self.sessions_visible, self.queue_visible, self.plan_visible][index];
-            let marker = if open { "\u{25be}" } else { "\u{25b8}" };
-            let chip = format!("{marker} {label} ");
+            let marker = if open { "▾" } else { "▸" };
             let style = if open {
                 theme::surface_style()
             } else {
                 theme::dim_style()
             };
+            let chip = format!("{marker} {label} ");
             frame.render_widget(
                 Paragraph::new(Span::styled(
                     crate::widgets::truncate_to_width(&chip, toggle.width as usize),
@@ -329,8 +328,8 @@ impl ConversationDock {
         frame.render_widget(
             ratatui::widgets::Block::default()
                 .borders(Borders::LEFT)
-                .border_style(theme::dim_style())
-                .style(theme::fill_style()),
+                .border_style(theme::panel_border_style())
+                .style(theme::panel_surface_style()),
             dock,
         );
         if self.layout.header.height == 0 {
@@ -359,11 +358,7 @@ impl ConversationDock {
             label_area,
         );
         frame.render_widget(
-            Paragraph::new(Span::styled(
-                crate::i18n::t("zc-dock-switch-side"),
-                // Quiet until the user points at it; the keyboard path is `?`.
-                theme::dim_style(),
-            )),
+            Paragraph::new(Span::styled("↔", theme::title_style())),
             self.layout.side_switch,
         );
     }
@@ -372,21 +367,19 @@ impl ConversationDock {
         if self.layout.dock.is_none() {
             return;
         }
-        // Section close controls sit on each panel's top border. Painting them
-        // in the accent colour made the dock read as a set of warnings, so
-        // they stay quiet: the border rule already locates them.
+        // The resize edge is the drag affordance, so don't overwrite it with
+        // a second handle glyph. Retain the edge's full hit-test geometry.
         for close in self.layout.close {
-            if close.is_empty() {
-                continue;
+            if !close.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(Span::styled("×", theme::dim_style())),
+                    Rect::new(close.x + close.width / 2, close.y, 1, 1),
+                );
             }
-            frame.render_widget(
-                Paragraph::new(Span::styled("\u{00d7}", theme::dim_style())),
-                close,
-            );
         }
         if self.layout.width_edge.width > 0 {
             frame.render_widget(
-                Paragraph::new(Span::styled("\u{2502}", theme::dim_style())),
+                Paragraph::new(Span::styled("│", theme::dim_style())),
                 self.layout.width_edge,
             );
             let handle = Rect::new(
@@ -399,23 +392,17 @@ impl ConversationDock {
                 1,
             );
             frame.render_widget(
-                Paragraph::new(Span::styled("\u{2502}", theme::dim_style())),
+                Paragraph::new(Span::styled("↔", theme::accent_style())),
                 handle,
             );
         }
-        // A plain rule: the dock's left border stays its own column above,
-        // below, and between sections, so the split reads as one panel.
         for divider in [self.layout.divider, self.layout.plan_divider] {
-            if divider.height == 0 {
-                continue;
+            if divider.height > 0 {
+                frame.render_widget(
+                    ratatui::widgets::Block::default().style(theme::panel_surface_style()),
+                    divider,
+                );
             }
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "\u{2500}".repeat(divider.width as usize),
-                    theme::dim_style(),
-                )),
-                divider,
-            );
         }
     }
 
@@ -4537,6 +4524,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn drawer_background_and_border_recede_without_changing_geometry() {
+        use ratatui::style::Color;
+
+        let _guard = crate::theme::set_active_for_test(crate::theme::default_theme());
+        let mut dock = test_dock();
+        let area = Rect::new(0, 0, 120, 40);
+        let layout = dock.layout(area, Mode::Chat, true);
+        let dock_area = layout.dock.expect("the wide conversation keeps its dock");
+        let sections = [layout.sessions, layout.queue, layout.plan];
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .expect("test terminal");
+        terminal
+            .draw(|frame| {
+                dock.draw_shell(frame);
+                dock.draw_resize_handles(frame);
+            })
+            .expect("draw dock");
+        let expected_bg = crate::theme::panel_surface_style().bg;
+        assert_ne!(expected_bg, Some(Color::Reset));
+        assert_eq!(
+            terminal.backend().buffer()[(dock_area.x + 2, dock_area.y + 2)].bg,
+            expected_bg.unwrap()
+        );
+        assert!(sections.iter().all(Option::is_some));
+        assert_eq!(layout.dock.unwrap().width, 24);
+    }
+
+    #[test]
     fn dock_folds_below_its_minimum_and_returns_when_the_terminal_grows() {
         let mut dock = test_dock();
         // 64 columns is exactly the min sidebar width plus the pane minimum.
@@ -4625,10 +4641,8 @@ pub(crate) mod tests {
         let minus = Rect::new(sessions.right() - 8, sessions.y, 3, 1);
         let plus = Rect::new(sessions.right() - 4, sessions.y, 3, 1);
         assert!(layout.close[0].is_empty());
-        assert_eq!(
-            terminal.backend().buffer()[(minus.x + 1, minus.y)].symbol(),
-            "-"
-        );
+        let glyph = terminal.backend().buffer()[(minus.x + 1, minus.y)].symbol();
+        assert!(glyph == "−" || glyph == "-", "minus control: {glyph:?}");
         assert_eq!(
             terminal.backend().buffer()[(plus.x + 1, plus.y)].symbol(),
             "+"

@@ -175,12 +175,12 @@ impl TodoTracker {
             " {} ",
             crate::i18n::t_args("zc-todo-plan-title", &[("total", &total), ("done", &done)],)
         );
-        // Themed pane chrome: dim border + bold themed title, matching
-        // every other split-pane in the Code/Chat view. `fill_style`
-        // paints the panel interior with the theme background so the
-        // tracker never shows the terminal default through.
+        // Render the read-only plan surface without allocating a continuous
+        // outline around every narrow dock section.
         let close_rect = show_close.then(|| close_hit_rect(area)).flatten();
-        let block = theme::panel_block(&title).style(theme::fill_style());
+        let block = theme::panel_block(&title)
+            .border_style(theme::panel_border_style())
+            .style(theme::panel_surface_style());
 
         if self.entries.is_empty() {
             let placeholder = Paragraph::new(Span::styled(
@@ -200,11 +200,13 @@ impl TodoTracker {
             return close_rect;
         }
 
+        // Measured from the plan panel's existing header/content split; the
+        // renderer wraps at this inset width, matching the drawer geometry.
+        let content_width = area.width.saturating_sub(2);
+        let marker_width = 2;
+        let text_width = content_width.saturating_sub(marker_width).max(1);
         let mut lines: Vec<Line> = Vec::with_capacity(self.entries.len());
         for e in &self.entries {
-            // Map each plan status onto a theme role so the tracker
-            // tracks the active palette (and per-agent overrides) live:
-            // completed → dim, in-progress → bold accent, pending → body.
             let (glyph, style, label): (&str, Style, &str) = match e.status {
                 PlanStatus::Completed => (
                     "✔",
@@ -218,14 +220,22 @@ impl TodoTracker {
                 ),
                 PlanStatus::Pending => ("○", theme::body_style(), e.content.as_str()),
             };
-            lines.push(Line::from(vec![
-                Span::styled(format!("{glyph} "), style),
-                Span::styled(label.to_string(), style),
-            ]));
+            let wrapped = crate::input_bar::wrap_visual_lines(label, text_width);
+            for (line_index, visual) in wrapped.iter().enumerate() {
+                let marker = if line_index == 0 {
+                    format!("{glyph} ")
+                } else {
+                    "  ".to_string()
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(marker, style),
+                    Span::styled(label[visual.start..visual.end].to_string(), style),
+                ]));
+            }
         }
 
         let para = Paragraph::new(lines)
-            .style(theme::fill_style())
+            .style(theme::panel_surface_style())
             .block(block);
         frame.render_widget(para, area);
         if let Some(rect) = close_rect {
@@ -581,6 +591,26 @@ mod tests {
         assert!(out.contains("Alpha"));
         assert!(out.contains("Beta"));
         assert!(out.contains("Gamma"));
+    }
+
+    #[test]
+    fn plan_items_wrap_on_word_boundaries_at_the_dock_width() {
+        let task =
+            "Review a long task across the narrow plan drawer and keep the final phrase visible";
+        let mut tracker = TodoTracker::new(TodoLocation::Right, true, true);
+        tracker.set_plan(vec![entry(task, PlanStatus::InProgress)]);
+        let width = 18;
+        let buffer = render_to_buffer(&tracker, width, 10);
+        let rendered = buffer
+            .content()
+            .chunks(width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Review a long"), "{rendered}");
+        assert!(rendered.contains("narrow"), "{rendered}");
+        assert!(rendered.contains("plan drawer"), "{rendered}");
+        assert!(rendered.contains("final phrase"), "{rendered}");
     }
 
     #[test]

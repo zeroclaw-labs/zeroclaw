@@ -455,6 +455,46 @@ pub(crate) fn list_highlight_style() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
+/// Quiet background for the existing dock rails. Preserve the layout and
+/// blend the existing selection tint into the canvas instead of boxing each
+/// right-hand section as a separate miniature panel.
+pub(crate) fn panel_surface_style() -> Style {
+    let t = active();
+    if t.background == Color::Reset {
+        return body_style();
+    }
+    let raw = active_raw();
+    let (Color::Rgb(r, g, b), Color::Rgb(sr, sg, sb)) = (raw.background, raw.selection_bg) else {
+        return fill_style();
+    };
+    let mix = |base: u8, accent: u8| ((u16::from(base) * 3 + u16::from(accent)) / 4) as u8;
+    Style::default()
+        .fg(t.body)
+        .bg(crate::color_depth::downgrade(Color::Rgb(
+            mix(r, sr),
+            mix(g, sg),
+            mix(b, sb),
+        )))
+}
+
+/// Edge color blended toward the canvas so the existing box geometry recedes.
+pub(crate) fn panel_border_style() -> Style {
+    let t = active();
+    if t.background == Color::Reset {
+        return dim_style();
+    }
+    let raw = active_raw();
+    let (Color::Rgb(r, g, b), Color::Rgb(sr, sg, sb)) = (raw.background, raw.dim) else {
+        return dim_style();
+    };
+    let mix = |base: u8, edge: u8| ((u16::from(base) * 3 + u16::from(edge)) / 4) as u8;
+    Style::default().fg(crate::color_depth::downgrade(Color::Rgb(
+        mix(r, sr),
+        mix(g, sg),
+        mix(b, sb),
+    )))
+}
+
 /// A bordered content panel with a themed border and an optional themed
 /// title. The single source of truth for pane chrome so borders never
 /// drift back to the terminal default.
@@ -558,6 +598,19 @@ mod tests {
         // visible without borrowing a color the theme does not define.
         let _guard = set_active_for_test(fallback_theme());
         assert!(active_tab_style().add_modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn panel_surfaces_are_quiet_and_use_theme_safe_backgrounds() {
+        let _guard = set_active_for_test(theme_by_name("icy_blue").expect("icy_blue registered"));
+        let panel = panel_surface_style();
+        assert_ne!(panel.bg, Some(Color::Reset));
+        let border = panel_border_style();
+        assert_ne!(border.fg, Some(Color::Reset));
+
+        set_active(fallback_theme());
+        assert_eq!(panel_surface_style().bg, None);
+        assert_eq!(panel_border_style().fg, Some(Color::Reset));
     }
 
     #[test]

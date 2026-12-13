@@ -7100,7 +7100,9 @@ fn draw_agent_picker(
     tab_title: &str,
     acp_memory_note: Option<String>,
 ) -> Rect {
-    let block = theme::panel_block(&format!(" {tab_title} ")).style(theme::fill_style());
+    let block = theme::panel_block(&format!(" {tab_title} "))
+        .border_style(theme::panel_border_style())
+        .style(theme::panel_surface_style());
 
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
@@ -7601,7 +7603,9 @@ fn chord_label_pair(
 
 fn render_queue_shell(f: &mut Frame, area: Rect, count: usize) -> Rect {
     let title = crate::i18n::t_args("zc-queue-title", &[("count", &count.to_string())]);
-    let block = theme::panel_block(&format!(" {title} ")).style(theme::fill_style());
+    let block = theme::panel_block(&format!(" {title} "))
+        .border_style(theme::panel_border_style())
+        .style(theme::panel_surface_style());
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
@@ -7699,7 +7703,7 @@ fn render_queue_sidebar(f: &mut Frame, state: &mut ChatState, area: Rect) {
     // and pushed the queue out of alignment; the preview is already clipped to
     // the inner width above, and ratatui truncates anything still too wide.
     let para = Paragraph::new(rows)
-        .style(theme::fill_style())
+        .style(theme::panel_surface_style())
         .scroll((scroll, 0));
     f.render_widget(para, inner);
 }
@@ -9142,7 +9146,7 @@ fn render_conversation_with_path_links(
         state.clear_transcript_selection();
     }
 
-    let block = theme::panel_block(&format!(" {} ", state.title())).style(theme::fill_style());
+    let block = theme::panel_block(&format!(" {} ", state.title()));
     let inner = block.inner(area);
     let body_x = inner.x + outer_gutter;
 
@@ -9211,6 +9215,13 @@ fn render_conversation_with_path_links(
 
     f.render_widget(Clear, area);
     f.render_widget(block, area);
+    if area.width > 2 {
+        let surface = theme::panel_surface_style();
+        let left = Rect::new(inner.x, inner.y, 1, inner.height);
+        let right = Rect::new(inner.right().saturating_sub(1), inner.y, 1, inner.height);
+        f.render_widget(ratatui::widgets::Block::default().style(surface), left);
+        f.render_widget(ratatui::widgets::Block::default().style(surface), right);
+    }
 
     if first_row_h == 1 {
         let first_row = Rect::new(body_x, inner.y, inner_width, 1);
@@ -32532,11 +32543,13 @@ mod tests {
         use ratatui::{Terminal, backend::TestBackend};
 
         let _theme_guard = theme::set_active_for_test(theme::default_theme());
-        let expected_bg = theme::background();
+        let expected_bg = theme::panel_surface_style()
+            .bg
+            .expect("the selected theme has a concrete panel surface");
         assert_ne!(
             expected_bg,
             ratatui::style::Color::Reset,
-            "default ZeroCode theme should provide a concrete sidebar background"
+            "default ZeroCode theme should provide a concrete sidebar surface"
         );
 
         let mut s = state();
@@ -32559,7 +32572,7 @@ mod tests {
         assert_eq!(
             cell.style().bg,
             Some(expected_bg),
-            "queue sidebar interior must use the active ZeroCode theme background"
+            "queue sidebar interior must use the active ZeroCode panel surface"
         );
 
         let unselected_text_cell = &terminal.backend().buffer()[(6, 2)];
@@ -32571,7 +32584,7 @@ mod tests {
         assert_eq!(
             unselected_text_cell.style().bg,
             Some(expected_bg),
-            "unselected queue text must keep the themed fill background"
+            "unselected queue text must keep the panel surface"
         );
     }
 
