@@ -48,6 +48,7 @@ A server is reached over one of three transports (the `transport` field):
 
 `env` (stdio) and `headers` (http/sse) are stored as secrets; `headers` commonly carries the `Authorization: Bearer …` token for the upstream server.
 For stdio, ZeroClaw copies only daemon variables on the shell tool's built-in allowlist (including `PATH`, home, locale, and temporary-directory variables), then applies the server's `env` entries.
+Nothing else in the daemon's environment reaches the server. A server that relied on an inherited proxy or certificate setting (`HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`), on `DOCKER_HOST` or `XDG_RUNTIME_DIR`, or on a credential the daemon holds needs that variable listed in its `env`.
 
 For `sse`, advertised message endpoints and HTTP redirects must stay on the
 configured URL's origin: the same scheme, host and effective port. Relative
