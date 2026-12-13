@@ -56,9 +56,13 @@ Preview the announcement text for any published tag without posting:
 ```bash
 gh workflow run tweet-release.yml -f release_tag=vX.Y.Z -f dry_run=true
 gh workflow run discord-release.yml -f release_tag=vX.Y.Z -f dry_run=true
+gh workflow run reddit-release.yml --ref master -f community=zeroclaw -f release_tag=vX.Y.Z -f dry_run=true
+gh workflow run reddit-release.yml --ref master -f community=zeroclawlabs -f release_tag=vX.Y.Z -f dry_run=true
 ```
 
 The composed text appears in the run's job summary.
+
+The [optional Reddit workflow](ci-and-actions.md#reddit-release-reddit-releaseyml) previews a link post without contacting Reddit. After publication, confirm the post receipt when the workflow is enabled. For an uncertain outcome, check the community before manually submitting the current Latest release with `dry_run=false`.
 
 ### Record the binary size change
 

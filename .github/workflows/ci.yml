@@ -224,6 +224,9 @@ jobs:
       - name: Test release announcement composer
         run: bash scripts/ci/release_post_text.test.sh
 
+      - name: Test Reddit release announcements offline
+        run: python3 scripts/ci/reddit_release_test.py
+
       - name: Test binary size report
         run: bash scripts/ci/binary_size_report.test.sh
 
@@ -2017,6 +2020,7 @@ jobs:
               ".github/workflows/pr-risk-labeler.yml",
               ".github/workflows/pr-size-labeler.yml",
               ".github/workflows/release-stable-manual.yml",
+              ".github/workflows/reddit-release.yml",
           ):
               yaml.safe_load(open(path))
               print(f"{path}: valid")
