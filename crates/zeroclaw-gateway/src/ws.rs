@@ -22,7 +22,7 @@ use axum::{
     http::{HeaderMap, header},
     response::IntoResponse,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream::FusedStream};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -667,6 +667,15 @@ struct SocketCaller {
 }
 
 #[derive(Clone, Copy)]
+struct UsageContext<'a> {
+    auth_subject: Option<&'a str>,
+    agent_alias: &'a str,
+    lookup: &'a dyn usage::CodexUsageLookup,
+}
+
+type ChatReceiver = futures_util::stream::Peekable<futures_util::stream::SplitStream<WebSocket>>;
+
+#[derive(Clone, Copy)]
 struct InstalledUsageRoute<'a> {
     agent: &'a zeroclaw_runtime::agent::Agent,
     revision: zeroclaw_config::live::ConfigRevision,
@@ -677,16 +686,20 @@ struct InstalledUsageRoute<'a> {
 /// use its actual Agent and may not fall back to the configured default.
 async fn send_codex_usage(
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    receiver: &mut futures_util::stream::SplitStream<WebSocket>,
+    receiver: &mut ChatReceiver,
     state: &AppState,
     session: &mut Option<crate::dashboard_session::SessionWatch>,
     gateway_stopping: &mut tokio::sync::watch::Receiver<bool>,
-    auth_subject: Option<&str>,
-    agent_alias: &str,
+    ping_interval: &mut Option<tokio::time::Interval>,
+    context: UsageContext<'_>,
     id: u64,
     installed: Option<InstalledUsageRoute<'_>>,
-    lookup: &dyn usage::CodexUsageLookup,
 ) -> bool {
+    let UsageContext {
+        auth_subject,
+        agent_alias,
+        lookup,
+    } = context;
     if let Err(code) = crate::dashboard_session::session_admits_now(session, state).await {
         close_with(sender, receiver, code, "dashboard session ended").await;
         return false;
@@ -728,18 +741,47 @@ async fn send_codex_usage(
             let (config, _) = cold_config.as_ref()?;
             crate::codex_usage_route::configured(config, agent_alias).map(|route| (config, route))
         };
-        let check = usage::check(id, is_operator, resolve, lookup);
-        let reply = tokio::select! {
-            biased;
-            code = crate::dashboard_session::session_lost(session, state) => {
-                close_with(sender, receiver, code, "dashboard session ended").await;
-                return false;
+        // At most one read-only lookup, owned by this socket. Keep it pinned
+        // across pings so neither the request nor its timeout starts over.
+        let reply = {
+            let check = usage::check(id, is_operator, resolve, lookup);
+            tokio::pin!(check);
+            loop {
+                let control = tokio::select! {
+                    biased;
+                    code = crate::dashboard_session::session_lost(session, state) => {
+                        close_with(sender, receiver, code, "dashboard session ended").await;
+                        return false;
+                    }
+                    _ = gateway_stop_signal(gateway_stopping) => {
+                        close_for_reconnect(sender, receiver, "gateway restarting").await;
+                        return false;
+                    }
+                    reply = &mut check => break reply,
+                    _ = tick_websocket_ping(ping_interval) => Message::Ping(Vec::new().into()),
+                    // next_if leaves text queued for the normal handshake/chat
+                    // loop. Drop the lookup before a turn can change its route.
+                    // None means queued text unless the stream has ended.
+                    frame = std::pin::Pin::new(&mut *receiver)
+                        .next_if(|frame| !matches!(frame, Ok(Message::Text(_)))) => {
+                        match frame {
+                            None if receiver.is_terminated() => return false,
+                            None => break usage::unavailable(id, "unavailable"),
+                            Some(Ok(Message::Ping(payload))) => Message::Pong(payload),
+                            Some(Ok(Message::Close(_)) | Err(_)) => return false,
+                            Some(Ok(_)) => continue,
+                        }
+                    }
+                };
+                match send_unless_lost(sender, control, session, state).await {
+                    Sent::Delivered => {}
+                    Sent::PeerGone => return false,
+                    Sent::SessionLost(code) => {
+                        close_with(sender, receiver, code, "dashboard session ended").await;
+                        return false;
+                    }
+                }
             }
-            _ = gateway_stop_signal(gateway_stopping) => {
-                close_for_reconnect(sender, receiver, "gateway restarting").await;
-                return false;
-            }
-            reply = check => reply,
         };
         if let Err(code) = crate::dashboard_session::session_admits_now(session, state).await {
             close_with(sender, receiver, code, "dashboard session ended").await;
@@ -797,7 +839,13 @@ async fn handle_socket(
         .unwrap_or(&usage::NativeCodexUsage);
     #[cfg(not(test))]
     let codex_usage_lookup = &usage::NativeCodexUsage;
-    let (mut sender, mut receiver) = socket.split();
+    let usage_context = UsageContext {
+        auth_subject: auth_subject.as_deref(),
+        agent_alias: &agent_alias,
+        lookup: codex_usage_lookup,
+    };
+    let (mut sender, receiver) = socket.split();
+    let mut receiver = receiver.peekable();
     // An upgraded socket outlives the listener it arrived on, so a reload or
     // stop of this gateway instance has to end it here. Subscribed before any
     // setup awaits so a stop during setup is still seen.
@@ -959,11 +1007,10 @@ async fn handle_socket(
                             &state,
                             &mut session_watch,
                             &mut gateway_stopping,
-                            auth_subject.as_deref(),
-                            &agent_alias,
+                            &mut ping_interval,
+                            usage_context,
                             id,
                             None,
-                            codex_usage_lookup,
                         )
                         .await
                         {
@@ -1351,15 +1398,14 @@ async fn handle_socket(
                         &state,
                         &mut session_watch,
                         &mut gateway_stopping,
-                        auth_subject.as_deref(),
-                        &agent_alias,
+                        &mut ping_interval,
+                        usage_context,
                         id,
                         Some(InstalledUsageRoute {
                             agent: &agent,
                             revision: route_revision,
                             generation: turn_generation,
                         }),
-                        codex_usage_lookup,
                     ).await {
                         break;
                     }
@@ -2214,7 +2260,7 @@ async fn process_chat_message(
     state: &AppState,
     agent: &mut zeroclaw_runtime::agent::Agent,
     sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    receiver: &mut futures_util::stream::SplitStream<WebSocket>,
+    receiver: &mut ChatReceiver,
     approval_event_rx: &mut tokio::sync::mpsc::Receiver<WsChannelEvent>,
     pending_approvals: &PendingApprovals,
     pending_asks: &PendingAsks,
@@ -4549,6 +4595,7 @@ data: {\"type\":\"message_stop\"}\n\n",
     struct ParkedUsageLookup {
         arrived: tokio::sync::Notify,
         release: tokio::sync::Notify,
+        dropped: tokio_util::sync::CancellationToken,
     }
 
     #[async_trait::async_trait]
@@ -4563,6 +4610,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         > {
             use zeroclaw_providers::openai_codex::usage::{CodexUsage, CodexUsageWindow};
             assert_eq!(route, "anthropic.fixture", "the fixture owns the route");
+            let _on_drop = self.dropped.clone().drop_guard();
             self.arrived.notify_one();
             self.release.notified().await;
             Ok(CodexUsage {
@@ -4573,6 +4621,93 @@ data: {\"type\":\"message_stop\"}\n\n",
                 weekly: None,
             })
         }
+    }
+
+    async fn park_usage(socket: &mut WsClient, lookup: &ParkedUsageLookup, id: u64) {
+        send_raw(
+            socket,
+            serde_json::json!({"type": usage::REQUEST, "request_id": id}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), lookup.arrived.notified())
+            .await
+            .expect("usage lookup reached the controlled wait");
+    }
+
+    #[test]
+    fn codex_usage_does_not_block_connect_or_chat() {
+        run_ws_regression("ws-usage-input", async || {
+            let idp = crate::dashboard_session::test_support::idp(&["admins"], "gw").await;
+            let lookup = Arc::new(ParkedUsageLookup::default());
+            let mut fixture = ParkedTurnFixture::spawn_with_usage(
+                Some(&idp.uri()),
+                None,
+                |_| {},
+                Some(lookup.clone()),
+            )
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut socket, _) = fixture.connect_signed_in("usage-input", &cookie).await;
+
+            // Do not release either lookup. The handshake and the first chat
+            // message must each be handled once, before the eight-second timeout.
+            park_usage(&mut socket, &lookup, 1).await;
+            send_raw(&mut socket, serde_json::json!({"type": "connect"})).await;
+            assert_eq!(
+                next_text_frame(&mut socket).await,
+                usage::unavailable(1, "unavailable")
+            );
+            assert_eq!(next_text_frame(&mut socket).await["type"], "connected");
+            assert!(fixture.request_seen.is_empty());
+
+            park_usage(&mut socket, &lookup, 2).await;
+            send_chat(&mut socket, "chat takes priority").await;
+            assert_eq!(
+                next_text_frame(&mut socket).await,
+                usage::unavailable(2, "unavailable")
+            );
+            fixture.next_provider_request().await;
+            fixture.release_next();
+            next_frame_of(&mut socket, "done").await;
+            assert!(fixture.request_seen.is_empty(), "chat was dispatched once");
+            fixture.shutdown();
+        });
+    }
+
+    #[test]
+    fn codex_usage_survives_ping_but_not_disconnect() {
+        run_ws_regression("ws-usage-disconnect", async || {
+            let idp = crate::dashboard_session::test_support::idp(&["admins"], "gw").await;
+            let lookup = Arc::new(ParkedUsageLookup::default());
+            let fixture = ParkedTurnFixture::spawn_with_usage(
+                Some(&idp.uri()),
+                None,
+                |_| {},
+                Some(lookup.clone()),
+            )
+            .await;
+            let (cookie, _) = fixture.sign_in(3600).await;
+            let (mut socket, _) = fixture.connect_signed_in("usage-disconnect", &cookie).await;
+            park_usage(&mut socket, &lookup, 1).await;
+            tokio::time::timeout(Duration::from_secs(4), async {
+                socket
+                    .send(ClientMessage::Ping(vec![7].into()))
+                    .await
+                    .unwrap();
+                let pong = socket.next().await.unwrap().unwrap();
+                assert_eq!(pong, ClientMessage::Pong(vec![7].into()));
+                assert!(
+                    !lookup.dropped.is_cancelled(),
+                    "ping must not cancel the lookup"
+                );
+                socket.close(None).await.unwrap();
+                lookup.dropped.cancelled().await;
+            })
+            .await
+            .expect("pong and disconnect before lookup timeout");
+            assert!(fixture.request_seen.is_empty());
+            fixture.shutdown();
+        });
     }
 
     #[test]
@@ -4590,17 +4725,10 @@ data: {\"type\":\"message_stop\"}\n\n",
             let (cookie, _) = fixture.sign_in(3600).await;
             let (mut cold, _) = fixture.connect_signed_in("usage-cold", &cookie).await;
             let (mut warm, _) = fixture.connect_signed_in("usage-warm", &cookie).await;
-            let request = |id| serde_json::json!({"type": usage::REQUEST, "request_id": id});
-            let wait_for_lookup = || async {
-                tokio::time::timeout(Duration::from_secs(5), lookup.arrived.notified())
-                    .await
-                    .expect("usage lookup reached the controlled wait");
-            };
 
             // Prove a successful response can reach the WebSocket without
             // either building an Agent on the cold socket or starting a turn.
-            send_raw(&mut cold, request(1)).await;
-            wait_for_lookup().await;
+            park_usage(&mut cold, &lookup, 1).await;
             lookup.release.notify_one();
             let reply = next_text_frame(&mut cold).await;
             assert_eq!(reply["type"], "codex_usage");
@@ -4611,8 +4739,7 @@ data: {\"type\":\"message_stop\"}\n\n",
 
             send_raw(&mut warm, serde_json::json!({"type": "connect"})).await;
             assert_eq!(next_text_frame(&mut warm).await["type"], "connected");
-            send_raw(&mut warm, request(2)).await;
-            wait_for_lookup().await;
+            park_usage(&mut warm, &lookup, 2).await;
             fixture.state.publish_test_config(|config| {
                 let replacement = config.providers.models.anthropic["fixture"].clone();
                 config
@@ -4645,8 +4772,7 @@ data: {\"type\":\"message_stop\"}\n\n",
             .await;
             let (cookie, _) = fixture.sign_in(3600).await;
             let (mut socket, _) = fixture.connect_signed_in("usage-revoked", &cookie).await;
-            send_raw(&mut socket, request(3)).await;
-            wait_for_lookup().await;
+            park_usage(&mut socket, &lookup, 3).await;
             fixture.revoke_admin();
             lookup.release.notify_one();
             let (close, frames) = crate::dashboard_session::test_support::until_closed(
