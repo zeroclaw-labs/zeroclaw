@@ -102,7 +102,8 @@ Real-time delivery via Google Cloud Pub/Sub, no polling.
 {{#secret-config channels.gmail_push.<alias>.oauth_token}}
 
 A `webhook_secret` that begins with `enc2:` or `enc:` is read as stored
-ciphertext and stops the config from loading. Choose a secret without either
+ciphertext, not as the secret itself, and normally stops the config from
+loading. Choose a secret without either
 prefix, or store an existing one in 1Password and set `webhook_secret` to its
 `op://vault/item/field` reference.
 
