@@ -150,6 +150,17 @@ impl LiveConfigAuthority {
             .complete(revision, target, paths, applied);
     }
 
+    pub(crate) fn withdraw_pending_application(
+        &self,
+        revision: zeroclaw_config::live::ConfigRevision,
+        target: &ConfigApplicationTarget,
+        paths: &[Vec<String>],
+    ) {
+        self.application_results
+            .lock()
+            .withdraw_pending(revision, target, paths);
+    }
+
     /// The epoch of this authority's publication domain. Cloned
     /// authorities share it; a full replacement authority does not.
     pub fn config_epoch(&self) -> zeroclaw_config::live::ConfigEpoch {
