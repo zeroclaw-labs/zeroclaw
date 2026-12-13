@@ -3247,9 +3247,31 @@ url = "http://localhost:6333"
     #[tokio::test]
     async fn named_agent_supersession_preserves_history_and_write_ownership() -> anyhow::Result<()>
     {
+        let tmp = TempDir::new()?;
+        check_named_supersession(supersession_config(&tmp)).await
+    }
+
+    #[cfg(feature = "memory-turso")]
+    #[tokio::test]
+    async fn turso_named_agent_supersession_preserves_history_and_write_ownership()
+    -> anyhow::Result<()> {
+        use zeroclaw_config::{multi_agent::MemoryBackendKind, schema::TursoJournalMode};
+        for journal in [TursoJournalMode::Wal, TursoJournalMode::Mvcc] {
+            let tmp = TempDir::new()?;
+            let mut config = supersession_config(&tmp);
+            config.memory.backend = "turso".into();
+            config.memory.turso_journal_mode = journal;
+            for agent in config.agents.values_mut() {
+                agent.memory.backend = MemoryBackendKind::Turso;
+            }
+            check_named_supersession(config).await?;
+        }
+        Ok(())
+    }
+
+    fn supersession_config(tmp: &TempDir) -> Config {
         use zeroclaw_config::multi_agent::MemoryGrant;
-        let tmp = TempDir::new().unwrap();
-        let mut config = agent_config(&tmp);
+        let mut config = agent_config(tmp);
         config.memory.audit_enabled = true;
         config.memory.retrieval_stages = vec!["cache".into()];
         config.agents.insert("peer".into(), Default::default());
@@ -3259,6 +3281,10 @@ url = "http://localhost:6333"
             .unwrap()
             .workspace
             .read_memory_from = vec![MemoryGrant::Agent("peer".into())];
+        config
+    }
+
+    async fn check_named_supersession(config: Config) -> anyhow::Result<()> {
         let owner = create_memory_for_agent(&config, "ops", None).await?;
         let peer = create_memory_for_agent(&config, "peer", None).await?;
         for (mem, key, text) in [

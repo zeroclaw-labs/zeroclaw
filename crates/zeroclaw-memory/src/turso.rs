@@ -502,19 +502,33 @@ impl Memory for TursoMemory {
                 TursoJournalMode::Wal => ::turso::transaction::TransactionBehavior::Immediate,
             })
             .await?;
+        // A retired key identifies history. Do not overwrite it with a new note
+        // that would be invisible to both recall and embedding repair.
+        let edit = if self.search.is_some() {
+            semantic::ON_EDIT
+        } else {
+            ""
+        };
+        let changed = tx
+            .execute(
+                format!("{SHARED_UPSERT}{edit} WHERE shared.superseded_by IS NULL"),
+                args,
+            )
+            .await?;
+        ensure!(
+            changed == 1,
+            "cannot overwrite a superseded memory; use a new key"
+        );
         if let Some(search) = &self.search {
-            tx.execute(format!("{SHARED_UPSERT}{}", semantic::ON_EDIT), args)
-                .await?;
             let pending = search.pending(&tx, &owner, key).await?;
             tx.commit().await?;
             drop(c);
             if let Some((id, rev)) = pending {
                 search.embed_committed(self, &id, rev, content).await?;
             }
-            return Ok(());
+        } else {
+            tx.commit().await?;
         }
-        tx.execute(SHARED_UPSERT, args).await?;
-        tx.commit().await?;
         Ok(())
     }
     async fn recall(
@@ -747,6 +761,54 @@ impl Memory for TursoMemory {
     }
     async fn health_check(&self) -> bool {
         self.count().await.is_ok()
+    }
+    async fn supersede_for_agent(
+        &self,
+        ids: &[String],
+        replacement: &str,
+        agent: &str,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut c = self.connection().await?;
+        // Serialize the winner check with retirement, even in MVCC: two disjoint
+        // updates could otherwise each retire the other's winner and form a cycle.
+        let tx = c
+            .transaction_with_behavior(::turso::transaction::TransactionBehavior::Immediate)
+            .await?;
+        let mut rows = tx
+            .query(
+                "SELECT id FROM shared WHERE agent=?1 AND superseded_by IS NULL
+                 AND (key=?2 OR id=?2)",
+                [agent, replacement],
+            )
+            .await?;
+        let winner: String = rows
+            .next()
+            .await?
+            .context("expected one active replacement in the agent's shared memory")?
+            .get(0)?;
+        ensure!(
+            rows.next().await?.is_none(),
+            "ambiguous replacement in the agent's shared memory"
+        );
+        drop(rows);
+        for id in ids {
+            let changed = tx
+                .execute(
+                    "UPDATE shared SET superseded_by=?1 WHERE id=?2 AND agent=?3
+                     AND id!=?1 AND superseded_by IS NULL",
+                    [winner.as_str(), id.as_str(), agent],
+                )
+                .await?;
+            ensure!(
+                changed == 1,
+                "expected a distinct active predecessor in the agent's shared memory"
+            );
+        }
+        tx.commit().await?;
+        Ok(())
     }
     async fn supersede(&self, ids: &[String], new_id: &str) -> Result<()> {
         let mut c = self.connection().await?;

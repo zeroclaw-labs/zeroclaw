@@ -108,6 +108,12 @@ Markdown or SQLite instead. With agents configured, both `gateway start` and
 opened, startup fails rather than accepting requests with memory disabled.
 The preview is intentionally not in quickstart.
 
+A named agent can mark its own shared notes as replaced by another active
+note it owns. A read grant does not allow this write. The old note stays in
+history, linked to the replacement’s ID, but leaves recall. To preserve that
+history, writing to a superseded key returns an error. Update the active note
+or use a new key instead.
+
 Use the agent's `memory_store` and `memory_recall` tools, then exit and recall
 from a new process. Agent grants, the memory policy and optional audit wrapper
 still apply. To try hybrid recall in a **separate fresh test store**, set these
