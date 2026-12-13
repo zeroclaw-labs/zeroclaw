@@ -400,6 +400,10 @@ stored SOP proposals, capture completed run context into a candidate procedure,
 and apply an approved proposal to `SOP.toml`/`SOP.md`. Write-back only happens
 through the explicit `apply` action.
 
+For `propose`, supply `sop_name` and `procedure_markdown`. A complete
+`manifest_toml` provides its own description. If the manifest is missing or
+blank, supply `description` to generate a manifest with a manual trigger.
+
 ### Run Durability
 
 The `[sop]` config also controls whether run state survives a daemon restart:
