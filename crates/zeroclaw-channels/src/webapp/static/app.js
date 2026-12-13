@@ -262,6 +262,135 @@ function orderedMessages() {
   return sent.concat(unsent);
 }
 
+// ── message formatting ───────────────────────────────────────────
+// A small Markdown subset rendered into DOM nodes, never into HTML
+// strings: text lands via textContent and hrefs via the property setter
+// behind an allowlist, so a hostile body cannot inject markup.
+
+const LINK_SCHEME = /^(https?:|mailto:)/i;
+const INLINE_LINK = /^\[([^\]]*)\]\(([^)\s]+)\)/;
+const BULLET = /^[-*]\s+(.*)$/;
+const NUMBERED = /^\d+\.\s+(.*)$/;
+
+/** Append `text` to `parent`, turning **bold**, *italic*, `code` and
+ * [label](url) into elements. Everything else, stray HTML tags
+ * included, stays literal. */
+function appendInline(parent, text) {
+  let buf = "";
+  let i = 0;
+  const flush = () => {
+    if (buf) parent.append(buf);
+    buf = "";
+  };
+  while (i < text.length) {
+    const rest = text.slice(i);
+    let end;
+    if (rest.startsWith("**")) {
+      end = text.indexOf("**", i + 2);
+      if (end > i + 2) {
+        flush();
+        parent.append(el("strong", null, text.slice(i + 2, end)));
+        i = end + 2;
+        continue;
+      }
+    } else if (rest.startsWith("`")) {
+      end = text.indexOf("`", i + 1);
+      if (end > i) {
+        flush();
+        parent.append(el("code", null, text.slice(i + 1, end)));
+        i = end + 1;
+        continue;
+      }
+    } else if (rest.startsWith("*")) {
+      end = text.indexOf("*", i + 1);
+      if (end > i + 1) {
+        flush();
+        parent.append(el("em", null, text.slice(i + 1, end)));
+        i = end + 1;
+        continue;
+      }
+    } else if (rest.startsWith("[")) {
+      const m = INLINE_LINK.exec(rest);
+      if (m && LINK_SCHEME.test(m[2])) {
+        flush();
+        const a = el("a", null, m[1]);
+        a.href = m[2];
+        parent.append(a);
+        i += m[0].length;
+        continue;
+      }
+    }
+    buf += text[i];
+    i += 1;
+  }
+  flush();
+}
+
+/** Fill `bubble` with one message body: fenced code blocks and lists
+ * become elements; other lines keep their newlines (the bubble is
+ * pre-wrap) and pass through appendInline. */
+function appendFormatted(bubble, body) {
+  let para = [];
+  let list = null;
+  let fence = null;
+  const flushPara = () => {
+    if (!para.length) return;
+    const span = el("span");
+    appendInline(span, para.join("\n"));
+    bubble.append(span);
+    para = [];
+  };
+  const flushList = () => {
+    if (!list) return;
+    const wrap = el(list.tag);
+    for (const item of list.items) {
+      const li = el("li");
+      appendInline(li, item);
+      wrap.append(li);
+    }
+    bubble.append(wrap);
+    list = null;
+  };
+  const flushFence = () => {
+    if (fence === null) return;
+    const pre = el("pre");
+    pre.append(el("code", null, fence.join("\n")));
+    bubble.append(pre);
+    fence = null;
+  };
+  for (const line of String(body ?? "").split("\n")) {
+    const trimmed = line.trim();
+    if (fence !== null) {
+      if (trimmed.startsWith("```")) flushFence();
+      else fence.push(line);
+      continue;
+    }
+    if (trimmed.startsWith("```")) {
+      flushPara();
+      flushList();
+      fence = [];
+      continue;
+    }
+    const bullet = BULLET.exec(line);
+    const numbered = NUMBERED.exec(line);
+    if (bullet || numbered) {
+      flushPara();
+      const tag = bullet ? "ul" : "ol";
+      if (!list || list.tag !== tag) {
+        flushList();
+        list = { tag, items: [] };
+      }
+      list.items.push((bullet || numbered)[1]);
+      continue;
+    }
+    flushList();
+    para.push(line);
+  }
+  flushFence();
+  flushList();
+  flushPara();
+}
+
 function renderMessages(list) {
   // Only follow the bottom when the reader was already there: a live update
   // must not yank someone reading older messages back to the newest one.
@@ -271,7 +400,8 @@ function renderMessages(list) {
   list.replaceChildren();
   for (const m of orderedMessages()) {
     const row = el("div", "msg " + (m.direction === "in" ? "in" : "out"));
-    const bubble = el("div", "bubble", m.body);
+    const bubble = el("div", "bubble");
+    appendFormatted(bubble, m.body);
     row.append(bubble);
     if (m.pending) {
       row.append(el("div", "meta pending-mark", STRINGS.sending));
