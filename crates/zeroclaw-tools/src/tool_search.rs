@@ -1157,7 +1157,7 @@ mod tests {
         // Runtime-discovered MCP tools (names containing "__") are auto-admitted
         // when an allow-list is present, so the operator-visible way to block a
         // specific MCP tool is the deny-list (the `excluded_tools` equivalent).
-        // See `ToolAccessPolicy::is_tool_allowed` and
+        // See `ToolAccessPolicy::is_tool_allowed`.
         let policy = ToolAccessPolicy {
             allowed: Some(vec!["srv__ok".into()]),
             denied: Some(vec!["srv__nope".into()]),

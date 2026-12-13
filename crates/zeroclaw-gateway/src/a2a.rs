@@ -274,10 +274,10 @@ fn exposed_skills(config: &Config, alias: &str) -> Vec<AgentSkill> {
                     .is_some_and(|bundle| bundle.admits_skill(s.r#ref.name()))
         }) {
             let mut tags = vec![summary.r#ref.bundle().to_string()];
-            if let Some(category) = &summary.frontmatter.category {
-                if !category.is_empty() {
-                    tags.push(category.clone());
-                }
+            if let Some(category) = &summary.frontmatter.category
+                && !category.is_empty()
+            {
+                tags.push(category.clone());
             }
             out.push(AgentSkill {
                 id: summary.r#ref.name().to_string(),
@@ -600,7 +600,9 @@ async fn handle_alias_task(
     }
 
     let session_id = format!("a2a_{alias}_{}", Uuid::new_v4());
-    match run_gateway_chat_with_tools(&state, &prompt, Some(&session_id), Some(&alias)).await {
+    match run_gateway_chat_with_tools(&state, &prompt, Some(&session_id), Some(&alias), Vec::new())
+        .await
+    {
         Ok(outcome) => {
             // v1.0 wire: Task uses TaskState enum (SCREAMING_SNAKE_CASE) and
             // flattened Part (no `kind`); the SendMessage result is a
