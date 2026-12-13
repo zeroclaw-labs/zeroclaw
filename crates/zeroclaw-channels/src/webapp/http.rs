@@ -72,6 +72,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/messages", post(post_messages))
         .route("/api/sync", get(get_sync))
         .route("/api/stream", get(get_stream))
+        .route("/api/retention", get(get_retention).put(put_retention))
         .route("/api/logout", post(post_logout))
         .fallback(not_found)
         .layer(axum::extract::DefaultBodyLimit::max(JSON_BODY_LIMIT))
@@ -537,7 +538,14 @@ async fn get_sync(
         let store = state.store.lock().await;
         store
             .sync_events(&auth.user, after, limit)
-            .and_then(|events| Ok((events, store.latest_seq(&auth.user)?)))
+            .and_then(|events| -> anyhow::Result<_> {
+                let latest = store.latest_seq(&auth.user)?;
+                // Delivery starts each message's retention clock: every
+                // message in this batch has now been handed to a client.
+                let ids: Vec<i64> = events.iter().map(|event| event.message_id).collect();
+                store.mark_messages_seen(&ids)?;
+                Ok((events, latest))
+            })
     };
     let (events, latest) = match fetched {
         Ok(value) => value,
@@ -707,6 +715,21 @@ async fn sse_driver(
                 }
             }
             Ok(events) => {
+                // Delivery starts each message's retention clock. If the
+                // anchor write fails, drop the stream: the client reconnects
+                // and redelivers whatever its own seq never acknowledged.
+                let ids: Vec<i64> = events.iter().map(|event| event.message_id).collect();
+                let marked = {
+                    let store = state.store.lock().await;
+                    store.mark_messages_seen(&ids)
+                };
+                if let Err(err) = marked {
+                    log_server_error(
+                        &err.context("webapp: stream first-seen marking failed"),
+                        "stream",
+                    );
+                    return;
+                }
                 for event in events {
                     after = event.seq;
                     let payload = serde_json::to_string(&sync_event_json(&event))
@@ -764,6 +787,63 @@ impl Stream for EventStream {
 }
 
 impl Unpin for EventStream {}
+
+// ── retention setting ────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct RetentionResponse {
+    hours: i64,
+}
+
+#[derive(Deserialize)]
+struct RetentionBody {
+    hours: i64,
+}
+
+/// The channel's current message-retention window, in hours.
+async fn get_retention(State(state): State<AppState>, _auth: AuthDevice) -> Response {
+    let hours = {
+        let store = state.store.lock().await;
+        match store.retention_hours() {
+            Ok(hours) => hours,
+            Err(err) => {
+                log_server_error(&err.context("webapp: retention read failed"), "retention");
+                return internal();
+            }
+        }
+    };
+    Json(RetentionResponse { hours }).into_response()
+}
+
+/// Sets the retention window. The server enforces the bounds (1..=168
+/// hours) by clamping rather than rejecting: an out-of-range request still
+/// gets a working setting, and the response echoes the effective value.
+async fn put_retention(
+    State(state): State<AppState>,
+    _auth: AuthDevice,
+    Json(body): Json<RetentionBody>,
+) -> Response {
+    let hours = store::clamp_retention_hours(body.hours);
+    {
+        let mut store = state.store.lock().await;
+        if let Err(err) = store.set_retention_hours(hours) {
+            log_server_error(&err.context("webapp: retention write failed"), "retention");
+            return internal();
+        }
+        // A narrowed window must take effect now, not at the next sweep
+        // tick: prune with the value just written so the next sync already
+        // reflects the change instead of waiting for a restart.
+        if let Err(err) = store.retain() {
+            log_server_error(&err.context("webapp: retention prune failed"), "retention");
+        }
+    }
+    note(
+        ::zeroclaw_log::Action::Note,
+        serde_json::json!({"hours": hours}),
+        "webapp: retention window updated",
+    );
+    Json(RetentionResponse { hours }).into_response()
+}
 
 // ── logout ───────────────────────────────────────────────────────
 
@@ -896,7 +976,7 @@ mod tests {
     async fn protected_routes_reject_missing_token() {
         let srv = spawn_server(vec!["alex".to_string()]).await;
         let client = reqwest::Client::new();
-        for route in ["/api/me", "/api/sync", "/api/stream"] {
+        for route in ["/api/me", "/api/sync", "/api/stream", "/api/retention"] {
             let res = client.get(srv.url(route)).send().await.expect("get");
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{route}");
             let body: serde_json::Value = res.json().await.expect("json");
@@ -911,6 +991,129 @@ mod tests {
                 .expect("post");
             assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{route}");
         }
+        for route in ["/api/retention"] {
+            let res = client
+                .put(srv.url(route))
+                .json(&serde_json::json!({ "hours": 24 }))
+                .send()
+                .await
+                .expect("put");
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{route}");
+        }
+    }
+
+    #[tokio::test]
+    async fn retention_endpoint_round_trip_and_bounds() {
+        let srv = spawn_server(vec!["alex".to_string()]).await;
+        let token = srv.seed_device("alex");
+        let client = reqwest::Client::new();
+        // Unset: the documented default.
+        let res = client
+            .get(srv.url("/api/retention"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("get");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["hours"], 24);
+        // PUT applies immediately and the next GET confirms it.
+        let res = client
+            .put(srv.url("/api/retention"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "hours": 72 }))
+            .send()
+            .await
+            .expect("put");
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["hours"], 72);
+        let res = client
+            .get(srv.url("/api/retention"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("get");
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["hours"], 72);
+        // Out-of-range values clamp to the bounds instead of failing.
+        let res = client
+            .put(srv.url("/api/retention"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "hours": 9999 }))
+            .send()
+            .await
+            .expect("put high");
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["hours"], 168);
+        let res = client
+            .put(srv.url("/api/retention"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "hours": 0 }))
+            .send()
+            .await
+            .expect("put low");
+        let body: serde_json::Value = res.json().await.expect("json");
+        assert_eq!(body["hours"], 1);
+    }
+
+    #[tokio::test]
+    async fn put_retention_prunes_immediately_with_the_new_window() {
+        let srv = spawn_server(vec!["alex".to_string()]).await;
+        let token = srv.seed_device("alex");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("epoch")
+            .as_millis() as i64;
+        {
+            let conn = rusqlite::Connection::open(&srv.db_path).expect("open db");
+            conn.execute(
+                "INSERT INTO messages (user, direction, body, client_msg_id, created_at, first_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    "alex",
+                    "in",
+                    "old",
+                    "c-old",
+                    now - 2 * 3_600_000,
+                    now - 2 * 3_600_000
+                ],
+            )
+            .expect("insert expired");
+            conn.execute(
+                "INSERT INTO messages (user, direction, body, client_msg_id, created_at, first_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params!["alex", "in", "fresh", "c-fresh", now, now],
+            )
+            .expect("insert fresh");
+        }
+        let res = reqwest::Client::new()
+            .put(srv.url("/api/retention"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "hours": 1 }))
+            .send()
+            .await
+            .expect("put");
+        assert_eq!(res.status(), StatusCode::OK);
+        // The PUT itself must prune: without the in-handler retain() an
+        // expired row survived until the next sweep tick or restart.
+        let conn = rusqlite::Connection::open(&srv.db_path).expect("reopen db");
+        let expired: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM messages WHERE client_msg_id = ?1",
+                rusqlite::params!["c-old"],
+                |row| row.get(0),
+            )
+            .expect("count expired");
+        let fresh: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM messages WHERE client_msg_id = ?1",
+                rusqlite::params!["c-fresh"],
+                |row| row.get(0),
+            )
+            .expect("count fresh");
+        assert_eq!(expired, 0);
+        assert_eq!(fresh, 1);
     }
 
     #[tokio::test]

@@ -34,6 +34,11 @@ const STRINGS = {
   liveConnected: "connected",
   liveReconnecting: "reconnecting…",
   liveStopped: "stopped",
+  retentionLabel: "Keep messages for",
+  retentionPresets: ["1 hour", "6 hours", "24 hours", "3 days", "7 days"],
+  retentionHoursUnit: "hours",
+  clearHistory: "Clear history",
+  clearHistoryConfirm: "Tap again to confirm",
 };
 
 // Two instances mounted under different paths on one origin must not share
@@ -43,6 +48,7 @@ const KEYS = {
   token: `webapp.${NS}.token`,
   user: `webapp.${NS}.user`,
   deviceId: `webapp.${NS}.deviceId`,
+  clearedAt: `webapp.${NS}.cleared_at`,
 };
 
 // ── session state ────────────────────────────────────────────────
@@ -50,8 +56,23 @@ const KEYS = {
 let token = localStorage.getItem(KEYS.token);
 let user = localStorage.getItem(KEYS.user);
 let deviceId = localStorage.getItem(KEYS.deviceId);
+/** Local-hide watermark (ms): messages with created_at <= this are hidden
+ * on this device only. Survives reloads and sign-out; a fresh pairing
+ * (new device id) starts clean. Null when nothing was cleared. */
+let clearedAt = (() => {
+  const stored = Number(localStorage.getItem(KEYS.clearedAt));
+  return Number.isFinite(stored) && stored > 0 ? stored : null;
+})();
+let retentionHoursCache = null; // last window the server confirmed, across menu opens
 
 function saveSession(data) {
+  // A pairing that brings a different device id is a fresh pairing: start
+  // clean. Sign-out alone keeps the watermark — it is a per-device history
+  // preference, not session state.
+  if (data.device_id !== deviceId) {
+    clearedAt = null;
+    localStorage.removeItem(KEYS.clearedAt);
+  }
   token = data.token;
   user = data.user;
   deviceId = data.device_id;
@@ -253,13 +274,41 @@ function retryButton(m, list) {
   return retry;
 }
 
+/** True when a message belongs in the rendered list: everything created at
+ * or before this device's clear watermark stays hidden. Edge rule (by
+ * design): a message created before the clear but first delivered after it
+ * (the device was offline) is hidden too — the clear hides "everything
+ * older than the clear moment", however late it arrives. The server rows
+ * are untouched; this is a local hide only. */
+function isVisible(m) {
+  return (
+    clearedAt === null ||
+    !(typeof m.created_at === "number" && m.created_at <= clearedAt)
+  );
+}
+
 /** Server messages in id order (ids grow with time across both directions),
- * then messages not yet accepted by the server, in the order typed. */
+ * then messages not yet accepted by the server, in the order typed. The
+ * local-hide watermark is applied here, before ordering, so renderMessages
+ * sees exactly the visible set. */
 function orderedMessages() {
-  const all = Array.from(messages.values());
+  const all = Array.from(messages.values()).filter(isVisible);
   const sent = all.filter((m) => typeof m.id === "number").sort((a, b) => a.id - b.id);
   const unsent = all.filter((m) => typeof m.id !== "number");
   return sent.concat(unsent);
+}
+
+/** Hide everything created at or before now, on this device only: write
+ * the watermark, drop the already-loaded hidden rows from memory, and
+ * re-render. Nothing is deleted server-side; the rows stay until the
+ * server's retention prunes them. */
+function clearLocalHistory(list) {
+  clearedAt = Date.now();
+  localStorage.setItem(KEYS.clearedAt, String(clearedAt));
+  for (const [id, m] of Array.from(messages.entries())) {
+    if (!isVisible(m)) messages.delete(id);
+  }
+  renderMessages(list);
 }
 
 // ── message formatting ───────────────────────────────────────────
@@ -624,7 +673,103 @@ function renderChat() {
       el("div", null, STRINGS.statusLive + ": " + (liveText[streamState] || streamState))
     );
     menu.append(status);
+    // Retention preset: how long the server keeps a message once some
+    // device has received it. The control hides itself when the server
+    // binary predates the endpoint (GET answers 404), so the rest of the
+    // app keeps working against an older deployment.
+    const retentionRow = el("div", "menu-retention");
+    const retentionLabel = el("div", "retention-label", STRINGS.retentionLabel);
+    const retentionSelect = el("select");
+    [1, 6, 24, 72, 168].forEach((hours, index) => {
+      const option = el("option", null, STRINGS.retentionPresets[index]);
+      option.value = String(hours);
+      retentionSelect.append(option);
+    });
+    retentionSelect.value = String(retentionHoursCache ?? 24); // cached window if known, documented default otherwise
+    const retentionError = el("div", "retention-error");
+    retentionError.hidden = true;
+    retentionRow.append(retentionLabel, retentionSelect, retentionError);
+    menu.append(retentionRow);
+    // Last window the server confirmed; the select reverts to it when a
+    // PUT fails.
+    let serverHours = retentionHoursCache ?? 24;
+    let retentionTouched = false; // a PUT has been issued for this menu instance
+    void (async () => {
+      let res;
+      try {
+        res = await api("api/retention");
+      } catch {
+        return; // offline, or the session ended while fetching
+      }
+      if (!menu || !menu.contains(retentionRow)) return; // closed meanwhile
+      if (res.status === 404) {
+        // Older server binary without the endpoint: hide the control.
+        retentionRow.remove();
+        return;
+      }
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      const hours = data ? Number(data.hours) : NaN;
+      if (!Number.isFinite(hours) || hours <= 0) return;
+      if (retentionTouched) return; // a newer PUT supersedes this GET
+      serverHours = hours;
+      retentionHoursCache = hours;
+      let matched = false;
+      for (const option of retentionSelect.options) {
+        if (Number(option.value) === hours) {
+          option.selected = true;
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        // A window outside the presets (set through the API): show it too.
+        const option = el("option", null, hours + " " + STRINGS.retentionHoursUnit);
+        option.value = String(hours);
+        option.selected = true;
+        retentionSelect.append(option);
+      }
+    })();
+    retentionSelect.addEventListener("change", async () => {
+      retentionTouched = true;
+      const hours = Number(retentionSelect.value);
+      retentionSelect.disabled = true;
+      retentionError.hidden = true;
+      try {
+        const res = await api("api/retention", { method: "PUT", body: { hours } });
+        if (!res.ok) throw new Error("retention update failed: HTTP " + res.status);
+        serverHours = hours;
+        retentionHoursCache = hours;
+        menu.remove();
+        menu = null;
+      } catch {
+        if (menu && menu.contains(retentionRow)) {
+          retentionError.textContent = STRINGS.unexpectedError;
+          retentionError.hidden = false;
+        }
+        retentionSelect.value = String(serverHours);
+      } finally {
+        retentionSelect.disabled = false;
+      }
+    });
+
+    // Two-tap confirmation for a destructive local action: the first tap
+    // arms the button, the second clears. Reopening the menu rearms fresh.
+    const clearBtn = el("button", null, STRINGS.clearHistory);
+    let clearArmed = false;
+    clearBtn.addEventListener("click", () => {
+      if (!clearArmed) {
+        clearArmed = true;
+        clearBtn.textContent = STRINGS.clearHistoryConfirm;
+        return;
+      }
+      menu.remove();
+      menu = null;
+      clearLocalHistory(list);
+    });
+    menu.append(clearBtn);
     const signOut = el("button", null, STRINGS.signOut);
+
 
     signOut.addEventListener("click", async () => {
       menu.remove();
@@ -731,6 +876,14 @@ function startChat() {
   messages.clear();
   latestSeq = 0;
   renderChat();
+  // Warm the retention cache so the menu never opens on a stale default.
+  void api("api/retention")
+    .then((res) => (res.ok ? res.json() : null))
+    .then((data) => {
+      const hours = data ? Number(data.hours) : NaN;
+      if (Number.isFinite(hours) && hours > 0) retentionHoursCache = hours;
+    })
+    .catch(() => {});
 }
 
 // ── boot ─────────────────────────────────────────────────────────
