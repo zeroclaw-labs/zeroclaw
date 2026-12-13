@@ -13209,37 +13209,41 @@ impl ChatState {
         let browse_multi = &self.browse_multi;
         let tool_disclosures = &self.tool_disclosures;
         let live_tool_calls = &self.live_tool_calls;
-        let inputs = self.entries[range.clone()].iter().enumerate().map(
-            |(relative_index, entry)| {
-                let index = range.start + relative_index;
-                let highlighted = browse_multi.contains(&index)
-                    || browse_range.is_some_and(|(lo, hi)| index >= lo && index <= hi)
-                    || browse_cursor == Some(index);
-                let disclosure = match entry {
-                    ChatEntry::Tool {
-                        tool_call_id,
-                        name,
-                        input_json,
-                        ..
-                    } => tool_disclosures
-                        .get(tool_call_id)
-                        .copied()
-                        .unwrap_or_else(|| default_tool_disclosure(name, input_json)),
-                    _ => ToolDisclosure::Collapsed,
-                };
-                let waiting = matches!(
-                    entry,
-                    ChatEntry::Tool { tool_call_id, .. } if live_tool_calls.contains(tool_call_id)
-                );
-                EntryLayoutInput {
-                    index,
-                    entry,
-                    highlighted,
-                    disclosure,
-                    waiting,
-                }
-            },
-        );
+        let inputs =
+            self.entries[range.clone()]
+                .iter()
+                .enumerate()
+                .map(|(relative_index, entry)| {
+                    let index = range.start + relative_index;
+                    let highlighted = browse_multi.contains(&index)
+                        || browse_range.is_some_and(|(lo, hi)| index >= lo && index <= hi)
+                        || browse_cursor == Some(index);
+                    let disclosure = match entry {
+                        ChatEntry::Tool {
+                            tool_call_id,
+                            name,
+                            input_json,
+                            ..
+                        } => tool_disclosures
+                            .get(tool_call_id)
+                            .copied()
+                            .unwrap_or_else(|| default_tool_disclosure(name, input_json)),
+                        _ => ToolDisclosure::Collapsed,
+                    };
+                    let waiting = matches!(
+                        entry,
+                        ChatEntry::Tool { tool_call_id, .. }
+                            if live_tool_calls.get(tool_call_id)
+                                .is_some_and(|live| Arc::ptr_eq(live, tool_call_id))
+                    );
+                    EntryLayoutInput {
+                        index,
+                        entry,
+                        highlighted,
+                        disclosure,
+                        waiting,
+                    }
+                });
         self.transcript_layout.rebuild(
             width,
             range.clone(),
@@ -14040,7 +14044,9 @@ impl ChatState {
                 let tool_call_id = Arc::<str>::from(tool_call_id);
                 // Live notifications also arrive for Goals, which do not own
                 // the ordinary prompt flag. History hydration bypasses this path.
-                self.live_tool_calls.insert(Arc::clone(&tool_call_id));
+                // Providers may reuse an ID. Only the Arc shared with this
+                // specific row identifies the live occurrence of that ID.
+                self.live_tool_calls.replace(Arc::clone(&tool_call_id));
                 self.entries.push(ChatEntry::Tool {
                     tool_call_id,
                     name: Arc::<str>::from(name),
@@ -35466,6 +35472,63 @@ mod tests {
             "{settled}"
         );
         assert!(!settled.contains("… researcher: web_fetch"), "{settled}");
+    }
+
+    #[tokio::test]
+    async fn goal_delegate_card_reused_id_keeps_interrupted_call_neutral_in_app_frame() {
+        check_goal_card_reuse(false);
+        check_goal_card_reuse(true);
+    }
+
+    fn check_goal_card_reuse(pending: bool) {
+        let (mut chat, _rx) = test_chat();
+        let (inner, _code_rx) = test_chat();
+        let mut code = crate::acp::Acp::from_chat_for_test(inner);
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        let call = |prompt: &str| SessionUpdate::ToolCall {
+            session_id: "sess-1".into(),
+            tool_call_id: "reused".into(),
+            name: "delegate".into(),
+            raw_input: serde_json::json!({"agent": "reviewer", "prompt": prompt}),
+        };
+        let s = active_state(&mut chat);
+        s.turn_in_flight = true;
+        s.apply_update(call("First task"));
+        s.settle_turn_lifecycle(false, QueuePauseReason::Generic);
+        s.turn_in_flight = pending;
+        s.apply_update(call("Second task"));
+        s.apply_update(SessionUpdate::DelegateActivity {
+            session_id: "sess-1".into(),
+            activity: zeroclaw_api::agent::DelegateActivity {
+                parent_tool_call_id: "reused".into(),
+                agent: "reviewer".into(),
+                depth: 0,
+                tool_call_id: "child".into(),
+                tool_name: "web_fetch".into(),
+                phase: zeroclaw_api::agent::DelegateActivityPhase::Started {
+                    arguments_summary: String::new(),
+                },
+            },
+        });
+        let mut render = |chat: &mut Chat| {
+            draw_app_notice_frame(crate::app::Mode::Chat, chat, &mut code)
+                .0
+                .join("\n")
+        };
+        let live = render(&mut chat);
+        assert_eq!(live.matches("Waiting for response").count(), 1, "{live}");
+        assert_eq!(live.matches("Result not recorded").count(), 1, "{live}");
+        assert!(live.contains("now: web_fetch"), "{live}");
+        active_state(&mut chat).finish_goal_output("", None);
+        assert_eq!(active_state(&mut chat).turn_in_flight, pending);
+        let settled = render(&mut chat);
+        assert_eq!(
+            settled.matches("Result not recorded").count(),
+            2,
+            "{settled}"
+        );
+        assert!(!settled.contains("Waiting for response"));
+        assert!(!settled.contains("now: web_fetch"));
     }
 
     #[test]
