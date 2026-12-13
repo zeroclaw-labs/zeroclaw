@@ -309,9 +309,9 @@ Examples:
     #[command(long_about = "\
 Create a one-time pairing code for the web app channel.
 
-Prints a link the phone opens to pair a device, plus the code \
-itself. Valid for 15 minutes, single use. The user must already \
-be granted by peer_groups for webapp.<alias>.
+Prints where to enter the code on the pairing screen, plus the \
+code itself. Valid for 15 minutes, single use. The user must \
+already be granted by peer_groups for webapp.<alias>.
 
 Examples:
   zeroclaw channel webapp-pair --alias home --user nick")]

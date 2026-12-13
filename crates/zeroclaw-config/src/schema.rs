@@ -18349,7 +18349,7 @@ impl ChannelsConfig {
                 kind: "webapp",
                 config_key: "webapp",
                 name: "WebApp",
-                desc: "private chat PWA with Web Push",
+                desc: "private web chat on its own port",
                 configured: !self.webapp.is_empty(),
             },
             ChannelInfo {
@@ -18496,7 +18496,7 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 35] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 36] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
