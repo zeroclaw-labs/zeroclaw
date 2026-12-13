@@ -76,6 +76,14 @@
     "zeroclaw-security": {
       "owner": "crates/zeroclaw-security/src/security/mod.rs",
       "reason": "Extracted security and approval modules (OS sandboxes, audit logging, inbound auth providers, certificate ledger, leak/prompt-injection defense, ingress policy, OTP/estop, tool approval) moved from zeroclaw-runtime; the runtime re-exports them for backward compatibility and channels/gateway depend on them directly for forward decoupling."
+    },
+    "zeroclaw-service": {
+      "owner": "crates/zeroclaw-service/src/lib.rs",
+      "reason": "Extracted OS service management module (systemd, launchd, OpenRC, Windows Task Scheduler, and Windows spawn-failure guard) moved from zeroclaw-runtime; the runtime re-exports it as service for backward compatibility."
+    },
+    "zeroclaw-tunnel": {
+      "owner": "crates/zeroclaw-tunnel/src/lib.rs",
+      "reason": "Extracted tunnel providers (Cloudflare, Tailscale, ngrok, Pinggy, OpenVPN, custom, and raw TCP passthrough publication) moved from zeroclaw-runtime; the runtime re-exports it as tunnel for backward compatibility and zeroclaw-gateway depends on it directly."
     }
   },
   "build": {}

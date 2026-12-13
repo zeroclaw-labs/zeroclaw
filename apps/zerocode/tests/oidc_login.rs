@@ -2,8 +2,10 @@
 //! are real; loopback peers implement the gateway/RPC wire contracts with
 //! synthetic credentials. No production accounts or identity provider needed.
 
-// Standalone client tests have no daemon attribution span, as in main.rs.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "the loopback peers run as tasks with no daemon attribution span for spawn! to carry"
+)]
 
 use std::process::{Output, Stdio};
 use std::sync::{

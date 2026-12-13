@@ -9,8 +9,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
-use zeroclaw_config::paths::{RootEscapeError, resolve_under};
-use zeroclaw_config::schema::Config;
+use crate::paths::{RootEscapeError, resolve_under};
+use crate::schema::Config;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrowseEntry {
@@ -84,7 +84,7 @@ fn open_confined_root(root: &Path, raw_for_err: &str) -> Result<Dir, BrowseError
 /// its slash-separated string form (for protected-entry checks).
 fn normalize_relative_under(root: &Path, raw: &str) -> Result<(PathBuf, String), BrowseError> {
     let resolved = resolve_under(root, raw)?;
-    let root_norm = zeroclaw_config::paths::normalize_lexical(root);
+    let root_norm = crate::paths::normalize_lexical(root);
     let rel = resolved.strip_prefix(&root_norm).map_err(|_| {
         BrowseError::Escape(RootEscapeError {
             input: raw.to_string(),

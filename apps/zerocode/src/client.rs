@@ -120,6 +120,7 @@ pub mod method {
     pub const SESSION_CANCEL: &str = "session/cancel";
     pub const SESSION_STATE: &str = "session/state";
     pub const SESSION_GIT_BRANCH: &str = "session/git_branch";
+    pub const SESSION_RELOAD_CONTEXT: &str = "session/reload_context";
     pub const SESSION_APPROVE: &str = "session/approve";
     pub const SESSION_CLOSE: &str = "session/close";
     pub const SESSION_KILL: &str = "session/kill";
@@ -346,6 +347,12 @@ pub enum SessionUpdate {
         session_id: String,
         entries: Vec<crate::wire::PlanEntry>,
     },
+    /// A tool call by a foreground delegate, attributed to the parent's
+    /// `delegate` call. Live only; restored history has none.
+    DelegateActivity {
+        session_id: String,
+        activity: zeroclaw_api::agent::DelegateActivity,
+    },
 }
 
 impl SessionUpdate {
@@ -362,6 +369,7 @@ impl SessionUpdate {
             | SessionUpdate::HistoryTrimmed { session_id, .. }
             | SessionUpdate::TurnComplete { session_id, .. }
             | SessionUpdate::Plan { session_id, .. }
+            | SessionUpdate::DelegateActivity { session_id, .. }
             | SessionUpdate::BudgetWarning { session_id, .. } => session_id,
         }
     }
@@ -475,6 +483,10 @@ pub fn parse_session_update(params: &serde_json::Value) -> Option<SessionUpdate>
                 entries,
             })
         }
+        "delegate_activity" => Some(SessionUpdate::DelegateActivity {
+            session_id: sid,
+            activity: serde_json::from_value(params.clone()).ok()?,
+        }),
         _ => None,
     }
 }
@@ -2302,7 +2314,6 @@ impl RpcClient {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn disconnect_for_test(&self, reason: &str) {
         disconnect_rpc(&self.rpc, &self.connection_state, reason.to_string());
     }
@@ -2412,14 +2423,9 @@ impl RpcClient {
         Ok(result.revision)
     }
 
-    pub async fn config_delete(
-        &self,
-        prop: &str,
-    ) -> Result<Option<crate::wire::PublishedConfigRevision>> {
-        let result: ConfigDeleteResult = self
-            .call(method::CONFIG_DELETE, serde_json::json!({ "prop": prop }))
-            .await?;
-        Ok(result.revision)
+    pub async fn config_delete(&self, prop: &str) -> Result<ConfigDeleteResult> {
+        self.call(method::CONFIG_DELETE, serde_json::json!({ "prop": prop }))
+            .await
     }
 
     pub async fn config_status(&self) -> Result<crate::wire::ConfigStatusResult> {
@@ -2505,14 +2511,40 @@ impl RpcClient {
         &self,
         path: &str,
         key: &str,
-    ) -> Result<ConfigMapKeyMutationResult> {
-        let result: ConfigMapKeyMutationResult = self
-            .call(
-                method::CONFIG_MAP_KEY_DELETE,
+    ) -> Result<ConfigMapKeyDeleteResult> {
+        self.call(
+            method::CONFIG_MAP_KEY_DELETE,
+            serde_json::json!({ "path": path, "key": key }),
+        )
+        .await
+    }
+
+    /// Older daemons do not expose the canonical cascade preview over RPC.
+    /// Only METHOD_NOT_FOUND means unavailable; permission and transport errors
+    /// must not silently turn into an allowed delete.
+    pub async fn config_delete_plan(
+        &self,
+        path: &str,
+        key: &str,
+    ) -> Result<Option<ConfigDeletePlan>> {
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.rpc.request(
+                "config/delete-plan",
                 serde_json::json!({ "path": path, "key": key }),
-            )
-            .await?;
-        Ok(result)
+            ),
+        )
+        .await
+        .context("config/delete-plan timed out")?;
+        match result {
+            Err(error) if error.code == jsonrpc::error_codes::METHOD_NOT_FOUND => Ok(None),
+            Err(error) => {
+                anyhow::bail!("RPC config/delete-plan: {} ({})", error.message, error.code)
+            }
+            Ok(value) => Ok(Some(
+                serde_json::from_value(value).context("deserializing config/delete-plan result")?,
+            )),
+        }
     }
 
     pub async fn config_map_key_rename(
@@ -2934,6 +2966,17 @@ impl RpcClient {
         self.call(
             method::SESSION_CONFIGURE,
             serde_json::json!({ "session_id": session_id, "overrides": overrides }),
+        )
+        .await
+    }
+
+    pub async fn session_reload_context(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionReloadContextResult> {
+        self.call(
+            method::SESSION_RELOAD_CONTEXT,
+            serde_json::json!({ "session_id": session_id }),
         )
         .await
     }
@@ -3416,8 +3459,62 @@ mod initialize_timeout_tests {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ConfigDeleteResult {
+    pub prop: String,
+    pub deleted: bool,
     #[serde(default)]
     pub revision: Option<crate::wire::PublishedConfigRevision>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ConfigMapKeyDeleteResult {
+    pub path: String,
+    pub key: String,
+    pub deleted: bool,
+    #[serde(default)]
+    pub warnings: Option<Vec<String>>,
+    /// What an agent delete's owned-state cascade did. The daemon reports
+    /// cleanup it could not finish here, not in `warnings`.
+    #[serde(default)]
+    pub owned_state: Option<OwnedStateWarnings>,
+    #[serde(default)]
+    pub revision: Option<crate::wire::PublishedConfigRevision>,
+}
+
+impl ConfigMapKeyDeleteResult {
+    /// Every cleanup warning the delete reported, wherever the daemon put it.
+    pub fn cleanup_warnings(&self) -> Vec<String> {
+        self.warnings
+            .iter()
+            .flatten()
+            .chain(self.owned_state.iter().flat_map(|state| &state.warnings))
+            .cloned()
+            .collect()
+    }
+}
+
+/// The part of the daemon's owned-state report the Config result panel shows.
+/// Non-empty warnings mean owned rows were kept for a retried delete.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct OwnedStateWarnings {
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ConfigDeleteRefSite {
+    pub path: String,
+}
+
+/// Wire projection of the daemon-owned delete planner, without secret values.
+#[derive(Debug, serde::Deserialize)]
+pub struct ConfigDeletePlan {
+    pub path: String,
+    pub key: String,
+    pub allowed: bool,
+    pub blockers: Vec<ConfigDeleteRefSite>,
+    pub scrubs: Vec<ConfigDeleteRefSite>,
+    pub live_acp_sessions: Option<usize>,
+    pub cascades_owned_state: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -4554,6 +4651,15 @@ pub struct SessionConfigureResult {
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub struct SessionReloadContextResult {
+    #[serde(default)]
+    pub live: bool,
+    #[serde(default)]
+    pub changed: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub struct SessionGitBranchResult {
     #[serde(default)]
     pub branch: Option<String>,
@@ -5676,6 +5782,43 @@ mod session_method_tests {
         assert!(result.renamed);
         assert_eq!(result.warnings, vec!["workspace move skipped"]);
     }
+
+    #[test]
+    fn config_map_key_delete_collects_owned_state_cleanup_warnings() {
+        let result: ConfigMapKeyDeleteResult = serde_json::from_value(json!({
+            "path": "agents",
+            "key": "researcher",
+            "deleted": true,
+            "owned_state": {
+                "memory_purged": 0,
+                "knowledge_purged": 0,
+                "cron_removed": 0,
+                "acp_removed": 0,
+                "sessions_cleared": 0,
+                "control_plane_tasks_removed": 0,
+                "archived_to": "/data/agents/_deleted/researcher",
+                "warnings": ["memory backend unavailable: locked"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            result.cleanup_warnings(),
+            vec!["memory backend unavailable: locked"]
+        );
+
+        let both: ConfigMapKeyDeleteResult = serde_json::from_value(json!({
+            "path": "agents",
+            "key": "researcher",
+            "deleted": true,
+            "warnings": ["workspace cleanup incomplete"],
+            "owned_state": {"warnings": ["cron remove: busy"]}
+        }))
+        .unwrap();
+        assert_eq!(
+            both.cleanup_warnings(),
+            vec!["workspace cleanup incomplete", "cron remove: busy"]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6752,6 +6895,34 @@ mod plan_parse_tests {
     }
 
     #[test]
+    fn parses_delegate_activity_update() {
+        let params = serde_json::json!({
+            "type": "delegate_activity",
+            "session_id": "sess-1",
+            "parent_tool_call_id": "parent",
+            "agent": "researcher",
+            "depth": 0,
+            "tool_call_id": "c1",
+            "tool_name": "shell",
+            "phase": "started",
+            "arguments_summary": "command: ls"
+        });
+        let Some(SessionUpdate::DelegateActivity {
+            session_id,
+            activity,
+        }) = parse_session_update(&params)
+        else {
+            panic!("delegate activity parses");
+        };
+        assert_eq!(session_id, "sess-1");
+        assert_eq!(activity.parent_tool_call_id, "parent");
+        assert!(matches!(
+            activity.phase,
+            zeroclaw_api::agent::DelegateActivityPhase::Started { .. }
+        ));
+    }
+
+    #[test]
     fn parses_empty_plan_update_as_clear() {
         let params = serde_json::json!({
             "type": "plan",
@@ -7082,11 +7253,13 @@ mod relay_transport_tests {
     }
 
     /// Echo the relay subprotocol back so the client's handshake completes.
-    ///
-    /// The error type is tungstenite's `ErrorResponse`, which carries a whole
-    /// HTTP response and so trips the large-error lint; the signature is the
-    /// library's, not ours, and this handshake never takes the error path.
-    #[allow(clippy::result_large_err)]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::result_large_err,
+            reason = "tungstenite's Callback fixes Err to ErrorResponse, a whole HTTP response"
+        )
+    )]
     fn echo_subprotocol(
         req: &tokio_tungstenite::tungstenite::handshake::server::Request,
         mut resp: tokio_tungstenite::tungstenite::handshake::server::Response,
