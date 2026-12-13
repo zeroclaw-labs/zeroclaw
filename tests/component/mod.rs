@@ -4,6 +4,8 @@ mod acp_cli;
 mod acp_retry_stop_notice_stdio;
 #[cfg(feature = "channel-acp-server")]
 mod acp_session_cwd_stdio;
+#[cfg(feature = "agent-runtime")]
+mod agent_memory_auto_recall;
 mod agents_export_cli;
 #[cfg(feature = "agent-runtime")]
 mod auth_usage_cli;
