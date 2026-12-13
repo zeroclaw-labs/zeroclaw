@@ -883,10 +883,10 @@ async fn persist_and_swap_prepared(
 
     if let Err(e) = new_config.save_dirty().await {
         let mut primary: anyhow::Error = e.context("save failed");
-        if let Some(prev) = snapshot {
-            if let Err(restore) = tokio::fs::write(&config_path, prev).await {
-                primary = primary.context(restore);
-            }
+        if let Some(prev) = snapshot
+            && let Err(restore) = tokio::fs::write(&config_path, prev).await
+        {
+            primary = primary.context(restore);
         }
         // When the path was absent, the atomic writer either leaves it absent
         // on failure or reports a visible rename as success. Do not remove a
