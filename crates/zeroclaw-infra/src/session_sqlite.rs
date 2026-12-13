@@ -21,6 +21,15 @@ pub struct SqliteSessionBackend {
     conn: Mutex<Connection>,
 }
 
+/// Final session mutation to commit with a host-owned durable delivery effect.
+pub enum CompletedSessionWrite<'a> {
+    Append(&'a ChatMessage),
+    Replace {
+        messages: &'a [ChatMessage],
+        breadcrumb_present: bool,
+    },
+}
+
 fn committed_jsonl_import_receipts_exist(conn: &Connection) -> Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM jsonl_import_receipts LIMIT 1)",
@@ -64,6 +73,96 @@ const SETTLE_RUNNING_TURNS_SQL: &str = "UPDATE session_metadata \
      SET state = 'error', turn_started_at = NULL WHERE state = 'running'";
 
 impl SqliteSessionBackend {
+    fn snapshot_metadata_on(
+        conn: &Connection,
+        session_key: &str,
+        strict: bool,
+    ) -> rusqlite::Result<Option<SessionMetadata>> {
+        conn.query_row(
+            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
+             FROM session_metadata WHERE session_key = ?1",
+            params![session_key],
+            |row| {
+                let timestamp = |index: usize| {
+                    let text: String = row.get(index)?;
+                    match DateTime::parse_from_rfc3339(&text) {
+                        Ok(value) => Ok(value.with_timezone(&Utc)),
+                        // Preserve the display-oriented getter's legacy fallback.
+                        Err(_) if !strict => Ok(Utc::now()),
+                        Err(error) => Err(rusqlite::Error::FromSqlConversionFailure(
+                            index, rusqlite::types::Type::Text, Box::new(error),
+                        )),
+                    }
+                };
+                Ok(SessionMetadata {
+                    key: row.get(0)?,
+                    created_at: timestamp(1)?,
+                    last_activity: timestamp(2)?,
+                    message_count: row.get(3)?,
+                    name: row.get(4)?,
+                    agent_alias: row.get(5)?,
+                    channel_id: row.get(6)?,
+                    room_id: row.get(7)?,
+                    sender_id: row.get(8)?,
+                    principal_id: row.get(9)?,
+                    title: row.get(10)?,
+                })
+            },
+        ).optional()
+    }
+
+    /// Commit a completed session mutation and a trusted host's SQL effect in
+    /// this database's single transaction. The callback must not reenter this
+    /// backend or perform network I/O. Missing/deleted sources are never recreated.
+    /// The host owns its effect schema; storage owns the mutation/commit boundary.
+    /// Return true from the effect to commit, false for an already-committed
+    /// idempotency receipt (the tentative mutation is then rolled back).
+    pub fn commit_completed_with(
+        &self,
+        session_key: &str,
+        write: CompletedSessionWrite<'_>,
+        effect: impl FnOnce(&Connection, &SessionMetadata) -> Result<bool>,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock();
+        let previous: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        let result = (|| -> Result<bool> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let Some(metadata) = Self::snapshot_metadata_on(&tx, session_key, true)? else {
+                return Ok(false);
+            };
+            match write {
+                CompletedSessionWrite::Append(message) => {
+                    Self::append_on(&tx, session_key, message, &Utc::now().to_rfc3339())?;
+                }
+                CompletedSessionWrite::Replace {
+                    messages,
+                    breadcrumb_present,
+                } => {
+                    Self::rewrite_messages_on(&tx, session_key, messages)?;
+                    Self::set_session_trim_breadcrumb_on(&tx, session_key, breadcrumb_present)?;
+                }
+            }
+            // A proven duplicate effect must not append the final message twice.
+            // Roll back the tentative session mutation while reporting it handled.
+            if !effect(&tx, &metadata)? {
+                return Ok(true);
+            }
+            tx.commit()?;
+            Ok(true)
+        })();
+        // The connection also serves ordinary writes. Restore its normal
+        // durability policy after commit, rollback or a missing session.
+        conn.pragma_update(None, "synchronous", previous)?;
+        result
+    }
+
+    /// Read canonical session ownership, distinguishing deletion from read failure.
+    pub fn read_metadata(&self, session_key: &str) -> std::io::Result<Option<SessionMetadata>> {
+        let connection = self.conn.lock();
+        Self::snapshot_metadata_on(&connection, session_key, true).map_err(std::io::Error::other)
+    }
+
     /// Where the store for `workspace_dir` lives, whether or not it exists.
     pub fn db_path(workspace_dir: &Path) -> PathBuf {
         workspace_dir.join("sessions").join("sessions.db")
@@ -1565,47 +1664,9 @@ impl SessionBackend for SqliteSessionBackend {
     }
 
     fn get_session_metadata(&self, session_key: &str) -> Option<SessionMetadata> {
-        let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT session_key, created_at, last_activity, message_count, name, agent_alias, channel_id, room_id, sender_id, principal_id, title
-             FROM session_metadata WHERE session_key = ?1",
-            params![session_key],
-            |row| {
-                let key: String = row.get(0)?;
-                let created_str: String = row.get(1)?;
-                let activity_str: String = row.get(2)?;
-                let count: i64 = row.get(3)?;
-                let name: Option<String> = row.get(4)?;
-                let agent_alias: Option<String> = row.get(5)?;
-                let channel_id: Option<String> = row.get(6)?;
-                let room_id: Option<String> = row.get(7)?;
-                let sender_id: Option<String> = row.get(8)?;
-                let principal_id: Option<String> = row.get(9)?;
-                let title: Option<String> = row.get(10)?;
-
-                let created = DateTime::parse_from_rfc3339(&created_str)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
-                let activity = DateTime::parse_from_rfc3339(&activity_str)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
-
-                Ok(SessionMetadata {
-                    key,
-                    name,
-                    title,
-                    created_at: created,
-                    last_activity: activity,
-                    message_count: count as usize,
-                    agent_alias,
-                    channel_id,
-                    room_id,
-                    sender_id,
-                    principal_id,
-                })
-            },
-        )
-        .ok()
+        Self::snapshot_metadata_on(&self.conn.lock(), session_key, false)
+            .ok()
+            .flatten()
     }
 
     fn set_session_state(
@@ -4076,6 +4137,213 @@ mod tests {
         assert_eq!(
             backend.get_session_trim_breadcrumb("s1").unwrap(),
             Some(false)
+        );
+    }
+}
+
+#[cfg(test)]
+mod strict_metadata_tests {
+    use super::*;
+    #[test]
+    fn ownership_read_distinguishes_deletion_from_corruption() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SqliteSessionBackend::new(directory.path()).unwrap();
+        assert!(store.read_metadata("fixture").unwrap().is_none());
+        store
+            .append("fixture", &ChatMessage::user("fictional input"))
+            .unwrap();
+        store
+            .set_session_agent_alias("fixture", "assistant")
+            .unwrap();
+        store.set_session_principal("fixture", "owner").unwrap();
+        assert!(
+            store
+                .set_generated_session_title("fixture", "Generated title")
+                .unwrap()
+        );
+        let metadata = store.read_metadata("fixture").unwrap().unwrap();
+        assert_eq!(metadata.title.as_deref(), Some("Generated title"));
+        assert_eq!(metadata.principal_id.as_deref(), Some("owner"));
+        store
+            .conn
+            .lock()
+            .execute(
+                "UPDATE session_metadata SET created_at='corrupt' WHERE session_key='fixture'",
+                [],
+            )
+            .unwrap();
+        assert!(store.read_metadata("fixture").is_err());
+        assert!(store.get_session_metadata("fixture").is_some());
+        store.delete_session("fixture").unwrap();
+        assert!(store.read_metadata("fixture").unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod completed_effect_tests {
+    use super::*;
+    const CHILD_DIRECTORY: &str = "ZEROCLAW_ATOMIC_COMMIT_CRASH_FIXTURE";
+
+    #[test]
+    fn crash_child() {
+        let Some(directory) = std::env::var_os(CHILD_DIRECTORY) else {
+            return;
+        };
+        let store = SqliteSessionBackend::new(Path::new(&directory)).unwrap();
+        store
+            .commit_completed_with(
+                "fixture",
+                CompletedSessionWrite::Append(&ChatMessage::assistant("uncommitted reply")),
+                |tx, _| {
+                    tx.execute(
+                        "INSERT INTO delivery_fixture(body) VALUES('uncommitted payload')",
+                        [],
+                    )?;
+                    // Real process termination: neither connection nor transaction drops.
+                    std::process::exit(73);
+                },
+            )
+            .unwrap();
+        panic!("crash fixture did not exit");
+    }
+
+    #[test]
+    fn process_death_before_commit_leaves_neither_reply_nor_delivery() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SqliteSessionBackend::new(directory.path()).unwrap();
+        store
+            .append("fixture", &ChatMessage::user("original input"))
+            .unwrap();
+        store
+            .conn
+            .lock()
+            .execute_batch("CREATE TABLE delivery_fixture(body TEXT NOT NULL)")
+            .unwrap();
+        drop(store);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "session_sqlite::completed_effect_tests::crash_child",
+            ])
+            .env(CHILD_DIRECTORY, directory.path())
+            .output()
+            .unwrap()
+            .status;
+        assert_eq!(status.code(), Some(73));
+        let store = SqliteSessionBackend::new(directory.path()).unwrap();
+        assert_eq!(store.load("fixture").len(), 1);
+        assert_eq!(
+            store
+                .conn
+                .lock()
+                .query_row("SELECT count(*) FROM delivery_fixture", [], |r| r
+                    .get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(
+            store
+                .commit_completed_with(
+                    "fixture",
+                    CompletedSessionWrite::Append(&ChatMessage::assistant("committed reply")),
+                    |tx, _| {
+                        tx.execute(
+                            "INSERT INTO delivery_fixture(body) VALUES('committed payload')",
+                            [],
+                        )?;
+                        Ok(true)
+                    }
+                )
+                .unwrap()
+        );
+        drop(store);
+        let store = SqliteSessionBackend::new(directory.path()).unwrap();
+        assert_eq!(
+            store.load("fixture").last().unwrap().content,
+            "committed reply"
+        );
+        assert_eq!(
+            store
+                .conn
+                .lock()
+                .query_row("SELECT count(*) FROM delivery_fixture", [], |r| r
+                    .get::<_, u64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn duplicate_and_missing_sessions_leave_history_and_sync_policy_untouched() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SqliteSessionBackend::new(directory.path()).unwrap();
+        let sync = || {
+            store
+                .conn
+                .lock()
+                .pragma_query_value(None, "synchronous", |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let initial = sync();
+        let reply = ChatMessage::assistant("duplicate reply");
+        assert!(
+            !store
+                .commit_completed_with(
+                    "missing",
+                    CompletedSessionWrite::Append(&reply),
+                    |_, _| panic!("missing session must never run the effect")
+                )
+                .unwrap()
+        );
+        assert_eq!(sync(), initial);
+        store
+            .append("fixture", &ChatMessage::user("input"))
+            .unwrap();
+        assert!(
+            store
+                .commit_completed_with(
+                    "fixture",
+                    CompletedSessionWrite::Append(&reply),
+                    |_, metadata| {
+                        assert_eq!(metadata.message_count, 1);
+                        Ok(false)
+                    }
+                )
+                .unwrap()
+        );
+        assert_eq!(sync(), initial);
+        assert_eq!(store.load("fixture").len(), 1);
+    }
+
+    #[test]
+    fn failed_effect_rolls_back_replacement_and_breadcrumb() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SqliteSessionBackend::new(directory.path()).unwrap();
+        store
+            .append("fixture", &ChatMessage::user("original input"))
+            .unwrap();
+        assert!(
+            store
+                .commit_completed_with(
+                    "fixture",
+                    CompletedSessionWrite::Replace {
+                        messages: &[ChatMessage::assistant("uncommitted")],
+                        breadcrumb_present: true
+                    },
+                    |tx, _| {
+                        tx.execute("INSERT INTO nonexistent_fixture_table VALUES(1)", [])?;
+                        Ok(true)
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.load("fixture").last().unwrap().content,
+            "original input"
+        );
+        assert_ne!(
+            store.get_session_trim_breadcrumb("fixture").unwrap(),
+            Some(true)
         );
     }
 }
