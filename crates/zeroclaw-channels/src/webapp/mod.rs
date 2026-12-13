@@ -41,16 +41,26 @@ const RETENTION_INTERVAL_SECS: u64 = 5 * 60;
 const INDEX_HTML: &str = include_str!("static/index.html");
 const APP_JS: &str = include_str!("static/app.js");
 const STYLE_CSS: &str = include_str!("static/style.css");
+const SW_JS: &str = include_str!("static/sw.js");
+const ICON_PNG: &[u8] = include_bytes!("static/icon.png");
 
 /// The fixed list of served file names: nothing outside this list is ever
 /// looked up, so a crafted path cannot escape the embedded set.
-const STATIC_FILES: [&str; 3] = ["index.html", "app.js", "style.css"];
+const STATIC_FILES: [&str; 5] = [
+    "index.html",
+    "app.js",
+    "style.css",
+    "sw.js",
+    "icon.png",
+];
 
 fn content_type(name: &str) -> &'static str {
     match name {
         "index.html" => "text/html; charset=utf-8",
         "app.js" => "text/javascript",
         "style.css" => "text/css",
+        "sw.js" => "text/javascript",
+        "icon.png" => "image/png",
         _ => "application/octet-stream",
     }
 }
@@ -65,12 +75,20 @@ pub(crate) fn static_asset(name: &str) -> Option<Response> {
         "index.html" => INDEX_HTML.as_bytes().to_vec(),
         "app.js" => APP_JS.as_bytes().to_vec(),
         "style.css" => STYLE_CSS.as_bytes().to_vec(),
+        "sw.js" => SW_JS.as_bytes().to_vec(),
+        "icon.png" => ICON_PNG.to_vec(),
         _ => return None,
     };
-    Response::builder()
-        .header(axum::http::header::CONTENT_TYPE, content_type(name))
-        .body(Body::from(body))
-        .ok()
+    let mut builder =
+        Response::builder().header(axum::http::header::CONTENT_TYPE, content_type(name));
+    if name == "sw.js" {
+        // Service workers must be allowed to control the whole origin, and
+        // the browser must revalidate so updates ship.
+        builder = builder
+            .header("Service-Worker-Allowed", "/")
+            .header(axum::http::header::CACHE_CONTROL, "no-cache");
+    }
+    Some(builder.body(Body::from(body)).ok()?)
 }
 
 // ── The channel ──────────────────────────────────────────────────
