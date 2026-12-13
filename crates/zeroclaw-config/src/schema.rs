@@ -17729,7 +17729,7 @@ impl ChannelsConfig {
                 kind: "webapp",
                 config_key: "webapp",
                 name: "WebApp",
-                desc: "private chat PWA with Web Push",
+                desc: "private web chat on its own port",
                 configured: !self.webapp.is_empty(),
             },
             ChannelInfo {
