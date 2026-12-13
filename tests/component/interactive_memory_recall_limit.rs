@@ -130,7 +130,7 @@ async fn seed_memories(config_dir: &Path) {
         zeroclaw_config::migration::migrate_to_current(&raw).expect("parse test config");
     // `--config-dir <dir>` keeps the install's databases under `<dir>/data`.
     config.data_dir = config_dir.join("data");
-    let memory = zeroclaw_memory::create_memory_for_agent(&config, "default", None)
+    let memory = zeroclaw_memory::create_memory_for_agent(&config, "default")
         .await
         .expect("open the default agent's memory");
     for (key, marker) in [("probe_alpha", ALPHA), ("probe_bravo", BRAVO)] {

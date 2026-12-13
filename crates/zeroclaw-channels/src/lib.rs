@@ -95,3 +95,27 @@ pub mod whatsapp;
 pub mod whatsapp_storage;
 #[cfg(feature = "whatsapp-web")]
 pub mod whatsapp_web;
+
+#[cfg(all(
+    test,
+    any(
+        feature = "channel-lark",
+        feature = "channel-line",
+        feature = "channel-mattermost",
+        feature = "channel-qq",
+        feature = "channel-slack",
+        feature = "channel-telegram",
+        feature = "whatsapp-web"
+    )
+))]
+fn transcription_fixture(
+    section: &zeroclaw_config::schema::TranscriptionConfig,
+) -> Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>> {
+    if !section.enabled {
+        return None;
+    }
+    let config = zeroclaw_config::schema::Config::from_transcription_input(section);
+    zeroclaw_providers::transcription::build_transcription_manager(&config, "")
+        .ok()
+        .map(std::sync::Arc::new)
+}

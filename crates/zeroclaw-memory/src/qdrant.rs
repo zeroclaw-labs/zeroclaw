@@ -726,22 +726,8 @@ impl Memory for QdrantMemory {
 
     fn refresh_embedder(
         &self,
-        model_provider: &str,
-        api_key: Option<&str>,
-        model: &str,
-        dimensions: usize,
+        embedder: std::sync::Arc<dyn zeroclaw_api::embedding::EmbeddingProvider>,
     ) {
-        // Rebuild from the freshly-resolved settings and swap in place. The
-        // Qdrant collection was created for the old vector dimensions; a
-        // dimension change still needs a manual reindex/collection rebuild, but
-        // the live handle no longer embeds against a stale endpoint/key
-        let embedder: Arc<dyn EmbeddingProvider> =
-            Arc::from(zeroclaw_providers::embedding::create_embedding_provider(
-                model_provider,
-                api_key,
-                model,
-                dimensions,
-            ));
         self.swap_embedder(embedder);
     }
 
@@ -775,7 +761,7 @@ impl Memory for QdrantMemory {
         // Generate embedding for the query
         let embedder = self.embedder.read().clone();
         let embedding = embedder
-            .embed_one(&crate::embeddings::query_embedding_text(
+            .embed_one(&zeroclaw_providers::embedding::query_embedding_text(
                 self.query_prefix.as_deref(),
                 query,
             ))
@@ -1166,7 +1152,7 @@ impl Memory for QdrantMemory {
 
         let embedder = self.embedder.read().clone();
         let embedding = embedder
-            .embed_one(&crate::embeddings::query_embedding_text(
+            .embed_one(&zeroclaw_providers::embedding::query_embedding_text(
                 self.query_prefix.as_deref(),
                 query,
             ))
@@ -1646,13 +1632,7 @@ mod tests {
         );
         assert_eq!(mem.embedder_dimensions(), 0);
 
-        Memory::refresh_embedder(
-            &mem,
-            "openai",
-            Some("sk-test"),
-            "text-embedding-3-small",
-            1536,
-        );
+        Memory::refresh_embedder(&mem, crate::test_embedder(1536));
 
         assert_eq!(
             mem.embedder_dimensions(),

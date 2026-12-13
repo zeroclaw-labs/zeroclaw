@@ -38,8 +38,7 @@ use zeroclaw_api::attribution::{Attributable, ChannelKind, Role};
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
 use zeroclaw_api::ingress::{IngressContext, SourceClass, Transport, TrustClass, TurnOrigin};
 use zeroclaw_config::schema::{
-    AliasedAgentConfig, Config, ModelProviderConfig, OpenAIModelProviderConfig, RiskProfileConfig,
-    RuntimeProfileConfig,
+    AliasedAgentConfig, Config, RiskProfileConfig, RuntimeProfileConfig,
 };
 use zeroclaw_runtime::agent::turn_fixtures::{
     PROBE, ProbeTool, REPLY, RecallLog, Recalls, SUMMARY, Script, ScriptedProvider, Sent,
@@ -138,18 +137,22 @@ impl Harness {
             },
         );
         config.runtime_profiles.insert("char".into(), profile);
-        config.providers.models.openai.insert(
-            "char".into(),
-            OpenAIModelProviderConfig {
-                base: ModelProviderConfig {
-                    model: Some("char-model".into()),
-                    // Unroutable: only the supplied provider can answer.
-                    uri: Some("http://127.0.0.1:9".into()),
-                    api_key: Some("char-key".into()),
-                    ..Default::default()
-                },
-            },
-        );
+        // The scripted duplicate probe emits textual tool calls, so its
+        // selected model must opt in to that protocol.
+        config.providers = serde_json::from_value(serde_json::json!({
+            "connections": {"char": {
+                "kind": "openai",
+                "uri": "http://127.0.0.1:9",
+                "auth": {"mode": "api_key", "api_key": "char-key"}
+            }},
+            "models": {(PROVIDER_REF): {
+                "capability": "chat",
+                "provider": "char",
+                "model": "char-model",
+                "options": {"extract_text_tool_calls": true}
+            }}
+        }))
+        .expect("valid scripted chat model");
         config.agents.insert(
             AGENT.into(),
             AliasedAgentConfig {
@@ -339,7 +342,11 @@ async fn channel_memory_recall_limit_follows_a_reload() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(
-            super::provider_cache_key(&snapshot.defaults.default_model_provider, None, generation),
+            super::provider_cache_key(
+                &snapshot.defaults.default_model_provider,
+                &snapshot.defaults.model,
+                generation,
+            ),
             Arc::new(ScriptedProvider {
                 script: h.script,
                 sent: Arc::clone(&h.sent),

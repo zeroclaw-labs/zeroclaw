@@ -15,6 +15,7 @@ use reqwest::{Client, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(test)]
 use zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS;
 
 const GOOGLE_API_KEY_HEADER: &str = "x-goog-api-key";
@@ -25,8 +26,10 @@ pub struct GeminiModelProvider {
     /// `[providers.models.gemini.<alias>]` config-key alias.
     alias: String,
     max_output_tokens: u32,
-    timeout_secs: u64,
     auth: Option<GeminiAuth>,
+    /// Optional API base supplied by the selected connection, including its
+    /// protocol prefix (`/v1beta` for API keys or `/v1internal` for OAuth).
+    api_url: Option<String>,
     oauth_project: Arc<tokio::sync::Mutex<Option<String>>>,
     oauth_project_seed: Option<String>,
     oauth_cred_paths: Vec<PathBuf>,
@@ -41,6 +44,7 @@ pub struct GeminiModelProvider {
     /// from `GeminiModelProviderConfig.oauth_client_id` / `oauth_client_secret`.
     oauth_client_id: Option<String>,
     oauth_client_secret: Option<String>,
+    http_timeouts: crate::transport::ChatHttpTimeouts,
 }
 
 /// Mutable OAuth token state — supports runtime refresh for long-lived processes.
@@ -293,10 +297,6 @@ const GOOGLE_TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 /// See: <https://github.com/google-gemini/gemini-cli/issues/19200>
 const CLOUDCODE_PA_ENDPOINT: &str = "https://cloudcode-pa.googleapis.com/v1internal";
 
-/// loadCodeAssist endpoint for resolving the project ID.
-const LOAD_CODE_ASSIST_ENDPOINT: &str =
-    "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
-
 /// A `loadCodeAssist` project reference: a bare id string, or an object
 /// carrying `id` / `projectId`. Google returns either shape depending on
 /// whether the account already has an onboarded project.
@@ -535,13 +535,14 @@ async fn refresh_gemini_cli_token_async(
 pub struct GeminiBuilder {
     alias: String,
     max_output_tokens: u32,
-    timeout_secs: Option<u64>,
     api_key: Option<String>,
+    api_url: Option<String>,
     auth_service: Option<AuthService>,
     profile_override: Option<String>,
     oauth_project_seed: Option<String>,
     oauth_client_id: Option<String>,
     oauth_client_secret: Option<String>,
+    http_timeouts: crate::transport::ChatHttpTimeouts,
 }
 
 impl GeminiBuilder {
@@ -556,8 +557,17 @@ impl GeminiBuilder {
     /// Override the HTTP request timeout with a positive number of seconds.
     pub fn timeout_secs(mut self, secs: u64) -> Self {
         if secs > 0 {
-            self.timeout_secs = Some(secs);
+            self.http_timeouts.request = Some(std::time::Duration::from_secs(secs));
         }
+        self
+    }
+
+    /// Override the API base for generation and credential/project probes.
+    /// OAuth token refresh continues to use Google's authentication service.
+    pub fn api_url(mut self, api_url: Option<&str>) -> Self {
+        self.api_url = api_url
+            .and_then(GeminiModelProvider::normalize_non_empty)
+            .map(|url| url.trim_end_matches('/').to_owned());
         self
     }
 
@@ -599,6 +609,11 @@ impl GeminiBuilder {
     ) -> Self {
         self.oauth_client_id = client_id;
         self.oauth_client_secret = client_secret;
+        self
+    }
+
+    pub(crate) fn http_timeouts(mut self, options: &crate::ModelProviderRuntimeOptions) -> Self {
+        self.http_timeouts = crate::transport::ChatHttpTimeouts::from_options(options);
         self
     }
 
@@ -659,8 +674,8 @@ impl GeminiBuilder {
         GeminiModelProvider {
             alias: self.alias,
             max_output_tokens: self.max_output_tokens,
-            timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
             auth,
+            api_url: self.api_url,
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: self.oauth_project_seed,
             oauth_cred_paths,
@@ -669,6 +684,7 @@ impl GeminiBuilder {
             auth_profile_override: self.profile_override,
             oauth_client_id: self.oauth_client_id,
             oauth_client_secret: self.oauth_client_secret,
+            http_timeouts: self.http_timeouts,
         }
     }
 }
@@ -688,13 +704,14 @@ impl GeminiModelProvider {
         GeminiBuilder {
             alias: alias.to_string(),
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
-            timeout_secs: None,
             api_key: None,
+            api_url: None,
             auth_service: None,
             profile_override: None,
             oauth_project_seed: None,
             oauth_client_id: None,
             oauth_client_secret: None,
+            http_timeouts: crate::transport::ChatHttpTimeouts::from_options(&Default::default()),
         }
     }
 
@@ -926,12 +943,13 @@ impl GeminiModelProvider {
         model.strip_prefix("models/").unwrap_or(model).to_string()
     }
 
-    fn build_generate_content_url(model: &str, auth: &GeminiAuth) -> String {
+    fn build_generate_content_url(&self, model: &str, auth: &GeminiAuth) -> String {
         match auth {
             GeminiAuth::OAuthToken(_) | GeminiAuth::ManagedOAuth => {
                 // OAuth tokens are scoped for the internal Code Assist API.
                 // The model is passed in the request body, not the URL path.
-                format!("{CLOUDCODE_PA_ENDPOINT}:generateContent")
+                let base = self.api_url.as_deref().unwrap_or(CLOUDCODE_PA_ENDPOINT);
+                format!("{base}:generateContent")
             }
             _ => {
                 let model_name = Self::format_model_name(model);
@@ -941,17 +959,14 @@ impl GeminiModelProvider {
                 {
                     return url;
                 }
-                format!("{BASE_URL}/{model_name}:generateContent")
+                let base = self.api_url.as_deref().unwrap_or(BASE_URL);
+                format!("{base}/{model_name}:generateContent")
             }
         }
     }
 
-    fn http_client(&self) -> Client {
-        zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
-            "model_provider.gemini",
-            self.timeout_secs,
-            10,
-        )
+    fn http_client(&self) -> anyhow::Result<Client> {
+        self.http_timeouts.client("model_provider.gemini")
     }
 
     /// Resolve the GCP project ID for OAuth by calling the loadCodeAssist endpoint.
@@ -970,9 +985,12 @@ impl GeminiModelProvider {
         }
 
         // Call loadCodeAssist
-        let client = self.http_client();
+        let client = self.http_client()?;
         let response = client
-            .post(LOAD_CODE_ASSIST_ENDPOINT)
+            .post(format!(
+                "{}:loadCodeAssist",
+                self.api_url.as_deref().unwrap_or(CLOUDCODE_PA_ENDPOINT)
+            ))
             .bearer_auth(token)
             .json(&serde_json::json!({
                 "cloudaicompanionProject": project_seed_for_request,
@@ -1041,7 +1059,7 @@ impl GeminiModelProvider {
         project: Option<&str>,
         oauth_token: Option<&str>,
     ) -> anyhow::Result<reqwest::RequestBuilder> {
-        let req = self.http_client().post(url).json(request);
+        let req = self.http_client()?.post(url).json(request);
         Ok(match auth {
             GeminiAuth::ExplicitKey(key) => {
                 req.header(GOOGLE_API_KEY_HEADER, Self::sensitive_api_key_header(key)?)
@@ -1064,7 +1082,7 @@ impl GeminiModelProvider {
                         },
                     },
                 };
-                self.http_client()
+                self.http_client()?
                     .post(url)
                     .json(&internal_request)
                     .bearer_auth(token)
@@ -1081,8 +1099,11 @@ impl GeminiModelProvider {
 
     fn build_api_key_probe_request(&self, key: &str) -> anyhow::Result<reqwest::RequestBuilder> {
         Ok(self
-            .http_client()
-            .get(format!("{BASE_URL}/models"))
+            .http_client()?
+            .get(format!(
+                "{}/models",
+                self.api_url.as_deref().unwrap_or(BASE_URL)
+            ))
             .header(GOOGLE_API_KEY_HEADER, Self::sensitive_api_key_header(key)?))
     }
 
@@ -1295,7 +1316,7 @@ impl GeminiModelProvider {
 
         let request = self.generate_content_body(contents, system_instruction, temperature);
 
-        let url = Self::build_generate_content_url(model, auth);
+        let url = self.build_generate_content_url(model, auth);
 
         let mut response = self
             .build_generate_content_request(
@@ -1488,7 +1509,13 @@ impl GeminiModelProvider {
 impl ModelProvider for GeminiModelProvider {
     // ── ModelProvider-family defaults ──
     fn default_base_url(&self) -> Option<&str> {
-        Some(BASE_URL)
+        Some(self.api_url.as_deref().unwrap_or_else(|| {
+            if self.auth.as_ref().is_some_and(GeminiAuth::is_oauth) {
+                CLOUDCODE_PA_ENDPOINT
+            } else {
+                BASE_URL
+            }
+        }))
     }
 
     fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
@@ -1691,8 +1718,8 @@ pub(crate) mod tests {
         GeminiModelProvider {
             alias: "test".to_string(),
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
-            timeout_secs: BASELINE_TIMEOUT_SECS,
             auth,
+            api_url: None,
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: None,
             oauth_cred_paths: Vec::new(),
@@ -1701,7 +1728,51 @@ pub(crate) mod tests {
             auth_profile_override: None,
             oauth_client_id: None,
             oauth_client_secret: None,
+            http_timeouts: crate::transport::ChatHttpTimeouts::from_options(&Default::default()),
         }
+    }
+
+    #[tokio::test]
+    async fn configured_oauth_gateway_receives_discovery_and_generation() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/proxy/v1internal:loadCodeAssist"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "cloudaicompanionProject": "test-project"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/proxy/v1internal:generateContent"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "response": {"candidates": [{"content": {"parts": [{"text": "oauth gateway reply"}]}}]}
+            })))
+            .expect(1).mount(&server).await;
+        let mut provider = GeminiModelProvider::builder("gateway.prod")
+            .api_key(Some("test-key"))
+            .api_url(Some(&format!("{}/proxy/v1internal/", server.uri())))
+            .build();
+        provider.auth = Some(GeminiAuth::OAuthToken(Arc::new(tokio::sync::Mutex::new(
+            OAuthTokenState {
+                access_token: "test-token".into(),
+                refresh_token: None,
+                client_id: None,
+                client_secret: None,
+                expiry_millis: Some(i64::MAX),
+            },
+        ))));
+        assert_eq!(
+            provider
+                .chat_with_system(None, "ping", "gemini-test", None)
+                .await
+                .unwrap(),
+            "oauth gateway reply"
+        );
     }
 
     #[test]
@@ -1882,18 +1953,39 @@ pub(crate) mod tests {
     #[test]
     fn builder_defaults_to_baseline_timeout_and_ignores_zero() {
         let builder = || GeminiModelProvider::builder("test").api_key(Some("test-key"));
-        assert_eq!(builder().build().timeout_secs, BASELINE_TIMEOUT_SECS);
         assert_eq!(
-            builder().timeout_secs(0).build().timeout_secs,
+            builder().build().http_timeouts.request.unwrap().as_secs(),
             BASELINE_TIMEOUT_SECS
         );
-        assert_eq!(builder().timeout_secs(300).build().timeout_secs, 300);
+        assert_eq!(
+            builder()
+                .timeout_secs(0)
+                .build()
+                .http_timeouts
+                .request
+                .unwrap()
+                .as_secs(),
+            BASELINE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            builder()
+                .timeout_secs(300)
+                .build()
+                .http_timeouts
+                .request
+                .unwrap()
+                .as_secs(),
+            300
+        );
         assert_eq!(
             builder()
                 .timeout_secs(300)
                 .timeout_secs(0)
                 .build()
-                .timeout_secs,
+                .http_timeouts
+                .request
+                .unwrap()
+                .as_secs(),
             300
         );
     }
@@ -1975,7 +2067,7 @@ pub(crate) mod tests {
     #[test]
     fn api_key_url_excludes_credential() {
         let auth = GeminiAuth::ExplicitKey("api-key-123".into());
-        let url = GeminiModelProvider::build_generate_content_url("gemini-2.0-flash", &auth);
+        let url = test_model_provider(None).build_generate_content_url("gemini-2.0-flash", &auth);
         assert!(url.ends_with(":generateContent"));
         assert!(!url.contains("api-key-123"));
         assert!(!url.contains("?key="));
@@ -1984,7 +2076,7 @@ pub(crate) mod tests {
     #[test]
     fn oauth_url_uses_internal_endpoint() {
         let auth = test_oauth_auth("ya29.test-token");
-        let url = GeminiModelProvider::build_generate_content_url("gemini-2.0-flash", &auth);
+        let url = test_model_provider(None).build_generate_content_url("gemini-2.0-flash", &auth);
         assert!(url.starts_with("https://cloudcode-pa.googleapis.com/v1internal"));
         assert!(url.ends_with(":generateContent"));
         assert!(!url.contains("generativelanguage.googleapis.com"));
@@ -1994,7 +2086,7 @@ pub(crate) mod tests {
     #[test]
     fn api_key_url_uses_public_endpoint() {
         let auth = GeminiAuth::ExplicitKey("api-key-123".into());
-        let url = GeminiModelProvider::build_generate_content_url("gemini-2.0-flash", &auth);
+        let url = test_model_provider(None).build_generate_content_url("gemini-2.0-flash", &auth);
         assert!(url.contains("generativelanguage.googleapis.com/v1beta"));
         assert!(url.contains("models/gemini-2.0-flash"));
     }
@@ -2003,7 +2095,7 @@ pub(crate) mod tests {
     fn oauth_request_uses_bearer_auth_header() {
         let model_provider = test_model_provider(Some(test_oauth_auth("ya29.mock-token")));
         let auth = test_oauth_auth("ya29.mock-token");
-        let url = GeminiModelProvider::build_generate_content_url("gemini-2.0-flash", &auth);
+        let url = test_model_provider(None).build_generate_content_url("gemini-2.0-flash", &auth);
         let body = GenerateContentRequest {
             contents: vec![Content {
                 role: Some("user".into()),
@@ -2043,7 +2135,7 @@ pub(crate) mod tests {
     fn oauth_request_wraps_payload_in_request_envelope() {
         let model_provider = test_model_provider(Some(test_oauth_auth("ya29.mock-token")));
         let auth = test_oauth_auth("ya29.mock-token");
-        let url = GeminiModelProvider::build_generate_content_url("gemini-2.0-flash", &auth);
+        let url = test_model_provider(None).build_generate_content_url("gemini-2.0-flash", &auth);
         let body = GenerateContentRequest {
             contents: vec![Content {
                 role: Some("user".into()),
@@ -2104,7 +2196,7 @@ pub(crate) mod tests {
                 (api_key_auth, "/generationConfig/maxOutputTokens"),
                 (&oauth_auth, "/request/generationConfig/maxOutputTokens"),
             ] {
-                let url = GeminiModelProvider::build_generate_content_url(model, auth);
+                let url = provider.build_generate_content_url(model, auth);
                 let request = provider
                     .build_generate_content_request(auth, &url, &body, model, true, None, None)
                     .unwrap()
@@ -2126,7 +2218,7 @@ pub(crate) mod tests {
         let model_provider =
             test_model_provider(Some(GeminiAuth::ExplicitKey("api-key-123".into())));
         let auth = GeminiAuth::ExplicitKey("api-key-123".into());
-        let url = GeminiModelProvider::build_generate_content_url("gemini-2.0-flash", &auth);
+        let url = test_model_provider(None).build_generate_content_url("gemini-2.0-flash", &auth);
         let body = GenerateContentRequest {
             contents: vec![Content {
                 role: Some("user".into()),
@@ -2696,8 +2788,8 @@ pub(crate) mod tests {
         let model_provider = GeminiModelProvider {
             alias: "test".to_string(),
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
-            timeout_secs: BASELINE_TIMEOUT_SECS,
             auth: Some(GeminiAuth::ManagedOAuth),
+            api_url: None,
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: None,
             oauth_cred_paths: Vec::new(),
@@ -2706,6 +2798,7 @@ pub(crate) mod tests {
             auth_profile_override: None,
             oauth_client_id: None,
             oauth_client_secret: None,
+            http_timeouts: crate::transport::ChatHttpTimeouts::from_options(&Default::default()),
         };
 
         let result = model_provider.warmup().await;
