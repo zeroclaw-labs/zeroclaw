@@ -19199,6 +19199,17 @@ pub struct WebAppConfig {
     /// newest send is dropped and a `WARN` is logged.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
+    /// Title shown on push notifications and the PWA chrome (tab title,
+    /// header, installed-app label). Default: `ZeroClaw`.
+    #[tab(Behavior)]
+    #[serde(default = "default_webapp_notification_title")]
+    pub notification_title: String,
+    /// If true, a push notification carries the first 120 characters of the
+    /// reply; otherwise it carries only "New message" and the app fetches the
+    /// text when opened. Default: `false`.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub notification_preview: bool,
 }
 
 fn default_webapp_listen_addr() -> String {
@@ -19215,8 +19226,14 @@ impl Default for WebAppConfig {
             listen_addr: default_webapp_listen_addr(),
             reply_min_interval_secs: 0,
             reply_queue_depth_max: 0,
+            notification_title: default_webapp_notification_title(),
+            notification_preview: false,
         }
     }
+}
+
+fn default_webapp_notification_title() -> String {
+    "ZeroClaw".to_string()
 }
 
 impl ChannelConfig for WebAppConfig {
