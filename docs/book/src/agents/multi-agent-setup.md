@@ -15,6 +15,23 @@ Throughout this walkthrough the existing single agent is called `primary` (subst
 
 Add another agent through the gateway dashboard, zerocode, or `zeroclaw config set`. The runtime creates `<install>/agents/<alias>/workspace/` on first agent-loop entry. On every start the agent loop injects the workspace identity files that exist into the system prompt: `AGENTS.md`, `SOUL.md`, `TOOLS.md`, `IDENTITY.md`, `USER.md`, then `BOOTSTRAP.md` (first run only) and `MEMORY.md` (main session only). `HEARTBEAT.md` is also a workspace personality file but it is read by the heartbeat engine, not injected into the prompt. The dashboard's personality editor exposes `SOUL.md`, `IDENTITY.md`, `USER.md`, `AGENTS.md`, `TOOLS.md`, `HEARTBEAT.md`, and `MEMORY.md` for editing. Create and edit those files to give the agent its persona. (`BOOTSTRAP.md` is a first-run scaffold the agent reads once and removes; the editor does not expose it.)
 
+In ZeroCode's native Code sessions, personality text stays fixed after the first
+prompt build that loads personality files or a valid AIEOS identity. Edits and
+deletions, including removal of `BOOTSTRAP.md` after the first-run ritual, take
+effect after `/reload-context` or in a new live agent. After the ritual finishes,
+run `/reload-context` while no turn is running to remove the bootstrap
+instructions from the current prompt. This explicit reload preserves the
+provider's cache prefix until you choose to change it. A changed prompt may
+reduce cache reuse on the next request.
+
+A failed personality-file read or a reload that loses all previously captured
+personality files reports an error and keeps the previous context. An initial
+build with neither personality files nor a valid AIEOS identity does not cache
+that empty result, so the next build tries again. The snapshot lives only in the
+`Agent` instance and is not saved with session history. Resuming a session in a
+fresh agent, such as after a daemon restart, reads the files again. The CLI loop
+and channel prompt paths keep their existing file-loading behavior.
+
 {{#config-where agents}}
 
 ## Bind a channel
@@ -23,7 +40,15 @@ Without a channel the agent has nowhere to listen. Bind one via the agent's `cha
 
 ## Cross-agent file access
 
-By default, an agent can only read and write within its own workspace dir. You can grant one agent read or write access into another agent's workspace (configured via the gateway, zerocode, or `zeroclaw config set`). Effective behavior, e.g. `researcher` granted write to `primary` and read to `archivist`:
+An agent starts with its own workspace. The filesystem policy also allows reads from the shared skills directory and can grant access to additional roots. You can grant one agent access into another agent's workspace (configured via the gateway, zerocode, or `zeroclaw config set`). The grant lives in the `workspace.access` map of the agent that receives it; the modes are listed under [Workspace](./filesystem.md#workspace). `file_edit` reads the file before changing it, so it needs `read_write`. For example, to give `researcher` read and write access to `primary` and read access to `archivist`:
+
+```toml
+[agents.researcher.workspace.access]
+primary = "read_write"
+archivist = "read"
+```
+
+Effective behavior:
 
 - `file_read` from `researcher` can read both `<install>/agents/primary/workspace/` and `<install>/agents/archivist/workspace/`.
 - `file_write` and `file_edit` from `researcher` can write into `<install>/agents/primary/workspace/` but **not** `<install>/agents/archivist/workspace/`.
@@ -136,4 +161,4 @@ zeroclaw daemon 2>&1 | grep '\[system\]'       # boot/migration/scheduler lines 
 
 </div>
 
-If the boundary checks are working, `file_read /dev/null` from any agent succeeds (POSIX device-file allowlist), `file_read` outside the workspace + access list fails with `Path escapes workspace directory`, and `file_write` to a read-only allowlisted sibling fails with the same message.
+On POSIX, an allowed `file_read /dev/null` succeeds with an empty result. To check a boundary, try reading a sibling file outside all of the agent's permitted roots and writing to a sibling for which its only grant is `read`. Both operations should be refused. Messages can include `Path blocked by security policy` and `Path escapes workspace directory`, depending on the check.

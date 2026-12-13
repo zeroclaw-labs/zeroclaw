@@ -110,10 +110,31 @@ impl KiloCliModelProvider {
         format!("{clipped}...")
     }
 
+    fn env_var_allowed(key: &str) -> bool {
+        crate::acp_cli::env::base_env_allowed(key)
+            || crate::acp_cli::env::env_name_starts_with(key, "KILO_")
+    }
+
+    fn apply_env_allowlist_from(
+        cmd: &mut Command,
+        env_iter: impl IntoIterator<Item = (String, String)>,
+    ) {
+        cmd.env_clear();
+        for (key, value) in env_iter {
+            if Self::env_var_allowed(&key) {
+                cmd.env(key, value);
+            }
+        }
+    }
+
     /// Invoke the kilo binary with the given prompt and optional model.
     /// Returns the trimmed stdout output as the assistant response.
     async fn invoke_cli(&self, message: &str, model: &str) -> anyhow::Result<String> {
         let mut cmd = Command::new(&self.binary_path);
+        // Clear inherited environment so unrelated host API keys/secrets do not leak
+        // to the subprocess; reuse the shared ACP CLI runtime allowlist (including
+        // Windows shim/Node vars like SYSTEMROOT/PATHEXT/COMSPEC/USERPROFILE) plus KILO_*.
+        Self::apply_env_allowlist_from(&mut cmd, crate::acp_cli::env::unicode_process_env());
         cmd.arg("--print");
 
         if Self::should_forward_model(model) {
@@ -366,5 +387,49 @@ mod tests {
             msg.contains("Failed to spawn KiloCLI binary"),
             "unexpected error message: {msg}"
         );
+    }
+
+    #[test]
+    fn env_allowlist_reuses_shared_base_including_windows_and_kilo_vars() {
+        let mut cmd = Command::new("kilo");
+        KiloCliModelProvider::apply_env_allowlist_from(
+            &mut cmd,
+            [
+                ("PATH".into(), "/usr/bin".into()),
+                ("SYSTEMROOT".into(), "C:\\Windows".into()),
+                ("COMSPEC".into(), "C:\\Windows\\System32\\cmd.exe".into()),
+                ("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into()),
+                ("USERPROFILE".into(), "C:\\Users\\dev".into()),
+                ("XDG_RUNTIME_DIR".into(), "/run/user/1000".into()),
+                ("KILO_API_KEY".into(), "kilo-secret".into()),
+                ("KILO_CUSTOM_OPT".into(), "1".into()),
+                ("OPENAI_API_KEY".into(), "sk-should-not-leak".into()),
+                ("AWS_SECRET_ACCESS_KEY".into(), "aws-secret".into()),
+            ],
+        );
+
+        let envs: std::collections::HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+
+        for expected in [
+            "PATH",
+            "SYSTEMROOT",
+            "COMSPEC",
+            "PATHEXT",
+            "USERPROFILE",
+            "XDG_RUNTIME_DIR",
+            "KILO_API_KEY",
+            "KILO_CUSTOM_OPT",
+        ] {
+            assert!(
+                envs.contains_key(expected),
+                "expected allowlisted env var {expected} to be forwarded"
+            );
+        }
+        assert!(!envs.contains_key("OPENAI_API_KEY"));
+        assert!(!envs.contains_key("AWS_SECRET_ACCESS_KEY"));
     }
 }

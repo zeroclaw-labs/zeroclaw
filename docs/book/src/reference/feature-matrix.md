@@ -15,6 +15,8 @@ The generated **ZeroClaw** sections below each reflect a specific source: the cu
 | None | ❌ | Not available on that runtime |
 | Unknown | ❓ | Support not established: not yet assessed or the available evidence is inconclusive |
 
+For a plain-language comparison of how the projects differ, with a source for each claim, see [ZeroClaw vs Hermes Agent](https://www.zeroclaw.com/compare/hermes-agent) and [ZeroClaw vs OpenClaw](https://www.zeroclaw.com/compare/openclaw) on the ZeroClaw website.
+
 ## Runtime and deployment modes
 
 | Mode | Status | Reference |
@@ -22,7 +24,7 @@ The generated **ZeroClaw** sections below each reflect a specific source: the cu
 | Local CLI (`zeroclaw agent`) | ✅ | [Quickstart](../getting-started/quickstart.md) |
 | Daemon / OS service | ✅ | [Service](../ops/service.md) |
 | Gateway HTTP + web dashboard | ✅ | [Gateway HTTP API](../gateway/api.md), [Web dashboard](../gateway/web-dashboard.md) |
-| ZeroCode terminal UI | ✅ | [ZeroCode](../getting-started/zerocode.md) |
+| ZeroCode terminal UI | ✅ | [ZeroCode](../zerocode/overview.md) |
 | Container | ✅ | [Container](../setup/container.md) |
 | Linux / macOS / Windows | ✅ | [Linux](../setup/linux.md), [macOS](../setup/macos.md), [Windows](../setup/windows.md) |
 | FreeBSD / NixOS | ✅ | [FreeBSD](../setup/freebsd.md), [NixOS](../setup/nixos.md) |

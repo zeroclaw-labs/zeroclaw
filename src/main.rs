@@ -946,13 +946,13 @@ mod agent;
 #[cfg(feature = "agent-runtime")]
 mod alias_cli;
 #[cfg(feature = "agent-runtime")]
-mod approval;
-#[cfg(feature = "agent-runtime")]
 mod auth;
 #[cfg(feature = "agent-runtime")]
 mod channels;
 #[cfg(feature = "agent-runtime")]
-mod cli_input;
+mod cli_input {
+    pub use zeroclaw::cli_input::*;
+}
 mod commands;
 #[cfg(feature = "agent-runtime")]
 mod rag {
@@ -974,10 +974,6 @@ mod gateway;
 #[cfg(feature = "agent-runtime")]
 mod hardware;
 #[cfg(feature = "agent-runtime")]
-mod health;
-#[cfg(feature = "agent-runtime")]
-mod heartbeat;
-#[cfg(feature = "agent-runtime")]
 mod hooks;
 #[cfg(feature = "agent-runtime")]
 mod i18n;
@@ -990,13 +986,9 @@ mod memory;
 #[cfg(feature = "agent-runtime")]
 mod migration;
 #[cfg(feature = "agent-runtime")]
-mod multimodal;
-#[cfg(feature = "agent-runtime")]
 mod observability;
 #[cfg(feature = "agent-runtime")]
 mod peripherals;
-#[cfg(feature = "agent-runtime")]
-mod platform;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_catalog;
 #[cfg(feature = "plugins-wasm")]
@@ -1021,13 +1013,9 @@ mod sop;
 #[cfg(feature = "agent-runtime")]
 mod tools;
 #[cfg(feature = "agent-runtime")]
-mod trust;
-#[cfg(feature = "agent-runtime")]
 mod tunnel;
 #[cfg(feature = "agent-runtime")]
 mod util;
-#[cfg(feature = "agent-runtime")]
-mod verifiable_intent;
 
 use config::Config;
 
@@ -3647,6 +3635,46 @@ impl From<EgressDecisionArg> for crate::plugins::channel_instance::EgressDecisio
     }
 }
 
+/// Whether a tool plugin's package name is one the runtime reserves for a
+/// built-in under this configuration.
+#[cfg(feature = "plugins-wasm")]
+fn reserved_builtin_package_name(
+    config: &crate::config::schema::Config,
+    manifest: &zeroclaw::plugins::PluginManifest,
+) -> Option<String> {
+    let is_tool = manifest
+        .capabilities
+        .contains(&zeroclaw::plugins::PluginCapability::Tool);
+    (is_tool && zeroclaw_tools::inventory::is_reserved_builtin_tool_name(config, &manifest.name))
+        .then(|| manifest.name.clone())
+}
+
+/// Probe a tool component's guest-declared name and return it when the runtime
+/// reserves that name for a built-in under this configuration.
+#[cfg(feature = "plugins-wasm")]
+async fn reserved_builtin_guest_tool_name(
+    component: &zeroclaw::plugins::host::AdmittedComponent,
+    manifest: &zeroclaw::plugins::PluginManifest,
+    limits: zeroclaw::plugins::component::PluginLimits,
+    config: &crate::config::schema::Config,
+) -> Result<Option<String>> {
+    if !manifest
+        .capabilities
+        .contains(&zeroclaw::plugins::PluginCapability::Tool)
+    {
+        return Ok(None);
+    }
+    let Some(metadata) =
+        zeroclaw::plugins::validate::probe_tool_metadata(component, manifest, limits).await?
+    else {
+        return Ok(None);
+    };
+    Ok(
+        zeroclaw_tools::inventory::is_reserved_builtin_tool_name(config, &metadata.name)
+            .then_some(metadata.name),
+    )
+}
+
 /// Run the install-time load-check on an admitted source and decide whether
 /// the install may proceed. A plugin that does not instantiate against this
 /// host's WIT world would install cleanly and then be silently skipped at
@@ -3661,8 +3689,22 @@ async fn verify_plugin_loads_or_bail(
     admitted: &zeroclaw::plugins::host::AdmittedSource,
     limits: zeroclaw::plugins::component::PluginLimits,
     no_verify: bool,
+    config: &crate::config::schema::Config,
 ) -> Result<()> {
     let manifest = admitted.manifest();
+    if reserved_builtin_package_name(config, manifest).is_some() {
+        bail!(ta(
+            "cli-plugin-install-package-name-reserved",
+            &[
+                ("package", manifest.name.as_str()),
+                ("name", manifest.name.as_str())
+            ],
+            format!(
+                "install failed: '{}' will not register: package name '{}' is reserved by a built-in tool. Rename the plugin package so it does not use a reserved built-in tool name.",
+                manifest.name, manifest.name
+            ),
+        ));
+    }
     let Some(component) = admitted.component() else {
         return Ok(());
     };
@@ -3680,8 +3722,33 @@ async fn verify_plugin_loads_or_bail(
         );
         return Ok(());
     }
-    match zeroclaw::plugins::validate::verify_component_loads(component, manifest, limits).await {
-        Ok(()) => Ok(()),
+
+    if let Err(error) =
+        zeroclaw::plugins::validate::verify_component_loads(component, manifest, limits).await
+    {
+        let detail = format!("{error:#}");
+        bail!(ta(
+            "cli-plugin-install-verify-failed",
+            &[("name", manifest.name.as_str()), ("error", detail.as_str())],
+            format!(
+                "install failed: '{}' does not load against this host:\n{detail}\nOverride with --no-verify to install anyway.",
+                manifest.name
+            ),
+        ));
+    }
+
+    match reserved_builtin_guest_tool_name(component, manifest, limits, config).await {
+        Ok(Some(name)) => {
+            bail!(ta(
+                "cli-plugin-install-tool-name-reserved",
+                &[("package", manifest.name.as_str()), ("name", name.as_str())],
+                format!(
+                    "install failed: '{}' will not register: its tool name '{}' is reserved by a built-in tool. Declare a different tool name in the plugin.",
+                    manifest.name, name
+                ),
+            ));
+        }
+        Ok(None) => {}
         Err(error) => {
             let detail = format!("{error:#}");
             bail!(ta(
@@ -3691,9 +3758,10 @@ async fn verify_plugin_loads_or_bail(
                     "install failed: '{}' does not load against this host:\n{detail}\nOverride with --no-verify to install anyway.",
                     manifest.name
                 ),
-            ))
+            ));
         }
     }
+    Ok(())
 }
 
 /// Point an install refused because the package is already installed at
@@ -3733,6 +3801,15 @@ fn with_update_pointer(
 /// runtime also refuses an instance whose configuration does not resolve, so
 /// the verdict asks the runtime's own config check as well.
 #[cfg(feature = "plugins-wasm")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PluginNameRefusalKind {
+    /// The manifest package name itself is reserved.
+    Package,
+    /// The guest-declared tool metadata name is reserved.
+    Tool,
+}
+
+#[cfg(feature = "plugins-wasm")]
 #[derive(Debug)]
 enum PluginLoadStatus {
     /// The component instantiates against this host's WIT world.
@@ -3748,17 +3825,37 @@ enum PluginLoadStatus {
         /// The runtime's reason, escaped for the terminal.
         reason: String,
     },
+    /// The component instantiates, but runtime registration refuses its
+    /// package or guest-declared tool name because a built-in reserves it.
+    NameRefused {
+        /// Which plugin-controlled name conflicts.
+        kind: PluginNameRefusalKind,
+        /// The reserved built-in tool name.
+        name: String,
+    },
     /// A skill-only package ships no component, so there is nothing to load.
     NoComponent,
+    /// The package is present on disk, but signature policy refused it before
+    /// component admission, so there is no component to type-check. Carries
+    /// admission's own refusal reason. `plugin list --verify` reports these
+    /// rows; the load check itself never produces one, because a refused
+    /// package is not in the host's admitted set.
+    SignatureRefused(String),
 }
 
 #[cfg(feature = "plugins-wasm")]
 impl PluginLoadStatus {
     /// Whether `plugin info` should exit non-zero, so a script can branch on
-    /// it. Only a real load failure qualifies: a skill-only package has
-    /// nothing to instantiate, which is not evidence that anything is broken.
+    /// it. A skill-only package has nothing to instantiate, which is not
+    /// evidence that anything is broken.
     const fn is_load_failure(&self) -> bool {
-        matches!(self, Self::Fails(_) | Self::ConfigRefused { .. })
+        matches!(
+            self,
+            Self::Fails(_)
+                | Self::ConfigRefused { .. }
+                | Self::NameRefused { .. }
+                | Self::SignatureRefused(_)
+        )
     }
 }
 
@@ -3774,14 +3871,21 @@ async fn installed_plugin_load_status(
 ) -> Result<PluginLoadStatus> {
     use zeroclaw_runtime::plugin_runtime::ToolConfigVerdict;
 
+    let manifest = host
+        .manifest(&info.name)
+        .ok_or_else(|| anyhow::Error::msg("installed plugin manifest is unavailable"))?;
+    if reserved_builtin_package_name(config, manifest).is_some() {
+        return Ok(PluginLoadStatus::NameRefused {
+            kind: PluginNameRefusalKind::Package,
+            name: manifest.name.clone(),
+        });
+    }
+
     // The host's admitted bytes, not a reread of `wasm_path`: these are what
     // the daemon compiles, so the verdict describes what will actually run.
     let Some(component) = host.admitted_component(&info.name) else {
         return Ok(PluginLoadStatus::NoComponent);
     };
-    let manifest = host
-        .manifest(&info.name)
-        .ok_or_else(|| anyhow::Error::msg("installed plugin manifest is unavailable"))?;
     if let Err(error) =
         zeroclaw::plugins::validate::verify_component_loads(component, manifest, limits).await
     {
@@ -3790,23 +3894,33 @@ async fn installed_plugin_load_status(
     // An admitted manifest always forms its instance key, so the verdict
     // cannot fail in practice. If it ever does, that is this plugin's load
     // failure, never the whole command's.
-    Ok(
-        match zeroclaw_runtime::plugin_runtime::tool_instance_config_verdict(config, manifest) {
-            Ok(ToolConfigVerdict::Accepted | ToolConfigVerdict::NotATool) => {
-                PluginLoadStatus::Loads
-            }
-            Ok(ToolConfigVerdict::Refused {
-                instance_key,
-                error,
-            }) => PluginLoadStatus::ConfigRefused {
+    match zeroclaw_runtime::plugin_runtime::tool_instance_config_verdict(config, manifest) {
+        Ok(ToolConfigVerdict::Refused {
+            instance_key,
+            error,
+        }) => {
+            return Ok(PluginLoadStatus::ConfigRefused {
                 instance_key,
                 // The resolver's message can quote publisher text, such as a
                 // schema property name.
                 reason: crate::plugins::channel_instance::escape_unprintable(&error.to_string()),
-            },
-            Err(error) => PluginLoadStatus::Fails(format!("{error:#}")),
-        },
-    )
+            });
+        }
+        Ok(ToolConfigVerdict::Accepted | ToolConfigVerdict::NotATool) => {}
+        Err(error) => return Ok(PluginLoadStatus::Fails(format!("{error:#}"))),
+    }
+
+    match reserved_builtin_guest_tool_name(component, manifest, limits, config).await {
+        Ok(Some(name)) => {
+            return Ok(PluginLoadStatus::NameRefused {
+                kind: PluginNameRefusalKind::Tool,
+                name,
+            });
+        }
+        Ok(None) => {}
+        Err(error) => return Ok(PluginLoadStatus::Fails(format!("{error:#}"))),
+    }
+    Ok(PluginLoadStatus::Loads)
 }
 
 /// The first line of a diagnostic. A list row annotates each plugin with just
@@ -3864,11 +3978,40 @@ fn plugin_list_lines(
                     format!("{identity} [does not load: {cause}]"),
                 )
             }
+            PluginLoadStatus::NameRefused { kind, name } => {
+                let mut args = args.to_vec();
+                args.push(("reserved", name.as_str()));
+                let (key, reason) = match kind {
+                    PluginNameRefusalKind::Package => (
+                        "cli-plugin-list-entry-package-name-reserved",
+                        format!("package name '{name}' is reserved by a built-in tool"),
+                    ),
+                    PluginNameRefusalKind::Tool => (
+                        "cli-plugin-list-entry-tool-name-reserved",
+                        format!("tool name '{name}' is reserved by a built-in tool"),
+                    ),
+                };
+                ta(
+                    key,
+                    &args,
+                    format!("{identity} [will not register: {reason}]"),
+                )
+            }
             PluginLoadStatus::NoComponent => ta(
                 "cli-plugin-list-entry-no-component",
                 &args,
                 format!("{identity} [no component to load]"),
             ),
+            PluginLoadStatus::SignatureRefused(reason) => {
+                let cause = first_line(reason);
+                let mut args = args.to_vec();
+                args.push(("error", cause));
+                ta(
+                    "cli-plugin-list-entry-signature-refused",
+                    &args,
+                    format!("{identity} [not loaded: {cause}]"),
+                )
+            }
         };
         lines.push(format!("  {row}"));
     }
@@ -3987,9 +4130,43 @@ fn plugin_info_lines(
                 "Loads: no. The component instantiates against this host's WIT world, but the runtime refuses its configuration: {reason}\nThe configuration is the `config` map of the [[plugins.entries]] row named '{instance_key}'. Make it match the installed package's config_schema, or remove its values if the package declares none."
             ),
         ),
+        PluginLoadStatus::NameRefused { kind, name } => {
+            let (key, reason, remedy) = match kind {
+                PluginNameRefusalKind::Package => (
+                    "cli-plugin-info-package-name-reserved",
+                    format!("package name '{name}' is reserved by a built-in tool"),
+                    "Rename the plugin package so it does not use a reserved built-in tool name.",
+                ),
+                PluginNameRefusalKind::Tool => (
+                    "cli-plugin-info-tool-name-reserved",
+                    format!("tool name '{name}' is reserved by a built-in tool"),
+                    "Declare a different tool name in the plugin.",
+                ),
+            };
+            let explanation = match kind {
+                PluginNameRefusalKind::Package => format!(
+                    "Loads: no. The runtime refuses registration before loading the component: {reason}\n{remedy}"
+                ),
+                PluginNameRefusalKind::Tool => format!(
+                    "Loads: no. The component instantiates against this host's WIT world, but the runtime will not register it: {reason}\n{remedy}"
+                ),
+            };
+            ta(key, &[("name", name)], explanation)
+        }
         PluginLoadStatus::NoComponent => t(
             "cli-plugin-info-load-not-applicable",
             "Loads: not applicable. This is a skill-only plugin, so there is no component to instantiate.",
+        ),
+        // `plugin info` reports a refused package before this rendering and
+        // never reaches it with one, because the package is not in the
+        // admitted set; the arm keeps the verdict complete for the list rows
+        // the variant is built for.
+        PluginLoadStatus::SignatureRefused(reason) => ta(
+            "cli-plugin-info-load-signature-refused",
+            &[("error", reason)],
+            format!(
+                "Loads: no. Signature policy refused the package at discovery, before component admission: {reason}"
+            ),
         ),
     });
     lines
@@ -6949,6 +7126,16 @@ async fn update_one_plugin(
     };
     let candidate = admitted.manifest().clone();
 
+    if let Some(reserved) = reserved_builtin_package_name(config, &candidate) {
+        return failed(ta(
+            "cli-plugin-update-package-name-reserved",
+            &[("name", &reserved)],
+            format!(
+                "it will not register: package name '{reserved}' is reserved by a built-in tool. Rename the plugin package so it does not use a reserved built-in tool name"
+            ),
+        ));
+    }
+
     // Authority the replacement adds needs the operator's say-so, decided
     // before its component is compiled.
     let increase = authority_increase(&installed, &candidate);
@@ -6962,20 +7149,41 @@ async fn update_one_plugin(
 
     // The load check install runs, against the operator's limits. An update
     // cannot skip it.
-    if let Some(component) = admitted.component()
-        && let Err(error) = zeroclaw::plugins::validate::verify_component_loads(
+    if let Some(component) = admitted.component() {
+        if let Err(error) = zeroclaw::plugins::validate::verify_component_loads(
             component,
             &candidate,
             policy.limits,
         )
         .await
-    {
-        let detail = format!("{error:#}");
-        return failed(ta(
-            "cli-plugin-update-does-not-load",
-            &[("error", &detail)],
-            format!("it does not load against this host: {detail}"),
-        ));
+        {
+            let detail = format!("{error:#}");
+            return failed(ta(
+                "cli-plugin-update-does-not-load",
+                &[("error", &detail)],
+                format!("it does not load against this host: {detail}"),
+            ));
+        }
+        match reserved_builtin_guest_tool_name(component, &candidate, policy.limits, config).await {
+            Ok(Some(reserved)) => {
+                return failed(ta(
+                    "cli-plugin-update-tool-name-reserved",
+                    &[("name", &reserved)],
+                    format!(
+                        "it will not register: its tool name '{reserved}' is reserved by a built-in tool. Declare a different tool name in the plugin"
+                    ),
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let detail = format!("{error:#}");
+                return failed(ta(
+                    "cli-plugin-update-does-not-load",
+                    &[("error", &detail)],
+                    format!("it does not load against this host: {detail}"),
+                ));
+            }
+        }
     }
 
     // Rows the replacement's instances need are created without a grant and
@@ -7386,7 +7594,7 @@ async fn install_admitted_source(
             ))
         })?;
     }
-    verify_plugin_loads_or_bail(&admitted, limits, no_verify).await?;
+    verify_plugin_loads_or_bail(&admitted, limits, no_verify, config).await?;
     // The tool row is seeded with the declaration, as `plugin install` always
     // seeded it.
     Box::pin(publish_and_seed_plugin(
@@ -7400,15 +7608,192 @@ async fn install_admitted_source(
     .await
 }
 
+#[cfg(feature = "schema-export")]
+mod config_schema {
+    use serde_json::{Map, Value};
+    use std::borrow::Cow;
+    use std::collections::{BTreeMap, HashSet};
+
+    pub(super) fn fragment(root: &Value, prop_path: &str) -> anyhow::Result<Value> {
+        let mut target = root;
+        for segment in prop_path.split('.') {
+            if segment.trim().is_empty() {
+                anyhow::bail!("Unknown property '{prop_path}'");
+            }
+            let Some(next) = property(root, target, segment) else {
+                anyhow::bail!("Unknown property '{prop_path}'");
+            };
+            target = next;
+        }
+
+        let mut fragment = inline_reference(root, target, &mut HashSet::new())?;
+        let mut definitions = BTreeMap::new();
+        collect_definitions(root, fragment.as_value(), &mut definitions)?;
+
+        let schema = fragment.ensure_object();
+        // Use the original dialect when the fragment is read as a document.
+        if let Some(dialect) = root.get("$schema") {
+            schema
+                .entry("$schema".to_owned())
+                .or_insert_with(|| dialect.clone());
+        }
+        schema.extend(
+            definitions
+                .into_iter()
+                .map(|(keyword, group)| (keyword, Value::Object(group))),
+        );
+        schema.insert("x-zeroclaw-requested-path".into(), prop_path.into());
+        Ok(fragment.to_value())
+    }
+
+    fn property<'a>(root: &'a Value, schema: &'a Value, segment: &str) -> Option<&'a Value> {
+        let snake_case = zeroclaw_config::helpers::kebab_to_snake(segment);
+        let mut pending = vec![schema];
+        let mut visited = HashSet::new();
+        let mut normalized = None;
+        let mut map_value = None;
+        while let Some(schema) = pending.pop() {
+            if let Some(properties) = schema.get("properties") {
+                if let Some(value) = properties.get(segment) {
+                    return Some(value);
+                }
+                normalized = normalized.or_else(|| properties.get(&snake_case));
+            }
+            // Prefer named properties across all branches to arbitrary map keys.
+            map_value = map_value.or_else(|| {
+                schema
+                    .get("additionalProperties")
+                    .filter(|value| value.is_object())
+            });
+
+            for keyword in ["oneOf", "anyOf", "allOf"] {
+                if let Some(branches) = schema.get(keyword).and_then(Value::as_array) {
+                    pending.extend(branches.iter().rev());
+                }
+            }
+            if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+                && visited.insert(reference)
+                && let Some(definition) =
+                    definition_pointer(reference).and_then(|pointer| root.pointer(&pointer))
+            {
+                pending.push(definition);
+            }
+        }
+        normalized.or(map_value)
+    }
+
+    fn definition_pointer(reference: &str) -> Option<Cow<'_, str>> {
+        let pointer = urlencoding::decode(reference.strip_prefix('#')?).ok()?;
+        (pointer.starts_with("/$defs/") || pointer.starts_with("/definitions/")).then_some(pointer)
+    }
+
+    fn inline_reference<'a>(
+        root: &'a Value,
+        target: &'a Value,
+        visited: &mut HashSet<&'a str>,
+    ) -> anyhow::Result<schemars::Schema> {
+        let Some(reference) = target.get("$ref").and_then(Value::as_str) else {
+            return Ok(schemars::Schema::try_from(target.clone())?);
+        };
+        anyhow::ensure!(
+            visited.insert(reference),
+            "Cyclic JSON Schema reference '{reference}'"
+        );
+        let definition = definition_pointer(reference)
+            .and_then(|pointer| root.pointer(&pointer))
+            .ok_or_else(|| {
+                anyhow::Error::msg(format!("Unresolved JSON Schema reference '{reference}'"))
+            })?;
+        let mut schema = inline_reference(root, definition, visited)?;
+        if let Some(wrapper) = target.as_object() {
+            // The property's description and default take precedence over the type's.
+            schema.ensure_object().extend(
+                wrapper
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "$ref")
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        }
+        Ok(schema)
+    }
+
+    fn collect_definitions(
+        root: &Value,
+        schema: &Value,
+        definitions: &mut BTreeMap<String, Map<String, Value>>,
+    ) -> anyhow::Result<()> {
+        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+            let unresolved =
+                || anyhow::Error::msg(format!("Unresolved JSON Schema reference '{reference}'"));
+            let pointer = definition_pointer(reference).ok_or_else(unresolved)?;
+            let (keyword, path) = pointer
+                .strip_prefix('/')
+                .and_then(|path| path.split_once('/'))
+                .ok_or_else(unresolved)?;
+            let name = path
+                .split('/')
+                .next()
+                .ok_or_else(unresolved)?
+                .replace("~1", "/")
+                .replace("~0", "~");
+            let definition = root
+                .get(keyword)
+                .and_then(|group| group.get(&name))
+                .ok_or_else(unresolved)?;
+            anyhow::ensure!(
+                root.pointer(&pointer).is_some(),
+                "Unresolved JSON Schema reference '{reference}'"
+            );
+
+            // Insert before following nested references so recursive types close the cycle.
+            let group = definitions.entry(keyword.to_owned()).or_default();
+            if let serde_json::map::Entry::Vacant(entry) = group.entry(name) {
+                entry.insert(definition.clone());
+                collect_definitions(root, definition, definitions)?;
+            }
+        }
+        if let Some(object) = schema.as_object() {
+            for (keyword, child) in object {
+                match keyword.as_str() {
+                    "properties" | "patternProperties" | "dependentSchemas" | "dependencies" => {
+                        if let Some(properties) = child.as_object() {
+                            for subschema in properties.values() {
+                                collect_definitions(root, subschema, definitions)?;
+                            }
+                        }
+                    }
+                    "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items" => {
+                        if let Some(branches) = child.as_array() {
+                            for branch in branches {
+                                collect_definitions(root, branch, definitions)?;
+                            }
+                        } else {
+                            collect_definitions(root, child, definitions)?;
+                        }
+                    }
+                    "not"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "contains"
+                    | "additionalProperties"
+                    | "propertyNames"
+                    | "additionalItems"
+                    | "unevaluatedProperties"
+                    | "unevaluatedItems" => collect_definitions(root, child, definitions)?,
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum ConfigCommands {
-    /// Dump the full configuration JSON Schema to stdout. With `--path`, returns
-    /// the schema fragment for that property only — same payload `OPTIONS
-    /// /api/config/prop?path=...` returns over HTTP.
+    /// Print the configuration JSON Schema to stdout.
     Schema {
-        /// Property path to scope the schema dump (e.g.
-        /// `agents.researcher.model_provider`). Without it, dumps the
-        /// whole-config schema.
+        /// Print only the schema for this dotted property path (e.g. `agents.researcher.model_provider`).
         #[arg(long)]
         path: Option<String>,
     },
@@ -8742,6 +9127,15 @@ enum AuthCommands {
     List,
     /// Show auth status with active profile and token expiry info
     Status,
+    /// Show ChatGPT/Codex subscription usage (5-hour and weekly) for an `openai.<alias>` route
+    Usage {
+        /// Configured native Codex route, e.g. `openai.codex`
+        #[arg(long)]
+        model_provider: String,
+        /// Emit normalized JSON instead of plain text
+        #[arg(long)]
+        json: bool,
+    },
     /// Authenticate an email channel via OAuth2 device-code flow
     EmailLogin {
         /// Email channel alias from [channels.email.<alias>] (e.g. 'hotmail')
@@ -8912,6 +9306,14 @@ fn probe_config_dir(
 fn apply_i18n_to_command(cmd: clap::Command) -> clap::Command {
     #[cfg(feature = "agent-runtime")]
     {
+        #[cfg(not(feature = "gateway"))]
+        let cmd = cmd.mut_subcommand("status", |cmd| {
+            cmd.mut_arg("format", |arg| {
+                arg.help(crate::i18n::get_required_cli_string(
+                    "cli-status-format-local-health",
+                ))
+            })
+        });
         apply_cmd_translations(cmd, "cli")
     }
     #[cfg(not(feature = "agent-runtime"))]
@@ -10058,6 +10460,15 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
         };
         return handle_oidc_command(oidc_command, &config).await;
     }
+    // After normal config loading, usage does not write auth or OTP state.
+    // Skip OTP enrollment so its URI cannot pollute --json stdout.
+    #[cfg(feature = "agent-runtime")]
+    if let Commands::Auth {
+        auth_command: auth_command @ AuthCommands::Usage { .. },
+    } = cli.command
+    {
+        return handle_auth_command(auth_command, &config).await;
+    }
     #[cfg(feature = "agent-runtime")]
     if config.security.otp.enabled {
         let config_dir = config
@@ -10827,6 +11238,10 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     }
                     (Some(engine), Some(audit))
                 } else {
+                    zeroclaw_runtime::sop::warn_if_sop_definitions_disabled(
+                        &current_config.sop,
+                        &current_config.install_root_dir(),
+                    );
                     let unsettled = std::mem::take(&mut carried_unsettled_sop_runs);
                     if !unsettled.is_empty() {
                         ::zeroclaw_log::record!(
@@ -10845,7 +11260,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     (None, None)
                 };
 
-                // EPIC A1 + SOP cron: drive periodic maintenance and cron
+                // Drive periodic SOP maintenance and cron
                 // triggers against the shared engine for this daemon iteration.
                 // The generation-owned driver supervisor: exists whenever the
                 // SOP engine does, whether or not the maintenance tick runs.
@@ -11112,7 +11527,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                 )
                             }
                         };
-                        // Connect-time revocation refusal (A5): default to the
+                        // Connect-time revocation refusal: default to the
                         // ledger-materialized list under <data_dir>/tls/revoked
                         // (the daemon rewrites it on every revoke), overridable by
                         // [wss.client_auth].crl_path.
@@ -11285,7 +11700,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                             outer_client_key: Some(relay_cfg.outer_client_key)
                                 .filter(|p| !p.is_empty()),
                             max_conns: 256,
-                            // Bridge-side OPEN-flood cap (A6): fast-reject beyond
+                            // Bridge-side OPEN-flood cap: fast-reject beyond
                             // ~20 new conns/sec (burst 60) so an OPEN flood cannot
                             // force unbounded loopback mTLS handshakes.
                             open_burst: 60,
@@ -11633,27 +12048,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
 
         Commands::Status { format } => {
             if format.as_deref() == Some("exit-code") {
-                // Lightweight health probe for Docker HEALTHCHECK
-                let port = config.gateway.port;
-                let host = if config.gateway.host == "[::]" || config.gateway.host == "0.0.0.0" {
-                    "127.0.0.1"
-                } else {
-                    &config.gateway.host
-                };
-                let url = format!("http://{}:{}/health", host, port);
-                match reqwest::Client::new()
-                    .get(&url)
-                    .timeout(std::time::Duration::from_secs(5))
-                    .send()
-                    .await
-                {
-                    Ok(resp) if resp.status().is_success() => {
-                        std::process::exit(0);
-                    }
-                    _ => {
-                        std::process::exit(1);
-                    }
-                }
+                std::process::exit(i32::from(!status_is_healthy(&config).await));
             }
             println!("{}", t("cli-status-title", "🦀 ZeroClaw Status"));
             println!();
@@ -12392,9 +12787,13 @@ Add pricing to the active provider profile or supply a catalog entry."
                     );
                     (Some(engine), Some(audit))
                 } else {
+                    zeroclaw_runtime::sop::warn_if_sop_definitions_disabled(
+                        &config.sop,
+                        &config.install_root_dir(),
+                    );
                     (None, None)
                 };
-                // EPIC A1 + SOP cron: same tick as the full daemon path.
+                // SOP maintenance + cron: same tick as the full daemon path.
                 let sop_driver_supervisor = sop_engine
                     .as_ref()
                     .map(|engine| SopDriverSupervisor::new(Vec::new(), engine));
@@ -12793,21 +13192,11 @@ Add pricing to the active provider profile or supply a catalog entry."
                 #[cfg(feature = "schema-export")]
                 {
                     let schema = schemars::schema_for!(config::Config);
+                    let value =
+                        serde_json::to_value(&schema).context("failed to serialize JSON Schema")?;
                     let value = match path.as_deref() {
-                        None => serde_json::to_value(&schema)
-                            .context("failed to serialize JSON Schema")?,
-                        Some(prop_path) => {
-                            let full = serde_json::to_value(&schema)
-                                .context("failed to serialize JSON Schema")?;
-                            let mut out = full;
-                            if let serde_json::Value::Object(ref mut map) = out {
-                                map.insert(
-                                    "x-zeroclaw-requested-path".into(),
-                                    serde_json::Value::String(prop_path.into()),
-                                );
-                            }
-                            out
-                        }
+                        Some(prop_path) => config_schema::fragment(&value, prop_path)?,
+                        None => value,
                     };
                     println!("{}", serde_json::to_string_pretty(&value)?);
                     Ok(())
@@ -13280,9 +13669,21 @@ Add pricing to the active provider profile or supply a catalog entry."
                 Ok(())
             }
             ConfigCommands::Migrate { json } => {
+                // Load-time notices that do not change the file (retired
+                // ZEROCLAW_* env overrides) are skipped by the startup
+                // `reports_own_migration` gate. Surface them here so
+                // `config migrate` is the one place an operator sees them.
+                let env_notices: Vec<_> = config
+                    .migration_notices
+                    .iter()
+                    .filter(|notice| !notice.changes_file())
+                    .cloned()
+                    .collect();
                 match crate::config::migration::migrate_file_in_place(&config.config_path)? {
                     Some(report) => {
                         let to = report.to_version;
+                        let mut notices = report.notices;
+                        notices.extend(env_notices.iter().cloned());
                         if json {
                             let envelope = serde_json::json!({
                                 "migrated": true,
@@ -13292,7 +13693,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                                     .as_ref()
                                     .map(|path| path.display().to_string()),
                                 "schema_version": to,
-                                "notices": report.notices,
+                                "notices": notices,
                             });
                             println!("{}", serde_json::to_string_pretty(&envelope)?);
                         } else {
@@ -13321,7 +13722,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 config.config_path.display()
                             );
                             let path = config.config_path.display().to_string();
-                            for notice in &report.notices {
+                            for notice in &notices {
                                 eprintln!("{}", migration_notice_text(notice, &path));
                             }
                         }
@@ -13340,6 +13741,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 "schema_version": crate::config::migration::CURRENT_SCHEMA_VERSION,
                                 "valid": strict_error.is_none(),
                                 "error": strict_error,
+                                "notices": env_notices,
                             });
                             println!("{}", serde_json::to_string_pretty(&envelope)?);
                             if strict_error.is_some() {
@@ -13353,6 +13755,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                                     "Config already at current schema version."
                                 )
                             );
+                            let path = config.config_path.display().to_string();
+                            for notice in &env_notices {
+                                eprintln!("{}", migration_notice_text(notice, &path));
+                            }
                             if let Some(error) = strict_error {
                                 anyhow::bail!(
                                     "config at {} does not deserialize strictly; the resilient \
@@ -13855,6 +14261,17 @@ Add pricing to the active provider profile or supply a catalog entry."
                             Some(installed_plugin_load_status(&host, info, limits, &config).await?),
                         ));
                     }
+                    // A package trust policy refuses never enters the admitted
+                    // set, but it is still installed: list it with its refusal
+                    // rather than report an empty installation.
+                    for refusal in host.discover_signature_refusals()? {
+                        entries.push((
+                            refusal.info().clone(),
+                            Some(PluginLoadStatus::SignatureRefused(
+                                refusal.reason().to_string(),
+                            )),
+                        ));
+                    }
                     for line in plugin_list_lines(&entries) {
                         println!("{line}");
                     }
@@ -14148,12 +14565,54 @@ Add pricing to the active provider profile or supply a catalog entry."
                     }
                     // A name that is not installed is an error, not a report:
                     // a script asking about a plugin must not read exit 0 as
-                    // "it is here and loads".
-                    None => bail!(ta(
-                        "cli-plugin-not-found",
-                        &[("name", &name)],
-                        "Plugin not found"
-                    )),
+                    // "it is here and loads". A package present on disk but
+                    // refused by signature policy is not missing either:
+                    // report the refusal and the setting behind it. Only the
+                    // strict mode refuses, so the setting the report names is
+                    // the one in effect whenever a refusal exists.
+                    None => {
+                        if let Some(refusal) = host.discover_signature_refusal(&name)? {
+                            println!(
+                                "{}",
+                                ta(
+                                    "cli-plugin-info-signature-refused",
+                                    &[
+                                        ("name", &refusal.info().name),
+                                        ("version", &refusal.info().version),
+                                    ],
+                                    format!(
+                                        "Plugin '{}' v{} is installed but not loaded.",
+                                        refusal.info().name,
+                                        refusal.info().version,
+                                    ),
+                                )
+                            );
+                            println!(
+                                "{}",
+                                ta(
+                                    "cli-plugin-info-signature-refused-reason",
+                                    &[("reason", refusal.reason())],
+                                    format!(
+                                        "Refused by signature_mode = strict: {}",
+                                        refusal.reason()
+                                    ),
+                                )
+                            );
+                            bail!(ta(
+                                "cli-plugin-info-signature-refused-exit",
+                                &[("name", &refusal.info().name)],
+                                format!(
+                                    "plugin '{}' is installed but trust policy refuses it",
+                                    refusal.info().name
+                                ),
+                            ));
+                        }
+                        bail!(ta(
+                            "cli-plugin-not-found",
+                            &[("name", &name)],
+                            "Plugin not found"
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -14181,15 +14640,16 @@ Add pricing to the active provider profile or supply a catalog entry."
                 let target_str = target.display().to_string();
                 let legacy_dirs = crate::config::schema::legacy_plugin_dirs_with_entries(&config);
                 let mut total = 0usize;
+                let mut skipped = 0usize;
                 for legacy in &legacy_dirs {
-                    let moved = zeroclaw::plugins::host::migrate_plugins_dir(legacy, &target)?;
-                    if moved > 0 {
+                    let report = zeroclaw::plugins::host::migrate_plugins_dir(legacy, &target)?;
+                    if report.moved > 0 {
                         println!(
                             "{}",
                             ta(
                                 "cli-plugin-migrated",
                                 &[
-                                    ("count", &moved.to_string()),
+                                    ("count", &report.moved.to_string()),
                                     ("path", &legacy.display().to_string()),
                                     ("target", &target_str),
                                 ],
@@ -14197,9 +14657,27 @@ Add pricing to the active provider profile or supply a catalog entry."
                             )
                         );
                     }
-                    total += moved;
+                    for name in &report.skipped {
+                        println!(
+                            "{}",
+                            ta(
+                                "cli-plugin-migrate-skipped",
+                                &[
+                                    ("name", name),
+                                    ("path", &legacy.display().to_string()),
+                                    ("target", &target_str),
+                                ],
+                                format!(
+                                    "Skipped {name} from {}: a package named {name} already exists in {target_str}.",
+                                    legacy.display()
+                                ),
+                            )
+                        );
+                    }
+                    skipped += report.skipped.len();
+                    total += report.moved;
                 }
-                if total == 0 {
+                if total == 0 && skipped == 0 {
                     println!("{}", t("cli-plugin-migrate-none", "Nothing to migrate."));
                 }
                 Ok(())
@@ -14381,19 +14859,52 @@ async fn shutdown_gateway(host: &str, port: u16, path_prefix: Option<&str>) -> R
     }
 }
 
-/// Dispatch the gateway-backed SOP verbs. Requires the `agent-runtime` build (the
-/// gateway HTTP client + `gateway_admin_url` live behind it, like `shutdown_gateway`);
-/// without it these verbs cannot reach the daemon, so they error clearly.
-#[cfg(feature = "agent-runtime")]
-async fn sop_admin_dispatch(cmd: SopCommands, config: &crate::config::Config) -> Result<()> {
-    sop_admin_request(cmd, config).await
+/// Standard builds retain the gateway HTTP probe used by Docker HEALTHCHECK.
+#[cfg(all(feature = "agent-runtime", feature = "gateway"))]
+async fn status_is_healthy(config: &crate::config::Config) -> bool {
+    let port = config.gateway.port;
+    let host = if config.gateway.host == "[::]" || config.gateway.host == "0.0.0.0" {
+        "127.0.0.1"
+    } else {
+        &config.gateway.host
+    };
+    reqwest::Client::new()
+        .get(format!("http://{host}:{port}/health"))
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .is_ok_and(|response| response.status().is_success())
 }
 
-/// CLI -> daemon dispatch for the out-of-band SOP approval verbs (EPIC C, C8).
+#[cfg(all(feature = "agent-runtime", not(feature = "gateway")))]
+async fn status_is_healthy(config: &crate::config::Config) -> bool {
+    let request = zeroclaw_runtime::rpc::local::call_local(config, "health", serde_json::json!({}));
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), request).await,
+        Ok(Ok(snapshot)) if daemon_reports_healthy(&snapshot)
+    )
+}
+
+#[cfg(all(feature = "agent-runtime", not(feature = "gateway")))]
+fn daemon_reports_healthy(snapshot: &serde_json::Value) -> bool {
+    snapshot
+        .pointer("/components/daemon/status")
+        .and_then(serde_json::Value::as_str)
+        == Some("ok")
+}
+
+/// These SOP verbs depend on the gateway's administration routes.
+#[cfg(all(feature = "agent-runtime", not(feature = "gateway")))]
+#[allow(clippy::unused_async)]
+async fn sop_admin_dispatch(_cmd: SopCommands, _config: &crate::config::Config) -> Result<()> {
+    bail!("{}", no_dashboard_in_build_message())
+}
+
+/// CLI -> daemon dispatch for the out-of-band SOP approval verbs.
 /// Posts to `/admin/sop/*` on the running gateway (mirrors `shutdown_gateway`);
 /// never builds a throwaway local engine, which cannot see the daemon's runs.
-#[cfg(feature = "agent-runtime")]
-async fn sop_admin_request(cmd: SopCommands, config: &crate::config::Config) -> Result<()> {
+#[cfg(all(feature = "agent-runtime", feature = "gateway"))]
+async fn sop_admin_dispatch(cmd: SopCommands, config: &crate::config::Config) -> Result<()> {
     let host = config.gateway.host.clone();
     let port = config.gateway.port;
     let prefix = config.gateway.path_prefix.as_deref();
@@ -14593,7 +15104,7 @@ async fn sop_admin_request(cmd: SopCommands, config: &crate::config::Config) -> 
 }
 
 /// POST a JSON body to a gateway SOP admin endpoint and report the outcome.
-#[cfg(feature = "agent-runtime")]
+#[cfg(all(feature = "agent-runtime", feature = "gateway"))]
 async fn sop_admin_post(
     client: &reqwest::Client,
     url: &str,
@@ -14957,6 +15468,90 @@ fn read_plain_input(prompt: &str) -> Result<String> {
         .with_prompt(prompt)
         .interact_text()?;
     Ok(input.trim().to_string())
+}
+
+#[cfg(feature = "agent-runtime")]
+fn codex_usage_error_text(
+    err: &zeroclaw_providers::openai_codex::usage::CodexUsageError,
+) -> String {
+    use zeroclaw_providers::openai_codex::usage::CodexUsageError as E;
+    let key = match err {
+        E::UnsupportedRoute(_) => "cli-auth-usage-err-unsupported-route",
+        E::AuthStoreUnreadable => "cli-auth-usage-err-auth-store",
+        E::ProfileNotFound {
+            explicit_override: true,
+        } => "cli-auth-usage-err-profile-not-found",
+        E::ProfileNotFound {
+            explicit_override: false,
+        } => "cli-auth-usage-err-no-profile",
+        E::ProfileNotOAuth => "cli-auth-usage-err-not-oauth",
+        E::AccessTokenMissing => "cli-auth-usage-err-access-token-missing",
+        E::TokenExpired => "cli-auth-usage-err-token-expired",
+        E::AccountIdMissing => "cli-auth-usage-err-account-missing",
+        E::AccountIdMismatch => "cli-auth-usage-err-account-mismatch",
+        E::ResponseAccountMismatch => "cli-auth-usage-err-response-account",
+        E::ClientUnavailable => "cli-auth-usage-err-client",
+        E::Transport => "cli-auth-usage-err-transport",
+        E::HttpStatus(_) => "cli-auth-usage-err-http-status",
+        E::BodyTooLarge => "cli-auth-usage-err-body-too-large",
+        E::MalformedResponse => "cli-auth-usage-err-malformed",
+        E::AmbiguousWindows => "cli-auth-usage-err-ambiguous",
+        E::NoRecognizedWindows => "cli-auth-usage-err-no-windows",
+    };
+    let status = match err {
+        E::HttpStatus(status) => status.to_string(),
+        _ => String::new(),
+    };
+    zeroclaw_runtime::i18n::get_required_cli_string_with_args(key, &[("status", &status)])
+}
+
+/// Percentage with at most one decimal, trailing `.0` dropped (`12`, `12.5`).
+#[cfg(feature = "agent-runtime")]
+fn format_usage_percent(percent: f64) -> String {
+    let rounded = format!("{percent:.1}");
+    rounded.strip_suffix(".0").unwrap_or(&rounded).to_string()
+}
+
+#[cfg(feature = "agent-runtime")]
+fn render_codex_usage(
+    usage: &zeroclaw_providers::openai_codex::usage::CodexUsage,
+    json: bool,
+) -> Result<String> {
+    use zeroclaw_runtime::i18n::{
+        get_required_cli_string as get, get_required_cli_string_with_args as geta,
+    };
+    if json {
+        return Ok(serde_json::to_string_pretty(usage)?);
+    }
+    let mut lines = vec![get("cli-auth-usage-heading")];
+    for (label_key, window) in [
+        ("cli-auth-usage-window-five-hour", &usage.five_hour),
+        ("cli-auth-usage-window-weekly", &usage.weekly),
+    ] {
+        let label = get(label_key);
+        let line = match window {
+            None => geta("cli-auth-usage-window-not-reported", &[("window", &label)]),
+            Some(window) => {
+                let used = match window.used_percent {
+                    Some(percent) => geta(
+                        "cli-auth-usage-percent",
+                        &[("percent", &format_usage_percent(percent))],
+                    ),
+                    None => get("cli-auth-usage-unknown"),
+                };
+                let reset = match window.resets_at {
+                    Some(at) => at.format("%Y-%m-%d %H:%M UTC").to_string(),
+                    None => get("cli-auth-usage-unknown"),
+                };
+                geta(
+                    "cli-auth-usage-window",
+                    &[("window", &label), ("used", &used), ("reset", &reset)],
+                )
+            }
+        };
+        lines.push(line);
+    }
+    Ok(lines.join("\n"))
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -15644,6 +16239,23 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
             Ok(())
         }
 
+        AuthCommands::Usage {
+            model_provider,
+            json,
+        } => {
+            let provider = zeroclaw_providers::openai_codex::usage::codex_usage_provider_for_route(
+                config,
+                &model_provider,
+            )
+            .map_err(|err| anyhow::Error::msg(codex_usage_error_text(&err)))?;
+            let usage = provider
+                .fetch_usage()
+                .await
+                .map_err(|err| anyhow::Error::msg(codex_usage_error_text(&err)))?;
+            println!("{}", render_codex_usage(&usage, json)?);
+            Ok(())
+        }
+
         AuthCommands::EmailLogin { channel, profile } => {
             let email_cfg = config.channels.email.get(&channel).ok_or_else(|| {
                 anyhow::Error::msg(format!(
@@ -16004,7 +16616,7 @@ fn reap_orphaned_sop_drivers(
     }))
 }
 
-/// Spawn the periodic SOP maintenance tick (EPIC A1 + SOP cron): on each interval it
+/// Spawn the periodic SOP maintenance tick (plus SOP cron): on each interval it
 /// fires fail-closed approval timeouts, reaps expired concurrency-claim leases,
 /// prunes terminal runs past the retention policy, and dispatches cached cron
 /// SOP triggers. Returns `None` (no task) when the tick is disabled
@@ -16449,9 +17061,9 @@ async fn run_sop_maintenance_tick(
                 zeroclaw_runtime::sop::dispatch::DispatchResult::Skipped { .. }
                 | zeroclaw_runtime::sop::dispatch::DispatchResult::Deferred { .. }
                 | zeroclaw_runtime::sop::dispatch::DispatchResult::Coalesced { .. } => {
-                    // A2: deferred (backpressure) / coalesced triggers did not start a
-                    // run this tick; the cron schedule re-fires them next pass. The
-                    // precise outcome is logged by process_headless_results below.
+                    // Deferred (backpressure) / coalesced triggers did not start a
+                    // run this tick. The precise outcome is logged by
+                    // process_headless_results below.
                     report.cron_skipped += 1;
                 }
                 zeroclaw_runtime::sop::dispatch::DispatchResult::BlockedUnsafe { .. } => {
@@ -16744,6 +17356,183 @@ mod tests {
     use super::*;
     use clap::{CommandFactory, Parser};
     use std::net::TcpListener;
+
+    #[cfg(feature = "schema-export")]
+    mod config_schema_tests {
+        use super::{Config, config_schema::fragment};
+        use serde_json::{Value, json};
+
+        fn full_schema() -> Value {
+            serde_json::to_value(schemars::schema_for!(Config)).expect("serialize config schema")
+        }
+
+        #[test]
+        fn exports_scalar_for_snake_and_kebab_case() {
+            let root = full_schema();
+            for path in [
+                "runtime_profiles.bench.max_actions_per_hour",
+                "runtime_profiles.bench.max-actions-per-hour",
+            ] {
+                let schema = fragment(&root, path).expect("runtime profile field");
+                assert_eq!(schema["type"], "integer");
+                assert!(schema["description"].as_str().is_some_and(|description| {
+                    description.starts_with("Maximum actions allowed per hour.")
+                }));
+                assert_eq!(schema["x-zeroclaw-requested-path"], path);
+                assert!(schema.get("$defs").is_none());
+                assert!(serde_json::to_vec_pretty(&schema).unwrap().len() < 1_024);
+            }
+        }
+
+        #[test]
+        fn exports_section_and_keeps_property_annotations() {
+            let root = full_schema();
+            let schema = fragment(&root, "gateway").expect("gateway section");
+            assert_eq!(schema["type"], "object");
+            assert!(schema["properties"]["port"].is_object());
+            assert_eq!(
+                schema["description"],
+                root["properties"]["gateway"]["description"]
+            );
+            assert_eq!(schema["default"], root["properties"]["gateway"]["default"]);
+            assert_eq!(schema["x-zeroclaw-requested-path"], "gateway");
+            assert!(schema.get("$ref").is_none());
+            assert!(
+                serde_json::to_vec_pretty(&schema).unwrap().len()
+                    < serde_json::to_vec_pretty(&root).unwrap().len() / 10
+            );
+        }
+
+        #[test]
+        fn exports_map_entries_and_descendant_fields() {
+            let root = full_schema();
+            let agent = fragment(&root, "agents.bench").expect("agent map value");
+            assert_eq!(agent["type"], "object");
+            assert_eq!(agent["properties"]["enabled"]["type"], "boolean");
+            assert_eq!(agent["x-zeroclaw-requested-path"], "agents.bench");
+            assert!(agent.get("$ref").is_none());
+            assert!(
+                agent["$defs"].as_object().unwrap().len()
+                    < root["$defs"].as_object().unwrap().len()
+            );
+
+            fn check_refs(root: &Value, schema: &Value) {
+                if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+                    let pointer = reference.strip_prefix('#').expect("local schema reference");
+                    assert!(root.pointer(pointer).is_some(), "missing {reference}");
+                }
+                match schema {
+                    Value::Object(object) => {
+                        object.values().for_each(|child| check_refs(root, child));
+                    }
+                    Value::Array(array) => array.iter().for_each(|child| check_refs(root, child)),
+                    _ => {}
+                }
+            }
+            check_refs(&agent, &agent);
+
+            let tools =
+                fragment(&root, "risk_profiles.bench.allowed_tools").expect("risk profile field");
+            assert_eq!(tools["type"], "array");
+            assert_eq!(tools["items"]["type"], "string");
+            assert!(tools.get("$defs").is_none());
+
+            let provider =
+                fragment(&root, "providers.models.openai.bench").expect("provider map value");
+            assert!(provider["properties"]["model"].is_object());
+        }
+
+        #[test]
+        fn rejects_unknown_and_empty_path_segments() {
+            let root = full_schema();
+            for path in [
+                "nonsense.key",
+                "autonomy",
+                "autonomy.max_actions_per_hour",
+                "autonomy.no_such_field",
+                "autonomy..max_actions_per_hour",
+                "gateway.no_such_field",
+                "agents.bench.no_such_field",
+                "",
+                "  ",
+                ".gateway",
+                "gateway.",
+                "gateway..port",
+                "runtime_profiles. .max_actions_per_hour",
+            ] {
+                let error = fragment(&root, path).expect_err("reject invalid property path");
+                assert_eq!(error.to_string(), format!("Unknown property '{path}'"));
+            }
+
+            let unrestricted =
+                schemars::schema_for!(std::collections::HashMap<String, Value>).to_value();
+            assert_eq!(unrestricted["additionalProperties"], true);
+            assert!(fragment(&unrestricted, "arbitrary").is_err());
+        }
+
+        #[test]
+        fn looks_through_wrappers_and_prefers_named_properties() {
+            let root = json!({
+                "properties": {
+                    "optional": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/Entry"}]},
+                },
+                "$defs": {
+                    "Entry": {"allOf": [{"oneOf": [
+                        {"additionalProperties": {"type": "boolean"}},
+                        {"properties": {"max_count": {"type": "number"}}},
+                        {"properties": {"max-count": {"type": "integer"}}},
+                    ]}]},
+                },
+            });
+            assert_eq!(
+                fragment(&root, "optional.max_count").unwrap()["type"],
+                "number"
+            );
+            assert_eq!(
+                fragment(&root, "optional.max-count").unwrap()["type"],
+                "integer"
+            );
+            assert_eq!(
+                fragment(&root, "optional.alias").unwrap()["type"],
+                "boolean"
+            );
+        }
+
+        #[test]
+        fn includes_only_transitive_definitions_and_handles_recursive_types() {
+            let root = json!({
+                "properties": {
+                    "entry": {"$ref": "#/definitions/Entry"},
+                    "cycle": {"$ref": "#/definitions/Cycle"},
+                },
+                "definitions": {
+                    "Entry": {"properties": {"field": {"$ref": "#/definitions/Outer~1%20~0"}}},
+                    "Outer/ ~": {"items": {"$ref": "#/definitions/Inner"}},
+                    "Inner": {"properties": {"next": {"$ref": "#/definitions/Outer~1%20~0"}}},
+                    "Unused": {"type": "boolean"},
+                    "Cycle": {"$ref": "#/definitions/Cycle"},
+                },
+            });
+            let schema = fragment(&root, "entry").expect("recursive fragment");
+            assert_eq!(
+                schema["definitions"],
+                json!({
+                    "Outer/ ~": root["definitions"]["Outer/ ~"],
+                    "Inner": root["definitions"]["Inner"],
+                })
+            );
+            assert!(
+                fragment(&root, "cycle")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Cyclic JSON Schema reference")
+            );
+            assert_eq!(
+                fragment(&root, "cycle.missing").unwrap_err().to_string(),
+                "Unknown property 'cycle.missing'"
+            );
+        }
+    }
 
     #[cfg(feature = "plugins-wasm")]
     #[test]
@@ -17473,23 +18262,23 @@ mod tests {
         let locales: [(&str, &str); 5] = [
             (
                 "en",
-                include_str!("../crates/zeroclaw-runtime/locales/en/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/en/cli.ftl"),
             ),
             (
                 "es",
-                include_str!("../crates/zeroclaw-runtime/locales/es/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/es/cli.ftl"),
             ),
             (
                 "fr",
-                include_str!("../crates/zeroclaw-runtime/locales/fr/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/fr/cli.ftl"),
             ),
             (
                 "ja",
-                include_str!("../crates/zeroclaw-runtime/locales/ja/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/ja/cli.ftl"),
             ),
             (
                 "zh-CN",
-                include_str!("../crates/zeroclaw-runtime/locales/zh-CN/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/zh-CN/cli.ftl"),
             ),
         ];
 
@@ -17542,23 +18331,23 @@ mod tests {
         let locales: [(&str, &str); 5] = [
             (
                 "en",
-                include_str!("../crates/zeroclaw-runtime/locales/en/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/en/cli.ftl"),
             ),
             (
                 "es",
-                include_str!("../crates/zeroclaw-runtime/locales/es/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/es/cli.ftl"),
             ),
             (
                 "fr",
-                include_str!("../crates/zeroclaw-runtime/locales/fr/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/fr/cli.ftl"),
             ),
             (
                 "ja",
-                include_str!("../crates/zeroclaw-runtime/locales/ja/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/ja/cli.ftl"),
             ),
             (
                 "zh-CN",
-                include_str!("../crates/zeroclaw-runtime/locales/zh-CN/cli.ftl"),
+                include_str!("../crates/zeroclaw-i18n/locales/zh-CN/cli.ftl"),
             ),
         ];
         for key in crate::config::migration::RETIRED_KEYS {
@@ -17596,7 +18385,7 @@ mod tests {
         // 1 and every label fitted to ".". Both must now be rejected before
         // any interaction can start.
         let rows = quickstart_checklist_rows_for_locale(include_str!(
-            "../crates/zeroclaw-runtime/locales/en/cli.ftl"
+            "../crates/zeroclaw-i18n/locales/en/cli.ftl"
         ));
 
         for width in [0usize, 1, 2, 3, 4, 5, 10, 19] {
@@ -18371,6 +19160,90 @@ mod tests {
     }
 
     #[test]
+    fn auth_usage_cli_parses_route_and_json_flag() {
+        let cli = Cli::try_parse_from([
+            "zeroclaw",
+            "auth",
+            "usage",
+            "--model-provider",
+            "openai.codex",
+            "--json",
+        ])
+        .expect("auth usage should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Auth {
+                auth_command: AuthCommands::Usage { model_provider, json: true }
+            } if model_provider == "openai.codex"
+        ));
+        let cli =
+            Cli::try_parse_from(["zeroclaw", "auth", "usage", "--model-provider", "openai.x"])
+                .expect("auth usage without --json should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Auth {
+                auth_command: AuthCommands::Usage { json: false, .. }
+            }
+        ));
+        // The route is mandatory, and there is no endpoint/profile/url override flag.
+        assert!(Cli::try_parse_from(["zeroclaw", "auth", "usage"]).is_err());
+        for flag in ["--url", "--endpoint", "--profile"] {
+            assert!(
+                Cli::try_parse_from([
+                    "zeroclaw",
+                    "auth",
+                    "usage",
+                    "--model-provider",
+                    "openai.x",
+                    flag,
+                    "v",
+                ])
+                .is_err(),
+                "{flag} must not exist"
+            );
+        }
+    }
+
+    #[cfg(feature = "agent-runtime")]
+    #[test]
+    fn codex_usage_renders_plain_and_json_without_inventing_values() {
+        use zeroclaw_providers::openai_codex::usage::{CodexUsage, CodexUsageWindow};
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let usage = CodexUsage {
+            five_hour: Some(CodexUsageWindow {
+                used_percent: Some(0.0),
+                resets_at: Some(at),
+            }),
+            weekly: Some(CodexUsageWindow {
+                used_percent: None,
+                resets_at: None,
+            }),
+        };
+        let text = render_codex_usage(&usage, false).unwrap();
+        assert!(text.contains("UTC"), "{text}");
+        assert!(text.contains("0%"), "real zero is shown as 0%: {text}");
+        assert!(text.contains("2027-01-15 08:00 UTC"), "{text}");
+        assert!(text.to_lowercase().contains("unknown"), "{text}");
+
+        let json: serde_json::Value =
+            serde_json::from_str(&render_codex_usage(&usage, true).unwrap()).unwrap();
+        assert_eq!(json["five_hour"]["used_percent"], 0.0);
+        assert_eq!(json["weekly"]["used_percent"], serde_json::Value::Null);
+        assert_eq!(json["weekly"]["resets_at"], serde_json::Value::Null);
+        assert_eq!(json.as_object().unwrap().len(), 2);
+
+        let weekly_only = CodexUsage {
+            five_hour: None,
+            weekly: usage.weekly.clone(),
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&render_codex_usage(&weekly_only, true).unwrap()).unwrap();
+        assert_eq!(json["five_hour"], serde_json::Value::Null);
+        assert_eq!(format_usage_percent(12.0), "12");
+        assert_eq!(format_usage_percent(12.34), "12.3");
+    }
+
+    #[test]
     fn sop_logs_cli_parses_run_limit_and_json_output() {
         let cli = Cli::try_parse_from([
             "zeroclaw",
@@ -18805,6 +19678,22 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "agent-runtime", not(feature = "gateway")))]
+    #[test]
+    fn cli_only_health_requires_the_daemon_component_to_report_ok() {
+        for state in ["starting", "error", "unknown"] {
+            assert!(!daemon_reports_healthy(&serde_json::json!({
+                "components": { "daemon": { "status": state } }
+            })));
+        }
+        assert!(!daemon_reports_healthy(&serde_json::json!({
+            "components": { "channel:example": { "status": "ok" } }
+        })));
+        assert!(daemon_reports_healthy(&serde_json::json!({
+            "components": { "daemon": { "status": "ok" }, "channel:example": { "status": "error" } }
+        })));
+    }
+
     #[test]
     #[cfg(feature = "agent-runtime")]
     fn gateway_admin_url_uses_unprefixed_admin_path_by_default() {
@@ -19201,7 +20090,7 @@ mod tests {
 
     /// Operator revocation through the `revoke-client-cert` handler writes the
     /// fingerprint into `<data_dir>/tls/revoked` - the exact file the WSS
-    /// verifier reads - so a revoked cert is refused at the next handshake (A5).
+    /// verifier reads - so a revoked cert is refused at the next handshake.
     /// Guards the production trigger for revocation (the path the ledger revoke
     /// API exposes but nothing operator-facing reached before this command).
     #[test]
@@ -22182,42 +23071,60 @@ mod tests {
                 .to_path_buf()
         }
 
+        fn build_wasm(target_name: &str, extra_args: &[&str]) -> PathBuf {
+            let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("crates/zeroclaw-plugins/tests/fixtures/tool-fixture");
+            // Its own target directory, so the nested Cargo invocation
+            // cannot contend with this test process's build lock.
+            let target_dir = cargo_target_dir().join(format!("tmp/{target_name}"));
+            let mut command = Command::new(env!("CARGO"));
+            command
+                .current_dir(&fixture_dir)
+                .args([
+                    "build",
+                    "--locked",
+                    "--quiet",
+                    "--package",
+                    "zeroclaw-tool-plugin-fixture",
+                    "--target",
+                    "wasm32-wasip2",
+                    "--target-dir",
+                ])
+                .arg(&target_dir)
+                .args(extra_args);
+            let status = command
+                .status()
+                .expect("run Cargo for the tool component fixture");
+            assert!(
+                status.success(),
+                "tool fixture must build; install the wasm32-wasip2 target"
+            );
+
+            let wasm = target_dir.join("wasm32-wasip2/debug/zeroclaw_tool_plugin_fixture.wasm");
+            assert!(wasm.is_file(), "tool fixture WASM was not produced");
+            wasm
+        }
+
         /// The component, built once per test process. There is no skip path:
         /// a fixture that cannot be built is a test failure, not a silently
         /// green run.
         pub(crate) fn wasm() -> PathBuf {
             static FIXTURE: OnceLock<PathBuf> = OnceLock::new();
             FIXTURE
-                .get_or_init(|| {
-                    let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("crates/zeroclaw-plugins/tests/fixtures/tool-fixture");
-                    // Its own target directory, so the nested Cargo invocation
-                    // cannot contend with this test process's build lock.
-                    let target_dir = cargo_target_dir().join("tmp/plugin-load-check-fixture");
-                    let status = Command::new(env!("CARGO"))
-                        .current_dir(&fixture_dir)
-                        .args([
-                            "build",
-                            "--locked",
-                            "--quiet",
-                            "--package",
-                            "zeroclaw-tool-plugin-fixture",
-                            "--target",
-                            "wasm32-wasip2",
-                            "--target-dir",
-                        ])
-                        .arg(&target_dir)
-                        .status()
-                        .expect("run Cargo for the tool component fixture");
-                    assert!(
-                        status.success(),
-                        "tool fixture must build; install the wasm32-wasip2 target"
-                    );
+                .get_or_init(|| build_wasm("plugin-load-check-fixture", &[]))
+                .clone()
+        }
 
-                    let wasm =
-                        target_dir.join("wasm32-wasip2/debug/zeroclaw_tool_plugin_fixture.wasm");
-                    assert!(wasm.is_file(), "tool fixture WASM was not produced");
-                    wasm
+        /// The same component with its guest-declared tool name set to the
+        /// reserved built-in `weather`.
+        pub(crate) fn weather_named_wasm() -> PathBuf {
+            static FIXTURE: OnceLock<PathBuf> = OnceLock::new();
+            FIXTURE
+                .get_or_init(|| {
+                    build_wasm(
+                        "plugin-load-check-fixture-weather",
+                        &["--features", "namespace-weather"],
+                    )
                 })
                 .clone()
         }
@@ -22288,6 +23195,34 @@ type = "string"
             host
         }
 
+        /// Install the fixture under a caller-chosen package and component,
+        /// bypassing the CLI install gate the way a pre-existing installation
+        /// or one made with `--no-verify` can.
+        fn install_fixture_as(workspace: &Path, package: &str, wasm: PathBuf) -> PluginHost {
+            let source = workspace.join(format!("source/{package}"));
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::copy(wasm, source.join("tool-fixture.wasm")).unwrap();
+            std::fs::write(
+                source.join("manifest.toml"),
+                FIXTURE_MANIFEST
+                    .replace("name = \"tool-fixture\"", &format!("name = \"{package}\"")),
+            )
+            .unwrap();
+
+            let mut host = PluginHost::new(workspace).expect("throwaway plugin host");
+            let installed = host
+                .install(source.to_str().expect("utf-8 temp path"))
+                .expect("install the in-tree tool fixture");
+            assert_eq!(installed, package);
+            host
+        }
+
+        fn minimal_tools_config() -> crate::config::schema::Config {
+            let mut config = crate::config::schema::Config::default();
+            config.tools.optional.clear();
+            config
+        }
+
         #[tokio::test]
         async fn plugin_info_reports_that_the_installed_fixture_loads() {
             let workspace = tempfile::tempdir().unwrap();
@@ -22338,6 +23273,115 @@ type = "string"
                 lines.last(),
                 other.last(),
                 "the last line must be the verdict: {lines:#?}"
+            );
+        }
+
+        #[cfg(feature = "tools-external")]
+        #[tokio::test]
+        async fn package_named_for_a_reserved_builtin_reports_that_it_will_not_register() {
+            let workspace = tempfile::tempdir().unwrap();
+            let host = install_fixture_as(
+                workspace.path(),
+                "weather",
+                super::tool_component_fixture::wasm(),
+            );
+            let info = host.get_plugin("weather").unwrap();
+            let config = minimal_tools_config();
+
+            let status = installed_plugin_load_status(&host, &info, verifier_limits(), &config)
+                .await
+                .unwrap();
+            let PluginLoadStatus::NameRefused {
+                kind: PluginNameRefusalKind::Package,
+                name,
+            } = &status
+            else {
+                panic!("a package named `weather` must not report as loading: {status:?}");
+            };
+            assert_eq!(name, "weather");
+            assert!(status.is_load_failure(), "plugin info exits non-zero");
+
+            let rows = installed_instance_rows(&config, &host, &info.name).unwrap();
+            let info_lines = plugin_info_lines(&info, &rows, &[], &[], &status);
+            let verdict = info_lines.last().unwrap();
+            assert!(
+                verdict.contains("refuses registration") && verdict.contains("weather"),
+                "plugin info must say why the plugin never registers: {info_lines:#?}"
+            );
+            let listed = plugin_list_lines(&[(info.clone(), Some(status))]);
+            assert!(
+                listed[1].contains("will not register") && listed[1].contains("weather"),
+                "list --verify must say why the plugin never registers: {listed:#?}"
+            );
+        }
+
+        #[cfg(feature = "tools-external")]
+        #[tokio::test]
+        async fn guest_tool_named_for_a_reserved_builtin_reports_that_it_will_not_register() {
+            let workspace = tempfile::tempdir().unwrap();
+            let host = install_fixture_as(
+                workspace.path(),
+                "weather-plugin",
+                super::tool_component_fixture::weather_named_wasm(),
+            );
+            let info = host.get_plugin("weather-plugin").unwrap();
+            let config = minimal_tools_config();
+
+            let status = installed_plugin_load_status(&host, &info, verifier_limits(), &config)
+                .await
+                .unwrap();
+            let PluginLoadStatus::NameRefused {
+                kind: PluginNameRefusalKind::Tool,
+                name,
+            } = &status
+            else {
+                panic!("a guest tool named `weather` must not report as loading: {status:?}");
+            };
+            assert_eq!(name, "weather");
+        }
+
+        #[cfg(feature = "tools-external")]
+        #[tokio::test]
+        async fn install_refuses_a_package_named_for_a_reserved_builtin() {
+            let workspace = tempfile::tempdir().unwrap();
+            let mut config = super::config_in_dir(workspace.path());
+            config.tools.optional.clear();
+            let source = workspace.path().join("source/weather");
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::copy(
+                super::tool_component_fixture::wasm(),
+                source.join("tool-fixture.wasm"),
+            )
+            .unwrap();
+            std::fs::write(
+                source.join("manifest.toml"),
+                FIXTURE_MANIFEST.replace("name = \"tool-fixture\"", "name = \"weather\""),
+            )
+            .unwrap();
+            let mut host = PluginHost::new(workspace.path()).expect("throwaway plugin host");
+            let admitted = host
+                .admit_source(source.to_str().expect("utf-8 temp path"))
+                .expect("admit the fixture");
+
+            let error = Box::pin(install_admitted_source(
+                &mut host,
+                &mut config,
+                admitted,
+                None,
+                verifier_limits(),
+                false,
+                |_| {},
+            ))
+            .await
+            .expect_err("the reserved package name must refuse the install");
+            assert!(
+                error.to_string().contains("will not register")
+                    && error.to_string().contains("weather"),
+                "{error:#}"
+            );
+            assert!(
+                host.get_plugin("weather").is_none(),
+                "a refused install must not publish the package"
             );
         }
 
@@ -23391,6 +24435,7 @@ type = "string"
             egress_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -23510,6 +24555,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
 
         let lines = egress_grant_gap_lines(&config, &manifest).expect("gap lines must build");
@@ -23906,6 +24952,7 @@ type = "string"
             egress_hosts: vec![" api.example.com ".to_string(), String::new()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         assert!(
             !runtime_accepts_row(&config, &instance_key),
@@ -23965,6 +25012,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string(), "10.0.0.5".to_string()],
             egress_allow_private: vec!["10.0.0.5".to_string()],
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
 
         let install = existing_egress_grant_lines(&config, "weather-tool", &instance_key, &[]);
@@ -24022,6 +25070,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         config.security.nat64_prefixes = vec!["2001:db8::/97".to_string()];
         assert!(
@@ -24091,6 +25140,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: vec!["other.example.com".to_string()],
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         assert!(
             !runtime_accepts_row(&config, &instance_key),
@@ -24145,6 +25195,7 @@ type = "string"
             egress_hosts: vec!["*.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         assert!(
             !runtime_accepts_row(&config, &instance_key),
@@ -24441,6 +25492,7 @@ type = "string"
             P::MemoryWrite,
             P::StateRead,
             P::StateWrite,
+            P::AgentDispatch,
         ] {
             let uses_declaration = match permission {
                 P::HttpClient | P::WebSocketClient | P::SocketClient => true,
@@ -24450,7 +25502,8 @@ type = "string"
                 | P::MemoryRead
                 | P::MemoryWrite
                 | P::StateRead
-                | P::StateWrite => false,
+                | P::StateWrite
+                | P::AgentDispatch => false,
             };
             let name = serde_json::to_value(permission).expect("a permission serializes");
             let (manifest, rows) = rows_for(&[name.as_str().expect("a permission is a string")]);
@@ -24796,6 +25849,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         };
         // The tool row and the `operations` row keep a grant; `support` has no
         // row at all.
@@ -25375,6 +26429,7 @@ hosts = ["irc.example.net"]
                     client_certificate_secret: None,
                     client_private_key_secret: None,
                 }],
+                ..Default::default()
             });
         config.mark_dirty(&format!("plugins.entries.{operations_key}"));
         // `support`: a binding with no row.
@@ -25470,6 +26525,7 @@ hosts = ["irc.example.net"]
                 egress_hosts: Vec::new(),
                 egress_allow_private: Vec::new(),
                 tls_profiles: Vec::new(),
+                ..Default::default()
             });
         config.mark_dirty(&format!("plugins.entries.{key}"));
         Box::pin(config.save_dirty())
@@ -25725,6 +26781,7 @@ hosts = ["irc.example.net"]
             egress_hosts: hosts.iter().map(|host| (*host).to_string()).collect(),
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         };
         config.plugins.entries = vec![
             row(&tool_key, &["tool.example.net"]),
@@ -27309,6 +28366,7 @@ hosts = ["api.example.com", "api2.example.com"]
             egress_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         };
 
         let dir_a = tempfile::tempdir().expect("profile a");
@@ -27813,11 +28871,11 @@ hosts = ["api.example.com", "api2.example.com"]
     #[cfg(feature = "plugins-wasm")]
     async fn update_refuses_added_authority_before_the_load_check_and_changes_nothing() {
         let plugins = tempfile::tempdir().expect("plugins dir");
-        let mut host = host_with_installed_tool(plugins.path(), "weather");
+        let mut host = host_with_installed_tool(plugins.path(), "weather-update-fixture");
         let source = tempfile::tempdir().expect("source dir");
         write_tool_update_source(
             source.path(),
-            "weather",
+            "weather-update-fixture",
             "2.0.0",
             "permissions = [\"http_client\"]\n[egress]\nhosts = [\"api.example.com\"]\n",
         );
@@ -27828,7 +28886,7 @@ hosts = ["api.example.com", "api2.example.com"]
         let outcome = Box::pin(update_one_plugin(
             &mut host,
             &mut config,
-            "weather",
+            "weather-update-fixture",
             None,
             &policy,
         ))
@@ -27853,7 +28911,9 @@ hosts = ["api.example.com", "api2.example.com"]
             assert!(command.contains(part), "{part:?} missing from {command}");
         }
         assert_eq!(
-            host.get_plugin("weather").expect("installed").version,
+            host.get_plugin("weather-update-fixture")
+                .expect("installed")
+                .version,
             "1.0.0"
         );
         assert!(
@@ -27869,11 +28929,11 @@ hosts = ["api.example.com", "api2.example.com"]
     #[cfg(feature = "plugins-wasm")]
     async fn update_with_the_authority_accepted_still_refuses_a_component_that_does_not_load() {
         let plugins = tempfile::tempdir().expect("plugins dir");
-        let mut host = host_with_installed_tool(plugins.path(), "weather");
+        let mut host = host_with_installed_tool(plugins.path(), "weather-update-fixture");
         let source = tempfile::tempdir().expect("source dir");
         write_tool_update_source(
             source.path(),
-            "weather",
+            "weather-update-fixture",
             "2.0.0",
             "permissions = [\"http_client\"]\n",
         );
@@ -27882,6 +28942,51 @@ hosts = ["api.example.com", "api2.example.com"]
 
         let allow = ["permission:http_client".to_string()];
         let policy = update_policy(UpdateFrom::Local(source.path()), &allow, false);
+        let outcome = Box::pin(update_one_plugin(
+            &mut host,
+            &mut config,
+            "weather-update-fixture",
+            None,
+            &policy,
+        ))
+        .await;
+
+        let PluginUpdateOutcome::Failed { error, kept } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert_eq!(kept.as_deref(), Some("1.0.0"));
+        assert!(error.contains("failed to load WASM component"), "{error}");
+        assert_eq!(
+            host.get_plugin("weather-update-fixture")
+                .expect("installed")
+                .version,
+            "1.0.0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(plugins.path().join("weather-update-fixture/manifest.toml"))
+                .expect("installed manifest")
+                .lines()
+                .nth(1),
+            Some("version = \"1.0.0\"")
+        );
+        assert!(config.plugins.entries.is_empty());
+    }
+
+    /// REGRESSION (reserved plugin names): a replacement whose package name is
+    /// already reserved by a built-in is refused before its component is
+    /// compiled, and the installed version stays in place.
+    #[tokio::test]
+    #[cfg(all(feature = "plugins-wasm", feature = "tools-external"))]
+    async fn update_refuses_a_package_named_for_a_reserved_builtin() {
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        let mut host = host_with_installed_tool(plugins.path(), "weather");
+        let source = tempfile::tempdir().expect("source dir");
+        write_tool_update_source(source.path(), "weather", "2.0.0", "");
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(config_dir.path());
+        config.tools.optional.clear();
+
+        let policy = update_policy(UpdateFrom::Local(source.path()), &[], false);
         let outcome = Box::pin(update_one_plugin(
             &mut host,
             &mut config,
@@ -27895,19 +29000,68 @@ hosts = ["api.example.com", "api2.example.com"]
             panic!("expected Failed, got {outcome:?}");
         };
         assert_eq!(kept.as_deref(), Some("1.0.0"));
-        assert!(error.contains("failed to load WASM component"), "{error}");
+        assert!(
+            error.contains("will not register") && error.contains("package name 'weather'"),
+            "{error}"
+        );
         assert_eq!(
             host.get_plugin("weather").expect("installed").version,
             "1.0.0"
         );
-        assert_eq!(
-            std::fs::read_to_string(plugins.path().join("weather/manifest.toml"))
-                .expect("installed manifest")
-                .lines()
-                .nth(1),
-            Some("version = \"1.0.0\"")
+    }
+
+    /// REGRESSION (reserved plugin names): a replacement may use a free
+    /// package name and still declare the reserved built-in as its guest tool
+    /// name. The update probes that metadata after the ABI check and keeps the
+    /// installed version.
+    #[tokio::test]
+    #[cfg(all(feature = "plugins-wasm-cranelift", feature = "tools-external"))]
+    async fn update_refuses_a_guest_tool_named_for_a_reserved_builtin() {
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        let mut host = host_with_installed_tool(plugins.path(), "weather-plugin");
+        let source = tempfile::tempdir().expect("source dir");
+        std::fs::write(
+            source.path().join("manifest.toml"),
+            r#"name = "weather-plugin"
+version = "2.0.0"
+wasm_path = "plugin.wasm"
+capabilities = ["tool"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::copy(
+            crate::tests::tool_component_fixture::weather_named_wasm(),
+            source.path().join("plugin.wasm"),
+        )
+        .expect("copy weather-named fixture");
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(config_dir.path());
+        config.tools.optional.clear();
+
+        let policy = update_policy(UpdateFrom::Local(source.path()), &[], false);
+        let outcome = Box::pin(update_one_plugin(
+            &mut host,
+            &mut config,
+            "weather-plugin",
+            None,
+            &policy,
+        ))
+        .await;
+
+        let PluginUpdateOutcome::Failed { error, kept } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert_eq!(kept.as_deref(), Some("1.0.0"));
+        assert!(
+            error.contains("will not register") && error.contains("tool name 'weather'"),
+            "{error}"
         );
-        assert!(config.plugins.entries.is_empty());
+        assert_eq!(
+            host.get_plugin("weather-plugin")
+                .expect("installed")
+                .version,
+            "1.0.0"
+        );
     }
 
     /// The version the registry selects being the installed one is up to date,
@@ -28115,6 +29269,7 @@ hosts = ["api.example.com", "api2.example.com"]
             egress_hosts: Vec::new(),
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
 
         let channel_rows = updated_channel_rows(&config, "chat-bridge", &manifest);
@@ -29462,6 +30617,7 @@ type = "integer"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
 
         let rows = instance_rows(&config, manifest).expect("the package's rows still derive");

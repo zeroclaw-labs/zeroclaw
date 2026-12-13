@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 root = Path(sys.argv[2])
-names = ["zeroclaw", "zeroclaw-channels", "zeroclaw-runtime", "zeroclaw-config", "zeroclaw-spawn"]
+names = ["zeroclaw", "zeroclaw-channels", "zeroclaw-runtime", "zeroclaw-service", "zeroclaw-config", "zeroclaw-spawn"]
 packages = [{"id": name, "name": name, "manifest_path": str(root / ("Cargo.toml" if name == "zeroclaw" else f"crates/{name}/Cargo.toml")), "dependencies": []} for name in names]
 Path(sys.argv[1]).write_text(json.dumps({"packages": packages, "workspace_members": names, "resolve": None}))
 PY

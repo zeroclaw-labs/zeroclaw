@@ -1105,7 +1105,9 @@ impl ScopedToolRegistry {
                 let mcp_policy = mcp_tool_access_policy(security.as_ref(), caller_allowed);
                 // Generic MCP resource/prompt capability tools (policy-gated in
                 // deferred-loading and eager modes) - parity with run/process_message.
-                for tool in tools::build_mcp_capability_tools(&registry, mcp_policy.as_ref()) {
+                for tool in
+                    tools::build_mcp_capability_tools(&registry, mcp_policy.as_ref(), security)
+                {
                     let capability_name = tool.name().to_string();
                     if tools_registry.register_mcp(
                         tool,

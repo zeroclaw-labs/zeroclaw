@@ -838,12 +838,24 @@ async fn execute_job_now_with_runtime(
 
 fn cron_agent_run_policy(base: &SecurityPolicy, job: &CronJob) -> SecurityPolicy {
     let mut policy = base.clone();
-    if !matches!(job.job_type, JobType::Agent) || job.allowed_tools.is_some() {
+    if !matches!(job.job_type, JobType::Agent) {
         return policy;
     }
 
+    // By default, exclude scheduler mutation tools so unattended cron runs
+    // cannot recursively schedule/modify/trigger jobs. When a job supplies an
+    // explicit `allowed_tools` allowlist, only scheduler mutation tools that
+    // are explicitly requested AND permitted by the owning agent's base policy
+    // are opted back in; any unrequested scheduler mutation tools remain
+    // excluded, and base-policy exclusions are never weakened.
+    let explicit_allowed = job.allowed_tools.as_deref();
     let excluded = policy.excluded_tools.get_or_insert_with(Vec::new);
     for tool in CRON_AGENT_DEFAULT_EXCLUDED_TOOLS {
+        let explicitly_requested =
+            explicit_allowed.is_some_and(|list| list.iter().any(|name| name == tool));
+        if explicitly_requested && base.is_tool_allowed(tool) {
+            continue;
+        }
         if !excluded.iter().any(|existing| existing == tool) {
             excluded.push((*tool).to_string());
         }
@@ -2228,6 +2240,32 @@ mod tests {
             policy.is_tool_allowed("cron_add"),
             "explicit cron job allowed_tools should remain the override for intentional scheduler automation"
         );
+        assert!(
+            !policy.is_tool_allowed("schedule"),
+            "unrequested scheduler mutation tools must stay excluded even when allowed_tools is set"
+        );
+    }
+
+    #[test]
+    fn cron_agent_run_policy_keeps_scheduler_tools_excluded_when_unrequested_or_base_denied() {
+        let security = SecurityPolicy {
+            excluded_tools: Some(vec!["cron_add".into()]),
+            ..SecurityPolicy::default()
+        };
+        let mut job = test_job("");
+        job.job_type = JobType::Agent;
+        job.allowed_tools = Some(vec!["file_read".into(), "cron_add".into()]);
+
+        let policy = cron_agent_run_policy(&security, &job);
+        assert!(
+            !policy.is_tool_allowed("cron_add"),
+            "base-policy excluded scheduler tool must not be re-enabled by job allowed_tools"
+        );
+        assert!(
+            !policy.is_tool_allowed("cron_run"),
+            "unrequested scheduler mutation tool must remain excluded"
+        );
+        assert!(policy.is_tool_allowed("file_read"));
     }
 
     #[test]
@@ -3155,6 +3193,63 @@ mod tests {
         assert!(
             !agents.is_empty() && agents.iter().all(|alias| alias == TEST_AGENT),
             "the job's memory comes from the memory source: {agents:?}"
+        );
+    }
+
+    /// Pins current behaviour for the turn-path convergence, which will
+    /// change it deliberately: a cron agent job enters the turn
+    /// loop stamped `TurnOrigin::Cron` with its job as the internal principal.
+    /// The other entry points' stamps are pinned in
+    /// `agent::turn_characterization`.
+    #[tokio::test]
+    async fn characterize_cron_agent_job_turn_origin() {
+        use crate::composition::test_support::{
+            NoTools, RecordingMemory, RecordingProviders, recording_capabilities,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        if let Some(entry) = config.providers.models.openrouter.get_mut(TEST_AGENT) {
+            entry.base.model = Some("test-model".into());
+        }
+        let mut job = test_job("");
+        job.job_type = JobType::Agent;
+        job.prompt = Some("Say hello".into());
+        job.name = Some("char-job".into());
+        let security = test_security(&config);
+        let capabilities = recording_capabilities(
+            Arc::new(RecordingProviders::default()),
+            Arc::new(RecordingMemory::default()),
+            Arc::new(NoTools),
+        );
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+        let (success, output) = crate::security::ingress::with_test_policy_probe(
+            Arc::clone(&seen),
+            None,
+            Box::pin(run_agent_job_with_capabilities(
+                &config,
+                &capabilities,
+                &security,
+                TEST_AGENT,
+                &job,
+            )),
+        )
+        .await;
+
+        assert!(success, "job failed: {output}");
+        let ingress: Vec<_> = seen
+            .lock()
+            .iter()
+            .map(|observation| observation.ingress.clone())
+            .collect();
+        assert_eq!(
+            ingress,
+            [Some(zeroclaw_api::ingress::IngressContext::cron_job(
+                "test-job",
+                Some("char-job".into()),
+            ))],
+            "ingress seen by the loop for a cron agent job"
         );
     }
 

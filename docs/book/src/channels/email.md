@@ -105,8 +105,13 @@ Real-time delivery via Google Cloud Pub/Sub, no polling.
 
 1. Create a Google Cloud project, enable Gmail API and Pub/Sub API
 2. Create a Pub/Sub topic the Gmail service can publish to, set it as `topic`
-3. Authorize the agent's Gmail access and store the resulting token via the secret path above
-4. The agent watches for new-mail notifications and routes them to the bound agent
+3. Configure a non-empty `webhook_secret` and point your Pub/Sub push subscription
+   endpoint at `https://<your-gateway-host>/webhook/gmail?token=<webhook_secret>`
+   (or send `Authorization: Bearer <webhook_secret>` from an authenticating proxy).
+   Requests to `/webhook/gmail` fail closed with HTTP `401` when `webhook_secret`
+   is empty.
+4. Authorize the agent's Gmail access and store the resulting token via the secret path above
+5. The agent watches for new-mail notifications and routes them to the bound agent
 
 Gmail Push sends through the Gmail API using its own `oauth_token`, independently
 of SMTP. Omitting `smtp_host` and `from_address` disables sending only for an
@@ -117,6 +122,10 @@ IMAP+SMTP `[channels.email.<alias>]` block, not for Gmail Push.
 ## Reply threading
 
 Both email channels thread replies using `In-Reply-To` and `References` headers so conversations stay grouped in whatever client the sender uses.
+
+### Quoting the original
+
+Set `quote_original = true` on an IMAP+SMTP channel to have each reply quote the message it answers below the agent's text, the way mail clients do: an "On <date>, <sender> wrote:" line, then the original as `>` lines in the plain-text part and a blockquote in the HTML part. The channel remembers the last 256 messages it received since it started (each quoted up to 20,000 characters), so a reply to a message from before a restart, or to one it never received, goes out without a quote. Off by default.
 
 ## Outbound body format
 
