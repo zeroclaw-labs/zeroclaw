@@ -618,13 +618,14 @@ pub async fn open_required_service_memory(
         mem.open()
             .await
             .context("opening the configured Turso memory store")?;
-        wrap_scanned_and_audit(
+        let memory = wrap_scanned_and_audit(
             mem,
             &config.memory.policy,
             &config.data_dir,
             config.memory.audit_enabled,
-        )
-        .map(Some)
+        )?;
+        run_memory_hygiene(&config.memory, &config.data_dir);
+        Ok(Some(memory))
     }
     // checked_memory_backend above rejects Turso in a feature-off build.
     #[cfg(not(feature = "memory-turso"))]
@@ -642,7 +643,8 @@ fn configured_turso_memory(
     let resolved = resolve_embedding_config(config, embedding_routes, api_key, providers);
     let mut mem = turso::TursoMemory::new(workspace_dir, config.turso_journal_mode);
     mem.search = turso::semantic::Search::from_config(config, &resolved)?;
-    run_memory_hygiene(config, workspace_dir);
+    // Construction is lazy. Only the service and named-agent paths can run
+    // maintenance after the selected store has actually opened.
     Ok(mem)
 }
 
@@ -1277,6 +1279,10 @@ pub async fn create_memory_for_agent(
         });
     }
 
+    if backend_kind == ConfigBackend::Turso {
+        // Resolving the agent identities above opened and validated the store.
+        run_memory_hygiene(&config.memory, &config.data_dir);
+    }
     let scoped = AgentScopedMemory::new_with_grants(inner_arc, bound_id, grants);
     Ok(wrap_in_retrieval_pipeline(Arc::new(scoped), &config.memory))
 }

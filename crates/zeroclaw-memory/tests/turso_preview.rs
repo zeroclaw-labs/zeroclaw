@@ -414,6 +414,9 @@ async fn turso_housekeeping_prunes_audit_but_never_the_sqlite_memory_store() -> 
     let dir = tempdir()?;
     let mut cfg = fixture(&dir);
     cfg.memory.audit_enabled = true;
+    cfg.memory.hygiene_enabled = true;
+    cfg.memory.archive_after_days = 1;
+    cfg.memory.purge_after_days = 0;
     let local = cfg.data_dir.join("memory");
     std::fs::create_dir_all(&local)?;
     // A separate SQLite installation's would-be-expired note.
@@ -427,6 +430,7 @@ async fn turso_housekeeping_prunes_audit_but_never_the_sqlite_memory_store() -> 
         None,
     )
     .await?;
+    drop(a);
     let audit = rusqlite::Connection::open(local.join("audit.db"))?;
     assert!(
         audit.execute(
@@ -435,16 +439,39 @@ async fn turso_housekeeping_prunes_audit_but_never_the_sqlite_memory_store() -> 
         )? > 0
     );
     std::fs::write(cfg.data_dir.join("state/memory_hygiene_state.json"), "{}")?;
-    zeroclaw_memory::hygiene::run_if_due(&cfg.memory, &cfg.data_dir)?;
+    let daily = local.join("2000-01-01.md");
+    std::fs::write(&daily, "daily note")?;
+    let mut invalid = cfg.clone();
+    invalid.memory.turso_journal_mode = zeroclaw_config::schema::TursoJournalMode::Wal;
+    let err = zeroclaw_memory::open_required_service_memory(&invalid)
+        .await
+        .err()
+        .expect("incompatible journal");
+    assert!(format!("{err:#}").contains("journal_mode"));
+    assert!(daily.is_file(), "failed startup archived a file");
+    let audit_count = || {
+        audit.query_row("SELECT count(*) FROM memory_audit", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    assert!(audit_count()? > 0, "failed startup pruned audit entries");
+    assert!(
+        create_memory_for_agent(&invalid, "alpha", None)
+            .await
+            .is_err()
+    );
+    assert!(daily.is_file());
+    assert!(audit_count()? > 0);
+
+    zeroclaw_memory::open_required_service_memory(&cfg)
+        .await?
+        .expect("valid Turso store");
+    assert!(local.join("archive/2000-01-01.md").is_file());
     assert_eq!(
         control.query_row("SELECT count(*) FROM memories", [], |r| r.get::<_, i64>(0))?,
         1
     );
-    assert_eq!(
-        audit.query_row("SELECT count(*) FROM memory_audit", [], |r| r
-            .get::<_, i64>(0))?,
-        0
-    );
+    assert_eq!(audit_count()?, 0);
     Ok(())
 }
 
