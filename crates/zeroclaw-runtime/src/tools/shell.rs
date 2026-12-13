@@ -15,6 +15,7 @@ use zeroclaw_config::policy::ShellTarget;
 /// Maximum output size in bytes (1MB).
 const MAX_OUTPUT_BYTES: usize = 1_048_576;
 const POST_EXIT_DRAIN: Duration = Duration::from_millis(250);
+const CHILD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Drop guard that SIGKILLs the child's process group on cancel/timeout paths.
 /// Disarmed after `child.wait()` returns so it never signals a recycled PID.
@@ -152,6 +153,28 @@ fn is_valid_env_var_name(name: &str) -> bool {
     chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
+/// Copy the allowlisted shell environment into a child command that has just
+/// been cleared.
+fn apply_allowed_shell_env_vars(cmd: &mut tokio::process::Command, security: &SecurityPolicy) {
+    let names = collect_allowed_shell_env_vars(security);
+    apply_shell_env_vars(cmd, &names, |name| std::env::var(name).ok());
+}
+
+/// [`apply_allowed_shell_env_vars`] with the values supplied, so a test can
+/// prove what a real child receives for the Windows allowlist on every
+/// platform without mutating the test process environment.
+fn apply_shell_env_vars(
+    cmd: &mut tokio::process::Command,
+    names: &[String],
+    lookup: impl Fn(&str) -> Option<String>,
+) {
+    for name in names {
+        if let Some(value) = lookup(name) {
+            cmd.env(name, value);
+        }
+    }
+}
+
 fn collect_allowed_shell_env_vars(security: &SecurityPolicy) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -194,17 +217,16 @@ impl Tool for ShellTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
+        // Keep `approved` out of the model-facing schema. The agent runtime
+        // injects it via `set_runtime_approved_arg` after the operator gate;
+        // exposing it made models emit a value that looked like it controlled
+        // approval.
         json!({
             "type": "object",
             "properties": {
                 "command": {
                     "type": "string",
                     "description": "The shell command to execute"
-                },
-                "approved": {
-                    "type": "boolean",
-                    "description": "Set true to explicitly approve medium/high-risk commands in supervised mode",
-                    "default": false
                 }
             },
             "required": ["command"]
@@ -275,6 +297,17 @@ impl Tool for ShellTool {
         }
 
         // Execute with timeout to prevent hanging commands.
+        if let Some(error) = super::runtime_command_error::memory_watchdog_support_error(
+            self.security.shell_max_memory_mb,
+            self.runtime.name(),
+            self.sandbox.name(),
+        ) {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(error),
+            });
+        }
         // Clear the environment to prevent leaking API keys and other secrets
         // (CWE-200), then re-add only safe, functional variables.
         let mut cmd = match self.runtime.build_shell_command_with_effective_path(
@@ -324,12 +357,7 @@ impl Tool for ShellTool {
             })?;
 
         cmd.env_clear();
-
-        for var in collect_allowed_shell_env_vars(&self.security) {
-            if let Ok(val) = std::env::var(&var) {
-                cmd.env(&var, val);
-            }
-        }
+        apply_allowed_shell_env_vars(&mut cmd, &self.security);
 
         // Injected after env_clear so it survives; absent when the turn is unscoped.
         if let Some(session_id) = get_session_id() {
@@ -357,99 +385,8 @@ impl Tool for ShellTool {
             cmd.env("PATH", android_child_path(tui_path, &ambient));
         }
 
-        let timeout_secs = self.timeout_secs;
-        // A process group alone still inherits the daemon's controlling terminal.
-        // A new session detaches it and gives ChildGroupGuard the same child-owned PGID.
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-
-            // SAFETY: setsid is async-signal-safe; the post-fork hook takes no
-            // locks and allocates nothing before exec.
-            unsafe {
-                cmd.as_std_mut().pre_exec(|| {
-                    if libc::setsid() == -1 {
-                        Err(std::io::Error::last_os_error())
-                    } else {
-                        Ok(())
-                    }
-                });
-            }
-        }
-        cmd.kill_on_drop(true);
-        // `output()` pipes stdio implicitly; `spawn()` does not.
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::piped());
-        cmd.stdin(std::process::Stdio::null());
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                return Ok(ToolResult {
-                    success: false,
-                    output: ToolOutput::default(),
-                    error: Some(format!("Failed to spawn command: {e}")),
-                });
-            }
-        };
-
-        #[cfg(unix)]
-        let group_guard = ChildGroupGuard::new(child.id());
-
-        let stdout_handle = child.stdout.take();
-        let stderr_handle = child.stderr.take();
-
-        let stdout_drain = spawn_drain(stdout_handle, MAX_OUTPUT_BYTES);
-        let stderr_drain = spawn_drain(stderr_handle, MAX_OUTPUT_BYTES);
-
         let mut result =
-            match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
-                Ok(Ok(status)) => {
-                    #[cfg(unix)]
-                    group_guard.disarm();
-                    let (stdout_capture, stderr_capture) =
-                        tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
-
-                    let mut stdout = decode_capture(&stdout_capture);
-                    let mut stderr = decode_capture(&stderr_capture);
-
-                    if stdout_capture.truncated || stdout.len() > MAX_OUTPUT_BYTES {
-                        append_truncation_marker(&mut stdout, "\n... [output truncated at 1MB]");
-                    }
-                    if stderr_capture.truncated || stderr.len() > MAX_OUTPUT_BYTES {
-                        append_truncation_marker(&mut stderr, "\n... [stderr truncated at 1MB]");
-                    }
-
-                    ToolResult {
-                        success: status.success(),
-                        output: stdout.into(),
-                        error: if stderr.is_empty() {
-                            None
-                        } else {
-                            Some(stderr)
-                        },
-                    }
-                }
-                Ok(Err(e)) => {
-                    tokio::join!(abort_drain(stdout_drain), abort_drain(stderr_drain));
-                    ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(format!("Failed to execute command: {e}")),
-                    }
-                }
-                Err(_) => {
-                    let _ = child.start_kill();
-                    tokio::join!(abort_drain(stdout_drain), abort_drain(stderr_drain));
-                    ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(format!(
-                            "Command timed out after {timeout_secs}s and was killed"
-                        )),
-                    }
-                }
-            };
+            run_shell_command(cmd, self.timeout_secs, self.security.shell_max_memory_mb).await;
 
         // The command ran inside an ephemeral workspace: any files it wrote are
         // invisible on the host and discarded at session end
@@ -463,6 +400,117 @@ impl Tool for ShellTool {
         }
 
         Ok(result)
+    }
+}
+
+/// Shared command boundary for built-in and skill shell tools. Output remains
+/// bounded independently of the child's resident-memory threshold.
+pub(super) async fn run_shell_command(
+    mut cmd: tokio::process::Command,
+    timeout_secs: u64,
+    memory_mb: u64,
+) -> ToolResult {
+    // A process group alone still inherits the daemon's controlling terminal.
+    // A new session detaches it and gives ChildGroupGuard the same child-owned PGID.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+
+        // SAFETY: setsid is async-signal-safe; the post-fork hook takes no
+        // locks and allocates nothing before exec.
+        unsafe {
+            cmd.as_std_mut().pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.stdin(std::process::Stdio::null());
+
+    let mut child = match super::subprocess_memory::ManagedChild::spawn(cmd, memory_mb) {
+        Ok(child) => child,
+        Err(error) => {
+            return ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(format!("Failed to spawn command: {error}")),
+            };
+        }
+    };
+    #[cfg(unix)]
+    let group_guard = ChildGroupGuard::new(child.id());
+    let stdout_drain = spawn_drain(child.stdout().take(), MAX_OUTPUT_BYTES);
+    let stderr_drain = spawn_drain(child.stderr().take(), MAX_OUTPUT_BYTES);
+    let wait = tokio::time::timeout(
+        Duration::from_secs(timeout_secs),
+        child.wait_with_memory(memory_mb),
+    )
+    .await;
+
+    let mut error = match wait {
+        Ok(Ok(status)) => {
+            // Reaping invalidates group ownership. Never signal this PID again.
+            #[cfg(unix)]
+            group_guard.disarm();
+            let (stdout_capture, stderr_capture) =
+                tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
+            let stdout =
+                decode_capture_with_marker(&stdout_capture, "\n... [output truncated at 1MB]");
+            let stderr =
+                decode_capture_with_marker(&stderr_capture, "\n... [stderr truncated at 1MB]");
+            let success = status.success();
+            // On failure, put the exit status plus stderr (or stdout if
+            // stderr is empty) into `error`. Leaving `error` empty made
+            // run logs show `"error":""` and hid the command's diagnostic
+            // from the model. When stdout is used as the failure detail,
+            // clear `output` so the dispatcher does not fold a duplicate
+            // copy into the model-visible text.
+            let used_stdout_as_error =
+                !success && stderr.trim_end().is_empty() && !stdout.trim_end().is_empty();
+            return ToolResult {
+                success,
+                output: if used_stdout_as_error {
+                    ToolOutput::default()
+                } else {
+                    stdout.clone().into()
+                },
+                error: if success {
+                    if stderr.is_empty() {
+                        None
+                    } else {
+                        Some(stderr)
+                    }
+                } else {
+                    Some(format_shell_failure_error(status, &stderr, &stdout))
+                },
+            };
+        }
+        Ok(Err(error)) => super::runtime_command_error::format_memory_wait_error(&error),
+        Err(_) => format!("Command timed out after {timeout_secs}s and was killed"),
+    };
+    // Kill the still-owned group before reaping its leader. The Windows child
+    // wrapper terminates its owned Job Object through start_kill.
+    #[cfg(unix)]
+    drop(group_guard);
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(CHILD_CLEANUP_TIMEOUT, child.wait()).await;
+    let (stdout_capture, stderr_capture) =
+        tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
+    let stdout = decode_capture_with_marker(&stdout_capture, "\n... [output truncated at 1MB]");
+    let stderr = decode_capture_with_marker(&stderr_capture, "\n... [stderr truncated at 1MB]");
+    if !stderr.is_empty() {
+        error.push('\n');
+        error.push_str(&stderr);
+    }
+    ToolResult {
+        success: false,
+        output: stdout.into(),
+        error: Some(error),
     }
 }
 
@@ -484,6 +532,14 @@ fn decode_capture(capture: &DrainOutput) -> String {
     } else {
         decode_output(&capture.bytes)
     }
+}
+
+fn decode_capture_with_marker(capture: &DrainOutput, marker: &str) -> String {
+    let mut output = decode_capture(capture);
+    if capture.truncated || output.len() > MAX_OUTPUT_BYTES {
+        append_truncation_marker(&mut output, marker);
+    }
+    output
 }
 
 fn spawn_drain<R>(reader: Option<R>, cap: usize) -> DrainHandle
@@ -512,11 +568,6 @@ async fn finish_drain(mut drain: DrainHandle) -> DrainOutput {
         .lock()
         .map(|output| output.clone())
         .unwrap_or_default()
-}
-
-async fn abort_drain(drain: DrainHandle) {
-    drain.task.abort();
-    let _ = drain.task.await;
 }
 
 async fn drain_capped_into<R>(
@@ -557,6 +608,48 @@ async fn drain_capped_into<R>(
             }
             Err(_) => break,
         }
+    }
+}
+
+fn exit_status_label(status: std::process::ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        let code = code.to_string();
+        crate::i18n::get_required_cli_string_with_args("tool-shell-exit-status", &[("code", &code)])
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(signal) = status.signal() {
+                let signal = signal.to_string();
+                return crate::i18n::get_required_cli_string_with_args(
+                    "tool-shell-killed-by-signal",
+                    &[("signal", &signal)],
+                );
+            }
+        }
+        crate::i18n::get_required_cli_string("tool-shell-exited-unsuccessfully")
+    }
+}
+
+fn format_shell_failure_error(
+    status: std::process::ExitStatus,
+    stderr: &str,
+    stdout: &str,
+) -> String {
+    let status_text = exit_status_label(status);
+    let stderr = stderr.trim_end();
+    let detail = if !stderr.is_empty() {
+        stderr
+    } else {
+        stdout.trim_end()
+    };
+    if detail.is_empty() {
+        status_text
+    } else {
+        crate::i18n::get_required_cli_string_with_args(
+            "tool-shell-failure-with-detail",
+            &[("status", &status_text), ("detail", detail)],
+        )
     }
 }
 
@@ -795,6 +888,41 @@ mod tests {
         })
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn shell_memory_failure_surfaces_resident_cause() {
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "tools::subprocess_memory::tests::memory_fixture",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("ZEROCLAW_RESIDENT_MEMORY_FIXTURE", "resident");
+        let result = run_shell_command(command, 10, 128).await;
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("resident-memory threshold"));
+    }
+
+    #[tokio::test]
+    async fn shell_memory_rejects_container_runtime_before_spawn() {
+        let security = Arc::new(SecurityPolicy {
+            shell_max_memory_mb: 128,
+            ..(*test_security(AutonomyLevel::Full)).clone()
+        });
+        let tool = ShellTool::new(
+            security,
+            Arc::new(DockerRuntime::new(DockerRuntimeConfig::default())),
+        );
+        let result = tool
+            .execute(json!({"command": "echo hello"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("requires a native"));
+    }
+
     fn test_security_with_allowed_commands(
         autonomy: AutonomyLevel,
         commands: &[&str],
@@ -812,6 +940,16 @@ mod tests {
 
     #[cfg(unix)]
     fn unrestricted_shell_test_security() -> Arc<SecurityPolicy> {
+        Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: std::env::temp_dir(),
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            ..SecurityPolicy::default()
+        })
+    }
+
+    fn unrestricted_shell_policy() -> Arc<SecurityPolicy> {
         Arc::new(SecurityPolicy {
             autonomy: AutonomyLevel::Full,
             workspace_dir: std::env::temp_dir(),
@@ -847,6 +985,36 @@ mod tests {
     #[cfg(not(windows))]
     fn success_with_stderr_command() -> &'static str {
         "echo out; echo warn >&2"
+    }
+
+    #[cfg(windows)]
+    fn failure_with_stderr_command() -> &'static str {
+        "echo fail_msg 1>&2 && exit 2"
+    }
+
+    #[cfg(not(windows))]
+    fn failure_with_stderr_command() -> &'static str {
+        "echo fail_msg >&2; exit 2"
+    }
+
+    #[cfg(windows)]
+    fn failure_stdout_only_command() -> &'static str {
+        "echo fail_out && exit 3"
+    }
+
+    #[cfg(not(windows))]
+    fn failure_stdout_only_command() -> &'static str {
+        "echo fail_out; exit 3"
+    }
+
+    #[cfg(windows)]
+    fn failure_silent_command() -> &'static str {
+        "exit 4"
+    }
+
+    #[cfg(not(windows))]
+    fn failure_silent_command() -> &'static str {
+        "exit 4"
     }
 
     #[cfg(windows)]
@@ -918,7 +1086,10 @@ mod tests {
                 .expect("schema required field should be an array")
                 .contains(&json!("command"))
         );
-        assert!(schema["properties"]["approved"].is_object());
+        assert!(
+            schema["properties"].get("approved").is_none(),
+            "approved must not be model-facing; runtime injects it after the approval gate (#12227)"
+        );
     }
 
     #[cfg(all(any(unix, windows), not(target_os = "android")))]
@@ -1557,13 +1728,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shell_captures_exit_code() {
-        let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());
+    async fn shell_captures_exit_code_and_stderr_on_failure() {
+        let tool = ShellTool::new(unrestricted_shell_policy(), test_runtime());
         let result = tool
-            .execute(json!({"command": "ls /nonexistent_dir_xyz"}))
+            .execute(json!({"command": failure_with_stderr_command()}))
             .await
-            .expect("command with nonexistent path should return a result");
+            .expect("failing command should return a result");
         assert!(!result.success);
+        let error = result.error.as_deref().unwrap_or("");
+        let status = expected_exit_status_label(2);
+        assert!(
+            error.contains(&status) && error.contains("fail_msg"),
+            "failed shell result must surface the exit status and stderr, got: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_uses_stdout_in_error_when_stderr_is_empty_on_failure() {
+        let tool = ShellTool::new(unrestricted_shell_policy(), test_runtime());
+        let result = tool
+            .execute(json!({"command": failure_stdout_only_command()}))
+            .await
+            .expect("failing command should return a result");
+        assert!(!result.success);
+        let error = result.error.as_deref().unwrap_or("");
+        let status = expected_exit_status_label(3);
+        assert!(
+            error.contains(&status) && error.contains("fail_out"),
+            "failed shell result must fall back to stdout when stderr is empty, got: {error:?}"
+        );
+        assert!(
+            result.output.is_empty(),
+            "stdout already included in error must not also remain in output (dispatcher would duplicate it), got: {}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_reports_exit_status_when_failure_has_no_output() {
+        let tool = ShellTool::new(unrestricted_shell_policy(), test_runtime());
+        let result = tool
+            .execute(json!({"command": failure_silent_command()}))
+            .await
+            .expect("failing command should return a result");
+        assert!(!result.success);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(expected_exit_status_label(4).as_str())
+        );
+    }
+
+    /// Builds the expected status label through the same Fluent helper as the
+    /// tool, so these tests pass under any configured locale.
+    fn expected_exit_status_label(code: i32) -> String {
+        let code = code.to_string();
+        crate::i18n::get_required_cli_string_with_args("tool-shell-exit-status", &[("code", &code)])
     }
 
     // ── Ephemeral-workspace warning────────────────
@@ -1670,6 +1889,62 @@ mod tests {
             .await
             .expect("absolute path argument should be blocked");
         assert_path_argument_blocked(&result, "absolute path argument");
+    }
+
+    /// End-to-end regression for a traversal behind `://`: with a directory
+    /// named `x:` in the workspace, `x://../../outside/o.txt` is an ordinary
+    /// relative path. Driving the real wrapped shell tool, the read and the
+    /// write are both refused before the command runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_blocks_traversal_in_url_like_argument_end_to_end() {
+        let root = std::env::temp_dir().join(format!(
+            "zeroclaw_shell_e2e_url_like_traversal_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let workspace = root.join("workspace");
+        let outside = root.join("outside");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(workspace.join("x:")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("o.txt"), "outside-content\n").unwrap();
+
+        // The default profile: supervised, confined to the workspace.
+        let reader = wrapped_shell(Arc::new(SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            ..SecurityPolicy::default()
+        }));
+        let read = reader
+            .execute(json!({"command": "cat x://../../outside/o.txt"}))
+            .await
+            .expect("shell tool must return a result");
+        assert!(
+            !read.output.as_str().contains("outside-content"),
+            "a file outside the workspace must not be read: {read:?}"
+        );
+        assert_path_argument_blocked(&read, "read behind `://`");
+
+        let writer = wrapped_shell(Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: workspace.clone(),
+            allowed_commands: vec!["*".into()],
+            block_high_risk_commands: false,
+            ..SecurityPolicy::default()
+        }));
+        let write = writer
+            .execute(json!({
+                "command": "echo pwned > x://../../outside/new.txt",
+                "approved": true
+            }))
+            .await
+            .expect("shell tool must return a result");
+        assert_path_argument_blocked(&write, "write behind `://`");
+        assert!(
+            !outside.join("new.txt").exists(),
+            "no file may be written outside the workspace"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// End-to-end regression for the shell workspace-boundary bypass: driving
@@ -2025,6 +2300,56 @@ mod tests {
         ));
     }
 
+    /// Prints the two profile roots the child actually received.
+    fn profile_root_echo_command() -> tokio::process::Command {
+        #[cfg(target_os = "windows")]
+        {
+            // `env_print_command()` is `set`, a cmd.exe built-in rather than an
+            // executable, so this fixture starts the interpreter itself.
+            let mut cmd = tokio::process::Command::new("cmd");
+            cmd.args(["/C", "echo %APPDATA%^|%LOCALAPPDATA%"]);
+            cmd
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", r#"printf '%s|%s' "$APPDATA" "$LOCALAPPDATA""#]);
+            cmd
+        }
+    }
+
+    #[test]
+    fn shell_child_receives_windows_profile_roots_after_env_clear() {
+        let names: Vec<String> = crate::tools::shell_env::WINDOWS_SAFE_SHELL_ENV_VARS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        let appdata = "/dummy/AppData/Roaming";
+        let local_app_data = "/dummy/AppData/Local";
+        let mut cmd = profile_root_echo_command();
+        cmd.env_clear();
+        super::apply_shell_env_vars(&mut cmd, &names, |key| match key {
+            "APPDATA" => Some(appdata.to_string()),
+            "LOCALAPPDATA" => Some(local_app_data.to_string()),
+            _ => None,
+        });
+
+        let output = cmd
+            .as_std_mut()
+            .output()
+            .expect("profile root echo child should run");
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            format!("{appdata}|{local_app_data}"),
+            "both profile roots must reach the child after env_clear"
+        );
+    }
+
     #[test]
     fn invalid_shell_env_passthrough_names_are_filtered() {
         let security = SecurityPolicy {
@@ -2260,6 +2585,23 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn shell_marks_partial_output_truncated_on_timeout() {
+        let mut command = tokio::process::Command::new("sh");
+        command.arg("-c").arg(
+            "awk 'BEGIN { for (i = 0; i < 1048600; i++) printf \"x\" }'; \
+             awk 'BEGIN { for (i = 0; i < 1048600; i++) printf \"y\" }' 1>&2; sleep 10",
+        );
+        let result = run_shell_command(command, 2, 0).await;
+
+        assert!(!result.success);
+        assert!(result.output.ends_with("\n... [output truncated at 1MB]"));
+        let error = result.error.unwrap();
+        assert!(error.contains("Command timed out"));
+        assert!(error.ends_with("\n... [stderr truncated at 1MB]"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn shell_keeps_output_when_grandchild_holds_pipe_open() {
         let tool =
             ShellTool::new(unrestricted_shell_test_security(), test_runtime()).with_timeout_secs(2);
@@ -2425,6 +2767,82 @@ mod tests {
             .expect("command with sandbox should succeed");
         assert!(result.success);
         assert!(result.output.contains("sandbox_test"));
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[tokio::test]
+    async fn docker_shell_tool_preserves_container_shell_identity() {
+        use crate::platform::{NativeRuntime, RuntimeAdapter};
+        use crate::security::docker::DockerSandbox;
+        use crate::security::{AutonomyLevel, NoopSandbox, SecurityPolicy};
+        use std::collections::HashMap;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use zeroclaw_api::tool::Tool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let host_shell = root.join("host-only-shell");
+        let docker = root.join("docker-recorder");
+        std::fs::write(&host_shell, "#!/bin/sh\nexit 99\n").unwrap();
+        std::fs::set_permissions(&host_shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Only the recorder is executed; keep its bytes outside runtime writes.
+        let recorder =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/docker-recorder.sh");
+        symlink(recorder, &docker).unwrap();
+        symlink(&host_shell, root.join("sh")).unwrap();
+        symlink(&host_shell, root.join("MixedCaseShell")).unwrap();
+        let path = std::env::join_paths([root.clone()]).unwrap();
+
+        for program in [
+            "sh".to_string(),
+            "MixedCaseShell".to_string(),
+            root.join("MixedCaseShell").to_str().unwrap().to_string(),
+        ] {
+            let runtime = Arc::new(NativeRuntime::with_shell(program.clone()));
+            let mut host_command = runtime
+                .build_shell_command_with_effective_path(
+                    "echo sandbox_identity",
+                    &root,
+                    Some(&path),
+                )
+                .unwrap();
+            NoopSandbox
+                .wrap_shell_command(host_command.as_std_mut(), runtime.shell_program())
+                .unwrap();
+            assert_eq!(host_command.as_std().get_program(), host_shell.as_os_str());
+
+            let sandbox =
+                DockerSandbox::with_launcher_for_test(docker.clone(), "alpine:latest".into(), None);
+            let security = Arc::new(SecurityPolicy {
+                autonomy: AutonomyLevel::Full,
+                workspace_dir: root.clone(),
+                allowed_commands: vec!["echo".into()],
+                ..SecurityPolicy::default()
+            });
+            let tool = ShellTool::new_with_sandbox(security, runtime, Arc::new(sandbox))
+                .with_tui_env(Some(HashMap::from([(
+                    "PATH".into(),
+                    path.to_str().unwrap().to_string(),
+                )])));
+            let result = tool
+                .execute(serde_json::json!({"command": "echo sandbox_identity"}))
+                .await
+                .unwrap();
+            assert!(result.success, "{:?}", result.error);
+            let lines: Vec<_> = result.output.lines().collect();
+            assert_eq!(lines.first(), Some(&"DOCKER_RECORDER"));
+            let image_index = lines
+                .iter()
+                .position(|line| *line == "alpine:latest")
+                .unwrap();
+            assert_eq!(
+                &lines[image_index + 1..],
+                &[program.as_str(), "-c", "echo sandbox_identity"],
+                "container argv must retain the configured shell, not its host symlink target"
+            );
+        }
     }
 
     // ── TUI env overlay tests ─────────────────────────────────────

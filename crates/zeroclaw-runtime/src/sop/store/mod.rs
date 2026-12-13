@@ -1,4 +1,4 @@
-//! Durable SOP run-state store (EPIC B) — the keystone contract.
+//! Durable SOP run-state store — the keystone contract.
 
 pub mod model;
 pub mod sqlite;
