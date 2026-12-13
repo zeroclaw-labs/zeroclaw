@@ -749,20 +749,19 @@ mod tests {
             .send(first.addr(), b"relay probe two")
             .await
             .expect("second permission and send");
-        first
-            .send(second.addr(), b"relay probe three")
-            .await
-            .expect("second send");
+        // Probe one opens the first allocation's permission. It may reach
+        // the second allocation if its permission is installed in time.
+        // Check delivery in the reverse direction, where no warm-up packet
+        // can race the assertion.
+        let (peer, packet) = first.recv().await.expect("first relayed packet");
+        assert_eq!(peer, second.addr());
+        assert_eq!(packet, b"relay probe two");
 
-        let (peer, packet) = second.recv().await.expect("first relayed packet");
-        assert_eq!(peer, first.addr());
-        assert_eq!(packet, b"relay probe three");
-
-        let receiver = second.clone();
+        let receiver = first.clone();
         let receiving = zeroclaw_spawn::spawn!(async move { receiver.recv().await });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        first
-            .send(second.addr(), b"relay probe four")
+        second
+            .send(first.addr(), b"relay probe three")
             .await
             .expect("send while receive is pending");
 
@@ -771,7 +770,7 @@ mod tests {
             .expect("receive task timeout")
             .expect("receive task join")
             .expect("second relayed packet");
-        assert_eq!(peer, first.addr());
-        assert_eq!(packet, b"relay probe four");
+        assert_eq!(peer, second.addr());
+        assert_eq!(packet, b"relay probe three");
     }
 }
