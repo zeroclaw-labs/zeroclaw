@@ -491,21 +491,23 @@ impl AcpServer {
         policy: AcpSessionPolicy,
     ) -> Result<(Agent, Option<Arc<dyn Memory>>)> {
         use zeroclaw_runtime::composition::{MemoryRequest, RuntimeCapabilities};
-        let capabilities = RuntimeCapabilities::config_backed(config);
-        let memory = capabilities
-            .memory
-            .memory(&MemoryRequest {
-                config,
-                agent_alias,
-            })
-            .await?;
-        let consolidation_memory =
-            (!policy.exclude_memory && config.memory.auto_save && memory.name() != "none")
-                .then(|| Arc::clone(&memory));
         let live = match &self.config_source {
             ConfigSource::Live(handle) => Some(handle.clone()),
             ConfigSource::Standalone(_) => None,
         };
+        let capabilities = RuntimeCapabilities::config_backed(config);
+        let memory = capabilities
+            .memory
+            .memory(&MemoryRequest {
+                live_config: live.as_ref(),
+                config,
+                agent_alias,
+            })
+            .await?;
+        let consolidation_memory = (!policy.exclude_memory
+            && config.memory.auto_save
+            && !matches!(memory.name(), "none" | "hindsight"))
+        .then(|| Arc::clone(&memory));
         let execution = live.as_ref().map(|handle| {
             zeroclaw_runtime::AgentExecutionCapability::from_parts(
                 handle.clone(),
