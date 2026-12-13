@@ -1,6 +1,5 @@
 pub mod domain_guard;
 pub(crate) mod filesystem_boundary;
-pub mod process;
 pub(crate) mod response_body;
 
 /// Read bounded HTTP response text with UTF-8-safe truncation.
