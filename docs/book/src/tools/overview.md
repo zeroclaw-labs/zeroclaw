@@ -257,6 +257,8 @@ Additional first-party built-ins, included in full but not in minimal:
 | `memory_export`, `memory_purge` | Long-term memory management |
 | `spawn_subagent`, `delegate` | Run a subtask in a child agent |
 
+When you supply both `namespace` and `session_id`, `memory_purge` deletes matching memories in the namespace first, then any remaining memories in the session. If the session purge fails, the first deletion still takes effect. The error includes the namespace, the number of memories already removed and the session failure.
+
 Selected tools also retain these prerequisites:
 
 | Tool | Enabled by |
