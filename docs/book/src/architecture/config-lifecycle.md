@@ -36,12 +36,13 @@ generator and regenerate the reference.
 
 With the supervised daemon running, use one `zeroclaw config set` command
 per setting. For example, `zeroclaw config set pacing.step_timeout_secs 90`
-changes the inference step timeout for the next structured agent turn.
-An active turn keeps the pacing it started with.
+sets a 90-second limit for non-streaming inference steps starting with
+the next structured agent turn. An active turn keeps its original pacing.
+Provider streams use their own timeout policy.
 
 | Setting | When it takes effect |
 | --- | --- |
-| `pacing.step_timeout_secs` | At the start of the next structured agent turn |
+| `pacing.step_timeout_secs` | The next structured turn reads this limit for non-streaming inference. It does not set a deadline for streams. |
 | `runtime_profiles.<alias>.max_history_messages` | When a structured agent using that profile next trims its history, including at turn completion. Lowering the limit can discard earlier turns. |
 | `cost.daily_limit_usd` and `cost.monthly_limit_usd` | At the next budget check by an existing cost tracker. The edit preserves recorded usage and does not enable tracking. |
 

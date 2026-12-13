@@ -5,7 +5,8 @@ Python 3.11+, Unix, zeroclaw built with agent-runtime and gateway:
     python3 scripts/dev/verify-live-settings.py target/debug/zeroclaw
     python3 scripts/dev/verify-live-settings.py /path/to/master/zeroclaw --expect-disk-only
 
-Check published values for all four settings. Verify history trimming on the wire.
+Check publication for all four settings, history trimming on the wire and
+the difference between streaming and non-streaming inference timeouts.
 """
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,6 +39,16 @@ level = "supervised"
 uri = "http://127.0.0.1:{port}/v1"
 model = "test-chat"
 native_tools = true
+[providers.models.custom.plain]
+uri = "http://127.0.0.1:{port}/v1"
+model = "test-plain"
+native_tools = true
+# This compatible-provider option pins calls to the non-streaming wire.
+thinking_passthrough = true
+[agents.plain]
+model_provider = "custom.plain"
+runtime_profile = "default"
+risk_profile = "default"
 [agents.research]
 model_provider = "custom.local"
 runtime_profile = "default"
@@ -61,7 +72,24 @@ class Provider(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if body["model"] == "test-plain":
+            self.server.plain_stream_flags.append(bool(body.get("stream")))
+            if len(self.server.plain_stream_flags) == 2:
+                time.sleep(2.5)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"choices":[{"index":0,"message":{"role":"assistant",'
+                                 b'"content":"Done."},"finish_reason":"stop"}]}')
+            except (BrokenPipeError, ConnectionResetError):
+                # The client may already have enforced the step timeout.
+                pass
+            return
+        check(body.get("stream"), "expected streaming research request")
         self.server.prompts.append([m["content"] for m in body["messages"] if m["role"] == "user"])
+        if len(self.server.prompts) == 4:
+            time.sleep(2.5)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -112,7 +140,7 @@ def wrong_installation(args, home, env):
 def verify(args, server, daemon, stream, home, env):
     serial = 0
 
-    def call(method, on_chunk=None, **params):
+    def call(method, on_chunk=None, expect_timeout=False, **params):
         nonlocal serial
         serial += 1
         request = {"jsonrpc": "2.0", "method": method, "id": serial, "params": params}
@@ -121,10 +149,13 @@ def verify(args, server, daemon, stream, home, env):
         completed = False
         while True:
             frame = json.loads(stream.readline())
-            check("error" not in frame, frame)
             if frame.get("id") == serial:
                 if method == "session/prompt":
                     check(completed and on_chunk is None, "missing streamed turn or edit")
+                if expect_timeout:
+                    check("step_timeout_secs" in frame["error"]["message"], frame)
+                    return
+                check("error" not in frame, frame)
                 return frame["result"]
             event = frame.get("params", {})
             if method != "session/prompt" or event.get("session_id") != params["session_id"]:
@@ -133,7 +164,8 @@ def verify(args, server, daemon, stream, home, env):
                 on_chunk()
                 on_chunk = None
             if event["type"] == "turn_complete":
-                check(not completed and event["outcome"] == "completed", event)
+                expected = "failed" if expect_timeout else "completed"
+                check(not completed and event["outcome"] == expected, event)
                 completed = True
 
     config = home / "config.toml"
@@ -175,6 +207,17 @@ def verify(args, server, daemon, stream, home, env):
         check(float(call("config/get", prop=prop)["value"]) == EDITS[prop], "wrong-install edit applied")
     print("PASS: same daemon, session and RPC connection")
 
+    # Change the limit only after establishing both sessions. The slow
+    # requests use identical delays. Check the terminal outcome, not a
+    # machine-dependent wall-clock threshold.
+    plain = call("session/new", agent_alias="plain", keep_siblings=True)["session_id"]
+    call("session/prompt", session_id=plain, prompt="warm up")
+    set_value(args, home, env, "pacing.step_timeout_secs", 1)
+    call("session/prompt", session_id=session, prompt="slow stream")
+    call("session/prompt", session_id=plain, prompt="slow reply", expect_timeout=not args.expect_disk_only)
+    check(len(server.prompts) == 4 and server.plain_stream_flags == [False, False], "unexpected wire calls")
+    print(f"PASS: stream completed, non-streaming step timed out: {not args.expect_disk_only}")
+
 
 def main():
     parser = argparse.ArgumentParser(
@@ -189,6 +232,7 @@ def main():
         ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server,
     ):
         server.prompts = []
+        server.plain_stream_flags = []
         server.resume = threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         home = Path(tmp)
