@@ -66,6 +66,8 @@ pub use crate::twitter::TwitterChannel;
 pub use crate::voice_call::VoiceCallChannel;
 #[cfg(feature = "voice-wake")]
 pub use crate::voice_wake::VoiceWakeChannel;
+#[cfg(feature = "channel-webapp")]
+pub use crate::webapp::WebAppChannel;
 #[cfg(feature = "channel-webhook")]
 pub use crate::webhook::WebhookChannel;
 #[cfg(feature = "channel-wechat")]
@@ -2384,6 +2386,9 @@ fn channel_delivery_instructions(channel_name: &str) -> Option<&'static str> {
              - Marker paths must refer to local files inside the configured workspace directory. Absolute paths and workspace-relative paths are accepted when they stay inside that workspace.\n\
              - Do not use http://, https://, data:, file:, or any other URL scheme in Signal media markers.\n\
              - Keep normal text outside markers and never wrap markers in code fences.\n",
+        ),
+        "webapp" => Some(
+            "When responding in the web app: it shows plain text only, so do not use Markdown syntax (no **, #, tables or [label](url)); write URLs bare. It cannot receive files: refer to files by name instead of using markers.\n",
         ),
         "lark" | "feishu" => Some(
             "When responding on Lark/Feishu:\n\
@@ -15072,7 +15077,8 @@ impl std::fmt::Display for UnknownChannelId {
             f,
             "Unknown channel '{channel_id}'. Supported: telegram, discord, slack, mattermost, \
             zulip, signal, matrix, whatsapp, qq, lark, feishu, dingtalk, wecom, wecom_ws, nextcloud_talk, \
-            linq, email, gmail_push, git, twitter, mochat, imessage, line, voice-call"
+            linq, email, gmail_push, git, twitter, mochat, imessage, line, voice-call, \
+            webapp"
         )
     }
 }
@@ -15117,6 +15123,7 @@ fn build_channel_by_id(
             feature = "channel-twitter",
             feature = "channel-voice-call",
             feature = "channel-xmpp",
+            feature = "channel-webapp",
             feature = "channel-wechat",
             feature = "channel-wecom",
             feature = "channel-wecom-ws",
@@ -15402,6 +15409,30 @@ fn build_channel_by_id(
         #[cfg(not(feature = "channel-signal"))]
         "signal" => {
             anyhow::bail!("Signal channel requires the `channel-signal` feature");
+        }
+        #[cfg(feature = "channel-webapp")]
+        "webapp" => {
+            let wa = config
+                .channels
+                .webapp
+                .get("default")
+                .context("WebApp channel is not configured")?;
+            let alias = "default".to_string();
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || cfg_arc.read().channel_external_peers("webapp", &alias))
+            };
+            Ok(Arc::new(WebAppChannel::new(
+                alias,
+                wa,
+                config.data_dir.clone(),
+                peer_resolver,
+            )))
+        }
+        #[cfg(not(feature = "channel-webapp"))]
+        "webapp" => {
+            anyhow::bail!("WebApp channel requires the `channel-webapp` feature");
         }
         "matrix" => {
             #[cfg(feature = "channel-matrix")]
@@ -16789,6 +16820,7 @@ fn collect_configured_channels_with_authority(
             feature = "channel-xmpp",
             feature = "channel-zulip",
             feature = "voice-wake",
+            feature = "channel-webapp",
             feature = "whatsapp-web"
         )),
         expect(
@@ -17300,6 +17332,45 @@ fn collect_configured_channels_with_authority(
                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
             "Signal channel is configured but this build was compiled without \
              `channel-signal`; skipping Signal."
+        );
+    }
+
+    #[cfg(feature = "channel-webapp")]
+    for (alias, wa) in &config.channels.webapp {
+        if !active_channel_aliases.contains(&format!("webapp.{alias}")) {
+            continue;
+        }
+        if !wa.enabled {
+            continue;
+        }
+        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || cfg_arc.read().channel_external_peers("webapp", &alias))
+        };
+        channels.push(ConfiguredChannel {
+            display_name: "WebApp",
+            alias: Some(alias.clone()),
+            channel: crate::paced_channel::PacedChannel::wrap(
+                Arc::new(WebAppChannel::new(
+                    alias.clone(),
+                    wa,
+                    config.data_dir.clone(),
+                    peer_resolver,
+                )),
+                wa,
+            ),
+        });
+    }
+
+    #[cfg(not(feature = "channel-webapp"))]
+    if !config.channels.webapp.is_empty() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "WebApp channel is configured but this build was compiled without \
+             `channel-webapp`; skipping WebApp."
         );
     }
 
@@ -20256,6 +20327,28 @@ pub async fn deliver_announcement(
         "signal" => {
             anyhow::bail!("Signal channel requires the `channel-signal` feature");
         }
+        // Cron-to-webapp delivery works end to end here, but the cron tools
+        // still reject "webapp" as a delivery channel: the schema list lives
+        // in zeroclaw-runtime, a holding crate where extending it needs an
+        // ADR-016 exception owned outside this channel PR. Until that moves,
+        // agents cannot schedule announcements to web chat.
+        #[cfg(feature = "channel-webapp")]
+        "webapp" => {
+            let wa = config
+                .channels
+                .webapp
+                .get(alias)
+                .ok_or_else(not_configured)?;
+            let peers = config.channel_external_peers("webapp", alias);
+            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
+                Arc::new(move || peers.clone());
+            let ch = WebAppChannel::new(alias, wa, config.data_dir.clone(), peer_resolver);
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+        }
+        #[cfg(not(feature = "channel-webapp"))]
+        "webapp" => {
+            anyhow::bail!("WebApp channel requires the `channel-webapp` feature");
+        }
         #[cfg(feature = "channel-wechat")]
         "wechat" => {
             let wc = config
@@ -20477,6 +20570,7 @@ pub async fn deliver_announcement(
             feature = "channel-slack",
             feature = "channel-telegram",
             feature = "channel-webhook",
+            feature = "channel-webapp",
             feature = "channel-wechat",
             feature = "channel-zulip",
             feature = "whatsapp-web"

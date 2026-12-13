@@ -2,7 +2,7 @@
 //! `zeroclaw channel webapp-pair` and `zeroclaw channel webapp-devices`.
 //!
 //! All user-facing strings come from Fluent keys in
-//! `zeroclaw-runtime/locales/en/cli.ftl`.
+//! `crates/zeroclaw-i18n/locales/en/cli.ftl`.
 
 use anyhow::{Result, bail};
 use zeroclaw_config::schema::Config;
@@ -144,8 +144,11 @@ fn format_millis(millis: i64) -> String {
 
 fn device_state(revoked_at: Option<i64>) -> String {
     match revoked_at {
-        None => "active".to_string(),
-        Some(at) => format!("revoked {}", format_millis(at)),
+        None => get_required_cli_string("cli-webapp-device-state-active"),
+        Some(at) => get_required_cli_string_with_args(
+            "cli-webapp-device-state-revoked",
+            &[("at", &format_millis(at))],
+        ),
     }
 }
 
@@ -161,8 +164,20 @@ mod tests {
     }
 
     #[test]
+    fn invalid_handle_message_keeps_the_literal_regex() {
+        // Fluent reads an unescaped `{` as an expression start, so the regex
+        // in this message only survives if the catalogue escapes it; pin the
+        // rendered text, not just the source file.
+        let msg = get_required_cli_string_with_args(
+            "cli-webapp-pair-invalid-handle",
+            &[("user", "BAD HANDLE")],
+        );
+        assert!(msg.contains("{0,31}"), "rendered: {msg}");
+    }
+
+    #[test]
     fn device_state_marks_revocation() {
-        assert_eq!(device_state(None), "active");
-        assert!(device_state(Some(0)).starts_with("revoked"));
+        assert_eq!(device_state(None), "Active");
+        assert!(device_state(Some(0)).starts_with("Revoked"));
     }
 }
