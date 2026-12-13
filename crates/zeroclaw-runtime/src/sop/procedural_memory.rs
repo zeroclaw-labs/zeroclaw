@@ -138,6 +138,9 @@ pub fn apply_proposal(
     }
 
     let sops_root = super::resolve_sops_dir(install_root, engine.config().sops_dir.as_deref());
+    // Check for changes only after any in-flight authoring write has finished.
+    // Hold the same lock through the backup and both file replacements.
+    let _lock = super::lock_sops_dir(&sops_root)?;
     // An Update must land on the currently-loaded SOP's actual directory, which
     // the loader sets from on-disk layout and need not match a slug of the name.
     // Create has no loaded SOP, so derive the new directory from the name.
@@ -687,6 +690,83 @@ mod tests {
             assert_eq!(after.status, settled);
             assert_eq!(after.status_reason, before.status_reason);
         }
+    }
+
+    fn apply_behind_writer(
+        engine: &mut SopEngine,
+        root: &Path,
+        id: &str,
+        write: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<ApplyOutcome> {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+
+        let dir = root.join("sops");
+        let writer = crate::sop::lock_sops_dir(&dir)?;
+        std::thread::scope(|scope| {
+            let (started, ready) = channel();
+            let (finished, done) = channel();
+            let worker = scope.spawn(move || {
+                started.send(()).unwrap();
+                let result = apply_proposal(engine, root, id, None);
+                finished.send(()).unwrap();
+                result
+            });
+            ready.recv().unwrap();
+            let waiting = done.recv_timeout(Duration::from_millis(200));
+            let saved = write(&dir);
+            drop(writer);
+            let result = worker.join().unwrap();
+            saved?;
+            assert_eq!(
+                waiting,
+                Err(RecvTimeoutError::Timeout),
+                "apply finished under the writer lock"
+            );
+            result
+        })
+    }
+
+    #[test]
+    fn apply_proposal_waits_for_writer_before_creating_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut engine = engine_with_workspace(tmp.path());
+        let proposal = pending_proposal(&engine);
+        let outcome = apply_behind_writer(&mut engine, tmp.path(), &proposal.id, |dir| {
+            assert!(
+                !dir.join("learned-check").exists(),
+                "created SOP before lock release"
+            );
+            Ok(())
+        })?;
+        assert_eq!(outcome.proposal.status, ProposalStatus::Applied);
+        assert!(outcome.target_dir.join("SOP.md").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn apply_proposal_waits_then_rechecks_a_concurrent_save() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("sops");
+        let mut sop = test_sop("learned-check");
+        crate::sop::save_sop(&dir, &sop)?;
+        let mut engine = engine_with_workspace(tmp.path());
+        engine.reload(tmp.path());
+        let proposal = pending_proposal(&engine);
+        assert_eq!(proposal.kind, ProposalKind::Update);
+
+        let result = apply_behind_writer(&mut engine, tmp.path(), &proposal.id, |dir| {
+            sop.steps[0].body = "Saved by the editor".into();
+            crate::sop::save_sop_unlocked(dir, &sop)
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            engine.load_proposal(&proposal.id)?.unwrap().status,
+            ProposalStatus::Stale
+        );
+        let body = fs::read_to_string(dir.join("learned-check/SOP.md"))?;
+        assert!(body.contains("Saved by the editor"), "{body}");
+        Ok(())
     }
 
     #[test]
