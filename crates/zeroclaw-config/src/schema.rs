@@ -54894,16 +54894,16 @@ allowed_users = []
 
         /// `#[secret]` fields the exported schema leaves out on purpose, as
         /// `(type, field, reason)`. Keep it short: a secret the schema does
-        /// not show is one the dashboard and the config reference cannot
-        /// mark as a secret.
+        /// not show is one the config reference and any reader of the schema
+        /// cannot mark as a secret.
         const SECRET_FIELDS_HIDDEN_FROM_SCHEMA: &[(&str, &str, &str)] = &[];
 
         /// The exported JSON Schema marks a field `x-secret: true` exactly when
-        /// the field is `#[secret]`. The gateway serves that schema to the
-        /// dashboard, `zeroclaw config schema` prints it, and the generated
-        /// config reference reads `x-secret` to show a field as a secret, so a
+        /// the field is `#[secret]`. The gateway serves that schema,
+        /// `zeroclaw config schema` prints it, and the generated config
+        /// reference reads `x-secret` to show a field as a secret, so a
         /// `#[secret]` field without it is presented as plain configuration
-        /// there.
+        /// to whatever reads the schema.
         ///
         /// The comparison starts from the marked fields themselves
         /// (`secret_field_declarations`, generated from the `#[secret]`
