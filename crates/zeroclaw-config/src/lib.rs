@@ -14,6 +14,7 @@ pub mod field_visibility;
 pub mod helpers;
 pub mod live;
 pub mod migration;
+mod model_edit;
 pub mod multi_agent;
 pub mod opt_in_tools;
 pub mod pairing;
