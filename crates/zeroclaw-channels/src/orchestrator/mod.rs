@@ -10719,6 +10719,8 @@ async fn process_channel_message_body(
                     ctx.non_cli_excluded_tools.as_ref()
                 };
             loop_knobs.provider_attempt_allowlist = attempt_allowlist.clone();
+            // Cancel only this attempt's work; the received token may be the channel generation.
+            let tool_loop_cancel = cancellation_token.child_token();
             let tool_loop = Box::pin(run_tool_call_loop(ToolLoop {
                 exec: ResolvedAgentExecution::resolve(
                     ResolvedModelAccess {
@@ -10766,7 +10768,7 @@ async fn process_channel_message_body(
                 injected_memory_preamble: &mut channel_injected_memory_preamble,
                 channel_name: msg.channel.as_str(),
                 channel_reply_target: Some(msg.reply_target.as_str()),
-                cancellation_token: Some(cancellation_token.clone()),
+                cancellation_token: Some(tool_loop_cancel.clone()),
                 on_delta: delta_tx.clone(),
                 shared_budget: execution_tree_budget.clone(),
                 channel: approval_channel.as_deref(),
@@ -10847,11 +10849,13 @@ async fn process_channel_message_body(
             );
             let timed_tool_loop =
                 tokio::time::timeout(Duration::from_secs(timeout_budget_secs), tool_loop);
+            let stop_tool_loop_work = tool_loop_cancel.drop_guard();
 
             let loop_result = tokio::select! {
                 () = cancellation_token.cancelled() => LlmExecutionResult::Cancelled,
                 result = timed_tool_loop => LlmExecutionResult::Completed(result),
             };
+            drop(stop_tool_loop_work);
 
             if let LlmExecutionResult::Completed(Ok(Err(ref e))) = loop_result
                 && let Some((new_model_provider, new_model)) = is_model_switch_requested(e)
@@ -20811,6 +20815,7 @@ pub(crate) mod tests {
     use super::*;
 
     mod max_iteration_history;
+    mod turn_delegate_cancellation;
 
     #[test]
     fn non_native_channel_prompt_keeps_send_via_routing_without_faking_a_turn() {
