@@ -1,0 +1,410 @@
+//! The `webapp` channel: a private web chat served by the daemon itself on
+//! its own port. Plain HTTP only: terminate TLS at a reverse proxy, or stay
+//! on a network you trust, rather than carrying crypto here.
+//!
+//! Layout:
+//! - [`store`]: SQLite schema and every query (no SQL elsewhere)
+//! - [`http`]: axum router, handlers, auth extractor, SSE
+//! - [`serve`]: plain-HTTP accept loop
+//! - [`pairing`]: one-time codes, device tokens, rate limiting
+//! - `static/`: the embedded chat page files
+
+pub mod cli;
+pub mod http;
+pub mod pairing;
+pub mod serve;
+pub mod store;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::response::Response;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
+use zeroclaw_config::schema::WebAppConfig;
+
+/// Longest reaction emoji accepted (bytes, not chars).
+const MAX_REACTION_BYTES: usize = 16;
+
+// ── Embedded chat page assets ────────────────────────────────────
+
+const INDEX_HTML: &str = include_str!("static/index.html");
+const APP_JS: &str = include_str!("static/app.js");
+const STYLE_CSS: &str = include_str!("static/style.css");
+
+/// The fixed list of served file names: nothing outside this list is ever
+/// looked up, so a crafted path cannot escape the embedded set.
+const STATIC_FILES: [&str; 3] = ["index.html", "app.js", "style.css"];
+
+fn content_type(name: &str) -> &'static str {
+    match name {
+        "index.html" => "text/html; charset=utf-8",
+        "app.js" => "text/javascript",
+        "style.css" => "text/css",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Serve one static chat page file from the embedded copy. `None` when the
+/// name is unknown.
+pub(crate) fn static_asset(name: &str) -> Option<Response> {
+    if !STATIC_FILES.contains(&name) {
+        return None;
+    }
+    let body: Vec<u8> = match name {
+        "index.html" => INDEX_HTML.as_bytes().to_vec(),
+        "app.js" => APP_JS.as_bytes().to_vec(),
+        "style.css" => STYLE_CSS.as_bytes().to_vec(),
+        _ => return None,
+    };
+    Response::builder()
+        .header(axum::http::header::CONTENT_TYPE, content_type(name))
+        .body(Body::from(body))
+        .ok()
+}
+
+// ── The channel ──────────────────────────────────────────────────
+
+/// One `[channels.webapp.<alias>]` instance: its own listener, its own
+/// SQLite store under `<data_dir>/channels/webapp/<alias>.db`.
+pub struct WebAppChannel {
+    alias: String,
+    listen_addr: String,
+    data_dir: PathBuf,
+    /// Resolves inbound external peers from canonical state at use time; no
+    /// cache (AGENTS.md single-source-of-truth rule).
+    peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    /// Wakes in-process SSE streams on writes from this process.
+    notify: Arc<Notify>,
+    cancel: OnceLock<CancellationToken>,
+}
+
+impl WebAppChannel {
+    pub fn new(
+        alias: impl Into<String>,
+        config: &WebAppConfig,
+        data_dir: PathBuf,
+        peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        Self {
+            alias: alias.into(),
+            listen_addr: config.listen_addr.clone(),
+            data_dir,
+            peer_resolver,
+            notify: Arc::new(Notify::new()),
+            cancel: OnceLock::new(),
+        }
+    }
+
+    fn store_path(&self) -> PathBuf {
+        store::Store::db_path(&self.data_dir, &self.alias)
+    }
+
+    /// Open this alias's store. Called per operation so `send()` works on a
+    /// one-shot instance that never ran `listen()`; WAL plus `busy_timeout`
+    /// makes concurrent handles safe.
+    fn open_store(&self) -> Result<store::Store> {
+        store::Store::open(&self.store_path())
+    }
+
+    /// Startup configuration validation. Returns the first problem found;
+    /// callers log and propagate.
+    pub(crate) fn validate(&self) -> Result<()> {
+        // The channel serves plain HTTP; an unparseable bind address is a
+        // misconfiguration worth failing on before the listener starts.
+        self.listen_addr
+            .parse::<SocketAddr>()
+            .with_context(|| format!("webapp.{}: invalid listen_addr", self.alias))?;
+        Ok(())
+    }
+
+    /// The cancellation token handed out by the supervisor before `listen()`.
+    fn cancel_token(&self) -> CancellationToken {
+        self.cancel.get_or_init(CancellationToken::new).clone()
+    }
+}
+
+#[async_trait]
+impl Channel for WebAppChannel {
+    fn name(&self) -> &str {
+        "webapp"
+    }
+
+    async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
+        // Log-and-propagate: the supervisor turns a clean Err into a restart
+        // backoff, which is exactly right for a misconfigured instance.
+        self.validate().map_err(|err| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"error": format!("{err:#}")})),
+                "webapp: configuration invalid; listener not started"
+            );
+            err
+        })?;
+
+        let store = self.open_store()?;
+        let listener = tokio::net::TcpListener::bind(&self.listen_addr)
+            .await
+            .with_context(|| format!("failed to bind webapp listen_addr {}", self.listen_addr))?;
+        let bound = listener
+            .local_addr()
+            .map_or_else(|_| self.listen_addr.clone(), |addr| addr.to_string());
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start),
+            &format!("webapp.{alias}: listening on {bound}", alias = self.alias)
+        );
+        // Plain HTTP by design: make the exposure explicit whenever the bind
+        // address is reachable beyond loopback.
+        if self
+            .listen_addr
+            .parse::<SocketAddr>()
+            .is_ok_and(|addr| !addr.ip().is_loopback())
+        {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({"listen_addr": self.listen_addr.clone()})),
+                "webapp: serving plain HTTP beyond loopback; expose only on trusted networks or behind a TLS-terminating proxy"
+            );
+        }
+
+        let cancel = self.cancel_token();
+        let state = http::AppState {
+            alias: self.alias.clone(),
+            store: Arc::new(tokio::sync::Mutex::new(store)),
+            tx: Some(tx),
+            peer_resolver: self.peer_resolver.clone(),
+            notify: self.notify.clone(),
+            pair_limiter: Arc::new(pairing::PairRateLimiter::new()),
+            cancel: cancel.clone(),
+        };
+        let router = http::build_router(state);
+        serve::serve(listener, router, cancel).await
+    }
+
+    /// Store the outbound message and wake open streams. Works without
+    /// `listen()` having run: the store opens on demand.
+    async fn send(&self, message: &SendMessage) -> Result<()> {
+        if !pairing::valid_handle(&message.recipient) {
+            bail!(
+                "webapp.{alias}: recipient '{recipient}' is not a valid user handle",
+                alias = self.alias,
+                recipient = message.recipient
+            );
+        }
+        let mut store = self.open_store()?;
+        let id = store.insert_outbound_message(&message.recipient, &message.content)?;
+        self.notify.notify_waiters();
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Outbound)
+                .with_attrs(::serde_json::json!({"message_id": id})),
+            &format!(
+                "webapp.{alias}: outbound message {id} stored for '{recipient}'",
+                alias = self.alias,
+                recipient = message.recipient
+            )
+        );
+        Ok(())
+    }
+
+    /// Set/clear the status emoji on an inbound message (design §6.7).
+    /// Unknown message ids are not an error: the orchestrator races reactions
+    /// against message creation.
+    async fn add_reaction(&self, _channel_id: &str, message_id: &str, emoji: &str) -> Result<()> {
+        self.apply_reaction(message_id, Some(emoji))
+    }
+
+    async fn remove_reaction(
+        &self,
+        _channel_id: &str,
+        message_id: &str,
+        _emoji: &str,
+    ) -> Result<()> {
+        self.apply_reaction(message_id, None)
+    }
+
+    async fn health_check(&self) -> bool {
+        match self.open_store() {
+            Ok(store) => store.ping(),
+            Err(_) => false,
+        }
+    }
+
+    fn is_direct_message(&self, _msg: &ChannelMessage) -> bool {
+        true
+    }
+
+    fn self_handle(&self) -> Option<String> {
+        // The colon guarantees this can never equal a user handle.
+        Some(format!("webapp:{}", self.alias))
+    }
+
+    fn set_cancel_token(&self, token: CancellationToken) {
+        let _ = self.cancel.set(token);
+    }
+
+    fn uses_cancel_token(&self) -> bool {
+        true
+    }
+}
+
+impl WebAppChannel {
+    /// Shared body of `add_reaction`/`remove_reaction`: parse the id, apply,
+    /// record the event, wake streams.
+    fn apply_reaction(&self, message_id: &str, reaction: Option<&str>) -> Result<()> {
+        let Ok(parsed) = message_id.parse::<i64>() else {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+                    .with_attrs(::serde_json::json!({"message_id": message_id})),
+                "webapp: reaction addressed to a non-numeric message id; ignoring"
+            );
+            return Ok(());
+        };
+        if let Some(reaction) = reaction
+            && reaction.len() > MAX_REACTION_BYTES
+        {
+            bail!(
+                "webapp.{alias}: reaction exceeds {MAX_REACTION_BYTES} bytes",
+                alias = self.alias
+            );
+        }
+        let mut store = self.open_store()?;
+        let existed = store.set_reaction(parsed, reaction)?;
+        if !existed {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+                    .with_attrs(::serde_json::json!({"message_id": parsed})),
+                "webapp: reaction target is not an inbound message; ignoring"
+            );
+            return Ok(());
+        }
+        self.notify.notify_waiters();
+        Ok(())
+    }
+}
+
+impl ::zeroclaw_api::attribution::Attributable for WebAppChannel {
+    fn role(&self) -> ::zeroclaw_api::attribution::Role {
+        ::zeroclaw_api::attribution::Role::Channel(::zeroclaw_api::attribution::ChannelKind::WebApp)
+    }
+    fn alias(&self) -> &str {
+        &self.alias
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(listen_addr: &str) -> WebAppConfig {
+        WebAppConfig {
+            enabled: true,
+            listen_addr: listen_addr.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn channel(listen_addr: &str) -> WebAppChannel {
+        WebAppChannel::new(
+            "test",
+            &config(listen_addr),
+            PathBuf::from("/tmp/does-not-matter"),
+            Arc::new(Vec::new),
+        )
+    }
+
+    #[test]
+    fn static_names_are_fixed() {
+        // Nothing outside the fixed list is ever looked up: crafted paths
+        // and unknown names both miss.
+        assert!(static_asset("../secret").is_none());
+        assert!(static_asset("nope").is_none());
+    }
+
+    #[test]
+    fn embedded_assets_carry_their_content_types() {
+        let res = static_asset("index.html").expect("embedded");
+        assert_eq!(
+            res.headers()[axum::http::header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        let js = static_asset("app.js").expect("embedded");
+        assert_eq!(
+            js.headers()[axum::http::header::CONTENT_TYPE],
+            "text/javascript"
+        );
+    }
+
+    #[test]
+    fn self_handle_cannot_collide_with_a_user_handle() {
+        let ch = channel("127.0.0.1:8095");
+        // User handles match ^[a-z0-9][a-z0-9_-]{0,31}$ — no colons.
+        assert_eq!(ch.self_handle().as_deref(), Some("webapp:test"));
+        assert!(ch.is_direct_message(&ChannelMessage::default()));
+        assert_eq!(ch.name(), "webapp");
+    }
+
+    #[tokio::test]
+    async fn reactions_apply_to_inbound_messages_only() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let ch = WebAppChannel::new(
+            "test",
+            &config("127.0.0.1:8095"),
+            dir.path().to_path_buf(),
+            Arc::new(Vec::new),
+        );
+        // The channel opens its store on demand under its data_dir; seed a
+        // message through a second handle on the same database.
+        let db_path = store::Store::db_path(dir.path(), "test");
+        let (in_id, _) = {
+            let mut s = store::Store::open(&db_path).expect("store opens");
+            s.insert_inbound_message("alex", "hello", "cid-1")
+                .expect("inbound")
+        };
+
+        // Unknown and non-numeric ids are not errors: the orchestrator races
+        // reactions against message creation.
+        ch.add_reaction("webapp.test", "999999", "👍")
+            .await
+            .expect("unknown id ok");
+        ch.add_reaction("webapp.test", "not-a-number", "👍")
+            .await
+            .expect("non-numeric id ok");
+
+        ch.add_reaction("webapp.test", &in_id.to_string(), "👍")
+            .await
+            .expect("apply");
+        {
+            let s = store::Store::open(&db_path).expect("reopen");
+            let events = s.sync_events("alex", 0, 10).expect("sync");
+            let reaction = events
+                .iter()
+                .find(|e| e.kind == "reaction")
+                .expect("reaction event");
+            assert_eq!(reaction.message_id, in_id);
+        }
+
+        // Clearing works too.
+        ch.remove_reaction("webapp.test", &in_id.to_string(), "👍")
+            .await
+            .expect("remove");
+
+        // Reactions are capped at MAX_REACTION_BYTES (16) bytes.
+        let err = ch
+            .add_reaction("webapp.test", &in_id.to_string(), "😀😀😀😀😀")
+            .await
+            .expect_err("oversized emoji refused");
+        assert!(format!("{err:#}").contains("exceeds"), "{err}");
+    }
+}
