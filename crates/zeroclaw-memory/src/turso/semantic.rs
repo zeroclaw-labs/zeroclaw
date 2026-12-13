@@ -363,6 +363,48 @@ mod tests {
         m
     }
     #[tokio::test]
+    async fn retired_keys_reject_writes_without_losing_history() -> Result<()> {
+        for journal in [TursoJournalMode::Wal, TursoJournalMode::Mvcc] {
+            for hybrid in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let open = || {
+                    if hybrid {
+                        db_with_journal(dir.path(), journal)
+                    } else {
+                        TursoMemory::new(dir.path(), journal)
+                    }
+                };
+                let m = open();
+                m.store("old", "pilot vessel", Core, None).await?;
+                m.store("new", "pressed flowers", Core, None).await?;
+                let old = m.get("old").await?.unwrap();
+                let new = m.get("new").await?.unwrap();
+                m.supersede(std::slice::from_ref(&old.id), &new.id).await?;
+                let err = m.store("old", "violet", Core, None).await.unwrap_err();
+                assert!(err.to_string().contains("superseded"));
+                assert_eq!(m.get("old").await?.unwrap().content, old.content);
+                drop(m);
+
+                let reopened = open();
+                let history = reopened.get("old").await?.unwrap();
+                assert_eq!(history.id, old.id);
+                assert_eq!(history.content, old.content);
+                assert_eq!(history.superseded_by.as_deref(), Some(new.id.as_str()));
+                let hits = reopened.recall("*", 10, None, None, None).await?;
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].id, new.id);
+                assert!(
+                    reopened
+                        .recall("mariner", 10, None, None, None)
+                        .await?
+                        .is_empty()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_recall_admits_durable_rows_only_with_a_query_vector() -> Result<()> {
         use crate::MemoryCategory::{Conversation, Custom, Daily};
         let dir = tempfile::tempdir()?;
