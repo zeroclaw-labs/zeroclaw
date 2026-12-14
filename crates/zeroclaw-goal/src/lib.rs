@@ -16,6 +16,8 @@ pub mod accounting;
 pub mod checkpoint;
 pub mod child_fence;
 pub mod control;
+mod input;
+pub use input::GoalPendingInput;
 pub mod task;
 pub mod tool_pairing;
 

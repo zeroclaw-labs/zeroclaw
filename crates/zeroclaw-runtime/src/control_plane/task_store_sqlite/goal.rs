@@ -382,7 +382,84 @@ pub(super) fn converge_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn read_goal_extension(conn: &Connection, task_id: &str) -> Result<Option<GoalTaskRecord>> {
+    conn.query_row(
+            "SELECT task_id, objective, objective_revision, effective_token_limit, effective_cost_limit_usd,
+                    pause_reason, pause_description, blockers_json,
+                    pending_call_id, pending_call_epoch, pending_tool_batch_id,
+                    pending_tool_epoch, accounting_state
+             FROM goal_tasks WHERE task_id = ?1",
+            params![task_id],
+            row_to_goal_task,
+        )
+        .optional()
+        .context("get goal task")
+}
+
 impl SqliteTaskStore {
+    fn resume_checked(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        expected_epoch: i64,
+        owner_pid: u32,
+        owner_boot_id: &str,
+        selection: Option<(&str, &str)>,
+    ) -> Result<GoalTransitionResult> {
+        let mut conn = self.conn.lock();
+        let tx = if selection.is_some() {
+            // Lock before reading the pending question, not after validating the answer.
+            conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        } else {
+            conn.transaction()
+        }
+        .context("start guarded goal resume")?;
+        if let Some((id, answer)) = selection {
+            let goal = read_goal_extension(&tx, task_id)?;
+            let Some(input) = goal.and_then(|goal| goal.pending_input()) else {
+                return transition_failure(&tx, task_id);
+            };
+            if input.request_id != id || !input.choices.iter().any(|choice| choice == answer) {
+                return Ok(GoalTransitionResult::Stale);
+            }
+        }
+        let updated = tx.execute(
+            "UPDATE tasks
+                SET status = 'running', execution_epoch = execution_epoch + 1,
+                    owner_pid = ?4, owner_boot_id = ?5, heartbeat_at = NULL
+              WHERE id = ?1 AND kind = 'goal' AND session_id = ?2
+                AND status = 'paused' AND execution_epoch = ?3
+                AND execution_epoch < 9223372036854775807
+                AND EXISTS (
+                    SELECT 1 FROM goal_tasks
+                     WHERE task_id = tasks.id AND accounting_state = 'complete'
+                       AND pending_call_id IS NULL AND pending_call_epoch IS NULL
+                       AND pending_tool_batch_id IS NULL AND pending_tool_epoch IS NULL
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM goal_session_dispositions WHERE session_id = ?2
+                )",
+            params![
+                task_id,
+                session_id,
+                expected_epoch,
+                owner_pid as i64,
+                owner_boot_id
+            ],
+        )?;
+        if updated == 0 {
+            return transition_failure(&tx, task_id);
+        }
+        tx.execute(
+            "UPDATE goal_tasks
+                SET pause_reason = NULL, pause_description = NULL, blockers_json = '[]'
+              WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        tx.commit().context("commit guarded goal resume")?;
+        Ok(GoalTransitionResult::Applied)
+    }
+
     /// Fence a Goal interrupted by a previous daemon without reconstructing its
     /// process-local transcript. A pending operation is fail-closed; a settled
     /// operation becomes resumable after restart.
@@ -1106,18 +1183,7 @@ impl GoalTaskRegistry for SqliteTaskStore {
     }
 
     async fn get_goal_task(&self, task_id: &str) -> Result<Option<GoalTaskRecord>> {
-        let conn = self.conn.lock();
-        conn.query_row(
-            "SELECT task_id, objective, objective_revision, effective_token_limit, effective_cost_limit_usd,
-                    pause_reason, pause_description, blockers_json,
-                    pending_call_id, pending_call_epoch, pending_tool_batch_id,
-                    pending_tool_epoch, accounting_state
-             FROM goal_tasks WHERE task_id = ?1",
-            params![task_id],
-            row_to_goal_task,
-        )
-        .optional()
-        .context("get goal task")
+        read_goal_extension(&self.conn.lock(), task_id)
     }
 
     async fn update_goal_limits(
@@ -1438,13 +1504,14 @@ impl GoalTaskRegistry for SqliteTaskStore {
         expected_epoch: i64,
         pause: GoalPauseState,
     ) -> Result<GoalTransitionResult> {
-        let require_clean_stop = matches!(
-            pause.reason,
-            GoalPauseReason::ContextWindow
-                | GoalPauseReason::PendingToolApproval
-                | GoalPauseReason::IdenticalToolOutput
-                | GoalPauseReason::TurnTimeout
-        );
+        let require_clean_stop = pause.blockers.iter().any(|b| b.input_revision.is_some())
+            || matches!(
+                pause.reason,
+                GoalPauseReason::ContextWindow
+                    | GoalPauseReason::PendingToolApproval
+                    | GoalPauseReason::IdenticalToolOutput
+                    | GoalPauseReason::TurnTimeout
+            );
         let reason = pause_reason_to_db(pause.reason)?;
         let blockers = blockers_to_db(&pause.blockers)?;
         let dispatch_gate = self.goal_dispatch_gates.gate(session_id).lock_owned().await;
@@ -1493,43 +1560,33 @@ impl GoalTaskRegistry for SqliteTaskStore {
         owner_pid: u32,
         owner_boot_id: &str,
     ) -> Result<GoalTransitionResult> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction().context("start guarded goal resume")?;
-        let updated = tx.execute(
-            "UPDATE tasks
-                SET status = 'running', execution_epoch = execution_epoch + 1,
-                    owner_pid = ?4, owner_boot_id = ?5, heartbeat_at = NULL
-              WHERE id = ?1 AND kind = 'goal' AND session_id = ?2
-                AND status = 'paused' AND execution_epoch = ?3
-                AND execution_epoch < 9223372036854775807
-                AND EXISTS (
-                    SELECT 1 FROM goal_tasks
-                     WHERE task_id = tasks.id AND accounting_state = 'complete'
-                       AND pending_call_id IS NULL AND pending_call_epoch IS NULL
-                       AND pending_tool_batch_id IS NULL AND pending_tool_epoch IS NULL
-                )
-                AND NOT EXISTS (
-                    SELECT 1 FROM goal_session_dispositions WHERE session_id = ?2
-                )",
-            params![
-                task_id,
-                session_id,
-                expected_epoch,
-                owner_pid as i64,
-                owner_boot_id
-            ],
-        )?;
-        if updated == 0 {
-            return transition_failure(&tx, task_id);
-        }
-        tx.execute(
-            "UPDATE goal_tasks
-                SET pause_reason = NULL, pause_description = NULL, blockers_json = '[]'
-              WHERE task_id = ?1",
-            params![task_id],
-        )?;
-        tx.commit().context("commit guarded goal resume")?;
-        Ok(GoalTransitionResult::Applied)
+        self.resume_checked(
+            task_id,
+            session_id,
+            expected_epoch,
+            owner_pid,
+            owner_boot_id,
+            None,
+        )
+    }
+
+    async fn resume_session_goal_with_input(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        expected_epoch: i64,
+        owner_pid: u32,
+        owner_boot_id: &str,
+        selection: (&str, &str),
+    ) -> Result<GoalTransitionResult> {
+        self.resume_checked(
+            task_id,
+            session_id,
+            expected_epoch,
+            owner_pid,
+            owner_boot_id,
+            Some(selection),
+        )
     }
 
     async fn finish_session_goal(
@@ -2344,6 +2401,7 @@ mod tests {
                 pause_reason: Some(GoalPauseReason::NeedsUserInput),
                 pause_description: Some("waiting for operator".into()),
                 blockers: vec![GoalBlocker {
+                    input_revision: None,
                     kind: GoalBlockerKind::NeedsUserInput,
                     message: "Need operator answer".into(),
                     payload: Some(serde_json::json!({"question": "continue?"})),
@@ -2536,6 +2594,87 @@ mod tests {
             .await
             .expect_err("legacy negative token limits must not inflate to u64");
         assert!(format!("{err:#}").contains("get goal task"));
+    }
+
+    #[tokio::test]
+    async fn ask_user_selection_survives_reopen_and_resumes_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let session = "rpc_input";
+        let id = "goal-input";
+        let store = SqliteTaskStore::new(directory.path()).unwrap();
+        let mut task = rec(id, "main", 1, "boot-1");
+        task.kind = TaskKind::Goal;
+        task.session_id = Some(session.to_owned());
+        task.execution_epoch = 1;
+        let applied = GoalTransitionResult::Applied;
+        assert_eq!(
+            store
+                .create_or_replace_session_goal(task, goal_record(id, "Reconcile the plan"))
+                .await
+                .unwrap(),
+            applied
+        );
+        let request = uuid::Uuid::new_v4().to_string();
+        let pause = GoalPauseState {
+            reason: GoalPauseReason::NeedsUserInput,
+            description: None,
+            blockers: vec![GoalBlocker {
+                kind: GoalBlockerKind::NeedsUserInput,
+                message: "Waiting".into(),
+                input_revision: Some(1),
+                payload: Some(
+                    serde_json::json!({"request_id": request, "question":"Amend?", "choices":["Yes","No"]}),
+                ),
+            }],
+        };
+        assert_eq!(
+            store
+                .pause_session_goal(id, session, 1, pause.clone())
+                .await
+                .unwrap(),
+            applied
+        );
+        drop(store);
+        let store = SqliteTaskStore::new(directory.path()).unwrap();
+        let select = |epoch, pair| {
+            store.resume_session_goal_with_input(id, session, epoch, 1, "boot-2", pair)
+        };
+        let stale = GoalTransitionResult::Stale;
+        assert_eq!(select(2, ("old", "Yes")).await.unwrap(), stale);
+        assert_eq!(select(2, (request.as_str(), "Other")).await.unwrap(), stale);
+        assert_eq!(select(2, (request.as_str(), "Yes")).await.unwrap(), applied);
+        assert_eq!(select(2, (request.as_str(), "Yes")).await.unwrap(), stale);
+        assert!(
+            store
+                .get_goal_task(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .blockers
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .pause_session_goal(id, session, 3, pause)
+                .await
+                .unwrap(),
+            applied
+        );
+        assert_eq!(
+            store
+                .update_session_goal_objective(id, session, None, 4, 1, "Revised")
+                .await
+                .unwrap(),
+            applied
+        );
+        assert_eq!(select(4, (request.as_str(), "Yes")).await.unwrap(), stale);
+        assert_eq!(
+            store
+                .resume_session_goal(id, session, 4, 1, "boot-2")
+                .await
+                .unwrap(),
+            applied
+        );
     }
 
     #[tokio::test]

@@ -3796,6 +3796,7 @@ mod tests {
             reason: GoalPauseReason::NeedsUserInput,
             description: Some("retain the exact operator answer boundary".into()),
             blockers: vec![GoalBlocker {
+                input_revision: None,
                 kind: GoalBlockerKind::NeedsUserInput,
                 message: "opaque blocker".into(),
                 payload: Some(serde_json::json!({"opaque": ["value", 42]})),

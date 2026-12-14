@@ -211,9 +211,15 @@ impl GoalIngressPrincipal {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct InputSelection {
+    expected_request_id: Option<String>,
+}
+
 /// Trusted authority supplied alongside a parsed [`GoalCommand`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct GoalIngressContext {
+    input_selection: Option<Arc<InputSelection>>,
     session_key: GoalSessionKey,
     agent: String,
     route: String,
@@ -252,11 +258,20 @@ impl GoalIngressContext {
         session_key.validate_canonical()?;
         principal.validate()?;
         Ok(Self {
+            input_selection: None,
             session_key,
             agent: required("Goal ingress agent", agent.into())?,
             route: required("Goal ingress route", route.into())?,
             principal,
         })
+    }
+
+    /// Per-command negotiation, carried through deferred admission. Not a grant.
+    pub fn with_input_selection(mut self, expected_request_id: Option<String>) -> Self {
+        self.input_selection = Some(Arc::new(InputSelection {
+            expected_request_id,
+        }));
+        self
     }
 
     pub fn session_key(&self) -> &GoalSessionKey {
@@ -792,6 +807,9 @@ Choose exactly one decision:
   prerequisite to continuing. For a required user decision, the worker's
   report must visibly ask for that decision; otherwise choose continue and
   direct the worker to ask. Missing verifier context is not a user blocker.
+  A request for authorization to reconcile a locked plan with changed
+  requirements is a blocker if further work needs it. Unfinished work does
+  not imply permission to proceed. An optional expansion is not a blocker.
   For a true blocker, give the concrete dependency or action required to
   continue, not a paraphrase of the worker's report.
 
@@ -884,6 +902,7 @@ mod goal_failure_reason_tests {
 #[derive(Clone, PartialEq, Eq)]
 pub enum GoalExecutionNotice {
     Completed,
+    PausedForInput,
     /// A committed verifier pause and its first actionable blocker, if concise.
     /// The detail remains untrusted; hosts must apply their output protections.
     PausedForBlocker {
@@ -899,6 +918,7 @@ impl fmt::Debug for GoalExecutionNotice {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Completed => formatter.write_str("Completed"),
+            Self::PausedForInput => formatter.write_str("PausedForInput"),
             Self::PausedForBlocker { .. } => formatter.write_str("PausedForBlocker"),
             Self::PausedForLocalStop(kind) => formatter
                 .debug_tuple("PausedForLocalStop")
@@ -1922,6 +1942,9 @@ pub enum GoalPendingAction {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct GoalStatusProjection {
+    /// Negotiated, authorized ZeroCode status only. Never implicitly serialized.
+    #[serde(skip)]
+    pub pending_input: Option<Box<crate::GoalPendingInput>>,
     pub task_id: String,
     /// Set only in response to an authorized explicit status request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1941,6 +1964,7 @@ impl GoalStatusProjection {
     fn from_parts(task: &TaskRecord, goal: GoalTaskRecord) -> Self {
         let resumable = goal_is_resumable(task, &goal);
         Self {
+            pending_input: None,
             task_id: task.id.clone(),
             objective: None,
             status: task.status,
@@ -1952,6 +1976,23 @@ impl GoalStatusProjection {
             resumable,
             usage_totals: None,
         }
+    }
+}
+
+fn projected_input(
+    ingress: &GoalIngressContext,
+    status: bool,
+    task: &TaskRecord,
+    goal: &GoalTaskRecord,
+) -> Option<Box<crate::GoalPendingInput>> {
+    if status
+        && ingress.input_selection.is_some()
+        && ingress.surface() == GoalSurface::ZeroCode
+        && goal_is_resumable(task, goal)
+    {
+        goal.pending_input().map(Box::new)
+    } else {
+        None
     }
 }
 
@@ -2159,7 +2200,10 @@ impl GoalController {
                 self.set_budget(submission.ingress(), *selection).await
             }
             GoalCommand::Pause { .. } => self.pause(submission.ingress()).await,
-            GoalCommand::Resume { .. } => self.resume(settings, submission.ingress(), guard).await,
+            GoalCommand::Resume { response } => {
+                self.resume(settings, submission.ingress(), response.as_deref(), guard)
+                    .await
+            }
             GoalCommand::Cancel => self.cancel(submission.ingress()).await,
         }
     }
@@ -2479,6 +2523,7 @@ impl GoalController {
         &self,
         settings: &GoalHostSettings<'_>,
         ingress: &GoalIngressContext,
+        response: Option<&str>,
         mut guard: Option<&mut GoalLaunchGuard>,
     ) -> Result<GoalResponse> {
         settings.require_execution_admissible()?;
@@ -2504,17 +2549,36 @@ impl GoalController {
             return self.resume_stale_response(ingress, &session_id).await;
         };
         let scope = GoalExecutionScope::new(task.id.clone(), session_id.clone(), next_epoch)?;
-        match self
-            .registry
-            .resume_session_goal(
-                &task.id,
-                &session_id,
-                task.execution_epoch,
-                settings.owner_pid,
-                &settings.owner_boot_id,
-            )
-            .await?
-        {
+        let expected = ingress
+            .input_selection
+            .as_ref()
+            .and_then(|input| input.expected_request_id.as_deref());
+        let transition = if let Some(request_id) = expected {
+            let Some(answer) = response else {
+                return Ok(GoalResponse::Stale);
+            };
+            self.registry
+                .resume_session_goal_with_input(
+                    &task.id,
+                    &session_id,
+                    task.execution_epoch,
+                    settings.owner_pid,
+                    &settings.owner_boot_id,
+                    (request_id, answer),
+                )
+                .await?
+        } else {
+            self.registry
+                .resume_session_goal(
+                    &task.id,
+                    &session_id,
+                    task.execution_epoch,
+                    settings.owner_pid,
+                    &settings.owner_boot_id,
+                )
+                .await?
+        };
+        match transition {
             GoalTransitionResult::Applied => {
                 if let Some(guard) = guard.as_deref_mut() {
                     guard.arm(scope)?;
@@ -2529,6 +2593,7 @@ impl GoalController {
                 )
                 .await
             }
+            GoalTransitionResult::Stale if expected.is_some() => Ok(GoalResponse::Stale),
             GoalTransitionResult::Stale => self.resume_stale_response(ingress, &session_id).await,
             GoalTransitionResult::Missing => Ok(GoalResponse::Stale),
         }
@@ -2682,8 +2747,10 @@ impl GoalController {
             {
                 return Ok(None);
             }
+            let pending_input = projected_input(ingress, include_objective, task, &goal);
             let objective = include_objective.then(|| goal.objective.clone());
             let mut projection = GoalStatusProjection::from_parts(task, goal);
+            projection.pending_input = pending_input;
             projection.objective = objective;
             return Ok(Some(projection));
         };
@@ -2708,8 +2775,10 @@ impl GoalController {
         let totals = totals.map(|totals| {
             mark_stale_totals_if_state_changed(totals, task, &current, &goal, &current_goal)
         });
+        let pending_input = projected_input(ingress, include_objective, &current, &current_goal);
         let objective = include_objective.then(|| current_goal.objective.clone());
         let mut projection = GoalStatusProjection::from_parts(&current, current_goal);
+        projection.pending_input = pending_input;
         projection.objective = objective;
         projection.usage_totals = totals;
         Ok(Some(projection))
@@ -3252,6 +3321,7 @@ mod tests {
             pause_reason: Some(GoalPauseReason::NeedsUserInput),
             pause_description: Some("Choose the target environment.".to_owned()),
             blockers: vec![crate::task::GoalBlocker {
+                input_revision: None,
                 kind: crate::task::GoalBlockerKind::NeedsUserInput,
                 message: "Which environment should receive the change?".to_owned(),
                 payload: None,
@@ -3295,6 +3365,7 @@ mod tests {
                 task_id: task.id.clone(),
                 pause_description: Some("private pause detail".to_owned()),
                 blockers: vec![crate::task::GoalBlocker {
+                    input_revision: None,
                     kind: crate::task::GoalBlockerKind::NeedsUserInput,
                     message: "private blocker request".to_owned(),
                     payload: None,

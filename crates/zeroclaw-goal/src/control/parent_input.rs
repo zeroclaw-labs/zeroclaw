@@ -92,7 +92,11 @@ impl GoalParentTurnInput {
              succinctly, without copying unrelated history. The verifier receives \
              only the objective and your final report. If a decision from the user \
              is necessary to finish, ask the user directly in your visible reply \
-             before claiming the Goal is complete.\
+             before claiming the Goal is complete. When authorization, clarification \
+             or a decision is required to proceed, use ask_user if available before \
+             doing that work. Include enough context and meaningful choices when \
+             appropriate. Otherwise ask visibly in your response. Never use ask_user \
+             for optional suggestions, rhetorical questions or progress reports.\
              {confirmation_guidance}{OBJECTIVE_OPEN}{}{OBJECTIVE_CLOSE}",
             self.objective
         ))

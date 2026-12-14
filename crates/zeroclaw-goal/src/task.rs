@@ -325,6 +325,10 @@ pub enum GoalPauseReason {
 /// Free-form text is only explanatory. Policy branches on `kind` and payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalBlocker {
+    /// Only the controller sets this on a successful native input request.
+    /// Verifier-supplied JSON lives inside payload and cannot supply provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_revision: Option<i64>,
     /// Machine-readable blocker class used for policy and resume routing.
     pub kind: GoalBlockerKind,
     /// Human-readable explanation of the blocker.
@@ -606,6 +610,20 @@ pub trait GoalTaskRegistry: Send + Sync {
         owner_pid: u32,
         owner_boot_id: &str,
     ) -> anyhow::Result<GoalTransitionResult>;
+
+    /// Atomic conditional resume. Registries without this support must never
+    /// silently fall back to an unconditional transition.
+    async fn resume_session_goal_with_input(
+        &self,
+        _task_id: &str,
+        _session_id: &str,
+        _expected_epoch: i64,
+        _owner_pid: u32,
+        _owner_boot_id: &str,
+        _selection: (&str, &str),
+    ) -> anyhow::Result<GoalTransitionResult> {
+        Ok(GoalTransitionResult::Stale)
+    }
 
     /// Complete a lifecycle transition only for the exact running or paused
     /// Goal epoch. Terminal state remains owned by the task record. This method

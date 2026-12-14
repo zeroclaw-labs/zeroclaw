@@ -6,7 +6,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -19,6 +19,7 @@ tokio::task_local! {
 struct GoalChildFence {
     permits: Arc<Semaphore>,
     accepts_children: bool,
+    input: OnceLock<crate::GoalPendingInput>,
 }
 
 impl GoalChildFence {
@@ -26,6 +27,7 @@ impl GoalChildFence {
         Arc::new(Self {
             permits: Arc::new(Semaphore::new(1)),
             accepts_children: true,
+            input: OnceLock::new(),
         })
     }
 
@@ -33,6 +35,7 @@ impl GoalChildFence {
         Arc::new(Self {
             permits: Arc::new(Semaphore::new(0)),
             accepts_children: false,
+            input: OnceLock::new(),
         })
     }
 
@@ -69,6 +72,30 @@ pub fn is_goal_scoped() -> bool {
         .unwrap_or(false)
 }
 
+/// Called only by the authorized native ask_user dispatch. Neither a tool
+/// result string nor a verifier payload can populate this slot.
+pub fn request_input(question: String, choices: Vec<String>) -> Result<()> {
+    let fence = GOAL_CHILD_FENCE
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+        .filter(|fence| fence.accepts_children)
+        .ok_or_else(|| anyhow::Error::msg("Only the Goal parent can request input"))?;
+    let input = crate::GoalPendingInput::new(question, choices)?;
+    fence
+        .input
+        .set(input)
+        .map_err(|_| anyhow::Error::msg("Goal input already requested"))
+}
+
+/// The current turn's accepted request, not a pending answer queue.
+pub fn pending_input() -> Option<crate::GoalPendingInput> {
+    GOAL_CHILD_FENCE
+        .try_with(|fence| fence.as_ref()?.input.get().cloned())
+        .ok()
+        .flatten()
+}
+
 /// Installs an open child-admission scope for one isolated Goal parent turn.
 pub async fn scope_goal_parent<F: Future>(future: F) -> F::Output {
     GOAL_CHILD_FENCE
@@ -94,6 +121,21 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{admit_goal_child, scope_goal_child, scope_goal_parent};
+
+    #[tokio::test]
+    async fn ask_user_is_parent_only_and_single_use() {
+        let ask = || super::request_input("Amend the plan?".into(), vec![]);
+        assert!(ask().is_err());
+        scope_goal_parent(async {
+            scope_goal_child(Box::pin(async { assert!(ask().is_err()) })).await;
+            assert!(super::pending_input().is_none());
+            ask().unwrap();
+            assert!(ask().is_err());
+            assert_eq!(super::pending_input().unwrap().question, "Amend the plan?");
+        })
+        .await;
+        assert!(super::pending_input().is_none());
+    }
 
     #[tokio::test]
     async fn parent_scope_serializes_foreground_children() {

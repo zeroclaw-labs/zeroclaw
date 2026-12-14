@@ -12679,6 +12679,7 @@ mod goal_response_render_tests {
     #[test]
     fn paused_goal_response_renders_controller_projection() {
         let response = GoalResponse::Paused(GoalStatusProjection {
+            pending_input: None,
             task_id: "goal-1".to_owned(),
             objective: None,
             status: TaskStatus::Paused,
@@ -12704,6 +12705,7 @@ mod goal_response_render_tests {
     #[test]
     fn matrix_status_renders_known_totals_before_incomplete_usage_notes() {
         let response = GoalResponse::Paused(GoalStatusProjection {
+            pending_input: None,
             task_id: "goal-1".to_owned(),
             objective: None,
             status: TaskStatus::Paused,
@@ -12745,6 +12747,7 @@ mod goal_response_render_tests {
             (TaskStatus::TimedOut, "⚠️", "timed out"),
         ] {
             let response = GoalResponse::Status(GoalStatusProjection {
+                pending_input: None,
                 task_id: "goal-1".to_owned(),
                 objective: None,
                 status,
@@ -12777,6 +12780,7 @@ mod goal_response_render_tests {
             (TaskStatus::TimedOut, "⚠️", "goal-mode-status-timed-out"),
         ] {
             let rendered = render_goal_response(&GoalResponse::Status(GoalStatusProjection {
+                pending_input: None,
                 task_id: "goal-1".to_owned(),
                 objective: None,
                 status,
@@ -12810,6 +12814,7 @@ mod goal_response_render_tests {
             ),
         ] {
             let rendered = render_goal_response(&GoalResponse::Status(GoalStatusProjection {
+                pending_input: None,
                 task_id: "goal-1".to_owned(),
                 objective: None,
                 status: TaskStatus::Running,
@@ -12863,6 +12868,7 @@ mod goal_response_render_tests {
             ),
         ] {
             let rendered = render_goal_response(&GoalResponse::Status(GoalStatusProjection {
+                pending_input: None,
                 task_id: "goal-1".to_owned(),
                 objective: None,
                 status: TaskStatus::Paused,

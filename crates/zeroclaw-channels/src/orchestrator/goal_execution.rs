@@ -2373,6 +2373,7 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
         });
         let key = match &notice {
             GoalExecutionNotice::Completed => "goal-mode-completed",
+            GoalExecutionNotice::PausedForInput => "goal-mode-paused-input",
             GoalExecutionNotice::PausedForBlocker { .. } => "goal-mode-paused-blocked",
             GoalExecutionNotice::PausedForReload => "goal-mode-paused-reload",
             GoalExecutionNotice::PausedForLocalStop(kind) => match kind {

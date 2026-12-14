@@ -1864,6 +1864,13 @@ goal-mode-budget-updated = 📝 Goal budget updated.
 goal-mode-paused = ⏸️ Goal paused.
 goal-mode-pause-pending = ⏳ Goal pause accepted; waiting for the active operation to settle.
 goal-mode-tool-batch-interrupted = ⏸️ Goal execution was interrupted before the next tool batch started.
+goal-mode-input-accepted = Question accepted. No answer has been received.
+goal-mode-input-invalid = Provide a nonblank question and, optionally, a list of nonblank choices.
+goal-mode-input-parent-only = Only the Goal parent can ask the user directly. Report required decisions to the parent.
+goal-mode-input-heading = ❓ Your input is required:
+goal-mode-paused-input = ⏸️ Goal paused. Waiting for your answer.
+    { "**" }Next:** `/goal resume <response>`
+rpc-goal-invalid-selection = Invalid or unsupported Goal answer. Check /goal status and use /goal resume <response>.
 goal-mode-paused-blocked = ⏸️ Goal paused: resolution is required before it can continue.
 goal-mode-paused-blocked-detail = ⏸️ Goal paused. Needed to continue: { $detail }
 goal-mode-paused-reload = ⏸️ Goal paused for daemon reload or restart. Run /goal resume to continue.

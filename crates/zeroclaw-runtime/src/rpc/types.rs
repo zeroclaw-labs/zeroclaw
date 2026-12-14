@@ -398,6 +398,7 @@ mod tests {
         let projection = zeroclaw_goal::control::GoalStatusProjection {
             task_id: "goal-fixture".into(),
             objective: None,
+            pending_input: None,
             status: TaskStatus::Failed,
             execution_epoch: 2,
             token_limit: None,

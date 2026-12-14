@@ -648,6 +648,7 @@ impl GoalOperationAccountant {
             reason: GoalPauseReason::BudgetExhausted,
             description: Some("Goal usage has reached its effective budget".to_owned()),
             blockers: vec![GoalBlocker {
+                input_revision: None,
                 kind: GoalBlockerKind::Budget,
                 message: "Increase the Goal budget, then resume explicitly.".to_owned(),
                 payload: None,

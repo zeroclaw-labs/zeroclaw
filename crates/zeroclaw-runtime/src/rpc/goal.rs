@@ -959,6 +959,7 @@ fn goal_notice_update(
             },
         ),
         GoalExecutionNotice::PausedForBlocker { .. } => pause(None),
+        GoalExecutionNotice::PausedForInput => pause(Some(GoalPauseReason::NeedsUserInput)),
         GoalExecutionNotice::PausedForLocalStop(kind) => pause(Some(kind.pause_reason())),
         GoalExecutionNotice::PausedForReload => pause(Some(GoalPauseReason::DaemonRestart)),
         GoalExecutionNotice::Failed(reason) => (

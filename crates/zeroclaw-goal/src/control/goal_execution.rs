@@ -81,6 +81,7 @@ pub(super) const MAX_VERIFIER_BLOCKER_PAYLOAD_BYTES: usize = 4_096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoalExecutionOutcome {
     Completed,
+    PausedForInput,
     VerifierBlocked,
     PausedForLocalStop,
     /// The admitted operation settled after its exact task/epoch was fenced.
@@ -2488,9 +2489,9 @@ impl GoalExecutionSupervisor {
         // Budget refusal and external lifecycle actions both report Fenced.
         // Only the durable budget pause proves that this was a self-pause.
         let self_paused = match outcome {
-            GoalExecutionOutcome::VerifierBlocked | GoalExecutionOutcome::PausedForLocalStop => {
-                true
-            }
+            GoalExecutionOutcome::PausedForInput
+            | GoalExecutionOutcome::VerifierBlocked
+            | GoalExecutionOutcome::PausedForLocalStop => true,
             GoalExecutionOutcome::Fenced => {
                 goal.pause_reason == Some(GoalPauseReason::BudgetExhausted)
             }
@@ -3811,6 +3812,7 @@ impl GoalExecutionEngine {
                 };
                 working_revision = Some(revision);
             }
+            let mut requested_input = None;
             let (parent_result, pairing_result) = crate::child_fence::scope_goal_parent(
                 crate::tool_pairing::scope_goal_tool_pairing(
                     Arc::clone(&self.registry),
@@ -3829,6 +3831,7 @@ impl GoalExecutionEngine {
                                         },
                                     )
                                     .await;
+                                requested_input = crate::child_fence::pending_input();
                                 let rows =
                                     super::GOAL_PARENT_CHECKPOINT_ROWS.with(|rows| rows.take());
                                 (parent_result, rows)
@@ -4120,11 +4123,42 @@ impl GoalExecutionEngine {
             {
                 return Ok(GoalExecutionOutcome::Fenced);
             }
-            if self
+            let current_revision = self
                 .objective_revision_after_operation(scope, &mut error_report)
-                .await?
-                != revision
-            {
+                .await?;
+            if let Some(input) = requested_input {
+                // This checkpoint serializes the controller decision; it has
+                // not admitted a verifier model call. Preserve the original
+                // revision even if a queued edit invalidated the choices.
+                let pause = input.pause(revision)?;
+                match self
+                    .registry
+                    .pause_session_goal(
+                        scope.task_id(),
+                        scope.session_id(),
+                        scope.execution_epoch(),
+                        pause,
+                    )
+                    .await
+                {
+                    Ok(GoalTransitionResult::Applied) => {
+                        lease
+                            .publish_goal_notice(GoalExecutionNotice::PausedForInput)
+                            .await?;
+                        return Ok(GoalExecutionOutcome::PausedForInput);
+                    }
+                    Ok(GoalTransitionResult::Stale | GoalTransitionResult::Missing) => {
+                        return Ok(GoalExecutionOutcome::Fenced);
+                    }
+                    Err(error) => {
+                        let failure = self
+                            .fail_with(scope, LIFECYCLE_PERSISTENCE_FAILED, error)
+                            .await;
+                        return Err(report_transition_error(&mut error_report, failure));
+                    }
+                }
+            }
+            if current_revision != revision {
                 continue;
             }
 
@@ -4642,6 +4676,7 @@ impl GoalExecutionEngine {
                 reason: GoalPauseReason::BudgetExhausted,
                 description: Some(message.to_owned()),
                 blockers: vec![GoalBlocker {
+                    input_revision: None,
                     kind: GoalBlockerKind::Budget,
                     message: message.to_owned(),
                     payload: None,
@@ -5325,6 +5360,7 @@ fn parse_verifier_response(raw: &str) -> Result<VerifierDecision> {
                     .blockers
                     .into_iter()
                     .map(|blocker| GoalBlocker {
+                        input_revision: None,
                         kind: blocker.kind.into(),
                         message: blocker.message,
                         payload: blocker.payload,
@@ -7559,6 +7595,7 @@ mod tests {
         let detail = |message: &str, candidate: &str| {
             verifier_pause_notice_detail(
                 &[GoalBlocker {
+                    input_revision: None,
                     kind: GoalBlockerKind::ExternalDependency,
                     message: message.to_owned(),
                     payload: None,
@@ -7581,6 +7618,7 @@ mod tests {
     #[test]
     fn verifier_blocker_kind_controls_the_durable_pause_reason() {
         let blocker = |kind| GoalBlocker {
+            input_revision: None,
             kind,
             message: "request".to_owned(),
             payload: None,

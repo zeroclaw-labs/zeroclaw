@@ -27,6 +27,7 @@ struct Script {
     notices: AtomicUsize,
     hold_verifier: AtomicBool,
     continue_verifier: AtomicBool,
+    ask_user: std::sync::Mutex<Option<Vec<String>>>,
     next_verifier_response: std::sync::Mutex<Option<&'static str>>,
     next_parent_candidate: std::sync::Mutex<Option<&'static str>>,
     observe_next_parent: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<GoalParentTurn>>>,
@@ -72,6 +73,7 @@ impl Default for Script {
             notices: AtomicUsize::new(0),
             hold_verifier: AtomicBool::new(false),
             continue_verifier: AtomicBool::new(false),
+            ask_user: std::sync::Mutex::new(None),
             next_verifier_response: std::sync::Mutex::new(None),
             next_parent_candidate: std::sync::Mutex::new(None),
             observe_next_parent: std::sync::Mutex::new(None),
@@ -259,6 +261,12 @@ impl GoalSessionExecutionLease for WorkerLease {
         self.script.parent_calls.fetch_add(1, Ordering::SeqCst);
         self.script.entered.add_permits(1);
         self.script.release.acquire().await?.forget();
+        if let Some(choices) = self.script.ask_user.lock().unwrap().take() {
+            zeroclaw_goal::child_fence::request_input(
+                "May I amend the locked plan?".into(),
+                choices,
+            )?;
+        }
         if let Some((state, pending, fake)) = *self.script.parent_accounting_error.lock().unwrap() {
             let failure = if pending {
                 GoalAccountingFailure::incomplete(state, pending)
@@ -6611,6 +6619,103 @@ async fn paused_start_waits_for_ordinary_turn_without_launching_a_worker() {
 }
 
 #[tokio::test]
+async fn ask_user_pauses_before_verification_even_if_the_verifier_would_continue() {
+    for choices in [vec![], vec!["Approve".into(), "Keep the plan".into()]] {
+        check_input_pause(choices).await;
+    }
+}
+
+async fn check_input_pause(choices: Vec<String>) {
+    let (driver, _ingress, registry, _supervisor) = running_worker().await;
+    let script = &driver.script;
+    *script.ask_user.lock().unwrap() = Some(choices.clone());
+    script.continue_verifier.store(true, Ordering::SeqCst);
+    *script.next_parent_candidate.lock().unwrap() = Some(if choices.is_empty() {
+        "May I amend the locked plan?"
+    } else {
+        "May I amend the locked plan?\n1. Approve\n2. Keep the plan"
+    });
+    script.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while script.events.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("input pause must not wait for verification");
+    let input = registry
+        .0
+        .lock()
+        .unwrap()
+        .goal
+        .as_ref()
+        .unwrap()
+        .pending_input()
+        .unwrap();
+    assert_eq!(input.choices, choices);
+    assert_eq!(input.question, "May I amend the locked plan?");
+    assert_eq!(
+        script.events.lock().unwrap().as_slice(),
+        &[FailureEvent::Notice(GoalExecutionNotice::PausedForInput)]
+    );
+    assert_eq!(
+        registry.0.lock().unwrap().task.as_ref().unwrap().status,
+        TaskStatus::Paused
+    );
+    assert_eq!(script.parent_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(script.published.load(Ordering::SeqCst), 1);
+    assert_eq!(script.verified.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn ask_user_does_not_replace_a_competing_transition_or_publish_a_false_pause() {
+    use support::PauseWinner;
+    use zeroclaw_goal::{GoalPauseReason, GoalPauseState};
+
+    for winner in [
+        PauseWinner::Finish(TaskStatus::Cancelled),
+        PauseWinner::Pause(GoalPauseState {
+            reason: GoalPauseReason::OperatorPaused,
+            description: None,
+            blockers: vec![],
+        }),
+        PauseWinner::Delete,
+    ] {
+        let (driver, ingress, registry, supervisor) = running_worker().await;
+        let session = ingress.session_key().durable_id();
+        let expected = match &winner {
+            PauseWinner::Finish(status) => Some(*status),
+            PauseWinner::Pause(_) => Some(TaskStatus::Paused),
+            PauseWinner::Delete => None,
+        };
+        registry.0.lock().unwrap().pause_winner = Some(winner);
+        let script = &driver.script;
+        *script.ask_user.lock().unwrap() = Some(vec![]);
+        *script.next_parent_candidate.lock().unwrap() = Some("May I amend the locked plan?");
+        script.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !supervisor.worker_completed_for_session(&session).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("losing the pause race must end the worker");
+        let state = registry.0.lock().unwrap();
+        assert_eq!(state.pause_calls, 1);
+        assert_eq!(state.task.as_ref().map(|t| t.status), expected);
+        assert!(
+            state
+                .goal
+                .as_ref()
+                .is_none_or(|goal| goal.pending_input().is_none())
+        );
+        assert_eq!(script.parent_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(script.verified.load(Ordering::SeqCst), 0);
+        assert!(script.events.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn ambiguous_report_continues_once_before_a_scripted_completion_or_blocker() {
     use zeroclaw_goal::control::{goal_parent_turn_input, goal_verifier_feedback_message};
 
@@ -7984,6 +8089,7 @@ async fn cleanup_rereads_and_preserves_real_pause_terminal_and_absent_winners() 
             reason: GoalPauseReason::NeedsUserInput,
             description: Some("operator-owned opaque description".into()),
             blockers: vec![GoalBlocker {
+                input_revision: None,
                 kind: GoalBlockerKind::NeedsUserInput,
                 message: "retain this question".into(),
                 payload: Some(serde_json::json!({"opaque": [1, {"preserve": true}]})),
