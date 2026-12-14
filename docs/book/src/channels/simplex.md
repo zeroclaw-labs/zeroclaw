@@ -108,6 +108,22 @@ rules still override grants. Authorization, agent ownership, speech activation,
 and speech-provider selection resolve from live config at use time. Restart or
 reload the daemon after changing the CLI endpoint.
 
+## Files and images
+
+Set `attachments_enabled = true` in the SimpleX channel instance to enable
+file transfers. Leave it off to keep the default text and voice behavior.
+Only admitted direct contacts can transfer files. Each file is limited to
+5 MiB. The CLI decrypts incoming files into private staging and the adapter
+copies them into a new directory in the owning agent's workspace. Treat
+received files as untrusted. The workspace copy persists until you remove it.
+
+For final-reply delivery, the agent needs full autonomy and the `send_via`
+tool. The agent can write `<<file:images/example.png>>` on a separate line
+outside code or quotes. The path must pass workspace and file-read policy.
+URLs are refused. The adapter accepts up to 16 files and 16 MiB per reply.
+Images are identified from their bytes. File delivery follows text delivery,
+so a failed upload does not cause a second copy of the text.
+
 ## Live text replies
 
 Live messages are the default for SimpleX. An admitted turn starts with
@@ -160,7 +176,7 @@ On startup, the adapter checks at most 20 recent direct chats and 20 items per
 chat, retrying only the newest pending voice invitation created locally within
 the last hour. Completed notes and older history are not replayed. Recovery
 only emits metadata; native live authorization still precedes every download.
-Generic attachments are ignored.
+Recovery skips ordinary files and images to avoid importing old downloads.
 
 Completed assistant text alongside tool calls is sent immediately as an
 intermediate text message, after the shared outbound hooks and leak checks.
@@ -258,7 +274,7 @@ outbound hooks are active, speech waits for their final decision. Already spoken
 audio cannot be withdrawn; a rewrite of spoken content stops that speech worker
 instead of replaying it. Text replies are also delivered to the SimpleX chat.
 
-Group chats, generic file attachments, and agent-initiated calls are not handled.
+Group chats and agent-initiated calls are not handled.
 The SimpleX client owns phone screen locking, Bluetooth routing, and background
 execution. The Rust tests cover encryption, voice-note encoding, and call
 interruption and delivery at mocked transport boundaries. A live phone test

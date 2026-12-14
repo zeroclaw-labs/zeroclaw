@@ -17,6 +17,8 @@ pub struct SimplexConfig {
     pub websocket_url: String,
     /// Accept encrypted audio calls from explicitly authorized contacts. Default: false.
     pub calls_enabled: bool,
+    /// Allow direct file and image transfers, up to 5 MiB per file. Disabled by default.
+    pub attachments_enabled: bool,
     /// Supersede an earlier turn when this contact sends a new message.
     pub interrupt_on_new_message: bool,
 }

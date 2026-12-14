@@ -57,6 +57,7 @@ struct Artifact {
     contact: String,
     item_id: Option<String>,
     file_id: Option<u64>,
+    filename: Option<String>,
     max_duration: Option<u64>,
     max_bytes: Option<u64>,
     started: Instant,
@@ -66,7 +67,7 @@ struct Artifact {
 impl Artifact {
     fn failure_event(&self) -> Value {
         let mut event = json!({
-            "type": "voice_transfer_failed",
+            "type": if self.filename.is_some(){"file_transfer_failed"}else{"voice_transfer_failed"},
             "contact": self.contact,
             "outgoing": self.direction == Direction::Send,
         });
@@ -82,7 +83,7 @@ pub(super) enum NoteEvent {
     Download(Download),
 }
 
-pub(super) struct Download(Artifact, Value, Instant);
+pub(super) struct Download(Box<Artifact>, Value, Instant);
 
 impl Download {
     pub(super) fn contact(&self) -> &str {
@@ -126,16 +127,27 @@ impl Notes {
         let contact = required_digits(request, "contact")?;
         let item_id = required_digits(request, "message_id")?;
         let file_id = required_u64(request, "file_id")?;
-        let max_duration = required_u64(request, "max_duration")?;
+        let generic = request["type"] == "receive_file";
+        let max_duration = if generic {
+            None
+        } else {
+            Some(required_u64(request, "max_duration")?)
+        };
         let max_bytes = required_u64(request, "max_bytes")?.min(MAX_AUDIO as u64);
         let filename = request["filename"]
             .as_str()
             .context("simplex_voice_filename_missing")?;
-        let extension = allowed_extension(filename)?;
+        let extension = if generic {
+            ensure!(valid_filename(filename), "simplex_invalid_filename");
+            ".bin".into()
+        } else {
+            allowed_extension(filename)?
+        };
 
         let mut artifact =
             Self::artifact(Direction::Receive, contact, Some(item_id), Some(file_id))?;
-        artifact.max_duration = Some(max_duration);
+        artifact.max_duration = max_duration;
+        artifact.filename = generic.then(|| filename.to_owned());
         artifact.max_bytes = Some(max_bytes);
         artifact.path = artifact.dir.path().join(format!("input{extension}"));
         let path = artifact.path.clone();
@@ -285,6 +297,59 @@ impl Notes {
         Ok(())
     }
 
+    pub(super) async fn send_file(
+        state: &Mutex<Self>,
+        cli: &mut Cli,
+        contact: &str,
+        file: &zeroclaw_api::media::MediaAttachment,
+        authorize: impl Fn() -> bool + Send,
+    ) -> Result<()> {
+        ensure!(
+            valid_contact(contact)
+                && valid_filename(&file.file_name)
+                && !file.data.is_empty()
+                && file.data.len() <= MAX_AUDIO,
+            "simplex_invalid_file"
+        );
+        let mut artifact = Self::artifact(Direction::Send, contact.to_owned(), None, None)?;
+        artifact.filename = Some(file.file_name.clone());
+        artifact.path = artifact.dir.path().join(&file.file_name);
+        write_private(&artifact.path, &file.data).await?;
+        let body = if matches!(
+            zeroclaw_api::media::image_mime_from_magic(&file.data),
+            Some("image/jpeg" | "image/png" | "image/webp")
+        ) {
+            let bytes = file.data.clone();
+            let preview = tokio::task::spawn_blocking(move || image_preview(&bytes)).await??;
+            json!({"type":"image","text":"","image":preview})
+        } else {
+            json!({"type":"file","text":""})
+        };
+        let path = artifact.path.clone();
+        let payload = json!([{"fileSource":{"filePath":path},"msgContent":body}]);
+        {
+            let mut notes = state.lock();
+            ensure!(
+                notes.receiving.len() + notes.sending.len() < MAX_ARTIFACTS && authorize(),
+                "simplex_file_not_admitted"
+            );
+            notes.sending.insert(path.clone(), artifact);
+        }
+        let response = cli
+            .command(&format!("/_send @{contact} json {payload}"))
+            .await?;
+        ensure!(
+            response["type"] == "newChatItems",
+            "simplex_upload_ack_missing"
+        );
+        let id = positive_json_u64(&response["chatItems"][0]["chatItem"]["file"]["fileId"])
+            .context("simplex_upload_id_missing")?;
+        if let Some(artifact) = state.lock().sending.get_mut(&path) {
+            artifact.file_id = Some(id);
+        }
+        Ok(())
+    }
+
     /// Convert one CLI event into at most one parent-facing terminal event.
     ///
     /// Recognized terminal events always consume their matching artifact,
@@ -315,7 +380,7 @@ impl Notes {
                 }
                 let artifact = self.receiving.remove(&file_id)?;
                 Some(NoteEvent::Download(Download(
-                    artifact,
+                    Box::new(artifact),
                     response["chatItem"].take(),
                     Instant::now(),
                 )))
@@ -445,7 +510,9 @@ impl Notes {
                 .flatten()
                 .take(RECOVERY_ITEMS)
                 .filter_map(|item| {
-                    if item["file"]["fileStatus"]["type"] != "rcvInvitation" {
+                    if item["file"]["fileStatus"]["type"] != "rcvInvitation"
+                        || item["content"]["msgContent"]["type"] != "voice"
+                    {
                         return None;
                     }
                     let created =
@@ -505,6 +572,13 @@ impl Notes {
                     .is_some_and(|max| audio.len() as u64 <= max),
             "simplex_voice_size_limit"
         );
+        if let Some(filename) = &artifact.filename {
+            return Ok(
+                json!({"type":"attachment","id":item_id,"contact":contact,"filename":filename,
+                "text":item["chatItem"]["content"]["msgContent"]["text"].as_str().unwrap_or_default(),
+                "bytes":base64::engine::general_purpose::STANDARD.encode(audio)}),
+            );
+        }
         let extension = artifact
             .path
             .extension()
@@ -561,12 +635,21 @@ impl Notes {
             contact,
             item_id,
             file_id,
+            filename: None,
             max_duration: None,
             max_bytes: None,
             started,
             deadline: started + ARTIFACT_TTL,
         })
     }
+}
+
+pub(super) fn valid_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 180
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\', ':', '[', ']', '<', '>'])
+        && !name.chars().any(char::is_control)
 }
 
 fn valid_contact(contact: &str) -> bool {
@@ -624,7 +707,10 @@ pub(super) fn invitation_event(chat_info: &Value, item: &Value) -> Option<Value>
     if chat_info["type"] != "direct"
         || item["chatDir"]["type"] != "directRcv"
         || content["type"] != "rcvMsgContent"
-        || content["msgContent"]["type"] != "voice"
+        || !matches!(
+            content["msgContent"]["type"].as_str(),
+            Some("voice" | "file" | "image")
+        )
     {
         return None;
     }
@@ -634,7 +720,7 @@ pub(super) fn invitation_event(chat_info: &Value, item: &Value) -> Option<Value>
     }))?;
     let file = &item["file"];
     Some(json!({
-        "type": "voice_invitation",
+        "type":if content["msgContent"]["type"]=="voice"{"voice_invitation"}else{"file_invitation"},
         "contact": contact,
         "id": id,
         "file_id": positive_json_u64(&file["fileId"])?,
@@ -692,6 +778,32 @@ async fn read_capability_bounded(dir: &Path, path: &Path) -> Result<Vec<u8>> {
     .context("simplex_voice_read_failed")?
 }
 
+fn image_preview(bytes: &[u8]) -> Result<String> {
+    use image::ImageDecoder as _;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder()?;
+    ensure!(
+        decoder.total_bytes() <= 64 * 1024 * 1024,
+        "simplex_image_decode_limit"
+    );
+    let orientation = decoder.orientation()?;
+    let mut image = image::DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    let preview = image.thumbnail(96, 96).to_rgb8();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 60).encode_image(&preview)?;
+    ensure!(jpeg.len() <= 14000, "simplex_image_preview_limit");
+    Ok(format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(jpeg)
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,6 +828,48 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[tokio::test]
+    async fn file_transfer_checks_identity_before_resolving_and_deletes_staging() {
+        let mut item = voice_item();
+        item["chatItem"]["content"]["msgContent"] = json!({"type":"file","text":"report"});
+        item["chatItem"]["file"]["fileName"] = json!("notes.txt");
+        let invitation = invitation_event(&item["chatInfo"], &item["chatItem"]).unwrap();
+        assert_eq!(invitation["type"], "file_invitation");
+        let mut state = Notes::default();
+        let mut artifact =
+            Notes::artifact(Direction::Receive, "17".into(), Some("42".into()), Some(7)).unwrap();
+        artifact.max_bytes = Some(5);
+        artifact.filename = Some("notes.txt".into());
+        artifact.path = artifact.dir.path().join("input.bin");
+        let path = artifact.path.clone();
+        write_private(&path, b"hello").await.unwrap();
+        state.receiving.insert(7, artifact);
+        item["chatItem"]["file"]["fileSource"] = json!({"filePath":path});
+        item["chatInfo"]["contact"]["contactId"] = json!(18);
+        assert!(
+            state
+                .event(json!({"type":"rcvFileComplete","chatItem":item}))
+                .is_none()
+        );
+        item["chatInfo"]["contact"]["contactId"] = json!(17);
+        let Some(NoteEvent::Download(d)) =
+            state.event(json!({"type":"rcvFileComplete","chatItem":item}))
+        else {
+            panic!("missing transfer")
+        };
+        let event = d.resolve().await;
+        assert_eq!(event["type"], "attachment");
+        assert_eq!(event["bytes"], "aGVsbG8=");
+        assert!(!path.exists());
+    }
+    #[test]
+    fn file_names_cannot_escape_or_inject_media_markers() {
+        for name in ["../file", "x/y", "x\\y", "[IMAGE:file]", "a\nb", ".env", ""] {
+            assert!(!valid_filename(name));
+        }
+        assert!(valid_filename("Example 1.png"));
     }
 
     #[test]

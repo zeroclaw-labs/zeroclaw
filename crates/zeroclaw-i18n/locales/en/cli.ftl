@@ -1901,3 +1901,6 @@ channel-simplex-progress-thinking = Thinking…
 channel-simplex-progress-working = Working…
 
 channel-simplex-progress-interrupted = [Interrupted]
+
+channel-simplex-file-failed = The file transfer could not be confirmed. Check the file and permissions before retrying.
+channel-simplex-file-caption = Attachment

@@ -162,6 +162,73 @@ pub struct SendViaTool {
 }
 
 impl SendViaTool {
+    /// Admit a complete batch using the turn's file and action permissions.
+    /// Only the admitted bytes reach the adapter. Never refetch a path or URL.
+    pub fn prepare_inline_files(
+        security: &SecurityPolicy,
+        paths: &[String],
+    ) -> anyhow::Result<Vec<zeroclaw_api::media::MediaAttachment>> {
+        use crate::helpers::filesystem_boundary::{open_absolute_dir_nofollow, open_file_nofollow};
+        use std::io::Read;
+        use zeroclaw_api::media::{MediaAttachment, image_mime_from_magic};
+        anyhow::ensure!(
+            !paths.is_empty() && paths.len() <= 16 && security.is_tool_allowed("send_via"),
+            "inline_file_denied"
+        );
+        security
+            .enforce_tool_operation(ToolOperation::Act, "send_via")
+            .map_err(anyhow::Error::msg)?;
+        let mut files = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0;
+        for path in paths {
+            anyhow::ensure!(
+                !path.contains("://")
+                    && !path.to_ascii_lowercase().starts_with("data:")
+                    && security.is_path_allowed(path),
+                "inline_file_path_denied"
+            );
+            let resolved = security.resolve_tool_path(path).canonicalize()?;
+            anyhow::ensure!(
+                security.is_resolved_path_readable(&resolved) && resolved.is_file(),
+                "inline_file_unreadable"
+            );
+            if !seen.insert(resolved.clone()) {
+                continue;
+            }
+            let parent = open_absolute_dir_nofollow(
+                resolved
+                    .parent()
+                    .ok_or_else(|| anyhow::Error::msg("inline_file_invalid"))?,
+            )?;
+            let name = resolved
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| anyhow::Error::msg("inline_file_name_invalid"))?;
+            let f = open_file_nofollow(&parent, std::path::Path::new(name))?;
+            let limit = 5 * 1024 * 1024;
+            let metadata = f.metadata()?;
+            anyhow::ensure!(
+                metadata.is_file() && metadata.len() <= limit,
+                "inline_file_size_limit"
+            );
+            let mut data = Vec::new();
+            f.take(limit + 1).read_to_end(&mut data)?;
+            total += data.len();
+            anyhow::ensure!(
+                !data.is_empty() && data.len() as u64 <= limit && total <= 16 * 1024 * 1024,
+                "inline_file_size_limit"
+            );
+            files.push(MediaAttachment {
+                file_name: name.into(),
+                mime_type: image_mime_from_magic(&data).map(str::to_owned),
+                data,
+                marker: None,
+            });
+        }
+        Ok(files)
+    }
+
     /// Project static channel-prompt metadata. The channel owner knows that
     /// its real turns install a reply consumer; this does not install a fake
     /// TURN_ROUTING handle or change execution/discovery for headless tasks.
@@ -674,6 +741,37 @@ mod tests {
             output_modality: OutputModality::Text,
             ..PeerGroupConfig::default()
         }
+    }
+
+    #[test]
+    fn simplex_inline_files_are_local_bounded_and_admitted_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = SecurityPolicy {
+            workspace_dir: dir.path().into(),
+            ..Default::default()
+        };
+        std::fs::write(dir.path().join("report.txt"), b"ready").unwrap();
+        let files = SendViaTool::prepare_inline_files(
+            &policy,
+            &["report.txt".into(), "./report.txt".into()],
+        )
+        .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].data, b"ready");
+        for bad in [
+            "../outside",
+            "missing",
+            "data:abc",
+            "https://example.invalid/x",
+        ] {
+            assert!(
+                SendViaTool::prepare_inline_files(&policy, &["report.txt".into(), bad.into()])
+                    .is_err()
+            );
+        }
+        let huge = std::fs::File::create(dir.path().join("huge")).unwrap();
+        huge.set_len(5 * 1024 * 1024 + 1).unwrap();
+        assert!(SendViaTool::prepare_inline_files(&policy, &["huge".into()]).is_err());
     }
 
     #[tokio::test]

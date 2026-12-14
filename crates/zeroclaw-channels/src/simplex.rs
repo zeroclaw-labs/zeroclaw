@@ -208,6 +208,120 @@ impl SimplexChannel {
                 crate::allowlist::Match::Sensitive,
             )
     }
+    fn file_workspace(&self, contact: &str) -> Option<std::path::PathBuf> {
+        if !self.allowed(contact, false) {
+            return None;
+        }
+        let c = self.inner.config.read();
+        let settings = c.channels.simplex.get(&self.inner.alias)?;
+        if !settings.attachments_enabled || !settings.enabled {
+            return None;
+        }
+        let alias = c.agent_for_channel(&format!("simplex.{}", self.inner.alias))?;
+        Some(c.agent_workspace_dir(alias))
+    }
+
+    async fn file_notice(&self, contact: &str) -> Result<()> {
+        if !self.allowed(contact, false) {
+            return Ok(());
+        }
+        let text = zeroclaw_runtime::i18n::get_required_cli_string("channel-simplex-file-failed");
+        self.request(json!({"type":"send","contact":contact,"text":text}))
+            .await
+    }
+
+    async fn receive_attachment(
+        &self,
+        event: &Value,
+        tx: &mpsc::Sender<ChannelMessage>,
+    ) -> Result<()> {
+        use zeroclaw_api::media::{
+            MarkerKind, MediaAttachment, RenderedMarker, image_mime_from_magic,
+        };
+        let contact = event["contact"]
+            .as_str()
+            .context("simplex_contact_missing")?;
+        let Some(workspace) = self.file_workspace(contact) else {
+            return Ok(());
+        };
+        let revision = self.inner.config.revision();
+        let name = event["filename"]
+            .as_str()
+            .filter(|s| notes::valid_filename(s))
+            .context("simplex_invalid_filename")?
+            .to_owned();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(event["bytes"].as_str().context("simplex_file_missing")?)?;
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= notes::MAX_AUDIO,
+            "simplex_file_size_limit"
+        );
+        let mime = image_mime_from_magic(&bytes);
+        let kind = if mime.is_some() {
+            MarkerKind::Image
+        } else {
+            MarkerKind::Document
+        };
+        let scope = format!(
+            "{:x}",
+            Sha256::digest(format!("{}:{contact}", self.inner.alias))
+        );
+        let (target, dir, bytes) = tokio::task::spawn_blocking(move || -> Result<_> {
+            use std::io::Write;
+            std::fs::create_dir_all(&workspace)?;
+            let root = workspace.canonicalize()?;
+            let dir = tempfile::Builder::new()
+                .prefix(&format!("simplex-{scope}-"))
+                .tempdir_in(root)?;
+            let path = dir.path().join(&name);
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+                options.mode(0o600);
+            }
+            options.open(&path)?.write_all(&bytes)?;
+            Ok((path.to_string_lossy().into_owned(), dir, bytes))
+        })
+        .await??;
+        let permit = tx.reserve().await.context("simplex_dispatch_closed")?;
+        if self.file_workspace(contact).is_none() || self.inner.config.revision() != revision {
+            return Ok(());
+        }
+        let filename = event["filename"]
+            .as_str()
+            .context("simplex_invalid_filename")?;
+        let marker = if mime.is_some() {
+            format!("[IMAGE:{target}]")
+        } else {
+            format!("[Document: {filename}] {target}")
+        };
+        let text = event["text"].as_str().unwrap_or_default();
+        let message = ChannelMessage {
+            id: event["id"].as_str().context("simplex_item_missing")?.into(),
+            channel: "simplex".into(),
+            channel_alias: Some(self.inner.alias.clone()),
+            sender: contact.into(),
+            reply_target: contact.into(),
+            platform_sender_id: Some(contact.into()),
+            content: format!("{marker}\n{text}"),
+            timestamp: chrono::Utc::now().timestamp() as u64,
+            explicitly_addressed: true,
+            attachments: vec![MediaAttachment {
+                file_name: filename.into(),
+                data: bytes,
+                mime_type: mime.map(str::to_owned),
+                marker: Some(RenderedMarker { target, kind }),
+            }],
+            ..Default::default()
+        };
+        let _ = dir.keep();
+        permit.send(message);
+        Ok(())
+    }
+
     async fn send_native_text(&self, message: &SendMessage) -> Result<()> {
         let mut cli = self.native_cli().await?;
         for (delivered, text) in format::simplex_text_messages(&message.content)
@@ -353,7 +467,9 @@ impl SimplexChannel {
         let revision = self.inner.config.revision();
         let mut cli = self.native_cli().await?;
         notes::Notes::receive(&self.inner.native_notes, &mut cli, request, || {
-            self.allowed(contact, false) && self.inner.config.revision() == revision
+            self.allowed(contact, false)
+                && self.inner.config.revision() == revision
+                && (request["type"] != "receive_file" || self.file_workspace(contact).is_some())
         })
         .await
     }
@@ -928,6 +1044,24 @@ impl SimplexChannel {
         if kind == "voice_transfer_failed" {
             return self.voice_notice(contact, event["outgoing"] == true).await;
         }
+        if kind == "file_transfer_failed" {
+            return self.file_notice(contact).await;
+        }
+        if kind == "file_invitation" {
+            if self.file_workspace(contact).is_none() {
+                return Ok(());
+            }
+            if !event["bytes"]
+                .as_u64()
+                .is_some_and(|n| n > 0 && n <= notes::MAX_AUDIO as u64)
+                || !event["filename"]
+                    .as_str()
+                    .is_some_and(notes::valid_filename)
+            {
+                return self.file_notice(contact).await;
+            }
+            return self.native_receive_note(&json!({"type":"receive_file","contact":contact,"message_id":event["id"],"file_id":event["file_id"],"filename":event["filename"],"max_bytes":event["bytes"]})).await;
+        }
         if kind == "voice_invitation" {
             if !self.allowed(contact, false) {
                 return Ok(());
@@ -1300,6 +1434,14 @@ impl OrderedMessageIngress {
                 OrderedEvent::Ready(event) => event,
                 OrderedEvent::Download(download) => download.resolve().await,
             };
+            if event["type"] == "attachment" || event["type"] == "file_transfer_failed" {
+                let result = if event["type"] == "attachment" {
+                    channel.receive_attachment(&event, &tx).await
+                } else {
+                    channel.file_notice(&message.contact).await
+                };
+                return (message.contact, false, result);
+            }
             if event["type"] == "voice_transfer_failed" {
                 let result = channel.voice_notice(&message.contact, false).await;
                 return (message.contact, false, result);
@@ -1538,6 +1680,36 @@ impl Channel for SimplexChannel {
             self.allowed(&message.recipient, false),
             "simplex_contact_not_authorized"
         );
+        if !message.attachments.is_empty() {
+            ensure!(
+                message.thread_ts.is_none()
+                    && self.file_workspace(&message.recipient).is_some()
+                    && message.attachments.len() <= 16,
+                "simplex_files_disabled"
+            );
+            let revision = self.inner.config.revision();
+            let mut cli = self.native_cli().await?;
+            for file in &message.attachments {
+                notes::Notes::send_file(
+                    &self.inner.native_notes,
+                    &mut cli,
+                    &message.recipient,
+                    file,
+                    || {
+                        self.file_workspace(&message.recipient).is_some()
+                            && self.inner.config.revision() == revision
+                            && !message
+                                .cancellation_token
+                                .as_ref()
+                                .is_some_and(CancellationToken::is_cancelled)
+                    },
+                )
+                .await?;
+            }
+            if message.content.trim().is_empty() {
+                return Ok(());
+            }
+        }
         if message.thread_ts.is_none() {
             if message.suppress_voice || !self.wants_note(&message.recipient, message.force_voice) {
                 return self.send_native_text(message).await;
@@ -1611,7 +1783,10 @@ impl Channel for SimplexChannel {
                     .context("simplex_narration_prefix_mismatch")?
                     .trim();
                 if !phase.is_empty() {
-                    live.update(phase, false);
+                    let projected = crate::attachment_markers::project(phase, false);
+                    if !projected.text.is_empty() {
+                        live.update(&projected.text, false);
+                    }
                 }
             }
         }
@@ -2165,6 +2340,89 @@ mod tests {
         );
         let live = LiveConfig::new(config);
         (SimplexChannel::new("personal".into(), live.handle()), live)
+    }
+
+    #[tokio::test]
+    async fn simplex_attachment_requires_live_opt_in_and_an_authorized_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (channel, live) = fixture();
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut event =
+            json!({"id":"42","contact":"17","filename":"report.txt","bytes":"aGVsbG8="});
+        channel.receive_attachment(&event, &tx).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        let mut cfg = live.snapshot();
+        cfg.config_path = dir.path().join("config.toml");
+        cfg.data_dir = dir.path().join("data");
+        cfg.channels
+            .simplex
+            .get_mut("personal")
+            .unwrap()
+            .attachments_enabled = true;
+        let workspace = cfg.agent_workspace_dir("assistant");
+        live.publish(live.next_revision().unwrap(), cfg).unwrap();
+        event["contact"] = json!("18");
+        channel.receive_attachment(&event, &tx).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        event["contact"] = json!("17");
+        channel.receive_attachment(&event, &tx).await.unwrap();
+        let msg = rx.try_recv().unwrap();
+        let path = std::path::Path::new(&msg.attachments[0].marker.as_ref().unwrap().target);
+        assert!(path.starts_with(workspace.canonicalize().unwrap()));
+        assert_eq!(std::fs::read(path).unwrap(), b"hello");
+        assert!(msg.content.contains("[Document: report.txt]"));
+    }
+
+    #[tokio::test]
+    async fn simplex_file_failure_after_text_does_not_reissue_text() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (channel, live) = fixture();
+        let mut cfg = live.snapshot();
+        let settings = cfg.channels.simplex.get_mut("personal").unwrap();
+        settings.attachments_enabled = true;
+        settings.websocket_url = format!("ws://{}", socket.local_addr().unwrap()); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
+        live.publish(live.next_revision().unwrap(), cfg).unwrap();
+        let file = zeroclaw_api::media::MediaAttachment {
+            file_name: "example.txt".into(),
+            data: b"fixture".to_vec(),
+            ..Default::default()
+        };
+        let message = SendMessage::new("", "17")
+            .with_attachments(vec![file])
+            .suppress_voice();
+        let server = async {
+            let (stream, _) = socket.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let frame = ws.next().await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            let body: Value = serde_json::from_str(
+                frame["cmd"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("/_send @17 json ")
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body.as_array().unwrap().len(), 1);
+            assert_eq!(body[0]["msgContent"], json!({"type":"file","text":""}));
+            let path = body[0]["fileSource"]["filePath"].as_str().unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), b"fixture");
+            ws.send(Message::Text(
+                json!({"corrId":frame["corrId"],"resp":{"type":"chatCmdError"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        };
+        let (_, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, channel.send(&message))
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
     }
 
     #[tokio::test]
