@@ -718,6 +718,8 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
                 // Each turn runs through the capabilities its own caller bound,
                 // so a coalesced follow-up never borrows the slot winner's
                 // sources or principal.
+                // Neither entry point is given a per-run `allowed_tools`: a wake
+                // does not carry the waking turn's caller ceiling.
                 let turn: Pin<Box<dyn Future<Output = Result<String>> + Send + '_>> =
                     match plan.capabilities.clone() {
                         Some(bound) => {
@@ -728,6 +730,7 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
                                 bound.principal,
                                 &turn_alias,
                                 &turn_prompt,
+                                None,
                                 None,
                                 TurnOrigin::AgentDirect,
                                 plan.admission.clone(),
@@ -740,6 +743,7 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
                                 plan.live_config.clone(),
                                 &turn_alias,
                                 &turn_prompt,
+                                None,
                                 None,
                                 TurnOrigin::AgentDirect,
                                 plan.admission.clone(),
@@ -2032,6 +2036,7 @@ mod tests {
             None,
             "stepper",
             Arc::new(std::sync::Mutex::new(engine)),
+            None,
             None,
             None,
             None,
