@@ -50,7 +50,10 @@ impl LiveText {
             .context("simplex_live_command_missing")?;
         let text = request["text"].as_str().unwrap_or_default();
         let receipt = request["receipt"].as_str();
-        if (kind == "live_status" && !self.text.is_empty())
+        // A new model attempt may replace uncommitted text. Other status
+        // events still cannot overwrite visible progress.
+        let reset = kind == "live_status" && request["reset"] == true;
+        if (kind == "live_status" && !self.text.is_empty() && !reset)
             || (kind == "live_flush"
                 && receipt.is_some()
                 && receipt == self.last_receipt.as_deref())
@@ -165,7 +168,9 @@ impl LiveText {
                 .await?;
             self.items.pop();
         }
-        if kind == "live_update" {
+        if reset {
+            self.text.clear();
+        } else if kind == "live_update" {
             self.text = text.to_owned();
         } else if kind == "live_flush" {
             self.items.clear();

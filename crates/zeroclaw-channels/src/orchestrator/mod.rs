@@ -6716,6 +6716,14 @@ async fn run_draft_updater_with_leak_detection(
         use zeroclaw_api::channel::ProgressEvent;
         let event = match event {
             StreamDelta::Lifecycle(ProgressEvent::WaitingOnModel) => {
+                // A fresh model request before the current phase crossed a
+                // flush barrier supersedes its speculative preview. Never
+                // combine a rejected attempt with the corrected answer.
+                if outbound_channel == "simplex" && accumulated.len() > speech_phase_start {
+                    accumulated.truncate(speech_phase_start);
+                    *streamed_text.lock().unwrap_or_else(|e| e.into_inner()) =
+                        owned_guarded.clone();
+                }
                 reasoning_reported = false;
                 StreamDelta::Lifecycle(ProgressEvent::WaitingOnModel)
             }
@@ -6873,6 +6881,10 @@ async fn run_draft_updater_with_leak_detection(
                     // speech segmenter needs the observed sentence/paragraph
                     // delimiter. Restore only this structural whitespace, never
                     // any stripped or redacted content.
+                    #[cfg(feature = "channel-simplex")]
+                    if outbound_channel == "simplex" {
+                        speech = crate::attachment_markers::project(&speech, false).text;
+                    }
                     if !speech.is_empty() {
                         speech.truncate(speech.trim_end().len());
                         speech.push_str(&phase[phase.trim_end().len()..]);
@@ -60409,6 +60421,36 @@ Done."#;
     #[tokio::test]
     async fn multi_message_overlapping_delimiter_is_confirmed_matrix() {
         assert_multi_message_overlapping_delimiter_is_confirmed("matrix").await;
+    }
+
+    #[tokio::test]
+    async fn simplex_retry_replaces_only_the_uncommitted_preview() {
+        use zeroclaw_runtime::agent::loop_::{ProgressEvent, StreamDelta};
+        let channel = Arc::new(DraftRecordingChannel::new(false, false));
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        for delta in [
+            StreamDelta::Lifecycle(ProgressEvent::WaitingOnModel),
+            StreamDelta::Text("rejected candidate".into()),
+            StreamDelta::Lifecycle(ProgressEvent::WaitingOnModel),
+            StreamDelta::Text("corrected answer".into()),
+        ] {
+            tx.send(delta).await.unwrap();
+        }
+        drop(tx);
+        run_draft_updater(
+            channel.clone(),
+            "peer".into(),
+            "draft".into(),
+            no_tools(),
+            false,
+            None,
+            Default::default(),
+            "simplex".into(),
+            rx,
+        )
+        .await;
+        let updates = channel.draft_updates.lock().await;
+        assert_eq!(updates.last().unwrap(), "corrected answer");
     }
 
     #[tokio::test]
