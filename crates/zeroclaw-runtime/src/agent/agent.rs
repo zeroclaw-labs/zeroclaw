@@ -1850,11 +1850,35 @@ impl Agent {
             return;
         };
         let latest = Arc::new(live.read().clone());
+        self.refresh_turn_limits(&latest);
         if let Some(generation) = self.config_generation.as_ref() {
             *generation.write() = Arc::clone(&latest);
         }
         if let Some(switch_config) = self.provider_switch_config.as_mut() {
             switch_config.config = Some(latest);
+        }
+    }
+
+    /// Refresh only values read by the structured turn. Rebinding a profile
+    /// or replacing the memory backend requires a separate transition. Keep
+    /// the installed execution-tree ceiling, tool registry and policy intact.
+    fn refresh_turn_limits(&mut self, config: &Config) {
+        let alias = &self.agent_alias;
+        if config
+            .agent(alias)
+            .is_none_or(|current| current.runtime_profile != self.config.runtime_profile)
+            || config.runtime_profile_for_agent(alias).is_none()
+        {
+            return;
+        }
+        let limits = &mut self.config.resolved;
+        limits.max_system_prompt_chars = config.effective_max_system_prompt_chars(alias);
+        limits.max_tool_iterations = config.effective_max_tool_iterations(alias);
+        limits.max_tool_result_chars = config.effective_max_tool_result_chars(alias);
+        limits.keep_tool_context_turns = config.effective_keep_tool_context_turns(alias);
+        if self.inject_memory {
+            self.memory_inject_cfg
+                .set_recall_limit(config.effective_memory_recall_limit(alias));
         }
     }
 
@@ -13324,6 +13348,144 @@ mod tests {
             let third = system_of(&captured.lock()[2]);
             assert!(third.contains("RULES_V2_11696"), "reload applies the edit");
             assert!(!third.contains("RULES_V1_11696"));
+        }
+
+        #[tokio::test]
+        async fn published_turn_inputs_reach_the_existing_provider_on_the_next_turn() {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg = direct_live_generation_config(tmp.path(), "local", "model", 32_000, 10);
+            cfg.runtime_profiles
+                .get_mut("default")
+                .unwrap()
+                .max_system_prompt_chars = Some(4_000);
+            let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+            let (provider, captured) = capturing_provider(false);
+            let mut agent = test_agent_with_provider(provider, vec![Box::new(MockTool)]);
+            agent.agent_alias = "direct".into();
+            agent.config = cfg.resolved_agent_config("direct").unwrap();
+            agent.provider_switch_config = Some(ProviderSwitchConfig {
+                config: Some(Arc::new(cfg.clone())),
+                live_config: Some(live.handle()),
+                live: Some(live.handle()),
+            });
+            agent.mcp_pinned = vec![zeroclaw_tools::mcp_context::PinnedResourceBlock {
+                key: "docs__large".into(),
+                rendered: "x".repeat(8_000),
+            }];
+            agent.turn("before").await.unwrap();
+
+            let profile = cfg.runtime_profiles.get_mut("default").unwrap();
+            profile.max_system_prompt_chars = Some(3_000);
+            profile.max_tool_iterations = 3;
+            profile.max_tool_result_chars = Some(512);
+            profile.keep_tool_context_turns = Some(1);
+            profile.memory_recall_limit = Some(7);
+            let installed_memory = agent.memory_inject_cfg;
+            cfg.memory.min_relevance_score = 0.87;
+            cfg.memory.candidate_multiplier = 2;
+            live.publish(live.next_revision().unwrap(), cfg.clone())
+                .unwrap();
+            assert_eq!(agent.config.resolved.max_system_prompt_chars, 4_000);
+            let (sender, _receiver) = tokio::sync::mpsc::channel(64);
+            agent.turn_streamed("after", sender, None).await.unwrap();
+            cfg.runtime_profiles
+                .get_mut("default")
+                .unwrap()
+                .max_system_prompt_chars = Some(5_000);
+            live.publish(live.next_revision().unwrap(), cfg.clone())
+                .unwrap();
+            agent.turn("expand").await.unwrap();
+            cfg.runtime_profiles
+                .get_mut("default")
+                .unwrap()
+                .max_system_prompt_chars = Some(6_000);
+            live.publish(live.next_revision().unwrap(), cfg).unwrap();
+            agent.turn("expand again").await.unwrap();
+            let lengths: Vec<_> = captured
+                .lock()
+                .iter()
+                .map(|request| {
+                    request
+                        .iter()
+                        .find(|m| m.role == "system")
+                        .unwrap()
+                        .content
+                        .chars()
+                        .count()
+                })
+                .collect();
+            assert_eq!(lengths, [4_000, 3_000, 5_000, 6_000]);
+            assert_eq!(agent.config.resolved.max_tool_iterations, 3);
+            assert_eq!(agent.config.resolved.max_tool_result_chars, 512);
+            assert_eq!(agent.config.resolved.keep_tool_context_turns, 1);
+            assert_eq!(agent.memory_inject_cfg.limit, 7);
+            assert_eq!(agent.memory_inject_cfg.rerank.final_limit, 7);
+            assert_eq!(
+                agent.memory_inject_cfg.rerank.candidate_pool_cap,
+                7 * installed_memory.candidate_multiplier
+            );
+            assert_eq!(
+                agent.memory_inject_cfg.min_relevance_score,
+                installed_memory.min_relevance_score
+            );
+            assert_eq!(
+                agent.memory_inject_cfg.candidate_multiplier,
+                installed_memory.candidate_multiplier
+            );
+        }
+
+        #[test]
+        fn published_turn_inputs_respect_session_scope_and_missing_profiles() {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg = direct_live_generation_config(tmp.path(), "local", "model", 32_000, 10);
+            let live = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+            let mut agent = build_test_agent(
+                "custom.local",
+                "model",
+                Some(ProviderSwitchConfig {
+                    config: Some(Arc::new(cfg.clone())),
+                    live_config: Some(live.handle()),
+                    live: Some(live.handle()),
+                }),
+            );
+            agent.agent_alias = "direct".into();
+            agent.config = cfg.resolved_agent_config("direct").unwrap();
+            agent.config.resolved.max_execution_tree_iterations = Some(2);
+            agent.inject_memory = false;
+            let previous_memory = agent.memory_inject_cfg;
+            let profile = cfg.runtime_profiles.get_mut("default").unwrap();
+            profile.max_execution_tree_iterations = Some(80);
+            profile.max_tool_iterations = 4;
+            profile.memory_recall_limit = Some(29);
+            cfg.memory.auto_save = true;
+            live.publish(live.next_revision().unwrap(), cfg.clone())
+                .unwrap();
+            agent.sync_config_generation();
+            assert_eq!(agent.config.resolved.max_tool_iterations, 4);
+            assert_eq!(agent.config.resolved.max_execution_tree_iterations, Some(2));
+            assert!(!agent.auto_save);
+            let memory_preserved = agent.memory_inject_cfg == previous_memory;
+
+            let mut other = cfg.clone();
+            other
+                .runtime_profiles
+                .insert("other".into(), Default::default());
+            other.agents.get_mut("direct").unwrap().runtime_profile = "other".into();
+            live.publish(live.next_revision().unwrap(), other).unwrap();
+            agent.sync_config_generation();
+            let after_rebind = agent.config.resolved.max_tool_iterations;
+            cfg.runtime_profiles.clear();
+            live.publish(live.next_revision().unwrap(), cfg).unwrap();
+            agent.sync_config_generation();
+            assert_eq!(
+                (
+                    memory_preserved,
+                    after_rebind,
+                    agent.config.resolved.max_tool_iterations
+                ),
+                (true, 4, 4),
+                "exclude_memory, profile reassignment and profile removal must retain installed state"
+            );
         }
 
         #[tokio::test]
