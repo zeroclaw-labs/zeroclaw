@@ -16,6 +16,21 @@ An exception requires a concrete supported use case. Code with no receiving call
 
 An exception permits continued work on a subsystem already held here. It never permits introducing a new subsystem, and it does not generalise from one subsystem to another.
 
+### Proposed extensions for #13258
+
+These rows do not authorize a merge. Each covers an existing owner only.
+Move a row to the active table with the approving Core member and review
+link after an explicit placement decision. The separate model-selection
+proposal in #13282 and the security and channel gates in ADR-012 still apply.
+
+| Scope | Destination | Approved by | Expires or reviewed |
+| --- | --- | --- | --- |
+| Existing supervised provider refresh in `src/rpc/{dispatch,session}.rs` for a single profile edit. Include dependent fallback profiles, keep one next-turn binding and complete only the matching per-path receipts. | RPC session owner at the kernel extraction. Provider construction remains in `zeroclaw-providers`. | Pending Core review | Review at session extraction or before admitting bulk changes through this handoff. |
+| Existing structured turn admission in `src/agent/{agent,memory_inject}.rs` for the installed profile's prompt, iteration, result, retained context and recall limits. In `src/tools/mod.rs`, pass the live handle to the already selected knowledge graph for its insertion quota. | Agent loop and tool assembly at extraction. The graph remains in `zeroclaw-memory`. | Pending Core review | Review before changing tool registration, storage identity, permissions or at agent-loop extraction. |
+| Existing scheduler and heartbeat worker timers in `src/cron/scheduler.rs` and `src/daemon/mod.rs`. Adopt poll cadence and heartbeat timing, task timeout and run history for an existing worker. | Scheduler and heartbeat owners at daemon extraction. | Pending Core review | Review before adding worker creation, replacing a job source or delivery settings, or at daemon extraction. |
+| Existing config lifecycle in `src/daemon/{mod,disk_updates}.rs`. On supervised Unix installations, validate edits to existing numeric pacing and scheduler fields before publication through the existing writer. No credential, profile, policy or channel input. | Config authority and daemon bootstrap at extraction. | Pending Core review | Review before expanding the observed paths or platforms, or at daemon extraction. |
+| Existing RPC channel generation decision in `src/rpc/dispatch.rs` for delivery settings already read at use time. Preserve generation retirement for structural and access changes. | RPC config writer and channel orchestrator at extraction. | Pending Core review | Review before adding a delivery field, listener handover or per-channel acknowledgement, or at RPC extraction. |
+
 ### Active exceptions
 
 | Scope | Destination | Approved by | Expires or reviewed |
