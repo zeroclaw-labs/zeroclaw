@@ -55,7 +55,28 @@ impl Respond for RecallResponses {
 
 #[derive(Default)]
 pub(super) struct RecallMemory {
-    queries: Mutex<Vec<(String, Option<String>)>>,
+    queries: Mutex<Vec<RecallObservation>>,
+}
+
+struct RecallObservation {
+    query: String,
+    memory_session: Option<String>,
+    tool_session: Option<String>,
+}
+
+impl RecallMemory {
+    pub(super) fn assert_parent_scopes(&self, parents: usize) {
+        let queries = self.queries.lock().unwrap();
+        let persistence_key = format!("rpc_{SESSION_ID}");
+        assert_eq!(queries.len(), parents);
+        for entry in queries.iter() {
+            assert_eq!(
+                entry.memory_session.as_deref(),
+                Some(persistence_key.as_str())
+            );
+            assert_eq!(entry.tool_session.as_deref(), Some(SESSION_ID));
+        }
+    }
 }
 
 impl Attributable for RecallMemory {
@@ -101,10 +122,14 @@ impl Memory for RecallMemory {
         _: Option<&str>,
         _: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        self.queries
-            .lock()
-            .unwrap()
-            .push((query.to_owned(), session.map(str::to_owned)));
+        self.queries.lock().unwrap().push(RecallObservation {
+            query: query.to_owned(),
+            memory_session: session.map(str::to_owned),
+            tool_session: zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                .try_with(Clone::clone)
+                .ok()
+                .flatten(),
+        });
         Ok(vec![
             serde_json::from_value(json!({
                 "id":"goal-recall-entry", "key":"repair-guidance",
@@ -378,16 +403,12 @@ pub(super) async fn assert_recall_scenario(
     let Some(memory) = fixture.recall.as_ref() else {
         return;
     };
+    // Both the resumed worker and its continuation must inherit the session.
+    memory.assert_parent_scopes(3);
     let queries = memory.queries.lock().unwrap();
-    assert!(queries.iter().any(|(query, _)| query == &start));
-    assert!(queries.iter().any(|(query, _)| query == &resume));
-    for (query, scope) in queries.iter() {
-        assert!(
-            query == &start || query == &resume,
-            "unexpected query: {query}"
-        );
-        assert_eq!(scope.as_deref(), Some(format!("rpc_{SESSION_ID}").as_str()));
-    }
+    assert_eq!(queries[0].query, start);
+    assert_eq!(queries[1].query, resume);
+    assert_eq!(queries[2].query, resume);
 }
 
 #[tokio::test]
@@ -433,6 +454,7 @@ async fn ordinary_streamed_turn_recall_control() {
     let memory = fixture.recall.as_ref().unwrap();
     let queries = memory.queries.lock().unwrap();
     assert!(!queries.is_empty());
-    assert!(queries.iter().all(|(text, scope)| text == query
-        && scope.as_deref() == Some(format!("rpc_{SESSION_ID}").as_str())));
+    let persistence_key = format!("rpc_{SESSION_ID}");
+    assert!(queries.iter().all(|entry| entry.query == query
+        && entry.memory_session.as_deref() == Some(persistence_key.as_str())));
 }

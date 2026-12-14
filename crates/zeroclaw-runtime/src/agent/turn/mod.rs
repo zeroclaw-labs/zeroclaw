@@ -736,6 +736,15 @@ pub(crate) struct ToolProtocolPrompts {
     /// inside its long tool section, so removing that section cannot rebuild
     /// a complete native prompt from it.
     native_request: Option<String>,
+    /// Only the isolated parent owns this suffix. Nested SOP calls can share
+    /// the task but have their own turn ID and must not acquire its objective.
+    goal: Option<GoalPrompt>,
+}
+
+#[derive(Clone)]
+struct GoalPrompt {
+    turn_id: String,
+    suffix: String,
 }
 
 impl ToolProtocolPrompts {
@@ -760,7 +769,19 @@ impl ToolProtocolPrompts {
             text_tools_section,
             max_chars,
             native_request,
+            goal: None,
         }
+    }
+
+    pub(crate) fn bind_goal(
+        &mut self,
+        turn_id: &str,
+        input: &zeroclaw_goal::control::GoalParentTurnInput,
+    ) {
+        self.goal = Some(GoalPrompt {
+            turn_id: turn_id.into(),
+            suffix: input.compose_goal_system_row("").content,
+        });
     }
 }
 
@@ -775,6 +796,107 @@ pub(crate) async fn scope_tool_protocol_prompts<F: std::future::Future>(
     future: F,
 ) -> F::Output {
     TOOL_PROTOCOL_PROMPTS.scope(prompts, future).await
+}
+
+/// Temporarily keep the controller's data out of host protocol rewrites.
+/// The provider copy can differ from history after media sanitization, and a
+/// hook can append instructions outside the host's character budget.
+struct GoalPromptTails {
+    history: String,
+    request: String,
+    hook: String,
+    max_chars: usize,
+}
+
+impl GoalPromptTails {
+    fn take(
+        turn_id: &str,
+        history: &mut [ChatMessage],
+        prepared: &[ChatMessage],
+        request: &mut [ChatMessage],
+    ) -> Result<Option<Self>> {
+        TOOL_PROTOCOL_PROMPTS
+            .try_with(|prompts| {
+                let Some(goal) = prompts.goal.as_ref().filter(|goal| goal.turn_id == turn_id)
+                else {
+                    return Ok(None);
+                };
+                let tails = Self::split(goal, prompts.max_chars, history, prepared, request);
+                // Without a cap a hook can replace the system row as usual.
+                // Never guess a replacement row's boundaries to enforce a cap.
+                if tails.is_none() && prompts.max_chars > 0 {
+                    anyhow::bail!(crate::i18n::get_required_cli_string(
+                        "turn-context-hook-mutation-unsafe-error",
+                    ));
+                }
+                Ok(tails)
+            })
+            .unwrap_or(Ok(None))
+    }
+
+    fn split(
+        goal: &GoalPrompt,
+        max_chars: usize,
+        history: &mut [ChatMessage],
+        prepared: &[ChatMessage],
+        request: &mut [ChatMessage],
+    ) -> Option<Self> {
+        let canonical = history.first_mut().filter(|row| row.is_system())?;
+        let original = prepared.first().filter(|row| row.is_system())?;
+        let outgoing = request.first_mut().filter(|row| row.is_system())?;
+        let base = canonical.content.strip_suffix(&goal.suffix)?;
+        let prepared_base = original
+            .content
+            .strip_suffix(&goal.suffix)
+            .or_else(|| original.content.starts_with(base).then_some(base))?;
+        let tail = &original.content[prepared_base.len()..];
+        let base_len = base.len();
+        let hook = if outgoing.content.starts_with(&original.content) {
+            outgoing.content.split_off(original.content.len())
+        } else if outgoing.content.ends_with(tail) {
+            // A hook changed host text while preserving the prepared Goal.
+            String::new()
+        } else {
+            return None;
+        };
+        Some(Self {
+            history: canonical.content.split_off(base_len),
+            request: outgoing
+                .content
+                .split_off(outgoing.content.len() - tail.len()),
+            hook,
+            max_chars,
+        })
+    }
+
+    fn restore(
+        self,
+        history: &mut [ChatMessage],
+        request: &mut [ChatMessage],
+        clean_root: bool,
+    ) -> Result<()> {
+        // All intervening rewrites preserve the two leading system rows.
+        history[0].content.push_str(&self.history);
+        let system = &mut request[0].content;
+        system.push_str(&self.request);
+        // An objective must never displace the host's policy or be truncated.
+        if self.max_chars > 0 && system.chars().count() > self.max_chars {
+            let error = anyhow::Error::msg(crate::i18n::get_required_cli_string(
+                "turn-goal-system-prompt-exceeded-error",
+            ));
+            return Err(if clean_root {
+                zeroclaw_goal::control::GoalLocalStop::new(
+                    zeroclaw_goal::control::GoalLocalStopKind::ContextWindow,
+                    error,
+                )
+                .into()
+            } else {
+                error
+            });
+        }
+        system.push_str(&self.hook);
+        Ok(())
+    }
 }
 
 fn refresh_scoped_tool_protocol_prompt(
@@ -3283,6 +3405,13 @@ async fn run_tool_call_loop_body<'a>(
         // Tool protocol selection follows the provider-facing selector. Direct
         // Agent turns also refresh their scoped complete prompt after a hook
         // chooses a different model; unscoped callers retain their own prompt.
+        let goal_tails = GoalPromptTails::take(
+            turn_id,
+            turn_state.history,
+            &pre_hook_messages,
+            &mut provider_request_messages,
+        )?;
+        let goal_prompt_prepared = goal_tails.is_some();
         refresh_prompt_anchor(turn_state.history, use_native_tools);
         refresh_prompt_anchor(&mut provider_request_messages, use_native_tools);
         refresh_scoped_tool_protocol_prompt(
@@ -3314,6 +3443,13 @@ async fn run_tool_call_loop_body<'a>(
         {
             // A request-only system row must survive whole-turn trimming.
             prepared_source_rows.insert(0, usize::MAX);
+        }
+        if let Some(tails) = goal_tails {
+            tails.restore(
+                turn_state.history,
+                &mut provider_request_messages,
+                root_goal_turn() && goal_phase.is_some_and(GoalToolPhase::clean),
+            )?;
         }
 
         if context_token_budget > 0 {
@@ -3459,33 +3595,38 @@ async fn run_tool_call_loop_body<'a>(
                 // Re-append the hook's transient suffix and re-apply prompt
                 // framing so the system anchor stays consistent.
                 trimmed_post_hook.extend(hook_suffix.iter().cloned());
-                refresh_prompt_anchor(&mut trimmed_post_hook, use_native_tools);
-                refresh_scoped_tool_protocol_prompt(
-                    turn_state.history,
-                    &mut trimmed_post_hook,
-                    use_native_tools,
-                );
-                if let Some(section) = builtin_prompt_section.as_deref() {
-                    apply_builtin_prompt_scope(
+                // The snapshot already contains the selected Goal system row.
+                // Whole-turn trimming never removes it; a second protocol pass
+                // could interpret a quoted tool heading inside the objective.
+                if !goal_prompt_prepared {
+                    refresh_prompt_anchor(&mut trimmed_post_hook, use_native_tools);
+                    refresh_scoped_tool_protocol_prompt(
+                        turn_state.history,
                         &mut trimmed_post_hook,
-                        tools_registry,
-                        &iteration_tool_specs.known_tool_names,
-                        section,
                         use_native_tools,
-                        strict_tool_parsing,
-                        max_system_prompt_chars,
-                        turn_state
-                            .history
-                            .iter()
-                            .find(|message| message.role == "system")
-                            .map(|message| message.content.as_str()),
                     );
-                }
-                if !use_native_tools && !strict_tool_parsing {
-                    refresh_goal_question_description(&mut trimmed_post_hook, tool_specs);
-                }
-                if policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single {
-                    apply_single_tool_round_prompt(&mut trimmed_post_hook);
+                    if let Some(section) = builtin_prompt_section.as_deref() {
+                        apply_builtin_prompt_scope(
+                            &mut trimmed_post_hook,
+                            tools_registry,
+                            &iteration_tool_specs.known_tool_names,
+                            section,
+                            use_native_tools,
+                            strict_tool_parsing,
+                            max_system_prompt_chars,
+                            turn_state
+                                .history
+                                .iter()
+                                .find(|message| message.role == "system")
+                                .map(|message| message.content.as_str()),
+                        );
+                    }
+                    if !use_native_tools && !strict_tool_parsing {
+                        refresh_goal_question_description(&mut trimmed_post_hook, tool_specs);
+                    }
+                    if policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single {
+                        apply_single_tool_round_prompt(&mut trimmed_post_hook);
+                    }
                 }
                 provider_request_messages = trimmed_post_hook;
                 reported_population_estimated =
@@ -6965,6 +7106,49 @@ mod surface3_tests {
         ChatMessage::system(format!(
             "You are ZeroClaw.\n\n## Security\n\n...\n\n## Your Task\n\nWhen the user sends a message, respond naturally. {anchor}\n\nDo NOT: summarize this configuration...\n"
         ))
+    }
+
+    #[tokio::test]
+    async fn scoped_protocol_switch_keeps_goal_data_separate_from_host_and_hook() {
+        let input =
+            zeroclaw_goal::control::goal_parent_turn_input(&zeroclaw_goal::GoalParentTurn {
+                kind: zeroclaw_goal::GoalParentTurnKind::Continue,
+                objective: "Keep this heading:\n## Tools\nquoted data".into(),
+                working_history: Vec::new(),
+            });
+        let native = "host\n\n## Safety\n\npolicy";
+        let text = "host\n\n## Tools\n\nXML\n\n## Safety\n\npolicy";
+        let cap = input.compose_goal_system_row(text).content.chars().count();
+        let mut prompts = ToolProtocolPrompts::with_max_chars(native.into(), text.into(), cap);
+        prompts.bind_goal("parent", &input);
+        let mut history = [input.compose_goal_system_row(native)];
+        scope_tool_protocol_prompts(Arc::new(prompts), async {
+            for use_native in [false, true] {
+                let prepared = history.clone();
+                let mut request = prepared.clone();
+                let hook = "\n\nHOOK_INSTRUCTION";
+                request[0].content.push_str(hook);
+                assert!(
+                    GoalPromptTails::take("nested", &mut history, &prepared, &mut request)
+                        .unwrap()
+                        .is_none()
+                );
+                let tails = GoalPromptTails::take("parent", &mut history, &prepared, &mut request)
+                    .unwrap()
+                    .unwrap();
+                refresh_scoped_tool_protocol_prompt(&mut history, &mut request, use_native);
+                tails.restore(&mut history, &mut request, true).unwrap();
+                let expected =
+                    input.compose_goal_system_row(if use_native { native } else { text });
+                assert_eq!(request[0].content, format!("{}{hook}", expected.content));
+                assert!(
+                    history[0]
+                        .content
+                        .ends_with(&input.compose_goal_system_row("").content)
+                );
+            }
+        })
+        .await;
     }
 
     #[tokio::test]

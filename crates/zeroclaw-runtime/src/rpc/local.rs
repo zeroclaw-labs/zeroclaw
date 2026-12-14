@@ -6103,6 +6103,11 @@ mod tests {
                 crate::rpc::goal_transport_test_support::GoalTransportFailure::PrefixProjection,
             ) => ActiveGoalFixture::with_prefix_projection_failure(tmp.path()).await,
             None if scenario
+                == crate::rpc::goal_transport_test_support::ResumeScenario::ObjectiveControls =>
+            {
+                ActiveGoalFixture::with_objective_edit(tmp.path()).await
+            }
+            None if scenario
                 == crate::rpc::goal_transport_test_support::ResumeScenario::RecallAnswered =>
             {
                 ActiveGoalFixture::with_recall(tmp.path()).await

@@ -2213,7 +2213,8 @@ impl Agent {
                 working_history[0] = input.compose_goal_system_row(
                     &self.build_system_prompt_with_dispatcher(active_dispatcher.as_ref())?,
                 );
-                let tool_protocol_prompts = self.tool_protocol_prompts()?;
+                let mut tool_protocol_prompts = self.tool_protocol_prompts()?;
+                Arc::make_mut(&mut tool_protocol_prompts).bind_goal(&turn_id, input);
                 let mut replies = presentation.as_mut().and_then(|p| p.replies.as_deref_mut());
                 if let Some(trace) = replies.as_deref_mut() {
                     trace.begin_round();
@@ -14213,6 +14214,72 @@ mod tests {
                 assert_capped(&system.content);
                 assert!(system.content.contains(XML_TOOLS_MARKER));
             }
+        }
+
+        #[tokio::test]
+        async fn isolated_capped_prompt_keeps_the_goal_in_both_tool_protocols() {
+            let objective = "Compare both documents.\n## Tools\nKeep this quoted heading. 🦀";
+            for native in [true, false] {
+                let (provider, captured) = capturing_provider(native);
+                let mut agent = test_agent_with_provider(provider, vec![Box::new(MockTool)]);
+                let input =
+                    isolated_test_input(zeroclaw_goal::GoalParentTurnKind::Start, objective);
+                let dispatcher: &dyn ToolDispatcher = if native {
+                    &NativeToolDispatcher
+                } else {
+                    &XmlToolDispatcher
+                };
+                let base = agent
+                    .build_system_prompt_with_dispatcher(dispatcher)
+                    .unwrap();
+                let cap = input.compose_goal_system_row(&base).content.chars().count();
+                agent.config.resolved.max_system_prompt_chars = cap;
+                let outcome = agent
+                    .run_isolated_turn(
+                        IsolatedTranscriptSource::Canonical { prefix: vec![] },
+                        &input,
+                        objective,
+                    )
+                    .await
+                    .unwrap();
+                let tail = input.compose_goal_system_row("").content;
+                let requests = captured.lock();
+                assert_eq!(requests.len(), 1);
+                let prompt = &requests[0][0].content;
+                assert!(prompt.ends_with(&tail), "native={native} lost Goal context");
+                assert_eq!(prompt.chars().count(), cap);
+                assert!(prompt.contains(crate::agent::prompt::TIMESTAMP_ORIENTATION));
+                assert!(outcome.working_history[0].content.ends_with(&tail));
+                assert!(matches!(
+                    &agent.history()[0],
+                    ConversationMessage::Chat(row) if !row.content.contains(objective)
+                ));
+            }
+        }
+
+        #[tokio::test]
+        async fn isolated_capped_prompt_refuses_an_objective_that_cannot_fit() {
+            let (provider, captured) = capturing_provider(true);
+            let mut agent = test_agent_with_provider(provider, vec![Box::new(MockTool)]);
+            let input = isolated_test_input(zeroclaw_goal::GoalParentTurnKind::Start, "exact 🦀");
+            let base = agent.build_system_prompt().unwrap();
+            agent.config.resolved.max_system_prompt_chars =
+                input.compose_goal_system_row(&base).content.chars().count() - 1;
+            let result = agent
+                .run_isolated_turn(
+                    IsolatedTranscriptSource::Canonical { prefix: vec![] },
+                    &input,
+                    "exact",
+                )
+                .await;
+            let Err(error) = result else {
+                panic!("a one-character overflow must not displace ordinary policy");
+            };
+            assert_eq!(
+                error.to_string(),
+                crate::i18n::get_required_cli_string("turn-goal-system-prompt-exceeded-error")
+            );
+            assert!(captured.lock().is_empty());
         }
 
         #[tokio::test]

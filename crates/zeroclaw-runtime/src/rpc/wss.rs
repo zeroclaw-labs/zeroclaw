@@ -6480,6 +6480,10 @@ mod accept_error_tests {
             }
             GoalWssScenario::Continuity(
                 _,
+                crate::rpc::goal_transport_test_support::ResumeScenario::ObjectiveControls,
+            ) => ActiveGoalFixture::with_objective_edit(tmp.path()).await,
+            GoalWssScenario::Continuity(
+                _,
                 crate::rpc::goal_transport_test_support::ResumeScenario::RecallAnswered,
             ) => ActiveGoalFixture::with_recall(tmp.path()).await,
             GoalWssScenario::Continuity(

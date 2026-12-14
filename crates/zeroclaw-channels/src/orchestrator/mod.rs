@@ -132,7 +132,7 @@ use zeroclaw_runtime::agent::execution_tree_budget::ExecutionTreeBudget;
 use zeroclaw_runtime::agent::loop_::{
     LoopKnobs, ToolLoop, append_pinned_mcp_section, apply_text_tool_prompt_policy,
     build_tool_instructions_from_specs, is_model_switch_requested, run_tool_call_loop,
-    scope_session_key, scope_thread_id, scrub_credentials,
+    scrub_credentials,
 };
 use zeroclaw_runtime::agent::system_prompt::build_skills_prompt_with_effective_tools;
 use zeroclaw_runtime::approval::ApprovalManager;
@@ -155,7 +155,7 @@ use self::goal_control::{
     deliver_prepared_matrix_goal_command, matrix_goal_command_snapshot,
     prepare_matrix_goal_command, should_drop_channel_message,
 };
-use self::turn_execution::resolved_channel_execution;
+use self::turn_execution::{PrimaryChannelTurn, PrimaryRoute, resolved_channel_execution};
 
 type CronChannelRegistry = Arc<HashMap<String, Arc<dyn Channel>>>;
 
@@ -10304,82 +10304,34 @@ async fn process_channel_message_body(
     }
 
     let runtime_defaults = runtime_defaults_snapshot(ctx.as_ref());
-    let (mut route, route_is_scoped) =
-        get_route_selection_with_scope(ctx.as_ref(), &msg, &history_key, &runtime_defaults);
-    let mut attempt_allowlist: Option<Arc<HashSet<String>>> = None;
-
-    let resolved_agent = runtime_defaults
-        .config
-        .resolved_agent_config(ctx.agent_alias.as_str());
-    let effort_policy = resolved_agent
-        .as_ref()
-        .and_then(|agent| agent.resolved.effort_routing.as_ref());
-
-    if let Some(policy) = effort_policy {
-        if route.automatic {
-            let Some(selection) = zeroclaw_runtime::agent::eval::resolve_effort_route(
-                policy,
-                &runtime_defaults.config.model_routes,
-                &effort_routing_content,
-            ) else {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                        .with_category(::zeroclaw_log::EventCategory::Provider)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "effort routing is enabled but its local/cloud hints are missing or ambiguous"
-                );
-                if let Some(channel) = target_channel.as_ref() {
-                    let _ = channel
-                        .send(
-                            &SendMessage::reply_to(
-                                &msg,
-                                channel_runtime_cli_string(
-                                    "channel-runtime-effort-routing-invalid",
-                                ),
-                            )
-                            .suppress_voice(),
-                        )
-                        .await;
-                }
-                reconcile_early_ack(
-                    ctx.as_ref(),
-                    &msg,
-                    target_channel.as_ref(),
-                    early_ack_task,
-                    Some("\u{26A0}\u{FE0F}"),
+    let primary = PrimaryChannelTurn::new(&ctx, &msg, &history_key);
+    let Some(PrimaryRoute {
+        mut route,
+        route_is_scoped,
+        attempt_allowlist,
+    }) = primary.select_route(&runtime_defaults, &effort_routing_content, &msg.content)
+    else {
+        if let Some(channel) = target_channel.as_ref() {
+            let _ = channel
+                .send(
+                    &SendMessage::reply_to(
+                        &msg,
+                        channel_runtime_cli_string("channel-runtime-effort-routing-invalid"),
+                    )
+                    .suppress_voice(),
                 )
                 .await;
-                return;
-            };
-            attempt_allowlist = Some(Arc::new(selection.allowed_provider_refs.clone()));
-            route = ChannelRouteSelection {
-                model_provider: selection.route.model_provider.clone(),
-                model: selection.route.model.clone(),
-                automatic: true,
-                api_key: selection.route.api_key.clone(),
-            };
-            zeroclaw_runtime::agent::eval::log_effort_route_selection(
-                &selection,
-                effort_routing_content.len(),
-                "channel",
-            );
         }
-    } else if let Some(hint) =
-        zeroclaw_runtime::agent::classifier::classify(&ctx.query_classification, &msg.content)
-        && let Some(matched_route) = ctx
-            .model_routes
-            .iter()
-            .find(|r| r.hint.eq_ignore_ascii_case(&hint))
-    {
-        ::zeroclaw_log::record!(INFO, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"hint": hint.as_str(), "model_provider": matched_route.model_provider.as_str(), "model": matched_route.model.as_str()})), "Channel message classified — overriding route");
-        route = ChannelRouteSelection {
-            model_provider: matched_route.model_provider.clone(),
-            model: matched_route.model.clone(),
-            automatic: true,
-            api_key: matched_route.api_key.clone(),
-        };
-    }
+        reconcile_early_ack(
+            ctx.as_ref(),
+            &msg,
+            target_channel.as_ref(),
+            early_ack_task,
+            Some("\u{26A0}\u{FE0F}"),
+        )
+        .await;
+        return;
+    };
 
     let mut context_limits = resolve_channel_context_limits(
         runtime_defaults.config.as_ref(),
@@ -10518,85 +10470,16 @@ async fn process_channel_message_body(
     // within the context budget
     collapse_inline_image_payloads(&mut prior_turns);
 
-    let is_group_chat = is_group_reply_target(&msg.reply_target);
-    let mut memory_sessions: Vec<Option<String>> = sender_memory_session_ids(&msg, &history_key)
-        .into_iter()
-        .map(Some)
-        .collect();
-    if is_group_chat {
-        memory_sessions.push(Some(history_key.clone()));
-    }
-
-    let per_turn_excluded_tools: &[String] =
-        if msg.channel == "cli" || ctx.autonomy_level == AutonomyLevel::Full {
-            &[]
-        } else {
-            ctx.non_cli_excluded_tools.as_ref()
-        };
-    let per_turn_native_tool_specs_present =
-        ::zeroclaw_runtime::agent::loop_::native_tool_specs_present_for_turn(
-            active_model_provider.as_ref(),
-            route.model.as_str(),
-            ctx.tools_registry.as_ref(),
-            per_turn_excluded_tools,
-            ctx.activated_tools.as_ref(),
-        )
-        .unwrap_or(false);
-    let callable_protocol_exposed = callable_protocol_exposed_for_channel_turn(
-        per_turn_native_tool_specs_present,
-        ctx.agent_cfg.resolved.strict_tool_parsing,
-        ctx.system_prompt.as_str(),
-    );
+    let excluded_tools = primary.excluded_tools();
     let route_differs_from_startup = route.model_provider.as_str()
         != ctx.model_provider_ref.as_str()
         || route.model.as_str() != ctx.model.as_str();
-    // Ask the delivering channel what this room is for. Channels that do not
-    // implement it, and aliases that have not opted in, return `None`, so the
-    // prompt is unchanged unless an operator asked for this.
-    //
-    // Keyed on `reply_target`, not `channel`: the latter is the channel *type*
-    // (`"mattermost"`), the same for every room, so it can never identify one.
-    // `reply_target` is the adapter's own addressing string for the room this
-    // message arrived in, and the adapter is what parses it.
-    let room_purpose = ctx
-        .channels_by_name
-        .get(&channel_composite)
-        .and_then(|channel| channel.room_context(&msg.reply_target))
-        .and_then(|context| context.purpose);
-    let base_system_prompt = system_prompt_for_channel_turn(
-        ctx.as_ref(),
-        ctx.system_prompt.as_str(),
+    let system_prompt = primary.system_prompt(
+        active_model_provider.as_ref(),
+        &route,
+        &thinking,
         !had_prior_history || route_differs_from_startup,
-        callable_protocol_exposed,
-        per_turn_excluded_tools,
-        room_purpose.as_deref(),
     );
-    let mut system_prompt = build_channel_system_prompt_for_message_with_signal(
-        &base_system_prompt,
-        &msg,
-        target_channel.as_ref(),
-        per_turn_native_tool_specs_present,
-    );
-    if send_message_to_peer_tool_available(ctx.as_ref(), &msg)
-        && let Some(current_channel_ref) = peer_prompt_channel_ref(ctx.as_ref(), &msg)
-    {
-        let peer_map =
-            zeroclaw_runtime::tools::send_message_to_peer::render_sender_peer_map_for_channel(
-                ctx.prompt_config.as_ref(),
-                ctx.agent_alias.as_str(),
-                &current_channel_ref,
-            );
-        if !peer_map.is_empty() {
-            let _ = write!(system_prompt, "\n\n{peer_map}");
-        }
-    }
-    // NOTE: memory_context is intentionally NOT appended to the system prompt
-    // here — it carries per-turn data that would invalidate the provider-side
-    // prompt cache The preamble below carries it into the outgoing
-    // user turn instead, matching the CLI shape.
-    if let Some(ref prefix) = thinking.params.system_prompt_prefix {
-        system_prompt = format!("{prefix}\n\n{system_prompt}");
-    }
     // Captured before the tool-call loop can drop whole turns, so the
     // post-loop resync below can detect that a trim happened.
     let prior_turns_len_before_loop = prior_turns.len();
@@ -11225,7 +11108,7 @@ async fn process_channel_message_body(
         &inbound_content,
         ctx.tools_registry.as_ref(),
         ctx.activated_tools.as_ref(),
-        per_turn_excluded_tools,
+        excluded_tools,
     );
     // Bracket the channel turn so lifecycle events
     // reach observers (and, via the broadcast hook, /api/events and
@@ -11249,17 +11132,6 @@ async fn process_channel_message_body(
     );
     let scoped_turn = scope_provider_fallback(Box::pin(async {
         let llm_result = loop {
-            let thread_scope_id = msg
-                .interruption_scope_id
-                .clone()
-                .or_else(|| msg.thread_ts.clone())
-                .or_else(|| Some(msg.id.clone()));
-            let excluded_tools: &[String] =
-                if msg.channel == "cli" || ctx.autonomy_level == AutonomyLevel::Full {
-                    &[]
-                } else {
-                    ctx.non_cli_excluded_tools.as_ref()
-                };
             loop_knobs.provider_attempt_allowlist = attempt_allowlist.clone();
             let tool_loop = Box::pin(run_tool_call_loop(ToolLoop {
                 exec: resolved_channel_execution(
@@ -11292,25 +11164,7 @@ async fn process_channel_message_body(
                 steering: None,
                 new_messages_out: None,
                 image_cache: None,
-                memory: Some(zeroclaw_runtime::agent::memory_inject::TurnMemory {
-                    handle: ctx.memory.as_ref(),
-                    query: msg.content.clone(),
-                    sessions: memory_sessions.clone(),
-                    suppress: false,
-                    // The relevance floor stays the context's resolved copy, and
-                    // the rerank stage settings come from the startup config. The
-                    // recall limit comes from this turn's config snapshot, which
-                    // includes an accepted reload.
-                    cfg: zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig {
-                        min_relevance_score: ctx.min_relevance_score,
-                        ..zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
-                            &ctx.prompt_config.memory,
-                            runtime_defaults
-                                .config
-                                .effective_memory_recall_limit(&ctx.agent_alias),
-                        )
-                    },
-                }),
+                memory: Some(primary.memory(&runtime_defaults)),
                 ingress: channel_ingress_context(&msg),
                 agent_alias: Some(ctx.agent_alias.as_str()),
                 parent_agent_alias: None,
@@ -11341,21 +11195,7 @@ async fn process_channel_message_body(
                 .scope(receipt_scope.clone(), tool_loop);
             let tool_loop = zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
                 .scope(cost_tracking_context.clone(), tool_loop);
-            let tool_loop = scope_session_key(Some(history_key.clone()), tool_loop);
-            let tool_loop = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION.scope(
-                Some(zeroclaw_api::conversation_binding::ActiveConversation {
-                    surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,
-                    route: composite_channel_key(&msg.channel, msg.channel_alias.as_deref()),
-                    key: history_key.clone(),
-                    agent_alias: ctx.agent_alias.to_string(),
-                }),
-                tool_loop,
-            );
-            let tool_loop = scope_thread_id(thread_scope_id, tool_loop);
-            let tool_loop = zeroclaw_providers::reliable::scope_provider_attempt_allowlist(
-                attempt_allowlist.clone(),
-                tool_loop,
-            );
+            let tool_loop = primary.scope(attempt_allowlist.clone(), tool_loop);
             let timed_tool_loop =
                 tokio::time::timeout(Duration::from_secs(timeout_budget_secs), tool_loop);
 
@@ -11396,6 +11236,12 @@ async fn process_channel_message_body(
                     }
                 };
 
+                if !configured_provider_allowed_for_turn(
+                    attempt_allowlist.as_deref(),
+                    &resolved_model_provider,
+                ) {
+                    break loop_result;
+                }
                 let resolved_api_key = route_api_key_for_switch(
                     &ctx.model_routes,
                     &resolved_model_provider,
@@ -32689,10 +32535,10 @@ BTC is currently around $65,000 based on latest tool output."#
     }
 
     #[derive(Default)]
-    struct ModelCaptureModelProvider {
+    pub(super) struct ModelCaptureModelProvider {
         call_count: AtomicUsize,
-        models: std::sync::Mutex<Vec<String>>,
-        attempt_allowlists: std::sync::Mutex<Vec<(bool, bool)>>,
+        pub(super) models: std::sync::Mutex<Vec<String>>,
+        pub(super) attempt_allowlists: std::sync::Mutex<Vec<(bool, bool)>>,
         supports_vision: bool,
     }
 

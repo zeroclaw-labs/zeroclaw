@@ -13,12 +13,11 @@ use super::foreground::{
 };
 use super::{
     ChannelRouteSelection, ChannelRuntimeContext, append_sender_turn_durably,
-    build_channel_system_prompt_for_message_with_signal,
-    callable_protocol_exposed_for_channel_turn, channel_ingress_context, channel_key_for_message,
-    find_channel_for_message, get_or_create_provider, get_route_selection,
-    model_provider_entry_for_ref, read_goal_canonical_history, runtime_defaults_snapshot,
-    sanitize_channel_response_for_format_with_leak_detection, system_prompt_for_channel_turn,
-    turn_execution::resolved_channel_execution, turn_outbound_content_format,
+    channel_ingress_context, channel_key_for_message, find_channel_for_message,
+    get_or_create_provider, model_provider_entry_for_ref, read_goal_canonical_history,
+    runtime_defaults_snapshot, sanitize_channel_response_for_format_with_leak_detection,
+    turn_execution::{PrimaryChannelTurn, PrimaryRoute, resolved_channel_execution},
+    turn_outbound_content_format,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use async_trait::async_trait;
@@ -46,10 +45,7 @@ pub(super) use control_delivery::deliver_matrix_goal_command;
 use zeroclaw_runtime::{
     agent::cost::build_type_level_model_provider_pricing,
     agent::execution_tree_budget::ExecutionTreeBudget,
-    agent::loop_::{
-        LoopKnobs, ProgressEvent, StreamDelta, ToolLoop, run_tool_call_loop, scope_session_key,
-        scope_thread_id,
-    },
+    agent::loop_::{LoopKnobs, ProgressEvent, StreamDelta, ToolLoop, run_tool_call_loop},
     control_plane::{GoalTransitionResult, control_plane},
     cost::CostTracker,
     goal_accounting::{
@@ -1482,81 +1478,18 @@ impl MatrixGoalExecutionLease {
         result
     }
 
-    fn excluded_tools<'a>(
-        context: &'a ChannelRuntimeContext,
-        message: &ChannelMessage,
-    ) -> &'a [String] {
-        if message.channel == "cli"
-            || context.autonomy_level == zeroclaw_config::autonomy::AutonomyLevel::Full
-        {
-            &[]
-        } else {
-            context.non_cli_excluded_tools.as_ref()
-        }
-    }
-
     fn history(&self) -> Result<(Vec<ChatMessage>, bool)> {
         read_goal_canonical_history(self.context.as_ref(), &self.session_key.durable_id())
     }
 
     fn base_system_prompt(
-        &self,
-        provider: &dyn zeroclaw_providers::ModelProvider,
+        primary: &PrimaryChannelTurn<'_>,
+        provider: &dyn ModelProvider,
         route: &ChannelRouteSelection,
         thinking: &super::ChannelThinkingResolution,
         turn_context: Option<&str>,
     ) -> String {
-        let excluded_tools = Self::excluded_tools(self.context.as_ref(), &self.message);
-        let native_tool_specs_present =
-            zeroclaw_runtime::agent::loop_::native_tool_specs_present_for_turn(
-                provider,
-                route.model.as_str(),
-                self.context.tools_registry.as_ref(),
-                excluded_tools,
-                self.context.activated_tools.as_ref(),
-            )
-            .unwrap_or(false);
-        let callable_protocol_exposed = callable_protocol_exposed_for_channel_turn(
-            native_tool_specs_present,
-            self.context.agent_cfg.resolved.strict_tool_parsing,
-            self.context.system_prompt.as_str(),
-        );
-        let target_channel =
-            find_channel_for_message(&self.context.channels_by_name, &self.message);
-        let room_purpose = target_channel
-            .and_then(|channel| channel.room_context(&self.message.reply_target))
-            .and_then(|room| room.purpose);
-        let base_system_prompt = system_prompt_for_channel_turn(
-            self.context.as_ref(),
-            self.context.system_prompt.as_str(),
-            true,
-            callable_protocol_exposed,
-            excluded_tools,
-            room_purpose.as_deref(),
-        );
-        let mut system_prompt = build_channel_system_prompt_for_message_with_signal(
-            &base_system_prompt,
-            &self.message,
-            target_channel,
-            native_tool_specs_present,
-        );
-        if super::send_message_to_peer_tool_available(self.context.as_ref(), &self.message)
-            && let Some(current_channel_ref) =
-                super::peer_prompt_channel_ref(self.context.as_ref(), &self.message)
-        {
-            let peer_map =
-                zeroclaw_runtime::tools::send_message_to_peer::render_sender_peer_map_for_channel(
-                    self.context.prompt_config.as_ref(),
-                    self.context.agent_alias.as_str(),
-                    &current_channel_ref,
-                );
-            if !peer_map.is_empty() {
-                let _ = write!(system_prompt, "\n\n{peer_map}");
-            }
-        }
-        if let Some(prefix) = thinking.params.system_prompt_prefix.as_ref() {
-            system_prompt = format!("{prefix}\n\n{system_prompt}");
-        }
+        let mut system_prompt = primary.system_prompt(provider, route, thinking, true);
         if let Some(turn_context) = turn_context {
             let _ = write!(system_prompt, "\n\n{turn_context}");
         }
@@ -1657,12 +1590,7 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
             &self.context.agent_cfg.resolved.thinking,
             defaults.defaults.temperature,
         );
-        let mut route = get_route_selection(
-            self.context.as_ref(),
-            &self.message,
-            &self.session_key.durable_id(),
-            &defaults,
-        );
+        let primary = PrimaryChannelTurn::new(&self.context, &self.message, &history_key);
         let input = goal_parent_turn_input(&turn);
         let preparation = async {
             // Validate the owner before provider construction or draft, typing
@@ -1670,6 +1598,18 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
             let foreground_handle =
                 matrix_goal_control_plane(self.context.as_ref(), &self.session_key.durable_id())
                     .context("Matrix Goal foreground control plane is unavailable")?;
+            // Re-evaluate each admitted objective, including Continue and
+            // edits. The retained command and verifier feedback are not it.
+            let selection = primary
+                .select_route(
+                    &defaults,
+                    &super::effort_routing_classification_content(&turn.objective),
+                    &turn.objective,
+                )
+                .with_context(|| {
+                    super::channel_runtime_cli_string("channel-runtime-effort-routing-invalid")
+                })?;
+            let route = &selection.route;
             let provider = get_or_create_provider(
                 self.context.as_ref(),
                 &route.model_provider,
@@ -1677,9 +1617,10 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                 &defaults,
             )
             .await?;
-            let base_system_prompt = self.base_system_prompt(
+            let base_system_prompt = Self::base_system_prompt(
+                &primary,
                 provider.as_ref(),
-                &route,
+                route,
                 &thinking,
                 turn_context.as_deref(),
             );
@@ -1708,6 +1649,7 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                 .context("Matrix Goal channel is no longer available")?;
             Ok::<_, anyhow::Error>((
                 foreground_handle,
+                selection,
                 provider,
                 history,
                 framing,
@@ -1718,6 +1660,11 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
         .await;
         let (
             foreground_handle,
+            PrimaryRoute {
+                mut route,
+                route_is_scoped,
+                attempt_allowlist,
+            },
             mut provider,
             mut history,
             framing,
@@ -1830,18 +1777,13 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
             Some(turn_id.clone()),
         );
         let cost_tracking_context = matrix_goal_cost_tracking_context(self.context.as_ref());
-        let mut loop_knobs = LoopKnobs::default();
+        let mut loop_knobs = LoopKnobs {
+            provider_attempt_allowlist: attempt_allowlist.clone(),
+            ..Default::default()
+        };
         if draft_stream.single_message {
             loop_knobs.draft_reasoning =
                 super::matrix_stream_reasoning(self.context.as_ref(), &self.message);
-        }
-        let mut memory_sessions: Vec<Option<String>> =
-            super::sender_memory_session_ids(&self.message, &history_key)
-                .into_iter()
-                .map(Some)
-                .collect();
-        if super::is_group_reply_target(&self.message.reply_target) {
-            memory_sessions.push(Some(history_key.clone()));
         }
         let receipt_collector: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let receipt_scope = self.context.receipt_generator.as_ref().map(|generator| {
@@ -1876,175 +1818,143 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
             parent_token.clone(),
             Some(parent_deadline),
         );
-        let scoped_turn = super::scope_provider_fallback(scope_session_key(
-            Some(history_key.clone()),
-            async {
-                let result = loop {
-                    // Drop the borrowing loop futures before applying a route switch.
-                    let result = {
-                        let tool_loop = run_tool_call_loop(ToolLoop {
-            capability_binding: None,
-            exec: resolved_channel_execution(
-                self.context.as_ref(),
-                provider.as_ref(),
-                &route,
-                notify_observer.as_ref(),
-                &approval_manager,
-                &loop_knobs,
-                Self::excluded_tools(self.context.as_ref(), &self.message),
-                thinking.effective_temperature,
-            ),
-            history: &mut history,
-            history_has_trim_breadcrumb: &mut self.history_has_trim_breadcrumb,
-            injected_memory_preamble: &mut injected_memory_preamble,
-            channel_name: self.message.channel.as_str(),
-            channel_reply_target: Some(self.message.reply_target.as_str()),
-            cancellation_token: None,
-            on_delta: draft_stream.delta_tx.clone(),
-            shared_budget: execution_tree_budget.clone(),
-            channel: approval_channel.as_deref(),
-            collected_receipts: self
-                .context
-                .receipt_generator
-                .as_ref()
-                .map(|_| receipt_collector.as_ref()),
-            event_tx: None,
-            steering: None,
-            new_messages_out: None,
-            image_cache: None,
-            ingress: channel_ingress_context(&self.message),
-            memory: Some(zeroclaw_runtime::agent::memory_inject::TurnMemory {
-                handle: self.context.memory.as_ref(),
-                query: self.message.content.clone(),
-                sessions: memory_sessions.clone(),
-                suppress: false,
-                cfg: zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig {
-                    min_relevance_score: self.context.min_relevance_score,
-                    ..zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
-                        &self.context.prompt_config.memory,
-                        defaults
-                            .config
-                            .effective_memory_recall_limit(&self.context.agent_alias),
-                    )
-                },
-            }),
-            agent_alias: Some(self.context.agent_alias.as_str()),
-            parent_agent_alias: None,
-            turn_id: &turn_id,
-            served_route_sink: None,
-            sop_reassembly: Some(zeroclaw_runtime::agent::loop_::SopStepReassembly {
-                config: self.context.prompt_config.as_ref(),
-                live_config: Some(self.context.live_config.clone()),
-                memory_owner: self.context.memory.principal_scope(),
-                capabilities: None,
-            }),
-        });
-                        let tool_loop = zeroclaw_runtime::tools::TURN_ROUTING
-                            .scope(Some(Arc::clone(&turn_routing)), tool_loop);
-                        let tool_loop = zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                            .scope(thinking.params.native_thinking, tool_loop);
-                        let tool_loop =
-                            zeroclaw_runtime::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
-                                .scope(receipt_scope.clone(), tool_loop);
-                        let tool_loop =
-                            zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
-                                .scope(cost_tracking_context.clone(), tool_loop);
-                        let tool_loop = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION.scope(
-                            Some(zeroclaw_api::conversation_binding::ActiveConversation {
-                                surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,
-                                route: super::composite_channel_key(&self.message.channel, self.message.channel_alias.as_deref()),
-                                key: history_key.clone(),
-                                agent_alias: self.context.agent_alias.to_string(),
-                            }),
-                            tool_loop,
-                        );
-                        let thread_scope_id = self
-                            .message
-                            .interruption_scope_id
-                            .clone()
-                            .or_else(|| self.message.thread_ts.clone())
-                            .or_else(|| Some(self.message.id.clone()));
-                        let mut tool_loop: std::pin::Pin<
-                            Box<dyn std::future::Future<Output = Result<String>> + Send + '_>,
-                        > = Box::pin(scope_thread_id(thread_scope_id, tool_loop));
-                        // Close admission and interrupt tools, but drain dispatched
-                        // providers and settlement. Switches keep the absolute bound.
-                        let (result, timed_out) = tokio::select! {
-                            biased;
-                            () = tokio::time::sleep_until(parent_deadline) => {
-                                parent_token.cancel();
-                                (tool_loop.await, true)
-                            }
-                            result = &mut tool_loop => {
-                                // Admission checks the clock directly and can refuse
-                                // work before the timer has woken this select.
-                                let timed_out = tokio::time::Instant::now() >= parent_deadline
-                                    && result.as_ref().is_err_and(matrix_goal_deadline_closed_admission);
-                                (result, timed_out)
-                            }
-                        };
-                        if timed_out {
-                            let timeout = zeroclaw_api::turn_stop::TurnStop::close_out(
-                                zeroclaw_api::turn_stop::TurnStopCode::TurnTimeout,
-                                format!(
-                                    "LLM response timed out after {}s (base={}s, max_tool_iterations={})",
-                                    timeout_budget_secs,
-                                    self.context.message_timeout_secs,
-                                    self.context.max_tool_iterations
-                                ),
-                            );
-                            match result {
-                                Ok(candidate) => {
-                                    ::zeroclaw_log::record!(
-                                        INFO,
-                                        ::zeroclaw_log::Event::new(
-                                            module_path!(),
-                                            ::zeroclaw_log::Action::Note,
-                                        )
-                                        .with_duration(
-                                            u64::try_from(started_at.elapsed().as_millis())
-                                                .unwrap_or(u64::MAX)
-                                        )
-                                        .with_attrs(
-                                            serde_json::json!({
-                                                "model_provider": route.model_provider,
-                                                "model": route.model,
-                                            })
-                                        ),
-                                        "matrix_goal_parent_completed_after_deadline"
-                                    );
-                                    Ok(Ok(candidate))
-                                }
-                                Err(error) if matrix_goal_deadline_closed_admission(&error) => {
-                                    Err(zeroclaw_goal::control::GoalLocalStop::new(
-                                        zeroclaw_goal::control::GoalLocalStopKind::TurnTimeout,
-                                        error.context(timeout),
-                                    )
-                                    .into())
-                                }
-                                Err(error) => Err(error.context(timeout)),
-                            }
-                        } else {
-                            Ok(result)
+        let scoped_turn = super::scope_provider_fallback(Box::pin(async {
+            let result = loop {
+                // Drop the borrowing loop futures before applying a route switch.
+                let result = {
+                    let tool_loop = run_tool_call_loop(ToolLoop {
+                        capability_binding: None,
+                        exec: resolved_channel_execution(
+                            self.context.as_ref(),
+                            provider.as_ref(),
+                            &route,
+                            notify_observer.as_ref(),
+                            &approval_manager,
+                            &loop_knobs,
+                            primary.excluded_tools(),
+                            thinking.effective_temperature,
+                        ),
+                        history: &mut history,
+                        history_has_trim_breadcrumb: &mut self.history_has_trim_breadcrumb,
+                        injected_memory_preamble: &mut injected_memory_preamble,
+                        channel_name: self.message.channel.as_str(),
+                        channel_reply_target: Some(self.message.reply_target.as_str()),
+                        cancellation_token: None,
+                        on_delta: draft_stream.delta_tx.clone(),
+                        shared_budget: execution_tree_budget.clone(),
+                        channel: approval_channel.as_deref(),
+                        collected_receipts: self
+                            .context
+                            .receipt_generator
+                            .as_ref()
+                            .map(|_| receipt_collector.as_ref()),
+                        event_tx: None,
+                        steering: None,
+                        new_messages_out: None,
+                        image_cache: None,
+                        ingress: channel_ingress_context(&self.message),
+                        memory: Some(primary.memory(&defaults)),
+                        agent_alias: Some(self.context.agent_alias.as_str()),
+                        parent_agent_alias: None,
+                        turn_id: &turn_id,
+                        served_route_sink: None,
+                        sop_reassembly: Some(zeroclaw_runtime::agent::loop_::SopStepReassembly {
+                            config: self.context.prompt_config.as_ref(),
+                            live_config: Some(self.context.live_config.clone()),
+                            memory_owner: self.context.memory.principal_scope(),
+                            capabilities: None,
+                        }),
+                    });
+                    let tool_loop = zeroclaw_runtime::tools::TURN_ROUTING
+                        .scope(Some(Arc::clone(&turn_routing)), tool_loop);
+                    let tool_loop = zeroclaw_api::NATIVE_THINKING_OVERRIDE
+                        .scope(thinking.params.native_thinking, tool_loop);
+                    let tool_loop =
+                        zeroclaw_runtime::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
+                            .scope(receipt_scope.clone(), tool_loop);
+                    let tool_loop = zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
+                        .scope(cost_tracking_context.clone(), tool_loop);
+                    let mut tool_loop: std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<String>> + Send + '_>,
+                    > = Box::pin(primary.scope(attempt_allowlist.clone(), tool_loop));
+                    // Close admission and interrupt tools, but drain dispatched
+                    // providers and settlement. Switches keep the absolute bound.
+                    let (result, timed_out) = tokio::select! {
+                        biased;
+                        () = tokio::time::sleep_until(parent_deadline) => {
+                            parent_token.cancel();
+                            (tool_loop.await, true)
+                        }
+                        result = &mut tool_loop => {
+                            // Admission checks the clock directly and can refuse
+                            // work before the timer has woken this select.
+                            let timed_out = tokio::time::Instant::now() >= parent_deadline
+                                && result.as_ref().is_err_and(matrix_goal_deadline_closed_admission);
+                            (result, timed_out)
                         }
                     };
-                    if let Ok(Err(error)) = &result
-                        && error
-                            .downcast_ref::<zeroclaw_api::tool::GoalChildOperationError>()
-                            .is_none()
-                        && error
-                            .downcast_ref::<zeroclaw_goal::accounting::GoalAccountingFailure>()
-                            .is_none()
-                        && let Some((new_provider, new_model)) =
-                            zeroclaw_runtime::agent::loop_::is_model_switch_requested(error)
-                    {
-                        let resolved_provider = match super::resolve_provider_ref_for_runtime_switch(
-                            defaults.config.as_ref(),
-                            &new_provider,
-                        ) {
-                            Ok(provider_ref) => provider_ref,
-                            Err(error) => {
+                    if timed_out {
+                        let timeout = zeroclaw_api::turn_stop::TurnStop::close_out(
+                            zeroclaw_api::turn_stop::TurnStopCode::TurnTimeout,
+                            format!(
+                                "LLM response timed out after {}s (base={}s, max_tool_iterations={})",
+                                timeout_budget_secs,
+                                self.context.message_timeout_secs,
+                                self.context.max_tool_iterations
+                            ),
+                        );
+                        match result {
+                            Ok(candidate) => {
                                 ::zeroclaw_log::record!(
+                                    INFO,
+                                    ::zeroclaw_log::Event::new(
+                                        module_path!(),
+                                        ::zeroclaw_log::Action::Note,
+                                    )
+                                    .with_duration(
+                                        u64::try_from(started_at.elapsed().as_millis())
+                                            .unwrap_or(u64::MAX)
+                                    )
+                                    .with_attrs(
+                                        serde_json::json!({
+                                            "model_provider": route.model_provider,
+                                            "model": route.model,
+                                        })
+                                    ),
+                                    "matrix_goal_parent_completed_after_deadline"
+                                );
+                                Ok(Ok(candidate))
+                            }
+                            Err(error) if matrix_goal_deadline_closed_admission(&error) => {
+                                Err(zeroclaw_goal::control::GoalLocalStop::new(
+                                    zeroclaw_goal::control::GoalLocalStopKind::TurnTimeout,
+                                    error.context(timeout),
+                                )
+                                .into())
+                            }
+                            Err(error) => Err(error.context(timeout)),
+                        }
+                    } else {
+                        Ok(result)
+                    }
+                };
+                if let Ok(Err(error)) = &result
+                    && error
+                        .downcast_ref::<zeroclaw_api::tool::GoalChildOperationError>()
+                        .is_none()
+                    && error
+                        .downcast_ref::<zeroclaw_goal::accounting::GoalAccountingFailure>()
+                        .is_none()
+                    && let Some((new_provider, new_model)) =
+                        zeroclaw_runtime::agent::loop_::is_model_switch_requested(error)
+                {
+                    let resolved_provider = match super::resolve_provider_ref_for_runtime_switch(
+                        defaults.config.as_ref(),
+                        &new_provider,
+                    ) {
+                        Ok(provider_ref) => provider_ref,
+                        Err(error) => {
+                            ::zeroclaw_log::record!(
                                     ERROR,
                                     ::zeroclaw_log::Event::new(
                                         module_path!(),
@@ -2054,63 +1964,66 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                                     .with_attrs(serde_json::json!({"error": zeroclaw_providers::sanitize_api_error(&RuntimeGoalDiagnosticTextGuard.guard_diagnostic_text(&error.to_string()))})),
                                     "Failed to resolve provider after Matrix Goal model switch"
                                 );
-                                break result;
-                            }
-                        };
-                        let api_key = self
-                            .context
-                            .model_routes
-                            .iter()
-                            .find(|route| {
-                                route.model_provider.eq_ignore_ascii_case(&new_provider)
-                                    && (route.model.eq_ignore_ascii_case(&new_model)
-                                        || route.hint.eq_ignore_ascii_case(&new_model))
-                            })
-                            .and_then(|route| route.api_key.clone());
-                        match get_or_create_provider(
-                            self.context.as_ref(),
-                            &resolved_provider,
-                            api_key.as_deref(),
-                            &defaults,
-                        )
-                        .await
-                        {
-                            Ok(new_provider) => {
-                                provider = new_provider;
-                                super::apply_model_issued_route_switch(
-                                    &mut route,
-                                    resolved_provider,
-                                    new_model,
-                                    api_key,
-                                );
+                            break result;
+                        }
+                    };
+                    if !super::configured_provider_allowed_for_turn(
+                        attempt_allowlist.as_deref(),
+                        &resolved_provider,
+                    ) {
+                        break result;
+                    }
+                    let api_key = super::route_api_key_for_switch(
+                        &self.context.model_routes,
+                        &resolved_provider,
+                        &new_model,
+                    )
+                    .map(str::to_owned);
+                    match get_or_create_provider(
+                        self.context.as_ref(),
+                        &resolved_provider,
+                        api_key.as_deref(),
+                        &defaults,
+                    )
+                    .await
+                    {
+                        Ok(new_provider) => {
+                            provider = new_provider;
+                            super::apply_model_issued_route_switch(
+                                &mut route,
+                                resolved_provider,
+                                new_model,
+                                api_key,
+                            );
+                            if !route_is_scoped {
                                 super::set_route_selection(
                                     self.context.as_ref(),
                                     &history_key,
                                     route.clone(),
                                     &defaults,
                                 );
-                                let base = self.base_system_prompt(
-                                    provider.as_ref(),
-                                    &route,
-                                    &thinking,
-                                    turn_context.as_deref(),
-                                );
-                                history[0] = input.compose_goal_system_row(&base);
-                                turn_guard.set_model_route(
-                                    route.model_provider.clone(),
-                                    route.model.clone(),
-                                );
-                                if injected_memory_preamble.as_ref().is_some_and(|preamble| {
-                                    Some(preamble.index)
-                                        != history.iter().rposition(|row| row.role == "user")
-                                }) && let Some(preamble) = injected_memory_preamble.take()
-                                {
-                                    preamble.strip_from_history(&mut history);
-                                }
-                                continue;
                             }
-                            Err(error) => {
-                                ::zeroclaw_log::record!(
+                            let base = Self::base_system_prompt(
+                                &primary,
+                                provider.as_ref(),
+                                &route,
+                                &thinking,
+                                turn_context.as_deref(),
+                            );
+                            history[0] = input.compose_goal_system_row(&base);
+                            turn_guard
+                                .set_model_route(route.model_provider.clone(), route.model.clone());
+                            if injected_memory_preamble.as_ref().is_some_and(|preamble| {
+                                Some(preamble.index)
+                                    != history.iter().rposition(|row| row.role == "user")
+                            }) && let Some(preamble) = injected_memory_preamble.take()
+                            {
+                                preamble.strip_from_history(&mut history);
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            ::zeroclaw_log::record!(
                                     ERROR,
                                     ::zeroclaw_log::Event::new(
                                         module_path!(),
@@ -2120,16 +2033,15 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                                     .with_attrs(serde_json::json!({"error": zeroclaw_providers::sanitize_api_error(&RuntimeGoalDiagnosticTextGuard.guard_diagnostic_text(&error.to_string()))})),
                                     "Failed to create provider after Matrix Goal model switch"
                                 );
-                            }
                         }
                     }
-                    break result;
-                };
-                let fallback = super::take_last_provider_fallback();
-                let safeguard = super::take_last_safeguard_fallback();
-                (result, fallback, safeguard)
-            },
-        ));
+                }
+                break result;
+            };
+            let fallback = super::take_last_provider_fallback();
+            let safeguard = super::take_last_safeguard_fallback();
+            (result, fallback, safeguard)
+        }));
         let (candidate, fallback, safeguard) = foreground
             .scope(super::scope_safeguard_fallback(scoped_turn))
             .await;
@@ -2510,8 +2422,10 @@ fn matrix_goal_failure_key(reason: GoalFailureReason) -> &'static str {
 }
 #[cfg(test)]
 mod tests {
+    use super::super::get_route_selection;
     use super::*;
     use zeroclaw_goal::GoalHostSettings;
+    use zeroclaw_runtime::agent::loop_::scope_thread_id;
 
     fn matrix_error_context() -> Arc<ChannelRuntimeContext> {
         super::super::test_channel_ctx_with_backend(Arc::new(FailingAppendSessionBackend))
@@ -7368,7 +7282,17 @@ mod tests {
                 snapshot.defaults.temperature,
             );
             // Capture the pre-P5h ordinary base, independent of the selected key.
-            let base = lease.base_system_prompt(provider.as_ref(), &route, &thinking, None);
+            let base = MatrixGoalExecutionLease::base_system_prompt(
+                &PrimaryChannelTurn::new(
+                    &lease.context,
+                    &lease.message,
+                    &lease.session_key.durable_id(),
+                ),
+                provider.as_ref(),
+                &route,
+                &thinking,
+                None,
+            );
             omit_rows.push(
                 goal_parent_turn_input(&turn)
                     .compose_goal_system_row(&base)
@@ -10192,6 +10116,7 @@ mod tests {
     struct GoalSenderBudgetTool {
         security: Arc<zeroclaw_runtime::security::SecurityPolicy>,
         observed: GoalSenderBudgetObservations,
+        expected_session: String,
     }
 
     impl zeroclaw_api::attribution::Attributable for GoalSenderBudgetTool {
@@ -10216,6 +10141,16 @@ mod tests {
             serde_json::json!({"type": "object"})
         }
         async fn execute(&self, _: serde_json::Value) -> Result<zeroclaw_api::tool::ToolResult> {
+            // The action bucket is per thread, but Matrix history and
+            // conversation binding belong to the canonical room session.
+            let session = zeroclaw_api::TOOL_LOOP_SESSION_KEY.with(Clone::clone);
+            let active = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
+                .with(Clone::clone)
+                .unwrap();
+            assert_eq!(session.as_ref(), Some(&self.expected_session));
+            assert_eq!(active.key, self.expected_session);
+            assert_eq!(active.route, "matrix");
+            assert_eq!(active.agent_alias, "test");
             let scope = zeroclaw_api::TOOL_LOOP_THREAD_ID
                 .try_with(Clone::clone)
                 .ok()
@@ -10266,15 +10201,6 @@ mod tests {
                 assert!(security.is_rate_limited());
             })
             .await;
-            let observed = Arc::new(Mutex::new(Vec::new()));
-            Arc::get_mut(&mut context).unwrap().tools_registry = Arc::new(
-                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
-                    Box::new(GoalSenderBudgetTool {
-                        security,
-                        observed: observed.clone(),
-                    }),
-                ]),
-            );
             let mut message = ChannelMessage::new(
                 "budget-event",
                 "user",
@@ -10289,6 +10215,16 @@ mod tests {
             );
             message.thread_ts = thread.map(str::to_owned);
             message.interruption_scope_id = interruption.map(str::to_owned);
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            Arc::get_mut(&mut context).unwrap().tools_registry = Arc::new(
+                zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
+                    Box::new(GoalSenderBudgetTool {
+                        security,
+                        observed: observed.clone(),
+                        expected_session: super::super::conversation_history_key(&message),
+                    }),
+                ]),
+            );
             if goal {
                 let session_key =
                     GoalSessionKey::matrix(super::super::conversation_history_key(&message))
@@ -10332,6 +10268,16 @@ mod tests {
                 )
                 .await;
             }
+            assert!(
+                zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                    .try_with(|_| ())
+                    .is_err()
+            );
+            assert!(
+                zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
+                    .try_with(|_| ())
+                    .is_err()
+            );
             let observed = observed.lock().unwrap();
             assert_eq!(observed.len(), 1);
             results.push(observed[0].clone());
@@ -11163,21 +11109,37 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_goal_model_switch_reuses_ordinary_route_and_tool_continuation() {
-        assert_matrix_switch_continuation(true, false, true).await;
-        assert_matrix_switch_continuation(true, false, false).await;
+        assert_matrix_switch_continuation(true, false, true, None).await;
+        assert_matrix_switch_continuation(true, false, false, None).await;
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_model_switch_keeps_a_scoped_override_turn_local() {
+        assert_matrix_switch_continuation(
+            true,
+            false,
+            false,
+            Some(super::super::OverrideScope::User),
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn matrix_goal_model_switch_recall_native_remains_turn_local() {
-        assert_matrix_switch_continuation(true, true, true).await;
+        assert_matrix_switch_continuation(true, true, true, None).await;
     }
 
     #[tokio::test]
     async fn matrix_goal_model_switch_recall_xml_moves_only_between_attempts() {
-        assert_matrix_switch_continuation(false, true, true).await;
+        assert_matrix_switch_continuation(false, true, true, None).await;
     }
 
-    async fn assert_matrix_switch_continuation(native: bool, recall: bool, automatic: bool) {
+    async fn assert_matrix_switch_continuation(
+        native: bool,
+        recall: bool,
+        automatic: bool,
+        scope: Option<super::super::OverrideScope>,
+    ) {
         use wiremock::{Mock, MockServer, Respond, ResponseTemplate, matchers::method};
 
         struct TargetReply {
@@ -11257,6 +11219,14 @@ mod tests {
             target.model = Some("target-model".into());
             target.live_pricing = false;
             target.thinking_passthrough = true;
+            // A hint-only match must not lend this route's credential to
+            // a literal switch, even when the provider reference matches.
+            ctx.model_routes = Arc::new(vec![zeroclaw_config::schema::ModelRouteConfig {
+                hint: "target-model".into(),
+                model_provider: "custom.target".into(),
+                model: "different-model".into(),
+                api_key: Some("fixture-route-credential".into()),
+            }]);
             let risk = zeroclaw_config::schema::RiskProfileConfig {
                 auto_approve: vec!["echo".into(), "model_switch".into()],
                 ..Default::default()
@@ -11285,7 +11255,17 @@ mod tests {
             let defaults = super::super::runtime_defaults_snapshot(&context);
             let mut initial_route = super::super::default_route_selection_from_snapshot(&defaults);
             initial_route.automatic = automatic;
-            super::super::set_route_selection(&context, &key, initial_route, &defaults);
+            if let Some(scope) = scope {
+                super::super::set_scope_override(
+                    &context,
+                    scope,
+                    &message,
+                    initial_route.clone(),
+                    &defaults,
+                );
+            } else {
+                super::super::set_route_selection(&context, &key, initial_route.clone(), &defaults);
+            }
             let prefix = if recall {
                 vec![
                     ChatMessage::assistant("prior fixture context"),
@@ -11563,25 +11543,30 @@ mod tests {
                     .iter()
                     .any(|text| text == "switched candidate")
             );
-            let route = context
-                .route_overrides
-                .lock()
-                .unwrap()
-                .get(&key)
-                .cloned()
-                .expect("the successful switch persists the sender route");
-            assert_eq!(route.model_provider, "custom.target");
-            assert_eq!(route.model, "target-model");
-            assert_eq!(route.automatic, automatic);
             let selected_next_turn = super::super::get_route_selection(
                 context.as_ref(),
                 &message,
                 &key,
                 &super::super::runtime_defaults_snapshot(&context),
             );
-            assert_eq!(selected_next_turn.automatic, automatic);
-            assert_eq!(selected_next_turn.model_provider, "custom.target");
-            assert_eq!(selected_next_turn.model, "target-model");
+            if let Some(scope) = scope {
+                assert_eq!(selected_next_turn, initial_route);
+                super::super::clear_scope_override(&context, scope, &message);
+                assert!(!context.route_overrides.lock().unwrap().contains_key(&key));
+            } else {
+                let route = context
+                    .route_overrides
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .cloned()
+                    .expect("the successful switch persists the sender route");
+                assert_eq!(route.model_provider, "custom.target");
+                assert_eq!(route.model, "target-model");
+                assert!(route.api_key.is_none(), "hint-only match");
+                assert_eq!(route.automatic, automatic);
+                assert_eq!(selected_next_turn, route);
+            }
             let durable =
                 zeroclaw_infra::session_backend::SessionBackend::load(backend.as_ref(), &key);
             if recall {
@@ -11946,6 +11931,122 @@ mod tests {
             )
             .await;
         (control_plane_dir, result, lease)
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_effort_routing_uses_the_objective_and_limits_physical_attempts() {
+        let provider = Arc::new(super::super::tests::ModelCaptureModelProvider::default());
+        // The ingress message is unchanged across both admissions. Only
+        // the actual objective carries the complexity of the second turn.
+        for objective in ["hi".into(), "a".repeat(201)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let context = matrix_effort_context(tmp.path(), &provider, true);
+            let (_dir, result, _lease) =
+                run_matrix_policy_goal_with_objective(context, &objective).await;
+            result.unwrap();
+        }
+        assert_eq!(
+            provider.models.lock().unwrap().as_slice(),
+            &["local-model", "cloud-model"]
+        );
+        assert_eq!(
+            provider.attempt_allowlists.lock().unwrap().as_slice(),
+            &[(true, false), (true, true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_effort_routing_refuses_missing_hint_before_dispatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(super::super::tests::ModelCaptureModelProvider::default());
+        let context = matrix_effort_context(tmp.path(), &provider, false);
+        let (_dir, result, _lease) = run_matrix_policy_goal_with_objective(context, "hi").await;
+        assert_eq!(
+            result
+                .err()
+                .expect("missing hint must reject the call")
+                .to_string(),
+            super::super::channel_runtime_cli_string("channel-runtime-effort-routing-invalid")
+        );
+        assert!(provider.models.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn matrix_goal_effort_routing_retains_manual_sender_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let provider = Arc::new(super::super::tests::ModelCaptureModelProvider::default());
+        let context = matrix_effort_context(tmp.path(), &provider, true);
+        let key = GoalSessionKey::matrix("matrix_goal_policy_fixture").unwrap();
+        super::super::set_route_selection(
+            &context,
+            &key.durable_id(),
+            ChannelRouteSelection {
+                model_provider: "custom.cloud".into(),
+                model: "cloud-model".into(),
+                automatic: false,
+                api_key: None,
+            },
+            &super::super::runtime_defaults_snapshot(&context),
+        );
+        let (_dir, result, _lease) = run_matrix_policy_goal_with_objective(context, "hi").await;
+        result.unwrap();
+        assert_eq!(provider.models.lock().unwrap().as_slice(), &["cloud-model"]);
+        assert_eq!(
+            provider.attempt_allowlists.lock().unwrap().as_slice(),
+            &[(true, true)]
+        );
+    }
+
+    fn matrix_effort_context(
+        path: &std::path::Path,
+        provider: &Arc<super::super::tests::ModelCaptureModelProvider>,
+        include_cloud: bool,
+    ) -> Arc<ChannelRuntimeContext> {
+        use zeroclaw_config::scattered_types::{CloudEscalationPolicy, EffortRoutingConfig};
+
+        let backend =
+            Arc::new(zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(path).unwrap());
+        let mut context = matrix_policy_context(
+            backend,
+            Arc::new(MatrixGoalErrorRecordingChannel::default()),
+            provider.clone(),
+            Arc::default(),
+        );
+        let ctx = Arc::get_mut(&mut context).unwrap();
+        let mut config = ctx.prompt_config.as_ref().clone();
+        config.runtime_profiles.insert(
+            "effort".into(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                effort_routing: Some(EffortRoutingConfig {
+                    local_hint: "local".into(),
+                    cloud_hint: "cloud".into(),
+                    cloud_escalation: CloudEscalationPolicy::Auto,
+                }),
+                ..Default::default()
+            },
+        );
+        config.agents.get_mut("test").unwrap().runtime_profile = "effort".into();
+        config.model_routes = ["local", "cloud"]
+            .into_iter()
+            .filter(|hint| include_cloud || *hint == "local")
+            .map(|hint| zeroclaw_config::schema::ModelRouteConfig {
+                hint: hint.into(),
+                model_provider: format!("custom.{hint}"),
+                model: format!("{hint}-model"),
+                api_key: None,
+            })
+            .collect();
+        for route in &config.model_routes {
+            ctx.provider_cache
+                .lock()
+                .unwrap()
+                .insert(route.model_provider.clone(), provider.clone());
+        }
+        ctx.agent_cfg = Arc::new(config.resolved_agent_config("test").unwrap());
+        ctx.model_routes = Arc::new(config.model_routes.clone());
+        ctx.prompt_config = Arc::new(config.clone());
+        ctx.live_config = zeroclaw_config::live::LiveConfig::new(config).handle();
+        context
     }
 
     struct DelayBeforeTimeoutFixtureCall(std::time::Duration);

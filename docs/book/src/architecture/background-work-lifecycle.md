@@ -85,6 +85,21 @@ different or older epochs and authority failures retain their existing failure
 policies; real policy revocation cancels before publication. A response is not
 replayed if acquisition is refused, fenced or fails before that append.
 
+Each worker turn runs in the same session as ordinary chat. In ZeroCode,
+session-aware tools see the chat session ID, not a Goal task ID. Matrix uses
+the ordinary conversation and thread, tool exclusions, memory scope and
+provider routing rules. Automatic routing uses the current objective, not
+the slash command or verifier feedback. An in-turn model switch cannot
+escape the selected provider restrictions or replace a sender's route
+behind a scoped override.
+
+The worker still uses a separate working transcript. It does not replay the
+slash command as an inbound message or run message-only elicitation on
+verifier feedback. A change of tool protocol must preserve the objective
+and the host's instructions. If the complete required prompt cannot fit
+the configured limit, the worker refuses the call rather than sending
+a truncated objective. The verifier does not inherit the worker's tools.
+
 Policy revocation, external interruption, session disposal and daemon retirement
 are distinct transitions. Disabling global Goal mode, removing/disabling an
 owning agent or revoking its bound Matrix channel cancels affected Running and

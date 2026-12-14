@@ -97,6 +97,16 @@ pub struct TurnAttribution {
     pub channel: &'static str,
 }
 
+/// Bind tools and logs to the admitted RPC session, not the persistence key
+/// or Goal identifier. Scope the future where it runs: task locals do not
+/// cross the ordinary turn's spawn or outlive a Goal parent.
+pub(super) fn scope_primary_session<F: Future>(
+    session_id: Option<&str>,
+    turn: F,
+) -> impl Future<Output = F::Output> {
+    crate::agent::loop_::scope_session_key(session_id.map(str::to_owned), turn)
+}
+
 pub async fn execute_turn<F, Fut>(
     agent: Arc<Mutex<Agent>>,
     prompt: String,
@@ -188,7 +198,6 @@ where
     let (prepare, on_event) = callbacks;
     let (event_tx, mut event_rx) = mpsc::channel::<TurnEvent>(64);
     let cancel_clone = cancel.clone();
-    let session_key = attribution.session_key.clone();
 
     let turn_handle = zeroclaw_spawn::spawn!(async move {
         // Held inside the task body so the connection stays counted until this
@@ -210,13 +219,13 @@ where
                 new_messages: Vec::new(),
             });
         }
-        let sk = attribution.session_key.clone();
-        crate::agent::loop_::scope_session_key(attribution.session_key, async move {
+        let session_id = attribution.session_key.as_deref();
+        scope_primary_session(session_id, async move {
             use ::zeroclaw_log::Instrument as _;
             let span = ::zeroclaw_log::info_span!(
                 target: "zeroclaw_log_internal_scope",
                 "zeroclaw_scope",
-                session_key = %sk.as_deref().unwrap_or(""),
+                session_key = %session_id.unwrap_or(""),
                 agent_alias = %attribution.agent_alias,
                 model_provider = %attribution.model_provider,
                 model = %attribution.model,
@@ -247,7 +256,6 @@ where
     let drain =
         drain_until_done_or_cancelled(&mut event_rx, &cancel, &mut accumulated_text, &on_event)
             .await;
-    let _ = session_key; // consumed above
 
     match drain {
         DrainOutcome::Completed => {
@@ -578,6 +586,28 @@ impl TurnUsageFold {
 mod tests {
     use super::*;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn primary_session_is_scoped_to_the_polled_turn() {
+        let key = || {
+            zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                .try_with(Clone::clone)
+                .ok()
+                .flatten()
+        };
+        assert!(key().is_none());
+        scope_primary_session(Some("first"), async {
+            scope_primary_session(None, async { assert!(key().is_none()) }).await;
+            scope_primary_session(Some("second"), async {
+                tokio::task::yield_now().await;
+                assert_eq!(key().as_deref(), Some("second"));
+            })
+            .await;
+            assert_eq!(key().as_deref(), Some("first"));
+        })
+        .await;
+        assert!(key().is_none());
+    }
 
     fn noop(_e: TurnEvent) -> std::future::Ready<()> {
         std::future::ready(())

@@ -6,7 +6,7 @@ use zeroclaw_api::tool::{Tool, ToolResult};
 const TEXT: &str = "The bounded echo check is complete.";
 const TOOL_NAME: &str = "fixture_echo";
 
-pub(super) struct ReceiptTool;
+pub(super) struct ReceiptTool(pub(super) crate::tools::SessionsCurrentTool);
 zeroclaw_api::mock_tool_attribution!(ReceiptTool);
 
 #[async_trait::async_trait]
@@ -21,6 +21,14 @@ impl Tool for ReceiptTool {
         json!({"type":"object","properties":{}})
     }
     async fn execute(&self, _: Value) -> anyhow::Result<ToolResult> {
+        // Probe the real session consumer inside dispatch, including after a switch
+        // or fallback. A Goal identifier is not the ordinary RPC session key.
+        let current = self.0.execute(json!({})).await?;
+        assert!(current.success, "{:?}", current.error);
+        assert_eq!(
+            current.output.lines().next().unwrap(),
+            format!("Current session: {SESSION_ID}")
+        );
         Ok(ToolResult {
             success: true,
             output: "fixed echo evidence".into(),

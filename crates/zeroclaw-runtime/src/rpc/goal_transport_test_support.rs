@@ -328,6 +328,10 @@ impl ActiveGoalFixture {
         Self::build_with_memory(path, None, None, true, FixtureScript::Recall).await
     }
 
+    pub(crate) async fn with_objective_edit(path: &Path) -> Self {
+        Self::build_with_memory(path, None, None, true, FixtureScript::Choice).await
+    }
+
     pub(crate) async fn with_recall_none_control(path: &Path) -> Self {
         Self::build_with_memory(path, None, None, false, FixtureScript::Recall).await
     }
@@ -581,6 +585,12 @@ impl ActiveGoalFixture {
             None => Arc::new(zeroclaw_memory::NoneMemory::new("none")),
         };
         let security = Arc::new(zeroclaw_config::policy::SecurityPolicy::default());
+        let backend = Arc::new(SqliteSessionBackend::new(path).unwrap());
+        let receipt_tool = || {
+            Box::new(receipts::ReceiptTool(
+                crate::tools::SessionsCurrentTool::new(backend.clone()),
+            ))
+        };
         let fixture_tools: Vec<Box<dyn zeroclaw_api::tool::Tool>> = match script {
             FixtureScript::AskUser => {
                 vec![Box::new(crate::tools::goal_ask_user::GoalAwareAskUser(
@@ -597,12 +607,12 @@ impl ActiveGoalFixture {
                     security.clone(),
                     Arc::new(config.clone()),
                 )),
-                Box::new(receipts::ReceiptTool),
+                receipt_tool(),
             ],
             FixtureScript::Receipts
             | FixtureScript::FallbackReceipts
             | FixtureScript::LocalStop => {
-                vec![Box::new(receipts::ReceiptTool)]
+                vec![receipt_tool()]
             }
             _ => vec![],
         };
@@ -646,7 +656,6 @@ impl ActiveGoalFixture {
                 4, 30, 60,
             )),
         ));
-        let backend = Arc::new(SqliteSessionBackend::new(path).unwrap());
         let owner_principal = local_uid.map(|_| "user:goal-local".to_owned());
         if let Some(principal) = owner_principal.as_deref() {
             backend
@@ -2004,6 +2013,8 @@ async fn assert_running_objective_edit(
     assert_eq!(requests[0]["model"], "goal-worker");
     assert_eq!(requests[1]["model"], "goal-worker");
     assert_eq!(requests[2]["model"], "goal-verifier");
+    // A changed objective prepares a fresh parent on the existing session.
+    fixture.recall.as_ref().unwrap().assert_parent_scopes(2);
     let revised = requests[1]["messages"].as_array().unwrap();
     let system = revised[0]["content"].as_str().unwrap();
     assert!(system.contains(REVISED) && !system.contains(ORIGINAL));

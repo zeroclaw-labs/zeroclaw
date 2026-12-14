@@ -40,6 +40,7 @@ use crate::{
         session::{
             GoalFrameClass, GoalFrameDelivery, GoalRecipient, GoalSessionSnapshot, GoalWireFrame,
         },
+        turn::scope_primary_session,
     },
 };
 
@@ -1005,8 +1006,13 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                     "ZeroCode Goal parent was already prepared"
                 );
                 let agent = self.admit_agent_effect().await?;
-                let mut prepared = PreparedIsolatedTurn::new(agent, input.clone())?;
-                let history = prepared.canonical_prefix().await?;
+                let (prepared, history) =
+                    scope_primary_session(Some(self.raw_session_id()?), async {
+                        let mut prepared = PreparedIsolatedTurn::new(agent, input.clone())?;
+                        let history = prepared.canonical_prefix().await?;
+                        Ok::<_, anyhow::Error>((prepared, history))
+                    })
+                    .await?;
                 self.prepared_parent = Some(prepared);
                 Ok(history)
             })
@@ -1059,6 +1065,7 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                 let root = self.foreground_root(operation)?;
                 let work = async {
                     let input = goal_parent_turn_input(&turn);
+                    let session_id = self.raw_session_id()?.to_owned();
                     let prepared = match turn.kind {
                         GoalParentTurnKind::Start
                         | GoalParentTurnKind::Resume
@@ -1081,7 +1088,11 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                                 self.prepared_parent.is_none(),
                                 "ZeroCode Goal continuation has an unused preparation"
                             );
-                            PreparedIsolatedTurn::new(self.admit_agent_effect().await?, input)?
+                            let agent = self.admit_agent_effect().await?;
+                            scope_primary_session(Some(&session_id), async {
+                                PreparedIsolatedTurn::new(agent, input)
+                            })
+                            .await?
                         }
                     };
                     let source = match turn.kind {
@@ -1097,14 +1108,18 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                             history_has_trim_breadcrumb: self.history_has_trim_breadcrumb,
                         },
                     };
-                    let session_id = self.raw_session_id()?.to_owned();
                     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
                     let recall_query = self.recall_query.clone();
-                    let run = prepared.run_with_presentation(
-                        source,
-                        &recall_query,
-                        event_tx,
-                        Some(occurrence),
+                    // Poll only the worker under the session scope. Delivery and
+                    // verification must not acquire the worker's tool context.
+                    let run = scope_primary_session(
+                        Some(&session_id),
+                        Box::pin(prepared.run_with_presentation(
+                            source,
+                            &recall_query,
+                            event_tx,
+                            Some(occurrence),
+                        )),
                     );
                     tokio::pin!(run);
 
