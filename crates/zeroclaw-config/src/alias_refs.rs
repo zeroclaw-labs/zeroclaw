@@ -628,19 +628,28 @@ pub fn wechat_state_dir(configured: Option<&str>) -> PathBuf {
     }
 }
 
+pub const WECHAT_PAIRING_ROOT: &str = "wechat-pairing";
+pub const PREVIOUS_WECHAT_DIR: &str = ".previous-cli-dir";
+
 /// Explicit paths reserve both their spelling and any existing filesystem alias.
 pub fn wechat_dir_claimed(cfg: &Config, dir: &Path) -> bool {
     let real = std::cell::LazyCell::new(|| dir.canonicalize().ok());
+    let matches = |path: &Path| {
+        path == dir
+            || real
+                .as_ref()
+                .is_some_and(|p| path.canonicalize().as_ref().ok() == Some(p))
+    };
     cfg.channels
         .wechat
         .values()
         .filter_map(|c| c.state_dir.as_deref())
         .any(|value| {
             let path = wechat_state_dir(Some(value));
-            path == dir
-                || real
-                    .as_ref()
-                    .is_some_and(|p| path.canonicalize().as_ref().ok() == Some(p))
+            matches(&path)
+                || (path.parent() == Some(&cfg.data_dir.join(WECHAT_PAIRING_ROOT))
+                    && std::fs::read_to_string(path.join(PREVIOUS_WECHAT_DIR))
+                        .is_ok_and(|old| matches(Path::new(&old))))
         })
 }
 
