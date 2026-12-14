@@ -186,7 +186,7 @@ pub(crate) struct ResponsesStreamState {
     response_id: Option<String>,
     ambiguous_identity: bool,
     awaiting_terminal: bool,
-    failure_usage: Option<AttemptUsageOutcome>,
+    failure_usage: Option<FailureBill>,
     pub(crate) saw_text_delta: bool,
     pub(crate) saw_completion: bool,
     pub(crate) text_accumulator: String,
@@ -198,6 +198,24 @@ pub(crate) struct ResponsesStreamState {
     pub(crate) usage: Option<TokenUsage>,
 }
 
+type FailureBill = Result<AttemptUsageOutcome, &'static str>;
+
+fn recovery_issue(result: &FailureBill) -> Option<&'static str> {
+    match result {
+        Err(reason) => Some(reason),
+        Ok(AttemptUsageOutcome::Missing) => Some("empty_counters"),
+        Ok(AttemptUsageOutcome::Invalid {
+            reason: InvalidUsageReason::MissingInput | InvalidUsageReason::MissingOutput,
+            ..
+        }) => Some("partial_counters"),
+        Ok(AttemptUsageOutcome::Invalid { .. }) => Some("invalid_usage"),
+        Ok(AttemptUsageOutcome::OutcomeUnknown { .. }) => Some("unknown_usage"),
+        Ok(AttemptUsageOutcome::Complete(_) | AttemptUsageOutcome::RejectedBeforeGeneration) => {
+            None
+        }
+    }
+}
+
 impl ResponsesStreamState {
     pub(super) fn with_failure_capture() -> Self {
         Self {
@@ -206,36 +224,71 @@ impl ResponsesStreamState {
         }
     }
 
-    fn terminal_usage(&self, event: &Value, raw_event: &str) -> Option<AttemptUsageOutcome> {
-        let status = match event.get("type")?.as_str()? {
-            "response.failed" => "failed",
-            "response.incomplete" => "incomplete",
-            _ => return None,
-        };
-        let response = event.get("response")?;
-        if self.saw_completion
-            || self.ambiguous_identity
-            || !unambiguous_response_fields(raw_event)
-            || response.get("status").is_some_and(|s| s != status)
-            || self
-                .response_id
-                .as_ref()
-                .is_some_and(|id| response.get("id").is_some_and(|actual| actual != id))
-        {
-            return None;
+    // Observe billing evidence only. Recovery must not publish post-error output.
+    fn observe_evidence(&mut self, event: &Value, wire: &str, kind: &str) {
+        if !unambiguous_response_fields(wire) {
+            self.ambiguous_identity = true;
         }
-        let raw = response.get("usage")?;
+        for value in [event.pointer("/response/id"), event.get("response_id")]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(id) = value.as_str().filter(|s| !s.trim().is_empty()) {
+                let first = self.response_id.get_or_insert_with(|| id.to_owned());
+                self.ambiguous_identity |= first != id;
+            } else {
+                self.ambiguous_identity = true;
+            }
+        }
+        if kind.starts_with("response.")
+            && !matches!(
+                kind,
+                "response.created"
+                    | "response.in_progress"
+                    | "response.queued"
+                    | "response.failed"
+                    | "response.incomplete"
+            )
+        {
+            self.saw_output = true;
+        }
+        self.saw_output |= event.pointer("/response/output").is_some_and(|v| {
+            !v.is_null() && !matches!(v.as_array(), Some(items) if items.is_empty())
+        }) || event
+            .pointer("/response/output_text")
+            .is_some_and(|v| !v.is_null() && v != "");
+    }
+
+    fn terminal_usage(&self, event: &Value, kind: &str) -> FailureBill {
+        if self.saw_completion {
+            return Err("unexpected_completion");
+        }
+        if self.ambiguous_identity {
+            return Err("ambiguous_envelope");
+        }
+        let response = event
+            .get("response")
+            .filter(|r| r.is_object())
+            .ok_or("malformed_event")?;
+        if response
+            .get("status")
+            .is_some_and(|s| s.as_str() != kind.strip_prefix("response."))
+        {
+            return Err("invalid_status");
+        }
+        let raw = response.get("usage").ok_or("absent_counters")?;
         let outcome = accounting::project_string_usage_fields(
             Some(raw),
             "input_tokens",
             "output_tokens",
             Some("input_tokens_details"),
-        )?;
+        )
+        .ok_or("absent_counters")?;
         let AttemptUsageOutcome::Complete(ref usage) = outcome else {
-            return Some(outcome);
+            return Ok(outcome);
         };
-        let input = usage.input_tokens?;
-        let output = usage.output_tokens?;
+        let input = usage.input_tokens.ok_or("partial_counters")?;
+        let output = usage.output_tokens.ok_or("partial_counters")?;
         let invalid_total = raw
             .get("total_tokens")
             .is_some_and(|total| total.as_u64() != input.checked_add(output));
@@ -246,15 +299,8 @@ impl ResponsesStreamState {
                         .get("reasoning_tokens")
                         .is_some_and(|n| !matches!(n.as_u64(), Some(count) if count <= output)))
         });
-        let has_output = self.saw_output
-            || response.get("output").is_some_and(|v| {
-                !v.is_null() && !matches!(v.as_array(), Some(items) if items.is_empty())
-            })
-            || response
-                .get("output_text")
-                .is_some_and(|v| !v.is_null() && v != "");
-        if invalid_total || invalid_details || (output == 0 && has_output) {
-            return Some(AttemptUsageOutcome::Invalid {
+        if invalid_total || invalid_details || (output == 0 && self.saw_output) {
+            return Ok(AttemptUsageOutcome::Invalid {
                 observed: usage.clone(),
                 reason: InvalidUsageReason::MalformedUsage,
             });
@@ -262,58 +308,124 @@ impl ResponsesStreamState {
         // Only explicit counters on an unsuccessful terminal event can
         // establish zero here. An overload or an empty body cannot.
         if input == 0 && output == 0 {
-            return Some(AttemptUsageOutcome::RejectedBeforeGeneration);
+            return Ok(AttemptUsageOutcome::RejectedBeforeGeneration);
         }
-        Some(outcome)
+        Ok(outcome)
     }
 
-    /// Some Responses endpoints send an error before the terminal bill.
-    /// Read only the next data event, without emitting it, retrying the
-    /// request, or letting an open connection swallow the original error.
     pub(super) async fn failure_outcome<B: AsRef<[u8]>, E>(
         &mut self,
         remaining: &str,
         pending_utf8: &[u8],
         stream: &mut (impl futures_util::Stream<Item = Result<B, E>> + Unpin),
     ) -> Option<AttemptUsageOutcome> {
-        if !self.awaiting_terminal {
-            return self.failure_usage.take();
+        let result = if self.saw_completion {
+            Err("unexpected_completion")
+        } else if self.ambiguous_identity {
+            Err("ambiguous_envelope")
+        } else if self.awaiting_terminal {
+            self.scan_failure_tail(remaining, pending_utf8, stream)
+                .await
+        } else {
+            self.failure_usage.take()?
+        };
+        if let Some(reason) = recovery_issue(&result) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_category(::zeroclaw_log::EventCategory::Provider)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"phase":"failure_usage","reason":reason})),
+                "OpenAI Responses failure usage unavailable or invalid"
+            );
         }
-        const MAX_TAIL: usize = 1024 * 1024;
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            let mut frames = ResponsesSseFrames::default();
-            let mut tail = remaining[..remaining.floor_char_boundary(MAX_TAIL)].to_owned();
-            let mut pending = pending_utf8.to_vec();
-            let mut can_read = remaining.len() < MAX_TAIL;
-            loop {
-                while let Some(frame) = frames.next(&tail) {
-                    if has_sse_data_field(frame) {
-                        let data = frame
-                            .split(['\n', '\r'])
-                            .filter_map(|line| line.strip_prefix("data:"))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        return self.terminal_usage(&serde_json::from_str(&data).ok()?, &data);
-                    }
-                }
-                let room = MAX_TAIL.checked_sub(tail.len() + pending.len())?;
-                if !can_read || room == 0 {
-                    return None;
-                }
-                let bytes = stream.next().await?.ok()?;
-                let bytes = bytes.as_ref();
-                // A complete frame before invalid bytes still counts.
-                can_read = append_utf8_stream_chunk(
-                    &mut tail,
-                    &mut pending,
-                    &bytes[..room.min(bytes.len())],
-                )
-                .is_ok();
+        result.ok()
+    }
+
+    /// Inspect only bounded failure evidence after an error, never replay the call.
+    async fn scan_failure_tail<B: AsRef<[u8]>, E>(
+        &mut self,
+        remaining: &str,
+        pending_utf8: &[u8],
+        stream: &mut (impl futures_util::Stream<Item = Result<B, E>> + Unpin),
+    ) -> FailureBill {
+        const LIMIT: usize = 1024 * 1024;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut tail = remaining[..remaining.floor_char_boundary(LIMIT)].to_owned();
+        let mut bytes = Vec::new();
+        let mut exhausted = remaining.len() >= LIMIT;
+        if !exhausted {
+            bytes.extend_from_slice(&pending_utf8[..pending_utf8.len().min(LIMIT - tail.len())]);
+        }
+        let mut frames = ResponsesSseFrames::default();
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("timeout");
             }
-        })
-        .await
-        .ok()
-        .flatten()
+            let (valid, invalid) = match std::str::from_utf8(&bytes) {
+                Ok(s) => (s, false),
+                Err(err) => (
+                    std::str::from_utf8(&bytes[..err.valid_up_to()]).map_err(|_| "invalid_utf8")?,
+                    err.error_len().is_some(),
+                ),
+            };
+            tail.push_str(valid);
+            bytes.drain(..valid.len());
+            while let Some(frame) = frames.next(&tail) {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("timeout");
+                }
+                if !has_sse_data_field(frame) {
+                    continue;
+                }
+                let data = frame
+                    .split(['\n', '\r'])
+                    .filter_map(|s| s.strip_prefix("data:"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if data.trim() == "[DONE]" {
+                    return Err("done_without_usage");
+                }
+                let event: Value = serde_json::from_str(&data).map_err(|_| "malformed_event")?;
+                let kind = event
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("malformed_event")?;
+                self.observe_evidence(&event, &data, kind);
+                if self.ambiguous_identity {
+                    return Err("ambiguous_envelope");
+                }
+                match kind {
+                    "response.failed" | "response.incomplete" => {
+                        return self.terminal_usage(&event, kind);
+                    }
+                    "response.completed" | "response.done" => return Err("unexpected_completion"),
+                    _ => {}
+                }
+            }
+            if invalid {
+                return Err("invalid_utf8");
+            }
+            if exhausted || tail.len() + bytes.len() == LIMIT {
+                return Err("byte_limit");
+            }
+            match tokio::time::timeout_at(deadline, stream.next())
+                .await
+                .map_err(|_| "timeout")?
+            {
+                None if !bytes.is_empty() => return Err("invalid_utf8"),
+                None if !frames.remaining(&tail).is_empty() => return Err("incomplete_frame"),
+                None => return Err("stream_closed"),
+                Some(Err(_)) => return Err("read_error"),
+                Some(Ok(chunk)) => {
+                    let chunk = chunk.as_ref();
+                    let room = LIMIT - tail.len() - bytes.len();
+                    exhausted = chunk.len() > room;
+                    bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                }
+            }
+        }
     }
 }
 
@@ -1113,8 +1225,15 @@ fn process_responses_stream_event(
     state: &mut ResponsesStreamState,
 ) -> anyhow::Result<Vec<StreamEvent>> {
     let kind = event.get("type").and_then(Value::as_str);
-    if state.capture_failure && matches!(kind, Some("response.failed" | "response.incomplete")) {
-        state.failure_usage = state.terminal_usage(&event, wire);
+    if state.capture_failure
+        && let Some(name) = kind
+    {
+        state.observe_evidence(&event, wire, name);
+    }
+    if state.capture_failure
+        && let Some(name @ ("response.failed" | "response.incomplete")) = kind
+    {
+        state.failure_usage = Some(state.terminal_usage(&event, name));
         // Billing evidence on an explicitly unsuccessful terminal event
         // does not make its accumulated text a successful Goal response.
         let response = event.get("response");
@@ -1132,25 +1251,6 @@ fn process_responses_stream_event(
     }
     if let Some(message) = extract_stream_error_message(&event) {
         return Err(ResponsesStreamApiError(message).into());
-    }
-    if state.capture_failure {
-        match kind {
-            Some("response.created" | "response.in_progress" | "response.queued") => {
-                if !unambiguous_response_fields(wire) {
-                    state.ambiguous_identity = true;
-                }
-                if let Some(value) = event.pointer("/response/id") {
-                    if let Some(id) = value.as_str() {
-                        let first = state.response_id.get_or_insert_with(|| id.to_owned());
-                        state.ambiguous_identity |= first != id;
-                    } else {
-                        state.ambiguous_identity = true;
-                    }
-                }
-            }
-            Some(name) if name.starts_with("response.") => state.saw_output = true,
-            _ => {}
-        }
     }
 
     let mut emitted = Vec::new();
@@ -4221,6 +4321,10 @@ mod tests {
             "\n\n"
         );
         const DELTA: &str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
+        let progress = "data: {\"type\":\"response.in_progress\"}\n\n";
+        let late = format!("{progress}{BILLED}");
+        let late_zero = format!("{progress}{ZERO}");
+        let late_delta = format!("{progress}{DELTA}{ZERO}");
         let inconsistent = ZERO.replace("\"total_tokens\":0", "\"total_tokens\":1");
         let crlf = ZERO.replace('\n', "\r\n");
         let wrong_id = ZERO.replace("\"status\"", "\"id\":\"other\",\"status\"");
@@ -4230,6 +4334,9 @@ mod tests {
             ("", crlf.as_str(), "zero"),
             (created, wrong_id.as_str(), "unknown"),
             ("", BILLED, "billed"),
+            ("", late.as_str(), "billed"),
+            ("", late_zero.as_str(), "zero"),
+            ("", late_delta.as_str(), "invalid"),
             ("", "", "unknown"),
             ("", "data: [DONE]\n\n", "unknown"),
             ("", ZERO.trim_end(), "unknown"),
@@ -4301,6 +4408,111 @@ mod tests {
             assert!(requests.iter().all(|request| request["stream"] == true));
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn failure_tail_stops_at_first_boundary_with_safe_reason() {
+        let good = "data: {\"type\":\"response.incomplete\",\"response\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":3}}}\n\n";
+        for (data, reason) in [
+            ("[DONE]", "done_without_usage"),
+            ("private-payload", "malformed_event"),
+            ("{}", "malformed_event"),
+            (r#"{"type":"response.done"}"#, "unexpected_completion"),
+            (r#"{"type":"response.completed"}"#, "unexpected_completion"),
+            (
+                r#"{"type":"response.failed","response":{}}"#,
+                "absent_counters",
+            ),
+            (
+                r#"{"type":"response.failed","response":{"usage":{}}}"#,
+                "empty_counters",
+            ),
+            (
+                r#"{"type":"response.failed","response":{"usage":{"output_tokens":1}}}"#,
+                "partial_counters",
+            ),
+            (
+                r#"{"type":"response.failed","response":{"usage":{"output_tokens":"private"}}}"#,
+                "invalid_usage",
+            ),
+            (
+                r#"{"type":"response.failed","response":{"status":"completed"}}"#,
+                "invalid_status",
+            ),
+            (
+                r#"{"type":"response.failed","type":"response.queued"}"#,
+                "ambiguous_envelope",
+            ),
+            (
+                r#"{"type":"response.in_progress","response":{"id":0}}"#,
+                "ambiguous_envelope",
+            ),
+        ] {
+            let tail = format!("data: {data}\n\n{good}");
+            let mut state = ResponsesStreamState::with_failure_capture();
+            let mut empty = stream::empty::<Result<Vec<u8>, ()>>();
+            assert_eq!(
+                recovery_issue(&state.scan_failure_tail(&tail, &[], &mut empty).await),
+                Some(reason)
+            );
+        }
+        let mut state = ResponsesStreamState::with_failure_capture();
+        for (start, bytes, reason) in [
+            ("", vec![], "stream_closed"),
+            ("data: {", vec![], "incomplete_frame"),
+            ("", vec![Ok(vec![0xff])], "invalid_utf8"),
+            ("", vec![Err(())], "read_error"),
+        ] {
+            assert_eq!(
+                state
+                    .scan_failure_tail(start, &[], &mut stream::iter(bytes))
+                    .await
+                    .unwrap_err(),
+                reason
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failure_tail_limits_span_all_events_and_reads() {
+        let mut state = ResponsesStreamState::with_failure_capture();
+        let progress = "data: {\"type\":\"response.in_progress\"}\r\n\r\n";
+        let bill = "data: {\"type\":\"response.incomplete\",\"response\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":3}}}\r\n\r\n";
+        let delayed = stream::unfold((), |()| async {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            Some((Ok::<_, ()>(b"data: {\"type\":\"response.queued\"}\n\n"), ()))
+        });
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            state
+                .scan_failure_tail(progress, &[], &mut Box::pin(delayed))
+                .await
+                .unwrap_err(),
+            "timeout"
+        );
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(1));
+        // The final CR alone terminates an SSE blank line. Count the
+        // shortest complete prefix so one additional byte truly cuts it off.
+        let pad = 1024 * 1024 - progress.len() - bill.trim_end_matches('\n').len() - 3;
+        for n in [pad, pad + 1] {
+            let tail = format!("{progress}:{}\n\n", "x".repeat(n));
+            let mut chunks = stream::iter([Ok::<_, ()>(bill.as_bytes())]);
+            let result = state.scan_failure_tail(&tail, &[], &mut chunks).await;
+            if n == pad {
+                assert!(matches!(result, Ok(AttemptUsageOutcome::Complete(_))));
+            } else {
+                assert_eq!(result.unwrap_err(), "byte_limit");
+            }
+        }
+        let start =
+            format!("{progress}data: {{\"type\":\"response.output_text.delta\",\"delta\":\"");
+        let end = format!("é\"}}\r\n\r\n{bill}");
+        let mut chunks = stream::iter([Ok::<_, ()>(&end.as_bytes()[1..])]);
+        let result = state
+            .scan_failure_tail(&start, &end.as_bytes()[..1], &mut chunks)
+            .await;
+        assert_eq!(recovery_issue(&result), None);
+        assert!(state.saw_output && state.text_accumulator.is_empty() && !state.saw_completion);
     }
 
     #[tokio::test]
