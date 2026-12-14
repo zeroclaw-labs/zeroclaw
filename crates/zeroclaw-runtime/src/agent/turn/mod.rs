@@ -16971,6 +16971,8 @@ mod tool_lifecycle_abandonment_tests {
             format!("data: {event}\n\n")
         };
         let identified = failed(&format!(r#""id":"resp_a",{zero}"#));
+        let masked = r#"data: {"type":"response.created","response":{"id":"resp_b"},"type":null}"#;
+        let contradictory = r#"data: {"type":"response.in_progress","response":{"id":"resp_a","status":"completed","usage":{"input_tokens":8,"output_tokens":3}}}"#;
         for (case, wire, primary_tokens) in [
             ("zero", format!("{first}{}", failed(zero)), Some(0)),
             ("billed", format!("{first}{bill}"), Some(11)),
@@ -16981,8 +16983,21 @@ mod tool_lifecycle_abandonment_tests {
             ),
             (
                 "late zero",
-                format!("{first}{}{identified}", progress("resp_a")),
+                format!("{created}{first}{}{identified}", progress("resp_a")),
                 Some(0),
+            ),
+            (
+                "masked conflicting identity before error",
+                format!(
+                    "{created}{masked}\n\n{first}{}{identified}",
+                    progress("resp_a")
+                ),
+                None,
+            ),
+            (
+                "contradictory completion after error",
+                format!("{first}{contradictory}\n\n{identified}"),
+                None,
             ),
             (
                 "late conflict",
