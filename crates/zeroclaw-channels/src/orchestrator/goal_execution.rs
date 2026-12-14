@@ -13379,7 +13379,9 @@ mod tests {
         delegate_timeout: bool,
         ordinary: bool,
     ) {
-        let _ = matrix_goal_llm_task_failure_delivery_inner(
+        // Keep the combined Goal/delegate fixture off the ordinary test
+        // thread's stack while the full channel dispatch path is polled.
+        let _ = Box::pin(matrix_goal_llm_task_failure_delivery_inner(
             provider_error,
             delegate,
             sop,
@@ -13388,7 +13390,7 @@ mod tests {
             delegate_timeout,
             ordinary,
             ChildInterruption::None,
-        )
+        ))
         .await;
     }
 
@@ -13876,11 +13878,11 @@ mod tests {
                 1,
             );
             message.channel_alias = Some("test".into());
-            super::super::process_channel_message(
+            Box::pin(super::super::process_channel_message(
                 context.clone(),
                 message,
                 tokio_util::sync::CancellationToken::new(),
-            )
+            ))
             .await;
             assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
             {
