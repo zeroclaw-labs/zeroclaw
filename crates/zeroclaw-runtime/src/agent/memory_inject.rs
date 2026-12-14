@@ -310,29 +310,6 @@ fn stored_on(timestamp: &str) -> Option<&str> {
     ok.then_some(date)
 }
 
-/// How long before `now` an entry with the backend's `timestamp` was stored.
-/// An RFC 3339 timestamp is aged to the instant; a Markdown daily note's
-/// date stem is aged in whole local days, so a note dated today is 0 days
-/// old. Any other timestamp has no age.
-fn stored_age(timestamp: &str, now: chrono::DateTime<chrono::Utc>) -> Option<chrono::Duration> {
-    if let Ok(stored) = chrono::DateTime::parse_from_rfc3339(timestamp) {
-        return Some(now.signed_duration_since(stored));
-    }
-    let stored = zeroclaw_memory::daily_note_date(timestamp)?;
-    Some(
-        now.with_timezone(&chrono::Local)
-            .date_naive()
-            .signed_duration_since(stored),
-    )
-}
-
-/// Whether an entry is younger than `max_age_days` at `now`. An entry with
-/// no age is not, so the gate never injects an entry it cannot date.
-fn stored_within(timestamp: &str, max_age_days: u32, now: chrono::DateTime<chrono::Utc>) -> bool {
-    stored_age(timestamp, now)
-        .is_some_and(|age| age < chrono::Duration::days(i64::from(max_age_days)))
-}
-
 pub async fn render_memory_context(
     mem: &dyn Memory,
     observer: &dyn Observer,
@@ -402,8 +379,11 @@ pub async fn render_memory_context(
     // Age gate, before the rerank so the endpoint scores only entries that
     // could be injected.
     if let Some(max_age_days) = cfg.max_age_days {
-        let now = chrono::Utc::now();
-        entries.retain(|entry| stored_within(&entry.timestamp, max_age_days, now));
+        zeroclaw_memory::inject_age::retain_stored_within(
+            &mut entries,
+            max_age_days,
+            chrono::Utc::now(),
+        );
     }
 
     if cfg.rerank_enabled {
@@ -1327,37 +1307,6 @@ mod tests {
             importance,
             ..entry(key, content, category, score)
         }
-    }
-
-    #[test]
-    fn stored_within_counts_whole_days_and_refuses_an_unreadable_date() {
-        let now = chrono::Utc::now();
-        let at = |days: i64| (now - chrono::Duration::days(days)).to_rfc3339();
-        assert!(stored_within(&at(0), 14, now));
-        assert!(stored_within(&at(13), 14, now));
-        assert!(!stored_within(&at(14), 14, now));
-        assert!(!stored_within(&at(30), 14, now));
-        assert!(stored_within(&at(-1), 14, now), "a future date is not old");
-        assert!(!stored_within("not a date", 14, now));
-        assert!(!stored_within(&at(0), 0, now), "0 days injects nothing");
-    }
-
-    #[test]
-    fn stored_within_ages_a_markdown_daily_note_by_its_local_date() {
-        let now = chrono::Utc::now();
-        let today = now.with_timezone(&chrono::Local).date_naive();
-        let day = |days: i64| (today - chrono::Duration::days(days)).format("%Y-%m-%d");
-        assert!(stored_within(&day(0).to_string(), 14, now));
-        assert!(stored_within(&day(13).to_string(), 14, now));
-        assert!(!stored_within(&day(14).to_string(), 14, now));
-        assert!(stored_within(&format!("{}-0800", day(1)), 14, now));
-        assert!(stored_within(&format!("{}_notes", day(1)), 14, now));
-        assert!(!stored_within(&format!("{}_notes", day(30)), 14, now));
-        assert!(
-            !stored_within("MEMORY", 14, now),
-            "an undated stem is refused"
-        );
-        assert!(!stored_within(&format!("{}x", day(0)), 14, now));
     }
 
     #[tokio::test]

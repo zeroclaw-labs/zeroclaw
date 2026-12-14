@@ -45,7 +45,7 @@ fn entry_in_window(
 /// this backend returns for the note's entries. Daily notes can have a
 /// suffix, such as `2026-01-02-0800` or `2026-01-02_notes`. Other stems
 /// (`MEMORY`) have no date.
-pub fn daily_note_date(stem: &str) -> Option<NaiveDate> {
+pub(crate) fn daily_note_date(stem: &str) -> Option<NaiveDate> {
     let (date, suffix) = NaiveDate::parse_and_remainder(stem, "%Y-%m-%d").ok()?;
     (suffix.is_empty() || suffix.starts_with(['-', '_'])).then_some(date)
 }
