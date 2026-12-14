@@ -236,6 +236,13 @@ pub(crate) fn merge_external_peer(
         return Ok(Some(key));
     }
 
+    #[cfg(feature = "channel-wechat")]
+    let conventional_key = if channel_type == "wechat" {
+        crate::wechat::WeChatChannel::new_group_key(cfg, alias, conventional_key)
+    } else {
+        conventional_key
+    };
+
     // No group carries this channel's dotted ref yet — create the
     // conventional shape. Refuse to squat on a key that belongs to a
     // different channel: writing there would put the identity where this
@@ -373,22 +380,76 @@ pub(crate) async fn persist_external_peer_checked(
         snapshot.peer_groups = persisted;
     }
     precondition(&snapshot)?;
-    if merge_external_peer(&mut snapshot, channel_type, alias, identity, &match_fn)?.is_none() {
+    if merge_and_mark_peer(&mut snapshot, channel_type, alias, identity, match_fn)?.is_none() {
         return Ok(());
     }
-    // Incremental peer-policy persistence preserves unrelated keys written
-    // through another compatibility authority.
-    snapshot.mark_dirty("peer_groups");
-    // Checked revision before the irreversible save.
-    let revision = commit
-        .next_revision()
-        .with_context(|| format!("Failed to allocate a revision for the {channel_type} peer"))?;
+    save_peer_update(commit, snapshot, channel_type, || Ok(())).await
+}
+
+/// Apply the channel's normal matcher before marking the fields to save.
+#[cfg(any(
+    feature = "channel-telegram",
+    feature = "channel-line",
+    feature = "channel-wechat",
+    feature = "whatsapp-web",
+    test
+))]
+pub(crate) fn merge_and_mark_peer(
+    config: &mut Config,
+    channel_type: &str,
+    alias: &str,
+    identity: &str,
+    match_fn: impl Fn(&str, &str) -> bool,
+) -> anyhow::Result<Option<String>> {
+    let groups = config.peer_groups.len();
+    let Some(group) = merge_external_peer(config, channel_type, alias, identity, match_fn)? else {
+        return Ok(None);
+    };
+    if channel_type == "wechat" {
+        if config.peer_groups.len() > groups {
+            config.mark_dirty(&format!("peer_groups.{group}.channel"));
+        }
+        config.mark_dirty(&format!("peer_groups.{group}.external_peers"));
+    } else {
+        config.mark_dirty("peer_groups");
+    }
+    Ok(Some(group))
+}
+
+/// Keep the writer through save and publication, including credential rollback.
+#[cfg(any(
+    feature = "channel-telegram",
+    feature = "channel-line",
+    feature = "channel-wechat",
+    feature = "whatsapp-web",
+    test
+))]
+pub(crate) async fn save_peer_update(
+    commit: zeroclaw_runtime::live_config_authority::ConfigCommit,
+    mut snapshot: Config,
+    channel_type: &str,
+    undo: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let revision = match commit.next_revision() {
+        Ok(revision) => revision,
+        Err(err) => {
+            undo()?;
+            return Err(err).with_context(|| {
+                format!("Failed to allocate a revision for the {channel_type} peer")
+            });
+        }
+    };
     let persist_channel_type = channel_type.to_string();
     let task =
         zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(Box::pin(async move {
-            snapshot.save_dirty().await.with_context(|| {
-                format!("Failed to persist {persist_channel_type} peer to config.toml")
-            })?;
+            if let Err(err) = snapshot.save_dirty().await {
+                undo().context("Failed to restore paired credentials after config save failure")?;
+                return Err(err).with_context(|| {
+                    format!("Failed to persist {persist_channel_type} peer to config.toml")
+                });
+            }
             // Publish the committed snapshot so the runtime reader sees the
             // new peer without a reload.
             commit

@@ -21687,7 +21687,7 @@ impl ChannelConfig for WeComWsConfig {
 /// Uses the iLink Bot API (`ilinkai.weixin.qq.com`) with QR-code login.
 /// The bot token is obtained by scanning a QR code and persisted to disk
 /// so subsequent restarts do not require re-scanning.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "channels.wechat"]
 pub struct WeChatConfig {
