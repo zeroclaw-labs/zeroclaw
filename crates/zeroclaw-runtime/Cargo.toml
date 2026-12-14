@@ -95,7 +95,7 @@ zeroclaw-macros.workspace = true
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Console", "Win32_Globalization"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_Console", "Win32_System_Pipes", "Win32_Globalization"] }
 process-wrap = { version = "=9.0.0", default-features = false, features = ["job-object", "kill-on-drop", "tokio1"] }
 
 [features]
@@ -144,8 +144,9 @@ sandbox-bubblewrap = ["zeroclaw-security/sandbox-bubblewrap"]
 # and the deterministic Agent clock seam) to OTHER crates' test builds (e.g.
 # zeroclaw-channels and zeroclaw-gateway). Off by default and never enabled by
 # any production dependency edge, so these helpers are absent from shipped
-# builds.
-test-util = []
+# builds. It also exposes the security crate's test helpers, such as the OTP
+# validator's `code_for_timestamp`, to the integration tests of the root package.
+test-util = ["zeroclaw-security/test-util"]
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

@@ -7,6 +7,7 @@ pub mod attribution;
 pub mod channel;
 pub mod conversation_binding;
 pub mod decision;
+pub mod dispatch_gate;
 pub mod elicitation;
 pub mod embedding;
 pub mod grants;

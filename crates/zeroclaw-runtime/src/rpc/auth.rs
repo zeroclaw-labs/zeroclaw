@@ -1050,6 +1050,39 @@ mod tests {
         assert_eq!(denied.code, AUTH_REQUIRED);
     }
 
+    /// The path a Windows operator takes: a named pipe gives no peer uid
+    /// (`Credential::None`), so with a roster the transport admits nothing and
+    /// the explicit credential the CLI presents is what admits the connection,
+    /// with the operator's grants and still over the local transport.
+    #[tokio::test]
+    async fn local_with_a_roster_admits_an_explicit_native_token_as_operator() {
+        let auth = auth_for(&config_with_roster(4242), &["zc_tok"]);
+
+        let without = auth
+            .authenticate(TransportKind::Local, Credential::None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(without.code, AUTH_REQUIRED);
+
+        let conn = auth
+            .authenticate(TransportKind::Local, Credential::None, Some("zc_tok"), None)
+            .await
+            .expect("the paired token admits a local connection that has no peer uid");
+        assert_eq!(conn.principal.id.as_str(), PrincipalId::SHARED_OPERATOR);
+        assert!(conn.grants.admin, "the operator keeps admin grants");
+
+        let wrong = auth
+            .authenticate(
+                TransportKind::Local,
+                Credential::None,
+                Some("zc_wrong"),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(wrong.code, AUTH_REQUIRED, "a wrong token is not admitted");
+    }
+
     #[tokio::test]
     async fn remote_without_a_token_is_denied() {
         let auth = auth_for(&base_config(), &["zc_tok"]);

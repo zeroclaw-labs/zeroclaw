@@ -43,7 +43,10 @@ pub use detect::create_sandbox;
 pub use detect::linux_memcg_available;
 pub use detect::{SandboxExtraRoots, SandboxPosture, sandbox_posture};
 pub use domain_matcher::DomainMatcher;
-pub use estop::{EstopLevel, EstopManager, EstopState, ResumeSelector};
+pub use estop::{
+    EstopAuthority, EstopLevel, EstopSnapshot, EstopState, MisplacedScope, OtpRequired,
+    ResumeDenied, ResumeSelector, install_for_config, misplaced_scope,
+};
 pub use external_content::{
     ContentSafety, FramingPolicy, OutboundPolicy, ScanOutcome, ScanPolicy, cap_untrusted,
     frame_untrusted, new_marker_id, sanitize_untrusted, scan_untrusted, scrub_outbound,
