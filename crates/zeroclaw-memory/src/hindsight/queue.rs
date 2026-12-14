@@ -308,4 +308,97 @@ mod tests {
         );
         assert!(!dir.path().join("sessions").exists());
     }
+
+    #[tokio::test]
+    #[ignore = "requires an explicitly selected Hindsight service with a model-backed worker"]
+    async fn real_deferred_turn_reaches_recall_after_restart() -> anyhow::Result<()> {
+        use super::super::{HindsightMemory, retention::Control};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir()?;
+        let mut cfg = config(dir.path(), &std::env::var("ZEROCLAW_TEST_HINDSIGHT_URL")?);
+        cfg.channels.session_persistence = false;
+        cfg.memory.hindsight.retention.deferred = true;
+        let scope = PrincipalScope::new(format!("fixture-{}", uuid::Uuid::new_v4()))
+            .with_agent(Some("fixture".into()));
+        {
+            let live = LiveConfig::new(cfg.clone());
+            enqueue(
+                &live.handle(),
+                &scope,
+                "fixture-chat",
+                CompletedTurn {
+                    turn: "turn-1",
+                    user: "Our fictional rover is named Juniper.",
+                    corrections: &["Juniper will explore the polar ice caps.".into()],
+                    assistant: "I will remember that the polar exploration rover is named Juniper.",
+                },
+            )
+            .await?;
+            process_queue(&live.handle()).await?;
+            let ledger = Ledger::open(dir.path())?;
+            anyhow::ensure!(ledger.delivery_counts()?.get("pending") == Some(&1));
+            anyhow::ensure!(
+                ledger
+                    .pending(1, true)?
+                    .first()
+                    .is_some_and(|turn| turn.operation.is_none())
+            );
+        }
+
+        let live = LiveConfig::new(cfg.clone());
+        let backend = HindsightMemory::new(
+            &cfg.memory.hindsight,
+            dir.path(),
+            Some("fixture"),
+            Some(live.handle()),
+        )?;
+        let bank = backend.bank(&scope)?;
+        backend.client.ensure_bank(&bank).await?;
+        let result = async {
+            backend.ledger.set_retention_control(&Control::Draining {
+                until: chrono::Utc::now().timestamp() + 300,
+            })?;
+            tokio::time::timeout(Duration::from_secs(300), async {
+                loop {
+                    process_queue(&live.handle()).await?;
+                    let counts = backend.ledger.delivery_counts()?;
+                    anyhow::ensure!(!counts.contains_key("failed"), "queued retain failed");
+                    if counts.get("completed") == Some(&1) {
+                        return anyhow::Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            })
+            .await??;
+            let rows = backend
+                .client
+                .recall(&bank, "What is the polar rover named?", "mid", 512, false)
+                .await?;
+            anyhow::ensure!(
+                rows.results
+                    .iter()
+                    .any(|fact| fact.text.to_lowercase().contains("juniper"))
+            );
+            anyhow::ensure!(!dir.path().join("sessions").exists());
+            let retained: usize = backend.ledger.queue_connection()?.query_row(
+                "SELECT count(body) FROM queued_turns",
+                [],
+                |r| r.get(0),
+            )?;
+            anyhow::ensure!(retained == 0);
+            anyhow::Ok(())
+        }
+        .await;
+        backend
+            .client
+            .request(
+                reqwest::Method::DELETE,
+                &["v1", "default", "banks", &bank],
+                None,
+                false,
+            )
+            .await?;
+        result
+    }
 }

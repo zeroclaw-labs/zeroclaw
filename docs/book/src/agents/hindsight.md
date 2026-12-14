@@ -90,7 +90,7 @@ capture, durable delivery, principal isolation, and deletion with temporary
 storage and HTTP fixtures.
 
 To check a provisioned service, set `ZEROCLAW_TEST_HINDSIGHT_URL` to a test
-service origin and run:
+service origin. Run the following smoke test.
 
 ```sh
 cargo test --locked -p zeroclaw-memory --lib real_external_service_accepts_and_tracks_a_retain -- --ignored
@@ -101,6 +101,15 @@ operation by its client-generated ID, and deletes the bank. It verifies the
 HTTP handoff without waiting for extraction. For end-to-end extraction, recall,
 and reflection, use the separate `real_local_retain_recall_reflect_and_principal_isolation`
 test with the same environment variable and an active model-backed worker.
+
+To verify deferred capture with session persistence disabled, use the same
+test service and worker. This test queues a synthetic turn, reopens the queue,
+starts a manual drain and checks that the extracted fact is searchable.
+It also verifies that the local text was cleared and deletes the test bank.
+
+```sh
+cargo test --locked -p zeroclaw-memory --lib real_deferred_turn_reaches_recall_after_restart -- --ignored
+```
 
 ## Conversation perspective
 

@@ -1,4 +1,4 @@
-//! Exclusive remote memory backend. SQLite here stores delivery identities only.
+//! Exclusive remote memory backend. The local queue holds pending text until delivery completes.
 pub mod client;
 pub mod delivery;
 pub mod ledger;
