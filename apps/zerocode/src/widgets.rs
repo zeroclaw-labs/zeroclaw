@@ -111,7 +111,7 @@ pub struct CtxBar {
     /// Preemptive-trim budget: the point where history trimming triggers.
     pub max_tokens: Option<u64>,
     /// Model's full context window. When present it is the bar denominator, and
-    /// `max_tokens` is drawn as a marker (`|`) inside the bar. When absent the
+    /// `max_tokens` is drawn as a marker (`◆`) inside the bar. When absent the
     /// bar falls back to filling toward `max_tokens` (legacy behavior).
     pub model_window: Option<u64>,
 }
@@ -171,7 +171,7 @@ impl CtxBar {
                 if let Some(pos) = marker_pos
                     && let Some(cell) = cells.get_mut(pos.min(bar_width.saturating_sub(1)))
                 {
-                    *cell = '\u{2502}'; // │ trim-budget marker
+                    *cell = '◆'; // trim-budget marker
                 }
                 let bar: String = cells.into_iter().collect();
                 let approx = self.approx_marker();
@@ -194,7 +194,7 @@ impl CtxBar {
         let color = match pct_opt {
             Some(p) if p >= 90.0 => Color::Red,
             Some(p) if p >= 75.0 => Color::Yellow,
-            _ => Color::DarkGray,
+            _ => crate::theme::active().dim,
         };
 
         Some(Paragraph::new(Line::from(Span::styled(
@@ -241,7 +241,7 @@ mod context_bar_tests {
             Some(200_000),
         ));
         assert!(rendered.contains("100,000 / 200,000"));
-        assert!(rendered.contains('│'));
+        assert!(rendered.contains('◆'));
         assert!(rendered.contains("50%"));
     }
 
@@ -249,7 +249,7 @@ mod context_bar_tests {
     fn missing_model_window_keeps_legacy_budget_denominator() {
         let rendered = render(CtxBar::new(Some(16_000), None, Some(32_000), None));
         assert!(rendered.contains("16,000 /  32,000"));
-        assert!(!rendered.contains('│'));
+        assert!(!rendered.contains('◆'));
         assert!(rendered.contains("50%"));
     }
 
@@ -458,7 +458,7 @@ pub(crate) fn truncate_to_width(s: &str, width: usize) -> String {
 use ratatui::{
     Frame,
     layout::Rect,
-    widgets::{Block, Borders, Clear, List, ListItem, ListState},
+    widgets::{Clear, List, ListItem, ListState},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -507,14 +507,7 @@ impl<'a> PickerModal<'a> {
 
         frame.render_widget(Clear, modal_rect);
 
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(crate::theme::overlay_border_style())
-            .style(crate::theme::fill_style())
-            .title(Span::styled(
-                format!(" {} ", self.title),
-                crate::theme::heading_style(),
-            ));
+        let block = crate::theme::drawer_block(self.title);
 
         let items: Vec<ListItem> = self
             .items

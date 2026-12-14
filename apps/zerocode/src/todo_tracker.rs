@@ -171,40 +171,27 @@ impl TodoTracker {
 
         let total = self.total().to_string();
         let done = self.done().to_string();
-        let title = format!(
-            " {} ",
-            crate::i18n::t_args("zc-todo-plan-title", &[("total", &total), ("done", &done)],)
-        );
-        // Render the read-only plan surface without allocating a continuous
-        // outline around every narrow dock section.
+        let title =
+            crate::i18n::t_args("zc-todo-plan-title", &[("total", &total), ("done", &done)]);
         let close_rect = show_close.then(|| close_hit_rect(area)).flatten();
-        let block = theme::panel_block(&title)
-            .border_style(theme::panel_border_style())
-            .style(theme::panel_surface_style());
-
+        let block = theme::drawer_block(&title);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if let Some(rect) = close_rect {
+            frame.render_widget(Paragraph::new(Span::styled("✕", theme::dim_style())), rect);
+        }
         if self.entries.is_empty() {
             let placeholder = Paragraph::new(Span::styled(
                 crate::i18n::t("zc-todo-plan-empty"),
                 theme::dim_style(),
             ))
-            .style(theme::fill_style())
-            .block(block);
-            frame.render_widget(placeholder, area);
-            if let Some(rect) = close_rect {
-                frame.render_widget(
-                    Paragraph::new(Span::styled("✕", theme::dim_style()))
-                        .style(theme::fill_style()),
-                    rect,
-                );
-            }
+            .wrap(ratatui::widgets::Wrap { trim: true });
+            frame.render_widget(placeholder, inner);
             return close_rect;
         }
 
-        // Measured from the plan panel's existing header/content split; the
-        // renderer wraps at this inset width, matching the drawer geometry.
-        let content_width = area.width.saturating_sub(2);
-        let marker_width = 2;
-        let text_width = content_width.saturating_sub(marker_width).max(1);
+        // Continuation rows start after the two-cell task marker.
+        let text_width = inner.width.saturating_sub(2).max(1);
         let mut lines: Vec<Line> = Vec::with_capacity(self.entries.len());
         for e in &self.entries {
             let (glyph, style, label): (&str, Style, &str) = match e.status {
@@ -234,16 +221,7 @@ impl TodoTracker {
             }
         }
 
-        let para = Paragraph::new(lines)
-            .style(theme::panel_surface_style())
-            .block(block);
-        frame.render_widget(para, area);
-        if let Some(rect) = close_rect {
-            frame.render_widget(
-                Paragraph::new(Span::styled("✕", theme::dim_style())).style(theme::fill_style()),
-                rect,
-            );
-        }
+        frame.render_widget(Paragraph::new(lines), inner);
         close_rect
     }
 }

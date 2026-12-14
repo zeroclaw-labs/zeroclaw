@@ -325,13 +325,7 @@ impl ConversationDock {
         let Some(dock) = self.layout.dock else {
             return;
         };
-        frame.render_widget(
-            ratatui::widgets::Block::default()
-                .borders(Borders::LEFT)
-                .border_style(theme::panel_border_style())
-                .style(theme::panel_surface_style()),
-            dock,
-        );
+        frame.render_widget(Block::default().style(theme::panel_surface_style()), dock);
         if self.layout.header.height == 0 {
             return;
         }
@@ -340,15 +334,13 @@ impl ConversationDock {
             config::SidebarSide::Right => crate::i18n::t("zc-dock-side-right"),
         };
         let label = crate::i18n::t_args("zc-dock-header", &[("side", &side)]);
-        let label_inset = u16::from(self.side == config::SidebarSide::Right);
+        let header = self.layout.header;
+        let label_x = header.x.saturating_add(1);
         let label_area = Rect::new(
-            self.layout.header.x.saturating_add(label_inset),
-            self.layout.header.y,
-            self.layout
-                .side_switch
-                .x
-                .saturating_sub(self.layout.header.x.saturating_add(label_inset)),
-            self.layout.header.height,
+            label_x,
+            header.y,
+            self.layout.side_switch.x.saturating_sub(label_x),
+            header.height,
         );
         frame.render_widget(
             Paragraph::new(Span::styled(
@@ -367,40 +359,23 @@ impl ConversationDock {
         if self.layout.dock.is_none() {
             return;
         }
-        // The resize edge is the drag affordance, so don't overwrite it with
-        // a second handle glyph. Retain the edge's full hit-test geometry.
         for close in self.layout.close {
             if !close.is_empty() {
-                frame.render_widget(
-                    Paragraph::new(Span::styled("×", theme::dim_style())),
-                    Rect::new(close.x + close.width / 2, close.y, 1, 1),
-                );
+                frame.render_widget(Paragraph::new(Span::styled("×", theme::dim_style())), close);
             }
         }
-        if self.layout.width_edge.width > 0 {
-            frame.render_widget(
-                Paragraph::new(Span::styled("│", theme::dim_style())),
-                self.layout.width_edge,
-            );
-            let handle = Rect::new(
-                self.layout.width_edge.x,
-                self.layout
-                    .width_edge
-                    .y
-                    .saturating_add(self.layout.width_edge.height / 2),
-                1,
-                1,
-            );
-            frame.render_widget(
-                Paragraph::new(Span::styled("↔", theme::accent_style())),
-                handle,
-            );
-        }
-        for divider in [self.layout.divider, self.layout.plan_divider] {
-            if divider.height > 0 {
+        // Keep the full drag targets, marking only their centers. The shell
+        // already filled the spaces between sections with the drawer surface.
+        for (area, grip) in [
+            (self.layout.width_edge, "↔"),
+            (self.layout.divider, "⠿"),
+            (self.layout.plan_divider, "⠿"),
+        ] {
+            if !area.is_empty() {
+                let center = Rect::new(area.x + area.width / 2, area.y + area.height / 2, 1, 1);
                 frame.render_widget(
-                    ratatui::widgets::Block::default().style(theme::panel_surface_style()),
-                    divider,
+                    Paragraph::new(Span::styled(grip, theme::dim_style())),
+                    center,
                 );
             }
         }
@@ -4548,8 +4523,21 @@ pub(crate) mod tests {
             terminal.backend().buffer()[(dock_area.x + 2, dock_area.y + 2)].bg,
             expected_bg.unwrap()
         );
+        let cells = terminal.backend().buffer();
+        assert!(
+            cells
+                .content()
+                .iter()
+                .all(|cell| !cell.symbol().contains(['│', '─']))
+        );
+        for divider in [layout.divider, layout.plan_divider] {
+            assert_eq!(
+                cells[(divider.x + divider.width / 2, divider.y)].symbol(),
+                "⠿"
+            );
+        }
         assert!(sections.iter().all(Option::is_some));
-        assert_eq!(layout.dock.unwrap().width, 24);
+        assert_eq!(dock_area.width, 24);
     }
 
     #[test]

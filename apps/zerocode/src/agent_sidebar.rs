@@ -230,13 +230,11 @@ impl AgentSidebar {
         }
         self.area = area;
         frame.render_widget(Clear, area);
-        let block = theme::panel_block(&t("zc-sidebar-title"))
-            .border_style(theme::panel_border_style())
-            .style(theme::panel_surface_style());
+        let block = theme::drawer_block(&t("zc-sidebar-title"));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        // The session controls live on the top border. `-` targets only the
+        // The session controls live in the heading. `-` targets only the
         // visibly focused session in the active pane; the shell still gates
         // both actions while disconnected.
         self.minus_target = rows
@@ -278,7 +276,7 @@ impl AgentSidebar {
             return;
         }
 
-        // Bottom of the panel: separator + Quickstart launcher row.
+        // Leave a row of breathing room before the Quickstart launcher.
         let quickstart_rows = u16::from(inner.height >= 1) + u16::from(inner.height >= 2);
         let rows_area = Rect {
             height: inner.height - quickstart_rows,
@@ -287,20 +285,6 @@ impl AgentSidebar {
 
         self.draw_session_rows(frame, rows_area, rows, ctx);
 
-        if quickstart_rows == 2 {
-            let sep = Rect {
-                y: inner.y + inner.height - 2,
-                height: 1,
-                ..inner
-            };
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "\u{2500}".repeat(inner.width as usize),
-                    theme::dim_style(),
-                )),
-                sep,
-            );
-        }
         if quickstart_rows >= 1 {
             let qs = Rect {
                 y: inner.y + inner.height - 1,
@@ -869,16 +853,20 @@ mod tests {
             .expect("draw session sidebar");
 
         let row = sidebar.row_rects[0].2;
-        let expected = theme::panel_surface_style();
+        let buffer = terminal.backend().buffer();
+        let other = sidebar.row_rects[1].2;
+        assert_eq!(buffer[(row.x, row.y)].symbol(), "●");
+        assert_eq!(buffer[(row.x, row.y)].bg, theme::selection_bg());
         assert_eq!(
-            terminal.backend().buffer()[(row.x + 2, row.y + 3)].bg,
-            expected.bg.unwrap()
+            Some(buffer[(other.x, other.y)].bg),
+            theme::panel_surface_style().bg
         );
-        assert_eq!(terminal.backend().buffer()[(row.x, row.y)].symbol(), "●");
-        assert!(
-            (row.x..row.right()).all(|x| terminal.backend().buffer()[(x, row.y)].symbol() != "─"),
-            "the focused row uses a fill rather than a second outline"
-        );
+        assert!(buffer.content().iter().all(|cell| {
+            !cell
+                .symbol()
+                .chars()
+                .any(|ch| ('\u{2500}'..='\u{257f}').contains(&ch))
+        }));
     }
 
     #[test]

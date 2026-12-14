@@ -477,22 +477,24 @@ pub(crate) fn panel_surface_style() -> Style {
         )))
 }
 
-/// Edge color blended toward the canvas so the existing box geometry recedes.
-pub(crate) fn panel_border_style() -> Style {
-    let t = active();
-    if t.background == Color::Reset {
-        return dim_style();
-    }
-    let raw = active_raw();
-    let (Color::Rgb(r, g, b), Color::Rgb(sr, sg, sb)) = (raw.background, raw.dim) else {
-        return dim_style();
-    };
-    let mix = |base: u8, edge: u8| ((u16::from(base) * 3 + u16::from(edge)) / 4) as u8;
-    Style::default().fg(crate::color_depth::downgrade(Color::Rgb(
-        mix(r, sr),
-        mix(g, sg),
-        mix(b, sb),
-    )))
+/// A title occupies the first row. Padding keeps the same inset as the prompt
+/// and leaves the last column free for scrolling or resizing, without a frame.
+pub(crate) fn workspace_block(
+    title: impl Into<ratatui::text::Line<'static>>,
+) -> ratatui::widgets::Block<'static> {
+    use ratatui::widgets::{Block, Padding};
+    Block::default()
+        .title(title)
+        .padding(Padding::new(1, 1, 0, 1))
+        .style(fill_style())
+}
+
+pub(crate) fn drawer_block(title: &str) -> ratatui::widgets::Block<'static> {
+    workspace_block(ratatui::text::Span::styled(
+        format!(" {title}"),
+        title_style(),
+    ))
+    .style(panel_surface_style())
 }
 
 /// A bordered content panel with a themed border and an optional themed
@@ -603,14 +605,19 @@ mod tests {
     #[test]
     fn panel_surfaces_are_quiet_and_use_theme_safe_backgrounds() {
         let _guard = set_active_for_test(theme_by_name("icy_blue").expect("icy_blue registered"));
-        let panel = panel_surface_style();
-        assert_ne!(panel.bg, Some(Color::Reset));
-        let border = panel_border_style();
-        assert_ne!(border.fg, Some(Color::Reset));
-
-        set_active(fallback_theme());
-        assert_eq!(panel_surface_style().bg, None);
-        assert_eq!(panel_border_style().fg, Some(Color::Reset));
+        let area = ratatui::layout::Rect::new(4, 2, 24, 12);
+        for palette in [
+            default_theme(),
+            theme_by_name("operator_light").unwrap(),
+            fallback_theme(),
+        ] {
+            set_active(palette);
+            let block = drawer_block("Agents");
+            assert_eq!(block.inner(area), panel_block("Agents").inner(area));
+            let surface = panel_surface_style();
+            assert_eq!(surface.fg, Some(active().body));
+            assert_eq!(surface.bg.is_none(), palette.background == Color::Reset);
+        }
     }
 
     #[test]

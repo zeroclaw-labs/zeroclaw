@@ -4554,9 +4554,10 @@ impl Chat {
                         crate::keymap::action_key_labels(crate::keymap::ChatTabAction::NewSession)
                             .join(" / ");
                     let hint = crate::i18n::t_args("zc-chat-restore-start-new", &[("key", &keys)]);
-                    let block = Block::default()
-                        .title(self.pane_kind.name())
-                        .borders(Borders::ALL);
+                    let block = theme::workspace_block(Span::styled(
+                        format!(" {}", self.pane_kind.name()),
+                        theme::title_style(),
+                    ));
                     frame.render_widget(
                         Paragraph::new(format!("{msg}\n\n{hint}"))
                             .block(block)
@@ -7100,10 +7101,7 @@ fn draw_agent_picker(
     tab_title: &str,
     acp_memory_note: Option<String>,
 ) -> Rect {
-    let block = theme::panel_block(&format!(" {tab_title} "))
-        .border_style(theme::panel_border_style())
-        .style(theme::panel_surface_style());
-
+    let block = theme::workspace_block(Span::styled(format!(" {tab_title}"), theme::title_style()));
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
@@ -7212,11 +7210,7 @@ fn draw_agent_picker(
 // ── Error rendering ──────────────────────────────────────────────
 
 fn draw_error(frame: &mut Frame, area: Rect, msg: &str, tab_title: &str) {
-    let block = Block::default()
-        .title(Span::styled(format!(" {tab_title} "), theme::title_style()))
-        .borders(Borders::ALL)
-        .border_style(theme::dim_style());
-
+    let block = theme::workspace_block(Span::styled(format!(" {tab_title}"), theme::title_style()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -7603,9 +7597,7 @@ fn chord_label_pair(
 
 fn render_queue_shell(f: &mut Frame, area: Rect, count: usize) -> Rect {
     let title = crate::i18n::t_args("zc-queue-title", &[("count", &count.to_string())]);
-    let block = theme::panel_block(&format!(" {title} "))
-        .border_style(theme::panel_border_style())
-        .style(theme::panel_surface_style());
+    let block = theme::drawer_block(&title);
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
@@ -8426,6 +8418,7 @@ fn render_entry_into(
     width: u16,
     waiting: bool,
     lines: &mut Vec<Line<'static>>,
+    fences: &mut Vec<CachedCodeBlock>,
 ) -> Option<usize> {
     let sel_mod = if is_selected {
         Modifier::REVERSED
@@ -8469,10 +8462,10 @@ fn render_entry_into(
             }
         }
         ChatEntry::AgentMessage(text) => {
-            render_agent_message_into(text, is_selected, width, lines);
+            render_agent_message_into(text, is_selected, width, lines, fences);
         }
         ChatEntry::AgentMessageContinuation(text) => {
-            render_agent_message_into(text, is_selected, width, lines);
+            render_agent_message_into(text, is_selected, width, lines, fences);
         }
         ChatEntry::AgentThought(text) => {
             if show_thoughts {
@@ -8526,6 +8519,7 @@ fn render_agent_message_into(
     is_selected: bool,
     width: u16,
     lines: &mut Vec<Line<'static>>,
+    fences: &mut Vec<CachedCodeBlock>,
 ) {
     let sel_mod = if is_selected {
         Modifier::REVERSED
@@ -8536,36 +8530,29 @@ fn render_agent_message_into(
         format!("{} ", crate::i18n::t("zc-chat-label-agent")),
         theme::agent_label_style().add_modifier(sel_mod),
     )]));
-    let md_lines = markdown_to_lines(text, width);
+    let offset = lines.len();
+    let md_lines = markdown_with_fences(text, width, |header, footer, body| {
+        fences.push(CachedCodeBlock {
+            header: offset + header,
+            footer: offset + footer,
+            text: Arc::from(body),
+        });
+    });
     for mut line in md_lines {
         if is_selected {
-            line = Line::from(
-                line.spans
-                    .into_iter()
-                    .map(|s| s.patch_style(Style::default().add_modifier(Modifier::REVERSED)))
-                    .collect::<Vec<_>>(),
-            );
+            for span in &mut line.spans {
+                span.style = span.style.add_modifier(Modifier::REVERSED);
+            }
         }
         lines.push(line);
     }
 }
 
-/// Locate the `[Copy]` label within a code-fence bar line. Returns the label's
-/// starting column (display cells from line start) and its trimmed width in
-/// cells, or `None` if the line has no copy label.
-fn label_cells(line: &Line<'static>, copy_lbl: &str) -> Option<(u16, u16)> {
-    use unicode_width::UnicodeWidthStr;
-    let mut col = 0u16;
-    for span in &line.spans {
-        let content = span.content.as_ref();
-        if content == copy_lbl {
-            let lead = copy_lbl.len() - copy_lbl.trim_start().len();
-            let trimmed = copy_lbl.trim();
-            return Some((col + lead as u16, UnicodeWidthStr::width(trimmed) as u16));
-        }
-        col += UnicodeWidthStr::width(content) as u16;
-    }
-    None
+/// Both actions use the same display-cell measurements, including when
+/// localized. A clipped label must not create a hit target in the dock.
+fn fence_action(width: u16, copy: &str) -> Option<(u16, u16)> {
+    let cells = u16::try_from(crate::display_width::display_width(copy)).ok()?;
+    (cells > 0 && cells <= width).then(|| ((width - cells) / 2, cells))
 }
 
 fn message_copy_label() -> String {
@@ -8668,28 +8655,6 @@ fn context_menu_rect(
         width,
         height,
     ))
-}
-
-/// Recover the fence language token from a code-fence header bar line. The
-/// header's first span is `┌─ lang ─────`; the ` code ` fallback label and an
-/// empty info string both yield `None` so the rebuilt fence stays unlabelled.
-fn header_fence_lang(line: &Line<'static>) -> Option<String> {
-    let first = line.spans.first().map(|s| s.content.as_ref()).unwrap_or("");
-    let token = first
-        .trim_start_matches('\u{250c}')
-        .trim_matches('\u{2500}')
-        .trim();
-    if token.is_empty() || token == "code" {
-        None
-    } else {
-        Some(token.to_string())
-    }
-}
-
-/// Return the code body for clipboard copy without markdown fences.
-/// Users pasting into a terminal expect raw commands, not fenced blocks.
-fn fenced_text(_lang: Option<&str>, body: &str) -> String {
-    body.to_string()
 }
 
 #[cfg(test)]
@@ -8878,7 +8843,10 @@ fn copy_region(
     text: &Arc<str>,
     group: usize,
 ) -> Option<CopyHitRegion> {
-    if global_row < scroll || global_row >= scroll + body.height {
+    if global_row < scroll
+        || global_row >= scroll.saturating_add(body.height)
+        || col.saturating_add(cells) > body.width
+    {
         return None;
     }
     Some(CopyHitRegion {
@@ -9056,9 +9024,6 @@ struct VisibleCachedWindow {
     screen_lo: u16,
 }
 
-/// Longest transcript line before the remaining columns become gutters.
-const MAX_TRANSCRIPT_WIDTH: u16 = 120;
-
 #[cfg(test)]
 type ConversationRenderResult = ConversationRenderWork;
 #[cfg(not(test))]
@@ -9100,21 +9065,15 @@ fn render_conversation_with_path_links(
     area: Rect,
     path_links: bool,
 ) -> ConversationRenderResult {
-    state.refresh_title_hit_rects(area);
     state.expire_copy_feedback();
-
-    // Width must be computed before cache rebuild — table column budgets
-    // depend on it, and a width change invalidates cached layouts. A wide pane
-    // keeps long lines readable by turning the surplus columns into gutters.
-    let full_inner_width = area.width.saturating_sub(2);
-    let outer_gutter = if full_inner_width > MAX_TRANSCRIPT_WIDTH {
-        (full_inner_width - MAX_TRANSCRIPT_WIDTH) / 2
-    } else {
-        0
-    };
-    let inner_width = full_inner_width.saturating_sub(outer_gutter * 2);
+    // One geometry for wrapping, streaming, selection and hit testing. The
+    // left inset aligns with the prompt; the right is reserved for the track.
+    let block = theme::workspace_block(state.layout_title(area));
+    let inner = block.inner(area);
+    let inner_width = inner.width;
 
     // ── Rebuild cached lines only when entries changed ────────
+    state.transcript_layout.check_palette();
     let width_changed = state.transcript_layout.view().cached_render_width != inner_width;
     let path_links_changed = state.transcript_layout.view().cached_path_links != path_links;
     if state.transcript_layout.view().dirty != LinesDirty::Clean
@@ -9122,9 +9081,8 @@ fn render_conversation_with_path_links(
         || path_links_changed
     {
         // Selection endpoints belong to one stable rendered-content geometry.
-        // Viewport movement preserves them, but a cache rebuild does not. A
-        // link restyle keeps text and geometry, so it keeps them too; the
-        // snapshot comparison below still clears them if the text moved.
+        // Link and palette restyles keep text and geometry. The snapshot
+        // comparison below still clears a selection if the text moved.
         let restyle_only = state.transcript_layout.view().dirty == LinesDirty::Restyle
             && !width_changed
             && !path_links_changed;
@@ -9145,10 +9103,6 @@ fn render_conversation_with_path_links(
     if (has_stream_text || has_stream_thought) && state.transcript_selection.is_some() {
         state.clear_transcript_selection();
     }
-
-    let block = theme::panel_block(&format!(" {} ", state.title()));
-    let inner = block.inner(area);
-    let body_x = inner.x + outer_gutter;
 
     // Build the overlay-only line buffer (streaming text / thinking /
     // approval padding) on transient frames. History is never cloned here —
@@ -9213,18 +9167,13 @@ fn render_conversation_with_path_links(
     };
     let inner_height = inner.height.saturating_sub(first_row_h);
 
+    // Clear resets the terminal background. Paint the whole canvas, even
+    // past the ends of short lines and below the last message.
     f.render_widget(Clear, area);
     f.render_widget(block, area);
-    if area.width > 2 {
-        let surface = theme::panel_surface_style();
-        let left = Rect::new(inner.x, inner.y, 1, inner.height);
-        let right = Rect::new(inner.right().saturating_sub(1), inner.y, 1, inner.height);
-        f.render_widget(ratatui::widgets::Block::default().style(surface), left);
-        f.render_widget(ratatui::widgets::Block::default().style(surface), right);
-    }
 
     if first_row_h == 1 {
-        let first_row = Rect::new(body_x, inner.y, inner_width, 1);
+        let first_row = Rect::new(inner.x, inner.y, inner_width, 1);
         let msg = state.first_message.as_deref().unwrap_or_default();
         let line = Line::from(Span::styled(
             pinned_preview_source(msg, first_row.width),
@@ -9234,12 +9183,11 @@ fn render_conversation_with_path_links(
     }
 
     // Conversation paragraph fills the inner area below the pinned row.
-    let body_area = Rect::new(
-        body_x,
-        inner.y + first_row_h,
-        inner_width,
-        inner.height.saturating_sub(first_row_h),
-    );
+    let body_area = Rect {
+        y: inner.y + first_row_h,
+        height: inner_height,
+        ..inner
+    };
 
     let max_scroll = total_rows.saturating_sub(inner_height);
     let scroll = if state.pinned_to_bottom {
@@ -9258,7 +9206,7 @@ fn render_conversation_with_path_links(
     // work stays O(log history + visible) instead of O(history), including
     // on transient frames (live streaming, approval overlay) where only the
     // small overlay buffer above is materialized in full.
-    let (render_lines, render_scroll) = if transient || !overlay_lines.is_empty() {
+    let (render_lines, render_scroll) = if overlay_present {
         state.visible_transient_slice(scroll, inner_height, &visible_cached_window, overlay_lines)
     } else {
         state.visible_line_slice(scroll, &visible_cached_window)
@@ -9294,18 +9242,13 @@ fn render_conversation_with_path_links(
             body_area,
         ));
     }
-    render_transcript_selection(f, state);
-
     state.last_total_rows = total_rows;
     state.last_inner_height = inner_height;
     state.scroll_offset = scroll;
 
     // Project each entry's line range into screen coords. Off-viewport
     // ranges get no rect.
-    let body_x = body_area.x;
-    let body_y = body_area.y;
-    let body_w = inner_width;
-    let body_h = inner_height;
+    let user_background = theme::surface_style().bg.map(|bg| Style::default().bg(bg));
     state.entry_rects.clear();
     state.tool_header_rects.clear();
     state.tool_footer_rects.clear();
@@ -9313,19 +9256,35 @@ fn render_conversation_with_path_links(
         let (entry_idx, screen_lo, screen_hi, content_width) =
             state.transcript_layout.view().cached_screen_ranges[range_idx];
         let visible_lo = screen_lo.max(scroll);
-        let visible_hi = screen_hi.min(scroll.saturating_add(body_h));
+        let visible_hi = screen_hi.min(scroll.saturating_add(body_area.height));
         debug_assert!(visible_hi > visible_lo);
         // Width follows the entry's rendered text, not the full panel, so a
         // click in the blank margin beside a short message misses every rect
         // and clears the highlight.
         let rect = Rect::new(
-            body_x,
-            body_y + (visible_lo - scroll),
-            content_width.min(body_w),
+            body_area.x,
+            body_area.y + (visible_lo - scroll),
+            content_width.min(body_area.width),
             visible_hi - visible_lo,
         );
         state.entry_rects.push((entry_idx, rect));
 
+        // Paint only the visible rows. The band is not a prefix or padding:
+        // it must never shift text or enter the selection and copy mappings.
+        if let Some(style) = user_background
+            && matches!(
+                state.entries.get(entry_idx),
+                Some(ChatEntry::UserMessage { .. })
+            )
+        {
+            f.buffer_mut().set_style(
+                Rect {
+                    width: body_area.width,
+                    ..rect
+                },
+                style,
+            );
+        }
         if matches!(state.entries.get(entry_idx), Some(ChatEntry::Tool { .. })) {
             let (_, line_lo, line_hi) =
                 state.transcript_layout.view().cached_line_ranges[range_idx];
@@ -9360,37 +9319,33 @@ fn render_conversation_with_path_links(
         }
     }
 
-    let body_rect = Rect::new(body_x, body_y, body_w, body_h);
-    let copy_cached_blocks = state.rebuild_copy_regions(scroll, body_rect);
+    render_transcript_selection(f, state);
+    let copy_cached_blocks = state.rebuild_copy_regions(scroll, body_area);
     if state.in_browse_mode() {
-        state.rebuild_message_copy_region(body_rect);
+        state.rebuild_message_copy_region(body_area);
     } else {
         render_transcript_copy_overlay(f, state);
     }
     render_copy_feedback(f, state);
-    render_message_copy_overlay(f, state, body_rect);
-    // A track without a thumb (nothing overflows yet) would paint a
-    // misleading full-height bar, so it only appears once history scrolls.
-    // `scrollbar_state` owns that threshold; mouse seek/drag rely on the track
-    // rect existing from the first full-height frame.
-    if area.height > 2 {
-        let track = Rect::new(
-            area.x + area.width.saturating_sub(1),
-            area.y + 1,
-            1,
-            area.height - 2,
-        );
-        let mut scrollbar_state = state.scrollbar_state();
+    render_message_copy_overlay(f, state, body_area);
+    // The cached window can fit while older entries remain seekable.
+    // Keep the mouse geometry even when a short history needs no thumb.
+    state.scrollbar_track_rect = (area.width > 0 && inner.height > 0)
+        .then(|| Rect::new(area.right() - 1, inner.y, 1, inner.height));
+    if let Some(track) = state.scrollbar_track_rect
+        && (total_rows > inner_height || state.entries.len() > MAX_RENDERED_ENTRIES)
+    {
         f.render_stateful_widget(
             Scrollbar::new(ScrollbarOrientation::VerticalRight)
                 .begin_symbol(None)
-                .end_symbol(None),
+                .end_symbol(None)
+                .track_symbol(Some("░"))
+                .track_style(theme::dim_style())
+                .thumb_symbol("█")
+                .thumb_style(theme::body_style()),
             track,
-            &mut scrollbar_state,
+            &mut state.scrollbar_state(),
         );
-        state.scrollbar_track_rect = Some(track);
-    } else {
-        state.scrollbar_track_rect = None;
     }
 
     #[cfg(test)]
@@ -9485,8 +9440,8 @@ fn render_transcript_copy_overlay(f: &mut Frame, state: &mut ChatState) {
             .alignment(Alignment::Center)
             .block(
                 Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(theme::accent_style()),
+                    .padding(ratatui::widgets::Padding::uniform(1))
+                    .style(theme::surface_style()),
             ),
             rect,
         );
@@ -9503,7 +9458,8 @@ fn render_message_copy_overlay(f: &mut Frame, state: &ChatState, body: Rect) {
             message_copy_label(),
             theme::accent_style().add_modifier(Modifier::BOLD),
         )))
-        .alignment(Alignment::Center),
+        .alignment(Alignment::Center)
+        .style(theme::surface_style()),
         region.rect,
     );
 }
@@ -9557,8 +9513,8 @@ fn render_context_menu(f: &mut Frame, state: &ChatState) {
     f.render_widget(
         Paragraph::new(lines).alignment(Alignment::Center).block(
             Block::default()
-                .borders(Borders::ALL)
-                .border_style(theme::accent_style()),
+                .padding(ratatui::widgets::Padding::uniform(1))
+                .style(theme::surface_style()),
         ),
         menu.rect,
     );
@@ -9571,7 +9527,8 @@ fn render_copied_label(f: &mut Frame, label: &str, rect: Rect) {
             label.to_string(),
             theme::success_style().add_modifier(Modifier::BOLD),
         )))
-        .alignment(Alignment::Center),
+        .alignment(Alignment::Center)
+        .style(theme::surface_style()),
         rect,
     );
 }
@@ -9847,12 +9804,7 @@ fn render_session_list_overlay(
 
     f.render_widget(Clear, overlay_area);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(Span::styled(title, theme::overlay_border_style()))
-        .border_style(theme::overlay_border_style())
-        .style(theme::fill_style());
-
+    let block = theme::workspace_block(Span::styled(format!(" {title}"), theme::heading_style()));
     let inner = block.inner(overlay_area);
     f.render_widget(block, overlay_area);
 
@@ -9902,8 +9854,7 @@ fn render_session_list_overlay(
     }
 }
 
-fn emit_code_block_body(lines: &mut Vec<Line<'static>>, text: &str, lang: Option<&str>) {
-    let body = text.strip_suffix('\n').unwrap_or(text);
+fn emit_code_block_body(lines: &mut Vec<Line<'static>>, body: &str, lang: Option<&str>) {
     if body.is_empty() {
         return;
     }
@@ -9928,40 +9879,42 @@ fn emit_code_block_body(lines: &mut Vec<Line<'static>>, text: &str, lang: Option
     }
 }
 
-/// Builds one full-width code-block border bar: `corner_l`, an optional left
-/// label (the language), then dashes wrapping a centered `[Copy]`, then
-/// `corner_r`. Header and footer share this so their geometry can never drift.
-fn code_block_bar(
-    width: u16,
-    corner_l: char,
-    corner_r: char,
-    label: Option<&str>,
-) -> Line<'static> {
-    let label = label.unwrap_or("");
-    let copy_lbl = " [Copy] ";
-    let label_len = label.chars().count();
-    let copy_len = copy_lbl.chars().count();
-    let inner = (width as usize).saturating_sub(2);
-    let left_total = inner.saturating_sub(copy_len) / 2;
-    let right = inner.saturating_sub(copy_len).saturating_sub(left_total);
-    let left_dashes = left_total.saturating_sub(label_len);
+/// Keep both copy actions centered. Reserve the label's space before
+/// truncating long language identifiers so they never push the button out.
+fn code_block_bar(width: u16, language: Option<&str>) -> Line<'static> {
+    let copy = message_copy_label();
+    let Some((col, cells)) = fence_action(width, &copy) else {
+        return Line::from(crate::widgets::truncate_to_width(
+            language.unwrap_or_default(),
+            width.into(),
+        ))
+        .style(theme::panel_surface_style());
+    };
+    let left = usize::from(col);
+    let label = language
+        .map(|lang| crate::widgets::truncate_to_width(&format!("  {lang}"), left.saturating_sub(1)))
+        .unwrap_or_default();
+    let padding = left.saturating_sub(crate::display_width::display_width(&label));
     Line::from(vec![
         Span::styled(
-            format!("{corner_l}{label}{}", "\u{2500}".repeat(left_dashes)),
-            theme::dim_style(),
+            format!("{label}{}", " ".repeat(padding)),
+            theme::heading_style(),
         ),
-        Span::styled(
-            copy_lbl.to_string(),
-            theme::accent_style().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("{}{corner_r}", "\u{2500}".repeat(right)),
-            theme::dim_style(),
-        ),
+        Span::styled(copy, theme::accent_style()),
+        Span::raw(" ".repeat(usize::from(width - cells - col))),
     ])
+    .style(theme::panel_surface_style())
 }
 
 fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
+    markdown_with_fences(text, width, |_, _, _| {})
+}
+
+fn markdown_with_fences(
+    text: &str,
+    width: u16,
+    mut on_fence: impl FnMut(usize, usize, &str),
+) -> Vec<Line<'static>> {
     use pulldown_cmark::{Alignment as MdAlign, HeadingLevel};
 
     let mut opts = MdOptions::empty();
@@ -9975,7 +9928,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
     let mut in_bold = false;
     let mut in_italic = false;
     let mut in_strike = false;
-    let mut in_code_block = false;
+    let mut code_header = None;
     let mut code_block_text: String = String::new();
     let mut code_block_lang: Option<String> = None;
     let mut heading_level: Option<HeadingLevel> = None;
@@ -10006,7 +9959,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
 
     let blockquote_gutter = |depth: u32| -> Vec<Span<'static>> {
         (0..depth)
-            .map(|_| Span::styled("\u{2502} ", theme::dim_style()))
+            .map(|_| Span::styled("▌ ", theme::dim_style()))
             .collect()
     };
 
@@ -10070,7 +10023,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
             }
             MdEvent::Start(Tag::CodeBlock(kind)) => {
                 push_line(&mut lines, &mut current_spans);
-                in_code_block = true;
+                code_header = Some(lines.len());
                 code_block_text.clear();
                 code_block_lang = match kind {
                     pulldown_cmark::CodeBlockKind::Fenced(info) => info
@@ -10081,31 +10034,21 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
                     pulldown_cmark::CodeBlockKind::Indented => None,
                 };
 
-                // Header bar: ┌─ lang ──── [Copy] ────┐
-                let lang_display = code_block_lang.clone().unwrap_or_default();
-                let label = if lang_display.is_empty() {
-                    " code ".to_string()
-                } else {
-                    format!(" {} ", lang_display.as_str())
-                };
                 lines.push(code_block_bar(
                     width,
-                    '\u{250c}',
-                    '\u{2510}',
-                    Some(&format!("\u{2500}{label}")),
+                    Some(code_block_lang.as_deref().unwrap_or("code")),
                 ));
             }
             MdEvent::End(TagEnd::CodeBlock) => {
                 push_line(&mut lines, &mut current_spans);
-                in_code_block = false;
-
-                emit_code_block_body(&mut lines, &code_block_text, code_block_lang.as_deref());
-
-                // Footer bar: └──── [Copy] ────┘
-                lines.push(code_block_bar(width, '\u{2514}', '\u{2518}', None));
-
-                // Accumulated code text is ready for clipboard copy;
-                // the Copy action is handled by the chat pane.
+                let body = code_block_text
+                    .strip_suffix('\n')
+                    .unwrap_or(&code_block_text);
+                emit_code_block_body(&mut lines, body, code_block_lang.as_deref());
+                if let Some(header) = code_header.take() {
+                    on_fence(header, lines.len(), body);
+                }
+                lines.push(code_block_bar(width, None));
                 code_block_text.clear();
                 code_block_lang = None;
             }
@@ -10200,7 +10143,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
             }
             MdEvent::Text(t) => {
                 let owned = t.to_string();
-                if in_code_block {
+                if code_header.is_some() {
                     code_block_text.push_str(&owned);
                 } else {
                     let mut style = theme::body_style();
@@ -10666,20 +10609,20 @@ fn render_table(
 
     // Keep the normal one-cell padding on both sides when possible. Under
     // pressure, shed that optional padding before reducing a column below its
-    // widest grapheme. Only a grid whose borders plus graphemes cannot fit may
+    // widest grapheme. Only a grid whose gaps plus graphemes cannot fit may
     // still exceed the viewport.
-    let border_width = cols + 1;
+    let gap_width = cols + 1;
     let minimum_total: usize = minimum.iter().sum();
-    let padding_per_cell: usize = if border_width + cols * 2 + minimum_total <= width as usize {
+    let padding_per_cell: usize = if gap_width + cols * 2 + minimum_total <= width as usize {
         2
-    } else if border_width + cols + minimum_total <= width as usize {
+    } else if gap_width + cols + minimum_total <= width as usize {
         1
     } else {
         0
     };
     let outer_left_padding = usize::from(padding_per_cell > 0);
     let outer_right_padding = padding_per_cell.saturating_sub(outer_left_padding);
-    let frame = border_width + cols * padding_per_cell;
+    let frame = gap_width + cols * padding_per_cell;
     let avail = (width as usize).saturating_sub(frame);
     let total_natural: usize = natural.iter().sum();
 
@@ -10736,18 +10679,6 @@ fn render_table(
         }
     }
 
-    let border = |left: &str, mid: &str, right: &str| -> Line<'static> {
-        let mut s = String::from(left);
-        for (i, w) in widths.iter().enumerate() {
-            s.push_str(&"\u{2500}".repeat(w + padding_per_cell));
-            if i + 1 < widths.len() {
-                s.push_str(mid);
-            }
-        }
-        s.push_str(right);
-        Line::from(Span::styled(s, theme::dim_style()))
-    };
-
     let render_row = |cells: &[String]| -> Vec<Line<'static>> {
         let wrapped_cells = cells
             .iter()
@@ -10759,7 +10690,7 @@ fn render_table(
         (0..row_height)
             .map(|line_index| {
                 let mut spans: Vec<Span<'static>> = Vec::new();
-                spans.push(Span::styled("\u{2502}".to_string(), theme::dim_style()));
+                spans.push(Span::raw(" "));
                 for (index, cell_lines) in wrapped_cells.iter().enumerate() {
                     let align = alignments.get(index).copied().unwrap_or(MdAlign::None);
                     if let Some(fragment) = cell_lines.get(line_index) {
@@ -10793,24 +10724,24 @@ fn render_table(
                             " ".repeat(outer_left_padding + widths[index] + outer_right_padding),
                         ));
                     }
-                    spans.push(Span::styled("\u{2502}".to_string(), theme::dim_style()));
+                    spans.push(Span::raw(" "));
                 }
                 Line::from(spans)
             })
             .collect()
     };
 
-    let mut out: Vec<Line<'static>> = Vec::new();
-    out.push(border("\u{250C}", "\u{252C}", "\u{2510}"));
-    let mut iter = grid.into_iter();
-    if let Some(header) = iter.next() {
-        out.extend(render_row(&header));
-        out.push(border("\u{251C}", "\u{253C}", "\u{2524}"));
+    let mut out = Vec::new();
+    for (index, row) in grid.iter().enumerate() {
+        let mut lines = render_row(row);
+        if index == 0 {
+            let heading = theme::panel_surface_style().patch(theme::heading_style());
+            for line in &mut lines {
+                line.style = heading;
+            }
+        }
+        out.extend(lines);
     }
-    for row in iter {
-        out.extend(render_row(&row));
-    }
-    out.push(border("\u{2514}", "\u{2534}", "\u{2518}"));
     out
 }
 
@@ -11269,13 +11200,11 @@ enum UrlPointerAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedCodeBlock {
-    header_row: u16,
-    block_end: u16,
-    header_label: (u16, u16),
-    footer_row: u16,
-    footer_label: Option<(u16, u16)>,
+    // Logical line indices. The transcript's wrapped-row index owns the
+    // projection to screen coordinates for both the header and footer.
+    header: usize,
+    footer: usize,
     text: Arc<str>,
-    group: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12632,50 +12561,36 @@ impl ChatState {
         let mut regions: Vec<CopyHitRegion> = Vec::new();
         let mut context_regions: Vec<CopyHitRegion> = Vec::new();
         let view_end = scroll.saturating_add(body.height);
-        let first = self
-            .transcript_layout
-            .view()
+        let view = self.transcript_layout.view();
+        let rows = &view.cached_line_screen_ranges;
+        let first = view
             .cached_code_blocks
-            .partition_point(|block| block.block_end <= scroll);
-        let visible_blocks = self.transcript_layout.view().cached_code_blocks[first..]
-            .iter()
-            .take_while(|block| block.header_row < view_end);
+            .partition_point(|block| rows[block.footer].1 <= scroll);
+        let action = view
+            .cached_code_blocks
+            .get(first)
+            .and_then(|_| fence_action(view.cached_render_width, &message_copy_label()));
         let mut visited_blocks = 0;
-        for block in visible_blocks {
+        for block in &view.cached_code_blocks[first..] {
+            let header = rows[block.header].0;
+            if header >= view_end {
+                break;
+            }
             visited_blocks += 1;
-            if let Some(region) = code_context_region(
-                block.header_row,
-                block.block_end,
-                scroll,
-                body,
-                &block.text,
-                block.group,
-            ) {
+            let (footer, end) = rows[block.footer];
+            let group = usize::from(header);
+            if let Some(region) = code_context_region(header, end, scroll, body, &block.text, group)
+            {
                 context_regions.push(region);
             }
-            if let Some(region) = copy_region(
-                block.header_row,
-                block.header_label.0,
-                block.header_label.1,
-                scroll,
-                body,
-                &block.text,
-                block.group,
-            ) {
-                regions.push(region);
-            }
-            if let Some((footer_col, footer_cells)) = block.footer_label
-                && let Some(region) = copy_region(
-                    block.footer_row,
-                    footer_col,
-                    footer_cells,
-                    scroll,
-                    body,
-                    &block.text,
-                    block.group,
-                )
-            {
-                regions.push(region);
+            if let Some((col, cells)) = action {
+                for row in [header, footer] {
+                    if let Some(region) =
+                        copy_region(row, col, cells, scroll, body, &block.text, group)
+                    {
+                        regions.push(region);
+                    }
+                }
             }
         }
         self.copy_hit_regions = regions;
@@ -12925,14 +12840,6 @@ impl ChatState {
         self.sync_transcript_selection_viewport();
     }
 
-    pub fn title(&self) -> String {
-        self.title_parts()
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect::<Vec<_>>()
-            .join("  ")
-    }
-
     fn title_parts(&self) -> Vec<(Option<TitleHitTarget>, String)> {
         let short = self.session_id.get(..7).unwrap_or(self.session_id.as_str());
         let mut parts: Vec<(Option<TitleHitTarget>, String)> = Vec::with_capacity(5);
@@ -12950,26 +12857,40 @@ impl ChatState {
         parts
     }
 
-    fn refresh_title_hit_rects(&mut self, area: Rect) {
+    /// Derive the clickable spans from the exact line we paint, including
+    /// the leading identification mark and the gaps between fields.
+    fn layout_title(&mut self, area: Rect) -> Line<'static> {
         self.title_hit_rects.clear();
-        let mut x = area.x.saturating_add(2);
-        let right = area.x.saturating_add(area.width);
+        let mut line = Line::from(Span::styled("◆ ", theme::title_style()));
+        let mut x = area.x.saturating_add(line.width() as u16);
         for (idx, (target, text)) in self.title_parts().into_iter().enumerate() {
             if idx > 0 {
+                line.push_span("  ");
                 x = x.saturating_add(2);
             }
-            let width = crate::display_width::display_width(text.as_str()) as u16;
+            let style = match target {
+                Some(TitleHitTarget::Agent) => theme::title_style(),
+                Some(TitleHitTarget::Model) => theme::heading_style(),
+                Some(TitleHitTarget::ModelProvider) => theme::body_style(),
+                None => theme::dim_style(),
+            };
+            let span = Span::styled(text, style);
+            let width = span
+                .width()
+                .min(usize::from(area.right().saturating_sub(x))) as u16;
             if let Some(target) = target
                 && width > 0
-                && x < right
+                && area.height > 0
             {
                 self.title_hit_rects.push(TitleHitRect {
                     target,
-                    rect: Rect::new(x, area.y, width.min(right.saturating_sub(x)), 1),
+                    rect: Rect::new(x, area.y, width, 1),
                 });
             }
+            line.push_span(span);
             x = x.saturating_add(width);
         }
+        line
     }
 
     fn title_hit_target_at(&self, col: u16, row: u16) -> Option<TitleHitTarget> {
@@ -15029,6 +14950,7 @@ mod tests {
             80,
             false,
             &mut lines,
+            &mut Vec::new(),
         );
         let url_span = lines[0]
             .spans
@@ -17911,7 +17833,7 @@ mod tests {
         assert!(regions.iter().all(|region| region.rect.height == 3));
         assert_eq!(
             terminal.backend().buffer()[(regions[0].rect.x, regions[0].rect.y)].symbol(),
-            "┌"
+            " "
         );
         assert_eq!(
             terminal.backend().buffer()[(regions[0].rect.x + 1, regions[0].rect.y + 1)].symbol(),
@@ -19902,19 +19824,22 @@ mod tests {
         );
         s.set_model_identity(Some("anthropic.personal_code"), Some("claude-opus-4-8"));
         assert_eq!(
-            s.title(),
-            "personal_code  9caf2a1  anthropic.personal_code  claude-opus-4-8"
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ personal_code  9caf2a1  anthropic.personal_code  claude-opus-4-8"
         );
     }
 
     #[test]
     fn title_falls_back_before_identity_resolved() {
-        let s = ChatState::new(
+        let mut s = ChatState::new(
             "abcdef1234".to_string(),
             "myagent".to_string(),
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
-        assert_eq!(s.title(), "myagent  abcdef1");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ myagent  abcdef1"
+        );
     }
 
     #[test]
@@ -19925,13 +19850,19 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
         s.set_model_identity(Some("openai.work"), Some("gpt-5"));
-        assert_eq!(s.title(), "ag  abcdef1  openai.work  gpt-5");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ ag  abcdef1  openai.work  gpt-5"
+        );
         s.set_model_identity(None, Some("gpt-5-mini"));
-        assert_eq!(s.title(), "ag  abcdef1  openai.work  gpt-5-mini");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ ag  abcdef1  openai.work  gpt-5-mini"
+        );
         s.set_model_identity(Some("anthropic.personal_code"), Some("claude-opus-4-8"));
         assert_eq!(
-            s.title(),
-            "ag  abcdef1  anthropic.personal_code  claude-opus-4-8"
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ ag  abcdef1  anthropic.personal_code  claude-opus-4-8"
         );
     }
 
@@ -19945,7 +19876,7 @@ mod tests {
         s.set_model_identity(Some("openai.work"), Some("gpt-5"));
         let area = Rect::new(10, 4, 80, 20);
 
-        s.refresh_title_hit_rects(area);
+        s.layout_title(area);
 
         assert_eq!(
             s.title_hit_target_at(25, 4),
@@ -19964,7 +19895,7 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
 
-        s.refresh_title_hit_rects(Rect::new(10, 4, 80, 20));
+        s.layout_title(Rect::new(10, 4, 80, 20));
 
         assert_eq!(s.title_hit_rects.len(), 1);
         assert_eq!(s.title_hit_target_at(12, 4), Some(TitleHitTarget::Agent));
@@ -19980,7 +19911,7 @@ mod tests {
         );
         s.set_model_identity(Some("openai.work"), Some("gpt-5"));
 
-        s.refresh_title_hit_rects(Rect::new(10, 4, 25, 20));
+        s.layout_title(Rect::new(10, 4, 25, 20));
 
         assert_eq!(
             s.title_hit_target_at(33, 4),
@@ -28884,7 +28815,7 @@ mod tests {
             "beta".to_string(),
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
-        state.refresh_title_hit_rects(area);
+        state.layout_title(area);
         chat.phase = ChatPhase::Active(Box::new(state));
 
         let click = MouseEvent {
@@ -28946,7 +28877,7 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
         state.turn_in_flight = true;
-        state.refresh_title_hit_rects(area);
+        state.layout_title(area);
         chat.phase = ChatPhase::Active(Box::new(state));
 
         let click = MouseEvent {
@@ -29845,6 +29776,9 @@ mod tests {
             code_regions[0].group, code_regions[1].group,
             "top and bottom copy targets for one fence should share feedback"
         );
+        for region in &code_regions {
+            assert_eq!(overlay_text(&terminal, region.rect), message_copy_label());
+        }
         let copy_rect = code_regions[0].rect;
         let copy_group = code_regions[0].group;
         assert_eq!(state.transcript_layout.view().dirty, LinesDirty::Clean);
@@ -31362,7 +31296,7 @@ mod tests {
             "emergency threshold cannot move the canonical marker"
         );
         assert!(
-            after.contains('│'),
+            after.contains('◆'),
             "canonical trim marker remains visible: {after}"
         );
 
@@ -31720,6 +31654,7 @@ mod tests {
                 120,
                 true,
                 &mut lines,
+                &mut Vec::new(),
             );
             rendered_text(&lines)
         };
@@ -31862,6 +31797,7 @@ mod tests {
                     80,
                     false,
                     &mut lines,
+                    &mut Vec::new(),
                 );
                 rendered_text(&lines)
             })
@@ -31905,6 +31841,7 @@ mod tests {
             80,
             false,
             &mut lines,
+            &mut Vec::new(),
         );
         let text = rendered_text(&lines);
         assert!(text.contains("[Delegation → reviewer]"));
@@ -33515,6 +33452,113 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn workspace_uses_prompt_width_and_reflows_link_hits_after_resize() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut chat = chat_with_active_input(PaneKind::Acp);
+        let state = active_state(&mut chat);
+        let url = "https://example.org/docs";
+        let message = format!("{} {url}", "x".repeat(130));
+        state
+            .entries
+            .push(ChatEntry::AgentMessage(Arc::from(message.as_str())));
+        state.streaming_text = message;
+        state.set_model_identity(Some("provider.test"), Some("model"));
+        let mut terminal = Terminal::new(TestBackend::new(208, 22)).unwrap();
+        for width in [180, 54, 180] {
+            let pane = Rect::new(24, 1, width, 20);
+            terminal
+                .draw(|frame| chat.draw_with_dock(frame, pane, None, None))
+                .unwrap();
+            let state = active_state(&mut chat);
+            let body = state.transcript_snapshot.as_ref().unwrap().area;
+            assert_eq!((body.x, body.width), (pane.x + 1, width - 2));
+            assert_eq!(
+                state.transcript_layout.view().cached_render_width,
+                body.width
+            );
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(body.x, pane.bottom() - 2)].symbol(), "a");
+            assert_eq!(buffer[(pane.x, pane.bottom() - 3)].symbol(), "┌");
+            assert_eq!(buffer[(body.x, body.y + 1)].symbol(), "x");
+            assert_eq!(state.url_hit_regions.len(), 2, "history and stream");
+            for hit in &state.url_hit_regions {
+                assert_eq!(hit.url, url);
+                assert_eq!(buffer[(hit.rect.x, hit.rect.y)].symbol(), "h");
+                assert!(hit.rect.right() <= body.right());
+                if width == 180 {
+                    assert_eq!(hit.rect.x, body.x + 131);
+                }
+            }
+            for hit in &state.title_hit_rects {
+                let glyph = match hit.target {
+                    TitleHitTarget::Agent | TitleHitTarget::Model => "m",
+                    TitleHitTarget::ModelProvider => "p",
+                };
+                assert_eq!(buffer[(hit.rect.x, hit.rect.y)].symbol(), glyph);
+            }
+            assert_eq!(state.title_hit_rects.len(), 3);
+        }
+    }
+
+    #[test]
+    fn workspace_repaints_text_and_blank_cells_when_switching_themes() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let _guard = theme::set_active_for_test(theme::default_theme());
+        let mut state = state();
+        state
+            .entries
+            .push(ChatEntry::AgentMessage(Arc::from("Visible text")));
+        let mut terminal = Terminal::new(TestBackend::new(192, 14)).unwrap();
+        for name in ["operator_dark", "operator_light", "terminal"] {
+            theme::set_active(theme::theme_by_name(name).unwrap());
+            terminal
+                .draw(|frame| {
+                    render_conversation(frame, &mut state, frame.area());
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let palette = theme::active();
+            assert_eq!(buf[(1, 2)].symbol(), "V");
+            assert_eq!(buf[(1, 2)].fg, palette.body, "stale foreground: {name}");
+            assert!(
+                buf.content()
+                    .iter()
+                    .all(|cell| cell.bg == palette.background),
+                "{name} should cover the header, text, unused rows and both margins"
+            );
+            assert!(!overlay_text(&terminal, buf.area).contains(['─', '│', '╭', '╯', '█']));
+        }
+    }
+
+    #[test]
+    fn workspace_scrollbar_hatches_the_track_and_keeps_the_thumb_draggable() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut state = state();
+        state.entries.push(ChatEntry::AgentMessage(Arc::from(
+            "scroll me  \n".repeat(60),
+        )));
+        let pane = Rect::new(24, 2, 64, 14);
+        let mut terminal = Terminal::new(TestBackend::new(88, 16)).unwrap();
+        for at_bottom in [true, false] {
+            terminal
+                .draw(|frame| {
+                    render_conversation(frame, &mut state, pane);
+                })
+                .unwrap();
+            let track = state.scrollbar_track_rect.unwrap();
+            assert_eq!(track.x, pane.right() - 1);
+            let rail = overlay_text(&terminal, track);
+            assert!(rail.contains('░') && rail.contains('█'), "{rail}");
+            assert!(rail.lines().all(|cell| matches!(cell, "█" | "░")));
+            assert_eq!(rail.ends_with('█'), at_bottom);
+            state.seek_scrollbar(track.y);
+        }
+    }
+
     #[test]
     fn empty_session_renders_a_centred_placeholder() {
         use ratatui::{Terminal, backend::TestBackend};
@@ -33544,7 +33588,7 @@ mod tests {
         // The track rect stays available for seek/drag; nothing scrolls yet,
         // so its state reports no overflow to paint.
         let track = state.scrollbar_track_rect.expect("track rect for seek");
-        assert_eq!(track.width, 1);
+        assert!(overlay_text(&terminal, track).trim().is_empty());
     }
 
     #[test]
@@ -34353,8 +34397,10 @@ mod tests {
     fn md_code_block_bars_span_full_width() {
         let width: u16 = 50;
         let out = rendered("```rust\nlet x = 1;\n```\n", width);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
-        let footer = out.lines().find(|l| l.starts_with('\u{2514}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
+        let footer = out.lines().rfind(|l| l.contains("[Copy]")).unwrap();
+        assert_eq!(out.matches("[Copy]").count(), 2);
+        assert!(!out.contains(['┌', '─', '└']));
         assert_eq!(header.chars().count(), width as usize, "header: {header:?}");
         assert_eq!(
             header.chars().count(),
@@ -34372,7 +34418,7 @@ mod tests {
     #[test]
     fn md_code_block_header_shows_language() {
         let out = rendered("```python\nx = 1\n```\n", 50);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
         assert!(
             header.contains(" python "),
             "header must show the fence language: {header:?}"
@@ -34386,7 +34432,7 @@ mod tests {
     #[test]
     fn md_code_block_header_strips_info_extras() {
         let out = rendered("```python title=\"x\"\nx = 1\n```\n", 50);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
         assert!(
             header.contains(" python "),
             "only the language token is used as the label: {header:?}"
@@ -34400,7 +34446,7 @@ mod tests {
     #[test]
     fn md_code_block_unlabeled_fence_falls_back() {
         let out = rendered("```\nx = 1\n```\n", 50);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
         assert!(
             header.contains(" code "),
             "unlabeled fence keeps the ` code ` fallback: {header:?}"
@@ -34477,16 +34523,8 @@ mod tests {
     #[test]
     fn copy_label_cells_locate_copy_on_header_bar() {
         let lines = markdown_to_lines("```rust\nlet x = 1;\n```\n", 50);
-        let header = lines
-            .iter()
-            .find(|l| {
-                l.spans
-                    .first()
-                    .map(|s| s.content.starts_with('\u{250c}'))
-                    .unwrap_or(false)
-            })
-            .expect("header bar");
-        let (col, cells) = label_cells(header, " [Copy] ").expect("copy label present");
+        let header = &lines[0];
+        let (col, cells) = fence_action(50, &message_copy_label()).expect("copy label present");
         assert_eq!(cells, "[Copy]".chars().count() as u16);
         // The cell at `col` on the rendered header must be the '[' of [Copy].
         let rendered: String = header
@@ -34497,7 +34535,7 @@ mod tests {
         assert_eq!(
             rendered.chars().nth(col as usize),
             Some('['),
-            "label_cells column must point at '[' of [Copy]: {rendered:?}"
+            "copy column must point at '[' of [Copy]: {rendered:?}"
         );
     }
 
@@ -34594,22 +34632,33 @@ mod tests {
     }
 
     #[test]
-    fn fenced_text_returns_body_without_markdown_fences() {
-        assert_eq!(fenced_text(Some("python"), "x = 1"), "x = 1");
-        assert_eq!(fenced_text(None, "x = 1"), "x = 1");
+    fn fence_copy_ignores_literal_ui_text_and_preserves_raw_code() {
+        let mut chat = state();
+        chat.entries.push(ChatEntry::AgentMessage(Arc::from(
+            "```text\n┌ literal\n[Copy]\n└ literal\n```",
+        )));
+        chat.rebuild_lines(48);
+        let blocks = &chat.transcript_layout.view().cached_code_blocks;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text.as_ref(), "┌ literal\n[Copy]\n└ literal");
+        chat.rebuild_lines(4);
+        chat.rebuild_copy_regions(0, Rect::new(0, 0, 4, 40));
+        assert!(chat.copy_hit_regions.is_empty(), "no off-pane action");
+        assert_eq!(
+            chat.context_copy_regions.len(),
+            1,
+            "right-click still works"
+        );
     }
 
     #[test]
-    fn md_table_renders_box_drawing_borders() {
-        let out = rendered("| A | B |\n|---|---|\n| 1 | 2 |\n", 40);
-        assert!(out.contains('\u{250C}'), "missing top-left corner: {out}");
-        assert!(
-            out.contains('\u{2514}'),
-            "missing bottom-left corner: {out}"
-        );
-        assert!(out.contains('\u{2502}'), "missing vertical: {out}");
-        assert!(out.contains('A'));
-        assert!(out.contains('1'));
+    fn md_table_aligns_columns_without_rules() {
+        let table = "| A | B |\n|---|---|\n| 1 | 2 |\n";
+        let out = rendered(table, 40);
+        assert_eq!(out.lines().collect::<Vec<_>>(), ["  A   B  ", "  1   2  "]);
+        let lines = markdown_to_lines(table, 40);
+        assert!(lines[0].style.add_modifier.contains(Modifier::BOLD));
+        assert!(!lines[1].style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -34656,8 +34705,10 @@ mod tests {
         assert!(
             data_lines
                 .iter()
-                .all(|line| line.starts_with('\u{2502}') && line.ends_with('\u{2502}')),
-            "every wrapped line must retain table borders: {out}"
+                .all(|line| line.len() == data_lines[0].len()
+                    && line.starts_with(' ')
+                    && line.ends_with(' ')),
+            "every wrapped line must retain the column grid: {out}"
         );
         assert!(
             lines.iter().all(|line| {
@@ -34790,13 +34841,7 @@ mod tests {
             .flat_map(|line| &line.spans)
             .map(|span| span.content.as_ref())
             .collect::<String>()
-            .replace(
-                [
-                    ' ', '\u{2502}', '\u{250C}', '\u{2500}', '\u{2510}', '\u{251C}', '\u{253C}',
-                    '\u{2524}', '\u{2514}', '\u{2534}', '\u{2518}',
-                ],
-                "",
-            );
+            .replace(' ', "");
         assert!(reconstructed.contains(split_url));
         assert!(reconstructed.contains(fitting_url));
     }
@@ -34844,11 +34889,10 @@ mod tests {
                         .map(|span| span.content.as_ref())
                         .collect::<String>()
                 })
-                .filter(|line| line.starts_with('\u{2502}'))
                 .collect::<Vec<_>>();
             assert_eq!(rows.len(), expected.len());
             for (row, text) in rows.iter().zip(expected) {
-                assert_eq!(row, &format!("\u{2502} {text:<budget$} \u{2502}"));
+                assert_eq!(row, &format!("  {text:<budget$}  "));
                 assert!(crate::display_width::display_width(row) <= budget + 4);
             }
         }
@@ -35031,16 +35075,11 @@ mod tests {
                 "wide graphemes must remain visible at width {width}: {rendered:?}"
             );
             assert!(
-                rendered.iter().all(|line| {
-                    matches!(
-                        line.chars().next(),
-                        Some('\u{250C}' | '\u{251C}' | '\u{2514}' | '\u{2502}')
-                    ) && matches!(
-                        line.chars().last(),
-                        Some('\u{2510}' | '\u{2524}' | '\u{2518}' | '\u{2502}')
-                    )
-                }),
-                "compacted table must retain its border at width {width}: {rendered:?}"
+                rendered.iter().all(|line| line.starts_with(' ')
+                    && line.ends_with(' ')
+                    && crate::display_width::display_width(line)
+                        == crate::display_width::display_width(&rendered[0])),
+                "compacted table must retain its column widths at {width}: {rendered:?}"
             );
         }
     }
@@ -35061,7 +35100,7 @@ mod tests {
         // the emoji there is no content pad — only the trailing cell space
         // before the border.
         assert!(
-            after.starts_with(" \u{2502}"),
+            after.starts_with("   xx"),
             "emoji column natural width is 2 cells: {data:?}"
         );
         // And the header cell for A is padded to that same 2-cell budget.
@@ -35091,10 +35130,7 @@ mod tests {
     #[test]
     fn md_blockquote_prefixes_each_line() {
         let out = rendered("> quoted text\n", 80);
-        assert!(
-            out.contains('\u{2502}'),
-            "expected blockquote gutter: {out}"
-        );
+        assert!(out.contains('▌'), "expected blockquote gutter: {out}");
         assert!(out.contains("quoted text"));
     }
 
@@ -36731,12 +36767,15 @@ mod tests {
 
     #[test]
     fn title_includes_short_session_hash() {
-        let s = ChatState::new(
+        let mut s = ChatState::new(
             "40be7731122334455".to_string(),
             "personal_code".to_string(),
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
-        assert_eq!(s.title(), "personal_code  40be773");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ personal_code  40be773"
+        );
     }
 
     #[test]
@@ -36747,7 +36786,10 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
         s.session_name = Some("my work".to_string());
-        assert_eq!(s.title(), "personal_code  — my work  40be773");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ personal_code  — my work  40be773"
+        );
     }
 
     fn pinned_preview_buffer(message: &str, width: u16) -> ratatui::buffer::Buffer {
