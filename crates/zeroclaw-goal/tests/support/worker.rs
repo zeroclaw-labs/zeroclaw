@@ -5001,8 +5001,11 @@ async fn restart_cleanly_drains_all_hosts_and_requires_explicit_resume() {
         assert_eq!(driver.script.parent_calls.load(Ordering::SeqCst), 1);
         assert_eq!(driver.script.published.load(Ordering::SeqCst), 1);
         assert_eq!(driver.script.verified.load(Ordering::SeqCst), 0);
-        assert_eq!(driver.script.notices.load(Ordering::SeqCst), 0);
-        assert!(driver.script.events.lock().unwrap().is_empty());
+        assert_eq!(driver.script.notices.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *driver.script.events.lock().unwrap(),
+            [FailureEvent::Notice(GoalExecutionNotice::PausedForReload)]
+        );
     }
     let config = goal_config_with(Some(1000), None, "openai.default", true);
     let current = first_source.snapshot();
@@ -5100,9 +5103,12 @@ async fn restart_cleanly_drains_all_hosts_and_requires_explicit_resume() {
     assert_eq!(first.script.verified.load(Ordering::SeqCst), 1);
     assert_eq!(
         *first.script.events.lock().unwrap(),
-        [FailureEvent::Notice(GoalExecutionNotice::Completed)]
+        [
+            FailureEvent::Notice(GoalExecutionNotice::PausedForReload),
+            FailureEvent::Notice(GoalExecutionNotice::Completed),
+        ]
     );
-    assert_eq!(first.script.notices.load(Ordering::SeqCst), 1);
+    assert_eq!(first.script.notices.load(Ordering::SeqCst), 2);
     assert_eq!(
         second_registry
             .0
@@ -5139,8 +5145,11 @@ async fn restart_cleanly_drains_all_hosts_and_requires_explicit_resume() {
     assert_eq!(second.script.parent_calls.load(Ordering::SeqCst), 1);
     assert_eq!(second.script.published.load(Ordering::SeqCst), 1);
     assert_eq!(second.script.verified.load(Ordering::SeqCst), 0);
-    assert_eq!(second.script.notices.load(Ordering::SeqCst), 0);
-    assert!(second.script.events.lock().unwrap().is_empty());
+    assert_eq!(second.script.notices.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *second.script.events.lock().unwrap(),
+        [FailureEvent::Notice(GoalExecutionNotice::PausedForReload)]
+    );
     assert!(first_supervisor.try_retire().await);
     assert!(next_supervisor.try_retire().await);
     assert!(second_supervisor.try_retire().await);
@@ -5307,7 +5316,11 @@ async fn restart_drains_hosts_with_notice_result(fail_notice: bool) {
         assert!(matches!(events.as_slice(), [FailureEvent::Original(error)]
             if error.contains("fixture lifecycle settlement unavailable")));
     }
-    assert_eq!(second.script.notices.load(Ordering::SeqCst), 0);
+    assert_eq!(second.script.notices.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *second.script.events.lock().unwrap(),
+        [FailureEvent::Notice(GoalExecutionNotice::PausedForReload)]
+    );
     assert!(first_supervisor.try_retire().await);
     assert!(second_supervisor.try_retire().await);
     assert!(coordinator.reopen_for_generation_checked().await.is_ok());

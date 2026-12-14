@@ -128,7 +128,8 @@ impl GoalSessionExecutionLease for CutoverLease {
         Ok(())
     }
 
-    async fn publish_goal_notice(&mut self, _notice: GoalExecutionNotice) -> anyhow::Result<()> {
+    async fn publish_goal_notice(&mut self, notice: GoalExecutionNotice) -> anyhow::Result<()> {
+        assert_eq!(notice, GoalExecutionNotice::PausedForReload);
         self.notices.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -377,7 +378,7 @@ async fn assert_worker_disposition(disposition: WorkerDisposition) {
         drain.await;
         assert_eq!(authority.agent_lifecycle().active_config_write_count(), 0);
         assert_eq!(verifier_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(notices.load(Ordering::SeqCst), 0);
+        assert_eq!(notices.load(Ordering::SeqCst), usize::from(shutdown));
         let settled = registry
             .current_goal_for_session(scope.session_id())
             .await
