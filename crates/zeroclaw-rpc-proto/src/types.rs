@@ -283,6 +283,7 @@ rpc_type! {
         pub command: String,
         /// Required on interactive selections. Omit for manually entered commands.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "schema-export", schemars(with = "String"))]
         pub expected_request_id: Option<String>,
     }
 }

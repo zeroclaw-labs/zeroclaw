@@ -136,6 +136,25 @@ mod tests {
     }
 
     #[test]
+    fn goal_selection_guard_is_optional_but_not_nullable() {
+        let mut generator = SchemaGenerator::default();
+        subschema_for_named(&mut generator, "SessionGoalParams").unwrap();
+        let definitions = generator.take_definitions(true);
+        let schema = &definitions["SessionGoalParams"];
+        assert_eq!(
+            schema["properties"]["expected_request_id"]["type"],
+            "string"
+        );
+        assert!(
+            !schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|key| key == "expected_request_id")
+        );
+    }
+
+    #[test]
     fn session_update_schema_describes_optional_reply_occurrence() {
         let mut settings = schemars::generate::SchemaSettings::draft07();
         settings.definitions_path = "#/components/schemas/".into();

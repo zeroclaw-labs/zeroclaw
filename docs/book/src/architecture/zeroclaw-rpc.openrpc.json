@@ -4052,10 +4052,7 @@
           },
           "expected_request_id": {
             "description": "Required on interactive selections. Omit for manually entered commands.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           },
           "session_id": {
             "type": "string"
@@ -5986,10 +5983,7 @@
           "required": false,
           "schema": {
             "description": "Required on interactive selections. Omit for manually entered commands.",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": "string"
           }
         }
       ],
