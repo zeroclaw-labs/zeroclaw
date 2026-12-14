@@ -10774,7 +10774,7 @@ async fn process_channel_message_body(
             &msg.channel,
             msg.channel_alias.as_deref().unwrap_or(""),
             &msg.sender,
-            false,
+            ctx.memory.principal_scope().as_ref(),
         )
         .ok()
         .map(|principal| {

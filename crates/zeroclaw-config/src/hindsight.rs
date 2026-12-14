@@ -431,15 +431,16 @@ impl HindsightConfig {
 }
 
 /// Private-memory identity only: this never creates an RPC principal or grant.
-/// A linked personal connection explicitly shares the local operator's memory;
-/// other admitted peers are isolated by adapter type, persistent alias and ID.
+/// The host may already have authenticated a private memory owner. Never
+/// manufacture a second identity for that owner. Unbound peers retain their
+/// adapter-qualified identity, including for revalidation of pending work.
 pub fn channel_principal(
     config: &crate::schema::Config,
     agent: &str,
     kind: &str,
     alias: &str,
     sender: &str,
-    linked: bool,
+    owner: Option<&zeroclaw_api::memory_traits::PrincipalScope>,
 ) -> anyhow::Result<String> {
     anyhow::ensure!(
         !sender.is_empty() && !alias.is_empty(),
@@ -461,16 +462,41 @@ pub fn channel_principal(
         crate::schema::peer_policy_admits(&peers, &[sender], |a, b| a == b),
         "hindsight_channel_principal_revoked"
     );
-    anyhow::ensure!(!linked, "hindsight_channel_link_requires_host_adapter");
+    if let Some(owner) = owner {
+        return admitted_owner(agent, owner);
+    }
     Ok(format!(
         "channel-peer:{}",
         serde_json::to_string(&(kind, alias, sender))?
     ))
 }
 
+fn admitted_owner(
+    agent: &str,
+    owner: &zeroclaw_api::memory_traits::PrincipalScope,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        owner.agent_alias.as_deref().is_none_or(|a| a == agent)
+            && !owner.principal_id.trim().is_empty()
+            && owner.namespace.is_none()
+            && owner.tenant_id.is_none(),
+        "hindsight_invalid_memory_owner"
+    );
+    Ok(owner.principal_id.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hindsight_authenticated_owner_is_not_rekeyed_by_transport() {
+        let mut owner = zeroclaw_api::memory_traits::PrincipalScope::new("user:example")
+            .with_agent(Some("fixture".into()));
+        assert_eq!(admitted_owner("fixture", &owner).unwrap(), "user:example");
+        assert!(admitted_owner("other", &owner).is_err());
+        owner.tenant_id = Some("tenant".into());
+        assert!(admitted_owner("fixture", &owner).is_err());
+    }
     #[test]
     fn boxed_settings_preserve_schema_properties_and_secret_metadata() {
         let mut config = crate::schema::Config::default();

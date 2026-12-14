@@ -50,7 +50,7 @@ pub(super) fn check_principal(
     if let Some(peer) = principal.strip_prefix("channel-peer:") {
         let (kind, alias, sender): (String, String, String) = serde_json::from_str(peer)?;
         let current = zeroclaw_config::hindsight::channel_principal(
-            config, agent, &kind, &alias, &sender, false,
+            config, agent, &kind, &alias, &sender, None,
         )?;
         anyhow::ensure!(current == principal, "hindsight_channel_principal_revoked");
     }

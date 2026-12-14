@@ -7,7 +7,10 @@ Hindsight extracts and consolidates long-term memories. Agents can use automatic
 Start with a provisioned Hindsight service and an existing agent. This example
 selects Hindsight as the installation's shared backend. Each agent must use
 `hindsight` or `none`. Remove cross-agent memory grants before enabling it.
-Each agent and authenticated principal gets a separate bank.
+Each agent and authenticated memory owner gets a separate bank. A host that
+binds a direct chat to an existing owner reuses that owner's bank. Without
+such a binding, admitted peers remain separate by channel, alias and sender.
+Matching display names or account numbers never links two identities.
 
 Set `auto_retain = false` for explicit notes only. Hindsight works with any
 session backend and with session persistence disabled. It owns a separate
@@ -132,8 +135,10 @@ unstamped, and non-RFC3339 values retain their existing rendering behavior.
 
 ## Which turns enter the queue
 
-ZeroClaw captures successful authenticated RPC Chat turns and sender-scoped
-channel turns. It checks the admitted principal against session ownership and
+ZeroClaw captures completed local operator CLI prompts, authenticated RPC
+Chat turns and sender-scoped channel turns. CLI prompts use the local
+operator identity, including one-shot prompts. The CLI leaves queued work
+for the daemon or a manual drain. It checks the admitted principal against session ownership and
 live channel access. Shared rooms, unowned sessions, ACP/Code, cron and nested
 work are excluded.
 

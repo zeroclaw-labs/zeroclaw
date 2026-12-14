@@ -2257,6 +2257,28 @@ pub async fn run_with_capability_source(
             crate::agent::cost::tool_loop_cost_tracking_context_for_agent(&config, agent_alias);
 
         // ── Execute ──────────────────────────────────────────────────
+        // Only the local operator entry point may supply this identity.
+        // A principal-less cron job, agent delegation or API call is not CLI.
+        let terminal_memory = if interactive
+            && origin == TurnOrigin::Interactive
+            && principal.is_none()
+            && internal_principal.is_none()
+            && !memory_free
+            && config.memory.backend == "hindsight"
+            && config.agent(agent_alias).is_some_and(|a| {
+                a.memory.backend == zeroclaw_config::multi_agent::MemoryBackendKind::Hindsight
+            }) {
+            execution_capability.as_ref().map(|cap| TerminalMemory {
+                live: cap.config_handle(),
+                owner: zeroclaw_api::memory_traits::PrincipalScope::new(
+                    PrincipalId::SHARED_OPERATOR,
+                )
+                .with_agent(Some(agent_alias.to_owned())),
+                retain: config.memory.hindsight.auto_retain && !overrides.suppress_memory_auto_save,
+            })
+        } else {
+            None
+        };
         let mut final_output = String::new();
 
         // Save the base system prompt before any thinking modifications so
@@ -2449,8 +2471,8 @@ pub async fn run_with_capability_source(
                 excluded
             };
 
-            #[allow(unused_assignments)]
-            let mut response = String::new();
+            let terminal_capture = terminal_memory.as_ref().map(TerminalMemory::capture);
+            let response;
             loop {
                 if let Some(sys_msg) = history.first_mut()
                     && sys_msg.role == "system"
@@ -2483,7 +2505,7 @@ pub async fn run_with_capability_source(
                         thinking_params.native_thinking,
                         TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                             cost_tracking_context.clone(),
-                            run_tool_call_loop(ToolLoop {
+                            Box::pin(run_terminal_loop(ToolLoop {
                                     exec: ResolvedAgentExecution::resolve(
                                     ResolvedModelAccess {
                                         model_provider: model_provider.as_ref(),
@@ -2564,7 +2586,7 @@ pub async fn run_with_capability_source(
                                     Some(&bound_capabilities),
                                     &mem,
                                 )),
-                            }),
+                            }, terminal_memory.as_ref(),terminal_capture.as_ref())),
                         ),
                     )
                     .await
@@ -2626,6 +2648,16 @@ pub async fn run_with_capability_source(
                 }
             }
 
+            if let (Some(memory), Some(capture)) = (&terminal_memory, terminal_capture) {
+                memory
+                    .finish(
+                        capture,
+                        &turn_id,
+                        &effective_msg,
+                        memory_session_id.as_deref(),
+                    )
+                    .await;
+            }
             // After successful multi-step execution, attempt autonomous skill creation.
             // Skills are native work: a supplied-only registry never writes them.
             if construction == crate::composition::RegistryConstruction::NativeCompat
@@ -3120,6 +3152,7 @@ pub async fn run_with_capability_source(
                     }
                 });
 
+                let terminal_capture = terminal_memory.as_ref().map(TerminalMemory::capture);
                 let response = loop {
                     if let Some(sys_msg) = history.first_mut()
                         && sys_msg.role == "system"
@@ -3152,7 +3185,7 @@ pub async fn run_with_capability_source(
                             thinking_params.native_thinking,
                             TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                                 cost_tracking_context.clone(),
-                                run_tool_call_loop(ToolLoop {
+                                Box::pin(run_terminal_loop(ToolLoop {
                                     exec: ResolvedAgentExecution::resolve(
                                         ResolvedModelAccess {
                                             model_provider: model_provider.as_ref(),
@@ -3243,7 +3276,7 @@ pub async fn run_with_capability_source(
                                         Some(&bound_capabilities),
                                         &mem,
                                     )),
-                                }),
+                                }, terminal_memory.as_ref(),terminal_capture.as_ref())),
                             ),
                         )
                         .await
@@ -3426,6 +3459,18 @@ pub async fn run_with_capability_source(
                 drop(delta_tx);
                 let _ = consumer_handle.await;
 
+                if !response.trim().is_empty()
+                    && let (Some(memory), Some(capture)) = (&terminal_memory, terminal_capture)
+                {
+                    memory
+                        .finish(
+                            capture,
+                            &turn_id,
+                            &effective_input,
+                            memory_session_id.as_deref(),
+                        )
+                        .await;
+                }
                 final_output = response;
                 if content_was_streamed.load(std::sync::atomic::Ordering::Relaxed) {
                     println!();
@@ -4516,8 +4561,114 @@ async fn process_message_inner(
         .await
 }
 
+struct TerminalMemory {
+    live: zeroclaw_config::live::LiveConfigHandle,
+    owner: zeroclaw_api::memory_traits::PrincipalScope,
+    retain: bool,
+}
+impl TerminalMemory {
+    fn capture(&self) -> super::TurnEvidenceCapture {
+        super::TurnEvidenceCapture::new(PrincipalId(self.owner.principal_id.clone()))
+    }
+    async fn finish(
+        &self,
+        capture: super::TurnEvidenceCapture,
+        turn: &str,
+        user: &str,
+        session: Option<&str>,
+    ) {
+        if !self.retain {
+            return;
+        }
+        let Some(proof) = capture.snapshot() else {
+            return;
+        };
+        if proof.turn_id != turn
+            || proof.principal.as_str() != self.owner.principal_id
+            || proof.model_final.trim().is_empty()
+        {
+            return;
+        }
+        let corrections: Vec<_> = proof.steering.into_iter().map(|s| s.text).collect();
+        // An interactive CLI process can handle multiple prompts with the
+        // same outer turn ID. Give each completed exchange its own receipt.
+        let id = uuid::Uuid::new_v4().to_string();
+        if zeroclaw_memory::hindsight::queue::enqueue(
+            &self.live,
+            &self.owner,
+            session.unwrap_or("terminal"),
+            zeroclaw_memory::hindsight::queue::CompletedTurn {
+                turn: &id,
+                user,
+                corrections: &corrections,
+                assistant: &proof.model_final,
+            },
+        )
+        .await
+        .is_err()
+        {
+            zeroclaw_log::record!(
+                WARN,
+                zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
+                "hindsight_turn_enqueue_failed"
+            );
+        }
+    }
+}
+async fn run_terminal_loop<'a>(
+    params: ToolLoop<'a>,
+    memory: Option<&TerminalMemory>,
+    capture: Option<&'a super::TurnEvidenceCapture>,
+) -> Result<String> {
+    if let (Some(memory), Some(capture)) = (memory, capture) {
+        zeroclaw_memory::hindsight::queue::scope_principal(
+            Some(memory.owner.clone()),
+            super::turn::run_tool_call_loop_with_evidence(params, capture),
+        )
+        .await
+    } else {
+        run_tool_call_loop(params).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn hindsight_terminal_retains_distinct_completed_prompts_only() {
+        use zeroclaw_config::{
+            live::LiveConfig,
+            schema::{AliasedAgentConfig, Config},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        };
+        cfg.memory.backend = "hindsight".into();
+        cfg.memory.hindsight.mode = zeroclaw_config::hindsight::RuntimeMode::External;
+        cfg.memory.hindsight.api_url = "http://127.0.0.1:8888".into();
+        let mut agent = AliasedAgentConfig::default();
+        agent.memory.backend = zeroclaw_config::multi_agent::MemoryBackendKind::Hindsight;
+        cfg.agents.insert("fixture".into(), agent);
+        let live = LiveConfig::new(cfg);
+        let terminal = super::TerminalMemory {
+            live: live.handle(),
+            owner: zeroclaw_api::memory_traits::PrincipalScope::new("shared-operator")
+                .with_agent(Some("fixture".into())),
+            retain: true,
+        };
+        for answer in [None, Some("first"), Some("second")] {
+            let capture = terminal.capture();
+            capture.begin_turn("loop");
+            if let Some(text) = answer {
+                capture.replace_model_final(text);
+            }
+            terminal.finish(capture, "loop", "question", None).await;
+        }
+        let ledger = zeroclaw_memory::hindsight::ledger::Ledger::open(dir.path()).unwrap();
+        assert_eq!(ledger.delivery_counts().unwrap().get("pending"), Some(&2));
+    }
+
     /// A run over an owner's plane re-assembles its SOP steps under that
     /// owner; a run over shared memory carries none.
     #[test]
