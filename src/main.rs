@@ -3278,7 +3278,9 @@ fn mark_new_map_alias_dirty(config: &mut Config, alias_path: &str) {
 // map key. Structural changes retain their existing lifecycle.
 #[cfg(feature = "agent-runtime")]
 fn supervised_config_set(config: &Config, path: &str) -> bool {
-    if zeroclaw_config::alias_refs::agent_alias_for_prop_path(path).is_some() {
+    if zeroclaw_config::alias_refs::agent_alias_for_prop_path(path).is_some()
+        || config.channels.is_live_delivery_prop(path)
+    {
         return true;
     }
     match path {
@@ -20898,6 +20900,30 @@ mod tests {
         });
 
         assert!((final_temperature - 1.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn config_set_routes_delivery_edits_only_for_existing_channels() {
+        let mut cfg = Config::default();
+        let path = "channels.telegram.news.rich_messages";
+        assert!(!supervised_config_set(&cfg, path));
+        cfg.channels
+            .telegram
+            .insert("news".into(), Default::default());
+        assert!(supervised_config_set(&cfg, path));
+        assert!(supervised_config_set(
+            &cfg,
+            "channels.provider_fallback_footer"
+        ));
+        assert!(!supervised_config_set(
+            &cfg,
+            "channels.telegram.news.bot_token"
+        ));
+        assert!(!supervised_config_set(
+            &cfg,
+            "channels.telegram.news.enabled"
+        ));
     }
 
     #[test]
