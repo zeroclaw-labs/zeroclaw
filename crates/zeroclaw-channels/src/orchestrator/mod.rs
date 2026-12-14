@@ -10234,6 +10234,27 @@ async fn process_channel_message_body(
         target_channel.as_ref(),
         per_turn_native_tool_specs_present,
     );
+    #[cfg(feature = "channel-simplex")]
+    let simplex_files = msg.channel == "simplex"
+        && msg.thread_ts.is_none()
+        && !msg.passive_context
+        && ctx.autonomy_level == AutonomyLevel::Full
+        && ctx
+            .tools_registry
+            .iter()
+            .any(|tool| tool.name() == "send_via")
+        && msg.channel_alias.as_ref().is_some_and(|alias| {
+            ctx.live_config
+                .read()
+                .channels
+                .simplex
+                .get(alias)
+                .is_some_and(|c| c.attachments_enabled)
+        });
+    #[cfg(feature = "channel-simplex")]
+    if simplex_files {
+        system_prompt.push_str(crate::attachment_markers::INSTRUCTIONS);
+    }
     if send_message_to_peer_tool_available(ctx.as_ref(), &msg)
         && let Some(current_channel_ref) = peer_prompt_channel_ref(ctx.as_ref(), &msg)
     {
@@ -11450,6 +11471,51 @@ async fn process_channel_message_body(
                 &ctx.prompt_config.security.leak_detection,
                 outbound_content_format,
             );
+            #[cfg(feature = "channel-simplex")]
+            let (sanitized_response, inline_files) = if simplex_files && turn_route.is_none() {
+                let projection = crate::attachment_markers::project(&sanitized_response, true);
+                if projection.invalid || !projection.paths.is_empty() {
+                    let security = ctx.security.clone();
+                    let scope = msg
+                        .interruption_scope_id
+                        .clone()
+                        .or_else(|| msg.thread_ts.clone())
+                        .or_else(|| Some(msg.id.clone()));
+                    let admitted = if projection.invalid {
+                        None
+                    } else {
+                        tokio::task::spawn_blocking(move || {
+                            zeroclaw_api::TOOL_LOOP_THREAD_ID.sync_scope(scope, || {
+                                zeroclaw_runtime::tools::SendViaTool::prepare_inline_files(
+                                    &security,
+                                    &projection.paths,
+                                )
+                            })
+                        })
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                    };
+                    match admitted {
+                        Some(files) => (
+                            if projection.text.trim().is_empty() {
+                                channel_runtime_cli_string("channel-simplex-file-caption")
+                            } else {
+                                projection.text
+                            },
+                            files,
+                        ),
+                        None => (
+                            channel_runtime_cli_string("channel-simplex-file-failed"),
+                            Vec::new(),
+                        ),
+                    }
+                } else {
+                    (sanitized_response, Vec::new())
+                }
+            } else {
+                (sanitized_response, Vec::new())
+            };
             let mut delivered_response =
                 if sanitized_response.is_empty() && !outbound_response.trim().is_empty() {
                     channel_runtime_cli_string("channel-runtime-malformed-tool-output")
@@ -11809,6 +11875,28 @@ async fn process_channel_message_body(
                             Err(e)
                         }
                     }
+                };
+                // A committed text draft must never be replayed when a later
+                // file upload fails or the CLI loses its acknowledgement.
+                #[cfg(feature = "channel-simplex")]
+                let delivery_result = if !is_redirect
+                    && !inline_files.is_empty()
+                    && matches!(&delivery_result, Ok(ReplyDelivery::Complete))
+                {
+                    let files = SendMessage::new("", &delivery_recipient)
+                        .with_attachments(inline_files)
+                        .suppress_voice();
+                    if channel.send(&files).await.is_err() {
+                        let notice = channel_runtime_cli_string("channel-simplex-file-failed");
+                        let _ = channel
+                            .send(&SendMessage::new(&notice, &delivery_recipient).suppress_voice())
+                            .await;
+                        Ok(ReplyDelivery::Partial)
+                    } else {
+                        delivery_result
+                    }
+                } else {
+                    delivery_result
                 };
                 let reply_delivered = match delivery_result {
                     Ok(ReplyDelivery::Complete) => {
