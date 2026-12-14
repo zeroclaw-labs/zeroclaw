@@ -34,6 +34,7 @@ use zeroclaw_security::security::auth_provider::{
     enrollment::{ClientAuthentication, EnrolledToken},
     pending_lifetime,
 };
+use zeroclaw_security::security::cert_ledger::{CertLedger, RefreshProviderBinding};
 use zeroize::Zeroizing;
 
 use crate::{AppState, principal_gate::GatewayInboundAuth};
@@ -82,6 +83,26 @@ impl RefreshHandoff {
 
     // Production retention requires explicit per-provider opt-in.
     // Enabling secrets encryption alone does not authorize it.
+    pub(crate) fn current_incarnation(
+        &self,
+        state: &AppState,
+        alias: &str,
+        binding: &OidcBinding,
+    ) -> Option<String> {
+        let config = state.config.read();
+        if !self.eligible(&config, alias, binding) {
+            return None;
+        }
+        let ledger = CertLedger::open_existing_for_refresh(&config.data_dir).ok()??;
+        ledger
+            .lookup_refresh_provider_binding(&RefreshProviderBinding {
+                alias: alias.to_owned(),
+                issuer: binding.issuer.clone(),
+                client_id: binding.client_id.clone(),
+            })
+            .ok()?
+    }
+
     fn provider_opted_in(&self, _alias: &str) -> bool {
         #[cfg(test)]
         if self.eligible_alias.as_deref() == Some(_alias) {
@@ -98,6 +119,7 @@ impl RefreshHandoff {
         token: &mut EnrolledToken,
         client_auth: ClientAuthentication,
         deadline: Instant,
+        provider_incarnation: &str,
     ) {
         let Some(mut refresh) = token.refresh_token.take().map(Zeroizing::new) else {
             return;
@@ -156,6 +178,7 @@ impl RefreshHandoff {
                 },
                 client_auth,
                 std::mem::take(&mut *refresh),
+                provider_incarnation,
             ),
             deadline,
         );
@@ -194,7 +217,10 @@ pub(crate) fn token_deadline(
 /// A deadline that is live (claimable) or ambiguous (tombstoned).
 enum Entry {
     /// The successful poll may be handed off until this instant.
-    Live(Instant),
+    Live {
+        deadline: Instant,
+        provider_incarnation: String,
+    },
     /// A duplicate sign-in made the code ambiguous; unclaimable until this
     /// instant, after which the entry is pruned.
     Ambiguous(Instant),
@@ -203,7 +229,7 @@ enum Entry {
 impl Entry {
     fn deadline(&self) -> Instant {
         match self {
-            Self::Live(deadline) | Self::Ambiguous(deadline) => *deadline,
+            Self::Live { deadline, .. } | Self::Ambiguous(deadline) => *deadline,
         }
     }
 }
@@ -230,8 +256,16 @@ impl DeviceDeadlines {
         binding: &OidcBinding,
         device_code: &str,
         deadline: Instant,
+        provider_incarnation: &str,
     ) {
-        self.remember_at(alias, binding, device_code, deadline, Instant::now);
+        self.remember_at(
+            alias,
+            binding,
+            device_code,
+            deadline,
+            provider_incarnation,
+            Instant::now,
+        );
     }
 
     /// Claim the deadline for `device_code` under `binding`, consuming a live
@@ -257,11 +291,14 @@ impl DeviceDeadlines {
         alias: &str,
         binding: &OidcBinding,
         device_code: &str,
-    ) -> Option<Instant> {
+    ) -> Option<(Instant, String)> {
         let key = device_key(alias, binding, device_code);
         let held = self.held.lock();
         match held.get(&key) {
-            Some(Entry::Live(deadline)) if *deadline > Instant::now() => Some(*deadline),
+            Some(Entry::Live {
+                deadline,
+                provider_incarnation,
+            }) if *deadline > Instant::now() => Some((*deadline, provider_incarnation.clone())),
             _ => None,
         }
     }
@@ -286,6 +323,7 @@ impl DeviceDeadlines {
         binding: &OidcBinding,
         device_code: &str,
         deadline: Instant,
+        provider_incarnation: &str,
         clock: impl FnOnce() -> Instant,
     ) {
         let key = device_key(alias, binding, device_code);
@@ -306,7 +344,13 @@ impl DeviceDeadlines {
         if held.len() >= MAX_PENDING_GRANTS {
             return;
         }
-        held.insert(key, Entry::Live(deadline));
+        held.insert(
+            key,
+            Entry::Live {
+                deadline,
+                provider_incarnation: provider_incarnation.to_owned(),
+            },
+        );
     }
 
     /// `clock` is invoked only after the store's mutex is held, so the instant a
@@ -324,7 +368,7 @@ impl DeviceDeadlines {
         let now = clock();
         held.retain(|_, entry| entry.deadline() > now);
         match held.get(&key) {
-            Some(Entry::Live(deadline))
+            Some(Entry::Live { deadline, .. })
                 if expected.is_none_or(|expected| expected == *deadline) =>
             {
                 let deadline = *deadline;
@@ -380,7 +424,7 @@ mod tests {
         let bound = binding("https://idp.example", "gateway");
         handoff
             .devices
-            .remember_at("corp", &bound, "expired", now, || {
+            .remember_at("corp", &bound, "expired", now, "test-incarnation", || {
                 now - Duration::from_secs(1)
             });
         handoff.devices.remember_at(
@@ -388,6 +432,7 @@ mod tests {
             &bound,
             "live",
             now + Duration::from_secs(30),
+            "test-incarnation",
             || now - Duration::from_secs(1),
         );
         assert_eq!(handoff.devices.held.lock().len(), 2);
@@ -413,7 +458,7 @@ mod tests {
         let deadline = base() + Duration::from_secs(30);
         let bound = binding("https://idp.example", "gateway");
 
-        deadlines.remember("corp", &bound, "device-code", deadline);
+        deadlines.remember("corp", &bound, "device-code", deadline, "test");
 
         assert_eq!(
             deadlines.take(
@@ -451,7 +496,7 @@ mod tests {
         let deadline = base() + Duration::from_secs(30);
         let bound = binding("https://idp.example", "gateway");
 
-        deadlines.remember("corp", &bound, "device-code", deadline);
+        deadlines.remember("corp", &bound, "device-code", deadline, "test");
 
         assert_eq!(
             deadlines.take("corp", &bound, "device-code"),
@@ -468,12 +513,19 @@ mod tests {
         assert_eq!(deadlines.take("corp", &bound, "never-seen"), None);
 
         // A deadline that is not strictly in the future is already expired.
-        deadlines.remember("corp", &bound, "expired", base());
+        deadlines.remember("corp", &bound, "expired", base(), "test");
         assert_eq!(deadlines.take("corp", &bound, "expired"), None);
 
         let now = base();
         let deadline = now + Duration::from_secs(5);
-        deadlines.remember_at("corp", &bound, "ages-out", deadline, || now);
+        deadlines.remember_at(
+            "corp",
+            &bound,
+            "ages-out",
+            deadline,
+            "test-incarnation",
+            || now,
+        );
         // At the deadline the entry is no longer live, so it cannot be claimed.
         assert_eq!(
             deadlines.take_at("corp", &bound, "ages-out", None, || deadline),
@@ -488,8 +540,22 @@ mod tests {
         let bound = binding("https://idp.example", "gateway");
         let first = now + Duration::from_secs(5);
         let replacement = first + Duration::from_secs(30);
-        deadlines.remember_at("corp", &bound, "device-code", first, || now);
-        deadlines.remember_at("corp", &bound, "device-code", replacement, || first);
+        deadlines.remember_at(
+            "corp",
+            &bound,
+            "device-code",
+            first,
+            "test-incarnation",
+            || now,
+        );
+        deadlines.remember_at(
+            "corp",
+            &bound,
+            "device-code",
+            replacement,
+            "test-incarnation",
+            || first,
+        );
 
         assert_eq!(
             deadlines.take_at("corp", &bound, "device-code", Some(first), || first),
@@ -509,8 +575,22 @@ mod tests {
         let first = now + Duration::from_secs(60);
         let second = now + Duration::from_secs(30);
 
-        deadlines.remember_at("corp", &bound, "device-code", first, || now);
-        deadlines.remember_at("corp", &bound, "device-code", second, || now);
+        deadlines.remember_at(
+            "corp",
+            &bound,
+            "device-code",
+            first,
+            "test-incarnation",
+            || now,
+        );
+        deadlines.remember_at(
+            "corp",
+            &bound,
+            "device-code",
+            second,
+            "test-incarnation",
+            || now,
+        );
 
         // Ambiguous: neither deadline may be claimed.
         assert_eq!(
@@ -520,7 +600,14 @@ mod tests {
 
         // A further remember cannot revive it while the tombstone is live.
         let third = now + Duration::from_secs(10);
-        deadlines.remember_at("corp", &bound, "device-code", third, || now);
+        deadlines.remember_at(
+            "corp",
+            &bound,
+            "device-code",
+            third,
+            "test-incarnation",
+            || now,
+        );
         assert_eq!(
             deadlines.take_at("corp", &bound, "device-code", None, || now),
             None
@@ -536,7 +623,14 @@ mod tests {
         // Once the tombstone has run out, a fresh poll may be recorded again.
         let later = first + Duration::from_secs(1);
         let fresh = later + Duration::from_secs(20);
-        deadlines.remember_at("corp", &bound, "device-code", fresh, || later);
+        deadlines.remember_at(
+            "corp",
+            &bound,
+            "device-code",
+            fresh,
+            "test-incarnation",
+            || later,
+        );
         assert_eq!(
             deadlines.take_at("corp", &bound, "device-code", None, || later),
             Some(fresh)
@@ -551,18 +645,39 @@ mod tests {
         let bound = binding("https://idp.example", "gateway");
 
         for i in 0..MAX_PENDING_GRANTS {
-            deadlines.remember_at("corp", &bound, &format!("code-{i}"), deadline, || now);
+            deadlines.remember_at(
+                "corp",
+                &bound,
+                &format!("code-{i}"),
+                deadline,
+                "test-incarnation",
+                || now,
+            );
         }
 
         // Past the bound a new key is not held.
-        deadlines.remember_at("corp", &bound, "one-too-many", deadline, || now);
+        deadlines.remember_at(
+            "corp",
+            &bound,
+            "one-too-many",
+            deadline,
+            "test-incarnation",
+            || now,
+        );
         assert_eq!(
             deadlines.take_at("corp", &bound, "one-too-many", None, || now),
             None
         );
 
         // An existing key still tombstones at the bound; the map does not grow.
-        deadlines.remember_at("corp", &bound, "code-0", deadline, || now);
+        deadlines.remember_at(
+            "corp",
+            &bound,
+            "code-0",
+            deadline,
+            "test-incarnation",
+            || now,
+        );
         assert_eq!(
             deadlines.take_at("corp", &bound, "code-0", None, || now),
             None
