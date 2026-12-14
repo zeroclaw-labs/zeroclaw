@@ -1785,7 +1785,7 @@ impl Channel for SimplexChannel {
                 if !phase.is_empty() {
                     let projected = crate::attachment_markers::project(phase, false);
                     if !projected.text.is_empty() {
-                        live.update(&projected.text, false);
+                        live.update(&projected.text, false, false);
                     }
                 }
             }
@@ -1820,6 +1820,7 @@ impl Channel for SimplexChannel {
                         | ProgressEvent::WaitingOnModel => "processing",
                     }),
                     true,
+                    matches!(event, ProgressEvent::WaitingOnModel),
                 );
             }
         }
@@ -2046,6 +2047,7 @@ fn simplex_progress(phase: &str) -> String {
 
 #[derive(Clone)]
 struct LiveTextFrame {
+    reset: bool,
     text: String,
     status: bool,
 }
@@ -2098,7 +2100,7 @@ impl LiveTextDraft {
                 // arrives while the CLI acknowledgement is in flight.
                 let result = channel
                     .request(
-                        json!({"type":if frame.status {"live_status"} else {"live_update"},
+                        json!({"reset":frame.reset,"type":if frame.status {"live_status"} else {"live_update"},
                         "contact":contact,"draft":id,"text":frame.text}),
                     )
                     .await;
@@ -2118,9 +2120,10 @@ impl LiveTextDraft {
             worker: Some(worker),
         }
     }
-    fn update(&self, text: &str, status: bool) {
+    fn update(&self, text: &str, status: bool, reset: bool) {
         if self.worker.is_some() {
             self.updates.send_replace(Some(LiveTextFrame {
+                reset,
                 text: text.into(),
                 status,
             }));
