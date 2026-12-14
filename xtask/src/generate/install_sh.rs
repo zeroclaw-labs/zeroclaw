@@ -427,17 +427,8 @@ fn render_feature_picker() -> &'static str {
   fi
 
   if [ -n "$USER_FEATURES" ]; then
-    # Normalize: treat commas, spaces, tabs as delimiters; deduplicate; trim empty
-    USER_FEATURES=$(printf '%s' "$USER_FEATURES" | tr ',[:space:]' '\n' | grep -v '^$' | sort -u | paste -sd, - || true)
-
+    validate_user_features
     if [ -n "$USER_FEATURES" ]; then
-      # Validate each feature
-      OLD_IFS="$IFS"
-      IFS=','
-      for feat in $USER_FEATURES; do
-        [ -n "$feat" ] && validate_feature "$feat"
-      done
-      IFS="$OLD_IFS"
       CARGO_FLAGS="$CARGO_FLAGS --features $USER_FEATURES"
     fi
   fi"#

@@ -4167,6 +4167,41 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn supervised_run_gates_before_the_first_step_that_executes() {
+            // A `supervised` run gates once, before its first executed step.
+            // Step 1 answered no is skipped, so the gate must move to step 2
+            // instead of disappearing with the step it was tied to.
+            let model = Arc::new(Scripted {
+                answers: Some(Answers {
+                    model: None,
+                    answers: BTreeMap::from([("part_1".to_string(), Answer::Noul { noul: 0.1 })]),
+                    usage: None,
+                }),
+                calls: AtomicUsize::new(0),
+            });
+            let mut sop = part_sop();
+            sop.execution_mode = SopExecutionMode::Supervised;
+            let engine = engine_with(vec![sop], Some(model));
+            let results = dispatch_sop_event(&engine, &test_audit(), ticket("typo fix")).await;
+
+            let Some(DispatchResult::Started { action, .. }) = results.first() else {
+                panic!("expected one started run, got {results:?}");
+            };
+            assert!(
+                matches!(
+                    action.as_ref(),
+                    SopRunAction::WaitApproval { step, .. } if step.number == 2
+                ),
+                "the supervised gate must move to the first executed step, got {action:?}"
+            );
+
+            let run = active_run(&engine);
+            assert_eq!(run.current_step, 2, "step 1 was answered no and skipped");
+            assert_eq!(run.step_results[0].status, SopStepStatus::Skipped);
+            assert_eq!(run.status, SopRunStatus::WaitingApproval);
+        }
+
+        #[tokio::test]
         async fn unusable_gate_answer_does_not_let_a_step_answer_skip_a_step() {
             let mut sop = part_sop();
             sop.decision = Some(spec());
