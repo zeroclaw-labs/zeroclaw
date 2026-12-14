@@ -200,6 +200,11 @@ pub(crate) struct ResponsesStreamState {
 
 type FailureBill = Result<AttemptUsageOutcome, &'static str>;
 
+fn failure_warning(result: Option<&FailureBill>) -> Option<Value> {
+    let reason = recovery_issue(result?)?;
+    Some(::serde_json::json!({"phase":"failure_usage","reason":reason}))
+}
+
 fn recovery_issue(result: &FailureBill) -> Option<&'static str> {
     match result {
         Err(reason) => Some(reason),
@@ -226,7 +231,17 @@ impl ResponsesStreamState {
 
     // Observe billing evidence only. Recovery must not publish post-error output.
     fn observe_evidence(&mut self, event: &Value, wire: &str, kind: &str) {
-        if !unambiguous_response_fields(wire) {
+        // Progress cannot supersede a bill or describe a terminal response.
+        let contradictory = !matches!(
+            kind,
+            "response.failed" | "response.incomplete" | "response.completed" | "response.done"
+        ) && (event
+            .pointer("/response/status")
+            .is_some_and(|s| !matches!(s.as_str(), Some("queued" | "in_progress")))
+            || event
+                .pointer("/response/usage")
+                .is_some_and(|v| !v.is_null()));
+        if kind.trim().is_empty() || contradictory || !unambiguous_response_fields(wire) {
             self.ambiguous_identity = true;
         }
         for value in [event.pointer("/response/id"), event.get("response_id")]
@@ -319,27 +334,38 @@ impl ResponsesStreamState {
         pending_utf8: &[u8],
         stream: &mut (impl futures_util::Stream<Item = Result<B, E>> + Unpin),
     ) -> Option<AttemptUsageOutcome> {
-        let result = if self.saw_completion {
-            Err("unexpected_completion")
-        } else if self.ambiguous_identity {
-            Err("ambiguous_envelope")
-        } else if self.awaiting_terminal {
-            self.scan_failure_tail(remaining, pending_utf8, stream)
-                .await
-        } else {
-            self.failure_usage.take()?
-        };
-        if let Some(reason) = recovery_issue(&result) {
+        let result = self.failure_bill(remaining, pending_utf8, stream).await;
+        if let Some(attrs) = failure_warning(result.as_ref()) {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                     .with_category(::zeroclaw_log::EventCategory::Provider)
                     .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({"phase":"failure_usage","reason":reason})),
+                    .with_attrs(attrs),
                 "OpenAI Responses failure usage unavailable or invalid"
             );
         }
-        result.ok()
+        result?.ok()
+    }
+
+    async fn failure_bill<B: AsRef<[u8]>, E>(
+        &mut self,
+        remaining: &str,
+        pending_utf8: &[u8],
+        stream: &mut (impl futures_util::Stream<Item = Result<B, E>> + Unpin),
+    ) -> Option<FailureBill> {
+        // Decode errors on completed responses use ordinary usage observation.
+        if !self.awaiting_terminal {
+            return self.failure_usage.take();
+        }
+        Some(if self.saw_completion {
+            Err("unexpected_completion")
+        } else if self.ambiguous_identity {
+            Err("ambiguous_envelope")
+        } else {
+            self.scan_failure_tail(remaining, pending_utf8, stream)
+                .await
+        })
     }
 
     /// Inspect only bounded failure evidence after an error, never replay the call.
@@ -1225,10 +1251,8 @@ fn process_responses_stream_event(
     state: &mut ResponsesStreamState,
 ) -> anyhow::Result<Vec<StreamEvent>> {
     let kind = event.get("type").and_then(Value::as_str);
-    if state.capture_failure
-        && let Some(name) = kind
-    {
-        state.observe_evidence(&event, wire, name);
+    if state.capture_failure {
+        state.observe_evidence(&event, wire, kind.unwrap_or_default());
     }
     if state.capture_failure
         && let Some(name @ ("response.failed" | "response.incomplete")) = kind
@@ -4408,6 +4432,25 @@ mod tests {
             assert!(requests.iter().all(|request| request["stream"] == true));
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn failure_warnings_require_a_failed_stream() {
+        let mut stream = stream::empty::<Result<Vec<u8>, ()>>();
+        let mut state = ResponsesStreamState::with_failure_capture();
+        let completed = r#"data: {"type":"response.completed","response":{"output":null,"usage":{"input_tokens":12,"output_tokens":3}}}"#;
+        let _ = process_sse_chunk(completed, &mut state);
+        assert!(state.saw_completion);
+        let bill = state.failure_bill("", &[], &mut stream).await;
+        assert_eq!(failure_warning(bill.as_ref()), None);
+
+        let mut state = ResponsesStreamState::with_failure_capture();
+        process_sse_chunk(r#"data: {"type":"error","message":"private"}"#, &mut state).unwrap_err();
+        let bill = state.failure_bill("", &[], &mut stream).await;
+        assert_eq!(
+            failure_warning(bill.as_ref()),
+            Some(serde_json::json!({"phase":"failure_usage","reason":"stream_closed"}))
+        );
     }
 
     #[tokio::test]
