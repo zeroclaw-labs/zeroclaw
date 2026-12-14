@@ -323,15 +323,8 @@ impl RpcSession {
             .overrides
             .model_provider
             .as_deref()
-            .is_some_and(|choice| choice != next.update.model_provider_name);
-        let inherited_default = next.receipts.keys().any(|path| {
-            matches!(path.as_slice(), [section, _, field] if section == "agents" && field == "model_provider")
-        });
-        if explicit
-            || different_profile
-            || (next.during_turn && switched)
-            || (inherited_default && self.overrides.model_provider.is_some())
-        {
+            .is_some_and(|choice| choice.trim() != next.update.model_provider_name.trim());
+        if explicit || different_profile || (next.during_turn && switched) {
             for (path, revision) in next.receipts {
                 next.authority
                     .withdraw_pending_application(revision, &target, &[path]);
@@ -1290,6 +1283,27 @@ impl SessionStore {
                     }
                 }
             }
+            // A former fallback can now be the primary. Carry only the
+            // fields the final binding will actually use. A session choice
+            // can shadow a scalar without superseding other profile edits.
+            receipts.retain(|path, revision| {
+                let keep = !super::dispatch::overrides_shadow_path(
+                    &session.overrides,
+                    &update.model_provider_name,
+                    path,
+                );
+                if !keep {
+                    authority.withdraw_pending_application(
+                        *revision,
+                        &ConfigApplicationTarget::Session {
+                            id: id.to_owned(),
+                            generation,
+                        },
+                        std::slice::from_ref(path),
+                    );
+                }
+                keep
+            });
             // The authority already replaced the record for each changed
             // path. An unchanged write leaves its original receipt intact.
             receipts.extend(paths.into_iter().map(|path| (path, revision)));

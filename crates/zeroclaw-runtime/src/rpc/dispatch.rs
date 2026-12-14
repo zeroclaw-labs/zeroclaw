@@ -490,6 +490,29 @@ fn profile_uses(config: &Config, start: &str, target: &str) -> bool {
     false
 }
 
+/// Used for new attempts and for earlier edits that are still pending when
+/// the session's effective primary profile changes.
+pub(super) fn overrides_shadow_path(
+    overrides: &SessionOverrides,
+    primary: &str,
+    path: &[String],
+) -> bool {
+    match path {
+        [section, _, field] if section == "agents" && field == "model_provider" => {
+            overrides.model_provider.is_some()
+        }
+        [root, category, family, alias, field]
+            if root == "providers"
+                && category == "models"
+                && primary.trim().split_once('.') == Some((family.as_str(), alias.as_str())) =>
+        {
+            (field == "temperature" && overrides.temperature.is_some())
+                || (field == "model" && overrides.model.is_some())
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn binding_uses_profile(config: &Config, primary: &str, target: &str) -> bool {
     profile_uses(config, primary, target)
         || config.model_routes.iter().any(|route| {
@@ -10841,13 +10864,7 @@ impl RpcDispatcher {
                 application_paths: application_paths
                     .iter()
                     .filter(|path| {
-                        if let [root, category, family, alias, field] = path.as_slice()
-                            && root == "providers"
-                            && category == "models"
-                            && format!("{family}.{alias}") == model_provider_ref
-                            && ((field == "temperature" && overrides.temperature.is_some())
-                                || (field == "model" && overrides.model.is_some()))
-                        {
+                        if overrides_shadow_path(&overrides, &model_provider_ref, path) {
                             // The session's own scalar wins. Do not report that
                             // the corresponding profile default was installed.
                             return false;
@@ -43914,6 +43931,55 @@ mod tests {
             model_name_for_session(&dispatcher, &sid).await,
             "blue-model"
         );
+    }
+
+    #[tokio::test]
+    async fn promoted_fallback_does_not_acknowledge_shadowed_defaults() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = direct_edit_config(&tmp, "http://127.0.0.1:1");
+        config
+            .providers
+            .models
+            .ensure("openai", "test-provider")
+            .unwrap()
+            .fallback = vec!["openai.blue".into()];
+        let dispatcher = make_config_set_test_dispatcher(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        dispatcher
+            .handle_session_configure(&json!({
+                "session_id": sid, "overrides": {"model": "pinned", "temperature": 0.4}
+            }))
+            .await
+            .unwrap();
+        let store = &dispatcher.ctx.sessions;
+        let turn = store.lock_model_provider_update(&sid).await.unwrap();
+        for (key, value) in [
+            ("model", json!("replacement")),
+            ("temperature", json!(0.8)),
+            ("max_tokens", json!(256)),
+        ] {
+            dispatcher
+                .handle_config_set(&json!({
+                    "prop": format!("providers.models.openai.blue.{key}"), "value": value
+                }))
+                .await
+                .unwrap();
+        }
+        edit_agent(&dispatcher, "openai.blue").await.unwrap();
+        store.finish_provider_turn(&sid, turn).await;
+        assert_eq!(model_name_for_session(&dispatcher, &sid).await, "pinned");
+        assert_eq!(temperature_for_session(&dispatcher, &sid).await, Some(0.4));
+        let status = dispatcher.handle_config_status().await.unwrap();
+        let records: Vec<_> = status["application"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["target"]["id"] == sid)
+            .collect();
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(records.iter().all(|r| r["outcome"] == "applied_live"));
+        assert!(records.iter().any(|r| r["path"][4] == "max_tokens"));
+        assert!(records.iter().any(|r| r["path"][2] == "model_provider"));
     }
 
     #[tokio::test]
