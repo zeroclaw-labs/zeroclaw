@@ -16620,6 +16620,35 @@ mod tool_lifecycle_abandonment_tests {
                 None,
             ),
             (
+                "non-object response",
+                format!(
+                    "{created}{first}data: {{\"type\":\"response.in_progress\",\"response\":[{{\"id\":\"resp_b\"}}]}}\n\n{identified}"
+                ),
+                None,
+            ),
+            (
+                "ambiguous error record",
+                format!(
+                    "{}\ndata: [DONE]\n\n{}{identified}",
+                    first.trim_end(),
+                    progress("resp_a")
+                ),
+                None,
+            ),
+            (
+                "malformed before error",
+                format!("data: {{\n\n{first}{}{identified}", progress("resp_a")),
+                None,
+            ),
+            (
+                "valid multiline error",
+                format!(
+                    "data: {{\"type\":\"error\",\ndata: \"error\":{error}}}\n\n{}{identified}",
+                    progress("resp_a")
+                ),
+                Some(0),
+            ),
+            (
                 "late conflict",
                 format!("{created}{first}{}{identified}", progress("resp_b")),
                 None,
