@@ -152,6 +152,17 @@ continuity; neither the identity nor the capability is an authorization grant.
 Session ownership and current permissions are rechecked after admission waits,
 before preparing a parent operation.
 
+For interactive Goal choices, add `"goalInputSelection": {}` to
+`clientCapabilities` alongside `goalStreamOwnership`. Wait for the matching
+top-level acknowledgement in the initialize result on each connection.
+After a pause or reattachment, authorized `/goal status` can include
+`pending_input` with `request_id`, `question` and ordered `choices`.
+This is independent of ordinary `elicitation/create`. Selecting an option
+submits `/goal resume <exact choice>` with `expected_request_id` in
+`session/goal`. The daemon checks the current request and choice at commit,
+even after a wait. Never retry a stale selection as an unguarded resume.
+Without negotiation, use the ordinary text command.
+
 Ordinary start, resume, pause and budget mutations acknowledge queued work
 promptly and apply at the current turn boundary. Cancel and `pause now`
 interrupt immediately while already admitted usage and cleanup settle. The

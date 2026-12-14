@@ -381,7 +381,17 @@ has settled and its session is idle. If Resume must wait, the acknowledgement
 distinguishes a previous Goal turn still finishing from a busy session. The
 same ownership, accounting, and session boundary checks apply in both cases.
 
-The verifier is the sole normal authority for Goal completion, continuation,
+When an authorized Goal parent successfully calls the native `ask_user`
+tool, the controller pauses for input **without calling the verifier**.
+The question and numbered choices are the final assistant reply in the
+original session, even after a routing request. The controller checks tool
+pairing, usage settlement and session ownership before committing the pause.
+The task's blocker holds the outstanding request, including an opaque ID and
+the originating objective revision. No live listener or answer timer remains.
+A changed objective invalidates the choices; it does not authorize new work.
+An operator pause, cancellation or session shutdown that wins the race stands.
+
+For ordinary worker reports the verifier decides completion, continuation
 or an input-related pause. Its strict structured result is `Complete`,
 `Continue`, or `Blocked`: completion checks the declared Goal's success
 criteria (not broader work), continuation requires concrete unmet work within

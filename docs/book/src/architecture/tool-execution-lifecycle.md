@@ -105,6 +105,13 @@ two atomic full-file writes remain parallel-eligible.
 
 Goal foreground participation adds a narrow serialization rule: after preparation, every executable batch containing a Goal root/accounting context is dispatched sequentially in model order, even when ordinary parallel tools are enabled. A direct Goal parallel-executor call follows the same rule. This preserves one same-task accountant and ledger writer; it does not change ordinary callers' parallel policy.
 
+An authorized direct `ask_user` call from a Goal parent ends the batch.
+Its successful result means the question was accepted, not answered.
+Completed results remain intact; the runtime pairs remaining calls as
+unexecuted and returns the question without another model call. Delegates
+must report input needs to their parent. Nested tool invocations cannot
+request a Goal pause.
+
 ## Approval and preparation
 
 Preparation happens before the executor runs a tool:
