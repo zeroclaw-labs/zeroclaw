@@ -13,6 +13,20 @@ impl Config {
             !self.prop_is_env_overridden(&format!("agents.{alias}.model_provider")),
             "cannot change a model selection owned by the environment"
         );
+        self.check_model_inputs(Some(alias), target).await
+    }
+
+    /// Verify the original profile (including its route and fallback inputs)
+    /// before preparing an in-place edit through the supervised writer.
+    pub async fn check_profile_edit_base(&self, path: &str, target: &str) -> Result<()> {
+        ensure!(
+            !self.prop_is_env_overridden(path),
+            "cannot change a provider setting owned by the environment"
+        );
+        self.check_model_inputs(None, target).await
+    }
+
+    async fn check_model_inputs(&self, alias: Option<&str>, target: &str) -> Result<()> {
         let raw = match tokio::fs::read_to_string(&self.config_path).await {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.loaded_from.is_none() => {
@@ -21,14 +35,16 @@ impl Config {
             Err(e) => return Err(e).context("cannot verify current model settings on disk"),
         };
         let mut source = Box::new(self.clone());
-        let (alias, target) = (alias.to_owned(), target.to_owned());
+        let (alias, target) = (alias.map(str::to_owned), target.to_owned());
         tokio::task::spawn_blocking(move || {
             let mut disk = Box::new(crate::migration::migrate_to_current(&raw)?);
-            ensure!(
-                disk.agent(&alias).map(|a| &a.model_provider)
-                    == source.agent(&alias).map(|a| &a.model_provider),
-                "agent selection changed on disk, reload before editing"
-            );
+            if let Some(alias) = alias {
+                ensure!(
+                    disk.agent(&alias).map(|a| &a.model_provider)
+                        == source.agent(&alias).map(|a| &a.model_provider),
+                    "agent selection changed on disk, reload before editing"
+                );
+            }
             // Unwind environment injection first, then restore op:// references.
             // Compare these references literally, without executing a subprocess.
             let overrides = std::mem::take(&mut source.pre_override_snapshots);

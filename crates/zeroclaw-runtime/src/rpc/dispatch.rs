@@ -467,20 +467,36 @@ fn agent_scoped_refresh_selects(
     session_agent == edited_agent && overrides.model_provider.is_none()
 }
 
-/// Session-selection predicate for a provider-scoped refresh
-/// (`providers.models.*` edit). A session is eligible when its own
-/// `model_provider` override matches the edited provider, or when it has no
-/// override and thus inherits the agent's provider (final provider match is
-/// resolved separately against config). A complete `model_routes` entry that
-/// targets the edited profile expands the scope to every session in
-/// `LiveSessionRefreshScope::resolve_provider_ref`, because every routed
-/// provider materialization contains that target.
-fn provider_scoped_refresh_selects(target_ref: &str, overrides: &SessionOverrides) -> bool {
-    overrides
-        .model_provider
-        .as_deref()
-        .map(|r| r == target_ref)
-        .unwrap_or(true)
+/// Profiles can share a fallback even when their primary endpoints differ.
+/// Traverse the configured edges once per lookup, including cyclic graphs.
+fn profile_uses(config: &Config, start: &str, target: &str) -> bool {
+    if start == target {
+        return true;
+    }
+    let mut pending = vec![start.to_string()];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(name) = pending.pop() {
+        let Some((family, alias, entry)) = config.providers.models.find_by_name(name.trim()) else {
+            continue;
+        };
+        let resolved = format!("{family}.{alias}");
+        if resolved == target {
+            return true;
+        }
+        if visited.insert(resolved) {
+            pending.extend(entry.fallback.iter().map(ToString::to_string));
+        }
+    }
+    false
+}
+
+pub(super) fn binding_uses_profile(config: &Config, primary: &str, target: &str) -> bool {
+    profile_uses(config, primary, target)
+        || config.model_routes.iter().any(|route| {
+            !route.hint.trim().is_empty()
+                && !route.model.trim().is_empty()
+                && profile_uses(config, route.model_provider.trim(), target)
+        })
 }
 
 /// The live-session materialization affected by one config mutation.
@@ -491,6 +507,8 @@ fn provider_scoped_refresh_selects(target_ref: &str, overrides: &SessionOverride
 #[derive(Clone)]
 enum LiveSessionRefreshScope {
     ModelProvider(String),
+    /// A single supported field on an existing V4 provider profile.
+    DirectProfile(String),
     Agent(String),
     /// Only the direct config/set method can hand a binding to a busy turn.
     DirectAgent(String),
@@ -537,27 +555,19 @@ impl LiveSessionRefreshScope {
                 Ok(None)
             }
 
-            Self::ModelProvider(target_ref) => {
+            Self::ModelProvider(target_ref) | Self::DirectProfile(target_ref) => {
                 let effective_ref = overrides.model_provider.as_deref().or_else(|| {
                     config
                         .agent(session_agent)
                         .map(|agent| agent.model_provider.as_str())
                 });
-                let materialized_route_uses_target = config.model_routes.iter().any(|route| {
-                    !route.hint.trim().is_empty()
-                        && !route.model.trim().is_empty()
-                        && route.model_provider.trim() == target_ref
-                });
-                if materialized_route_uses_target {
-                    return effective_ref
-                        .map(str::to_string)
-                        .map(Some)
-                        .ok_or_else(|| format!("agent `{session_agent}` is not configured"));
-                }
-                if !provider_scoped_refresh_selects(target_ref, overrides) {
+                let Some(primary) = effective_ref else {
+                    if binding_uses_profile(config, "", target_ref) {
+                        return Err(format!("agent `{session_agent}` is not configured"));
+                    }
                     return Ok(None);
-                }
-                Ok((effective_ref == Some(target_ref.as_str())).then(|| target_ref.clone()))
+                };
+                Ok(binding_uses_profile(config, primary, target_ref).then(|| primary.to_string()))
             }
             Self::Agent(edited_agent) | Self::DirectAgent(edited_agent) => {
                 if !agent_scoped_refresh_selects(edited_agent, session_agent, overrides) {
@@ -621,7 +631,7 @@ struct PreparedLiveSessionRefresh {
     /// stale work cannot mutate a successor session.
     session_generation: u64,
     _model_provider_update: tokio::sync::OwnedMutexGuard<()>,
-    direct_agent_edit: bool,
+    between_turns: bool,
     model_provider: Box<dyn zeroclaw_providers::ModelProvider>,
     model_provider_name: String,
     model_name: String,
@@ -10224,7 +10234,7 @@ impl RpcDispatcher {
                 .map_err(|error| rpc_err(INVALID_PARAMS, error.to_string()))?;
         let refresh_model_provider_ref = model_provider_ref_from_provider_profile_prop(&req.prop);
         let refresh_channel_agent = agent_alias_from_channel_auth_prop(&req.prop);
-        let refresh_scope = agent_alias_from_model_provider_prop(&req.prop)
+        let mut refresh_scope = agent_alias_from_model_provider_prop(&req.prop)
             .map(LiveSessionRefreshScope::DirectAgent)
             .or_else(|| LiveSessionRefreshScope::for_prop(&req.prop));
         let config_commit = self
@@ -10246,6 +10256,23 @@ impl RpcDispatcher {
             Box::pin(old_config.check_model_edit_base(alias, target))
                 .await
                 .map_err(|error| rpc_err(INVALID_PARAMS, error.to_string()))?;
+        } else if let Some(LiveSessionRefreshScope::ModelProvider(target)) = &refresh_scope
+            && let Some((family, alias)) = target.split_once('.')
+            && let Some(field) = req
+                .prop
+                .strip_prefix("providers.models.")
+                .and_then(|rest| rest.strip_prefix(target))
+                .and_then(|rest| rest.strip_prefix('.'))
+            && matches!(
+                field,
+                "temperature" | "max_tokens" | "timeout_secs" | "model" | "api_key" | "uri"
+            )
+            && old_config.providers.models.find(family, alias).is_some()
+        {
+            Box::pin(old_config.check_profile_edit_base(&req.prop, target))
+                .await
+                .map_err(|error| rpc_err(INVALID_PARAMS, error.to_string()))?;
+            refresh_scope = Some(LiveSessionRefreshScope::DirectProfile(target.clone()));
         }
         let channel_generation_revocation = self.prepare_channel_generation_revocation(
             is_channel_generation_prop(&req.prop),
@@ -10706,8 +10733,11 @@ impl RpcDispatcher {
             // the issuing connection's dispatcher and every config writer
             // behind `config_write_lock`. Refusing drops the candidate
             // config and every guard acquired so far, so nothing commits.
-            let direct_agent_edit = matches!(scope, LiveSessionRefreshScope::DirectAgent(_));
-            let guard = if direct_agent_edit {
+            let between_turns = matches!(
+                scope,
+                LiveSessionRefreshScope::DirectAgent(_) | LiveSessionRefreshScope::DirectProfile(_)
+            );
+            let guard = if between_turns {
                 ctx.sessions
                     .lock_provider_admission(&session_id, SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT)
                     .await
@@ -10811,6 +10841,17 @@ impl RpcDispatcher {
                 application_paths: application_paths
                     .iter()
                     .filter(|path| {
+                        if let [root, category, family, alias, field] = path.as_slice()
+                            && root == "providers"
+                            && category == "models"
+                            && format!("{family}.{alias}") == model_provider_ref
+                            && ((field == "temperature" && overrides.temperature.is_some())
+                                || (field == "model" && overrides.model.is_some()))
+                        {
+                            // The session's own scalar wins. Do not report that
+                            // the corresponding profile default was installed.
+                            return false;
+                        }
                         if let LiveSessionRefreshScope::ProviderAliasRename { old_ref, new_ref } =
                             scope
                             && let [root, category, family, alias, ..] = path.as_slice()
@@ -10851,7 +10892,7 @@ impl RpcDispatcher {
                 session_id,
                 session_generation,
                 _model_provider_update: model_provider_update,
-                direct_agent_edit,
+                between_turns,
                 model_provider,
                 model_provider_name,
                 model_name,
@@ -10883,7 +10924,7 @@ impl RpcDispatcher {
                 application_paths,
                 session_generation,
                 _model_provider_update,
-                direct_agent_edit,
+                between_turns,
                 model_provider,
                 model_provider_name,
                 model_name,
@@ -10915,7 +10956,7 @@ impl RpcDispatcher {
                 temperature: Some(temperature),
                 multimodal_config: config_generation.multimodal.clone(),
             };
-            if direct_agent_edit && let Some(revision) = revision {
+            if between_turns && let Some(revision) = revision {
                 ctx.sessions
                     .publish_agent_provider(
                         &session_id,
@@ -28225,22 +28266,20 @@ mod tests {
             ..Default::default()
         };
 
-        // No override: inherits the agent provider, so it is a candidate
-        // (final config match is resolved by the caller).
-        assert!(provider_scoped_refresh_selects(
-            "anthropic.default",
-            &no_override
-        ));
-        // Override that names the edited provider is a candidate.
-        assert!(provider_scoped_refresh_selects(
-            "anthropic.default",
-            &matching_override
-        ));
-        // Override that names a different provider is excluded.
-        assert!(!provider_scoped_refresh_selects(
-            "anthropic.default",
-            &other_override
-        ));
+        let mut config = Config::default();
+        config
+            .agents
+            .entry("worker".into())
+            .or_default()
+            .model_provider = "anthropic.default".into();
+        let scope = LiveSessionRefreshScope::DirectProfile("anthropic.default".into());
+        let resolve = |o| scope.resolve_provider_ref(&config, "worker", o).unwrap();
+        assert_eq!(resolve(&no_override).as_deref(), Some("anthropic.default"));
+        assert_eq!(
+            resolve(&matching_override).as_deref(),
+            Some("anthropic.default")
+        );
+        assert!(resolve(&other_override).is_none());
     }
 
     #[test]
@@ -43753,6 +43792,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn busy_profile_edits_keep_independent_receipts_and_install_one_binding() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dispatcher =
+            make_config_set_test_dispatcher(direct_edit_config(&tmp, "http://127.0.0.1:1"));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let store = &dispatcher.ctx.sessions;
+        let turn = store.lock_model_provider_update(&sid).await.unwrap();
+        let selected = edit_agent(&dispatcher, "openai.blue").await.unwrap();
+        let mut revisions = std::collections::HashMap::new();
+        for (field, value) in [
+            ("temperature", json!(0.1)),
+            ("model", json!("updated")),
+            ("max_tokens", json!(512)),
+            ("temperature", json!(0.35)),
+        ] {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                dispatcher.handle_config_set(&json!({
+                    "prop": format!("providers.models.openai.blue.{field}"),
+                    "value": value,
+                })),
+            )
+            .await
+            .expect("must save before the busy turn ends")
+            .unwrap();
+            revisions.insert(field, result["revision"].clone());
+        }
+        assert_eq!(model_name_for_session(&dispatcher, &sid).await, "old-model");
+        assert_eq!(
+            agent_receipt(&dispatcher, &sid).await.unwrap()["revision"],
+            selected["revision"]
+        );
+        store.finish_provider_turn(&sid, turn).await;
+        assert_eq!(model_name_for_session(&dispatcher, &sid).await, "updated");
+        assert_eq!(temperature_for_session(&dispatcher, &sid).await, Some(0.35));
+        let selection = agent_receipt(&dispatcher, &sid).await.unwrap();
+        assert_eq!(selection["revision"], selected["revision"]);
+        assert_eq!(selection["outcome"], "applied_live");
+        let status = dispatcher.handle_config_status().await.unwrap();
+        for (field, revision) in revisions {
+            let path = json!(["providers", "models", "openai", "blue", field]);
+            let record = status["application"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["target"]["id"] == sid && v["path"] == path)
+                .unwrap();
+            assert_eq!(record["revision"], revision);
+            assert_eq!(record["outcome"], "applied_live");
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_profile_refresh_respects_explicit_provider_and_temperature() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dispatcher =
+            make_config_set_test_dispatcher(direct_edit_config(&tmp, "http://127.0.0.1:1"));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        dispatcher.handle_session_configure(&json!({
+            "session_id": sid, "overrides": {"model_provider": "openai.blue", "temperature": 0.4}
+        })).await.unwrap();
+        let store = &dispatcher.ctx.sessions;
+        let turn = store.lock_model_provider_update(&sid).await.unwrap();
+        dispatcher
+            .handle_config_set(&json!({
+                "prop":"providers.models.openai.blue.model", "value":"new-blue"
+            }))
+            .await
+            .unwrap();
+        edit_agent(&dispatcher, "openai.green").await.unwrap();
+        assert_eq!(
+            model_name_for_session(&dispatcher, &sid).await,
+            "blue-model"
+        );
+        store.finish_provider_turn(&sid, turn).await;
+        assert_eq!(model_name_for_session(&dispatcher, &sid).await, "new-blue");
+        assert_eq!(temperature_for_session(&dispatcher, &sid).await, Some(0.4));
+        assert!(agent_receipt(&dispatcher, &sid).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn queued_fallback_edit_survives_primary_change() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = direct_edit_config(&tmp, "http://127.0.0.1:1");
+        for alias in ["test-provider", "blue"] {
+            config
+                .providers
+                .models
+                .ensure("openai", alias)
+                .unwrap()
+                .fallback = vec!["openai.green".into()];
+        }
+        let dispatcher = make_config_set_test_dispatcher(config);
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let store = &dispatcher.ctx.sessions;
+        let turn = store.lock_model_provider_update(&sid).await.unwrap();
+        let changed = dispatcher
+            .handle_config_set(&json!({
+                "prop": "providers.models.openai.green.max_tokens", "value": 128
+            }))
+            .await
+            .unwrap();
+        edit_agent(&dispatcher, "openai.blue").await.unwrap();
+        store.finish_provider_turn(&sid, turn).await;
+        let status = dispatcher.handle_config_status().await.unwrap();
+        assert!(
+            status["application"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| {
+                    r["target"]["id"] == sid
+                        && r["revision"] == changed["revision"]
+                        && r["path"]
+                            == json!(["providers", "models", "openai", "green", "max_tokens"])
+                        && r["outcome"] == "applied_live"
+                })
+        );
+        assert_eq!(
+            model_name_for_session(&dispatcher, &sid).await,
+            "blue-model"
+        );
+    }
+
+    #[tokio::test]
+    async fn switching_away_retires_pending_profile_receipts() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dispatcher =
+            make_config_set_test_dispatcher(direct_edit_config(&tmp, "http://127.0.0.1:1"));
+        let sid = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        let store = &dispatcher.ctx.sessions;
+        let turn = store.lock_model_provider_update(&sid).await.unwrap();
+        dispatcher
+            .handle_config_set(&json!({
+                "prop":"providers.models.openai.test-provider.temperature", "value":0.6
+            }))
+            .await
+            .unwrap();
+        edit_agent(&dispatcher, "openai.blue").await.unwrap();
+        store.finish_provider_turn(&sid, turn).await;
+        assert_eq!(
+            model_name_for_session(&dispatcher, &sid).await,
+            "blue-model"
+        );
+        assert_eq!(temperature_for_session(&dispatcher, &sid).await, Some(0.7));
+        let status = dispatcher.handle_config_status().await.unwrap();
+        assert!(
+            status["application"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["target"]["id"] == sid)
+                .all(|r| r["outcome"] == "applied_live" && r["path"][0] == "agents")
+        );
+    }
+
+    #[tokio::test]
     async fn direct_agent_edit_rejects_dangling_profiles_without_live_sessions() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = make_model_refresh_test_config(&tmp);
@@ -44366,8 +44562,8 @@ mod tests {
 
     /// Deterministic regression for the queued config-mutation → prompt race.
     ///
-    /// This queues the real `config/set` transaction behind a held session
-    /// generation lock, then queues `session/prompt` behind that transaction.
+    /// Queue a real profile edit behind the session admission gate, then
+    /// queue `session/prompt` behind that transaction.
     /// The mock records the dispatched model, proving the prompt could not slip
     /// past before the queued transaction rebuilt and published the provider.
     #[tokio::test]
@@ -44399,9 +44595,9 @@ mod tests {
         let update_guard = dispatcher
             .ctx
             .sessions
-            .lock_model_provider_update(&session_id)
+            .lock_provider_admission(&session_id, std::time::Duration::from_secs(2))
             .await
-            .expect("session update lock exists");
+            .expect("session admission gate exists");
 
         let config_dispatcher = Arc::clone(&dispatcher);
         let config_waiting = dispatcher.ctx.sessions.model_provider_update_waiting();
@@ -44767,7 +44963,7 @@ mod tests {
         drop(busy_guard);
     }
 
-    /// Editing a setting that a mid-turn session is actively using must fail
+    /// A batch touching a setting that a mid-turn session is using must fail
     /// with a retryable `SESSION_BUSY` error inside the client's RPC budget,
     /// not park forever. `config/set` runs inline on the connection's
     /// sequential dispatcher, so an unbounded wait here froze the issuing
@@ -44775,7 +44971,7 @@ mod tests {
     /// approval the busy turn was itself waiting on — queued behind the
     /// parked transaction, which held the global config writer lock too.
     #[tokio::test]
-    async fn config_set_in_scope_of_busy_session_fails_busy_instead_of_hanging() {
+    async fn config_set_many_in_scope_of_busy_session_fails_busy_instead_of_hanging() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = make_model_refresh_test_config(&tmp);
         let dispatcher = make_config_set_test_dispatcher(config);
@@ -44791,14 +44987,14 @@ mod tests {
         let started = std::time::Instant::now();
         let error = tokio::time::timeout(
             SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT + std::time::Duration::from_secs(2),
-            dispatcher.handle_config_set(&json!({
+            dispatcher.handle_config_set_many(&json!({"sets": [{
                 "prop": "providers.models.openai.test-provider.model",
                 "value": "new-model"
-            })),
+            }]})),
         )
         .await
         .expect("config/set must not park behind a busy session's turn")
-        .expect_err("config/set must refuse to rebuild a session that is mid-turn");
+        .expect_err("config/set-many must refuse to rebuild a session that is mid-turn");
         assert_eq!(error.code, SESSION_BUSY);
         assert!(
             error.message.contains(&busy_session),
@@ -47956,7 +48152,18 @@ mod tests {
             "prop": "providers.models.anthropic.default.model",
             "value": "doomed-value"
         });
-        let response = rpc_roundtrip(&mut dispatcher, &mut rx, "config/set", params).await;
+        // The profile guard encounters this unreadable parent before any
+        // persistence attempt. Exercise the write failure independently too.
+        let direct = rpc_roundtrip(&mut dispatcher, &mut rx, "config/set", params.clone()).await;
+        assert_eq!(direct["error"]["code"], INVALID_PARAMS);
+        assert_eq!(dispatcher.ctx.config.snapshot_with_revision().1, before.1);
+        let response = rpc_roundtrip(
+            &mut dispatcher,
+            &mut rx,
+            "config/set-many",
+            json!({"sets": [params]}),
+        )
+        .await;
         assert!(
             response.get("error").is_some(),
             "config/set must fail on the blocked path"
