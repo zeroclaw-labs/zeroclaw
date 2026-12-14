@@ -11449,8 +11449,7 @@ async fn process_channel_message_body(
                 None
             };
             if let (Some(scope), Some(hindsight_turn)) = (hindsight_scope.as_ref(), hindsight_turn)
-            {
-                if zeroclaw_memory::hindsight::queue::enqueue(
+                && zeroclaw_memory::hindsight::queue::enqueue(
                     &ctx.live_config,
                     scope,
                     &history_key,
@@ -11463,13 +11462,12 @@ async fn process_channel_message_body(
                 )
                 .await
                 .is_err()
-                {
-                    zeroclaw_log::record!(
-                        WARN,
-                        zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
-                        "hindsight_turn_enqueue_failed"
-                    );
-                }
+            {
+                zeroclaw_log::record!(
+                    WARN,
+                    zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
+                    "hindsight_turn_enqueue_failed"
+                );
             }
 
             // Fire-and-forget LLM-driven memory consolidation. Passes the
