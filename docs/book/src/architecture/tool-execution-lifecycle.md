@@ -185,6 +185,14 @@ In-turn parallel and agentic delegates derive child tokens from this context. Ex
 
 ### Native pipelines in Goal foreground work
 
+If an operator pauses during a synchronous delegate step, the sequential
+pipeline waits for that step and does not start its tail. A final-step answer
+completes the pipeline normally. Otherwise the parent records an interruption
+and the number of completed steps, without a success receipt. In `all` mode
+the parent also receives the completed outputs in order. In `last` mode there
+is no final output, even if an intermediate delegate returned an answer.
+Only the status, not intermediate data, goes into the pause progress line.
+
 `execute_pipeline` keeps its ordinary full-request validation, allowed-tool and caller-policy checks, template interpolation, step order, stop-on-first-failure behavior, and `result = "all"` / `"last"` output contract. In Goal foreground work, the native pipeline and transparent or skill-locked aliases forward the child-capability predicate using the effective target and arguments, so cooperative ownership applies to the actual child rather than a visible wrapper name. A sequential pipeline may invoke an otherwise-authorized child inline. A Goal parallel pipeline is refused before any step runs if any fully validated step may invoke an agent child, including when that step follows an ordinary sibling. Child-free Goal parallel steps remain concurrent in the owning task; ordinary non-Goal pipelines retain their existing spawned parallel execution and cancellation behavior. Pipeline composition creates no additional Goal child depth or task row, and owned child errors cross the composite without being flattened into a step-failure string.
 
 ## Results, receipts, and history

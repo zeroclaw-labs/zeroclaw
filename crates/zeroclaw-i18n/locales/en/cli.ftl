@@ -1426,6 +1426,8 @@ history-trim-floor-exceeds-budget = system prompt and tool definitions ({$floor}
 turn-ingress-dropped = This request was not processed: { $reason }
 turn-tool-interrupted-before-result = [interrupted by user before this tool produced a result]
 turn-delegate-stopped = Delegation stopped by operator before a final answer. { $steps } model steps settled; { $succeeded } tool calls succeeded, { $failed } failed. Check prior effects before delegating again.
+turn-pipeline-stopped-after-delegate = Pipeline stopped by operator. Completed steps: { $completed }, including the delegation. Later steps did not run. No final pipeline result.
+turn-pipeline-stopped-during-delegate = Pipeline stopped by operator. Completed steps: { $completed }. No final pipeline result.
 # Safe reply delivered when the model repeatedly emits malformed internal
 # tool-call protocol and the turn gives up retrying.
 channel-runtime-malformed-tool-output = I generated an internal tool-call format error and could not complete this request. Please try again.

@@ -3191,13 +3191,17 @@ impl Tool for DelegateTool {
         };
         if let Some(context) = goal_context {
             crate::agent::goal_delegate::begin();
-            return zeroclaw_goal::child_fence::scope_goal_child(Box::pin(
+            let result = zeroclaw_goal::child_fence::scope_goal_child(Box::pin(
                 context
                     .child()
                     .scope(self.execute_sync(agent_name, prompt, &args)),
             ))
             .await
             .map_err(|error| error.context(zeroclaw_api::tool::GoalChildOperationError));
+            crate::agent::goal_delegate::signal_pipeline(&result)
+                .await
+                .map_err(|error| error.context(zeroclaw_api::tool::GoalChildOperationError))?;
+            return result;
         }
         zeroclaw_goal::child_fence::scope_goal_child(Box::pin(
             self.execute_sync(agent_name, prompt, &args),

@@ -553,9 +553,8 @@ async fn execute_one_tool_with_provenance(
         && match &tool_result {
             Ok(result) => result.success,
             Err(error) => {
-                error.is::<GoalChildOperationError>()
-                    && (GoalOperationFenced::defer_model_admission_error(error)
-                        || GoalOperationFenced::is_unstarted_tool_batch_refusal(error))
+                goal_delegate::child_refusal(error)
+                    || goal_delegate::pipeline_pause(error).is_some()
             }
         }
         && !cancellation_token.is_some_and(CancellationToken::is_cancelled)
@@ -691,18 +690,41 @@ async fn execute_one_tool_with_provenance(
                     })
                 }
             }
-            (Err(_), Some(progress)) => Ok(ToolExecutionOutcome {
-                output: progress.report(),
-                success: false,
-                error_reason: None,
-                terminal_error: None,
-                duration: start.elapsed(),
-                receipt: None,
-                output_data: None,
-                attachments: Vec::new(),
-            }),
+            (Err(error), Some(progress)) => {
+                let duration = start.elapsed();
+                let pipeline = goal_delegate::pipeline_pause(&error);
+                let notice = progress.notice(pipeline);
+                let output = match pipeline.and_then(|pause| pause.outputs.as_deref()) {
+                    Some(outputs) => format!("{notice}\n{}", scrub_credentials(outputs)),
+                    None => notice.clone(),
+                };
+                observer.record_event(&ObserverEvent::ToolCall {
+                    tool: call_name.to_string(),
+                    tool_call_id: tool_call_id_owned.clone(),
+                    duration,
+                    success: false,
+                    arguments: Some(full_args.clone()),
+                    result: Some(scrub_credentials(&notice)),
+                    channel: Some(meta.channel_name.to_string()),
+                    agent_alias: meta.agent_alias.map(str::to_owned),
+                    parent_agent_alias: meta.parent_agent_alias.map(str::to_owned),
+                    turn_id: Some(meta.turn_id.to_string()),
+                });
+                Ok(ToolExecutionOutcome {
+                    output,
+                    success: false,
+                    error_reason: None,
+                    terminal_error: Some(goal_delegate::StoppedNotice(notice).into()),
+                    duration,
+                    receipt: None,
+                    output_data: None,
+                    attachments: Vec::new(),
+                })
+            }
             (Err(e), None) => {
-                let is_goal_child_error = participating && e.is::<GoalChildOperationError>();
+                let is_goal_child_error = participating
+                    && (e.is::<GoalChildOperationError>()
+                        || e.is::<zeroclaw_tools::pipeline::PipelineDelegatePause>());
                 let duration = start.elapsed();
                 ::zeroclaw_log::record!(
                     ERROR,
@@ -778,7 +800,7 @@ async fn execute_one_tool_with_provenance(
     }
 
     outcome.map(|mut outcome| {
-        if paused_delegate.is_some() {
+        if paused_delegate.is_some() && outcome.success {
             outcome.terminal_error = Some(GoalOperationFenced::DELEGATE_PAUSED.into());
         }
         CompletedToolExecution {

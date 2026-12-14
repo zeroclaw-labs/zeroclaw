@@ -4393,14 +4393,16 @@ async fn run_tool_call_loop_body<'a>(
                 .await;
         }
 
-        crate::agent::goal_delegate::before_next_step().await?;
         let phase_before_preparation = *goal_phase;
         if let Some(phase) = goal_phase.as_mut() {
-            phase.open();
             phase.validate(
                 goal_tool_call_identity_valid(&tool_calls, &native_tool_calls),
                 "requested native tool identity is blank, duplicated, or mismatched",
             )?;
+            // A pause cannot excuse a malformed response. Leave the prior
+            // phase closed if no preparation will start.
+            crate::agent::goal_delegate::before_next_step().await?;
+            phase.open();
         }
 
         // A cancel that lands while a call waits for approval ends preparation
@@ -15956,6 +15958,70 @@ mod tool_lifecycle_abandonment_tests {
                 "after:a:turn-ordinary-batch:0:0",
                 "after:b:turn-ordinary-batch:0:1",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_delegate_pause_during_tool_response_rejects_duplicate_ids() {
+        use crate::agent::goal_delegate;
+        use zeroclaw_goal::tool_pairing::{admit_goal_tool_batch, scope_goal_tool_pairing};
+
+        let (store, scope) = running_tool_batch_goal().await;
+        let fixture = goal_tool_batch_fixture();
+        fixture.provider.responses.lock().unwrap()[0].usage = phase_response(vec![]).usage;
+        fixture.provider.responses.lock().unwrap()[0].tool_calls[1].id = "call-a".into();
+        let mut history = vec![ChatMessage::user("run the tools")];
+        scope_goal_tool_pairing(store.clone(), scope, async {
+            let batch = admit_goal_tool_batch(1).await.unwrap().unwrap();
+            assert_eq!(
+                store
+                    .pause_session_goal(
+                        "tool-batch-goal",
+                        "rpc_tool-batch",
+                        1,
+                        GoalPauseState {
+                            reason: zeroclaw_goal::GoalPauseReason::OperatorPaused,
+                            description: None,
+                            blockers: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                GoalTransitionResult::Applied
+            );
+            let (result, _) = goal_delegate::track(async {
+                goal_delegate::begin();
+                assert!(goal_delegate::stopping().await.unwrap());
+                scope_goal_phase_fixture(run_scripted_loop(
+                    &fixture.provider,
+                    &fixture.registry,
+                    &NoopObserver,
+                    Some(&fixture.hooks),
+                    &zeroclaw_config::schema::PacingConfig::default(),
+                    "child",
+                    false,
+                    None,
+                    &mut history,
+                ))
+                .await
+            })
+            .await;
+            let error = result.unwrap_err();
+            assert!(error.is::<GoalToolPhaseIntegrityError>(), "{error:#}");
+            assert!(
+                !zeroclaw_goal::accounting::GoalOperationFenced::defer_model_admission_error(
+                    &error
+                )
+            );
+            batch.settle().unwrap();
+        })
+        .await;
+        assert!(fixture.events.lock().unwrap().is_empty());
+        assert!(
+            fixture
+                .calls
+                .iter()
+                .all(|count| count.load(Ordering::SeqCst) == 0)
         );
     }
 

@@ -5389,6 +5389,8 @@ mod tests {
     #[derive(Default)]
     struct MatrixGoalErrorRecordingChannel {
         messages: tokio::sync::Mutex<Vec<String>>,
+        drafts: bool,
+        progress: tokio::sync::Mutex<Vec<String>>,
         fail_sends: bool,
         approval_requests: std::sync::atomic::AtomicUsize,
     }
@@ -5407,6 +5409,20 @@ mod tests {
     impl Channel for MatrixGoalErrorRecordingChannel {
         fn name(&self) -> &str {
             "matrix"
+        }
+
+        fn supports_draft_updates(&self) -> bool {
+            self.drafts
+        }
+
+        async fn send_draft(&self, _: &SendMessage) -> Result<Option<String>> {
+            Ok(self.drafts.then(|| "delegate-draft".into()))
+        }
+
+        async fn update_draft_progress(&self, _: &str, id: &str, text: &str) -> Result<()> {
+            assert_eq!(id, "delegate-draft");
+            self.progress.lock().await.push(text.into());
+            Ok(())
         }
 
         async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
@@ -13038,7 +13054,7 @@ mod tests {
     /// Parent provider for the actual Matrix `llm_task` accounting fixture.
     struct MatrixLlmTaskProvider {
         calls: std::sync::atomic::AtomicUsize,
-        sibling: bool,
+        interruption: ChildInterruption,
         delegate: bool,
         sop: bool,
         success: bool,
@@ -13100,7 +13116,9 @@ mod tests {
                 });
             }
             ensure!(call == 0, "unexpected successor model call");
-            let name = if self.sop {
+            let name = if self.interruption.pipeline_result().is_some() {
+                zeroclaw_runtime::tools::PipelineTool::NAME
+            } else if self.sop {
                 "sop_execute"
             } else if self.delegate {
                 "delegate"
@@ -13115,7 +13133,12 @@ mod tests {
                     .any(|tool| tool.name == name),
                 "{name} must be offered"
             );
-            let arguments = if self.sop {
+            let arguments = if let Some(mode) = self.interruption.pipeline_result() {
+                serde_json::json!({"result": mode, "steps": [
+                    {"tool": "delegate", "args": {"agent": "target", "prompt": "fixture task"}},
+                    {"tool": "matrix_after_child", "args": {}}
+                ]})
+            } else if self.sop {
                 serde_json::json!({"name": "goal-timeout-fixture"})
             } else if self.delegate {
                 serde_json::json!({"agent": "target", "prompt": "fixture task"})
@@ -13128,7 +13151,7 @@ mod tests {
                 arguments: arguments.to_string(),
                 extra_content: None,
             }];
-            if self.sibling {
+            if self.interruption == ChildInterruption::PauseWithSibling {
                 tool_calls.push(zeroclaw_api::model_provider::ToolCall {
                     id: "unstarted-sibling".into(),
                     name: name.into(),
@@ -13203,6 +13226,49 @@ mod tests {
         PauseBeforeTool,
         PauseWithSibling,
         PauseAtAnswer,
+        PipelinePartial,
+        PipelineAnswerLast,
+        PipelineAnswerAll,
+    }
+
+    impl ChildInterruption {
+        fn pipeline_result(self) -> Option<&'static str> {
+            match self {
+                Self::PipelinePartial | Self::PipelineAnswerAll => Some("all"),
+                Self::PipelineAnswerLast => Some("last"),
+                _ => None,
+            }
+        }
+
+        fn final_answer(self) -> bool {
+            matches!(
+                self,
+                Self::PauseAtAnswer | Self::PipelineAnswerLast | Self::PipelineAnswerAll
+            )
+        }
+
+        fn parent_tool(self) -> &'static str {
+            if self.pipeline_result().is_some() {
+                zeroclaw_runtime::tools::PipelineTool::NAME
+            } else {
+                "delegate"
+            }
+        }
+    }
+
+    #[test]
+    fn matrix_goal_delegate_operator_pause_pipeline_keeps_incomplete_progress() {
+        run_matrix_agentic_delegate(ChildInterruption::PipelinePartial);
+    }
+
+    #[test]
+    fn matrix_goal_delegate_operator_pause_pipeline_last_hides_intermediate_answer() {
+        run_matrix_agentic_delegate(ChildInterruption::PipelineAnswerLast);
+    }
+
+    #[test]
+    fn matrix_goal_delegate_operator_pause_pipeline_all_retains_intermediate_answer() {
+        run_matrix_agentic_delegate(ChildInterruption::PipelineAnswerAll);
     }
 
     #[test]
@@ -13255,7 +13321,7 @@ mod tests {
         assert_eq!(paired[1].role, "tool");
         let call: serde_json::Value = serde_json::from_str(&paired[0].content).unwrap();
         let result: serde_json::Value = serde_json::from_str(&paired[1].content).unwrap();
-        assert_eq!(call["tool_calls"][0]["name"], "delegate");
+        assert_eq!(call["tool_calls"][0]["name"], interruption.parent_tool());
         assert_eq!(call["tool_calls"][0]["id"], "matrix-llm-task");
         assert_eq!(result["tool_call_id"], "matrix-llm-task");
         if sibling {
@@ -13266,8 +13332,26 @@ mod tests {
             assert!(skipped["content"].as_str().unwrap().contains("interrupted"));
         }
         let text = result["content"].as_str().unwrap();
-        if interruption == ChildInterruption::PauseAtAnswer {
-            assert!(text.contains("child response"), "{text}");
+        assert_eq!(
+            text.matches("[receipt: zc-receipt-").count(),
+            usize::from(interruption == ChildInterruption::PauseAtAnswer),
+            "{text}"
+        );
+        if interruption.pipeline_result().is_some() {
+            assert!(text.contains("Pipeline stopped by operator"), "{text}");
+            let completed = usize::from(interruption.final_answer());
+            assert!(
+                text.contains(&format!("Completed steps: {completed}")),
+                "{text}"
+            );
+            assert!(!text.contains("completed prefix"), "{text}");
+        }
+        if interruption.final_answer() {
+            assert_eq!(
+                text.contains("child response"),
+                interruption != ChildInterruption::PipelineAnswerLast,
+                "{text}"
+            );
             assert!(!text.contains("Delegation stopped"), "{text}");
         } else {
             assert!(text.contains("Delegation stopped"), "{text}");
@@ -13368,11 +13452,9 @@ mod tests {
         let control_db = tmp.path().join("control/control_plane.db");
         let delegate_identical = delegate && tool_success;
         let cancel_inflight = interruption == ChildInterruption::Cancel;
-        let pause_delegate = matches!(
+        let pause_delegate = !matches!(
             interruption,
-            ChildInterruption::PauseBeforeTool
-                | ChildInterruption::PauseAtAnswer
-                | ChildInterruption::PauseWithSibling
+            ChildInterruption::None | ChildInterruption::Cancel
         );
         let request_entered = Arc::new(tokio::sync::Notify::new());
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -13427,7 +13509,7 @@ mod tests {
                                 .unwrap()
                                 .recv_timeout(std::time::Duration::from_secs(10))
                                 .unwrap();
-                            if interruption == ChildInterruption::PauseAtAnswer {
+                            if interruption.final_answer() {
                                 return response.clone();
                             }
                         }
@@ -13516,14 +13598,17 @@ mod tests {
         let goal_token = Arc::new(std::sync::Mutex::new(None));
         let provider = Arc::new(MatrixLlmTaskProvider {
             calls: std::sync::atomic::AtomicUsize::new(0),
-            sibling: interruption == ChildInterruption::PauseWithSibling,
+            interruption,
             delegate,
             sop,
             success: sop_success || (tool_success && !delegate_identical) || ordinary,
             goal_token: cancel_inflight.then(|| Arc::clone(&goal_token)),
         });
         let observer = Arc::new(MatrixSpendCleanupObserver::default());
-        let channel = Arc::new(MatrixGoalErrorRecordingChannel::default());
+        let channel = Arc::new(MatrixGoalErrorRecordingChannel {
+            drafts: pause_delegate,
+            ..Default::default()
+        });
         let backend = Arc::new(
             zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
         );
@@ -13537,6 +13622,14 @@ mod tests {
         config.data_dir = tmp.path().to_path_buf();
         config.tools.optional.push("llm_task".into());
         config.tools.optional.push("delegate".into());
+        if interruption.pipeline_result().is_some() {
+            config.pipeline.enabled = true;
+            config.pipeline.allowed_tools = vec!["delegate".into(), "matrix_after_child".into()];
+            config
+                .tools
+                .optional
+                .push(interruption.parent_tool().into());
+        }
         config.reliability.provider_retries = 0;
         let model = config
             .providers
@@ -13579,6 +13672,7 @@ mod tests {
                 "delegate".into(),
                 "sop_execute".into(),
                 "memory_store".into(),
+                zeroclaw_runtime::tools::PipelineTool::NAME.into(),
             ],
             delegation_policy: DelegationPolicy {
                 mode: DelegationMode::Allow,
@@ -13715,16 +13809,40 @@ mod tests {
         } else {
             None
         };
+        let tail = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        if interruption.pipeline_result().is_some() {
+            let index = tools
+                .iter()
+                .position(|tool| tool.name() == "delegate")
+                .unwrap();
+            let delegate: Arc<dyn zeroclaw_api::tool::Tool> = Arc::from(tools.remove(index));
+            tools.retain(|tool| tool.name() != interruption.parent_tool());
+            tools.push(Box::new(zeroclaw_runtime::tools::PipelineTool::new(
+                config.pipeline.clone(),
+                vec![
+                    delegate,
+                    Arc::new(MatrixSpendProbe {
+                        name: "matrix_after_child",
+                        calls: Arc::clone(&tail),
+                    }),
+                ],
+            )));
+        }
         let tool_name = if sop {
             "sop_execute"
         } else if delegate {
-            "delegate"
+            interruption.parent_tool()
         } else {
             "llm_task"
         };
         assert!(tools.iter().any(|tool| tool.name() == tool_name));
         {
             let ctx = Arc::get_mut(&mut context).unwrap();
+            if pause_delegate {
+                ctx.receipt_generator =
+                    Some(zeroclaw_runtime::agent::tool_receipts::ReceiptGenerator::new());
+                ctx.show_receipts_in_response = true;
+            }
             ctx.tools_registry = Arc::new(
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(tools),
             );
@@ -13955,6 +14073,8 @@ mod tests {
             let summary = tracker.get_summary_for_task(&task.id).unwrap();
             assert_eq!(summary.request_count, 3);
             assert_eq!(summary.total_tokens, 34);
+            assert_eq!(tail.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_delegate_observations(&observer, interruption);
             let rows = zeroclaw_infra::session_backend::SessionBackend::load(backend.as_ref(), key);
             assert_paused_delegate_checkpoint(&rows, interruption);
             assert_paused_delegate_checkpoint(
@@ -13966,12 +14086,30 @@ mod tests {
                     .unwrap(),
                 interruption,
             );
+            let progress = channel.progress.lock().await;
+            if interruption != ChildInterruption::PauseAtAnswer {
+                let prefix = if interruption.pipeline_result().is_some() {
+                    "⏸️ Pipeline stopped by operator"
+                } else {
+                    "⏸️ Delegation stopped by operator"
+                };
+                assert_eq!(
+                    progress.iter().filter(|text| text.contains(prefix)).count(),
+                    1,
+                    "{progress:?}"
+                );
+            }
             let messages = channel.messages.lock().await;
             assert!(
-                messages.iter().all(|text| !text.contains("❌")
-                    && !text.contains("⚠️ Error:")
-                    && !text.contains("Goal foreground child operation failed")),
-                "{messages:?}"
+                messages
+                    .iter()
+                    .chain(progress.iter())
+                    .all(|text| !text.contains("❌")
+                        && !text.contains("child response")
+                        && !text.contains("matrix-identical")
+                        && !text.contains("⚠️ Error:")
+                        && !text.contains("Goal foreground child operation failed")),
+                "{messages:?}, {progress:?}"
             );
             return Vec::new();
         }
@@ -14433,11 +14571,49 @@ mod tests {
 
     #[derive(Default)]
     struct MatrixSpendCleanupObserver {
+        starts: Mutex<Vec<(String, Option<String>)>>,
         results: Mutex<Vec<MatrixSpendToolObservation>>,
+    }
+
+    fn assert_delegate_observations(
+        observer: &MatrixSpendCleanupObserver,
+        interruption: ChildInterruption,
+    ) {
+        let name = interruption.parent_tool();
+        let starts = observer.starts.lock().unwrap();
+        let mut starts = starts.iter().filter(|(tool, _)| tool == name);
+        assert_eq!(starts.next().unwrap().1.as_deref(), Some("matrix-llm-task"));
+        assert!(starts.next().is_none());
+        let results = observer.results.lock().unwrap();
+        let mut results = results.iter().filter(|(tool, ..)| tool == name);
+        let (_, id, success, text) = results.next().expect("parent tool must settle");
+        assert_eq!(id.as_deref(), Some("matrix-llm-task"));
+        assert!(results.next().is_none());
+        assert_eq!(*success, interruption == ChildInterruption::PauseAtAnswer);
+        let text = text.as_deref().unwrap();
+        if interruption.pipeline_result().is_some() {
+            assert!(text.contains("Pipeline stopped by operator"), "{text}");
+            assert!(!text.contains("child response"), "{text}");
+        } else if *success {
+            assert!(text.contains("child response"), "{text}");
+        } else {
+            assert!(text.contains("Delegation stopped by operator"), "{text}");
+        }
     }
 
     impl zeroclaw_runtime::observability::Observer for MatrixSpendCleanupObserver {
         fn record_event(&self, event: &zeroclaw_runtime::observability::ObserverEvent) {
+            if let zeroclaw_runtime::observability::ObserverEvent::ToolCallStart {
+                tool,
+                tool_call_id,
+                ..
+            } = event
+            {
+                self.starts
+                    .lock()
+                    .unwrap()
+                    .push((tool.clone(), tool_call_id.clone()));
+            }
             if let zeroclaw_runtime::observability::ObserverEvent::ToolCall {
                 tool,
                 tool_call_id,

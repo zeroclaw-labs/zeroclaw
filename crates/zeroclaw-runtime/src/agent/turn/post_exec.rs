@@ -21,7 +21,7 @@ pub(crate) async fn record_executed_outcomes(
     ordered_results: &mut [Option<(String, Option<String>, ToolExecutionOutcome)>],
     iteration: usize,
 ) {
-    for (((idx, call), stream_call), outcome) in executable_indices
+    for (((idx, call), stream_call), mut outcome) in executable_indices
         .iter()
         .zip(executable_calls.iter())
         .zip(stream_calls.iter())
@@ -32,16 +32,16 @@ pub(crate) async fn record_executed_outcomes(
         // batches interleave call->result per tool. Post-exec only records the
         // outcome to history, logs, hooks, and ordered_results.
 
-        let interrupted = !outcome.success
-            && outcome
-                .terminal_error
-                .as_ref()
-                .is_some_and(zeroclaw_goal::accounting::GoalOperationFenced::is_delegate_pause);
+        let interrupted = outcome
+            .terminal_error
+            .as_ref()
+            .filter(|error| error.chain().len() == 1)
+            .and_then(|error| error.downcast_ref::<crate::agent::goal_delegate::StoppedNotice>());
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
                 .with_category(::zeroclaw_log::EventCategory::Tool)
-                .with_outcome(if interrupted {
+                .with_outcome(if interrupted.is_some() {
                     ::zeroclaw_log::EventOutcome::Unknown
                 } else if outcome.success {
                     ::zeroclaw_log::EventOutcome::Success
@@ -84,10 +84,14 @@ pub(crate) async fn record_executed_outcomes(
 
         // ── Progress: tool completion ───────────────────────
         send_progress(ctx.on_delta, ProgressEvent::Planning).await;
-        if interrupted && let Some(tx) = ctx.on_delta {
-            let _ = tx
-                .send(StreamDelta::Status(format!("⏸️ {}\n", outcome.output)))
-                .await;
+        if let Some(notice) = interrupted {
+            if let Some(tx) = ctx.on_delta {
+                let _ = tx
+                    .send(StreamDelta::Status(format!("⏸️ {}\n", notice.0)))
+                    .await;
+            }
+            outcome.terminal_error =
+                Some(zeroclaw_goal::accounting::GoalOperationFenced::DELEGATE_PAUSED.into());
         } else if let (Some(tx), Some(stream_call)) = (ctx.on_delta, stream_call) {
             let secs = outcome.duration.as_secs();
             ::zeroclaw_log::record!(
