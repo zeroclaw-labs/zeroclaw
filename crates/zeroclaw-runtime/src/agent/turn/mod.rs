@@ -18805,6 +18805,83 @@ mod tool_lifecycle_abandonment_tests {
             .await
     }
 
+    #[tokio::test]
+    async fn isolated_capped_summary_refusal_is_local_only_for_clean_goal_phases() {
+        let input =
+            zeroclaw_goal::control::goal_parent_turn_input(&zeroclaw_goal::GoalParentTurn {
+                kind: zeroclaw_goal::GoalParentTurnKind::Start,
+                objective: "summarize".into(),
+                working_history: Vec::new(),
+            });
+        let system = input.compose_goal_system_row("host");
+        let cap = system.content.chars().count() - 1;
+        let mut prompts = ToolProtocolPrompts::with_max_chars("host".into(), "host".into(), cap);
+        prompts.bind_goal("bounded-summary", &input);
+        let prompts = Arc::new(prompts);
+        let provider = ScriptedProvider {
+            responses: Mutex::new(vec![phase_response(Vec::new())]),
+        };
+        for phase in [
+            GoalToolPhase::NoTools,
+            GoalToolPhase::Closed,
+            GoalToolPhase::Open,
+            GoalToolPhase::Invalid,
+        ] {
+            let mut history = vec![system.clone(), input.objective_message()];
+            let result = scope_goal_phase_fixture(scope_tool_protocol_prompts(
+                prompts.clone(),
+                finish_after_max_iterations(
+                    &mut None,
+                    &provider,
+                    &mut history,
+                    "scripted",
+                    "summary",
+                    "summary",
+                    None,
+                    &zeroclaw_config::schema::PacingConfig::default(),
+                    None,
+                    max_iter::CompletionLimit::ExecutionTree,
+                    String::new(),
+                    "bounded-summary",
+                    &LoopKnobs::default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    &zeroclaw_config::schema::MultimodalConfig::default(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    |_, _| zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(0),
+                    &mut false,
+                    None,
+                    &NoopObserver,
+                    None,
+                    ToolContextRetention::keep_all(),
+                    None,
+                ),
+            ))
+            .await;
+            let error = finish_goal_tool_phase(result, true, Some(phase)).unwrap_err();
+            let local = error
+                .chain()
+                .next()
+                .unwrap()
+                .downcast_ref::<zeroclaw_goal::control::GoalLocalStop>();
+            assert_eq!(
+                local.map(|stop| stop.kind),
+                phase
+                    .clean()
+                    .then_some(zeroclaw_goal::control::GoalLocalStopKind::ContextWindow)
+            );
+            assert_eq!(error.is::<GoalToolPhaseIntegrityError>(), !phase.clean());
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0].content, system.content);
+        }
+        assert_eq!(provider.responses.lock().unwrap().len(), 1);
+    }
+
     fn phase_response(calls: Vec<ToolCall>) -> ChatResponse {
         ChatResponse {
             text: calls.is_empty().then(|| "done".to_owned()),

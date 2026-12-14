@@ -89,16 +89,20 @@ Each worker turn runs in the same session as ordinary chat. In ZeroCode,
 session-aware tools see the chat session ID, not a Goal task ID. Matrix uses
 the ordinary conversation and thread, tool exclusions, memory scope and
 provider routing rules. Automatic routing uses the current objective, not
-the slash command or verifier feedback. An in-turn model switch cannot
+the slash command or verifier feedback. With effort routing enabled,
+an explicit model selection takes precedence. Without it, the ordinary
+channel query classifier still applies. An in-turn model switch cannot
 escape the selected provider restrictions or replace a sender's route
 behind a scoped override.
 
 The worker still uses a separate working transcript. It does not replay the
 slash command as an inbound message or run message-only elicitation on
-verifier feedback. A change of tool protocol must preserve the objective
-and the host's instructions. If the complete required prompt cannot fit
-the configured limit, the worker refuses the call rather than sending
-a truncated objective. The verifier does not inherit the worker's tools.
+verifier feedback. ZeroCode preserves the objective when switching tool
+formats. If the Agent's system prompt and objective together exceed
+`max_system_prompt_chars`, ZeroCode refuses the request, including a
+final summary. This check excludes instructions appended by a hook.
+Matrix applies its existing limit to the channel base prompt before
+adding Goal instructions. The verifier does not inherit the worker's tools.
 
 Policy revocation, external interruption, session disposal and daemon retirement
 are distinct transitions. Disabling global Goal mode, removing/disabling an

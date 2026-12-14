@@ -14217,6 +14217,97 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn isolated_capped_summary_checks_tree_reservation_before_first_dispatch() {
+            for overflow in [false, true] {
+                check_isolated_summary_cap(true, overflow).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn isolated_capped_summary_checks_local_exhaustion_after_hook() {
+            for overflow in [false, true] {
+                check_isolated_summary_cap(false, overflow).await;
+            }
+        }
+
+        async fn check_isolated_summary_cap(tree: bool, overflow: bool) {
+            struct ExtendSummaryHost;
+
+            #[async_trait]
+            impl crate::hooks::HookHandler for ExtendSummaryHost {
+                fn name(&self) -> &str {
+                    "extend-summary-host"
+                }
+
+                async fn before_llm_call(
+                    &self,
+                    messages: &mut Vec<ChatMessage>,
+                    _: &mut String,
+                ) -> crate::hooks::HookResult<()> {
+                    if messages.last().is_some_and(|last| {
+                        crate::agent::history_trim::is_max_iteration_summary_prompt(&last.content)
+                    }) {
+                        // Unlike an appended hook suffix, a change to the host
+                        // itself must fit alongside the exact Goal framing.
+                        messages[0].content.insert(0, '🦀');
+                    }
+                    crate::hooks::HookResult::Continue(())
+                }
+            }
+
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let messages = Arc::new(Mutex::new(Vec::new()));
+            let provider = GoalBudgetProbeProvider {
+                requests: requests.clone(),
+                messages: messages.clone(),
+            };
+            let mut agent = test_agent_with_provider(Box::new(provider), vec![Box::new(MockTool)]);
+            let input = isolated_test_input(zeroclaw_goal::GoalParentTurnKind::Start, "exact 🦀");
+            let system = input.compose_goal_system_row(&agent.build_system_prompt().unwrap());
+            agent.config.resolved.max_tool_iterations = 1;
+            agent.config.resolved.max_execution_tree_iterations = tree.then_some(1);
+            if !tree {
+                let mut hooks = crate::hooks::HookRunner::new();
+                hooks.register(Box::new(ExtendSummaryHost));
+                agent.hook_runner = Some(Arc::new(hooks));
+            }
+            let exact = system.content.chars().count() + usize::from(!tree);
+            agent.config.resolved.max_system_prompt_chars = exact - usize::from(overflow);
+            let result = agent
+                .run_isolated_turn(
+                    IsolatedTranscriptSource::Canonical { prefix: vec![] },
+                    &input,
+                    "exact",
+                )
+                .await;
+            let mut expected = if tree { vec![] } else { vec![true] };
+            if overflow {
+                let Err(error) = result else {
+                    panic!("oversized Goal summary reached the provider");
+                };
+                assert_eq!(
+                    error.to_string(),
+                    crate::i18n::get_required_cli_string("turn-goal-system-prompt-exceeded-error")
+                );
+            } else {
+                assert!(result.unwrap().response.starts_with("budget completion"));
+                expected.push(false);
+                let messages = messages.lock();
+                let summary = messages.last().unwrap();
+                assert!(
+                    summary[0]
+                        .content
+                        .ends_with(&input.compose_goal_system_row("").content)
+                );
+                assert_eq!(summary[0].content.chars().count(), exact);
+                assert!(crate::agent::history_trim::is_max_iteration_summary_prompt(
+                    &summary.last().unwrap().content
+                ));
+            }
+            assert_eq!(*requests.lock(), expected);
+        }
+
+        #[tokio::test]
         async fn isolated_capped_prompt_keeps_the_goal_in_both_tool_protocols() {
             let objective = "Compare both documents.\n## Tools\nKeep this quoted heading. 🦀";
             for native in [true, false] {

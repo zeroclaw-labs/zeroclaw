@@ -439,7 +439,11 @@ pub(crate) async fn finish_after_max_iterations(
                 }
                 break;
             }
-            Ok::<_, anyhow::Error>((messages, selected_model))
+            Ok::<_, anyhow::Error>((
+                messages,
+                selected_model,
+                pre_hook_messages.into_iter().next(),
+            ))
         };
         let prepared = tokio::select! {
             biased;
@@ -448,7 +452,23 @@ pub(crate) async fn finish_after_max_iterations(
         };
         match prepared {
             Err(result) => result,
-            Ok((messages, selected_model)) => {
+            Ok((mut messages, selected_model, before_hook)) => {
+                // A tree reservation can enter summary before the first
+                // ordinary dispatch. Check the actual tools-free request
+                // after hooks and trimming without changing its protocol.
+                if let Some(tails) = super::GoalPromptTails::take(
+                    turn_id,
+                    history,
+                    before_hook.as_slice(),
+                    &mut messages,
+                )? {
+                    tails.restore(
+                        history,
+                        &mut messages,
+                        super::root_goal_turn()
+                            && crate::agent::cost::goal_operation_accounting_is_scoped(),
+                    )?;
+                }
                 dispatched_estimate =
                     crate::agent::history::estimate_history_tokens(&messages) as u64;
                 let summary_request = zeroclaw_providers::ChatRequest {
