@@ -860,13 +860,23 @@ impl ZeroCodeGoalExecutionLease {
             .await
     }
 
-    async fn publish_parent_event(&self, session_id: &str, event: &TurnEvent) {
+    async fn publish_parent_event(&self, session_id: &str, mut event: TurnEvent) {
+        // The terminal question arrives in one posthoc chunk before candidate
+        // publication. Guard it before either wire representation is encoded.
+        if let TurnEvent::Chunk { delta } | TurnEvent::NativeReplyChunk { delta, .. } = &mut event
+            && zeroclaw_goal::child_fence::pending_input().is_some()
+        {
+            *delta = super::types::scrub_goal_candidate(
+                delta,
+                &self.context.config.read().security.leak_detection,
+            );
+        }
         if let Some(before_negotiation) =
-            super::dispatch::notification_for_turn_event(session_id, event)
+            super::dispatch::notification_for_turn_event(session_id, &event)
         {
             let negotiated = if matches!(event, TurnEvent::NativeReplyChunk { .. }) {
                 super::dispatch::notification_for_turn_event_with_occurrence(
-                    session_id, event, true,
+                    session_id, &event, true,
                 )
             } else {
                 None
@@ -1095,14 +1105,14 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                         tokio::select! {
                             outcome = &mut run => {
                                 while let Some(event) = event_rx.recv().await {
-                                    self.publish_parent_event(&session_id, &event).await;
+                                    self.publish_parent_event(&session_id, event).await;
                                 }
                                 break outcome;
                             }
                             event = event_rx.recv(), if event_rx_open => {
                                 match event {
                                     Some(event) => {
-                                        self.publish_parent_event(&session_id, &event).await;
+                                        self.publish_parent_event(&session_id, event).await;
                                     }
                                     None => event_rx_open = false,
                                 }
@@ -1135,20 +1145,21 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                         }
                         outcome
                     };
+                    let candidate = super::types::scrub_goal_candidate(
+                        &outcome.response,
+                        &self.context.config.read().security.leak_detection,
+                    );
+                    // A tool question is a terminal assistant reply, never verifier input.
+                    // Persist the same display-safe text that reconnecting clients may read.
+                    let response = if zeroclaw_goal::child_fence::pending_input().is_some() {
+                        candidate.clone()
+                    } else {
+                        outcome.response
+                    };
                     let result = GoalParentTurnResult::from_completed_agent_turn(
-                        outcome.response,
+                        response,
                         outcome.working_history,
                     )?;
-                    // This is presentation fallback, not verifier acceptance or durable append.
-                    let candidate = zeroclaw_providers::scrub_secret_patterns(result.candidate());
-                    let candidate = {
-                        let config = self.context.config.read();
-                        crate::security::scrub_with_config(
-                            &candidate,
-                            &config.security.leak_detection,
-                        )
-                    };
-                    let candidate = crate::agent::turn::scrub_credentials(&candidate);
                     let notification = encode_goal_candidate_frame(
                         &session_id,
                         candidate,
@@ -1802,6 +1813,7 @@ impl RpcGoalRuntime {
         context: Arc<RpcContext>,
         driver: Arc<ZeroCodeGoalSessionDriver>,
         command: GoalCommand,
+        expected_request_id: Option<String>,
     ) -> Result<RpcGoalCommandSubmission> {
         let is_help = matches!(&command, GoalCommand::Help);
         if is_help {
@@ -1851,6 +1863,11 @@ impl RpcGoalRuntime {
                 tui_id: driver.tui_id.clone(),
             },
         )?;
+        let ingress = if driver.authorization.supports_input_selection() {
+            ingress.with_input_selection(expected_request_id)
+        } else {
+            ingress
+        };
         let (supervisor, admission) = loop {
             let supervisor = match self.supervisor(&session_id).await {
                 Some(supervisor) => supervisor,
@@ -2099,7 +2116,7 @@ mod tests {
         });
 
         let response = Arc::new(RpcGoalRuntime::default())
-            .submit(context, driver, GoalCommand::Help)
+            .submit(context, driver, GoalCommand::Help, None)
             .await;
 
         let Err(error) = response else {
@@ -2157,7 +2174,7 @@ mod tests {
             let driver = policy_help_driver(&context, &runtime);
 
             let response = runtime
-                .submit(context, driver, GoalCommand::Help)
+                .submit(context, driver, GoalCommand::Help, None)
                 .await
                 .unwrap();
 

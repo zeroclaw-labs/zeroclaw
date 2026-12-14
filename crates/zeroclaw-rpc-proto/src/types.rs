@@ -99,6 +99,11 @@ rpc_type! {
 }
 
 rpc_type! {
+    /// Acknowledges request-bound Goal selections on this connection only.
+    pub struct GoalInputSelection {}
+}
+
+rpc_type! {
     pub struct InitializeResult {
         pub protocol_version: u64,
         pub server_version: String,
@@ -113,6 +118,9 @@ rpc_type! {
         /// Supported RPC method names (e.g. "session/prompt", "memory/list").
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub capabilities: Vec<String>,
+        /// Independent of ordinary elicitation and the method catalogue.
+        #[serde(rename = "goalInputSelection", default, skip_serializing_if = "Option::is_none")]
+        pub goal_input_selection: Option<GoalInputSelection>,
         /// Configured auth provider selection keys (e.g. `native`,
         /// `peercred`, `oidc.corp`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -273,6 +281,9 @@ rpc_type! {
     pub struct SessionGoalParams {
         pub session_id: String,
         pub command: String,
+        /// Required on interactive selections. Omit for manually entered commands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub expected_request_id: Option<String>,
     }
 }
 
@@ -341,6 +352,16 @@ rpc_type! {
 }
 
 rpc_type! {
+    /// An authorized, display-safe projection of a durable input pause.
+    #[derive(PartialEq, Eq)]
+    pub struct GoalPendingInputWire {
+        pub request_id: String,
+        pub question: String,
+        pub choices: Vec<String>,
+    }
+}
+
+rpc_type! {
     /// Read-only Goal status presented to a native RPC client.
     #[derive(PartialEq)]
     pub struct GoalStatusWire {
@@ -356,6 +377,9 @@ rpc_type! {
         pub resumable: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub usage_totals: Option<GoalUsageTotalsWire>,
+        /// Only present on negotiated status reads, never on lifecycle notifications.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub pending_input: Option<GoalPendingInputWire>,
     }
 }
 

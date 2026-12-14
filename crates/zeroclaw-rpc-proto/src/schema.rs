@@ -35,14 +35,14 @@ macro_rules! catalog {
 
 catalog! {
     // Core
-    InitializeParams, CommandDescriptor, InitializeResult, StatusResult, DoctorSummary,
+    InitializeParams, CommandDescriptor, InitializeResult, GoalInputSelection, StatusResult, DoctorSummary,
     // TUI
     TuiListEntry, TuiListResult,
     // Sessions
     SessionIdParams, ChatMode, SessionNewResult, SessionCloseResult, SessionKillParams,
     SessionKillResult, SessionPromptParams, SessionPromptResult, SessionPromptAck,
     SessionGoalParams, SessionGoalResult, SessionGoalUpdate, GoalResponseWire, GoalStatusWire, GoalUsageTotalsWire,
-    GoalTaskStatusWire, GoalAccountingStateWire, GoalPauseReasonWire, GoalFailureReasonWire,
+    GoalTaskStatusWire, GoalAccountingStateWire, GoalPauseReasonWire, GoalFailureReasonWire, GoalPendingInputWire,
     GoalQueuedControlWire, GoalPendingActionWire,
     SessionConfigureParams,
     SessionConfigureResult, SessionCancelResult, SessionGitBranchResult, SessionReloadContextResult, SessionListParams,

@@ -32,6 +32,8 @@ use super::{
 pub(crate) const SESSION_ID: &str = "goal-active-transport";
 #[path = "goal_diagnostic_transport_tests.rs"]
 mod diagnostics;
+#[path = "goal_input_transport_tests.rs"]
+mod input;
 pub(crate) const TUI_ID: &str = "goal-active-client";
 const QUESTION: &str = "Please choose option A or B before I continue.";
 pub(crate) const ANSWER: &str = "Choose A.\nKeep the second line unchanged.";
@@ -51,6 +53,7 @@ mod routing;
 #[derive(Clone, Copy)]
 enum FixtureScript {
     Choice,
+    AskUser,
     Recall,
     Receipts,
     FallbackReceipts,
@@ -63,6 +66,7 @@ enum FixtureScript {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResumeScenario {
     Answered,
+    AskUser,
     ObjectiveControls,
     Diagnostics,
     PlainThenAnswered,
@@ -290,6 +294,10 @@ impl zeroclaw_api::channel::Channel for GoalCapabilityStub {
 }
 
 impl ActiveGoalFixture {
+    pub(crate) async fn with_ask_user(path: &Path) -> Self {
+        Self::build_with_memory(path, None, None, false, FixtureScript::AskUser).await
+    }
+
     pub(crate) async fn with_local_stop(path: &Path) -> Self {
         Self::build_with_memory(path, None, None, false, FixtureScript::LocalStop).await
     }
@@ -375,7 +383,12 @@ impl ActiveGoalFixture {
         let canonical_workspace = local_uid.map(|_| path.canonicalize().unwrap());
         let path = canonical_workspace.as_deref().unwrap_or(path);
         let server = MockServer::start().await;
-        if matches!(script, FixtureScript::LocalStop) {
+        if matches!(script, FixtureScript::AskUser) {
+            Mock::given(method("POST"))
+                .respond_with(input::InputResponses)
+                .mount(&server)
+                .await;
+        } else if matches!(script, FixtureScript::LocalStop) {
             Mock::given(method("POST"))
                 .respond_with(receipts::LocalStopResponses::default())
                 .mount(&server)
@@ -436,7 +449,7 @@ impl ActiveGoalFixture {
         provider.model = Some("goal-worker".into());
         if matches!(
             script,
-            FixtureScript::SwitchReceipts | FixtureScript::RoutingControl
+            FixtureScript::SwitchReceipts | FixtureScript::RoutingControl | FixtureScript::AskUser
         ) {
             provider.thinking_passthrough = true;
         }
@@ -569,6 +582,11 @@ impl ActiveGoalFixture {
         };
         let security = Arc::new(zeroclaw_config::policy::SecurityPolicy::default());
         let fixture_tools: Vec<Box<dyn zeroclaw_api::tool::Tool>> = match script {
+            FixtureScript::AskUser => {
+                vec![Box::new(crate::tools::goal_ask_user::GoalAwareAskUser(
+                    crate::tools::AskUserTool::new(security.clone(), Default::default()),
+                ))]
+            }
             FixtureScript::RoutingControl => vec![Box::new(crate::tools::SendViaTool::new(
                 security.clone(),
                 Arc::new(parking_lot::RwLock::new(Default::default())),
@@ -604,7 +622,7 @@ impl ActiveGoalFixture {
             .workspace_dir(path.to_path_buf());
         if matches!(
             script,
-            FixtureScript::SwitchReceipts | FixtureScript::LocalStop
+            FixtureScript::SwitchReceipts | FixtureScript::LocalStop | FixtureScript::AskUser
         ) {
             builder = builder.security(security).provider_switch_config(
                 crate::agent::agent::ProviderSwitchConfig {
@@ -2047,6 +2065,10 @@ pub(crate) async fn assert_active_goal_scenario_with_objective(
         diagnostics::assert_diagnostics(fixture, transport, remote).await;
         return;
     }
+    if scenario == ResumeScenario::AskUser {
+        input::assert_input_selection(fixture, transport, remote).await;
+        return;
+    }
     if scenario == ResumeScenario::LocalStop {
         receipts::assert_local_stop(fixture, transport, remote).await;
         return;
@@ -2087,6 +2109,14 @@ pub(crate) async fn assert_active_goal_scenario_with_objective(
     let initialized = transport.receive().await;
     assert_eq!(initialized["id"], 1);
     assert!(initialized["error"].is_null(), "{initialized}");
+    assert!(initialized["result"].get("goalInputSelection").is_none());
+    if scenario == ResumeScenario::Answered {
+        transport.send("session/goal", json!({
+            "session_id":SESSION_ID, "command":"/goal resume choose", "expected_request_id":"unsupported"
+        }), 31).await;
+        let rejected = transport.receive().await;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    }
     if scenario == ResumeScenario::PrefixMatchesObjective {
         let prefix = [
             ChatMessage::user(objective),

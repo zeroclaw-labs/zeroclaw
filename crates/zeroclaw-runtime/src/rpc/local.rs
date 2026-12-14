@@ -2378,6 +2378,17 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn goal_ask_user_selection_over_local_ipc() {
+        active_goal_local_fixture(
+            "rpc::local::tests::goal_ask_user_selection_over_local_ipc",
+            crate::rpc::goal_transport_test_support::OBJECTIVE,
+            crate::rpc::goal_transport_test_support::ResumeScenario::AskUser,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn goal_budget_control_waits_for_the_turn_over_local_ipc() {
         exercise_goal_boundary_over_local_ipc("/goal budget set --tokens 100", None).await;
     }
@@ -6105,6 +6116,11 @@ mod tests {
                 == crate::rpc::goal_transport_test_support::ResumeScenario::LocalStop =>
             {
                 ActiveGoalFixture::with_local_stop(tmp.path()).await
+            }
+            None if scenario
+                == crate::rpc::goal_transport_test_support::ResumeScenario::AskUser =>
+            {
+                ActiveGoalFixture::with_ask_user(tmp.path()).await
             }
             None if scenario
                 == crate::rpc::goal_transport_test_support::ResumeScenario::RecallNoneControl =>

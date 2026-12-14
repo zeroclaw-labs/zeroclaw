@@ -14,7 +14,7 @@ pub use zeroclaw_rpc_proto::types::*;
 /// Project the controller reply without exposing any of its runtime types.
 pub(crate) fn goal_response_wire(
     response: &zeroclaw_goal::control::GoalResponse,
-    objective_egress: Option<&zeroclaw_config::schema::LeakDetectionConfig>,
+    response_egress: Option<&zeroclaw_config::schema::LeakDetectionConfig>,
 ) -> GoalResponseWire {
     use GoalResponseWire as W;
     use zeroclaw_goal::control::{GoalPendingAction, GoalQueuedControl, GoalResponse as R};
@@ -39,8 +39,16 @@ pub(crate) fn goal_response_wire(
             GoalPendingAction::Cancel => GoalPendingActionWire::Cancel,
         }),
         R::Started(status) => W::Started(goal_status_wire(status)),
-        R::Status(status) => W::Status(goal_status_with_objective(status, objective_egress)),
-        R::Objective(objective) => match objective_egress {
+        R::Status(status) => {
+            let mut wire = goal_status_with_objective(status, response_egress);
+            wire.pending_input = status
+                .pending_input
+                .as_ref()
+                .zip(response_egress)
+                .and_then(|(input, config)| goal_pending_input_wire(input, config));
+            W::Status(wire)
+        }
+        R::Objective(objective) => match response_egress {
             Some(config) => W::Objective(crate::security::scrub_goal_objective(objective, config)),
             None => W::Stale,
         },
@@ -52,8 +60,41 @@ pub(crate) fn goal_response_wire(
         R::Resumed(status) => W::Resumed(goal_status_wire(status)),
         R::Cancelled(status) => W::Cancelled(goal_status_wire(status)),
         R::AlreadyCancelled(status) => W::AlreadyCancelled(goal_status_wire(status)),
-        R::Terminal(status) => W::Terminal(goal_status_with_objective(status, objective_egress)),
+        R::Terminal(status) => W::Terminal(goal_status_with_objective(status, response_egress)),
     }
+}
+
+pub(super) fn scrub_goal_candidate(
+    text: &str,
+    config: &zeroclaw_config::schema::LeakDetectionConfig,
+) -> String {
+    let guarded = zeroclaw_providers::scrub_secret_patterns(text);
+    let guarded = crate::security::scrub_with_config(&guarded, config);
+    crate::agent::turn::scrub_credentials(&guarded)
+}
+
+fn goal_pending_input_wire(
+    input: &zeroclaw_goal::GoalPendingInput,
+    config: &zeroclaw_config::schema::LeakDetectionConfig,
+) -> Option<GoalPendingInputWire> {
+    // Guard both renderings: a match can span the component boundaries, or
+    // be anchored to the beginning of an individual option. A redacted option
+    // must never submit a value different from what the operator saw.
+    let rendered = input.render(&crate::i18n::get_required_cli_string(
+        "goal-mode-input-heading",
+    ));
+    if [&rendered, &input.question]
+        .into_iter()
+        .chain(&input.choices)
+        .any(|text| scrub_goal_candidate(text, config) != *text)
+    {
+        return None;
+    }
+    Some(GoalPendingInputWire {
+        request_id: input.request_id.clone(),
+        question: input.question.clone(),
+        choices: input.choices.clone(),
+    })
 }
 
 fn goal_status_with_objective(
@@ -76,6 +117,7 @@ fn goal_status_wire(status: &zeroclaw_goal::control::GoalStatusProjection) -> Go
     GoalStatusWire {
         task_id: status.task_id.clone(),
         objective: None,
+        pending_input: None,
         status: match status.status {
             TaskStatus::Running => GoalTaskStatusWire::Running,
             TaskStatus::Paused => GoalTaskStatusWire::Paused,
@@ -389,6 +431,27 @@ rpc_type! {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn goal_input_projection_withholds_changed_questions_and_choices() {
+        let config = zeroclaw_config::schema::LeakDetectionConfig::default();
+        let mut input = zeroclaw_goal::GoalPendingInput {
+            request_id: "fixture-request".into(),
+            question: "Which option?".into(),
+            choices: vec!["First".into(), "Second".into()],
+        };
+        assert_eq!(
+            goal_pending_input_wire(&input, &config).unwrap().choices,
+            input.choices
+        );
+        let marker = ["sk", "_live_", "0123456789abcdefghijklmnopqrstuv"].concat();
+        input.choices[1].clone_from(&marker);
+        assert!(goal_pending_input_wire(&input, &config).is_none());
+        input.choices.clear();
+        input.question = format!("Use {marker}?");
+        assert!(goal_pending_input_wire(&input, &config).is_none());
+        assert!(!scrub_goal_candidate(&input.render("Question"), &config).contains(&marker));
+    }
 
     #[test]
     fn goal_status_wire_preserves_known_totals_and_incomplete_qualification() {

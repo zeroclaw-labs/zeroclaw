@@ -1088,6 +1088,8 @@ pub struct RpcDispatcher {
     client_reply_occurrence: bool,
     /// This registration can distinguish asynchronous Goal output from its own prompt.
     client_goal_stream_ownership: bool,
+    /// Negotiated independently of live elicitation, never inherited on reconnect.
+    client_goal_input_selection: bool,
     /// Generation token for the transport connection that accepted work.
     /// Every detached prompt is linked to it and drained before teardown.
     connection_cancel: CancellationToken,
@@ -1289,6 +1291,7 @@ impl RpcDispatcher {
             client_elicitation_caps: zeroclaw_api::elicitation::ElicitationCapabilities::default(),
             client_reply_occurrence: false,
             client_goal_stream_ownership: false,
+            client_goal_input_selection: false,
             connection_cancel,
             owns_connection: true,
             connection_activity: None,
@@ -1839,6 +1842,10 @@ pub(super) struct GoalSessionAuthorization {
 impl GoalSessionAuthorization {
     pub(super) fn frame_destination(&self) -> Arc<GoalFrameDestination> {
         GoalFrameDestination::new(&self.dispatcher)
+    }
+
+    pub(super) fn supports_input_selection(&self) -> bool {
+        self.dispatcher.client_goal_input_selection
     }
 
     pub(super) fn issuing_connection_open(&self) -> bool {
@@ -4322,6 +4329,7 @@ impl RpcDispatcher {
             client_elicitation_caps: self.client_elicitation_caps,
             client_reply_occurrence: self.client_reply_occurrence,
             client_goal_stream_ownership: self.client_goal_stream_ownership,
+            client_goal_input_selection: self.client_goal_input_selection,
             connection_cancel: self.connection_cancel.clone(),
             owns_connection: false,
             // Shared, not re-created: this handle is moved into the spawned
@@ -5250,8 +5258,10 @@ impl RpcDispatcher {
                     .is_some_and(Value::is_object)
         };
         let goal_available = native_capability("goalStreamOwnership");
+        let input_selection = goal_available && native_capability("goalInputSelection");
         self.client_reply_occurrence = native_capability("replyOccurrence");
         self.client_goal_stream_ownership = goal_available;
+        self.client_goal_input_selection = input_selection;
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -5289,6 +5299,7 @@ impl RpcDispatcher {
             tui_id: Some(tui_id),
             tui_sig,
             capabilities,
+            goal_input_selection: input_selection.then_some(GoalInputSelection {}),
             commands,
             auth_methods: self.ctx.auth.provider_names(),
             principal_id: Some(principal_id),
@@ -9852,6 +9863,24 @@ impl RpcDispatcher {
                 "That is not a valid Goal command. Use /goal help to see the supported commands.",
             )
         })?;
+        // Serde accepts both named and positional structs. Explicit null on
+        // either path must not silently downgrade a selection to plain resume.
+        if (params.get("expected_request_id").is_some() || params.get(2).is_some())
+            && (!self.client_goal_input_selection
+                || req
+                    .expected_request_id
+                    .as_deref()
+                    .is_none_or(|id| id.trim().is_empty())
+                || !matches!(
+                    &command,
+                    zeroclaw_commands::goal::GoalCommand::Resume { response: Some(_) }
+                ))
+        {
+            return Err(rpc_err(
+                INVALID_PARAMS,
+                crate::i18n::get_required_cli_string("rpc-goal-invalid-selection"),
+            ));
+        }
         let authorization = GoalSessionAuthorization::new(
             self.spawn_handle(),
             GoalCommandPurpose::for_command(&command),
@@ -9888,7 +9917,7 @@ impl RpcDispatcher {
         let submission = self
             .ctx
             .goal_runtime
-            .submit(Arc::clone(&self.ctx), driver, command)
+            .submit(Arc::clone(&self.ctx), driver, command, req.expected_request_id)
             .await
             .map_err(|error| {
                 ::zeroclaw_log::record!(
@@ -9909,10 +9938,12 @@ impl RpcDispatcher {
                     "Goal Mode could not complete that command. Try again. If the problem continues, ask an operator to check the configuration and logs.",
                 )
             })?;
-        let objective_egress = match submission.response() {
+        let response_egress = match submission.response() {
             zeroclaw_goal::GoalResponse::Objective(_) => true,
-            zeroclaw_goal::GoalResponse::Status(status)
-            | zeroclaw_goal::GoalResponse::Terminal(status) => status.objective.is_some(),
+            zeroclaw_goal::GoalResponse::Status(status) => {
+                status.objective.is_some() || status.pending_input.is_some()
+            }
+            zeroclaw_goal::GoalResponse::Terminal(status) => status.objective.is_some(),
             _ => false,
         }
         .then(|| {
@@ -9925,7 +9956,7 @@ impl RpcDispatcher {
         let result = match to_result(SessionGoalResult {
             response: super::types::goal_response_wire(
                 submission.response(),
-                objective_egress.as_ref(),
+                response_egress.as_ref(),
             ),
             resume_wait: submission.resume_wait(),
         }) {
@@ -23626,10 +23657,11 @@ pub(crate) mod connection_test_support {
             "auth_token": auth_token,
         });
         if negotiated {
-            init["clientCapabilities"] = json!({ "replyOccurrence": {} });
+            init["clientCapabilities"] = json!({ "replyOccurrence": {}, "goalInputSelection": {} });
         }
         let initialized = peer.result(Method::Initialize, init, 1).await;
         assert_eq!(initialized["tui_id"], OCCURRENCE_OWNER);
+        assert!(initialized.get("goalInputSelection").is_none());
         assert!(
             initialized["capabilities"]
                 .as_array()
@@ -25121,6 +25153,7 @@ pub(crate) mod connection_test_support {
                 response: GoalResponse::BudgetUpdated(GoalStatusWire {
                     task_id: "budget-observer-task".into(),
                     objective: None,
+                    pending_input: None,
                     status: crate::rpc::types::GoalTaskStatusWire::Running,
                     execution_epoch: 3,
                     token_limit: Some(1), cost_limit_usd: None,
@@ -51301,6 +51334,7 @@ mod tests {
             tui_id: None,
             tui_sig: None,
             capabilities: vec![],
+            goal_input_selection: None,
             commands: vec![],
             auth_methods: Vec::new(),
             principal_id: None,

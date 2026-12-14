@@ -2374,6 +2374,16 @@ mod accept_error_tests {
     }
 
     #[tokio::test]
+    async fn goal_ask_user_selection_over_wss() {
+        active_goal_wss_fixture(
+            "rpc::wss::accept_error_tests::goal_ask_user_selection_over_wss",
+            crate::rpc::goal_transport_test_support::OBJECTIVE,
+            crate::rpc::goal_transport_test_support::ResumeScenario::AskUser,
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn goal_budget_control_waits_for_the_turn_over_wss() {
         exercise_goal_boundary_over_wss("/goal budget set --tokens 100", None).await;
     }
@@ -6480,6 +6490,10 @@ mod accept_error_tests {
                 _,
                 crate::rpc::goal_transport_test_support::ResumeScenario::LocalStop,
             ) => ActiveGoalFixture::with_local_stop(tmp.path()).await,
+            GoalWssScenario::Continuity(
+                _,
+                crate::rpc::goal_transport_test_support::ResumeScenario::AskUser,
+            ) => ActiveGoalFixture::with_ask_user(tmp.path()).await,
             GoalWssScenario::Continuity(
                 _,
                 crate::rpc::goal_transport_test_support::ResumeScenario::RecallNoneControl,

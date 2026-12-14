@@ -1527,6 +1527,10 @@
         ],
         "type": "string"
       },
+      "GoalInputSelection": {
+        "description": "Acknowledges request-bound Goal selections on this connection only.",
+        "type": "object"
+      },
       "GoalPauseReasonWire": {
         "enum": [
           "operator_paused",
@@ -1551,6 +1555,29 @@
           "cancel"
         ],
         "type": "string"
+      },
+      "GoalPendingInputWire": {
+        "description": "An authorized, display-safe projection of a durable input pause.",
+        "properties": {
+          "choices": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "question": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "question",
+          "choices"
+        ],
+        "type": "object"
       },
       "GoalQueuedControlWire": {
         "enum": [
@@ -1912,6 +1939,17 @@
               }
             ]
           },
+          "pending_input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GoalPendingInputWire"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only present on negotiated status reads, never on lifecycle notifications."
+          },
           "resumable": {
             "type": "boolean"
           },
@@ -2254,6 +2292,17 @@
               "$ref": "#/components/schemas/CommandDescriptor"
             },
             "type": "array"
+          },
+          "goalInputSelection": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GoalInputSelection"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Independent of ordinary elicitation and the method catalogue."
           },
           "principal_id": {
             "description": "Canonical principal id this connection is bound to.",
@@ -4000,6 +4049,13 @@
         "properties": {
           "command": {
             "type": "string"
+          },
+          "expected_request_id": {
+            "description": "Required on interactive selections. Omit for manually entered commands.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "session_id": {
             "type": "string"
@@ -5923,6 +5979,17 @@
           "required": true,
           "schema": {
             "type": "string"
+          }
+        },
+        {
+          "name": "expected_request_id",
+          "required": false,
+          "schema": {
+            "description": "Required on interactive selections. Omit for manually entered commands.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       ],
