@@ -251,17 +251,25 @@ fn detect_best_backend_with(
         if is_available(SelectedSandboxBackend::Firejail) {
             return SelectedSandboxBackend::Firejail;
         }
-    }
 
-    #[cfg(target_os = "macos")]
-    {
+        // Bubblewrap stays *behind* firejail on purpose: it declares
+        // `coding_cli_unsupported_reason`, so preferring it would reject coding
+        // CLI commands that firejail runs. It is still worth offering as the
+        // last resort, because several distributions ship firejail without its
+        // setuid bit — there it cannot create its lockfile and is unavailable
+        // to a non-root daemon, while `bwrap` runs unprivileged. Without this
+        // the auto posture reports "no sandbox" on such a host even though a
+        // working one is installed.
         #[cfg(feature = "sandbox-bubblewrap")]
         {
             if is_available(SelectedSandboxBackend::Bubblewrap) {
                 return SelectedSandboxBackend::Bubblewrap;
             }
         }
+    }
 
+    #[cfg(target_os = "macos")]
+    {
         if is_available(SelectedSandboxBackend::SandboxExec) {
             return SelectedSandboxBackend::SandboxExec;
         }
@@ -1148,6 +1156,22 @@ mod tests {
         );
         // If Docker is available, it will be selected; if not, NoopSandbox fallback.
         assert!(sandbox.is_available());
+    }
+
+    /// Where firejail is unavailable — several distributions ship it without
+    /// its setuid bit, so it cannot even create its lockfile under a normal
+    /// user — bubblewrap is offered as the last resort instead of reporting no
+    /// sandbox at all. It used to be offered under macOS only, where `bwrap`
+    /// does not exist, so this host had no sandbox despite having a working one
+    /// installed.
+    #[cfg(all(target_os = "linux", feature = "sandbox-bubblewrap"))]
+    #[test]
+    fn native_runtime_uses_bubblewrap_when_firejail_is_unavailable() {
+        let selected = detect_best_backend_with(RuntimeKind::Native, |backend| {
+            matches!(backend, SelectedSandboxBackend::Bubblewrap)
+        });
+
+        assert_eq!(selected, SelectedSandboxBackend::Bubblewrap);
     }
 
     #[test]
