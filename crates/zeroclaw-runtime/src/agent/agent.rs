@@ -5489,15 +5489,15 @@ impl Agent {
                     self.readmit_prepared_steering(pending, &turn_id)
                 }
             };
-            if !steering_messages.is_empty() {
-                if let Some(evidence) = evidence {
-                    // A prior round may have produced a model final before the
-                    // wrapper discovered steering. Only the final after this
-                    // correction is evidence for the logical turn.
-                    evidence.clear_model_final();
-                    for (input, _) in &steering_messages {
-                        evidence.apply_steering(input);
-                    }
+            if !steering_messages.is_empty()
+                && let Some(evidence) = evidence
+            {
+                // A prior round may have produced a model final before the
+                // wrapper discovered steering. Only the final after this
+                // correction is evidence for the logical turn.
+                evidence.clear_model_final();
+                for (input, _) in &steering_messages {
+                    evidence.apply_steering(input);
                 }
             }
             round_added.extend(steering_messages.into_iter().map(|(_, message)| message));

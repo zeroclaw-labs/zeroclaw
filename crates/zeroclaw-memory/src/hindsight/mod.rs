@@ -1313,6 +1313,11 @@ mod service_tests {
     #[tokio::test]
     #[ignore = "requires explicitly provisioned local Hindsight with all models"]
     async fn real_local_retain_recall_reflect_and_principal_isolation() {
+        // Other backends also run this crate's ignored tests in CI.
+        if std::env::var_os("ZEROCLAW_TEST_HINDSIGHT_URL").is_none() {
+            eprintln!("Skipping live Hindsight test without ZEROCLAW_TEST_HINDSIGHT_URL");
+            return;
+        }
         let d = tempfile::tempdir().unwrap();
         let mut config = zeroclaw_config::schema::Config {
             data_dir: d.path().into(),

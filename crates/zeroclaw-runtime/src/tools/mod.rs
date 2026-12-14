@@ -19,7 +19,7 @@ mod delegate_activity;
 mod delegate_progress;
 pub mod deliver_file;
 pub mod file_read;
-pub mod hindsight;
+use zeroclaw_tools::hindsight;
 pub mod model_switch;
 pub mod param_options;
 #[cfg(feature = "plugins-wasm")]

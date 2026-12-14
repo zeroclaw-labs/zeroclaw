@@ -760,6 +760,11 @@ mod managed_service_tests {
     #[tokio::test]
     #[ignore = "requires an explicitly provisioned local runtime and configured generative provider"]
     async fn real_managed_lifecycle_and_recall_ranking_benchmark() {
+        // Other backends also run this crate's ignored tests in CI.
+        if std::env::var_os("ZEROCLAW_TEST_HINDSIGHT_MANAGED_ROOT").is_none() {
+            eprintln!("Skipping live Hindsight test without ZEROCLAW_TEST_HINDSIGHT_MANAGED_ROOT");
+            return;
+        }
         let mut config = Config::load_or_init().await.unwrap();
         let data = tempfile::tempdir().unwrap();
         config.data_dir = data.path().into();

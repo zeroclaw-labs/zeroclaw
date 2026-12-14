@@ -352,3 +352,5 @@ tool-send-via-param-background-target =
 
 tool-send-via-param-background-body =
     Required non-empty message content to send immediately.
+tool-hindsight-tool-reflect = Reason across my long-term memories using Hindsight reflection and supporting references. The result is generated synthesis, not independently verified fact.
+tool-hindsight-query-required = A nonempty memory query is required.

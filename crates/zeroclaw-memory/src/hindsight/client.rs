@@ -372,6 +372,11 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires an explicitly selected Hindsight service"]
     async fn real_external_service_accepts_and_tracks_a_retain() -> anyhow::Result<()> {
+        // Other backends also run this crate's ignored tests in CI.
+        if std::env::var_os("ZEROCLAW_TEST_HINDSIGHT_URL").is_none() {
+            eprintln!("Skipping live Hindsight test without ZEROCLAW_TEST_HINDSIGHT_URL");
+            return Ok(());
+        }
         let client = Client::new(&HindsightConfig {
             mode: zeroclaw_config::hindsight::RuntimeMode::External,
             api_url: std::env::var("ZEROCLAW_TEST_HINDSIGHT_URL")?,

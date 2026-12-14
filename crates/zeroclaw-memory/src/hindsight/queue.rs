@@ -312,6 +312,11 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires an explicitly selected Hindsight service with a model-backed worker"]
     async fn real_deferred_turn_reaches_recall_after_restart() -> anyhow::Result<()> {
+        // Other backends also run this crate's ignored tests in CI.
+        if std::env::var_os("ZEROCLAW_TEST_HINDSIGHT_URL").is_none() {
+            eprintln!("Skipping live Hindsight test without ZEROCLAW_TEST_HINDSIGHT_URL");
+            return Ok(());
+        }
         use super::super::{HindsightMemory, retention::Control};
         use std::time::Duration;
 

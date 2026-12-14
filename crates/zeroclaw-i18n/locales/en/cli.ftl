@@ -1874,8 +1874,6 @@ cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
 
-cli-hindsight-tool-reflect = Reason across my long-term memories using Hindsight reflection and supporting references. The result is generated synthesis, not independently verified fact.
-cli-hindsight-query-required = A nonempty memory query is required.
 
 cli-memory-status-about = Show backend availability and durable delivery diagnostics
 cli-memory-health-about = Check the configured memory service

@@ -12,7 +12,7 @@ impl HindsightTool {
     pub fn new(memory: Arc<dyn Memory>) -> Self {
         Self {
             memory,
-            description: crate::i18n::get_required_cli_string("cli-hindsight-tool-reflect"),
+            description: crate::i18n::get_required_tool_string("tool-hindsight-tool-reflect"),
         }
     }
 }
@@ -43,8 +43,8 @@ impl Tool for HindsightTool {
             .and_then(Value::as_str)
             .filter(|q| !q.trim().is_empty())
             .ok_or_else(|| {
-                anyhow::Error::msg(crate::i18n::get_required_cli_string(
-                    "cli-hindsight-query-required",
+                anyhow::Error::msg(crate::i18n::get_required_tool_string(
+                    "tool-hindsight-query-required",
                 ))
             })?;
         let entries = self.memory.reflect(query).await?;
