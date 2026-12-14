@@ -64,6 +64,9 @@ pub(crate) fn collect_tool_results(
     let mut individual_results: Vec<ToolRoundResult> = Vec::new();
     let mut detection_relevant_output = String::new();
     let mut loop_stop = None;
+    // A terminal input request must still collect every result, but there is
+    // no next model iteration to warn, recover or stop for repetition.
+    let terminal_question = zeroclaw_goal::child_fence::pending_input().is_some();
     // Use enumerate *before* filter_map so result_index stays aligned with
     // tool_calls even when some ordered_results entries are None.
     for (result_index, (tool_name, tool_call_id, outcome)) in ordered_results
@@ -71,7 +74,10 @@ pub(crate) fn collect_tool_results(
         .enumerate()
         .filter_map(|(i, opt)| opt.map(|v| (i, v)))
     {
-        if loop_stop.is_none() && !loop_ignore_tools.contains(tool_name.as_str()) {
+        if !terminal_question
+            && loop_stop.is_none()
+            && !loop_ignore_tools.contains(tool_name.as_str())
+        {
             if outcome.success {
                 detection_relevant_output.push_str(&outcome.output);
             }

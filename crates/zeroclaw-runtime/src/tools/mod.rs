@@ -19,6 +19,7 @@ mod delegate_activity;
 mod delegate_progress;
 pub mod deliver_file;
 pub mod file_read;
+pub(crate) mod goal_ask_user;
 pub(crate) mod model_call_gate;
 pub mod model_switch;
 pub mod param_options;
@@ -3416,10 +3417,10 @@ fn all_tools_with_runtime_on_thread(
         .then(|| Arc::clone(&ask_user_tool_handle));
     register_tool!(
         "ask_user",
-        Arc::new(AskUserTool::new(
+        Arc::new(goal_ask_user::GoalAwareAskUser(AskUserTool::new(
             security.clone(),
             Arc::clone(&ask_user_tool_handle)
-        ))
+        )))
     );
 
     if select_tool!("send_via") {

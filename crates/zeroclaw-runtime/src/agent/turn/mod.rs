@@ -840,6 +840,43 @@ fn refresh_scoped_tool_protocol_prompt(
     });
 }
 
+/// Channel text protocols can have a startup-built catalog. Update only an
+/// existing native description on the request copy, never the cached prompt,
+/// the history, or the set of tools advertised by the owner.
+fn refresh_goal_question_description(
+    messages: &mut [ChatMessage],
+    specs: &[crate::tools::ToolSpec],
+) {
+    if !root_goal_turn() {
+        return;
+    }
+    let Some(spec) = specs.iter().find(|spec| spec.name == "ask_user") else {
+        return;
+    };
+    let ordinary = crate::tools::AskUserTool::description_for_goal(false);
+    if spec.description == ordinary
+        || spec.description != crate::tools::AskUserTool::description_for_goal(true)
+    {
+        return;
+    }
+    // build_tool_instructions also runs without an outer "## Tools" section.
+    let protocol = crate::agent::tool_call_format::TOOL_CALL_PROTOCOL_INSTRUCTIONS;
+    let line = format!("\n**ask_user**: {ordinary}\nParameters: `");
+    if let Some(system) = messages.iter_mut().find(|msg| msg.role == "system")
+        && let Some((prefix, tools)) = system.content.split_once(protocol)
+        && tools.starts_with("### Available Tools\n")
+        && let Some(offset) = tools
+            .split("\n## ")
+            .next()
+            .and_then(|list| list.find(&line))
+    {
+        let start = prefix.len() + protocol.len() + offset + "\n**ask_user**: ".len();
+        system
+            .content
+            .replace_range(start..start + ordinary.len(), &spec.description);
+    }
+}
+
 fn tool_section_bounds(prompt: &str) -> Option<std::ops::Range<usize>> {
     let start = prompt.find("## Tools\n")?;
     let following = &prompt[start..];
@@ -3269,6 +3306,9 @@ async fn run_tool_call_loop_body<'a>(
                     .map(|message| message.content.as_str()),
             );
         }
+        if !use_native_tools && !strict_tool_parsing {
+            refresh_goal_question_description(&mut provider_request_messages, tool_specs);
+        }
         if policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
             && apply_single_tool_round_prompt(&mut provider_request_messages)
         {
@@ -3440,6 +3480,9 @@ async fn run_tool_call_loop_body<'a>(
                             .find(|message| message.role == "system")
                             .map(|message| message.content.as_str()),
                     );
+                }
+                if !use_native_tools && !strict_tool_parsing {
+                    refresh_goal_question_description(&mut trimmed_post_hook, tool_specs);
                 }
                 if policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single {
                     apply_single_tool_round_prompt(&mut trimmed_post_hook);
@@ -4748,7 +4791,8 @@ async fn run_tool_call_loop_body<'a>(
         if !execution_cardinality_valid && let Some(phase) = goal_phase.as_mut() {
             *phase = GoalToolPhase::Invalid;
         }
-        let cancelled_mid_batch = cancelled_in_preparation
+        let requested_input = zeroclaw_goal::child_fence::pending_input();
+        let interrupted_batch = cancelled_in_preparation
             || executed_slots.iter().any(Option::is_none)
             || !execution_cardinality_valid;
 
@@ -4801,7 +4845,8 @@ async fn run_tool_call_loop_body<'a>(
 
         let repetition_disposition = if let Some(guard) = repetition_guard.filter(|_| {
             pacing.loop_detection_enabled
-                && !cancelled_mid_batch
+                && !interrupted_batch
+                && requested_input.is_none()
                 && executed_completed_outcomes
                     .iter()
                     .all(|slot| slot.outcome.terminal_error.is_none())
@@ -4841,7 +4886,7 @@ async fn run_tool_call_loop_body<'a>(
         let stopped_delegate = child_terminal_error
             .as_ref()
             .is_some_and(zeroclaw_goal::accounting::GoalOperationFenced::is_delegate_pause);
-        if cancelled_mid_batch {
+        if interrupted_batch {
             // Completed calls already received their after hook; every other
             // executable context of the batch was interrupted before
             // post-execution handling and gets exactly one abandonment.
@@ -4889,7 +4934,11 @@ async fn run_tool_call_loop_body<'a>(
             // ToolResult was never emitted by the executor. A parallel call that
             // completed before the cancellation already emitted its real result;
             // re-emitting here would flip its card from completed to interrupted.
-            if !stopped_delegate && let Some(tx) = ctx.event_tx {
+            // A sequential Goal question stops before any trailing card opens.
+            if !stopped_delegate
+                && requested_input.is_none()
+                && let Some(tx) = ctx.event_tx
+            {
                 let completed: std::collections::HashSet<usize> =
                     executed_completed_indices.iter().copied().collect();
                 for (call_idx, call) in executable_indices.iter().zip(executable_calls.iter()) {
@@ -4941,7 +4990,7 @@ async fn run_tool_call_loop_body<'a>(
         let admitted_goal_batch = pending_goal_tool_batch.is_some();
         let defer_loop_break = admitted_goal_batch
             && goal_phase.is_some()
-            && !cancelled_mid_batch
+            && !interrupted_batch
             && child_terminal_error.is_none()
             && !crate::sop::executor::step_capture_active();
         let collection = collect_tool_results(
@@ -5006,7 +5055,8 @@ async fn run_tool_call_loop_body<'a>(
         }
 
         let mut local_repetition_stop = None;
-        if !cancelled_mid_batch
+        if !interrupted_batch
+            && requested_input.is_none()
             && child_terminal_error.is_none()
             && loop_stop.is_none()
             && repetition_guard.is_none()
@@ -5045,7 +5095,12 @@ async fn run_tool_call_loop_body<'a>(
         }
 
         if let Some(batch) = pending_goal_tool_batch {
-            batch.settle()?;
+            if let Err(error) = batch.settle() {
+                let pending = std::collections::VecDeque::from(
+                    crate::sop::executor::drain_live_actions(&live_sop_queue),
+                );
+                return Err(stop_goal_live_sop_actions(None, &pending, error));
+            }
             crate::agent::goal_delegate::paired_tools(paired_successes, paired_failures);
         }
 
@@ -5160,7 +5215,49 @@ async fn run_tool_call_loop_body<'a>(
                 zeroclaw_goal::accounting::GoalOperationFenced::NOT_RUNNING.into(),
             ));
         }
-        if cancelled_mid_batch || root_deadline_elapsed {
+        if let Some(request) = requested_input {
+            // Finish queued work through its owner, without driving another
+            // step. A settlement failure is not a successful input pause.
+            let pending = std::collections::VecDeque::from(
+                crate::sop::executor::drain_live_actions(&live_sop_queue),
+            );
+            let diagnostics = settle_goal_live_sop_actions(None, &pending);
+            if !diagnostics.is_empty() {
+                zeroclaw_goal::control::invalidate_goal_parent_checkpoint();
+                return Err(attach_goal_sop_cleanup_diagnostics(
+                    anyhow::Error::msg("Failed to settle SOP actions before requesting Goal input"),
+                    diagnostics,
+                ));
+            }
+            if root_deadline_elapsed
+                || cancellation_token
+                    .as_ref()
+                    .is_some_and(|token| token.is_cancelled())
+            {
+                return Err(ToolLoopCancelled.into());
+            }
+            let question = request.render(&crate::i18n::get_required_cli_string(
+                "goal-mode-input-heading",
+            ));
+            // Native Chat binds the chunk to its canonical row. Matrix
+            // finalizes the draft with the complete guarded reply; adding a
+            // text delta would append the question to prior tool narration.
+            let occurrence = turn_state.push_terminal_reply(
+                question.clone(),
+                true,
+                native_replies.as_deref_mut(),
+                None,
+            );
+            events::emit_posthoc_turn_chunk_with_occurrence(
+                event_tx.as_ref(),
+                &question,
+                occurrence,
+            )
+            .await;
+            *history_has_trim_breadcrumb = turn_state.crumb_present;
+            return Ok(question);
+        }
+        if interrupted_batch || root_deadline_elapsed {
             return Err(ToolLoopCancelled.into());
         }
 
@@ -5862,6 +5959,17 @@ fn stop_goal_live_sop_actions(
     pending: &std::collections::VecDeque<crate::sop::executor::QueuedSopAction>,
     primary: anyhow::Error,
 ) -> anyhow::Error {
+    attach_goal_sop_cleanup_diagnostics(primary, settle_goal_live_sop_actions(current, pending))
+}
+
+fn settle_goal_live_sop_actions(
+    current: Option<(
+        &crate::sop::executor::QueuedSopAction,
+        &str,
+        crate::sop::engine::OrphanedRunSettlement,
+    )>,
+    pending: &std::collections::VecDeque<crate::sop::executor::QueuedSopAction>,
+) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut diagnostics = Vec::new();
     if let Some((current, run_id, settlement)) = current {
@@ -5896,7 +6004,7 @@ fn stop_goal_live_sop_actions(
             diagnostics.push(format!("Goal SOP queued cleanup for {run_id}: {error:#}"));
         }
     }
-    attach_goal_sop_cleanup_diagnostics(primary, diagnostics)
+    diagnostics
 }
 
 /// Preserve the original Goal stop while attaching any SOP cleanup failures.
@@ -18593,6 +18701,202 @@ mod tool_lifecycle_abandonment_tests {
         let mut response = phase_response(Vec::new());
         response.text = Some(text);
         response
+    }
+
+    #[tokio::test]
+    async fn goal_ask_user_pairs_interrupted_tail_and_finishes_without_another_request() {
+        for prompt in [false, true] {
+            let provider = RecordingScriptedProvider {
+                inner: ScriptedProvider {
+                    responses: Mutex::new(vec![
+                        recovery_response(
+                            prompt,
+                            vec![
+                                tool_call("first", "before", serde_json::json!({})),
+                                tool_call(
+                                    "ask",
+                                    "ask_user",
+                                    serde_json::json!({
+                                        "question": "May I amend the locked plan?",
+                                        "choices": ["Amend it", "Keep it"],
+                                        "channel": "elsewhere", "timeout_secs": 0,
+                                    }),
+                                ),
+                                tool_call("last", "after", serde_json::json!({})),
+                            ],
+                        ),
+                        phase_response(vec![]),
+                    ]),
+                },
+                prompt,
+                requests: Mutex::default(),
+            };
+            let before = Arc::new(AtomicUsize::new(0));
+            let after = Arc::new(AtomicUsize::new(0));
+            let registry = registry_with(vec![
+                Box::new(CountingGoalTool {
+                    name: "before",
+                    calls: before.clone(),
+                    pause: None,
+                }),
+                Box::new(crate::tools::goal_ask_user::GoalAwareAskUser(
+                    crate::tools::AskUserTool::new(Default::default(), Default::default()),
+                )),
+                Box::new(CountingGoalTool {
+                    name: "after",
+                    calls: after.clone(),
+                    pause: None,
+                }),
+            ]);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let hooks = lifecycle_runner(events.clone(), Vec::new());
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            let cached = crate::agent::loop_::build_tool_instructions(&registry);
+            let mut history = vec![
+                ChatMessage::system(cached),
+                ChatMessage::user("Reconcile the plans"),
+            ];
+            let result = zeroclaw_goal::child_fence::scope_goal_parent(scope_goal_phase_fixture(
+                run_scripted_loop_observed(
+                    &provider,
+                    &registry,
+                    &NoopObserver,
+                    Some(&hooks),
+                    &Default::default(),
+                    "goal-ask",
+                    true,
+                    None,
+                    &mut history,
+                    0,
+                    None,
+                    Some(tx),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            ))
+            .await
+            .unwrap();
+            assert_eq!(provider.requests.lock().unwrap().len(), 1);
+            if prompt {
+                let requests = provider.requests.lock().unwrap();
+                let instructions = &requests[0][0].content;
+                assert!(instructions.contains("this Goal needs authorization"));
+                assert!(!instructions.contains("wait for their response"));
+                assert!(history[0].content.contains("wait for their response"));
+            }
+            assert_eq!(before.load(Ordering::SeqCst), 1);
+            assert_eq!(after.load(Ordering::SeqCst), 0);
+            assert!(result.contains("May I amend the locked plan?"));
+            assert!(result.contains("1. Amend it\n2. Keep it"));
+            assert_eq!(history.last().unwrap().role, "assistant");
+            assert_eq!(history.last().unwrap().content, result);
+            let interrupted =
+                crate::i18n::get_required_cli_string("turn-tool-interrupted-before-result");
+            assert_eq!(
+                history
+                    .iter()
+                    .filter(|row| row.content.contains(&interrupted))
+                    .count(),
+                1
+            );
+            if !prompt {
+                let ids: Vec<_> = history.iter().filter(|row| row.role == "tool")
+                    .map(|row| serde_json::from_str::<serde_json::Value>(&row.content).unwrap()["tool_call_id"].clone())
+                    .collect();
+                assert_eq!(ids, ["first", "ask", "last"]);
+            }
+            let mut starts = Vec::new();
+            let mut ends = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    zeroclaw_api::agent::TurnEvent::ToolCall { id, name, args, .. } => {
+                        if name == "ask_user" {
+                            assert_eq!(args, serde_json::json!({}));
+                        }
+                        starts.push(id);
+                    }
+                    zeroclaw_api::agent::TurnEvent::ToolResult { id, .. } => ends.push(id),
+                    _ => {}
+                }
+            }
+            assert_eq!(starts.len(), 2);
+            assert_eq!(starts, ends);
+            let events = events.lock().unwrap();
+            for terminal in [
+                "after:before:goal-ask:0:0",
+                "after:ask_user:goal-ask:0:1",
+                "abandoned:after:goal-ask:0:2",
+            ] {
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|event| event.as_str() == terminal)
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_ask_user_rejects_malformed_denied_nested_and_child_calls() {
+        use crate::tools::{AskUserTool, Tool, goal_ask_user::GoalAwareAskUser};
+        use zeroclaw_goal::child_fence::{pending_input, scope_goal_child, scope_goal_parent};
+        let ask = GoalAwareAskUser(AskUserTool::new(Default::default(), Default::default()));
+        let valid = serde_json::json!({"question":"Proceed?"});
+        let ordinary = ask.execute(valid.clone()).await.unwrap();
+        assert!(ordinary.error.unwrap().contains("not initialized"));
+        scope_goal_parent(scope_goal_phase_fixture(async {
+            assert!(ask.spec().description.contains("Goal"));
+            // A composite calling the registered tool directly is not a parent dispatch.
+            assert!(!ask.execute(valid.clone()).await?.success);
+            scope_goal_child(Box::pin(async {
+                assert!(
+                    !crate::tools::goal_ask_user::direct_dispatch(ask.execute(valid.clone()))
+                        .await
+                        .unwrap()
+                        .success
+                );
+            }))
+            .await;
+            for args in [
+                serde_json::json!({}),
+                serde_json::json!({"question":" "}),
+                serde_json::json!({"question":"Proceed?", "choices":"no"}),
+                serde_json::json!({"question":"Proceed?", "choices":["yes", 1]}),
+                serde_json::json!({"question":"Proceed?", "choices":["yes", " "]}),
+            ] {
+                assert!(
+                    !crate::tools::goal_ask_user::direct_dispatch(ask.execute(args))
+                        .await?
+                        .success
+                );
+            }
+            let denied = GoalAwareAskUser(AskUserTool::new(
+                Arc::new(crate::security::SecurityPolicy {
+                    max_actions_per_hour: 0,
+                    ..Default::default()
+                }),
+                Default::default(),
+            ));
+            assert!(
+                !crate::tools::goal_ask_user::direct_dispatch(denied.execute(valid.clone()))
+                    .await?
+                    .success
+            );
+            assert!(pending_input().is_none());
+            assert!(
+                crate::tools::goal_ask_user::direct_dispatch(ask.execute(valid))
+                    .await?
+                    .success
+            );
+            assert!(pending_input().unwrap().choices.is_empty());
+            Ok(String::new())
+        }))
+        .await
+        .unwrap();
     }
 
     struct RecoveryRewrite(Arc<crate::cost::CostTracker>);

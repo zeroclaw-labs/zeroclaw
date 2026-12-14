@@ -218,7 +218,7 @@ pub(crate) async fn emit_tool_call_pending(
         .send(TurnEvent::ToolCall {
             id: id.to_string(),
             name: call.name.clone(),
-            args: call.arguments.clone(),
+            args: crate::tools::goal_ask_user::event_args(&call.name, &call.arguments).into_owned(),
         })
         .await;
 }

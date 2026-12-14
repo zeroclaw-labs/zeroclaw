@@ -11,6 +11,7 @@
 
 # Keep the DISMISSED status marker literal when translating the surrounding text.
 tool-ask-user-result-dismissed = DISMISSED: the question was closed without a choice.
+tool-ask-user-goal = Ask before acting or claiming completion if this Goal needs authorization, clarification or a decision. Give context and choices. Parent only. Success pauses; not approval. No updates or suggestions.
 # Keep the DISMISSED status marker literal when translating the surrounding text.
 tool-escalate-result-dismissed = DISMISSED: the escalation was closed without a reply.
 

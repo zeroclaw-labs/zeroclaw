@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::approval::ApprovalManager;
 use crate::observability::{Observer, ObserverEvent};
-use crate::tools::{ActivatedToolSet, Tool};
+use crate::tools::{ActivatedToolSet, Tool, goal_ask_user};
 use tokio::sync::mpsc::Sender;
 use zeroclaw_api::agent::{ToolArtifact, TurnEvent};
 use zeroclaw_api::tool::{GoalChildOperationError, ToolExecutionCancelled, ToolExecutionContext};
@@ -241,7 +241,7 @@ pub(crate) fn undispatchable_tool_outcome(
         DispatchResolution::Unavailable => false,
         DispatchResolution::Unknown => true,
     };
-    let full_args = call_arguments.to_string();
+    let full_args = goal_ask_user::event_args(call_name, call_arguments).to_string();
     let tool_call_id_owned = tool_call_id.map(str::to_string);
     record_tool_call_start(
         call_name,
@@ -419,7 +419,8 @@ async fn execute_one_tool_with_provenance(
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
 ) -> Result<CompletedToolExecution> {
-    let full_args = call_arguments.to_string();
+    let event_args = goal_ask_user::event_args(call_name, &call_arguments);
+    let full_args = event_args.to_string();
     let tool_call_id_owned = tool_call_id.map(str::to_string);
     record_tool_call_start(
         call_name,
@@ -479,7 +480,7 @@ async fn execute_one_tool_with_provenance(
             .with_attrs(::serde_json::json!({
                 "tool": call_name,
                 "tool_call_id": tool_call_id,
-                "input": call_arguments,
+                "input": event_args,
             })),
         format!("tool call: {call_name}")
     );
@@ -498,7 +499,7 @@ async fn execute_one_tool_with_provenance(
             .send(TurnEvent::ToolCall {
                 id: event_call_id.clone(),
                 name: call_name.to_string(),
-                args: call_arguments.clone(),
+                args: event_args.as_ref().clone(),
             })
             .await;
     }
@@ -520,6 +521,15 @@ async fn execute_one_tool_with_provenance(
         let call = tool.execute_with_context(call_arguments.clone(), &context);
         if possible_child {
             goal_delegate::track(context.scope_only(call)).await
+        } else if participating
+            && call_name == "ask_user"
+            && matches!(resolved, ResolvedTool::Static(_))
+            && !crate::sop::executor::step_capture_active()
+        {
+            (
+                goal_ask_user::direct_dispatch(context.run(call)).await,
+                None,
+            )
         } else {
             (context.run(call).await, None)
         }
@@ -583,7 +593,7 @@ async fn execute_one_tool_with_provenance(
                         .with_attrs(::serde_json::json!({
                             "tool": call_name,
                             "tool_call_id": tool_call_id,
-                            "input": call_arguments,
+                            "input": event_args,
                             "output": r.output,
                         })),
                         format!("tool result: {call_name}")
@@ -598,7 +608,7 @@ async fn execute_one_tool_with_provenance(
                             .with_attrs(::serde_json::json!({
                                 "tool": call_name,
                                 "tool_call_id": tool_call_id,
-                                "input": call_arguments,
+                                "input": event_args,
                                 "error": r.error.clone().unwrap_or_default(),
                                 "output": r.output,
                             })),
@@ -735,7 +745,7 @@ async fn execute_one_tool_with_provenance(
                         .with_attrs(::serde_json::json!({
                             "tool": call_name,
                             "tool_call_id": tool_call_id,
-                            "input": call_arguments,
+                            "input": event_args,
                             "error": format!("{e:?}"),
                         })),
                     format!("tool error: {call_name}")
@@ -987,7 +997,7 @@ pub(crate) async fn execute_tools_sequential(
         };
         let fatal = outcome.outcome.terminal_error.is_some();
         slots.push(Some(outcome));
-        if fatal {
+        if fatal || zeroclaw_goal::child_fence::pending_input().is_some() {
             break;
         }
     }

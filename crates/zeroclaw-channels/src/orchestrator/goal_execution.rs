@@ -1184,6 +1184,13 @@ impl MatrixGoalExecutionLease {
         } else {
             delivered
         };
+        let delivered = if zeroclaw_goal::child_fence::pending_input().is_some() {
+            // Unlike ordinary generated replies, a question is literal data,
+            // never an attachment directive, mention or Markdown instruction.
+            super::render_matrix_goal_literal(&delivered)
+        } else {
+            delivered
+        };
         let delivered = super::ensure_nonempty_channel_reply(
             delivered,
             &outbound_response,
@@ -2206,7 +2213,9 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
                 }
                 !entries.is_empty()
             };
-            if has_route {
+            // A preceding send_via can redirect ordinary output, never an
+            // input request bound to this Goal's authenticated conversation.
+            if has_route && zeroclaw_goal::child_fence::pending_input().is_none() {
                 self.pending_route = Some(turn_routing);
             }
             self.pending_fallback = Some((fallback, safeguard));
@@ -4324,6 +4333,7 @@ mod tests {
     #[cfg(feature = "channel-matrix")]
     struct GoalClarificationProvider {
         trace: GoalClarificationTrace,
+        ask_user: bool,
         streams: std::sync::atomic::AtomicUsize,
         chats: std::sync::atomic::AtomicUsize,
     }
@@ -4390,7 +4400,7 @@ mod tests {
 
         fn stream_chat(
             &self,
-            _: ChatRequest<'_>,
+            request: ChatRequest<'_>,
             _: &str,
             _: Option<f64>,
             _: zeroclaw_api::model_provider::StreamOptions,
@@ -4404,10 +4414,28 @@ mod tests {
             self.streams
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.trace.0.lock().unwrap().push("worker-call".into());
+            let clarification =
+                if self.ask_user {
+                    assert!(request.tools.is_some_and(|tools| tools.iter().any(|spec| {
+                        spec.name == "ask_user" && spec.description.contains("Goal")
+                    })));
+                    StreamEvent::ToolCall(zeroclaw_api::model_provider::ToolCall {
+                        id: "ask-package".into(),
+                        name: "ask_user".into(),
+                        arguments: serde_json::json!({
+                            "question": "Which package should I update?",
+                            "choices": ["Client", "Server"],
+                            "channel": "another-channel",
+                            "timeout_secs": 1,
+                        })
+                        .to_string(),
+                        extra_content: None,
+                    })
+                } else {
+                    StreamEvent::TextDelta(StreamChunk::delta("Which package should I update?"))
+                };
             futures_util::stream::iter([
-                Ok(StreamEvent::TextDelta(StreamChunk::delta(
-                    "Which package should I update?",
-                ))),
+                Ok(clarification),
                 Ok(StreamEvent::Usage(TokenUsage {
                     input_tokens: Some(10),
                     output_tokens: Some(5),
@@ -4491,6 +4519,17 @@ mod tests {
     #[cfg(feature = "channel-matrix")]
     #[tokio::test]
     async fn matrix_goal_clarification_reaches_sdk_before_needs_user_input_pause() {
+        check_matrix_goal_clarification(false).await;
+    }
+
+    #[cfg(feature = "channel-matrix")]
+    #[tokio::test]
+    async fn matrix_goal_ask_user_finalizes_single_message_before_pause_without_verifier() {
+        check_matrix_goal_clarification(true).await;
+    }
+
+    #[cfg(feature = "channel-matrix")]
+    async fn check_matrix_goal_clarification(ask_user: bool) {
         use matrix_sdk::ruma::{owned_room_id, owned_user_id};
         use std::time::Duration;
         use wiremock::matchers::{body_partial_json, method, path_regex};
@@ -4604,7 +4643,7 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .respond_with(NeedsUserInputVerifierResponder(trace.clone()))
-            .expect(1)
+            .expect(if ask_user { 0 } else { 1 })
             .mount(&verifier_server)
             .await;
 
@@ -4655,12 +4694,13 @@ mod tests {
         );
         let provider = Arc::new(GoalClarificationProvider {
             trace: trace.clone(),
+            ask_user,
             streams: std::sync::atomic::AtomicUsize::new(0),
             chats: std::sync::atomic::AtomicUsize::new(0),
         });
         let worker = provider.clone();
         let mut context = super::super::test_channel_ctx_with_backend_channel_and_provider(
-            backend,
+            backend.clone(),
             matrix.clone(),
             provider,
             0,
@@ -4693,6 +4733,46 @@ mod tests {
             verifier.wire_api = Some(WireApi::ChatCompletions);
             verifier.model = Some("matrix-clarification-verifier".into());
             verifier.live_pricing = false;
+            if ask_user {
+                config.tools.optional.push("ask_user".into());
+                let risk = zeroclaw_config::schema::RiskProfileConfig {
+                    auto_approve: vec!["ask_user".into()],
+                    ..Default::default()
+                };
+                config
+                    .risk_profiles
+                    .insert("clarification".into(), risk.clone());
+                config.agents.get_mut("test").unwrap().risk_profile = "clarification".into();
+                ctx.approval_manager = Arc::new(
+                    zeroclaw_runtime::approval::ApprovalManager::for_non_interactive(&risk),
+                );
+                let mut tools = zeroclaw_runtime::tools::all_tools(
+                    Arc::new(config.clone()),
+                    &ctx.security,
+                    &risk,
+                    "test",
+                    ctx.memory.clone(),
+                    None,
+                    None,
+                    &config.browser,
+                    &config.http_request,
+                    &config.web_fetch,
+                    tmp.path(),
+                    &config.agents,
+                    None,
+                    &config,
+                    None,
+                    false,
+                    None,
+                )
+                .unwrap()
+                .tools;
+                tools.retain(|tool| tool.name() == "ask_user");
+                assert_eq!(tools.len(), 1);
+                ctx.tools_registry = Arc::new(
+                    zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(tools),
+                );
+            }
             ctx.agent_cfg = Arc::new(config.agents["test"].clone());
             ctx.prompt_config = Arc::new(config.clone());
             ctx.live_config = zeroclaw_config::live::LiveConfig::new(config).handle();
@@ -4723,9 +4803,19 @@ mod tests {
         .await;
 
         let started_notice = zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-started");
-        let paused_notice =
-            zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-paused-blocked");
-        let candidate = "Which package should I update?";
+        let paused_notice = zeroclaw_runtime::i18n::get_required_cli_string(if ask_user {
+            "goal-mode-paused-input"
+        } else {
+            "goal-mode-paused-blocked"
+        });
+        let question = "Which package should I update?";
+        let candidate = if ask_user {
+            let heading =
+                zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-input-heading");
+            format!("{heading}\n{question}\n1. Client\n2. Server")
+        } else {
+            question.to_owned()
+        };
         let paused_task = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let current = store.current_goal_for_session(&session_id).await.unwrap();
@@ -4764,10 +4854,27 @@ mod tests {
         assert_eq!(goal.pause_reason, Some(GoalPauseReason::NeedsUserInput));
         assert_eq!(goal.blockers.len(), 1);
         assert_eq!(goal.blockers[0].kind, GoalBlockerKind::NeedsUserInput);
-        assert_eq!(goal.blockers[0].message, "Which package should I update?");
+        if ask_user {
+            use zeroclaw_infra::session_backend::SessionBackend as _;
+            let pending = goal.pending_input().expect("durable tool request");
+            assert_eq!(pending.question, question);
+            assert_eq!(pending.choices, ["Client", "Server"]);
+            assert!(goal.pending_tool_batch_id.is_none());
+            let history = backend.try_load(&session_id).unwrap();
+            let reply = history.last().expect("persisted clarification");
+            assert_eq!(reply.role, "assistant");
+            assert_eq!(reply.content, candidate);
+        } else {
+            assert_eq!(goal.blockers[0].message, question);
+        }
         assert!(goal.pending_call_id.is_none());
         assert!(goal.pending_call_epoch.is_none());
 
+        let candidate = if ask_user {
+            super::super::render_matrix_goal_literal(&candidate)
+        } else {
+            candidate
+        };
         let recorded = sends.lock().unwrap().clone();
         let bodies: Vec<_> = recorded
             .iter()
@@ -4783,7 +4890,7 @@ mod tests {
             started_bodies.next().is_none(),
             "duplicate start acknowledgement"
         );
-        assert!(bodies.contains(&candidate));
+        assert!(bodies.contains(&candidate.as_str()));
         assert!(bodies.contains(&paused_notice.as_str()));
         let draft = recorded
             .iter()
@@ -4810,14 +4917,35 @@ mod tests {
             position("worker-call") < position(&format!("matrix-send:{candidate}")),
             "the parent clarification must be sent after the worker produced it: {events:?}"
         );
-        assert!(
-            position(&format!("matrix-send:{candidate}")) < position("verifier-call"),
-            "the clarification must cross native Matrix egress before verification: {events:?}"
-        );
-        assert!(
-            position("verifier-call") < position(&format!("matrix-send:{paused_notice}")),
-            "the blocked notice must follow the verifier decision: {events:?}"
-        );
+        let delivered = position(&format!("matrix-send:{candidate}"));
+        let paused = position(&format!("matrix-send:{paused_notice}"));
+        if ask_user {
+            assert!(delivered < paused);
+            assert!(paused_notice.contains("/goal resume"));
+            assert_eq!(
+                bodies
+                    .iter()
+                    .filter(|body| body.contains("Which package"))
+                    .count(),
+                1
+            );
+            assert!(
+                verifier_server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        } else {
+            assert!(
+                delivered < position("verifier-call"),
+                "the clarification must cross native Matrix egress before verification: {events:?}"
+            );
+            assert!(
+                position("verifier-call") < paused,
+                "the blocked notice must follow the verifier decision: {events:?}"
+            );
+        }
         assert_eq!(
             events
                 .iter()

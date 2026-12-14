@@ -12,6 +12,7 @@ use super::events::{
 use super::outcome::ToolLoopCancelled;
 use super::redact::scrub_credentials;
 use crate::agent::tool_execution::ToolExecutionOutcome;
+use crate::tools::goal_ask_user::event_args;
 use crate::util::truncate_with_ellipsis;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -88,7 +89,7 @@ async fn record_duplicate_tool_call(
                 "model": ctx.model,
                 "iteration": iteration + 1,
                 "tool": tool_name,
-                "arguments": scrub_credentials(&tool_args.to_string()),
+                "arguments": scrub_credentials(&event_args(tool_name, tool_args).to_string()),
                 "result": duplicate,
                 "deduplicated": true,
                 "trace_id": ctx.turn_id,
@@ -242,7 +243,7 @@ pub(crate) async fn prepare_tool_calls(
                                 "model": ctx.model,
                                 "iteration": iteration + 1,
                                 "tool": call.name,
-                                "arguments": scrub_credentials(&tool_args.to_string()),
+                                "arguments": scrub_credentials(&event_args(&tool_name, &tool_args).to_string()),
                                 "result": cancelled,
                                 "trace_id": ctx.turn_id,
                             })),
@@ -371,7 +372,7 @@ pub(crate) async fn prepare_tool_calls(
                             "model": ctx.model,
                             "iteration": iteration + 1,
                             "tool": tool_name.clone(),
-                            "arguments": scrub_credentials(&tool_args.to_string()),
+                            "arguments": scrub_credentials(&event_args(&tool_name, &tool_args).to_string()),
                             "result": repeated,
                             "trace_id": ctx.turn_id,
                         })),
@@ -476,7 +477,7 @@ pub(crate) async fn prepare_tool_calls(
                     "model": ctx.model,
                     "iteration": iteration + 1,
                     "tool": tool_name.clone(),
-                    "arguments": scrub_credentials(&tool_args.to_string()),
+                    "arguments": scrub_credentials(&event_args(&tool_name, &tool_args).to_string()),
                     "trace_id": ctx.turn_id,
                 })),
             "tool_call_start"
@@ -488,7 +489,7 @@ pub(crate) async fn prepare_tool_calls(
             send_progress(ctx.on_delta, ProgressEvent::RunningTool).await;
         }
         let stream_call = ctx.on_delta.map(|_| StreamToolCall {
-            arguments: Arc::new(tool_args.clone()),
+            arguments: Arc::new(event_args(&tool_name, &tool_args).into_owned()),
             tool_provenance: crate::agent::tool_execution::resolved_tool_provenance(
                 tools_registry,
                 activated_tools,
