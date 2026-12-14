@@ -9771,6 +9771,45 @@ impl RpcDispatcher {
                     acknowledged: false,
                 });
             }
+            // The cost-limit prompt lifts a daemon-wide cap, so only a
+            // one-time allow or a reject is accepted here. A remembered
+            // `allow_always`, an edit, or anything else fails closed: the
+            // prompt is resolved as a runtime deny, no grant is made, and
+            // the waiting turn stops as it does on reject. Only the
+            // connection the prompt was sent to can consume it.
+            if !matches!(
+                response,
+                zeroclaw_api::channel::ChannelApprovalResponse::Approve
+                    | zeroclaw_api::channel::ChannelApprovalResponse::Deny
+            ) {
+                self.ctx.approval_pending.resolve_from_operator(
+                    &p.request_id,
+                    &p.session_id,
+                    zeroclaw_api::channel::AttributedApprovalResponse::from_runtime(
+                        zeroclaw_api::channel::ChannelApprovalResponse::Deny,
+                        zeroclaw_api::channel::ApprovalSource::Unavailable,
+                    )
+                    .with_user(user),
+                    &self.rpc,
+                );
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(
+                            json!({"request_id": p.request_id, "session_id": p.session_id,
+                            "decision": p.decision, "reason": "cost_override_decision_not_offered"})
+                        ),
+                    "RPC cost override refused: only allow_once or reject is accepted"
+                );
+                return Err(rpc_err(
+                    INVALID_PARAMS,
+                    format!(
+                        "cost-limit override accepts only allow_once or reject, not {}",
+                        p.decision
+                    ),
+                ));
+            }
             if cost_override_answer(is_local_transport, independent) == CostOverrideAnswer::Refuse {
                 // Stop only if this is the connection the prompt was sent to.
                 // A foreign connection cannot consume someone else's prompt.
@@ -32293,6 +32332,78 @@ mod tests {
             zeroclaw_api::channel::ChannelApprovalResponse::Deny
         );
         assert!(answer.source.is_runtime_fail_closed());
+    }
+
+    #[tokio::test]
+    async fn session_approve_cost_override_refuses_unoffered_decisions_and_stops_the_request() {
+        for decision in ["allow_always", "reject_with_edit"] {
+            let dispatcher = make_approval_test_dispatcher();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _guard = dispatcher.ctx.approval_pending.register_attributed(
+                "cost-unoffered".into(),
+                "sess-1".into(),
+                tx,
+                Some(dispatcher.rpc.clone()),
+            );
+            let result = dispatcher
+                .handle_session_approve(&json!({
+                    "session_id": "sess-1", "request_id": "cost-unoffered",
+                    "decision": decision, "replacement": "x",
+                }))
+                .await;
+            assert_eq!(result.unwrap_err().code, INVALID_PARAMS, "{decision}");
+            let answer = rx.await.unwrap();
+            assert_eq!(
+                answer.response,
+                zeroclaw_api::channel::ChannelApprovalResponse::Deny,
+                "{decision} must not grant"
+            );
+            assert!(answer.source.is_runtime_fail_closed(), "{decision}");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_approve_cost_override_allow_always_from_another_connection_leaves_prompt() {
+        let dispatcher = make_approval_test_dispatcher();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let other_rpc = make_approval_test_dispatcher().rpc.clone();
+        let _guard = dispatcher.ctx.approval_pending.register_attributed(
+            "cost-foreign".into(),
+            "sess-1".into(),
+            tx,
+            Some(other_rpc),
+        );
+        let _ = dispatcher
+            .handle_session_approve(&json!({
+                "session_id": "sess-1", "request_id": "cost-foreign",
+                "decision": "allow_always",
+            }))
+            .await;
+        assert!(
+            dispatcher.ctx.approval_pending.contains("cost-foreign"),
+            "a different connection cannot consume or stop the prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_approve_allow_always_still_resolves_an_ordinary_request() {
+        let dispatcher = make_approval_test_dispatcher();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        dispatcher
+            .ctx
+            .approval_pending
+            .insert("req-always".to_string(), "sess-1".to_string(), tx);
+        let result = dispatcher
+            .handle_session_approve(&json!({
+                "session_id": "sess-1", "request_id": "req-always", "decision": "allow_always",
+            }))
+            .await
+            .unwrap();
+        assert_eq!(result["acknowledged"], true);
+        assert_eq!(
+            rx.await.unwrap().response,
+            zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove
+        );
     }
 
     async fn cost_override_approve_during_peer_lookup(revoke: bool) {
