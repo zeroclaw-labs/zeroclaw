@@ -191,12 +191,8 @@ pub(crate) fn background() -> Color {
 /// `None` when the theme inherits the terminal (`background == Reset`),
 /// so the caller can skip the backdrop entirely.
 pub(crate) fn backdrop_style() -> Option<Style> {
-    let bg = active().background;
-    if bg == Color::Reset {
-        None
-    } else {
-        Some(Style::default().bg(bg))
-    }
+    let fill = fill_style();
+    fill.bg.map(|_| fill)
 }
 
 pub(crate) fn title_style() -> Style {
@@ -438,11 +434,6 @@ pub(crate) fn thought_style() -> Style {
         .add_modifier(Modifier::ITALIC)
 }
 
-/// Overlay border/title accent (session list, rename, approval).
-pub(crate) fn overlay_border_style() -> Style {
-    Style::default().fg(active().heading)
-}
-
 /// Approval overlay border (warning tone).
 pub(crate) fn approval_border_style() -> Style {
     Style::default().fg(active().warn)
@@ -455,9 +446,7 @@ pub(crate) fn list_highlight_style() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// Quiet background for the existing dock rails. Preserve the layout and
-/// blend the existing selection tint into the canvas instead of boxing each
-/// right-hand section as a separate miniature panel.
+/// Theme-tinted background for navigation, lists and secondary surfaces.
 pub(crate) fn panel_surface_style() -> Style {
     let t = active();
     if t.background == Color::Reset {
@@ -489,25 +478,52 @@ pub(crate) fn workspace_block(
         .style(fill_style())
 }
 
-pub(crate) fn drawer_block(title: &str) -> ratatui::widgets::Block<'static> {
+/// Keep one cell of space on every side, including on untitled lists. Mouse
+/// and scroll handlers use the same inner rectangle as the old framed panels.
+pub(crate) fn panel_block(title: &str) -> ratatui::widgets::Block<'static> {
+    let title = title.trim();
+    if title.is_empty() {
+        return ratatui::widgets::Block::default()
+            .padding(ratatui::widgets::Padding::uniform(1))
+            .style(fill_style());
+    }
     workspace_block(ratatui::text::Span::styled(
         format!(" {title}"),
         title_style(),
     ))
-    .style(panel_surface_style())
 }
 
-/// A bordered content panel with a themed border and an optional themed
-/// title. The single source of truth for pane chrome so borders never
-/// drift back to the terminal default.
-pub(crate) fn panel_block(title: &str) -> ratatui::widgets::Block<'static> {
+pub(crate) fn drawer_block(title: &str) -> ratatui::widgets::Block<'static> {
+    panel_block(title).style(panel_surface_style())
+}
+
+/// Sub-tabs have fixed gaps: mouse routing uses their display width too.
+pub(crate) const TAB_GAP: &str = "   ";
+
+pub(crate) fn subtab_style(selected: bool) -> Style {
+    if !selected {
+        return dim_style();
+    }
+    let palette = active();
+    if palette.selection_bg == palette.background {
+        title_style().add_modifier(Modifier::REVERSED)
+    } else {
+        selected_style()
+    }
+}
+
+/// A framed popup sharing the composer's active outline (`input_border_style`)
+/// and solid theme canvas fill so interactive pickers (session, directory, file
+/// attachment) separate cleanly from the conversation behind them.
+pub(crate) fn outlined_popup_block(title: &str) -> ratatui::widgets::Block<'static> {
     let mut block = ratatui::widgets::Block::default()
         .borders(ratatui::widgets::Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(dim_style());
+        .border_style(input_border_style())
+        .style(fill_style());
+    let title = title.trim();
     if !title.is_empty() {
         block = block.title(ratatui::text::Span::styled(
-            title.to_string(),
+            format!(" {title} "),
             title_style(),
         ));
     }
@@ -613,7 +629,10 @@ mod tests {
         ] {
             set_active(palette);
             let block = drawer_block("Agents");
-            assert_eq!(block.inner(area), panel_block("Agents").inner(area));
+            let inner = ratatui::layout::Rect::new(5, 3, 22, 10);
+            assert_eq!(block.inner(area), inner);
+            assert_eq!(panel_block("").inner(area), inner);
+            assert_eq!(panel_block("Title").inner(area), inner);
             let surface = panel_surface_style();
             assert_eq!(surface.fg, Some(active().body));
             assert_eq!(surface.bg.is_none(), palette.background == Color::Reset);

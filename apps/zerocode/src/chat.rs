@@ -13,10 +13,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{
-        Block, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
-        ScrollbarOrientation, ScrollbarState, Wrap,
-    },
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, ScrollbarState, Wrap},
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -9336,13 +9333,7 @@ fn render_conversation_with_path_links(
         && (total_rows > inner_height || state.entries.len() > MAX_RENDERED_ENTRIES)
     {
         f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .track_symbol(Some("░"))
-                .track_style(theme::dim_style())
-                .thumb_symbol("█")
-                .thumb_style(theme::body_style()),
+            crate::widgets::vertical_scrollbar(),
             track,
             &mut state.scrollbar_state(),
         );
@@ -9804,7 +9795,7 @@ fn render_session_list_overlay(
 
     f.render_widget(Clear, overlay_area);
 
-    let block = theme::workspace_block(Span::styled(format!(" {title}"), theme::heading_style()));
+    let block = theme::outlined_popup_block(&title);
     let inner = block.inner(overlay_area);
     f.render_widget(block, overlay_area);
 
@@ -9846,6 +9837,7 @@ fn render_session_list_overlay(
     // reserved note rows, so the offset stays consistent with the rows the
     // user can actually see.
     f.render_stateful_widget(list, list_area, list_state);
+    crate::widgets::render_scroll_track(f, list_area, sessions.len(), list_state.offset());
 
     if let (Some(text), Some(note_area)) = (note, note_area) {
         let note_line =
@@ -33022,6 +33014,14 @@ mod tests {
                 );
             })
             .expect("draw session list overlay");
+
+        let border_cell = &terminal.backend().buffer()[(overlay_area.x, overlay_area.y)];
+        assert_eq!(border_cell.symbol(), "┌");
+        assert_eq!(
+            border_cell.style().fg,
+            theme::input_border_style().fg,
+            "session list overlay outline must match the composer border"
+        );
 
         let cell = &terminal.backend().buffer()[(overlay_area.x + 4, overlay_area.y + 6)];
         assert_eq!(

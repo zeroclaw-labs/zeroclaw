@@ -19,7 +19,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::Modifier,
     text::{Line, Span, Text},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{List, ListItem, ListState, Paragraph, Wrap},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -996,7 +996,7 @@ impl App {
             height,
         );
         frame.render_widget(ratatui::widgets::Clear, dialog);
-        let block = theme::panel_block(&crate::i18n::t(if external {
+        let block = theme::drawer_block(&crate::i18n::t(if external {
             "zc-config-external-editor-title"
         } else {
             "zc-config-discard-title"
@@ -1333,13 +1333,9 @@ impl App {
         let mut spans = Vec::new();
         for (i, sec) in CONFIG_SECTIONS.iter().enumerate() {
             if i > 0 {
-                spans.push(Span::styled(" │ ", theme::dim_style()));
+                spans.push(Span::raw(theme::TAB_GAP));
             }
-            let style = if *sec == self.section {
-                theme::accent_style().add_modifier(Modifier::BOLD)
-            } else {
-                theme::dim_style()
-            };
+            let style = theme::subtab_style(*sec == self.section);
             spans.push(Span::styled(sec.label(), style));
         }
         // Surface the zerocode pane's last status inline on the bar.
@@ -1591,7 +1587,9 @@ impl App {
             && mouse::in_rect(mouse.column, mouse.row, bar)
         {
             let labels: Vec<&str> = CONFIG_SECTIONS.iter().map(|s| s.label()).collect();
-            if let Some(idx) = mouse::tab_click_index(mouse.column, mouse.row, bar, &labels, 3) {
+            if let Some(idx) =
+                mouse::tab_click_index(mouse.column, mouse.row, bar, &labels, theme::TAB_GAP.len())
+            {
                 if self.section != CONFIG_SECTIONS[idx] {
                     self.cancel_alias_rename();
                 }
@@ -1648,9 +1646,13 @@ impl App {
                         })
                         .collect();
                     let display_refs: Vec<&str> = display.iter().map(|s| s.as_str()).collect();
-                    if let Some(idx) =
-                        mouse::tab_click_index(mouse.column, mouse.row, tab_rect, &display_refs, 3)
-                        && idx < labels.len()
+                    if let Some(idx) = mouse::tab_click_index(
+                        mouse.column,
+                        mouse.row,
+                        tab_rect,
+                        &display_refs,
+                        theme::TAB_GAP.len(),
+                    ) && idx < labels.len()
                     {
                         self.zeroclaw_pane = ZeroclawPane::Detail;
                         if idx != self.alias_tab {
@@ -1687,7 +1689,7 @@ impl App {
                         mouse.row,
                         tab_rect,
                         &display_refs,
-                        3, // " │ " separator
+                        theme::TAB_GAP.len(),
                     ) && idx < self.tab_names.len()
                     {
                         self.zeroclaw_pane = ZeroclawPane::Detail;
@@ -1892,7 +1894,7 @@ impl App {
                         mouse.row,
                         area,
                         &labels,
-                        3,
+                        theme::TAB_GAP.len(),
                     )
                     .is_some_and(|idx| idx != self.active_tab);
                 }
@@ -4142,9 +4144,7 @@ impl App {
         if let Some(ConfigMutationDialog::Outcome { message, scroll }) =
             self.mutation_dialog.as_ref()
         {
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .title(crate::i18n::t("zc-config-confirm-result-title"));
+            let block = theme::panel_block(&crate::i18n::t("zc-config-confirm-result-title"));
             let inner = block.inner(area);
             frame.render_widget(block, area);
             let chunks = Layout::default()
@@ -4181,7 +4181,10 @@ impl App {
         } else {
             "zc-config-confirm-reset-title"
         });
-        let block = Block::default().borders(Borders::ALL).title(title);
+        let block = theme::workspace_block(Span::styled(
+            format!(" {title}"),
+            theme::warn_style().add_modifier(Modifier::BOLD),
+        ));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let chunks = Layout::default()
@@ -5436,6 +5439,10 @@ impl App {
     fn draw(&mut self, term: &mut Term) -> Result<()> {
         term.draw(|frame| {
             let area = frame.area();
+            frame.render_widget(
+                ratatui::widgets::Block::default().style(theme::fill_style()),
+                area,
+            );
             self.draw_into(frame, area);
         })?;
         Ok(())
@@ -5455,6 +5462,10 @@ impl App {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(0)])
             .split(area);
+        frame.render_widget(
+            ratatui::widgets::Block::default().style(theme::panel_surface_style()),
+            rows[0],
+        );
         if let Some(buf) = self.filter_for(ZeroclawPane::Sections) {
             render_filter_bar(
                 frame,
@@ -5465,7 +5476,7 @@ impl App {
         } else {
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    format!("ZeroClaw v{}", self.rpc.server_version),
+                    format!(" ZeroClaw v{}", self.rpc.server_version),
                     theme::dim_style(),
                 )),
                 rows[0],
@@ -5477,7 +5488,8 @@ impl App {
             let notice = crate::i18n::t_args("zc-config-refused", &[("reason", reason)]);
             frame.render_widget(
                 Paragraph::new(Span::styled(notice, theme::warn_style()))
-                    .wrap(ratatui::widgets::Wrap { trim: true }),
+                    .wrap(ratatui::widgets::Wrap { trim: true })
+                    .block(theme::drawer_block("")),
                 list_area,
             );
             return;
@@ -5540,9 +5552,10 @@ impl App {
             (theme::selection_highlight(false, false), "  ")
         };
 
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
-                .block(theme::panel_block(" Sections "))
+                .block(theme::drawer_block("Sections"))
                 .highlight_style(style)
                 .highlight_symbol(symbol),
             list_area,
@@ -5555,7 +5568,14 @@ impl App {
         self.last_section_list_offset = state.offset();
         self.last_tab_area = None;
         if self.section_filter_has_no_matches() {
-            render_no_matches(frame, list_area);
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    crate::i18n::t("zc-config-filter-no-matches"),
+                    theme::dim_style(),
+                ))
+                .block(theme::drawer_block("Sections")),
+                list_area,
+            );
         }
     }
 
@@ -5577,7 +5597,7 @@ impl App {
         frame.render_widget(
             Paragraph::new(Span::styled(help, theme::body_style()))
                 .wrap(ratatui::widgets::Wrap { trim: true })
-                .block(theme::panel_block(" ")),
+                .block(theme::panel_block("")),
             rows[0],
         );
 
@@ -5645,9 +5665,10 @@ impl App {
         }
 
         let (dstyle, dsym) = self.detail_highlight();
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
-                .block(theme::panel_block(&format!(" {} ", section.label)))
+                .block(theme::panel_block(&section.label))
                 .highlight_style(dstyle)
                 .highlight_symbol(dsym),
             r.main,
@@ -5724,12 +5745,12 @@ impl App {
             let mut spans = Vec::new();
             for (i, label) in labels.iter().enumerate() {
                 if i > 0 {
-                    spans.push(Span::styled(" │ ", theme::dim_style()));
+                    spans.push(Span::raw(theme::TAB_GAP));
                 }
                 if i == self.alias_tab {
                     spans.push(Span::styled(
                         format!("▸ {label}"),
-                        theme::accent_style().add_modifier(Modifier::BOLD),
+                        theme::subtab_style(true),
                     ));
                 } else {
                     spans.push(Span::styled(*label, theme::dim_style()));
@@ -5799,9 +5820,10 @@ impl App {
         }
 
         let (dstyle, dsym) = self.detail_highlight();
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
-                .block(theme::panel_block(" Aliases "))
+                .block(theme::panel_block("Aliases"))
                 .highlight_style(dstyle)
                 .highlight_symbol(dsym),
             r.main,
@@ -5845,7 +5867,8 @@ impl App {
         }
 
         let (dstyle, dsym) = self.detail_highlight();
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
                 .block(theme::panel_block(&format!(
                     " {} ",
@@ -5914,7 +5937,7 @@ impl App {
             input_display,
             theme::input_style(),
         )))
-        .block(theme::panel_block(" Alias name "));
+        .block(theme::panel_block("Alias name"));
         frame.render_widget(input, r.main);
 
         self.draw_status(frame, r);
@@ -6006,13 +6029,13 @@ impl App {
             let mut spans = Vec::new();
             for (i, name) in self.tab_names.iter().enumerate() {
                 if i > 0 {
-                    spans.push(Span::styled(" │ ", theme::dim_style()));
+                    spans.push(Span::raw(theme::TAB_GAP));
                 }
                 let label = name.label();
                 if i == self.active_tab {
                     spans.push(Span::styled(
                         format!("▸ {label}"),
-                        theme::accent_style().add_modifier(Modifier::BOLD),
+                        theme::subtab_style(true),
                     ));
                 } else {
                     spans.push(Span::styled(label, theme::dim_style()));
@@ -6099,17 +6122,18 @@ impl App {
                         + 3
                         + env_marker.len(),
                 );
-                let line = format!(
-                    "{label}{setup_marker} = {}{env_marker}",
-                    field_summary(&value, value_width)
-                );
-
                 let style = if f.populated {
                     theme::body_style()
                 } else {
                     theme::dim_style()
                 };
-                ListItem::new(Line::from(Span::styled(line, style)))
+                ListItem::new(Line::from(vec![
+                    Span::styled(label, style),
+                    Span::styled(setup_marker, theme::warn_style()),
+                    Span::styled(" = ", theme::dim_style()),
+                    Span::styled(field_summary(&value, value_width), style),
+                    Span::styled(env_marker, theme::heading_style()),
+                ]))
             })
             .collect();
 
@@ -6119,9 +6143,10 @@ impl App {
         }
 
         let (dstyle, dsym) = self.detail_highlight();
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
-                .block(theme::panel_block(" Fields "))
+                .block(theme::panel_block("Fields"))
                 .highlight_style(dstyle)
                 .highlight_symbol(dsym),
             r.main,
@@ -6155,7 +6180,7 @@ impl App {
             );
 
             // Show last ~N lines that fit the area, with a cursor block.
-            let height = r.main.height.saturating_sub(2) as usize; // border eats 2
+            let height = r.main.height.saturating_sub(2) as usize; // heading and bottom inset
             let lines: Vec<&str> = self.personality_content.split('\n').collect();
             let start = lines.len().saturating_sub(height);
             let mut visible_lines: Vec<Line> = lines[start..]
@@ -6170,7 +6195,7 @@ impl App {
             }
 
             frame.render_widget(
-                Paragraph::new(visible_lines).block(theme::panel_block(&format!(" {filename} "))),
+                Paragraph::new(visible_lines).block(theme::panel_block(filename)),
                 r.main,
             );
 
@@ -6218,9 +6243,10 @@ impl App {
                 ));
             }
 
-            frame.render_stateful_widget(
+            crate::widgets::render_panel_list(
+                frame,
                 List::new(items)
-                    .block(theme::panel_block(" Personality Files "))
+                    .block(theme::panel_block("Personality Files"))
                     .highlight_style(self.detail_highlight().0)
                     .highlight_symbol(self.detail_highlight().1),
                 r.main,
@@ -6263,7 +6289,7 @@ impl App {
 
             frame.render_widget(
                 Paragraph::new(visible_lines)
-                    .block(theme::panel_block(&format!(" SKILL.md — {name} "))),
+                    .block(theme::panel_block(&format!("SKILL.md — {name}"))),
                 r.main,
             );
 
@@ -6307,9 +6333,10 @@ impl App {
                 state.select(Some(self.skills_cursor.min(items.len().saturating_sub(1))));
             }
 
-            frame.render_stateful_widget(
+            crate::widgets::render_panel_list(
+                frame,
                 List::new(items)
-                    .block(theme::panel_block(" Skills "))
+                    .block(theme::panel_block("Skills"))
                     .highlight_style(self.detail_highlight().0)
                     .highlight_symbol(self.detail_highlight().1),
                 r.main,
@@ -6386,7 +6413,8 @@ impl App {
                 _ => format!(" {short_name} "),
             };
 
-            frame.render_stateful_widget(
+            crate::widgets::render_panel_list(
+                frame,
                 List::new(items)
                     .block(theme::panel_block(&title))
                     .highlight_style(theme::selection_highlight(true, false))
@@ -6496,7 +6524,7 @@ impl App {
                 Line::from(Span::styled(&kind_hint, theme::dim_style())),
                 Line::from(Span::styled(input_display, theme::input_style())),
             ])
-            .block(theme::panel_block(&format!(" {short_name} ")));
+            .block(theme::panel_block(short_name));
 
             frame.render_widget(input, r.main);
 
@@ -7126,7 +7154,7 @@ fn render_no_matches(frame: &mut Frame, area: Rect) {
     frame.render_widget(
         Paragraph::new(crate::i18n::t("zc-config-filter-no-matches"))
             .style(theme::dim_style())
-            .block(theme::panel_block(" ")),
+            .block(theme::panel_block("")),
         area,
     );
 }
@@ -8037,6 +8065,49 @@ mod tests {
             prefix: "Agents".into(),
             breadcrumb: vec!["Agents".into()],
         };
+    }
+
+    #[tokio::test]
+    async fn config_draws_themed_navigation_and_repaints_confirmation() {
+        let mut manager = test_manager();
+        filter_fixture(&mut manager);
+        manager.pending_confirmation = Some(PendingConfirmation::ExternalSkill);
+        let _guard = theme::set_active_for_test(theme::theme_by_name("operator_light").unwrap());
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 25)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                frame.render_widget(
+                    ratatui::widgets::Block::default().style(theme::fill_style()),
+                    area,
+                );
+                manager.draw_into(frame, area);
+            })
+            .unwrap();
+        let cells = terminal.backend().buffer();
+        let (stay, proceed) = manager.confirmation_buttons.expect("visible confirmation");
+        assert!(!stay.intersects(proceed));
+        let rail = manager.last_section_list_area;
+        assert_eq!(
+            Some(cells[(rail.x, rail.y)].bg),
+            theme::panel_surface_style().bg
+        );
+        assert_eq!(
+            Some(cells[(stay.x, stay.y)].bg),
+            theme::panel_surface_style().bg
+        );
+        assert!(
+            cells
+                .content()
+                .iter()
+                .all(|c| c.bg != ratatui::style::Color::Reset)
+        );
+        assert!(
+            cells
+                .content()
+                .iter()
+                .all(|c| !c.symbol().contains(['│', '─', '╭', '╯']))
+        );
     }
 
     #[tokio::test]

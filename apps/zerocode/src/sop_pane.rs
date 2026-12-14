@@ -5,7 +5,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
 use crate::client::{
@@ -13,6 +13,7 @@ use crate::client::{
     PlannedToolCall, RpcClient, SopDraft, SopGraphView, SopRunStatusView, SopRunSummaryView,
     SopStep, SopStepKind, StepFailure, SwitchRule,
 };
+use crate::theme;
 
 /// Minimum spacing between `sops/runs` polls. Run state moves faster than
 /// the dashboard's aggregate counters, so the SOP pane polls harder (2s vs
@@ -34,7 +35,7 @@ pub(crate) struct SopPane {
     error: Option<String>,
     status: Option<String>,
     animation_origin: std::time::Instant,
-    list_row_rects: Vec<Rect>,
+    list_inner: Rect,
     node_rects: Vec<(u32, Rect)>,
     handle_rects: Vec<(u32, FlowRole, Option<usize>, Rect)>,
     add_rects: Vec<(u32, FlowRole, Option<usize>, Rect)>,
@@ -565,7 +566,7 @@ impl SopPane {
             error: None,
             status: None,
             animation_origin: std::time::Instant::now(),
-            list_row_rects: Vec::new(),
+            list_inner: Rect::default(),
             node_rects: Vec::new(),
             handle_rects: Vec::new(),
             add_rects: Vec::new(),
@@ -962,11 +963,13 @@ impl SopPane {
         let (col, row) = (mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(idx) = self
-                    .list_row_rects
-                    .iter()
-                    .position(|r| in_rect(col, row, *r))
-                {
+                if let Some(idx) = crate::mouse::visible_list_index(
+                    col,
+                    row,
+                    self.list_inner,
+                    self.list_state.offset(),
+                    self.names.len(),
+                ) {
                     self.list_state.select(Some(idx));
                     self.load_selected_graph().await;
                     return;
@@ -1712,11 +1715,12 @@ impl SopPane {
                 ListItem::new(line)
             })
             .collect();
+        let block = theme::drawer_block(&crate::i18n::t("zc-pane-sop"));
+        self.list_inner = block.inner(cols[0]);
         let list = List::new(items)
-            .block(Block::default().borders(Borders::ALL).title("SOPs"))
-            .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-        f.render_stateful_widget(list, cols[0], &mut self.list_state);
-        self.list_row_rects = list_row_rects(cols[0], self.names.len());
+            .block(block)
+            .highlight_style(theme::selected_style());
+        crate::widgets::render_panel_list(f, list, cols[0], &mut self.list_state);
 
         let editing = self.editor.is_some();
         let visual = self.layer == RenderLayer::Visual;
@@ -1739,7 +1743,7 @@ impl SopPane {
             self.body_lines().join("\n")
         };
         let para = Paragraph::new(body)
-            .block(Block::default().borders(Borders::ALL).title(title))
+            .block(theme::panel_block(&title))
             .wrap(Wrap { trim: false });
         f.render_widget(para, cols[1]);
     }
@@ -1794,9 +1798,7 @@ impl SopPane {
     }
 
     fn render_canvas(&mut self, f: &mut Frame, area: Rect, title: &str) {
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .title(title.to_string());
+        let block = theme::panel_block(title);
         let inner = block.inner(area);
         self.canvas_rect = inner;
         f.render_widget(block, area);
@@ -1858,16 +1860,38 @@ impl SopPane {
             else {
                 continue;
             };
-            draw_wire_2d(f, inner, *from, *to, wire_color(wire));
+            let color = wire_color(wire);
+            draw_wire_2d(f, inner, *from, *to, color);
             let (mx, my) = wire_midpoint(*from, *to);
             if editor.is_none() {
-                if my > inner.y && in_rect(mx, my.saturating_sub(1), inner) {
+                // The arrow already identifies an ordinary sequence. Reserve
+                // labels for branches, where the name conveys extra meaning.
+                if !matches!(wire.flow_role, None | Some(FlowRole::Sequence))
+                    && my > inner.y
+                    && in_rect(mx, my - 1, inner)
+                {
+                    let y = my - 1;
+                    let left = if (from.y..from.bottom()).contains(&y) {
+                        from.right()
+                    } else {
+                        inner.x
+                    };
+                    let right = if (to.y..to.bottom()).contains(&y) {
+                        to.x
+                    } else {
+                        inner.right()
+                    };
+                    let room = right.min(inner.right()).saturating_sub(left.max(inner.x));
+                    let label =
+                        crate::widgets::truncate_to_width(&wire_label(wire), usize::from(room));
+                    let width = crate::display_width::display_width(&label) as u16;
+                    let x = mx
+                        .saturating_sub(width / 2)
+                        .min(right.saturating_sub(width))
+                        .max(left);
                     f.render_widget(
-                        Paragraph::new(Span::styled(
-                            wire_label(wire),
-                            Style::default().fg(wire_color(wire)),
-                        )),
-                        Rect::new(mx, my.saturating_sub(1), inner.width.min(12), 1),
+                        Paragraph::new(Span::styled(label, Style::default().fg(color))),
+                        Rect::new(x, y, width, 1),
                     );
                 }
                 continue;
@@ -1886,10 +1910,7 @@ impl SopPane {
             };
             if in_rect(mx, my, inner) {
                 let rect = Rect::new(mx, my, 1, 1);
-                f.render_widget(
-                    Paragraph::new(Span::styled("✕", Style::default().fg(Color::DarkGray))),
-                    rect,
-                );
+                f.render_widget(Paragraph::new(Span::styled("✕", theme::dim_style())), rect);
                 self.wire_rects
                     .push((wire.from_step, wire.to_step, role, port, rect));
             }
@@ -1903,6 +1924,8 @@ impl SopPane {
                 continue;
             }
             let clipped = clip_rect(rect, inner);
+            // A wire may pass behind a node. Clear its ink before applying the card fill.
+            f.render_widget(Clear, clipped);
             let Some(ed) = editor else {
                 let state = self
                     .overlay
@@ -1930,7 +1953,7 @@ impl SopPane {
                     .switch
                     .iter()
                     .enumerate()
-                    .map(|(port, _)| (FlowRole::Switch, Some(port), Color::Magenta))
+                    .map(|(port, _)| (FlowRole::Switch, Some(port), theme::active().tool))
                     .collect(),
                 _ => vec![
                     (FlowRole::Sequence, None, Color::Green),
@@ -1950,7 +1973,7 @@ impl SopPane {
                     if in_rect(add_x, hy, inner) {
                         let add_zone = Rect::new(add_x, hy, 1, 1);
                         f.render_widget(
-                            Paragraph::new(Span::styled("+", Style::default().fg(Color::DarkGray))),
+                            Paragraph::new(Span::styled("+", theme::dim_style())),
                             add_zone,
                         );
                         self.add_rects.push((node.step, role, port, add_zone));
@@ -1968,7 +1991,7 @@ impl SopPane {
                     Paragraph::new(Span::styled(
                         format!("wiring {role:?} → click target"),
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(theme::active().title)
                             .add_modifier(Modifier::ITALIC),
                     )),
                     hint,
@@ -2100,7 +2123,7 @@ impl SopPane {
                 }
             };
             let kind = step.kind.as_str();
-            lines.push(format!("── step {} ──", i + 1));
+            lines.push(format!("◆ step {}", i + 1));
             let (m, cur) = marker(StepField::Title);
             lines.push(format!("{m} title: {}{cur}", step.title));
             let (m, cur) = marker(StepField::Body);
@@ -2247,23 +2270,11 @@ fn in_rect(col: u16, row: u16, r: Rect) -> bool {
     col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
 }
 
-fn list_row_rects(area: Rect, count: usize) -> Vec<Rect> {
-    let inner_x = area.x.saturating_add(1);
-    let inner_y = area.y.saturating_add(1);
-    let inner_w = area.width.saturating_sub(2);
-    let inner_h = area.height.saturating_sub(2);
-    (0..count)
-        .map(|i| i as u16)
-        .take_while(|i| *i < inner_h)
-        .map(|i| Rect::new(inner_x, inner_y.saturating_add(i), inner_w, 1))
-        .collect()
-}
-
 fn pin_color(pin: &GraphPin) -> Color {
     match pin.class {
         PinClass::Flow => Color::Green,
-        PinClass::Data if pin.required => Color::Cyan,
-        PinClass::Data => Color::DarkGray,
+        PinClass::Data if pin.required => theme::active().title,
+        PinClass::Data => theme::active().dim,
     }
 }
 
@@ -2296,24 +2307,24 @@ fn wire_label(w: &GraphWire) -> String {
 
 fn wire_color(w: &GraphWire) -> Color {
     match w.class {
-        PinClass::Data => Color::Cyan,
+        PinClass::Data => theme::active().title,
         PinClass::Flow => match w.flow_role {
             Some(FlowRole::Failure) => Color::Red,
-            Some(FlowRole::Dependency) => Color::Yellow,
-            Some(FlowRole::Switch) => Color::Magenta,
-            Some(FlowRole::Trigger) => Color::LightBlue,
+            Some(FlowRole::Dependency) => theme::active().warn,
+            Some(FlowRole::Switch) => theme::active().tool,
+            Some(FlowRole::Trigger) => theme::active().heading,
             _ => Color::Green,
         },
     }
 }
 
-fn node_border_color(state: Option<NodeRunState>) -> Color {
+fn node_state_color(state: Option<NodeRunState>) -> Color {
     match state {
-        Some(NodeRunState::Active) => Color::Magenta,
+        Some(NodeRunState::Active) => theme::active().tool,
         Some(NodeRunState::Completed) => Color::Green,
         Some(NodeRunState::Failed) => Color::Red,
-        Some(NodeRunState::Skipped) => Color::Yellow,
-        _ => Color::Gray,
+        Some(NodeRunState::Skipped) => theme::active().warn,
+        _ => theme::active().dim,
     }
 }
 
@@ -2389,28 +2400,24 @@ fn draw_wire_2d(f: &mut Frame, inner: Rect, from: Rect, to: Rect, color: Color) 
     let x2 = to.x;
     let y2 = to.y.saturating_add(to.height / 2);
     if x2 <= x1 {
-        put_cell(f, inner, x1, y1, "─", color);
+        put_cell(f, inner, x1, y1, "·", color);
         return;
     }
     let midx = x1 + (x2 - x1) / 2;
-    let style = Style::default().fg(color);
     for x in x1..=midx {
-        put_cell(f, inner, x, y1, "─", color);
+        put_cell(f, inner, x, y1, "·", color);
     }
     let (top, bot) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
-    for y in top..=bot {
-        put_cell(f, inner, midx, y, "│", color);
+    for y in top.saturating_add(1)..bot {
+        put_cell(f, inner, midx, y, "⋮", color);
     }
     if y1 != y2 {
-        let corner_top = if y1 < y2 { "╮" } else { "╯" };
-        let corner_bot = if y1 < y2 { "╰" } else { "╭" };
-        put_cell(f, inner, midx, y1, corner_top, color);
-        put_cell(f, inner, midx, y2, corner_bot, color);
+        put_cell(f, inner, midx, y1, "•", color);
+        put_cell(f, inner, midx, y2, "•", color);
     }
-    for x in midx..x2 {
-        put_cell(f, inner, x, y2, "─", color);
+    for x in midx.saturating_add(1)..x2 {
+        put_cell(f, inner, x, y2, "·", color);
     }
-    let _ = style;
     put_cell(f, inner, x2.saturating_sub(1), y2, "▶", color);
 }
 
@@ -2426,21 +2433,14 @@ fn put_cell(f: &mut Frame, inner: Rect, x: u16, y: u16, glyph: &str, color: Colo
 
 fn render_trigger_card(f: &mut Frame, area: Rect, node: &GraphNode) {
     let header = Line::from(vec![
-        Span::styled("⚡ ", Style::default().fg(Color::LightBlue)),
-        Span::styled(
-            node.title.clone(),
-            Style::default()
-                .fg(Color::LightBlue)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled("⚡ ", theme::heading_style()),
+        Span::styled(node.title.clone(), theme::heading_style()),
     ]);
     let sub = Line::from(Span::styled(
         node.subtitle.clone().unwrap_or_default(),
-        Style::default().fg(Color::DarkGray),
+        theme::dim_style(),
     ));
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::LightBlue));
+    let block = theme::drawer_block("");
     f.render_widget(
         Paragraph::new(vec![header, sub])
             .block(block)
@@ -2462,35 +2462,30 @@ fn render_editor_card(
         node.title.clone()
     };
     let header = Line::from(vec![
-        Span::styled(
-            format!(" {} ", node.step),
-            Style::default().fg(Color::Black).bg(Color::Cyan),
-        ),
+        Span::styled(format!(" {} ", node.step), theme::active_tab_style()),
         Span::raw(" "),
         Span::styled(title, Style::default().add_modifier(Modifier::BOLD)),
     ]);
     let detail = match step {
         Some(s) if !s.calls.is_empty() => Line::from(Span::styled(
             format!("⚙ {} planned calls", s.calls.len()),
-            Style::default().fg(Color::Cyan),
+            theme::title_style(),
         )),
         Some(s) if !s.routing.switch.is_empty() => Line::from(Span::styled(
             format!("⋔ {} ports", s.routing.switch.len()),
-            Style::default().fg(Color::Magenta),
+            theme::tool_label_style(),
         )),
         Some(s) if !s.suggested_tools.is_empty() => Line::from(Span::styled(
             s.suggested_tools.join(", "),
-            Style::default().fg(Color::DarkGray),
+            theme::dim_style(),
         )),
-        _ => Line::from(Span::styled(
-            "no tools",
-            Style::default().fg(Color::DarkGray),
-        )),
+        _ => Line::from(Span::styled("no tools", theme::dim_style())),
     };
-    let border = if selected { Color::Cyan } else { Color::Gray };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(border));
+    let block = if selected {
+        theme::drawer_block("").style(theme::selected_bg_style())
+    } else {
+        theme::drawer_block("")
+    };
     f.render_widget(
         Paragraph::new(vec![header, detail])
             .block(block)
@@ -2572,10 +2567,7 @@ fn render_node_card(
 ) {
     let badge = state.map(|s| format!(" [{}]", state_marker(s, active_frame)));
     let header = Line::from(vec![
-        Span::styled(
-            format!(" {} ", node.step),
-            Style::default().fg(Color::Black).bg(Color::Cyan),
-        ),
+        Span::styled(format!(" {} ", node.step), theme::active_tab_style()),
         Span::raw(" "),
         Span::styled(
             node.title.clone(),
@@ -2583,13 +2575,13 @@ fn render_node_card(
         ),
         Span::styled(
             badge.unwrap_or_default(),
-            Style::default().fg(node_border_color(state)),
+            Style::default().fg(node_state_color(state)),
         ),
     ]);
 
     let fmt_pins = |pins: &[GraphPin]| -> Vec<Span<'static>> {
         if pins.is_empty() {
-            return vec![Span::styled("—", Style::default().fg(Color::DarkGray))];
+            return vec![Span::styled("—", theme::dim_style())];
         }
         let mut spans = Vec::new();
         for (i, p) in pins.iter().enumerate() {
@@ -2599,20 +2591,18 @@ fn render_node_card(
             spans.push(Span::styled("●", Style::default().fg(pin_color(p))));
             spans.push(Span::raw(format!(" {}:{}", p.name, pin_type_label(p))));
             if p.required && p.class == PinClass::Data {
-                spans.push(Span::styled("*", Style::default().fg(Color::Red)));
+                spans.push(Span::styled("*", theme::status_error_style()));
             }
         }
         spans
     };
 
-    let mut in_line = vec![Span::styled("in ", Style::default().fg(Color::DarkGray))];
+    let mut in_line = vec![Span::styled("in ", theme::dim_style())];
     in_line.extend(fmt_pins(&node.inputs));
-    let mut out_line = vec![Span::styled("out ", Style::default().fg(Color::DarkGray))];
+    let mut out_line = vec![Span::styled("out ", theme::dim_style())];
     out_line.extend(fmt_pins(&node.outputs));
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(node_border_color(state)));
+    let block = theme::drawer_block("");
     let para = Paragraph::new(vec![header, Line::from(in_line), Line::from(out_line)])
         .block(block)
         .wrap(Wrap { trim: false });
@@ -2635,6 +2625,45 @@ mod tests {
         let (tx, _rx) = mpsc::channel::<String>(4);
         let rpc = Arc::new(RpcOutbound::new(tx));
         SopPane::new(Arc::new(RpcClient::with_rpc(rpc)))
+    }
+
+    #[tokio::test]
+    async fn graph_keeps_wires_and_node_geometry_without_box_rules() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut pane = test_pane();
+        pane.replace_names(vec!["Example".into()]);
+        pane.graph = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"step":1,"title":"First","inputs":[],"outputs":[]},
+                {"step":2,"title":"Second","inputs":[],"outputs":[]}
+            ],
+            "wires": [{"from_step":1,"to_step":2,"class":"flow","flow_role":"sequence"}],
+            "layout": {"positions":[{"step":1,"col":0,"row":0},{"step":2,"col":1,"row":1}]}
+        }))
+        .unwrap();
+        let _guard = crate::theme::set_active_for_test(
+            crate::theme::theme_by_name("operator_light").unwrap(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(104, 20)).unwrap();
+        terminal
+            .draw(|frame| pane.render(frame, frame.area()))
+            .unwrap();
+        let cells = terminal.backend().buffer();
+        assert_eq!(pane.node_rects.len(), 2);
+        let second = pane.node_rects[1].1;
+        assert_eq!((second.width, second.height), (CARD_W, CARD_H));
+        assert_eq!(cells[(second.x - 1, second.y + CARD_H / 2)].symbol(), "▶");
+        assert!(cells.content().iter().any(|c| c.symbol() == "⋮"));
+        assert!(
+            cells
+                .content()
+                .iter()
+                .all(|c| !c.symbol().contains(['─', '│', '┌', '┘']))
+        );
+        assert_eq!(
+            Some(cells[(second.x, second.y)].bg),
+            crate::theme::panel_surface_style().bg
+        );
     }
 
     #[test]
@@ -3510,7 +3539,7 @@ mod status_agg_tests {
 
     /// An unrecognised status from a newer daemon must still occupy a cell.
     /// An empty glyph would shift the row text and break the mouse hit-test
-    /// alignment that `list_row_rects` depends on.
+    /// alignment of the labels in the list.
     #[test]
     fn every_status_icon_is_non_empty_and_single_width() {
         for status in [

@@ -2542,32 +2542,18 @@ impl InputBarState {
             })
             .collect::<Vec<_>>();
 
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(theme::overlay_border_style())
-            .style(theme::fill_style())
-            .title(Span::styled(format!(" {title} "), theme::heading_style()))
+        let block = theme::outlined_popup_block(&title)
             .title_bottom(Span::styled(format!(" {hint} "), theme::dim_style()));
+        let inner = block.inner(modal);
         f.render_widget(Clear, modal);
         f.render_widget(List::new(items).block(block), modal);
-        self.last_attachment_manager_area = Some(Rect::new(
-            modal.x + 1,
-            modal.y + 1,
-            inner_width,
-            visible_rows as u16,
-        ));
-
-        let buf = f.buffer_mut();
-        if manager.scroll > 0 {
-            buf[(modal.x + modal.width - 1, modal.y)]
-                .set_char('▲')
-                .set_style(theme::accent_style());
-        }
-        if manager.scroll + visible_rows < self.pending_attachments.len() {
-            buf[(modal.x + modal.width - 1, modal.y + modal.height - 1)]
-                .set_char('▼')
-                .set_style(theme::accent_style());
-        }
+        self.last_attachment_manager_area = Some(inner);
+        crate::widgets::render_scroll_track(
+            f,
+            inner,
+            self.pending_attachments.len(),
+            manager.scroll,
+        );
     }
 
     /// Render the auto-complete popup above the input bar if active.
@@ -2632,15 +2618,16 @@ impl InputBarState {
             })
             .collect();
 
-        let fill = theme::fill_style();
-        let list = List::new(items).style(fill).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(theme::dim_style())
-                .style(fill)
-                .title(Span::styled(" Commands ", theme::heading_style())),
-        );
+        let block = theme::drawer_block("Commands");
+        let inner = block.inner(popup_rect);
+        let list = List::new(items).block(block);
         f.render_widget(list, popup_rect);
+        crate::widgets::render_scroll_track(
+            f,
+            inner,
+            self.autocomplete_matches.len(),
+            self.autocomplete_scroll,
+        );
     }
 
     /// Render the file explorer overlay on top of everything.
@@ -4870,6 +4857,72 @@ mod tests {
         let first_visible = bar.autocomplete_matches[1].clone();
         assert!(bar.handle_mouse(left_click(area.x + 2, area.y + 1)));
         assert_eq!(bar.input(), first_visible);
+    }
+
+    #[test]
+    fn utility_overlays_render_borderless_tinted_surfaces_with_scroll_tracks() {
+        let _guard = theme::set_active_for_test(theme::theme_by_name("operator_light").unwrap());
+        let expected_bg = theme::panel_surface_style().bg;
+
+        let mut bar = input_bar_with_shared_commands();
+        bar.insert_text("/");
+        let popup_buf = render_short_popup(&mut bar);
+        let popup_area = bar.last_autocomplete_area.expect("popup rendered");
+        assert_eq!(
+            Some(popup_buf[(popup_area.x, popup_area.y)].bg),
+            expected_bg
+        );
+        for y in popup_area.y..popup_area.bottom() {
+            for x in popup_area.x..popup_area.right() {
+                assert!(
+                    !popup_buf[(x, y)]
+                        .symbol()
+                        .contains(['┌', '┐', '└', '┘', '│', '─']),
+                    "autocomplete popup should be borderless at ({x}, {y})"
+                );
+            }
+        }
+        assert!(
+            (popup_area.y + 1..popup_area.bottom() - 1)
+                .any(|y| matches!(popup_buf[(popup_area.right() - 1, y)].symbol(), "░" | "█")),
+            "overflowing autocomplete popup should render a hatched scroll track"
+        );
+
+        let mut manager_bar = input_bar_with_shared_commands();
+        for index in 0..10 {
+            manager_bar.add_attachment(test_attachment(&format!("item-{index}.png")));
+        }
+        manager_bar.open_attachment_manager();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16))
+            .expect("test terminal");
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                manager_bar.render(
+                    frame,
+                    area,
+                    false,
+                    false,
+                    &TurnStatus::Idle,
+                    Instant::now(),
+                    None,
+                );
+                manager_bar.render_attachment_manager(frame, area);
+            })
+            .expect("draw attachment manager");
+        let mgr_buf = terminal.backend().buffer();
+        let inner = manager_bar
+            .last_attachment_manager_area
+            .expect("attachment manager rendered");
+        let corner = &mgr_buf[(inner.x - 1, inner.y - 1)];
+        assert_eq!(corner.symbol(), "┌");
+        assert_eq!(corner.style().fg, theme::input_border_style().fg);
+        assert_eq!(Some(mgr_buf[(inner.x, inner.y)].bg), theme::fill_style().bg);
+        assert!(
+            (inner.y..inner.bottom())
+                .any(|y| matches!(mgr_buf[(inner.right(), y)].symbol(), "░" | "█")),
+            "overflowing attachment manager should render a hatched scroll track"
+        );
     }
 
     #[test]

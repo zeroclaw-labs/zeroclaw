@@ -3571,9 +3571,9 @@ fn help_node_for_pane(mode: Mode, mut pane: HelpNode) -> HelpNode {
 
 /// Flatten a `HelpNode` tree into renderable lines, depth-first.
 /// Returns `(key_string, action)` pairs; both empty = spacer; action empty +
-/// key non-empty = section header; key == "\x01" = dim rule separator.
+/// key non-empty = section header; key == "\x01" = section heading or spacer.
 fn flatten_help_node(node: &HelpNode, out: &mut Vec<(String, String)>, inner_width: usize) {
-    // Section title → dim header line.
+    // Section title → heading line.
     if let Some(title) = &node.title {
         out.push(("\x01".into(), title.to_string())); // sentinel = separator/header
     }
@@ -3593,9 +3593,9 @@ fn flatten_help_node(node: &HelpNode, out: &mut Vec<(String, String)>, inner_wid
         out.push((k, entry.action.to_string()));
     }
 
-    // Children with a dim rule before each.
+    // Separate child groups with a blank row.
     for child in &node.children {
-        out.push(("\x01".into(), "".into())); // dim rule
+        out.push(("\x01".into(), "".into())); // spacer
         flatten_help_node(child, out, inner_width);
     }
 }
@@ -3722,8 +3722,42 @@ fn draw_help_modal(
     .unwrap_or(0);
     let inner_w = (key_width + 2 + val_width).max(chrome_width);
     let box_w = (inner_w + 4).min(area.width as usize) as u16;
-    // +4: 2 border + 1 filter row + 1 footer row.
-    let box_h = (all_flat.len() + 4).min(area.height as usize) as u16;
+    // On compact terminals a long chord list must not squeeze the action
+    // down to a few characters. Wrap both columns independently.
+    let body_width = box_w.saturating_sub(2) as usize;
+    let key_width = key_width.min(body_width / 2);
+    let action_width = body_width.saturating_sub(key_width + 2).max(1);
+    let mut text_lines = Vec::new();
+    if flat.is_empty() {
+        text_lines.push(Line::from(Span::styled(
+            crate::i18n::t("zc-app-help-no-matches"),
+            theme::dim_style(),
+        )));
+    }
+    for (key, val) in flat {
+        if key == "\x01" {
+            text_lines.push(Line::from(Span::styled(val, theme::heading_style())));
+        } else if key.is_empty() {
+            text_lines.push(Line::from(Span::styled(val, theme::body_style())));
+        } else {
+            let keys = soft_wrap(&key, key_width.max(1));
+            let actions = soft_wrap(&val, action_width);
+            for row in 0..keys.len().max(actions.len()) {
+                let key = keys.get(row).map_or("", String::as_str);
+                let pad = key_width.saturating_sub(crate::display_width::display_width(key));
+                text_lines.push(Line::from(vec![
+                    Span::styled(format!("{}{key}", " ".repeat(pad)), theme::accent_style()),
+                    Span::raw("  "),
+                    Span::styled(
+                        actions.get(row).cloned().unwrap_or_default(),
+                        theme::body_style(),
+                    ),
+                ]));
+            }
+        }
+    }
+    // Reserve the title, filter, footer and bottom inset in addition to results.
+    let box_h = (all_flat.len().max(text_lines.len()) + 4).min(area.height as usize) as u16;
 
     let x = area.x + area.width.saturating_sub(box_w) / 2;
     let y = area.y + area.height.saturating_sub(box_h) / 2;
@@ -3731,11 +3765,7 @@ fn draw_help_modal(
 
     frame.render_widget(Clear, modal_rect);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::dim_style())
-        .style(theme::fill_style())
-        .title(Span::styled(title, theme::heading_style()));
+    let block = theme::drawer_block(&title);
 
     let inner = block.inner(modal_rect);
     frame.render_widget(block, modal_rect);
@@ -3758,65 +3788,18 @@ fn draw_help_modal(
         Paragraph::new(Line::from(vec![
             Span::styled(format!("{filter_label}: "), theme::body_style()),
             filter_value,
-        ]))
-        .style(theme::fill_style()),
+        ])),
         chunks[0],
     );
 
-    let rule_width = chunks[1].width as usize;
-    let mut text_lines: Vec<Line> = Vec::new();
-
-    if flat.is_empty() {
-        text_lines.push(Line::from(Span::styled(
-            crate::i18n::t("zc-app-help-no-matches"),
-            theme::dim_style(),
-        )));
-    }
-    for (key, val) in &flat {
-        if key == "\x01" {
-            // Dim horizontal rule, optionally with a label.
-            if val.is_empty() {
-                let rule = "─".repeat(rule_width);
-                text_lines.push(Line::from(Span::styled(rule, theme::dim_style())));
-            } else {
-                // "── Label ──"
-                let label = format!(" {} ", val);
-                let sides = rule_width.saturating_sub(crate::display_width::display_width(&label));
-                let left = "─".repeat(sides / 2);
-                let right = "─".repeat(sides - sides / 2);
-                text_lines.push(Line::from(vec![
-                    Span::styled(left, theme::dim_style()),
-                    Span::styled(label, theme::dim_style()),
-                    Span::styled(right, theme::dim_style()),
-                ]));
-            }
-        } else if key.is_empty() && val.is_empty() {
-            text_lines.push(Line::from(""));
-        } else if key.is_empty() {
-            // Prose line — no key column, full width.
-            text_lines.push(Line::from(Span::styled(val.clone(), theme::body_style())));
-        } else {
-            let padding =
-                " ".repeat(key_width.saturating_sub(crate::display_width::display_width(key)));
-            text_lines.push(Line::from(vec![
-                Span::styled(format!("{padding}{key}"), theme::accent_style()),
-                Span::styled("  ", theme::dim_style()),
-                Span::styled(val.clone(), theme::body_style()),
-            ]));
-        }
-    }
-
-    let max_scroll = text_lines.len().saturating_sub(chunks[1].height as usize);
+    let total = text_lines.len();
+    let max_scroll = total.saturating_sub(chunks[1].height as usize);
     state.scroll = state.scroll.min(max_scroll);
     let scroll = state.scroll.min(u16::MAX as usize) as u16;
+    frame.render_widget(Paragraph::new(text_lines).scroll((scroll, 0)), chunks[1]);
+    crate::widgets::render_scroll_track(frame, chunks[1], total, state.scroll);
     frame.render_widget(
-        Paragraph::new(text_lines)
-            .style(theme::fill_style())
-            .scroll((scroll, 0)),
-        chunks[1],
-    );
-    frame.render_widget(
-        Paragraph::new(Span::styled(control_hint, theme::dim_style())).style(theme::fill_style()),
+        Paragraph::new(Span::styled(control_hint, theme::dim_style())),
         chunks[2],
     );
 }
@@ -3994,7 +3977,7 @@ fn draw_reload_status_toast(frame: &mut ratatui::Frame, area: Rect, msg: &str) {
         .unwrap_or(0);
     let box_w = text_width.saturating_add(2).min(usize::from(area.width)) as u16;
     let paragraph = Paragraph::new(text.as_str())
-        .style(theme::fill_style())
+        .style(theme::warn_style())
         .wrap(Wrap { trim: false });
     let box_h = paragraph
         .line_count(box_w.saturating_sub(2))
@@ -4005,10 +3988,7 @@ fn draw_reload_status_toast(frame: &mut ratatui::Frame, area: Rect, msg: &str) {
     let rect = Rect::new(x, y, box_w, box_h);
 
     frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::warn_style())
-        .style(theme::fill_style());
+    let block = theme::drawer_block("");
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     frame.render_widget(paragraph, inner);
@@ -6956,6 +6936,28 @@ pub(crate) mod tests {
         assert!(rendered.contains("Reload daemon"));
         assert!(!rendered.contains("Quit"));
         assert!(rendered.contains(&help_control_hint()));
+    }
+
+    #[test]
+    fn compact_help_keeps_actions_readable_beside_long_chord_lists() {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(64, 14)).unwrap();
+        let node = HelpNode::entries(vec![HelpEntry::key(
+            "Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 / Ctrl+5 / Ctrl+6 / Ctrl+7 / Ctrl+8",
+            "Switch modes",
+        )]);
+        term.draw(|frame| {
+            draw_help_modal(frame, frame.area(), &node, &mut HelpOverlayState::default())
+        })
+        .unwrap();
+        let rendered: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(rendered.contains("Switch modes"));
+        assert!(rendered.contains("Ctrl+8"));
     }
 
     #[test]
