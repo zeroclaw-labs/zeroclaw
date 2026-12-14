@@ -28,7 +28,7 @@ use std::time::Instant;
 use zeroclaw_api::ingress::TurnOrigin;
 use zeroclaw_memory::{
     self, MEMORY_CONTEXT_CLOSE, MEMORY_CONTEXT_OPEN, Memory, MemoryCategory, MemoryEntry, decay,
-    rerank,
+    inject_record::InjectionRecord, rerank,
 };
 
 use super::loop_::make_query_summary;
@@ -376,14 +376,15 @@ pub async fn render_memory_context(
         turn_id: Some(turn.turn_id.to_string()),
     });
 
+    let mut record = InjectionRecord::new(entries.len(), chrono::Utc::now());
     // Age gate, before the rerank so the endpoint scores only entries that
     // could be injected.
     if let Some(max_age_days) = cfg.max_age_days {
-        zeroclaw_memory::inject_age::retain_stored_within(
+        record.dropped_too_old(zeroclaw_memory::inject_age::retain_stored_within(
             &mut entries,
             max_age_days,
-            chrono::Utc::now(),
-        );
+            record.now(),
+        ));
     }
 
     if cfg.rerank_enabled {
@@ -401,12 +402,11 @@ pub async fn render_memory_context(
             !should_skip_entry(&entry.key, &entry.content)
         };
         entries = match (&cfg.external_rerank, cfg.rerank.strategy) {
-            (Some(external), rerank::RerankStrategy::External) => {
+            (Some(external), rerank::RerankStrategy::External) => record.external_rerank(
                 external
                     .rerank_pool(entries, &cfg.rerank, is_eligible, user_msg, turn.turn_id)
-                    .await
-                    .entries
-            }
+                    .await,
+            ),
             _ => rerank::run(entries, &cfg.rerank, is_eligible),
         };
     } else {
@@ -462,7 +462,11 @@ pub async fn render_memory_context(
         context.push_str(&line);
         used_chars += line_chars;
         included += 1;
+        record.injected(entry);
     }
+
+    let session_keys: Vec<&str> = sessions.iter().flatten().copied().collect();
+    record.emit(turn.turn_id, turn.channel_name, &session_keys);
 
     if included > 0 {
         context.push_str(MEMORY_CONTEXT_CLOSE);

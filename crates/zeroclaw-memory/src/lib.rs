@@ -20,6 +20,7 @@ use zeroclaw_providers::embedding as embeddings;
 pub mod hygiene;
 pub mod importance;
 pub mod inject_age;
+pub mod inject_record;
 pub mod knowledge_graph;
 #[cfg(feature = "memory-postgres")]
 pub mod knowledge_graph_pg;
