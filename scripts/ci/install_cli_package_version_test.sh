@@ -165,7 +165,7 @@ assert_source_fallback() {
 
 fallback_status=0
 assert_source_fallback missing-manifest 'Could not fetch SHA256SUMS' || fallback_status=1
-assert_source_fallback missing-target 'No pre-built binary published' || fallback_status=1
+assert_source_fallback missing-target 'No valid pre-built checksum entry published' || fallback_status=1
 assert_source_fallback failed-download 'Download failed' || fallback_status=1
 rm "$fixture/tools/sha256sum"
 assert_source_fallback missing-tool 'No checksum tool available' || fallback_status=1
@@ -194,6 +194,12 @@ preview() {
   )
 }
 
+capture_preview() {
+  local output="$1" prefix="$2" cwd="$3"
+  shift 3
+  preview "$prefix" "$cwd" "$@" >"$output" 2>&1
+}
+
 # A real local origin exercises clone and fast-forward without a network call.
 git init -q -b master "$fixture/origin"
 cp "$fixture/source/Cargo.toml" "$fixture/origin/Cargo.toml"
@@ -215,13 +221,45 @@ preview "$fixture/fresh-prefix" "$fixture/source" --cli-only
 preview "$fixture/fresh-prefix" "$fixture/source" --preset full
 preview "$preview_prefix" "$fixture/preview-cwd" --uninstall
 
+control_code=0
+capture_preview "$fixture/control-invalid.log" "$fixture/control-prefix" "$fixture/source" \
+  --source --features bogus || control_code=$?
+preset_code=0
+capture_preview "$fixture/preset-invalid.log" "$fixture/preset-prefix" "$fixture/source" \
+  --source --preset full --features bogus || preset_code=$?
+outside_code=0
+capture_preview "$fixture/outside-invalid.log" "$fixture/outside-prefix" "$fixture/preview-cwd" \
+  --source --features bogus || outside_code=$?
+
 preview_status=0
+if [[ $control_code -ne 1 ]]; then
+  cat "$fixture/control-invalid.log" >&2
+  echo "FAIL: checkout preview without a preset exited $control_code for an unknown feature" >&2
+  preview_status=1
+fi
+if [[ $preset_code -ne 1 ]]; then
+  cat "$fixture/preset-invalid.log" >&2
+  echo "FAIL: full-preset preview exited $preset_code for an unknown feature" >&2
+  preview_status=1
+fi
+if [[ $outside_code -ne 0 ]]; then
+  cat "$fixture/outside-invalid.log" >&2
+  echo 'FAIL: outside-checkout preview failed instead of reporting skipped validation' >&2
+  preview_status=1
+fi
+assert_output "$fixture/control-invalid.log" "Unknown feature 'bogus'"
+assert_output "$fixture/preset-invalid.log" "Unknown feature 'bogus'"
+assert_output "$fixture/outside-invalid.log" 'Feature validation was skipped because the source checkout is unavailable; user-provided features will be validated during an actual run.'
 if [[ $(git -C "$preview_checkout" rev-parse HEAD) != "$initial_head" ]]; then
   echo 'FAIL: source preview updated the existing checkout' >&2
   preview_status=1
 fi
 if [[ -e "$fixture/fresh-prefix" ]]; then
   echo 'FAIL: source preview created a checkout' >&2
+  preview_status=1
+fi
+if [[ -e "$fixture/control-prefix" || -e "$fixture/preset-prefix" || -e "$fixture/outside-prefix" ]]; then
+  echo 'FAIL: feature-validation previews created install locations' >&2
   preview_status=1
 fi
 if [[ -e "$fixture/cargo-runs" ]]; then
@@ -286,6 +324,62 @@ for version_line in 'zeroclaw 0.8.7 (99bd353)' 'zeroclaw 0.8.7 (v0.8.7-33-ge6e4b
   done
 done
 echo "PASS: installer entrypoint ($case_count offline cases; all five version display sites)"
+
+# Verify SHA256SUMS asset matching rejects substring/regex decoy lines and
+# still succeeds when decoy lines appear alongside the exact asset entry.
+# Run this before the failure cases below, which replace the release archive.
+real_digest=$(sha256sum "$fixture/release.tar.gz" | awk '{print $1}')
+decoy_digest="0000000000000000000000000000000000000000000000000000000000000000"
+
+# 1. Decoy-only manifest (suffix, prefix, and regex-dot lookalike) must not match.
+cat >"$fixture/SHA256SUMS" <<EOF
+${decoy_digest}  zeroclaw-x86_64-unknown-linux-gnu.tar.gz.sig
+${decoy_digest}  prefix-zeroclaw-x86_64-unknown-linux-gnu.tar.gz
+${decoy_digest}  zeroclaw-x86_64-unknown-linux-gnuXtarXgz
+EOF
+home="$fixture/home-decoy-only"
+mkdir -p "$home/.cargo/bin"
+output="$fixture/output-decoy-only"
+if (
+  cd "$fixture/source"
+  env -i HOME="$home" SHELL=/bin/sh LC_ALL=C TMPDIR="$fixture/temp" \
+    PATH="$fixture/tools" FIXTURE_ROOT="$fixture" \
+    FIXTURE_VERSION='zeroclaw 0.8.7 (99bd353)' FIXTURE_OLD_VERSION='zeroclaw 0.8.4 (99bd353)' \
+    /bin/sh "$INSTALL_SH" --prebuilt --no-modify-path --skip-quickstart </dev/null
+) >"$output" 2>&1; then
+  cat "$output" >&2
+  echo "FAIL: installer matched a decoy SHA256SUMS entry when the exact asset was absent" >&2
+  exit 1
+fi
+assert_output "$output" "No valid pre-built checksum entry published for x86_64-unknown-linux-gnu"
+
+# 2. Exact entry (with binary '*' prefix and CRLF) alongside decoys must verify cleanly.
+printf '%s  zeroclaw-x86_64-unknown-linux-gnu.tar.gz.sig\r\n%s *zeroclaw-x86_64-unknown-linux-gnu.tar.gz\r\n%s  zeroclaw-x86_64-unknown-linux-gnuXtarXgz\r\n' \
+  "$decoy_digest" "$real_digest" "$decoy_digest" >"$fixture/SHA256SUMS"
+home="$fixture/home-exact-with-decoys"
+mkdir -p "$home/.cargo/bin"
+output="$fixture/output-exact-with-decoys"
+(
+  cd "$fixture/source"
+  env -i HOME="$home" SHELL=/bin/sh LC_ALL=C TMPDIR="$fixture/temp" \
+    PATH="$fixture/tools" FIXTURE_ROOT="$fixture" \
+    FIXTURE_VERSION='zeroclaw 0.8.7 (99bd353)' FIXTURE_OLD_VERSION='zeroclaw 0.8.4 (99bd353)' \
+    /bin/sh "$INSTALL_SH" --prebuilt --no-modify-path --skip-quickstart </dev/null
+) >"$output" 2>&1 || { cat "$output" >&2; exit 1; }
+assert_output "$output" "Checksum verified"
+echo "PASS: SHA256SUMS exact asset matching (decoy rejection + exact binary-mode match)"
+
+# The checksum lookup runs under whatever awk the host has. The mawk that
+# Ubuntu 22.04 and Debian 12 ship as awk has no interval expressions and reads
+# a pattern such as /^[0-9a-f]{64}$/ as literal text, so no digest would match
+# and every prebuilt install there would fall back to a source build.
+for script in "$INSTALL_SH" "$ROOT/dev/test-termux-release.sh"; do
+  if grep -nE '~ */[^/]*\{[0-9]' "$script"; then
+    echo "FAIL: $script matches with an awk interval expression, which that mawk cannot read" >&2
+    exit 1
+  fi
+done
+echo "PASS: SHA256SUMS lookup avoids awk interval expressions"
 
 assert_prebuilt_failure() {
   local error_case="$1" expected="$2"

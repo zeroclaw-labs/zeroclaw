@@ -45,7 +45,7 @@ named pipes carry the same byte stream as Unix sockets.
 
 ```
 {"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":1},"id":1}\n
-{"jsonrpc":"2.0","result":{"protocolVersion":1,"serverVersion":"0.9.0"},"id":1}\n
+{"jsonrpc":"2.0","result":{"protocolVersion":1,"serverVersion":"0.9.1"},"id":1}\n
 ```
 
 ## Connection limits
@@ -205,6 +205,21 @@ events:
 
 Event types: `agent_message_chunk`, `agent_thought_chunk`, `tool_call`,
 `tool_result`, `approval_request`.
+
+While a foreground agentic delegate runs, each of its tool calls also arrives
+as a `delegate_activity` event against the parent's `delegate` call:
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{"session_id":"...","type":"delegate_activity","parent_tool_call_id":"tc_2","agent":"researcher","depth":0,"tool_call_id":"call_1","tool_name":"web_fetch","phase":"started","arguments_summary":"url: https://example.com"}}
+```
+
+`phase` is `started` (with `arguments_summary`, secret-redacted) or `finished`
+(with `success` and `output_preview`). `output_preview` carries child tool
+output, scrubbed for credentials and truncated at 400 characters with an
+ellipsis when longer. RPC clients receive it even though ZeroCode does not
+render it. `depth` counts nested delegates below the parent's call. These
+events are live only: session history and turn checkpoints do not record them,
+and background delegates do not send them.
 
 ### ACP durable lifecycle
 
