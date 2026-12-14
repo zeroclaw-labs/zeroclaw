@@ -42,6 +42,7 @@ use crate::theme;
 use crate::turn_status::TurnStatus;
 
 mod context_menu;
+mod goal_input;
 #[cfg(all(test, not(windows)))]
 use context_menu::PATH_CONTEXT_ACTIONS;
 #[cfg(test)]
@@ -1416,6 +1417,7 @@ impl GoalCommandFailure {
 
 struct GoalCompletion {
     session_id: String,
+    incarnation: Arc<()>,
     releases_launch_barrier: bool,
     result: Result<crate::wire::SessionGoalResult, GoalCommandFailure>,
 }
@@ -3656,6 +3658,7 @@ impl Chat {
 
         match update {
             GoalUpdate::CommandFailed { .. } => {
+                state.goal_input.submission_failed();
                 state
                     .entries
                     .push(ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
@@ -3676,6 +3679,7 @@ impl Chat {
                     .finish_goal_output(if represented { "" } else { candidate }, reply_occurrence);
             }
             GoalUpdate::Completed { .. } => {
+                state.goal_input.clear();
                 state
                     .entries
                     .push(ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
@@ -3684,7 +3688,13 @@ impl Chat {
                 state.mark_dirty_append();
             }
             GoalUpdate::PausedForBlocker { reason, .. } => {
+                if reason == Some("needs_user_input") {
+                    state.goal_input.refresh();
+                } else {
+                    state.goal_input.clear();
+                }
                 let key = match reason {
+                    Some("needs_user_input") => "zc-goal-paused-input",
                     Some("context_window") => "zc-goal-paused-context-window",
                     Some("pending_tool_approval") => "zc-goal-paused-tool-approval",
                     Some("identical_tool_output") => "zc-goal-paused-tool-repetition",
@@ -3692,14 +3702,17 @@ impl Chat {
                     Some("daemon_restarted") => "zc-goal-paused-reload",
                     _ => "zc-goal-paused-blocked",
                 };
-                state
-                    .entries
-                    .push(ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
-                        key,
-                    ))));
+                let message = crate::i18n::t(key);
+                if reason == Some("needs_user_input")
+                    && matches!(state.entries.last(), Some(ChatEntry::SystemMessage(last)) if last.as_ref() == message)
+                {
+                    return;
+                }
+                state.entries.push(ChatEntry::SystemMessage(message.into()));
                 state.mark_dirty_append();
             }
             GoalUpdate::Failed { reason, .. } => {
+                state.goal_input.clear();
                 state
                     .entries
                     .push(ChatEntry::SystemMessage(Arc::<str>::from(
@@ -3716,6 +3729,7 @@ impl Chat {
                 state.mark_dirty_append();
             }
             GoalUpdate::Lifecycle { response, .. } => {
+                state.goal_input.observe(&response);
                 state
                     .entries
                     .push(ChatEntry::SystemMessage(Arc::<str>::from(
@@ -3970,11 +3984,23 @@ impl Chat {
     fn drain_goal_completions(&mut self) {
         let mut applied = false;
         while let Ok(completion) = self.goal_completion_rx.try_recv() {
-            let message = match completion.result {
-                Ok(result) => goal_command_result_message(&result),
+            if self
+                .state_for_session(&completion.session_id)
+                .is_some_and(|state| {
+                    !Arc::ptr_eq(&state.resync_incarnation, &completion.incarnation)
+                })
+            {
+                continue;
+            }
+            let message = match &completion.result {
+                Ok(result) => goal_command_result_message(result),
                 Err(failure) => crate::i18n::t(failure.fluent_key()),
             };
             if let Some(state) = self.state_for_session_mut(&completion.session_id) {
+                match &completion.result {
+                    Ok(result) => state.goal_input.observe(&result.response),
+                    Err(_) => state.goal_input.submission_failed(),
+                }
                 state
                     .entries
                     .push(ChatEntry::SystemMessage(Arc::<str>::from(message)));
@@ -5145,6 +5171,7 @@ impl Chat {
         self.drain_git_branch_results();
         self.drain_model_fetch_results();
         self.drain_session_reattach_results();
+        self.tick_goal_input();
         self.answer_withdrawn_elicitations();
         self.maybe_refresh_git_branch();
         self.refresh_resolved_path_links();
@@ -5611,6 +5638,14 @@ impl Chat {
             }
         }
 
+        if state.goal_selector().is_some() {
+            if let Some((request_id, command)) = state.goal_input.key(&key) {
+                let session_id = state.session_id.clone();
+                self.send_goal_command(session_id, command, Some(request_id));
+            }
+            return false;
+        }
+
         if state.pending_elicitation.is_some() {
             use crate::keymap::ModalAction;
             let action = ModalAction::from_chord(&key);
@@ -5895,6 +5930,11 @@ impl Chat {
         // Enter (slash commands + submit), text input, cursor, backspace.
         // It does NOT handle approval, selection, session management, etc.
         if state.composer_owns_text_input() && !chat_action_bypasses_text_input {
+            if self.goal_launch_pending.contains_key(&state.session_id)
+                && state.goal_input.duplicate_confirm(&key)
+            {
+                return false;
+            }
             let action = state
                 .input_bar
                 .handle_key_with_message_capacity(key, !state.message_queue.is_full());
@@ -5902,28 +5942,7 @@ impl Chat {
                 InputBarAction::GoalCommand(command) => {
                     state.clear_info_notice();
                     let session_id = state.session_id.clone();
-                    let releases_launch_barrier = goal_command_starts_execution(&command);
-                    if releases_launch_barrier {
-                        *self
-                            .goal_launch_pending
-                            .entry(session_id.clone())
-                            .or_default() += 1;
-                    }
-                    let rpc = Arc::clone(&self.rpc);
-                    let tx = self.goal_completion_tx.clone();
-                    tokio::spawn(async move {
-                        let result = rpc
-                            .session_goal(&session_id, &command)
-                            .await
-                            .map_err(|error| GoalCommandFailure::from(&error));
-                        let _ = tx
-                            .send(GoalCompletion {
-                                session_id,
-                                releases_launch_barrier,
-                                result,
-                            })
-                            .await;
-                    });
+                    self.send_goal_command(session_id, command, None);
                     return false;
                 }
                 InputBarAction::QueueFull => {
@@ -6979,7 +6998,7 @@ impl Chat {
             && matches!(state.session_overlay, SessionOverlay::None)
             && !state.model_picker.is_open()
             && state.pending_approval().is_none()
-            && state.pending_elicitation().is_none()
+            && !state.has_choice_overlay()
             && state.title_hit_target_at(mouse.column, mouse.row) == Some(TitleHitTarget::Agent)
         {
             let current_alias = state.agent_alias.clone();
@@ -7070,7 +7089,7 @@ impl Chat {
 
             // Approval and elicitation overlays are keyboard-driven but still
             // block clicks from reaching controls rendered beneath them.
-            if state.pending_approval().is_some() || state.pending_elicitation().is_some() {
+            if state.pending_approval().is_some() || state.has_choice_overlay() {
                 return;
             }
 
@@ -7553,7 +7572,7 @@ impl Chat {
                 if s.model_picker.is_open() {
                     return true;
                 }
-                if s.pending_elicitation().is_some() {
+                if s.has_choice_overlay() {
                     return true;
                 }
                 if !matches!(s.session_overlay, SessionOverlay::None) {
@@ -7577,7 +7596,7 @@ impl Chat {
         match &self.phase {
             ChatPhase::Active(state) => {
                 !state.model_picker.is_open()
-                    && state.pending_elicitation().is_none()
+                    && !state.has_choice_overlay()
                     && state.pending_approval().is_none()
                     && matches!(state.session_overlay, SessionOverlay::None)
                     && !state.in_browse_mode()
@@ -7701,7 +7720,7 @@ impl crate::widgets::HelpContext for Chat {
                     }
                     SessionOverlay::None => {}
                 }
-                if state.pending_elicitation().is_some() {
+                if state.has_choice_overlay() {
                     // The elicitation modal is keyboard-driven; source its
                     // hints from the ModalAction registry so they track any
                     // rebind. Multi-select adds the toggle line.
@@ -7728,7 +7747,11 @@ impl crate::widgets::HelpContext for Chat {
                     ));
                     entries.push(E::new(
                         action_key_labels(M::Cancel),
-                        crate::i18n::t("zc-elicit-help-cancel"),
+                        crate::i18n::t(if state.goal_selector().is_some() {
+                            "zc-chat-help-close"
+                        } else {
+                            "zc-elicit-help-cancel"
+                        }),
                     ));
                     return HelpNode::entries(entries);
                 }
@@ -8100,7 +8123,7 @@ fn render_with_plan_placement(
         state.queue_sidebar_rect = None;
     }
 
-    let show_cursor = state.pending_approval().is_none() && state.pending_elicitation().is_none();
+    let show_cursor = state.pending_approval().is_none() && !state.has_choice_overlay();
     let turn_status = state.turn_status.clone();
     let turn_started_at = state.turn_started_at;
 
@@ -8182,7 +8205,7 @@ fn render_with_plan_placement(
         render_approval_overlay(f, state, area);
     }
 
-    if state.pending_elicitation().is_some() {
+    if state.has_choice_overlay() {
         render_elicitation_overlay(f, state, area);
     }
 
@@ -10355,38 +10378,75 @@ fn render_approval_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
     f.render_widget(p, overlay_area);
 }
 
-fn render_elicitation_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
-    let e = match state.pending_elicitation() {
-        Some(e) => e,
-        None => return,
+fn render_elicitation_overlay(f: &mut Frame, state: &mut ChatState, area: Rect) {
+    let goal = state.goal_selector();
+    let ordinary = state.pending_elicitation();
+    let (message, choices, cursor) = match (goal, ordinary) {
+        (Some(s), _) => (&s.input.question, &s.input.choices, s.cursor),
+        (_, Some(e)) => (&e.message, &e.choices, e.cursor),
+        _ => return,
     };
-
-    // Body lines: message (wrapped by the List items below it is not, so
-    // we keep the message in the block title area) + one row per choice +
-    // a key-hint footer. Budget: 2 border + 1 message + N choices + 1
-    // footer, clamped to the area height.
-    let choice_rows = e.choices.len() as u16;
-    let desired = choice_rows.saturating_add(5); // borders + msg + footer + pad
-    let max_h = area.height.saturating_sub(2).max(3);
-    let overlay_h = desired.min(max_h).max(3);
-
-    let vert = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(overlay_h)])
-        .split(area);
-    let overlay_area = Layout::default()
+    let multi = ordinary.filter(|e| e.multi);
+    let column = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Percentage(5),
             Constraint::Min(60),
             Constraint::Percentage(5),
         ])
-        .split(vert[1])[1];
+        .split(area)[1];
+    let width = column.width.saturating_sub(2);
+    let message_rows = if goal.is_some() {
+        Paragraph::new(message.as_str())
+            .wrap(Wrap { trim: true })
+            .line_count(width)
+            .min(u16::MAX as usize) as u16
+    } else {
+        1
+    };
+    let fill = theme::fill_style();
+    let items: Vec<ListItem> = choices
+        .iter()
+        .enumerate()
+        .map(|(i, title)| {
+            let lines = if goal.is_some() {
+                title
+                    .split('\n')
+                    .flat_map(|line| wrap_table_cell(line, usize::from(width)))
+                    .map(|part| Line::from(part.text))
+                    .collect::<Vec<_>>()
+            } else {
+                let checkbox = match multi {
+                    Some(e) if e.selected.get(i) == Some(&true) => "[x] ",
+                    Some(_) => "[ ] ",
+                    None => "",
+                };
+                vec![Line::from(format!("{checkbox}{title}"))]
+            };
+            ListItem::new(lines).style(if i == cursor {
+                theme::selected_style()
+            } else {
+                fill
+            })
+        })
+        .collect();
+    let choice_rows = items
+        .iter()
+        .map(ListItem::height)
+        .sum::<usize>()
+        .min(u16::MAX as usize) as u16;
+    let desired = choice_rows.saturating_add(message_rows).saturating_add(4);
+    let overlay_h = desired.min(area.height.saturating_sub(2)).max(3);
+    let overlay_area = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(overlay_h)])
+        .split(column)[1];
 
     f.render_widget(Clear, overlay_area);
 
-    let fill = theme::fill_style();
-    let title = if e.multi {
+    let title = if goal.is_some() {
+        crate::i18n::t("zc-goal-select-title")
+    } else if let Some(e) = multi {
         let n = e.selected_count();
         format!(
             " Choose ({n} selected, need {}..={}) ",
@@ -10404,57 +10464,56 @@ fn render_elicitation_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
     let inner = block.inner(overlay_area);
     f.render_widget(block, overlay_area);
 
+    if goal.is_some()
+        && (width < 4
+            || items.get(cursor).is_none_or(|item| {
+                item.height() + usize::from(message_rows) + 1 > usize::from(inner.height)
+            }))
+    {
+        f.render_widget(
+            Paragraph::new(crate::i18n::t("zc-goal-select-too-small")).wrap(Wrap { trim: true }),
+            inner,
+        );
+        if let Some(selector) = state.goal_input.visible.as_mut() {
+            selector.confirmable = false;
+        }
+        return;
+    }
+
     // Split inner: message line(s), choice list, footer hint.
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
+            Constraint::Length(message_rows),
             Constraint::Min(1),
             Constraint::Length(1),
         ])
         .split(inner);
 
-    let msg = Paragraph::new(e.message.clone())
+    let msg = Paragraph::new(message.as_str())
         .style(fill)
         .wrap(Wrap { trim: true });
     f.render_widget(msg, chunks[0]);
 
-    let items: Vec<ListItem> = e
-        .choices
-        .iter()
-        .enumerate()
-        .map(|(i, title)| {
-            let checkbox = if e.multi {
-                if e.selected.get(i).copied().unwrap_or(false) {
-                    "[x] "
-                } else {
-                    "[ ] "
-                }
-            } else {
-                ""
-            };
-            let line = format!("{checkbox}{title}");
-            let style = if i == e.cursor {
-                theme::selected_style()
-            } else {
-                fill
-            };
-            ListItem::new(Line::from(Span::styled(line, style)))
-        })
-        .collect();
-
     let mut list_state = ListState::default();
-    list_state.select(Some(e.cursor.min(e.choices.len().saturating_sub(1))));
+    list_state.select(Some(cursor.min(choices.len().saturating_sub(1))));
     let list = List::new(items).style(fill);
     f.render_stateful_widget(list, chunks[1], &mut list_state);
 
-    let hint = if e.multi {
-        "↑/↓ move  Space toggle  Enter confirm  Esc cancel"
+    let hint = if goal.is_some() {
+        crate::i18n::t("zc-goal-select-hint")
+    } else if multi.is_some() {
+        "↑/↓ move  Space toggle  Enter confirm  Esc cancel".to_string()
     } else {
-        "↑/↓ move  Enter confirm  Esc cancel"
+        "↑/↓ move  Enter confirm  Esc cancel".to_string()
     };
     let footer = Paragraph::new(Span::styled(hint, theme::dim_style())).style(fill);
     f.render_widget(footer, chunks[2]);
+    if goal.is_some()
+        && let Some(selector) = state.goal_input.visible.as_mut()
+    {
+        selector.confirmable = true;
+    }
 }
 
 /// compact when a diff preview is already shown in the conversation.
@@ -12067,6 +12126,7 @@ pub struct ChatState {
     streaming_thought: String,
     pending_approval: Option<PendingApproval>,
     pending_elicitation: Option<PendingElicitation>,
+    goal_input: goal_input::GoalInput,
     /// Elicitations this state cleared without the user's answer (a reload,
     /// a session reset, a newer prompt). The daemon is still waiting on each
     /// one, so `Chat::answer_withdrawn_elicitations` sends it a `cancel` and
@@ -12259,6 +12319,7 @@ impl ChatState {
             streaming_thought: String::new(),
             pending_approval: None,
             pending_elicitation: None,
+            goal_input: goal_input::GoalInput::default(),
             withdrawn_elicitations: Vec::new(),
             last_error: None,
             turn_in_flight: false,
@@ -12332,7 +12393,7 @@ impl ChatState {
             || self.model_picker.is_open()
             || !matches!(self.session_overlay, SessionOverlay::None)
             || self.pending_approval().is_some()
-            || self.pending_elicitation().is_some()
+            || self.has_choice_overlay()
     }
 
     fn mark_dirty_tail(&mut self, entry_index: usize) {
@@ -12348,7 +12409,7 @@ impl ChatState {
     /// A picker, modal, menu or input-bar overlay is open and owns every key.
     fn overlay_owns_keys(&self) -> bool {
         self.model_picker.is_open()
-            || self.pending_elicitation().is_some()
+            || self.has_choice_overlay()
             || self.pending_approval().is_some()
             || !matches!(self.session_overlay, SessionOverlay::None)
             || self.context_menu.is_some()
@@ -14566,10 +14627,11 @@ impl ChatState {
     /// turn was doing, so the terminal reads as blocked while a prompt is up
     /// and returns to the turn's own state once it is answered.
     pub(crate) fn terminal_status(&self) -> TurnStatus {
-        if self
-            .pending_elicitation
-            .as_ref()
-            .is_some_and(|e| e.session_id == self.session_id)
+        if self.goal_selector().is_some()
+            || self
+                .pending_elicitation
+                .as_ref()
+                .is_some_and(|e| e.session_id == self.session_id)
         {
             TurnStatus::WaitingForInput
         } else if self.pending_approval.is_some() {
@@ -14583,6 +14645,7 @@ impl ChatState {
         if self.last_error.is_some() {
             SidebarStatus::Errored
         } else if self.pending_approval.is_some()
+            || self.goal_input.visible.is_some()
             || self
                 .pending_elicitation
                 .as_ref()
@@ -15666,6 +15729,7 @@ impl ChatState {
         self.streaming_thought.clear();
         // Reusing this pane for a different session is not a reconnect.
         self.goal_join_state = GoalJoinState::Inactive;
+        self.goal_input = goal_input::GoalInput::default();
         self.transcript_layout.reset();
         self.entry_rects.clear();
         self.tool_header_rects.clear();
@@ -15864,6 +15928,8 @@ pub async fn open_editor_for_content(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod goal_input_tests;
 
     #[test]
     fn goal_blocker_update_accepts_old_and_typed_local_pause_notices() {
@@ -16067,6 +16133,9 @@ mod tests {
         chat.phase = ChatPhase::Active(Box::new(state()));
         chat.goal_completion_tx
             .try_send(GoalCompletion {
+                incarnation: Arc::clone(
+                    &chat.state_for_session("sess-1").unwrap().resync_incarnation,
+                ),
                 session_id: "sess-1".into(),
                 releases_launch_barrier: false,
                 result: Ok(crate::wire::SessionGoalResult {
@@ -17232,6 +17301,7 @@ mod tests {
             pause_reason: Some("needs_user_input".to_owned()),
             resumable: true,
             usage_totals: None,
+            pending_input: None,
         });
 
         let rendered = goal_response_message(&response);
@@ -17266,6 +17336,7 @@ mod tests {
                 pause_reason: None,
                 resumable: false,
                 usage_totals: None,
+                pending_input: None,
             });
 
             assert!(
@@ -17287,6 +17358,7 @@ mod tests {
             accounting_state: "invalid".to_owned(),
             pause_reason: Some("needs_user_input".to_owned()),
             resumable: false,
+            pending_input: None,
             usage_totals: Some(crate::wire::GoalUsageTotals {
                 total_tokens: 59_875_761,
                 cost_usd: Some(12.3456),
@@ -17320,6 +17392,7 @@ mod tests {
             pause_reason: None,
             resumable: true,
             usage_totals: None,
+            pending_input: None,
         });
 
         assert!(goal_response_message(&response).contains("pause reason: none"));
@@ -32157,6 +32230,9 @@ mod tests {
                 "completion" | "stale_completion" => chat
                     .goal_completion_tx
                     .try_send(GoalCompletion {
+                        incarnation: Arc::clone(
+                            &chat.state_for_session("sess-1").unwrap().resync_incarnation,
+                        ),
                         session_id: if frame == "completion" {
                             "sess-1".into()
                         } else {
@@ -32819,6 +32895,9 @@ mod tests {
 
         chat.goal_completion_tx
             .try_send(GoalCompletion {
+                incarnation: Arc::clone(
+                    &chat.state_for_session("sess-1").unwrap().resync_incarnation,
+                ),
                 session_id: "sess-1".into(),
                 releases_launch_barrier: false,
                 result: Ok(crate::wire::SessionGoalResult {
@@ -32834,6 +32913,9 @@ mod tests {
 
         chat.goal_completion_tx
             .try_send(GoalCompletion {
+                incarnation: Arc::clone(
+                    &chat.state_for_session("sess-1").unwrap().resync_incarnation,
+                ),
                 session_id: "sess-1".into(),
                 releases_launch_barrier: true,
                 result: Ok(crate::wire::SessionGoalResult {
@@ -32850,6 +32932,7 @@ mod tests {
                             pause_reason: None,
                             resumable: false,
                             usage_totals: None,
+                            pending_input: None,
                         },
                     ),
                 }),

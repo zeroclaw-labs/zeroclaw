@@ -679,6 +679,7 @@ impl std::error::Error for DaemonRpcTimeout {}
 
 #[derive(Debug)]
 pub(crate) struct InitializeResponse {
+    goal_input_selection: bool,
     server_version: String,
     server_pid: Option<u32>,
     tui_id: Option<String>,
@@ -731,6 +732,7 @@ pub(crate) fn parse_initialize_response(resp: &Value) -> Result<InitializeRespon
     }
 
     Ok(InitializeResponse {
+        goal_input_selection: resp.get("goalInputSelection").is_some_and(Value::is_object),
         server_version,
         server_pid: resp
             .get("server_pid")
@@ -764,7 +766,8 @@ fn native_initialize_params() -> Value {
         "clientCapabilities": {
             "elicitation": { "form": {} },
             "replyOccurrence": {},
-            "goalStreamOwnership": {}
+            "goalStreamOwnership": {},
+            "goalInputSelection": {}
         }
     })
 }
@@ -931,6 +934,8 @@ fn handle_wss_reader_message(
 
 #[derive(Debug)]
 pub struct RpcClient {
+    /// Connection-scoped acknowledgement, independent of ordinary elicitation.
+    pub(crate) goal_input_selection: bool,
     pub(crate) rpc: Arc<RpcOutbound>,
     read_task: tokio::task::JoinHandle<()>,
     /// Retirement closes the app-facing request queue while keeping the
@@ -1935,6 +1940,7 @@ impl RpcClient {
             tui_id: init.tui_id,
             tui_sig: init.tui_sig,
             transport: Transport::Local,
+            goal_input_selection: init.goal_input_selection,
             commands: init.commands,
         })
     }
@@ -2221,6 +2227,7 @@ impl RpcClient {
             tui_id: init.tui_id,
             tui_sig: init.tui_sig,
             transport: Transport::Wss,
+            goal_input_selection: init.goal_input_selection,
             commands: init.commands,
         })
     }
@@ -2985,11 +2992,18 @@ impl RpcClient {
         &self,
         session_id: &str,
         command: &str,
+        expected_request_id: Option<&str>,
     ) -> std::result::Result<crate::wire::SessionGoalResult, SessionGoalCallError> {
-        let request = self.rpc.request(
-            method::SESSION_GOAL,
-            serde_json::json!({ "session_id": session_id, "command": command }),
-        );
+        let mut params = serde_json::json!({ "session_id": session_id, "command": command });
+        if let Some(id) = expected_request_id {
+            if !self.goal_input_selection || id.trim().is_empty() {
+                return Err(SessionGoalCallError::Transport(anyhow::Error::msg(
+                    "interactive Goal resume requires a negotiated request identity",
+                )));
+            }
+            params["expected_request_id"] = Value::from(id);
+        }
+        let request = self.rpc.request(method::SESSION_GOAL, params);
         match tokio::time::timeout(Duration::from_secs(5), request).await {
             Ok(Ok(result)) => serde_json::from_value(result).map_err(|error| {
                 SessionGoalCallError::Transport(
@@ -3318,6 +3332,7 @@ impl RpcClient {
             tui_id: None,
             tui_sig: None,
             transport,
+            goal_input_selection: false,
             commands: Vec::new(),
         }
     }
@@ -3403,6 +3418,29 @@ mod initialize_version_tests {
         assert!(caps["goalStreamOwnership"].is_object());
         assert!(caps["replyOccurrence"].is_object());
         assert!(caps["elicitation"]["form"].is_object());
+        assert!(caps["goalInputSelection"].is_object());
+    }
+
+    #[test]
+    fn goal_selection_requires_explicit_daemon_acknowledgement() {
+        let mut reply = json!({"server_version": env!("CARGO_PKG_VERSION")});
+        assert!(
+            !parse_initialize_response(&reply)
+                .unwrap()
+                .goal_input_selection
+        );
+        reply["goalInputSelection"] = json!(true);
+        assert!(
+            !parse_initialize_response(&reply)
+                .unwrap()
+                .goal_input_selection
+        );
+        reply["goalInputSelection"] = json!({});
+        assert!(
+            parse_initialize_response(&reply)
+                .unwrap()
+                .goal_input_selection
+        );
     }
 
     #[test]

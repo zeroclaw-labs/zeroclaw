@@ -20,6 +20,15 @@ pub struct GoalStatusProjection {
     pub resumable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_totals: Option<GoalUsageTotals>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_input: Option<Box<GoalPendingInput>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GoalPendingInput {
+    pub request_id: String,
+    pub question: String,
+    pub choices: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GoalUsageTotals {
@@ -169,12 +178,14 @@ mod goal_wire_tests {
             pause_reason: None,
             resumable: true,
             usage_totals: None,
+            pending_input: None,
         };
 
         let raw = serde_json::to_value(projection).expect("serialize Goal status projection");
         assert!(raw.get("pause_description").is_none());
         assert!(raw.get("blocker_messages").is_none());
         assert!(raw.get("usage_totals").is_none());
+        assert!(raw.get("pending_input").is_none());
     }
 }
 
