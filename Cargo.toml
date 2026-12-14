@@ -270,6 +270,12 @@ tower = { version = "0.5", default-features = false, features = ["util"], option
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# real SCM Windows service (see src/svc.rs)
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+zeroize = { workspace = true }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Authentication_Identity", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Registry", "Win32_System_Threading"] }
+
 # Installer/surface metadata: which `[features]` are internal aggregates or
 # meta toggles rather than user-selectable rows. This bit is NOT derivable from
 # the feature graph (e.g. `embedded-web` and `whatsapp-web` are structurally
