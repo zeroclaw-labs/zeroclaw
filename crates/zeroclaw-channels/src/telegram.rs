@@ -8238,6 +8238,50 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
     }
 
+    async fn send_media_bytes(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        file_bytes: Vec<u8>,
+        file_name: &str,
+        part_name: &'static str,
+        api_method: &'static str,
+        caption: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let part = Part::bytes(file_bytes).file_name(file_name.to_string());
+        let mut form = Form::new()
+            .text("chat_id", chat_id.to_string())
+            .part(part_name, part);
+
+        if let Some(tid) = thread_id {
+            form = form.text("message_thread_id", tid.to_string());
+        }
+        if let Some(cap) = caption {
+            form = form.text("caption", cap.to_string());
+        }
+
+        let resp = self
+            .http_client()
+            .post(self.api_url(api_method))
+            .multipart(form)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let err = resp.text().await?;
+            anyhow::bail!("Telegram {api_method} failed: {err}");
+        }
+
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({"chat_id": chat_id, "file_name": file_name, "part": part_name})
+            ),
+            "media sent to"
+        );
+        Ok(())
+    }
+
     /// Deliver `attachments` with `caption` riding on the first one that can
     /// carry it.
     ///
@@ -8287,51 +8331,6 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 }
             }
         }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn send_media_bytes(
-        &self,
-        chat_id: &str,
-        thread_id: Option<&str>,
-        file_bytes: Vec<u8>,
-        file_name: &str,
-        part_name: &'static str,
-        api_method: &'static str,
-        caption: Option<&str>,
-    ) -> anyhow::Result<()> {
-        let part = Part::bytes(file_bytes).file_name(file_name.to_string());
-        let mut form = Form::new()
-            .text("chat_id", chat_id.to_string())
-            .part(part_name, part);
-
-        if let Some(tid) = thread_id {
-            form = form.text("message_thread_id", tid.to_string());
-        }
-        if let Some(cap) = caption {
-            form = form.text("caption", cap.to_string());
-        }
-
-        let resp = self
-            .http_client()
-            .post(self.api_url(api_method))
-            .multipart(form)
-            .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            let err = resp.text().await?;
-            anyhow::bail!("Telegram {api_method} failed: {err}");
-        }
-
-        ::zeroclaw_log::record!(
-            INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
-                ::serde_json::json!({"chat_id": chat_id, "file_name": file_name, "part": part_name})
-            ),
-            "media sent to"
-        );
         Ok(())
     }
 
