@@ -18215,6 +18215,9 @@ mod tests {
         }
     }
 
+    const SOP_GOAL_OBJECTIVE: &str =
+        "finish the bounded SOP\n## Tools\nKeep this quoted heading. 🦀";
+
     async fn isolated_sop_goal_scope(
         directory: &Path,
     ) -> (
@@ -18249,7 +18252,7 @@ mod tests {
         };
         let goal = zeroclaw_goal::GoalTaskRecord {
             task_id: task.id.clone(),
-            objective: "finish the bounded SOP".into(),
+            objective: SOP_GOAL_OBJECTIVE.into(),
             ..Default::default()
         };
         assert_eq!(
@@ -18605,12 +18608,20 @@ mod tests {
         }
     }
 
+    enum IsolatedSopStep {
+        SameAgent { prompt_cap: usize },
+        CrossAgent { with_config: bool },
+    }
+
     async fn isolated_sop_reassembly_status(
         goal: bool,
-        with_config: bool,
+        step: IsolatedSopStep,
     ) -> crate::sop::types::SopRunStatus {
         use crate::sop::types::{Sop, SopExecutionMode, SopPriority, SopStep, SopTrigger};
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        const PRIVATE_HISTORY: &str = "fixture-parent-private-history";
+        let same_agent = matches!(step, IsolatedSopStep::SameAgent { .. });
+        let with_config = !matches!(step, IsolatedSopStep::CrossAgent { with_config: false });
         let tmp = tempfile::tempdir().unwrap();
         let server = MockServer::start().await;
         struct SopStepReply;
@@ -18672,7 +18683,7 @@ mod tests {
         let mut engine = crate::sop::SopEngine::new(Default::default());
         engine.set_sops_for_test(vec![Sop {
             name: "fixture-sop".into(),
-            description: "bounded cross-agent fixture".into(),
+            description: "bounded live step fixture".into(),
             version: "0.1.0".into(),
             priority: SopPriority::Normal,
             execution_mode: SopExecutionMode::Auto,
@@ -18681,7 +18692,7 @@ mod tests {
                 number: 1,
                 title: "bounded step".into(),
                 body: "report the bounded result".into(),
-                agent: Some("fixture-step".into()),
+                agent: (!same_agent).then(|| "fixture-step".into()),
                 ..Default::default()
             }],
             cooldown_secs: 0,
@@ -18694,35 +18705,50 @@ mod tests {
             decision: None,
         }]);
         let engine = Arc::new(std::sync::Mutex::new(engine));
-        let mut agent = blank_input_agent(Box::new(MockModelProvider {
-            responses: Mutex::new(vec![
-                zeroclaw_providers::ChatResponse {
-                    text: None,
-                    tool_calls: vec![zeroclaw_providers::ToolCall {
-                        id: "start-sop".into(),
-                        name: "sop_execute".into(),
-                        arguments: "{\"name\":\"fixture-sop\"}".into(),
-                        extra_content: None,
-                    }],
-                    usage: Some(zeroclaw_api::model_provider::TokenUsage {
-                        input_tokens: Some(10),
-                        output_tokens: Some(2),
-                        ..Default::default()
-                    }),
-                    reasoning_content: None,
-                },
-                zeroclaw_providers::ChatResponse {
-                    text: Some("done".into()),
-                    tool_calls: Vec::new(),
-                    usage: Some(zeroclaw_api::model_provider::TokenUsage {
-                        input_tokens: Some(10),
-                        output_tokens: Some(2),
-                        ..Default::default()
-                    }),
-                    reasoning_content: None,
-                },
-            ]),
-        }));
+        let mut responses = vec![
+            zeroclaw_providers::ChatResponse {
+                text: None,
+                tool_calls: vec![zeroclaw_providers::ToolCall {
+                    id: "start-sop".into(),
+                    name: "sop_execute".into(),
+                    arguments: "{\"name\":\"fixture-sop\"}".into(),
+                    extra_content: None,
+                }],
+                usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(2),
+                    ..Default::default()
+                }),
+                reasoning_content: None,
+            },
+            zeroclaw_providers::ChatResponse {
+                text: Some("done".into()),
+                tool_calls: Vec::new(),
+                usage: Some(zeroclaw_api::model_provider::TokenUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(2),
+                    ..Default::default()
+                }),
+                reasoning_content: None,
+            },
+        ];
+        let parent_requests = RoundRequests::default();
+        let mut agent = if let IsolatedSopStep::SameAgent { prompt_cap } = step {
+            responses.insert(1, round_response("step candidate", &[], 11));
+            let mut agent = blank_input_agent(Box::new(RoundPolicyProvider {
+                responses: Mutex::new(responses),
+                requests: parent_requests.clone(),
+                streaming: false,
+                capable: false,
+                fail_stream_after_calls: false,
+            }));
+            agent.config.resolved.max_system_prompt_chars = prompt_cap;
+            agent
+        } else {
+            blank_input_agent(Box::new(MockModelProvider {
+                responses: Mutex::new(responses),
+            }))
+        };
         agent.workspace_dir = tmp.path().to_owned();
         agent.agent_alias = "fixture-parent".into();
         agent.model_provider_name = "custom.parent".into();
@@ -18752,7 +18778,7 @@ mod tests {
             let input =
                 zeroclaw_goal::control::goal_parent_turn_input(&zeroclaw_goal::GoalParentTurn {
                     kind: zeroclaw_goal::GoalParentTurnKind::Start,
-                    objective: "finish the bounded SOP".into(),
+                    objective: SOP_GOAL_OBJECTIVE.into(),
                     working_history: Vec::new(),
                 });
             let (root, accounting) = isolated_sop_goal_scope(tmp.path()).await;
@@ -18760,7 +18786,9 @@ mod tests {
                 .scope(
                     Some(accounting.clone()),
                     root.scope(agent.run_isolated_turn_with_events(
-                        IsolatedTranscriptSource::Canonical { prefix: Vec::new() },
+                        IsolatedTranscriptSource::Canonical {
+                            prefix: vec![ChatMessage::user(PRIVATE_HISTORY)],
+                        },
                         &input,
                         "finish",
                         tx,
@@ -18769,6 +18797,30 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(outcome.response, "done");
+            if same_agent {
+                let requests = parent_requests.lock();
+                assert_eq!(requests.len(), 3, "parent, same-agent step, resumed parent");
+                let tail = input.compose_goal_system_row("").content;
+                for (_, messages) in requests.iter() {
+                    assert!(messages[0].is_system());
+                    assert!(messages[0].content.ends_with(&tail));
+                    assert!(
+                        messages
+                            .iter()
+                            .any(|row| row.content.contains(PRIVATE_HISTORY))
+                    );
+                }
+                assert!(
+                    requests[1].1.iter().any(|row| row.role == "user"
+                        && row.content.contains("report the bounded result"))
+                );
+                assert!(
+                    requests[2].1.iter().any(
+                        |row| row.role == "assistant" && row.content.contains("step candidate")
+                    )
+                );
+                assert!(outcome.working_history[0].content.ends_with(&tail));
+            }
             let admissions = accounting.admissions.lock();
             let settlements = accounting.settlements.lock();
             assert_eq!(admissions.len(), settlements.len());
@@ -18779,7 +18831,7 @@ mod tests {
                         |row| row.model_provider == "custom.parent" && row.model == "parent-model"
                     )
                     .count(),
-                2,
+                2 + usize::from(same_agent),
                 "synthetic fixture admissions: {admissions:?}; settlements: {settlements:?}"
             );
             let child_count = admissions
@@ -18788,7 +18840,7 @@ mod tests {
                 .count();
             assert_eq!(
                 child_count,
-                usize::from(with_config),
+                usize::from(with_config && !same_agent),
                 "the cross-agent step inherits the Goal accounting scope"
             );
             assert_eq!(
@@ -18819,7 +18871,12 @@ mod tests {
             (runs[0].status, runs[0].failure_reason.clone())
         };
         let requests = server.received_requests().await.unwrap();
-        if status == crate::sop::types::SopRunStatus::Completed {
+        if same_agent {
+            assert!(
+                requests.is_empty(),
+                "shared step must use the parent provider"
+            );
+        } else if status == crate::sop::types::SopRunStatus::Completed {
             assert_eq!(
                 requests.len(),
                 1,
@@ -18837,6 +18894,22 @@ mod tests {
             );
             let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
             assert_eq!(body["model"], "step-model");
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages[0]["role"], "system");
+            assert!(messages[0]["content"].to_string().contains("step-model"));
+            let transcript = body["messages"].to_string();
+            for marker in [
+                PRIVATE_HISTORY,
+                "Turn kind (trusted runtime fact)",
+                "finish the bounded SOP",
+                "Keep this quoted heading",
+                "parent-model",
+            ] {
+                assert!(
+                    !transcript.contains(marker),
+                    "cross-agent step inherited {marker}"
+                );
+            }
             assert!(
                 !body.to_string().contains("sop_execute"),
                 "step does not inherit the parent's tool"
@@ -18857,14 +18930,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn isolated_turn_sop_same_agent_preserves_goal_across_nested_dispatch() {
+        for prompt_cap in [64_000, 0] {
+            assert_eq!(
+                isolated_sop_reassembly_status(true, IsolatedSopStep::SameAgent { prompt_cap })
+                    .await,
+                crate::sop::types::SopRunStatus::Completed
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn isolated_turn_sop_reassembly_matches_ordinary_with_live_configuration() {
         use crate::sop::types::SopRunStatus;
         assert_eq!(
-            isolated_sop_reassembly_status(false, true).await,
+            isolated_sop_reassembly_status(
+                false,
+                IsolatedSopStep::CrossAgent { with_config: true }
+            )
+            .await,
             SopRunStatus::Completed
         );
         assert_eq!(
-            isolated_sop_reassembly_status(true, true).await,
+            isolated_sop_reassembly_status(true, IsolatedSopStep::CrossAgent { with_config: true })
+                .await,
             SopRunStatus::Completed
         );
     }
@@ -18873,11 +18962,19 @@ mod tests {
     async fn isolated_turn_sop_reassembly_without_configuration_fails_closed_like_ordinary() {
         use crate::sop::types::SopRunStatus;
         assert_eq!(
-            isolated_sop_reassembly_status(false, false).await,
+            isolated_sop_reassembly_status(
+                false,
+                IsolatedSopStep::CrossAgent { with_config: false }
+            )
+            .await,
             SopRunStatus::Failed
         );
         assert_eq!(
-            isolated_sop_reassembly_status(true, false).await,
+            isolated_sop_reassembly_status(
+                true,
+                IsolatedSopStep::CrossAgent { with_config: false }
+            )
+            .await,
             SopRunStatus::Failed
         );
     }

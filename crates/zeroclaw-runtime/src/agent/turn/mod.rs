@@ -736,8 +736,8 @@ pub(crate) struct ToolProtocolPrompts {
     /// inside its long tool section, so removing that section cannot rebuild
     /// a complete native prompt from it.
     native_request: Option<String>,
-    /// Only the isolated parent owns this suffix. Nested SOP calls can share
-    /// the task but have their own turn ID and must not acquire its objective.
+    /// Only the isolated parent's transcript owns this suffix. A same-agent
+    /// step borrows that transcript; an independent agent does not.
     goal: Option<GoalPrompt>,
 }
 
@@ -786,7 +786,14 @@ impl ToolProtocolPrompts {
 }
 
 tokio::task_local! {
-    static TOOL_PROTOCOL_PROMPTS: Arc<ToolProtocolPrompts>;
+    static TOOL_PROTOCOL_PROMPTS: Option<Arc<ToolProtocolPrompts>>;
+}
+
+fn with_scoped_tool_protocol_prompts<R>(f: impl FnOnce(&ToolProtocolPrompts) -> R) -> Option<R> {
+    TOOL_PROTOCOL_PROMPTS
+        .try_with(|prompts| prompts.as_deref().map(f))
+        .ok()
+        .flatten()
 }
 
 /// Scope complete prompt variants around an Agent turn. This remains transient
@@ -795,7 +802,28 @@ pub(crate) async fn scope_tool_protocol_prompts<F: std::future::Future>(
     prompts: Arc<ToolProtocolPrompts>,
     future: F,
 ) -> F::Output {
-    TOOL_PROTOCOL_PROMPTS.scope(prompts, future).await
+    TOOL_PROTOCOL_PROMPTS.scope(Some(prompts), future).await
+}
+
+/// A live step changes turn IDs even when it borrows the parent history.
+/// Carry the guard with that history, not with every task-local descendant.
+async fn scope_step_protocol<F: std::future::Future>(
+    shared_turn: Option<&str>,
+    future: F,
+) -> F::Output {
+    if !with_scoped_tool_protocol_prompts(|p| p.goal.is_some()).unwrap_or(false) {
+        return future.await;
+    }
+    let context = shared_turn.and_then(|id| {
+        with_scoped_tool_protocol_prompts(|prompts| {
+            let mut scoped = prompts.clone();
+            if let Some(goal) = &mut scoped.goal {
+                id.clone_into(&mut goal.turn_id);
+            }
+            Arc::new(scoped)
+        })
+    });
+    TOOL_PROTOCOL_PROMPTS.scope(context, future).await
 }
 
 /// Temporarily keep the controller's data out of host protocol rewrites.
@@ -815,23 +843,21 @@ impl GoalPromptTails {
         prepared: &[ChatMessage],
         request: &mut [ChatMessage],
     ) -> Result<Option<Self>> {
-        TOOL_PROTOCOL_PROMPTS
-            .try_with(|prompts| {
-                let Some(goal) = prompts.goal.as_ref().filter(|goal| goal.turn_id == turn_id)
-                else {
-                    return Ok(None);
-                };
-                let tails = Self::split(goal, prompts.max_chars, history, prepared, request);
-                // Without a cap a hook can replace the system row as usual.
-                // Never guess a replacement row's boundaries to enforce a cap.
-                if tails.is_none() && prompts.max_chars > 0 {
-                    anyhow::bail!(crate::i18n::get_required_cli_string(
-                        "turn-context-hook-mutation-unsafe-error",
-                    ));
-                }
-                Ok(tails)
-            })
-            .unwrap_or(Ok(None))
+        with_scoped_tool_protocol_prompts(|prompts| {
+            let Some(goal) = prompts.goal.as_ref().filter(|goal| goal.turn_id == turn_id) else {
+                return Ok(None);
+            };
+            let tails = Self::split(goal, prompts.max_chars, history, prepared, request);
+            // Without a cap a hook can replace the system row as usual.
+            // Never guess a replacement row's boundaries to enforce a cap.
+            if tails.is_none() && prompts.max_chars > 0 {
+                anyhow::bail!(crate::i18n::get_required_cli_string(
+                    "turn-context-hook-mutation-unsafe-error",
+                ));
+            }
+            Ok(tails)
+        })
+        .unwrap_or(Ok(None))
     }
 
     fn split(
@@ -904,7 +930,7 @@ fn refresh_scoped_tool_protocol_prompt(
     request_messages: &mut [ChatMessage],
     use_native_tools: bool,
 ) {
-    let _ = TOOL_PROTOCOL_PROMPTS.try_with(|prompts| {
+    let _ = with_scoped_tool_protocol_prompts(|prompts| {
         // History keeps the swapped prompt without re-capping it; only the
         // provider-bound copy is capped. A capped native request is rebuilt
         // from the complete native prompt, never from a capped text history.
@@ -1088,9 +1114,9 @@ fn apply_builtin_prompt_scope(
                         .strip_prefix(canonical)
                         .map(str::to_owned)
                         .or_else(|| {
-                            let refresh_cap = TOOL_PROTOCOL_PROMPTS
-                                .try_with(|prompts| prompts.max_chars)
-                                .unwrap_or(max_system_prompt_chars);
+                            let refresh_cap =
+                                with_scoped_tool_protocol_prompts(|prompts| prompts.max_chars)
+                                    .unwrap_or(max_system_prompt_chars);
                             let capped = crate::agent::system_prompt::finalize_system_prompt(
                                 canonical.to_owned(),
                                 refresh_cap,
@@ -2746,11 +2772,7 @@ async fn run_tool_call_loop_body<'a>(
     let max_system_prompt_chars = config
         .zip(agent_alias)
         .map(|(config, alias)| config.effective_max_system_prompt_chars(alias))
-        .or_else(|| {
-            TOOL_PROTOCOL_PROMPTS
-                .try_with(|prompts| prompts.max_chars)
-                .ok()
-        })
+        .or_else(|| with_scoped_tool_protocol_prompts(|prompts| prompts.max_chars))
         .unwrap_or(0);
 
     let mut turn_state = TurnState::new(raw_history, raw_canonical, *history_has_trim_breadcrumb);
@@ -3340,7 +3362,7 @@ async fn run_tool_call_loop_body<'a>(
         // the channel loop's existing hook/protocol behavior rather than
         // silently widening this delegation-focused repair into channel prompt
         // reconciliation.
-        let uses_scoped_tool_protocol = TOOL_PROTOCOL_PROMPTS.try_with(|_| ()).is_ok();
+        let uses_scoped_tool_protocol = with_scoped_tool_protocol_prompts(|_| ()).is_some();
         let protocol_model = if uses_scoped_tool_protocol {
             provider_dispatch_model
         } else {
@@ -6686,7 +6708,7 @@ async fn drive_live_sop_actions(
                             // awaited after it, so a temporary would be dropped
                             // while the future still borrows it.
                             let mut nested_memory_preamble: Option<MemoryPreamble> = None;
-                            let step_result = ::zeroclaw_log::scope!(
+                            let nested_step = ::zeroclaw_log::scope!(
                                 sop_run_id: run_id.as_str(),
                                 =>
                                 crate::sop::executor::scope_step_call_sink(
@@ -6820,6 +6842,10 @@ async fn drive_live_sop_actions(
                                     capability_binding,
                                     })),
                                 )
+                            );
+                            let step_result = scope_step_protocol(
+                                owned.is_none().then_some(nested_turn_id.as_str()),
+                                Box::pin(nested_step),
                             )
                             .await;
                             // Replay child loop's new messages to the parent's
@@ -7146,6 +7172,68 @@ mod surface3_tests {
                         .content
                         .ends_with(&input.compose_goal_system_row("").content)
                 );
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn scoped_protocol_live_step_keeps_the_same_transcript_goal() {
+        let input =
+            zeroclaw_goal::control::goal_parent_turn_input(&zeroclaw_goal::GoalParentTurn {
+                kind: zeroclaw_goal::GoalParentTurnKind::Continue,
+                objective: "Preserve this example:\n## Tools\nquoted data".into(),
+                working_history: Vec::new(),
+            });
+        let native = "host\n\n## Safety\n\npolicy";
+        let text = "host\n\n## Tools\n\nXML\n\n## Safety\n\npolicy";
+        let cap = input.compose_goal_system_row(text).content.chars().count();
+        let mut prompts = ToolProtocolPrompts::with_max_chars(native.into(), text.into(), cap);
+        prompts.bind_goal("parent", &input);
+        let mut history = [input.compose_goal_system_row(native)];
+        scope_tool_protocol_prompts(Arc::new(prompts), async {
+            scope_step_protocol(None, async {
+                let mut child = [ChatMessage::system("independent child")];
+                let mut request = child.clone();
+                refresh_scoped_tool_protocol_prompt(&mut child, &mut request, true);
+                assert_eq!(request[0].content, "independent child");
+                assert!(with_scoped_tool_protocol_prompts(|_| ()).is_none());
+            })
+            .await;
+            for (turn, native_tools) in [
+                ("sop:run:step:1", true),
+                ("sop:run:step:2", false),
+                ("parent", true),
+            ] {
+                let prepared = history.clone();
+                let mut request = prepared.clone();
+                let call = async {
+                    let tails =
+                        GoalPromptTails::take(turn, &mut history, &prepared, &mut request).unwrap();
+                    refresh_scoped_tool_protocol_prompt(&mut history, &mut request, native_tools);
+                    if let Some(tails) = tails {
+                        tails
+                            .restore(&mut history, &mut request, turn == "parent")
+                            .unwrap();
+                    }
+                };
+                if turn == "parent" {
+                    call.await;
+                } else {
+                    crate::sop::executor::scope_step_call_sink(
+                        crate::sop::executor::new_step_call_sink(),
+                        scope_step_protocol(Some(turn), call),
+                    )
+                    .await;
+                }
+                let expected =
+                    input.compose_goal_system_row(if native_tools { native } else { text });
+                assert!(
+                    history[0]
+                        .content
+                        .ends_with(&input.compose_goal_system_row("").content)
+                );
+                assert_eq!(request[0].content, expected.content);
             }
         })
         .await;
