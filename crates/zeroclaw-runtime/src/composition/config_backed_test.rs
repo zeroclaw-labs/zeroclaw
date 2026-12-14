@@ -1,24 +1,19 @@
-//! Capabilities built from config by today's `create_*` factories.
+//! Test-only copy of the historical config-backed provider and memory recipe.
 //!
-//! These sources reproduce the construction the entry points performed inline
-//! before they took capabilities, so an adapter that routes through them
-//! builds the same provider, memory and observer it did before. They are
-//! public through [`super::defaults`] so the application layer composes the
-//! same recipe instead of copying it.
+//! Production construction lives in the application crate
+//! (`src/composition/config_backed.rs`). Unit tests and `test-util` builds
+//! install this copy when the application has not registered its factory, so
+//! in-crate adapter tests keep today's construction. Keep the two recipes in
+//! lockstep; the application file is canonical.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use zeroclaw_api::channel::Channel;
 use zeroclaw_api::memory_traits::Memory;
 use zeroclaw_api::model_provider::ModelProvider;
-use zeroclaw_api::tool::Tool;
 use zeroclaw_config::schema::Config;
 
-use super::{
-    ChannelSource, MemoryRequest, MemorySource, NativeRegistryRecipe, ProviderRequest,
-    ProviderSource, RuntimeCapabilities, ToolRequest, ToolSource,
-};
+use super::{MemoryRequest, MemorySource, ProviderRequest, ProviderSource, RuntimeCapabilities};
 
 pub(super) fn capabilities_with_observer(
     observer: Arc<dyn zeroclaw_api::observability_traits::Observer>,
@@ -26,8 +21,8 @@ pub(super) fn capabilities_with_observer(
     RuntimeCapabilities {
         providers: Arc::new(ConfigProviders),
         memory: Arc::new(ConfigMemory),
-        tools: Arc::new(NoSuppliedTools),
-        channels: Arc::new(NoOutboundChannels),
+        tools: Arc::new(super::defaults::NoSuppliedTools),
+        channels: Arc::new(super::defaults::NoOutboundChannels),
         observer,
     }
 }
@@ -42,9 +37,7 @@ pub(super) fn unobserved_capabilities() -> RuntimeCapabilities {
     capabilities_with_observer(Arc::new(crate::observability::NoopObserver))
 }
 
-/// Builds the routed, resilient provider the turn loop and the agent built,
-/// and the agent's config-snapshot provider on a model switch.
-pub struct ConfigProviders;
+struct ConfigProviders;
 
 impl ProviderSource for ConfigProviders {
     fn model_provider(
@@ -85,9 +78,6 @@ impl ProviderSource for ConfigProviders {
                 ))
             })?;
 
-        // A configured target entry is the canonical source of credentials and
-        // endpoint. The agent's own entry is the fallback only when the
-        // reference names no configured entry, as a bare-family override does.
         let credential_entry = target_entry.or(agent_entry.map(|(_, _, entry)| entry));
         let api_key = credential_entry.and_then(|entry| entry.api_key.as_deref());
         let uri = credential_entry.and_then(|entry| entry.uri.as_deref());
@@ -116,11 +106,6 @@ impl ProviderSource for ConfigProviders {
         Ok(Arc::from(provider))
     }
 
-    /// The agent's config-snapshot switch recipe, so a capability-built agent
-    /// on these sources switches exactly as an adapter-built agent does. It
-    /// differs from a session start in two places: a matching `model_routes`
-    /// credential is preferred, and a bare-family target takes only the
-    /// root multimodal policy rather than the agent's other options.
     fn switched_model_provider(
         &self,
         request: &ProviderRequest<'_>,
@@ -137,9 +122,6 @@ impl ProviderSource for ConfigProviders {
         Ok(Arc::from(provider))
     }
 
-    /// The vision route is built through the alias-aware factory the turn's
-    /// vision routing has always used, so its per-alias `vision` override,
-    /// endpoint and credentials are honored exactly as before.
     fn vision_model_provider(
         &self,
         request: &ProviderRequest<'_>,
@@ -155,9 +137,7 @@ impl ProviderSource for ConfigProviders {
     }
 }
 
-/// Opens the agent's memory with the agent provider's credential, which
-/// embedding resolution inherits when `[memory]` names none of its own.
-pub struct ConfigMemory;
+struct ConfigMemory;
 
 #[async_trait]
 impl MemorySource for ConfigMemory {
@@ -180,96 +160,5 @@ impl MemorySource for ConfigMemory {
                 .await
             }
         }
-    }
-}
-
-/// Every tool is still built by the runtime's own registry, so the
-/// config-backed set supplies none of its own.
-pub struct NoSuppliedTools;
-
-impl ToolSource for NoSuppliedTools {
-    fn native_recipe<'s>(
-        &'s self,
-        _request: &ToolRequest<'_>,
-    ) -> anyhow::Result<Option<&'s NativeRegistryRecipe>> {
-        Ok(Some(&native_compat_registry))
-    }
-    fn tools(&self, _request: &ToolRequest<'_>) -> anyhow::Result<Vec<Box<dyn Tool>>> {
-        Ok(Vec::new())
-    }
-}
-
-/// The runtime's native recipe: builds the native registry from the request's
-/// config with the caller's own handles. It reads configuration facts only;
-/// the policy, runtime and memory come from the request unchanged.
-pub fn native_compat_registry(
-    inputs: super::NativeRecipeInputs<'_>,
-) -> anyhow::Result<crate::tools::AllToolsResult> {
-    let super::NativeRecipeInputs {
-        request,
-        workspace_dir,
-        canvas_store,
-        is_subagent_caller,
-        forwarded_environment: tui_env,
-        sop_engine,
-        sop_audit,
-        live_config,
-        execution_capability,
-        acp_sessions,
-    } = inputs;
-    let config = request.config.as_ref();
-    let risk_profile = config
-        .risk_profile_for_agent(request.agent_alias)
-        .ok_or_else(|| anyhow::Error::msg("native registry risk profile is not configured"))?;
-    let composio_key = config
-        .composio
-        .enabled
-        .then_some(config.composio.api_key.as_deref())
-        .flatten();
-    let composio_entity = config
-        .composio
-        .enabled
-        .then_some(config.composio.entity_id.as_str());
-    let fallback_key = config
-        .resolved_model_provider_for_agent(request.agent_alias)
-        .and_then(|(_, _, provider)| provider.api_key.as_deref());
-    crate::tools::all_tools_with_runtime_context(
-        Arc::clone(request.config),
-        request.security,
-        risk_profile,
-        request.agent_alias,
-        Arc::clone(request.runtime),
-        Arc::clone(request.memory),
-        composio_key,
-        composio_entity,
-        &config.browser,
-        &config.http_request,
-        &config.web_fetch,
-        workspace_dir,
-        &config.agents,
-        fallback_key,
-        config,
-        canvas_store,
-        is_subagent_caller,
-        tui_env,
-        sop_engine,
-        sop_audit,
-        live_config,
-        execution_capability,
-        acp_sessions,
-    )
-}
-
-/// The config-backed channel source. Despite its name it serves one channel:
-/// the `cli` alias, from the CLI channel factory the application registered.
-/// Every other alias is `None`; outbound channels are not routed through it.
-pub struct NoOutboundChannels;
-
-impl ChannelSource for NoOutboundChannels {
-    fn channel(&self, alias: &str) -> Option<Arc<dyn Channel>> {
-        (alias == "cli")
-            .then(|| crate::agent::loop_::CLI_CHANNEL_FN.get())
-            .flatten()
-            .map(|factory| Arc::from(factory()))
     }
 }

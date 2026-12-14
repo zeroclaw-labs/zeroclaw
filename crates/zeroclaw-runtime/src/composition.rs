@@ -30,16 +30,163 @@ use zeroclaw_config::schema::Config;
 
 use crate::tools::AllToolsResult;
 
-mod config_backed;
+#[cfg(any(test, feature = "test-util"))]
+mod config_backed_test;
+mod native_recipe;
 #[cfg(all(test, unix))]
 mod supplied_only_traps;
 
-/// The config-backed sources the compatibility adapters use, for an
-/// application layer that composes the same recipe.
+/// How an application builds the config-backed capability set.
+///
+/// Compatibility adapters call the registered factory instead of constructing
+/// providers or memory themselves. The `zeroclaw` binary registers its recipe
+/// at startup. The first registration wins.
+pub struct ConfigBackedFactory {
+    from_config: fn(&Config) -> RuntimeCapabilities,
+    with_observer: fn(Arc<dyn Observer>) -> RuntimeCapabilities,
+    unobserved: fn() -> RuntimeCapabilities,
+}
+
+impl ConfigBackedFactory {
+    /// A factory whose three builders are the application's recipe.
+    pub fn new(
+        from_config: fn(&Config) -> RuntimeCapabilities,
+        with_observer: fn(Arc<dyn Observer>) -> RuntimeCapabilities,
+        unobserved: fn() -> RuntimeCapabilities,
+    ) -> Self {
+        Self {
+            from_config,
+            with_observer,
+            unobserved,
+        }
+    }
+}
+
+static CONFIG_BACKED_FACTORY: std::sync::OnceLock<ConfigBackedFactory> = std::sync::OnceLock::new();
+
+/// Register the application recipe compatibility adapters build through.
+///
+/// Returns `false` when a factory is already registered. Registration is
+/// process-wide and not cleared.
+pub fn register_config_backed_factory(factory: ConfigBackedFactory) -> bool {
+    CONFIG_BACKED_FACTORY.set(factory).is_ok()
+}
+
+fn config_backed_factory() -> &'static ConfigBackedFactory {
+    if let Some(factory) = CONFIG_BACKED_FACTORY.get() {
+        factory
+    } else {
+        install_config_backed_fallback()
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+fn install_config_backed_fallback() -> &'static ConfigBackedFactory {
+    let _ = register_config_backed_factory(ConfigBackedFactory::new(
+        config_backed_test::capabilities,
+        config_backed_test::capabilities_with_observer,
+        config_backed_test::unobserved_capabilities,
+    ));
+    CONFIG_BACKED_FACTORY
+        .get()
+        .expect("test config-backed factory installs")
+}
+
+#[cfg(not(any(test, feature = "test-util")))]
+fn install_config_backed_fallback() -> &'static ConfigBackedFactory {
+    missing_config_backed_factory()
+}
+
+#[cfg(not(any(test, feature = "test-util")))]
+fn missing_config_backed_factory() -> ! {
+    panic!(
+        "config-backed capabilities are owned by the application layer; call \
+         zeroclaw_runtime::composition::register_config_backed_factory before a \
+         compatibility adapter"
+    );
+}
+
+/// Names kept for callers that have not moved onto the application module.
+///
+/// Provider and memory shells delegate to the registered application recipe.
+/// The native tool recipe stays here: tier-1 and tier-2 tools are still
+/// runtime-constructed, and the application selects it rather than copying it.
 pub mod defaults {
-    pub use super::config_backed::{
-        ConfigMemory, ConfigProviders, NoOutboundChannels, NoSuppliedTools, native_compat_registry,
+    pub use super::native_recipe::{NoSuppliedTools, native_compat_registry};
+
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use zeroclaw_api::channel::Channel;
+    use zeroclaw_api::memory_traits::Memory;
+    use zeroclaw_api::model_provider::ModelProvider;
+
+    use super::{
+        ChannelSource, MemoryRequest, MemorySource, ProviderRequest, ProviderSource,
+        config_backed_factory,
     };
+
+    /// Forwards provider construction to the registered application recipe.
+    pub struct ConfigProviders;
+
+    impl ProviderSource for ConfigProviders {
+        fn model_provider(
+            &self,
+            request: &ProviderRequest<'_>,
+        ) -> anyhow::Result<Arc<dyn ModelProvider>> {
+            (config_backed_factory().from_config)(request.config)
+                .providers
+                .model_provider(request)
+        }
+
+        fn switched_model_provider(
+            &self,
+            request: &ProviderRequest<'_>,
+        ) -> anyhow::Result<Arc<dyn ModelProvider>> {
+            (config_backed_factory().from_config)(request.config)
+                .providers
+                .switched_model_provider(request)
+        }
+
+        fn vision_model_provider(
+            &self,
+            request: &ProviderRequest<'_>,
+        ) -> anyhow::Result<Arc<dyn ModelProvider>> {
+            (config_backed_factory().from_config)(request.config)
+                .providers
+                .vision_model_provider(request)
+        }
+    }
+
+    /// Forwards memory construction to the registered application recipe.
+    pub struct ConfigMemory;
+
+    #[async_trait]
+    impl MemorySource for ConfigMemory {
+        async fn memory(&self, request: &MemoryRequest<'_>) -> anyhow::Result<Arc<dyn Memory>> {
+            (config_backed_factory().from_config)(request.config)
+                .memory
+                .memory(request)
+                .await
+        }
+    }
+
+    /// The config-backed channel source: the `cli` alias from the factory the
+    /// application registered, and `None` for every other alias.
+    ///
+    /// This does not construct providers or memory, and it does not consult the
+    /// capability factory, so an adapter-built interactive session can still
+    /// read the CLI channel the binary registered.
+    pub struct NoOutboundChannels;
+
+    impl ChannelSource for NoOutboundChannels {
+        fn channel(&self, alias: &str) -> Option<Arc<dyn Channel>> {
+            (alias == "cli")
+                .then(|| crate::agent::loop_::CLI_CHANNEL_FN.get())
+                .flatten()
+                .map(|factory| Arc::from(factory()))
+        }
+    }
 }
 
 /// Every capability the runtime obtains from outside itself, for one config
@@ -96,30 +243,31 @@ pub(crate) struct PreparedRegistry {
 }
 
 impl RuntimeCapabilities {
-    /// The capabilities today's `create_*` factories produce for `config`.
+    /// The capabilities the registered application recipe produces for `config`.
     ///
     /// Backs the compatibility adapters: an old entry point builds this and
-    /// calls its `*_with_capabilities` form, so its construction is unchanged.
-    /// Built per call, as the adapters' callers built their capabilities
-    /// before; the application layer's own set replaces it as callers move.
+    /// calls its `*_with_capabilities` form. The application registers the
+    /// recipe at startup; construction of providers and memory is not in this
+    /// crate. Built per call, as the adapters' callers built their capabilities
+    /// before.
     pub fn config_backed(config: &Config) -> Self {
-        config_backed::capabilities(config)
+        (config_backed_factory().from_config)(config)
     }
 
-    /// The config-backed sources ([`defaults`]) with `observer`: the set the
-    /// compatibility adapters build, for an application layer that owns the
-    /// observer's lifetime. Every provider, memory and tool request resolves
-    /// exactly as it does through an adapter.
+    /// The registered recipe with `observer`: the set the compatibility
+    /// adapters build, for an application layer that owns the observer's
+    /// lifetime. Every provider, memory and tool request resolves exactly as
+    /// it does through an adapter.
     pub fn config_backed_with_observer(observer: Arc<dyn Observer>) -> Self {
-        config_backed::capabilities_with_observer(observer)
+        (config_backed_factory().with_observer)(observer)
     }
 
-    /// The config-backed set with a no-op observer, for an adapter whose
+    /// The registered recipe with a no-op observer, for an adapter whose
     /// path builds providers, memory or tools but never created an observer.
     /// Building the configured observer there would add exporter setup that
     /// path never performed.
     pub(crate) fn config_backed_unobserved() -> Self {
-        config_backed::unobserved_capabilities()
+        (config_backed_factory().unobserved)()
     }
 
     /// Ask the provider source for `request` and hand back the owned handle

@@ -294,6 +294,18 @@ Darwin, MUSL, Android, Windows, Stable's full matrix, and release
 readiness require their own evidence. A source change alone proves none of
 these runtime results.
 
+### macOS sidecar timing trial (`macos-sidecar-trial.yml`)
+
+For [#11839](https://github.com/zeroclaw-labs/zeroclaw/issues/11839), run **macOS sidecar timing trial** manually on a reviewed revision with an agreed runner budget. Each dispatch uses one Linux dashboard build, three concurrent macOS builds, a macOS join job and a Linux report. The trial uses standard hosted runners with no restored Cargo caches. It has no publishing permissions or Apple credentials.
+
+All three builds consume one dashboard and use the same locked `dist` release recipe with `embedded-web`. The control calls the production universal helper. Two separate jobs call it once per target, using the same macOS runner class as the control. The join checks both producer receipts and thin architectures before `lipo`. Both universal binaries must serve the dashboard from an empty directory. Temporary workflow artifacts expire after one day.
+
+Rerun **all jobs** for another sample. GitHub can list retained jobs under the latest attempt even when only the report ran again. The report checks the original dashboard receipt and rejects timings carried over from an earlier attempt.
+
+Use the report from at least three complete runs on the same commit. Compare median elapsed time saved, total macOS job-seconds and queue delays. The elapsed clock begins when the dashboard finishes. Parallel overhead includes queue, setup, artifact transfer, join and smoke time outside the longer slice stage. Investigate delays over ten minutes. Reject the change if median savings are under 30 minutes, the runner budget is exceeded or any payload check fails.
+
+The trial ends before Tauri packaging. A separate reviewed change must demonstrate signing, notarization and installer parity before adoption. To stop the experiment, stop dispatching it. Stable does not consume these artifacts.
+
 ### Cross-Platform Clippy (`cross-platform-clippy.yml`)
 
 Manual and weekly scheduled advisory lint coverage on macOS aarch64 and Windows x86_64 targets. It mirrors the required PR lint command with `--target` set for each platform, but intentionally does not run on PRs and is not part of `CI Required Gate`.
@@ -465,12 +477,12 @@ All third-party refs are pinned to a full commit SHA with a trailing version com
 |---|---|---|
 | `actions/checkout` (`v6.0.2`) | Most workflows | Repository checkout |
 | `actions/cache` (`v4.2.3`, `v5.0.5`) | `docker-image-pr.yml`, `tweet-release.yml` | Generic dependency and Trivy database caching |
-| `actions/setup-node` (`v7.0.0`) | `ci-sbom.yml`, `ci.yml`, `cross-platform-build-manual.yml`, `daily-npm-audit.yml`, `pub-crates.yml`, `release-stable-manual.yml` | Node toolchain for npm SBOM generation, web tests/audit, and web/desktop builds |
-| `actions/upload-artifact` (`v7.0.1`) | `release-stable-manual.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | Upload build artifacts and Trivy SARIF handoff artifacts |
-| `actions/download-artifact` (`v8.0.1`) | `release-stable-manual.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml` | Download build artifacts and Trivy SARIF handoff artifacts |
+| `actions/setup-node` (`v7.0.0`) | `ci-sbom.yml`, `ci.yml`, `cross-platform-build-manual.yml`, `daily-npm-audit.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml` | Node toolchain for npm SBOM generation, web tests/audit, and web/desktop builds |
+| `actions/upload-artifact` (`v7.0.1`) | `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | Upload build artifacts and Trivy SARIF handoff artifacts |
+| `actions/download-artifact` (`v8.0.1`) | `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml` | Download build artifacts and Trivy SARIF handoff artifacts |
 | `actions/attest` (`v4.2.2`) | `release-stable-manual.yml` | Generate GitHub-hosted Build Level 2 provenance for release assets |
 | `actions/labeler` (`v6.1.0`) | `pr-path-labeler.yml` | Apply path/scope labels from `.github/labeler.yml` |
-| `dtolnay/rust-toolchain` (`stable`, `v1`) | `ci.yml`, `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `daily-audit.yml`, `desktop-check.yml`, `docs-deploy.yml`, `codeql.yml` | Install Rust toolchain |
+| `dtolnay/rust-toolchain` (`stable`, `v1`) | `ci.yml`, `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `daily-audit.yml`, `desktop-check.yml`, `docs-deploy.yml`, `codeql.yml` | Install Rust toolchain |
 | `Swatinem/rust-cache` (`v2.9.2`) | `ci.yml` (GitHub-hosted composite path and direct Blacksmith Windows recovery), `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `desktop-check.yml`, `docs-deploy.yml` | Cargo build/dependency caching on GitHub-hosted runners and Blacksmith Windows recovery |
 | `useblacksmith/rust-cache` (`v3.0.1`) | `ci.yml` (Blacksmith path of `./.github/actions/rust-cache`) | Cargo build/dependency caching on Blacksmith sticky disk; selected by the `use-blacksmith: 'true'` input each Blacksmith compile job passes to the composite (a checked-in constant) |
 | `docker/setup-buildx-action` (`v3.11.1`, `v4.0.0`) | `release-stable-manual.yml`, `docker-publish.yml` | Docker Buildx setup |
