@@ -733,22 +733,6 @@ pub fn load_skills_for_agent_from_config_audited(
     )
 }
 
-/// Load skills using explicit open-skills settings.
-pub fn load_skills_with_open_skills_settings(
-    workspace_dir: &Path,
-    open_skills_enabled: bool,
-    open_skills_dir: Option<&str>,
-    allow_scripts: bool,
-) -> Vec<Skill> {
-    load_skills_with_open_skills_config(
-        workspace_dir,
-        Some(open_skills_enabled),
-        open_skills_dir,
-        Some(allow_scripts),
-    )
-    .0
-}
-
 fn load_skills_with_open_skills_config(
     workspace_dir: &Path,
     config_open_skills_enabled: Option<bool>,
