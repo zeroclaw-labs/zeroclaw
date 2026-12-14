@@ -279,7 +279,9 @@ jobs:
           dist_build_jobs=""
           if [ "$RUNNER_OS" = "Linux" ]; then
             case "${{ matrix.target }}" in
-              aarch64-unknown-linux-gnu|aarch64-unknown-linux-musl)
+              # Android is an NDK cross-build on this same hosted Linux runner.
+              # Fat LTO of the dist graph exhausts it the same way as GNU/MUSL ARM64.
+              aarch64-unknown-linux-gnu|aarch64-unknown-linux-musl|aarch64-linux-android)
                 dist_build_jobs=" --jobs 2"
                 ;;
             esac
@@ -306,7 +308,7 @@ jobs:
       - name: Prepare bounded Linux ARM64 build memory
         id: dist_memory
         timeout-minutes: 5
-        if: runner.os == 'Linux' && (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl')
+        if: runner.os == 'Linux' && (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'aarch64-linux-android')
         shell: bash
         run: bash scripts/ci/dist_runner_memory.sh prepare
 
@@ -416,7 +418,7 @@ jobs:
 
       - name: Report and release owned Linux ARM64 build memory
         timeout-minutes: 5
-        if: always() && runner.os == 'Linux' && (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl')
+        if: always() && runner.os == 'Linux' && (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'aarch64-linux-android')
         shell: bash
         env:
           ZC_DIST_SWAP_FILE: ${{ steps.dist_memory.outputs.swap_file }}
