@@ -1037,6 +1037,7 @@ async fn goal_parent_occurrence_follows_negotiated_delivery_and_saved_row() {
             let page = response["result"]["messages"].as_array().unwrap();
             assert_eq!(page.len(), 1);
             assert_eq!(page[0]["content"], QUESTION);
+            assert!(page[0].get("created_at").is_none(), "{response}");
             if opted_in {
                 assert_eq!(page[0]["reply_occurrence"], saved);
             } else {

@@ -10625,7 +10625,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
 
     #[cfg(feature = "agent-runtime")]
     {
-        zeroclaw_runtime::cron::scheduler::register_delivery_fn(Box::new(
+        zeroclaw_runtime::announcement::register_delivery_fn(Box::new(
             |config, channel, target, thread_id, output| {
                 Box::pin(async move {
                     zeroclaw_channels::orchestrator::deliver_announcement(
@@ -10707,8 +10707,12 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 zeroclaw_channels::orchestrator::build_channel_map(config)
             }));
 
-            Box::pin(agent::run(
+            Box::pin(agent::run_with_capability_source(
                 config,
+                agent::AgentCapabilitySource::FromConfig(
+                    zeroclaw_runtime::composition::RuntimeCapabilities::config_backed,
+                ),
+                None,
                 &agent_alias,
                 message,
                 model_provider,
