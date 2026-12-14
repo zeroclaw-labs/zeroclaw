@@ -20908,9 +20908,10 @@ mod tests {
         let mut cfg = Config::default();
         let path = "channels.telegram.news.rich_messages";
         assert!(!supervised_config_set(&cfg, path));
-        cfg.channels
-            .telegram
-            .insert("news".into(), Default::default());
+        cfg.channels.telegram.insert(
+            "news".into(),
+            zeroclaw_config::schema::TelegramConfig::default(),
+        );
         assert!(supervised_config_set(&cfg, path));
         assert!(supervised_config_set(
             &cfg,
