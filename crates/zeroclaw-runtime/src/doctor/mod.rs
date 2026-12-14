@@ -2658,7 +2658,7 @@ mod tests {
     #[test]
     fn doctor_model_provider_treats_alias_uri_as_custom_endpoint() {
         // An Anthropic-compatible endpoint whose key does not look like an
-        // Anthropic key (MiniMax, #13361) must not trip the key-prefix guard.
+        // Anthropic key (e.g. MiniMax) must not trip the key-prefix guard.
         let mut config = Config::default();
         let profile = config
             .providers
