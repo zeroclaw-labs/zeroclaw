@@ -74,6 +74,8 @@ async fn await_input(
                         candidate: text, ..
                     } => {
                         assert!(saw_result);
+                        assert!(text.starts_with("~~~ask_user\n"));
+                        assert!(text.ends_with("\n~~~"));
                         assert!(text.contains(&format!("{QUESTION}\n1. {CHOICE}\n2. Choose B.")));
                         assert!(candidate.replace(text).is_none());
                     }

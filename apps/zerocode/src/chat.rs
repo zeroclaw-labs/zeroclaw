@@ -10378,6 +10378,26 @@ fn render_approval_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
     f.render_widget(p, overlay_area);
 }
 
+/// A Goal answer is submitted verbatim. Count indentation and trailing spaces
+/// in the cell budget too: ListItem renders each row without further wrapping.
+fn goal_choice_lines(choice: &str, width: usize) -> Vec<Line<'_>> {
+    let mut rows = Vec::new();
+    for line in choice.split('\n') {
+        let mut start = 0;
+        let mut used = 0;
+        for (offset, _, cells) in crate::display_width::grapheme_widths(line) {
+            if offset > start && used + cells > width {
+                rows.push(Line::from(&line[start..offset]));
+                start = offset;
+                used = 0;
+            }
+            used += cells;
+        }
+        rows.push(Line::from(&line[start..]));
+    }
+    rows
+}
+
 fn render_elicitation_overlay(f: &mut Frame, state: &mut ChatState, area: Rect) {
     let goal = state.goal_selector();
     let ordinary = state.pending_elicitation();
@@ -10410,11 +10430,7 @@ fn render_elicitation_overlay(f: &mut Frame, state: &mut ChatState, area: Rect) 
         .enumerate()
         .map(|(i, title)| {
             let lines = if goal.is_some() {
-                title
-                    .split('\n')
-                    .flat_map(|line| wrap_table_cell(line, usize::from(width)))
-                    .map(|part| Line::from(part.text))
-                    .collect::<Vec<_>>()
+                goal_choice_lines(title, usize::from(width))
             } else {
                 let checkbox = match multi {
                     Some(e) if e.selected.get(i) == Some(&true) => "[x] ",
@@ -10467,7 +10483,8 @@ fn render_elicitation_overlay(f: &mut Frame, state: &mut ChatState, area: Rect) 
     if goal.is_some()
         && (width < 4
             || items.get(cursor).is_none_or(|item| {
-                item.height() + usize::from(message_rows) + 1 > usize::from(inner.height)
+                item.width() > usize::from(inner.width)
+                    || item.height() + usize::from(message_rows) + 1 > usize::from(inner.height)
             }))
     {
         f.render_widget(

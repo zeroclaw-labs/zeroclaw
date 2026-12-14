@@ -73,6 +73,23 @@ pub(super) fn scrub_goal_candidate(
     crate::agent::turn::scrub_credentials(&guarded)
 }
 
+/// A Goal question is literal tool data. Clients render assistant messages
+/// as Markdown, including after reattachment and on older peers. Keep the
+/// body verbatim inside a fence longer than any run in the guarded text.
+pub(super) fn goal_input_reply(
+    text: &str,
+    config: &zeroclaw_config::schema::LeakDetectionConfig,
+) -> String {
+    let safe = scrub_goal_candidate(text, config);
+    let longest = safe
+        .lines()
+        .map(|line| line.trim_start().bytes().take_while(|&b| b == b'~').count())
+        .max()
+        .unwrap_or_default();
+    let fence = "~".repeat(3.max(longest + 1));
+    format!("{fence}ask_user\n{safe}\n{fence}")
+}
+
 fn goal_pending_input_wire(
     input: &zeroclaw_goal::GoalPendingInput,
     config: &zeroclaw_config::schema::LeakDetectionConfig,
@@ -433,6 +450,16 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn goal_input_reply_keeps_markup_literal_even_with_close_fences() {
+        let config = zeroclaw_config::schema::LeakDetectionConfig::default();
+        let text = "Use <button> or <input>?\n ~~~~\n1. **not** a link";
+        assert_eq!(
+            goal_input_reply(text, &config),
+            format!("~~~~~ask_user\n{text}\n~~~~~")
+        );
+    }
+
+    #[test]
     fn goal_input_projection_withholds_changed_questions_and_choices() {
         let config = zeroclaw_config::schema::LeakDetectionConfig::default();
         let mut input = zeroclaw_goal::GoalPendingInput {
@@ -451,6 +478,7 @@ mod tests {
         input.question = format!("Use {marker}?");
         assert!(goal_pending_input_wire(&input, &config).is_none());
         assert!(!scrub_goal_candidate(&input.render("Question"), &config).contains(&marker));
+        assert!(!goal_input_reply(&input.render("Question"), &config).contains(&marker));
     }
 
     #[test]

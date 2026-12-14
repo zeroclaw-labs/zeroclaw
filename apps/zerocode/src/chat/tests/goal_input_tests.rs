@@ -52,6 +52,73 @@ async fn key(chat: &mut Chat, code: KeyCode) {
 }
 
 #[tokio::test]
+async fn goal_input_indented_choice_shows_the_entire_answer_before_confirmation() {
+    let (mut chat, mut rx) = test_chat();
+    Arc::get_mut(&mut chat.rpc).unwrap().goal_input_selection = true;
+    chat.phase = ChatPhase::Active(Box::new(state()));
+    let answer = format!("Keep scope\n{}and authorize the amendment", " ".repeat(100));
+    let mut reply = paused("indented");
+    reply["response"]["status"]["pending_input"]["choices"][0] = json!(answer);
+    status(&mut chat, &mut rx, reply).await;
+
+    let rendered = render(&mut chat, 32);
+    assert!(rendered.contains("Keep scope"), "{rendered}");
+    assert!(
+        rendered.contains("and authorize the amendment"),
+        "{rendered}"
+    );
+    // Shrinking the viewport invalidates even a previously visible answer.
+    render(&mut chat, 7);
+    key(&mut chat, KeyCode::Enter).await;
+    tokio::task::yield_now().await;
+    assert!(rx.try_recv().is_err());
+    assert!(active_state(&mut chat).goal_selector().is_some());
+    render(&mut chat, 32);
+    key(&mut chat, KeyCode::Enter).await;
+    let resume = next_rpc_request(&mut rx, "full visible answer").await;
+    assert_eq!(resume["method"], method::SESSION_GOAL);
+    assert_eq!(
+        resume["params"],
+        json!({
+            "session_id": "sess-1", "expected_request_id": "indented",
+            "command": format!("/goal resume {answer}")
+        })
+    );
+}
+
+#[tokio::test]
+async fn goal_input_free_form_question_is_literal_once_live_and_restored() {
+    let question = "Use <button> or <input>?";
+    for fence in ["~~~", "~~~~~"] {
+        let reply = format!("{fence}ask_user\n❓ Your input is required:\n{question}\n{fence}");
+        let (mut chat, mut rx) = test_chat();
+        Arc::get_mut(&mut chat.rpc).unwrap().goal_input_selection = true;
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        let tool = p5_tool(&chat, "ask_user");
+        reconnect_chunk(&chat, &reply);
+        reconnect_candidate(&chat, &reply);
+        notify(&chat);
+        let mut projection = paused("free-form");
+        projection["response"]["status"]["pending_input"]["choices"] = json!([]);
+        projection["response"]["status"]["pending_input"]["question"] = json!(question);
+        status(&mut chat, &mut rx, projection).await;
+        assert_eq!(active_state(&mut chat).entries()[0], tool);
+        let live = render_reconnect_transcript(&mut chat);
+        assert!(live.contains("tool: ask_user"), "{live}");
+        assert_eq!(live.matches(question).count(), 1, "{live}");
+        assert!(live.contains("/goal resume"), "{live}");
+        assert!(!active_state(&mut chat).has_choice_overlay());
+
+        let mut restored = state();
+        restored.load_history(refresh_messages(&[("assistant", &reply)]), false);
+        chat.phase = ChatPhase::Active(Box::new(restored));
+        let history = render_reconnect_transcript(&mut chat);
+        assert_eq!(history.matches(question).count(), 1, "{history}");
+        assert!(!active_state(&mut chat).has_choice_overlay());
+    }
+}
+
+#[tokio::test]
 async fn goal_input_selection_uses_guarded_resume_once_on_both_native_transports() {
     for transport in [Transport::Local, Transport::Wss] {
         let (mut chat, mut rx) = test_chat_with_transport(transport);

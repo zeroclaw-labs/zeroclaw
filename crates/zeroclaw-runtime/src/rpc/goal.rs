@@ -864,12 +864,20 @@ impl ZeroCodeGoalExecutionLease {
         // The terminal question arrives in one posthoc chunk before candidate
         // publication. Guard it before either wire representation is encoded.
         if let TurnEvent::Chunk { delta } | TurnEvent::NativeReplyChunk { delta, .. } = &mut event
-            && zeroclaw_goal::child_fence::pending_input().is_some()
+            && let Some(input) = zeroclaw_goal::child_fence::pending_input()
         {
-            *delta = super::types::scrub_goal_candidate(
-                delta,
-                &self.context.config.read().security.leak_detection,
-            );
+            let config = self.context.config.read();
+            let guard = &config.security.leak_detection;
+            // Earlier narration may still be in the channel when the tool
+            // finishes. Only the complete terminal question is a literal.
+            *delta = if *delta
+                == input.render(&crate::i18n::get_required_cli_string(
+                    "goal-mode-input-heading",
+                )) {
+                super::types::goal_input_reply(delta, guard)
+            } else {
+                super::types::scrub_goal_candidate(delta, guard)
+            };
         }
         if let Some(before_negotiation) =
             super::dispatch::notification_for_turn_event(session_id, &event)
@@ -1145,16 +1153,20 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                         }
                         outcome
                     };
-                    let candidate = super::types::scrub_goal_candidate(
-                        &outcome.response,
-                        &self.context.config.read().security.leak_detection,
-                    );
                     // A tool question is a terminal assistant reply, never verifier input.
                     // Persist the same display-safe text that reconnecting clients may read.
-                    let response = if zeroclaw_goal::child_fence::pending_input().is_some() {
-                        candidate.clone()
-                    } else {
-                        outcome.response
+                    let (candidate, response) = {
+                        let config = self.context.config.read();
+                        let guard = &config.security.leak_detection;
+                        if zeroclaw_goal::child_fence::pending_input().is_some() {
+                            let reply = super::types::goal_input_reply(&outcome.response, guard);
+                            (reply.clone(), reply)
+                        } else {
+                            (
+                                super::types::scrub_goal_candidate(&outcome.response, guard),
+                                outcome.response,
+                            )
+                        }
                     };
                     let result = GoalParentTurnResult::from_completed_agent_turn(
                         response,
