@@ -889,6 +889,21 @@ fn matrix_goal_safe_outbound_text(
     )
 }
 
+/// A validated question is literal data. Scan it before Markdown escaping can
+/// split credential patterns, without interpreting tags as model protocol.
+fn matrix_goal_input_literal(
+    text: &str,
+    leak_detection: &zeroclaw_config::schema::LeakDetectionConfig,
+) -> String {
+    let text = zeroclaw_providers::scrub_secret_patterns(text);
+    let text = super::redact_channel_outbound_leaks(
+        &text,
+        leak_detection,
+        super::OutboundContentFormat::PlainText,
+    );
+    super::render_matrix_goal_literal(&super::scrub_credentials(&text))
+}
+
 fn matrix_goal_error_projection(
     context: &ChannelRuntimeContext,
     message: &ChannelMessage,
@@ -1174,22 +1189,25 @@ impl MatrixGoalExecutionLease {
                 }
             }
         }
-        let delivered = matrix_goal_safe_outbound_text(
-            self.context.as_ref(),
-            &self.message,
-            &outbound_response,
-        );
-        let delivered = if delivered.is_empty() && !outbound_response.trim().is_empty() {
-            zeroclaw_runtime::i18n::get_required_cli_string("channel-runtime-malformed-tool-output")
+        let is_question = zeroclaw_goal::child_fence::pending_input().is_some();
+        let delivered = if is_question {
+            matrix_goal_input_literal(
+                &outbound_response,
+                &self.context.live_config.read().security.leak_detection,
+            )
         } else {
-            delivered
-        };
-        let delivered = if zeroclaw_goal::child_fence::pending_input().is_some() {
-            // Unlike ordinary generated replies, a question is literal data,
-            // never an attachment directive, mention or Markdown instruction.
-            super::render_matrix_goal_literal(&delivered)
-        } else {
-            delivered
+            let delivered = matrix_goal_safe_outbound_text(
+                self.context.as_ref(),
+                &self.message,
+                &outbound_response,
+            );
+            if delivered.is_empty() && !outbound_response.trim().is_empty() {
+                zeroclaw_runtime::i18n::get_required_cli_string(
+                    "channel-runtime-malformed-tool-output",
+                )
+            } else {
+                delivered
+            }
         };
         let delivered = super::ensure_nonempty_channel_reply(
             delivered,
@@ -1217,11 +1235,21 @@ impl MatrixGoalExecutionLease {
             safeguard.as_ref(),
             provider_footer,
         );
-        let delivered_response = matrix_goal_safe_outbound_text(
-            self.context.as_ref(),
-            &self.message,
-            &delivered_response,
-        );
+        let delivered_response = if is_question {
+            // Recheck the complete send, including any new footer, without
+            // running prose cleanup over the literal question and options.
+            super::redact_channel_outbound_leaks(
+                &delivered_response,
+                &self.context.live_config.read().security.leak_detection,
+                super::OutboundContentFormat::PlainText,
+            )
+        } else {
+            matrix_goal_safe_outbound_text(
+                self.context.as_ref(),
+                &self.message,
+                &delivered_response,
+            )
+        };
 
         let turn_route = self.pending_route.take().and_then(|handle| {
             handle
@@ -4423,7 +4451,7 @@ mod tests {
                         id: "ask-package".into(),
                         name: "ask_user".into(),
                         arguments: serde_json::json!({
-                            "question": "Which package should I update?",
+                            "question": "Which package should handle the literal <think> tag?",
                             "choices": ["Client", "Server"],
                             "channel": "another-channel",
                             "timeout_secs": 1,
@@ -4520,6 +4548,28 @@ mod tests {
     #[tokio::test]
     async fn matrix_goal_clarification_reaches_sdk_before_needs_user_input_pause() {
         check_matrix_goal_clarification(false).await;
+    }
+
+    #[test]
+    fn matrix_goal_ask_user_guards_raw_literals_before_escaping_with_live_policy() {
+        const TOKEN: &str = "aB3xK9mW2pQ7vL4naB3xK9mW2pQ7vL4n";
+        let provider = ["ghp_", "matrixSyntheticInputCredential12345"].concat();
+        let text = format!(
+            "Display <think> {provider} password=fixtureSyntheticValue?\n1. {TOKEN}\n2. Keep it"
+        );
+        for (enabled, high_entropy_tokens) in [(false, true), (true, false), (true, true)] {
+            let policy = zeroclaw_config::schema::LeakDetectionConfig {
+                enabled,
+                sensitivity: 1.0,
+                high_entropy_tokens,
+            };
+            let literal = matrix_goal_input_literal(&text, &policy);
+            assert!(!literal.contains("matrixSyntheticInputCredential"));
+            assert!(!literal.contains("SyntheticValue"));
+            assert_eq!(literal.contains(TOKEN), !(enabled && high_entropy_tokens));
+            assert!(literal.contains(r"\<think\>"));
+            assert!(literal.ends_with(r"2\. Keep it"));
+        }
     }
 
     #[cfg(feature = "channel-matrix")]
@@ -4808,7 +4858,11 @@ mod tests {
         } else {
             "goal-mode-paused-blocked"
         });
-        let question = "Which package should I update?";
+        let question = if ask_user {
+            "Which package should handle the literal <think> tag?"
+        } else {
+            "Which package should I update?"
+        };
         let candidate = if ask_user {
             let heading =
                 zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-input-heading");
