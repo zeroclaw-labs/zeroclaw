@@ -111,7 +111,8 @@ pub struct ApprovalPosition {
 /// shared cost limit and `cost.allow_override` is on, and clients match it to
 /// show the prompt as a cost-limit notice instead of a tool card. Approve or
 /// Always lifts the limit for the rest of the period, in memory only; other
-/// responses stop the turn.
+/// responses stop the turn. ACP never offers Always for this prompt and
+/// refuses an `allow-always` answer, so on ACP only Approve grants.
 pub const COST_LIMIT_OVERRIDE_APPROVAL: &str = "cost_limit_override";
 
 /// Compact description of a tool call presented to the user for approval.

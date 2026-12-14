@@ -428,18 +428,23 @@ impl Channel for AcpChannel {
         let is_cost_limit =
             request.tool_name == zeroclaw_api::channel::COST_LIMIT_OVERRIDE_APPROVAL;
         let is_edit_tool = matches!(request.tool_name.as_str(), "file_edit" | "file_write");
-        let mut options = vec![
-            json!({
-                "optionId": "allow-once",
-                "name": i18n::get_required_cli_string("channel-approval-opt-allow-once"),
-                "kind": "allow_once",
-            }),
-            json!({
+        let mut options = vec![json!({
+            "optionId": "allow-once",
+            "name": i18n::get_required_cli_string("channel-approval-opt-allow-once"),
+            "kind": "allow_once",
+        })];
+        // A cost-limit override lifts a daemon-wide cap, so ACP never offers
+        // a remembered allow for it: a client that auto-answers allow_always
+        // on every later prompt would grant each new period without a person.
+        // Only a one-time allow or a reject is offered, and anything else
+        // fails closed below.
+        if !is_cost_limit {
+            options.push(json!({
                 "optionId": "allow-always",
                 "name": i18n::get_required_cli_string("channel-approval-opt-allow-always"),
                 "kind": "allow_always",
-            }),
-        ];
+            }));
+        }
         if is_edit_tool {
             options.push(json!({
                 "optionId": "reject-with-edit",
@@ -513,9 +518,11 @@ impl Channel for AcpChannel {
                     .and_then(|o| o.get("optionId"))
                     .and_then(|s| s.as_str())
                     .unwrap_or("");
-                if is_cost_limit
-                    && !matches!(option_id, "allow-once" | "allow-always" | "reject-once")
-                {
+                // Refuse anything but the two options offered, including a
+                // remembered or auto-sent allow-always. The error leaves the
+                // prompt ungranted and the budget gate stops the turn, as it
+                // does for a reject.
+                if is_cost_limit && !matches!(option_id, "allow-once" | "reject-once") {
                     anyhow::bail!("ACP returned an unoffered cost override optionId: {option_id}");
                 }
                 // "selected" means the operator picked one of the options we
@@ -1044,11 +1051,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cost_override_offers_always_and_rejects_unoffered_edits() {
+    async fn cost_override_offers_only_once_and_refuses_remembered_allow() {
         for selected in [
             "allow-once",
             "reject-once",
             "allow-always",
+            "reject-always",
             "reject-with-edit",
         ] {
             let (rpc, mut rx) = make_rpc();
@@ -1070,10 +1078,9 @@ mod tests {
                 zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
             let req: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
             let options = req["params"]["options"].as_array().unwrap();
-            assert_eq!(options.len(), 3);
+            assert_eq!(options.len(), 2);
             assert_eq!(options[0]["kind"], "allow_once");
-            assert_eq!(options[1]["kind"], "allow_always");
-            assert_eq!(options[2]["kind"], "reject_once");
+            assert_eq!(options[1]["kind"], "reject_once");
             rpc_for_resp.dispatch_response(
                 req["id"].as_str().unwrap(),
                 Some(json!({"outcome": {"outcome": "selected", "optionId": selected}})),
@@ -1083,13 +1090,40 @@ mod tests {
             match selected {
                 "allow-once" => assert_eq!(result.unwrap(), Some(ChannelApprovalResponse::Approve)),
                 "reject-once" => assert_eq!(result.unwrap(), Some(ChannelApprovalResponse::Deny)),
-                "allow-always" => assert_eq!(
-                    result.unwrap(),
-                    Some(ChannelApprovalResponse::AlwaysApprove)
+                _ => assert!(
+                    result.is_err(),
+                    "{selected} was not offered and must fail closed"
                 ),
-                _ => assert!(result.is_err(), "an unoffered edit must fail closed"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn other_approval_prompts_still_offer_allow_always() {
+        let (rpc, mut rx) = make_rpc();
+        let ch = AcpChannel::new(
+            "acp",
+            "sess-1",
+            rpc,
+            Duration::from_secs(30),
+            ElicitationCapabilities::default(),
+        );
+        let request = ChannelApprovalRequest {
+            tool_name: "git".to_string(),
+            arguments_summary: "git commit".to_string(),
+            raw_arguments: None,
+            position: None,
+        };
+        let task = zeroclaw_spawn::spawn!(async move { ch.request_approval("", &request).await });
+        let req: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        let kinds: Vec<&str> = req["params"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["allow_once", "allow_always", "reject_once"]);
+        task.abort();
     }
 
     #[tokio::test]

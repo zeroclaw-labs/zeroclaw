@@ -212,10 +212,13 @@ No persisted grant can restore an override after a restart.
 
 ZeroCode requires **Ctrl+O** to override, or a click on Override. Enter and
 Esc select Stop; the ordinary tool-approval `a` shortcut has no effect.
-ACP and chat prompts offer approval, Always, and rejection. Always grants the
+Chat prompts offer approval, Always, and rejection. Always grants the
 same in-memory override for the current UTC day or month; it does not persist
 an approval rule or authorize a future period. Matrix accepts the 🔁 reaction
-for Always and records the responding Matrix user ID. Denial, an unavailable
+for Always and records the responding Matrix user ID. ACP prompts offer only
+approval and rejection. ACP does not offer Always and refuses `allow-always`,
+including a remembered or auto-sent one: the prompt stays ungranted and the
+turn stops as it does on rejection. Denial, an unavailable
 channel, or no answer stops only the waiting turn with a
 budget error. The maximum wait is 10 minutes. ACP uses the shorter of that
 and `acp.session_timeout_secs`. Chat channels other than Telegram use the
