@@ -35,6 +35,8 @@ mod gateway_get_paircode_cli;
 mod gemini_capabilities;
 mod hardware_probe_feature_graph;
 #[cfg(feature = "agent-runtime")]
+mod interactive_memory_recall_limit;
+#[cfg(feature = "agent-runtime")]
 mod migrate_session_ownership_cli;
 mod oidc_enrollment_cli;
 mod otel_dependency_feature_regression;

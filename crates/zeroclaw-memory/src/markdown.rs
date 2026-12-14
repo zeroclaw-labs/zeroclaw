@@ -316,7 +316,6 @@ impl Memory for MarkdownMemory {
                     .filter(|kw| content_lower.contains(kw.as_str()))
                     .count();
                 if matched > 0 {
-                    #[allow(clippy::cast_precision_loss)]
                     let score = matched as f64 / keywords.len() as f64;
                     entry.score = Some(score);
                     Some(entry)

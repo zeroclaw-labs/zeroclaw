@@ -41,6 +41,8 @@ use serde::{Deserialize, Serialize};
 pub mod agent;
 #[cfg(feature = "agent-runtime")]
 pub mod channels;
+#[cfg(feature = "agent-runtime")]
+pub mod cli_input;
 pub mod config;
 #[cfg(feature = "agent-runtime")]
 pub mod cron;
@@ -59,7 +61,7 @@ pub mod routines;
 #[cfg(feature = "agent-runtime")]
 pub mod tools;
 #[cfg(feature = "agent-runtime")]
-pub(crate) mod trust;
+pub mod trust;
 #[cfg(feature = "agent-runtime")]
 pub(crate) mod tunnel;
 
