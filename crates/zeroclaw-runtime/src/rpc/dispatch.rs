@@ -143,9 +143,11 @@ impl MethodAuthzExt for Method {
             M::SessionPrompt | M::SessionSteer | M::SessionRunOnce => {
                 (Resource::Sessions, Verb::Execute)
             }
-            M::SessionConfigure | M::SessionApprove | M::SessionAppend | M::SessionRename => {
-                (Resource::Sessions, Verb::Update)
-            }
+            M::SessionConfigure
+            | M::SessionApprove
+            | M::SessionAppend
+            | M::SessionRename
+            | M::SessionReloadContext => (Resource::Sessions, Verb::Update),
             M::SessionList
             | M::SessionListAcp
             | M::SessionMessages
@@ -1830,7 +1832,7 @@ impl RpcDispatcher {
         // removes that precondition: sessions are now stamped with their owner
         // on both the live and durable records, and resume, prompt,
         // rehydration and approval binding are all predicated on owner match
-        // (see `resolve_session_record` / `authorize_session_owner` /
+        // (see `resolve_session_record_for_mode` / `authorize_session_owner` /
         // `resume_existing`'s `expected_owner`). A constrained principal can no
         // longer reach another's session by ID, so the outright refusal is
         // lifted and the selector is composed into that principal's own,
@@ -2758,6 +2760,7 @@ impl RpcDispatcher {
                 | Method::SessionConfigure
                 | Method::SessionCancel
                 | Method::SessionGitBranch
+                | Method::SessionReloadContext
                 | Method::SessionMessages
                 | Method::SessionState
                 | Method::SessionDelete
@@ -3470,6 +3473,7 @@ impl RpcDispatcher {
             Method::SessionConfigure => self.handle_session_configure(params).await,
             Method::SessionCancel => self.handle_session_cancel(params).await,
             Method::SessionGitBranch => self.handle_session_git_branch(params).await,
+            Method::SessionReloadContext => self.handle_session_reload_context(params).await,
             Method::SessionList => self.handle_session_list(params).await,
             Method::SessionListAcp => self.handle_session_list_acp(params).await,
             Method::SessionMessages => self.handle_session_messages(params).await,
@@ -3908,7 +3912,7 @@ impl RpcDispatcher {
         let ledger = CertLedger::open_at(&data_dir, Some(audit), crl_path)
             .map_err(|e| rpc_err(INTERNAL_ERROR, format!("cert ledger: {e}")))?;
 
-        // Gate on ledger status (A5): revoked cannot self-renew; an unknown cert
+        // Gate on ledger status: revoked cannot self-renew; an unknown cert
         // must re-enroll rather than renew.
         match ledger
             .status_of(fingerprint)
@@ -8597,7 +8601,7 @@ impl RpcDispatcher {
 
     /// Set a session's display name.
     async fn handle_session_rename(&self, params: &Value) -> RpcResult {
-        const MAX_SESSION_NAME_CHARS: usize = 200;
+        use zeroclaw_api::session_keys::MAX_SESSION_NAME_CHARS;
         let req: SessionRenameParams = parse_params(params)?;
         let name = req.name.trim();
         if name.is_empty() {
@@ -8774,6 +8778,80 @@ impl RpcDispatcher {
             stop_reason: result.stop_reason,
             content: result.content,
             usage,
+        })
+    }
+
+    /// Re-read the session agent's personality files and rebuild its system
+    /// prompt. Refused while a turn holds the agent, so the turn's
+    /// cached prefix is never swapped out from under it.
+    async fn handle_session_reload_context(&self, params: &Value) -> RpcResult {
+        let req: SessionIdParams = parse_params(params)?;
+        let authorized = self
+            .authorize_session_owner(&req.session_id, Method::SessionReloadContext)
+            .await?;
+        self.ctx.sessions.wait_test_control_pause().await;
+        let expected_generation = self.capture_session_access(&req.session_id).await?;
+        // Fence on the incarnation that was authorized, as `session/configure`
+        // does: a same-ID replacement installed between the ownership check
+        // and the capture above must not be reloaded on this caller's behalf.
+        if authorized
+            .as_ref()
+            .and_then(|record| record.live_generation)
+            .is_some_and(|generation| Some(generation) != expected_generation)
+        {
+            return Err(self.stale_session_incarnation_error());
+        }
+        let Some(agent) = self.ctx.sessions.get_agent(&req.session_id).await else {
+            return to_result(SessionReloadContextResult {
+                session_id: req.session_id,
+                live: false,
+                changed: false,
+            });
+        };
+        self.ensure_session_incarnation(&req.session_id, expected_generation)
+            .await?;
+        // The lookups above awaited, and the gate decided on the grants
+        // stamped at admission. Re-resolve the caller against the policy in
+        // force now: a revoked `sessions:update` refuses the reload, and an
+        // administrator demoted meanwhile is held to ownership again.
+        let grants = self.recheck_authority_after_admission(Method::SessionReloadContext)?;
+        let admitted = self
+            .revalidate_admitted_session(
+                &req.session_id,
+                authorized.as_ref(),
+                self.scoped_principal_id_from(grants.as_ref()).as_deref(),
+            )
+            .await?;
+        self.require_ownership_under(grants.as_ref(), admitted.as_ref())?;
+        let mut guard = agent.try_lock().map_err(|_| {
+            rpc_err(
+                SESSION_BUSY,
+                "a turn is running; reload the context after it finishes",
+            )
+        })?;
+        // Reload exactly the agent that was admitted, under the authority in
+        // force at the effect.
+        let changed = self
+            .ctx
+            .sessions
+            .with_session_effect(&req.session_id, |session| {
+                let session = session
+                    .filter(|s| Arc::ptr_eq(&s.agent, &agent))
+                    .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "Session was replaced"))?;
+                let _authority = self.session_effect_lease(
+                    Method::SessionReloadContext,
+                    session.owner_principal_id.as_deref(),
+                )?;
+                guard
+                    .reload_personality()
+                    .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Failed to reload context: {e}")))
+            })
+            .await?;
+        drop(guard);
+        to_result(SessionReloadContextResult {
+            session_id: req.session_id,
+            live: true,
+            changed,
         })
     }
 
@@ -9167,7 +9245,10 @@ impl RpcDispatcher {
                                 ));
                             }
                             cursor_result = Some((page.next_cursor, page.has_older));
-                            conversation_message_entries(&page.messages)
+                            conversation_message_entries_with_times(
+                                &page.messages,
+                                &page.message_created_at,
+                            )
                         }
                         Err(error) => {
                             let message = error.to_string();
@@ -9204,7 +9285,10 @@ impl RpcDispatcher {
                                 "Session not found or not owned by this principal",
                             ));
                         }
-                        conversation_message_entries(&data.messages)
+                        conversation_message_entries_with_times(
+                            &data.messages,
+                            &data.message_created_at,
+                        )
                     } else {
                         Vec::new()
                     }
@@ -9221,6 +9305,8 @@ impl RpcDispatcher {
                     self.ctx.session_backend.as_ref().ok_or_else(|| {
                         rpc_err(INTERNAL_ERROR, "Session persistence is disabled")
                     })?;
+                // Chat rewrites currently replace every row's timestamp.
+                // Omit those times until the backend preserves message times.
                 backend
                     .load(&key)
                     .into_iter()
@@ -9232,6 +9318,7 @@ impl RpcDispatcher {
                         tool_name: None,
                         tool_input: None,
                         tool_output: None,
+                        created_at: None,
                     })
                     .collect()
             }
@@ -13839,11 +13926,23 @@ impl RpcDispatcher {
 }
 
 fn conversation_message_entries(messages: &[ConversationMessage]) -> Vec<MessageEntry> {
+    conversation_message_entries_with_times(messages, &[])
+}
+
+/// Project `messages` into wire entries. `times` is index-aligned with
+/// `messages` (missing tail entries mean "no time"); each entry takes the
+/// time of the message it came from, and a result folded into its call keeps
+/// the call's time.
+fn conversation_message_entries_with_times(
+    messages: &[ConversationMessage],
+    times: &[Option<String>],
+) -> Vec<MessageEntry> {
     let mut entries = Vec::new();
     let mut tool_entries_by_id =
         std::collections::HashMap::<String, std::collections::VecDeque<usize>>::new();
 
-    for message in messages {
+    for (message_index, message) in messages.iter().enumerate() {
+        let created_at = times.get(message_index).cloned().flatten();
         match message {
             ConversationMessage::Chat(chat) => entries.push(MessageEntry {
                 role: chat.role.clone(),
@@ -13853,6 +13952,7 @@ fn conversation_message_entries(messages: &[ConversationMessage]) -> Vec<Message
                 tool_name: None,
                 tool_input: None,
                 tool_output: None,
+                created_at: created_at.clone(),
             }),
             ConversationMessage::AssistantToolCalls {
                 text, tool_calls, ..
@@ -13866,6 +13966,7 @@ fn conversation_message_entries(messages: &[ConversationMessage]) -> Vec<Message
                         tool_name: None,
                         tool_input: None,
                         tool_output: None,
+                        created_at: created_at.clone(),
                     });
                 }
 
@@ -13886,6 +13987,7 @@ fn conversation_message_entries(messages: &[ConversationMessage]) -> Vec<Message
                                 .unwrap_or_else(|_| Value::String(call.arguments.clone())),
                         ),
                         tool_output: None,
+                        created_at: created_at.clone(),
                     });
                 }
             }
@@ -13923,6 +14025,7 @@ fn conversation_message_entries(messages: &[ConversationMessage]) -> Vec<Message
                                 .then(|| result.tool_name.clone()),
                             tool_input: None,
                             tool_output: Some(output),
+                            created_at: created_at.clone(),
                         });
                     }
                 }
@@ -14662,6 +14765,7 @@ fn notification_for_turn_event(session_id: &str, event: &TurnEvent) -> Option<St
             request_id,
             tool_name,
             arguments_summary,
+            arguments: _,
             timeout_secs,
         } => SessionUpdateEvent::ApprovalRequest {
             session_id: session_id.to_string(),
@@ -14734,6 +14838,10 @@ fn notification_for_turn_event(session_id: &str, event: &TurnEvent) -> Option<St
         TurnEvent::Plan { entries } => SessionUpdateEvent::Plan {
             session_id: session_id.to_string(),
             entries: entries.clone(),
+        },
+        TurnEvent::DelegateActivity(activity) => SessionUpdateEvent::DelegateActivity {
+            session_id: session_id.to_string(),
+            activity: activity.clone(),
         },
         TurnEvent::BudgetWarning {
             current_usd,
@@ -21493,7 +21601,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::sop::DecisionModel for PausedSopDecision {
+    impl zeroclaw_api::decision::DecisionModel for PausedSopDecision {
         fn id(&self) -> &str {
             "paused"
         }
@@ -21501,8 +21609,8 @@ mod tests {
         async fn ask(
             &self,
             _state: Value,
-            _questions: std::collections::BTreeMap<String, crate::sop::decision::Question>,
-        ) -> anyhow::Result<crate::sop::decision::Answers> {
+            _questions: std::collections::BTreeMap<String, zeroclaw_api::decision::Question>,
+        ) -> anyhow::Result<zeroclaw_api::decision::Answers> {
             self.entered.notify_one();
             self.release.notified().await;
             // RunStrict admits this synthetic outage, so only authorization
@@ -21544,7 +21652,7 @@ mod tests {
                     .with_store(Arc::clone(&store))
                     .with_decision_models(std::collections::HashMap::from([(
                         "paused".into(),
-                        model.clone() as Arc<dyn crate::sop::DecisionModel>,
+                        model.clone() as Arc<dyn zeroclaw_api::decision::DecisionModel>,
                     )]));
                 replacement.set_sops_for_test(vec![sop.clone()]);
                 *engine.lock().unwrap() = replacement;
@@ -29710,7 +29818,7 @@ mod tests {
 
     // cost/org: null only for a genuinely-absent snapshot; any other read failure
     // (unreadable file, a directory at the path, bad JSON) surfaces as an error so a
-    // broken deployment is not mistaken for a vanilla one. (Audacity88/JordanTheJet,)
+    // broken deployment is not mistaken for a vanilla one.
     #[test]
     fn cost_org_absent_returns_null() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -31091,7 +31199,7 @@ mod tests {
             "an active cert should renew"
         );
 
-        // Revoked-but-unexpired cert is refused (A5).
+        // Revoked-but-unexpired cert is refused.
         let revoked_disp = RpcDispatcher::new(ctx.clone(), tx.clone(), "wss:test".into())
             .with_peer_cert_fingerprint(Some(revoked.fingerprint.clone()));
         assert!(
@@ -32133,6 +32241,38 @@ mod tests {
     }
 
     #[test]
+    fn delegate_activity_notification_is_flat_and_round_trips() {
+        let activity = zeroclaw_api::agent::DelegateActivity {
+            parent_tool_call_id: "parent-call".into(),
+            agent: "researcher".into(),
+            depth: 0,
+            tool_call_id: "c1".into(),
+            tool_name: "shell".into(),
+            phase: zeroclaw_api::agent::DelegateActivityPhase::Finished {
+                success: true,
+                output_preview: "ok".into(),
+            },
+        };
+        let json =
+            notification_for_turn_event("s1", &TurnEvent::DelegateActivity(activity.clone()))
+                .unwrap();
+        let v = parse(&json);
+        assert_eq!(v["params"]["type"], "delegate_activity");
+        assert_eq!(v["params"]["session_id"], "s1");
+        assert_eq!(v["params"]["parent_tool_call_id"], "parent-call");
+        assert_eq!(v["params"]["phase"], "finished");
+        assert_eq!(v["params"]["success"], true);
+        let round: SessionUpdateEvent = serde_json::from_value(v["params"].clone()).unwrap();
+        let SessionUpdateEvent::DelegateActivity {
+            activity: round, ..
+        } = round
+        else {
+            panic!("expected delegate activity");
+        };
+        assert_eq!(round, activity);
+    }
+
+    #[test]
     fn chunk_notification() {
         let event = TurnEvent::Chunk {
             delta: "hello".into(),
@@ -32333,6 +32473,7 @@ mod tests {
             request_id: "ar_1".into(),
             tool_name: "bash".into(),
             arguments_summary: "rm -rf /".into(),
+            arguments: Some(serde_json::json!({"command": "rm -rf /"})),
             timeout_secs: 30,
         };
         let json = notification_for_turn_event("s1", &event).unwrap();
@@ -32341,6 +32482,10 @@ mod tests {
         assert_eq!(v["params"]["request_id"], "ar_1");
         assert_eq!(v["params"]["tool_name"], "bash");
         assert_eq!(v["params"]["timeout_secs"], 30);
+        assert!(
+            v["params"].get("arguments").is_none(),
+            "the RPC notification carries only the summary"
+        );
     }
 
     #[test]
@@ -36695,6 +36840,30 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_projection_never_records_delegate_activity() {
+        use zeroclaw_api::agent::{DelegateActivity, DelegateActivityPhase};
+        for phase in [
+            DelegateActivityPhase::Started {
+                arguments_summary: "command: pwd".into(),
+            },
+            DelegateActivityPhase::Finished {
+                success: false,
+                output_preview: "failed".into(),
+            },
+        ] {
+            let event = TurnEvent::DelegateActivity(DelegateActivity {
+                parent_tool_call_id: "parent".into(),
+                agent: "researcher".into(),
+                depth: 0,
+                tool_call_id: "call_1".into(),
+                tool_name: "shell".into(),
+                phase,
+            });
+            assert!(checkpoint_fragment_for_event(&event).is_none());
+        }
+    }
+
+    #[test]
     fn checkpoint_projection_bounds_tool_output() {
         let output = "x".repeat(16 * 1024 + 10);
         let fragment = checkpoint_fragment_for_event(&TurnEvent::ToolResult {
@@ -38108,6 +38277,61 @@ mod tests {
     }
 
     #[test]
+    fn conversation_message_entries_carry_each_source_message_time() {
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: "shell".into(),
+            arguments: "{}".into(),
+            extra_content: None,
+        };
+        let messages = [
+            ConversationMessage::Chat(ChatMessage::user("question")),
+            ConversationMessage::AssistantToolCalls {
+                text: Some("checking".into()),
+                tool_calls: vec![call],
+                reasoning_content: None,
+            },
+            ConversationMessage::ToolResults(vec![ToolResultMessage {
+                tool_call_id: "call-1".into(),
+                content: "ok".into(),
+                tool_name: "shell".into(),
+            }]),
+            ConversationMessage::Chat(ChatMessage::assistant("done")),
+        ];
+        let times = [
+            Some("2026-10-08T17:00:00+00:00".to_string()),
+            Some("2026-10-08T17:05:00+00:00".to_string()),
+            Some("2026-10-08T17:06:00+00:00".to_string()),
+            None,
+        ];
+        let entries = conversation_message_entries_with_times(&messages, &times);
+        let got: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.kind, entry.created_at.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (MessageEntryKind::Message, Some("2026-10-08T17:00:00+00:00")),
+                (MessageEntryKind::Message, Some("2026-10-08T17:05:00+00:00")),
+                // The folded result keeps its call's time.
+                (
+                    MessageEntryKind::ToolCall,
+                    Some("2026-10-08T17:05:00+00:00")
+                ),
+                (MessageEntryKind::Message, None),
+            ]
+        );
+        let wire = serde_json::to_value(&entries[3]).unwrap();
+        assert!(
+            wire.get("created_at").is_none(),
+            "an unknown time stays off the wire for older clients: {wire}"
+        );
+        let wire = serde_json::to_value(&entries[0]).unwrap();
+        assert_eq!(wire["created_at"], "2026-10-08T17:00:00+00:00");
+    }
+
+    #[test]
     fn conversation_message_entries_projects_typed_tool_exchange() {
         use zeroclaw_api::model_provider::{ChatMessage, ToolCall, ToolResultMessage};
 
@@ -38778,17 +39002,35 @@ mod tests {
         chat_backend
             .append("rpc-plain", &ChatMessage::assistant("world"))
             .unwrap();
+        chat_backend
+            .rewrite_messages("rpc-plain", &chat_backend.load("rpc-plain"))
+            .unwrap();
+        assert!(
+            chat_backend
+                .load_with_timestamps("rpc-plain")
+                .iter()
+                .all(|entry| entry.created_at.is_some()),
+            "the SQLite fixture has timestamps which must stay off the wire"
+        );
 
         let result = dispatcher
             .handle_session_messages_for_test(&json!({ "session_id": "rpc-plain" }))
             .await
             .expect("plain session/messages should succeed");
+        assert!(
+            result["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry.get("created_at").is_none())
+        );
         let parsed: SessionMessagesResult = from_value(result).unwrap();
         assert_eq!(parsed.total, 2);
         assert!(parsed.messages.iter().all(|entry| {
             entry.kind == MessageEntryKind::Message
                 && entry.tool_call_id.is_none()
                 && entry.tool_output.is_none()
+                && entry.created_at.is_none()
         }));
     }
 
@@ -38906,8 +39148,12 @@ mod tests {
             )
             .unwrap();
 
-        let durable = acp_store.load_session(sid).unwrap().unwrap().messages;
-        let expected = serde_json::to_value(conversation_message_entries(&durable)).unwrap();
+        let durable = acp_store.load_session(sid).unwrap().unwrap();
+        let expected = serde_json::to_value(conversation_message_entries_with_times(
+            &durable.messages,
+            &durable.message_created_at,
+        ))
+        .unwrap();
         let mut pages = Vec::new();
         let mut cursor = serde_json::Value::Null;
         loop {
@@ -46645,6 +46891,7 @@ mod tests {
             "session/configure",
             "session/cancel",
             "session/git_branch",
+            "session/reload_context",
             "session/messages",
             "session/state",
             "session/delete",
@@ -52392,6 +52639,185 @@ mod tests {
         assert_eq!(steer["error"]["code"], json!(SESSION_NOT_FOUND), "{steer}");
     }
 
+    /// `session/reload_context` reaches the live agent, re-reads its
+    /// personality files, and reports whether the text changed.
+    #[tokio::test]
+    async fn session_reload_context_rereads_personality_for_live_session() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let workspace = config.agent_workspace_dir("test-agent");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (dispatcher, sessions) = make_acp_test_dispatcher(config);
+        let created = dispatcher
+            .handle_session_new_for_test(&json!({"agent_alias": "test-agent"}))
+            .await
+            .expect("session/new");
+        let sid = created["session_id"].as_str().unwrap().to_string();
+        let agent = sessions.get_agent(&sid).await.expect("live agent");
+        let agents_md = workspace.join("AGENTS.md");
+        std::fs::write(&agents_md, "RELOAD_V1_11696").unwrap();
+        // Prime the snapshot the way a first turn does.
+        assert!(!agent.lock().await.reload_personality().unwrap());
+        std::fs::write(&agents_md, "RELOAD_V2_11696").unwrap();
+
+        let result = dispatcher
+            .handle_session_reload_context(&json!({"session_id": sid}))
+            .await
+            .expect("session/reload_context");
+        assert_eq!(result["live"], json!(true), "{result}");
+        assert_eq!(result["changed"], json!(true), "{result}");
+
+        let again = dispatcher
+            .handle_session_reload_context(&json!({"session_id": sid}))
+            .await
+            .expect("second reload");
+        assert_eq!(again["changed"], json!(false), "{again}");
+    }
+
+    #[tokio::test]
+    async fn session_reload_context_reports_failed_personality_read_without_replacing_snapshot() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_acp_test_config(&tmp);
+        let workspace = config.agent_workspace_dir("test-agent");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (dispatcher, sessions) = make_acp_test_dispatcher(config);
+        let created = dispatcher
+            .handle_session_new_for_test(&json!({"agent_alias": "test-agent"}))
+            .await
+            .expect("session/new");
+        let sid = created["session_id"].as_str().unwrap().to_string();
+        let agent = sessions.get_agent(&sid).await.expect("live agent");
+        // Isolate the deletion case from any personality templates seeded by
+        // session construction: AGENTS.md is the only captured file.
+        for file in crate::agent::personality::PERSONALITY_FILES {
+            let path = workspace.join(file);
+            if path.exists() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let agents_md = workspace.join("AGENTS.md");
+        std::fs::write(&agents_md, "ORIGINAL_RPC_IDENTITY").unwrap();
+        assert!(!agent.lock().await.reload_personality().unwrap());
+
+        for invalid_utf8 in [false, true] {
+            if invalid_utf8 {
+                std::fs::write(&agents_md, [0xff]).unwrap();
+            } else {
+                std::fs::remove_file(&agents_md).unwrap();
+            }
+            let error = dispatcher
+                .handle_session_reload_context(&json!({"session_id": sid}))
+                .await
+                .expect_err("bad personality reload fails at the RPC boundary");
+            assert_eq!(error.code, INTERNAL_ERROR);
+            assert!(error.message.contains("Failed to reload context"));
+            std::fs::write(&agents_md, "ORIGINAL_RPC_IDENTITY").unwrap();
+            let restored = dispatcher
+                .handle_session_reload_context(&json!({"session_id": sid}))
+                .await
+                .expect("restore original file");
+            assert_eq!(restored["changed"], json!(false), "prior snapshot survived");
+        }
+    }
+
+    /// Alice's `session/reload_context` on `sid`, paused after its gate
+    /// while `change` runs. `AGENTS.md` changes between the first snapshot
+    /// and the reload, so a reload that goes through reports `changed`.
+    /// Returns the reload's result and whether the agent still holds the
+    /// first snapshot afterwards.
+    async fn reload_after_paused_change(
+        ctx: &Arc<RpcContext>,
+        sid: &str,
+        change: impl FnOnce(&Arc<RpcContext>),
+    ) -> (RpcResult, bool) {
+        let workspace = ctx.config.read().agent_workspace_dir("test-agent");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let agents_md = workspace.join("AGENTS.md");
+        std::fs::write(&agents_md, "RELOAD_GATE_V1").unwrap();
+        let agent = ctx.sessions.get_agent(sid).await.expect("live agent");
+        assert!(!agent.lock().await.reload_personality().unwrap());
+        std::fs::write(&agents_md, "RELOAD_GATE_V2").unwrap();
+
+        let (alice, _rx) = roster_peer(ctx, 4242).await;
+        let (entered, release) = ctx.sessions.set_test_control_pause();
+        let params = json!({"session_id": sid});
+        let task =
+            zeroclaw_spawn::spawn!(
+                async move { alice.handle_session_reload_context(&params).await }
+            );
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the reload reaches its pause after the gate");
+        change(ctx);
+        release.notify_one();
+        let result = task.await.expect("the reload task does not panic");
+        // A reload that went through left V2 in the snapshot, so re-reading
+        // now finds nothing new.
+        let still_first = agent.lock().await.reload_personality().unwrap();
+        (result, still_first)
+    }
+
+    #[tokio::test]
+    async fn a_reload_is_refused_when_its_grant_is_revoked_while_it_waits() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "s-reload-revoked";
+        let (ctx, _backend, _key) = append_review_fixture(&tmp, sid, "user:alice", false).await;
+
+        let (result, still_first) = reload_after_paused_change(&ctx, sid, |ctx| {
+            republish_session_scoped(ctx, |profile| {
+                profile.grants.insert(
+                    zeroclaw_api::grants::Resource::Sessions,
+                    vec![zeroclaw_api::grants::Verb::Read],
+                );
+            });
+        })
+        .await;
+
+        assert_eq!(result.expect_err("revoked while waiting").code, FORBIDDEN);
+        assert!(still_first, "the agent was not reloaded");
+    }
+
+    #[tokio::test]
+    async fn a_reload_by_a_demoted_administrator_is_held_to_ownership() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "s-reload-demoted";
+        // Alice reloads Bob's session as an administrator and loses admin,
+        // but not sessions:update, while the reload waits.
+        let (ctx, _backend, _key) = append_review_fixture(&tmp, sid, "user:bob", true).await;
+
+        let (result, still_first) = reload_after_paused_change(&ctx, sid, |ctx| {
+            republish_session_scoped(ctx, |profile| profile.admin = false);
+        })
+        .await;
+
+        assert_eq!(result.expect_err("demoted while waiting").code, FORBIDDEN);
+        assert!(still_first, "Bob's agent was not reloaded");
+    }
+
+    #[tokio::test]
+    async fn a_reload_of_an_own_session_survives_an_unrelated_policy_change() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "s-reload-own";
+        let (ctx, _backend, _key) = append_review_fixture(&tmp, sid, "user:alice", false).await;
+
+        // An unrelated grant moves the policy generation; the recheck must
+        // re-resolve rather than refuse on any change.
+        let (result, still_first) = reload_after_paused_change(&ctx, sid, |ctx| {
+            republish_session_scoped(ctx, |profile| {
+                profile.grants.insert(
+                    zeroclaw_api::grants::Resource::Memory,
+                    vec![zeroclaw_api::grants::Verb::Read],
+                );
+            });
+        })
+        .await;
+
+        let result = result.expect("the owner still reloads");
+        assert_eq!(result["live"], json!(true), "{result}");
+        assert_eq!(result["changed"], json!(true), "{result}");
+        assert!(!still_first, "the agent holds the new text");
+    }
+
     #[test]
     fn new_session_methods_are_classified() {
         use zeroclaw_api::grants::{Resource, Verb};
@@ -52400,6 +52826,7 @@ mod tests {
             ("session/run-once", Verb::Execute),
             ("session/append", Verb::Update),
             ("session/rename", Verb::Update),
+            ("session/reload_context", Verb::Update),
             ("session/abort", Verb::Delete),
         ] {
             let method = Method::from_wire(wire).unwrap_or_else(|| panic!("{wire} is registered"));
