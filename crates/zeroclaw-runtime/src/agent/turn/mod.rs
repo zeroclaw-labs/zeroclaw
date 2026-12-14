@@ -16703,6 +16703,21 @@ mod tool_lifecycle_abandonment_tests {
             ("zero", format!("{first}{}", failed(zero)), Some(0)),
             ("billed", format!("{first}{bill}"), Some(11)),
             (
+                "late bill",
+                format!("{first}{}{bill}", progress("resp_a")),
+                Some(11),
+            ),
+            (
+                "late zero",
+                format!("{first}{}{identified}", progress("resp_a")),
+                Some(0),
+            ),
+            (
+                "late conflict",
+                format!("{created}{first}{}{identified}", progress("resp_b")),
+                None,
+            ),
+            (
                 "unknown",
                 format!("{first}{}", failed(r#""usage":null"#)),
                 None,
