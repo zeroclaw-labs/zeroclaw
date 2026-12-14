@@ -5,11 +5,11 @@ use crate::agent::cost::{
     TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE, ToolLoopCostTrackingContext, TurnUsage,
     tool_loop_cost_tracking_context_for_agent,
 };
+use crate::announcement::deliver_announcement;
 use crate::control_plane::{
     ControlPlaneHandle, TaskKind, TaskRecord, TaskRegistry, TaskStatus,
     control_plane as global_control_plane,
 };
-use crate::cron::scheduler::deliver_announcement;
 use crate::live_config_authority::{AgentExecutionAdmission, AgentExecutionCapability};
 use crate::peers::resolve_peer_set;
 use crate::security::SecurityPolicy;
