@@ -483,7 +483,10 @@ pub(crate) async fn prepare_tool_calls(
         );
 
         // ── Progress: tool start ────────────────────────────
-        send_progress(ctx.on_delta, ProgressEvent::RunningTool).await;
+        let defer_start = crate::goal_accounting::GoalForegroundContext::is_participating();
+        if !defer_start {
+            send_progress(ctx.on_delta, ProgressEvent::RunningTool).await;
+        }
         let stream_call = ctx.on_delta.map(|_| StreamToolCall {
             arguments: Arc::new(tool_args.clone()),
             tool_provenance: crate::agent::tool_execution::resolved_tool_provenance(
@@ -492,7 +495,8 @@ pub(crate) async fn prepare_tool_calls(
                 &tool_name,
             ),
         });
-        if let (Some(tx), Some(stream_call)) = (ctx.on_delta, stream_call.as_ref()) {
+        if !defer_start && let (Some(tx), Some(stream_call)) = (ctx.on_delta, stream_call.as_ref())
+        {
             ::zeroclaw_log::record!(
                 DEBUG,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)

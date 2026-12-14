@@ -72,6 +72,47 @@ where
         .await
 }
 
+/// Whether an operator paused the exact Goal epoch owning this tool tree.
+///
+/// This is a cooperative stop signal, not admission authority. A sibling,
+/// later epoch, restart, or other pause cannot authorize saving a delegate
+/// checkpoint. Propagate storage faults rather than treating them as stops.
+pub async fn operator_paused_active_batch() -> Result<bool> {
+    use zeroclaw_api::task::{TaskKind, TaskStatus};
+
+    let Some(pairing) = GOAL_TOOL_PAIRING.try_with(Clone::clone).ok() else {
+        return Ok(false);
+    };
+    let scope = &pairing.scope;
+    let Some(task) = pairing
+        .registry
+        .current_goal_for_session(scope.session_id())
+        .await?
+    else {
+        return Ok(false);
+    };
+    if task.kind != TaskKind::Goal
+        || task.id != scope.task_id()
+        || task.session_id.as_deref() != Some(scope.session_id())
+        || task.status != TaskStatus::Paused
+        || scope.execution_epoch().checked_add(1) != Some(task.execution_epoch)
+    {
+        return Ok(false);
+    }
+    let Some(goal) = pairing.registry.get_goal_task(scope.task_id()).await? else {
+        return Ok(false);
+    };
+    let active = pairing.active.lock();
+    Ok(goal.task_id == scope.task_id()
+        && goal.pause_reason == Some(crate::task::GoalPauseReason::OperatorPaused)
+        && goal.pending_tool_epoch == Some(scope.execution_epoch())
+        && active.as_ref().is_some_and(|batch| {
+            !batch.settling
+                && !batch.nested_pairing_failed
+                && goal.pending_tool_batch_id.as_deref() == Some(batch.batch_id.as_str())
+        }))
+}
+
 /// Admit a marker only when the prepared batch contains executable calls.
 /// A `None` result means ordinary work, or a Goal turn with no dispatchable
 /// calls (for example, a synthesized preparation refusal).
@@ -551,6 +592,50 @@ mod tests {
 
     fn scope() -> GoalExecutionScope {
         GoalExecutionScope::new("fixture-task", "fixture-session", 1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn operator_stop_requires_the_exact_pause_and_live_batch() {
+        use crate::task::GoalPauseReason::{DaemonRestart, OperatorPaused};
+        use crate::test_support::Registry;
+
+        assert!(!operator_paused_active_batch().await.unwrap());
+        let registry = Arc::new(Registry::default());
+        registry.seed("fixture-session", TaskStatus::Paused);
+        let scope = GoalExecutionScope::new("fixture-goal", "fixture-session", 1).unwrap();
+        scope_goal_tool_pairing(registry.clone(), scope, async {
+            GOAL_TOOL_PAIRING.with(|pairing| {
+                *pairing.active.lock() = Some(ActiveGoalToolBatch {
+                    batch_id: "batch".into(),
+                    open_batches: 1,
+                    nested_pairing_failed: false,
+                    settling: false,
+                });
+            });
+            for (status, epoch, reason, batch, admitted, expected) in [
+                (TaskStatus::Paused, 2, OperatorPaused, "batch", 1, true),
+                (TaskStatus::Paused, 3, OperatorPaused, "batch", 1, false),
+                (TaskStatus::Paused, 2, DaemonRestart, "batch", 1, false),
+                (TaskStatus::Paused, 2, OperatorPaused, "other", 1, false),
+                (TaskStatus::Paused, 2, OperatorPaused, "batch", 2, false),
+                (TaskStatus::Cancelled, 2, OperatorPaused, "batch", 1, false),
+            ] {
+                {
+                    let mut state = registry.0.lock().unwrap();
+                    let task = state.task.as_mut().unwrap();
+                    task.status = status;
+                    task.execution_epoch = epoch;
+                    let goal = state.goal.as_mut().unwrap();
+                    goal.pause_reason = Some(reason);
+                    goal.pending_tool_batch_id = Some(batch.into());
+                    goal.pending_tool_epoch = Some(admitted);
+                }
+                assert_eq!(operator_paused_active_batch().await.unwrap(), expected);
+            }
+            registry.0.lock().unwrap().fail_lookup = true;
+            assert!(operator_paused_active_batch().await.is_err());
+        })
+        .await;
     }
 
     #[tokio::test]

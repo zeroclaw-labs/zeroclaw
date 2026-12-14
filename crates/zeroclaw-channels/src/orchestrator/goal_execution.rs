@@ -13038,6 +13038,7 @@ mod tests {
     /// Parent provider for the actual Matrix `llm_task` accounting fixture.
     struct MatrixLlmTaskProvider {
         calls: std::sync::atomic::AtomicUsize,
+        sibling: bool,
         delegate: bool,
         sop: bool,
         success: bool,
@@ -13121,14 +13122,24 @@ mod tests {
             } else {
                 serde_json::json!({"prompt": "fixture task"})
             };
+            let mut tool_calls = vec![zeroclaw_api::model_provider::ToolCall {
+                id: "matrix-llm-task".into(),
+                name: name.into(),
+                arguments: arguments.to_string(),
+                extra_content: None,
+            }];
+            if self.sibling {
+                tool_calls.push(zeroclaw_api::model_provider::ToolCall {
+                    id: "unstarted-sibling".into(),
+                    name: name.into(),
+                    arguments: serde_json::json!({"agent": "target", "prompt": "another task"})
+                        .to_string(),
+                    extra_content: None,
+                });
+            }
             Ok(zeroclaw_providers::ChatResponse {
                 text: None,
-                tool_calls: vec![zeroclaw_api::model_provider::ToolCall {
-                    id: "matrix-llm-task".into(),
-                    name: name.into(),
-                    arguments: arguments.to_string(),
-                    extra_content: None,
-                }],
+                tool_calls,
                 usage: Some(zeroclaw_api::model_provider::TokenUsage {
                     input_tokens: Some(10),
                     output_tokens: Some(2),
@@ -13182,12 +13193,87 @@ mod tests {
 
     #[test]
     fn matrix_goal_delegate_pattern_breaker_pauses_after_pairing() {
-        super::super::tests::run_channel_dispatch_test(|| async {
+        run_matrix_agentic_delegate(ChildInterruption::None);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ChildInterruption {
+        None,
+        Cancel,
+        PauseBeforeTool,
+        PauseWithSibling,
+        PauseAtAnswer,
+    }
+
+    #[test]
+    fn matrix_goal_delegate_operator_pause_checkpoints_progress() {
+        run_matrix_agentic_delegate(ChildInterruption::PauseBeforeTool);
+    }
+
+    #[test]
+    fn matrix_goal_delegate_operator_pause_skips_unstarted_sibling() {
+        run_matrix_agentic_delegate(ChildInterruption::PauseWithSibling);
+    }
+
+    #[test]
+    fn matrix_goal_delegate_operator_pause_preserves_final_answer() {
+        run_matrix_agentic_delegate(ChildInterruption::PauseAtAnswer);
+    }
+
+    fn run_matrix_agentic_delegate(interruption: ChildInterruption) {
+        super::super::tests::run_channel_dispatch_test(move || async move {
             matrix_goal_llm_task_failure_delivery_inner(
-                false, true, false, false, true, false, false, false,
+                false,
+                true,
+                false,
+                false,
+                true,
+                false,
+                false,
+                interruption,
             )
             .await;
         });
+    }
+
+    fn assert_paused_delegate_checkpoint(rows: &[ChatMessage], interruption: ChildInterruption) {
+        assert!(
+            rows.iter()
+                .all(|row| !row.content.contains("matrix-identical"))
+        );
+        let paired: Vec<_> = rows
+            .iter()
+            .filter(|row| row.role == "tool" || row.role == "assistant")
+            .collect();
+        let sibling = interruption == ChildInterruption::PauseWithSibling;
+        assert_eq!(
+            paired.len(),
+            2 + usize::from(sibling),
+            "only the parent round should be saved"
+        );
+        assert_eq!(paired[0].role, "assistant");
+        assert_eq!(paired[1].role, "tool");
+        let call: serde_json::Value = serde_json::from_str(&paired[0].content).unwrap();
+        let result: serde_json::Value = serde_json::from_str(&paired[1].content).unwrap();
+        assert_eq!(call["tool_calls"][0]["name"], "delegate");
+        assert_eq!(call["tool_calls"][0]["id"], "matrix-llm-task");
+        assert_eq!(result["tool_call_id"], "matrix-llm-task");
+        if sibling {
+            assert_eq!(call["tool_calls"][1]["id"], "unstarted-sibling");
+            assert_eq!(paired[2].role, "tool");
+            let skipped: serde_json::Value = serde_json::from_str(&paired[2].content).unwrap();
+            assert_eq!(skipped["tool_call_id"], "unstarted-sibling");
+            assert!(skipped["content"].as_str().unwrap().contains("interrupted"));
+        }
+        let text = result["content"].as_str().unwrap();
+        if interruption == ChildInterruption::PauseAtAnswer {
+            assert!(text.contains("child response"), "{text}");
+            assert!(!text.contains("Delegation stopped"), "{text}");
+        } else {
+            assert!(text.contains("Delegation stopped"), "{text}");
+            assert!(text.contains("2 model steps"), "{text}");
+            assert!(text.contains("1 tool"), "{text}");
+        }
     }
 
     #[tokio::test]
@@ -13217,7 +13303,7 @@ mod tests {
             tool_success,
             delegate_timeout,
             ordinary,
-            false,
+            ChildInterruption::None,
         )
         .await;
     }
@@ -13225,11 +13311,25 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn matrix_goal_sop_cancellation_matches_delegate_delivery() {
         let sop = matrix_goal_llm_task_failure_delivery_inner(
-            false, false, true, false, false, false, false, true,
+            false,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            ChildInterruption::Cancel,
         )
         .await;
         let delegate = matrix_goal_llm_task_failure_delivery_inner(
-            false, true, false, false, false, false, false, true,
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            ChildInterruption::Cancel,
         )
         .await;
         assert_eq!(sop.len(), 3, "all SOP events must be visible: {sop:?}");
@@ -13255,7 +13355,7 @@ mod tests {
         tool_success: bool,
         delegate_timeout: bool,
         ordinary: bool,
-        cancel_inflight: bool,
+        interruption: ChildInterruption,
     ) -> Vec<String> {
         use zeroclaw_commands::goal::{GoalBudgetSelection, GoalCommand};
         use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
@@ -13267,6 +13367,15 @@ mod tests {
         let pending_at_request = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let control_db = tmp.path().join("control/control_plane.db");
         let delegate_identical = delegate && tool_success;
+        let cancel_inflight = interruption == ChildInterruption::Cancel;
+        let pause_delegate = matches!(
+            interruption,
+            ChildInterruption::PauseBeforeTool
+                | ChildInterruption::PauseAtAnswer
+                | ChildInterruption::PauseWithSibling
+        );
+        let request_entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let response = if provider_error {
             wiremock::ResponseTemplate::new(503).set_body_string(
                 "matrix safe provider failure password=matrix_inner_neutral_canary matrix safe provider tail",
@@ -13286,6 +13395,8 @@ mod tests {
             let database = control_db.clone();
             let child_call = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let child_call_for_response = Arc::clone(&child_call);
+            let entered = Arc::clone(&request_entered);
+            let release = std::sync::Mutex::new(release_rx);
             wiremock::Mock::given(wiremock::matchers::method("POST"))
                 .respond_with(move |_: &wiremock::Request| {
                     if tool_success {
@@ -13307,6 +13418,19 @@ mod tests {
                         let id = child_call_for_response
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                             + 1;
+                        if pause_delegate && id == 2 {
+                            // Wiremock serves on its own thread. Keep this response
+                            // in flight until the supervisor commits the pause.
+                            entered.notify_one();
+                            release
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(std::time::Duration::from_secs(10))
+                                .unwrap();
+                            if interruption == ChildInterruption::PauseAtAnswer {
+                                return response.clone();
+                            }
+                        }
                         wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                             "choices": [{"message": {"role": "assistant", "tool_calls": [{
                                 "id": format!("child-tool-{id}"),
@@ -13319,11 +13443,10 @@ mod tests {
                         response.clone()
                     }
                 })
-                .expect(if delegate_identical { 5 } else { 1 })
+                .expect(if pause_delegate { 2 } else if delegate_identical { 5 } else { 1 })
                 .mount(&server)
                 .await;
         }
-        let request_entered = Arc::new(tokio::sync::Notify::new());
         let (sop_uri, sop_stop, sop_request, sop_server) = if sop
             || delegate_timeout
             || cancel_inflight
@@ -13393,6 +13516,7 @@ mod tests {
         let goal_token = Arc::new(std::sync::Mutex::new(None));
         let provider = Arc::new(MatrixLlmTaskProvider {
             calls: std::sync::atomic::AtomicUsize::new(0),
+            sibling: interruption == ChildInterruption::PauseWithSibling,
             delegate,
             sop,
             success: sop_success || (tool_success && !delegate_identical) || ordinary,
@@ -13773,6 +13897,84 @@ mod tests {
             .launch_after_response(&source, &mut submission)
             .await
             .unwrap();
+        if pause_delegate {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                request_entered.notified(),
+            )
+            .await
+            .expect("the second child model step must be in flight");
+            let mut pause = supervisor
+                .submit(
+                    &settings,
+                    ingress,
+                    driver,
+                    GoalCommand::Pause { immediate: true },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                pause.response(),
+                GoalResponse::TransitionPending(_)
+            ));
+            let task = store.current_goal_for_session(key).await.unwrap().unwrap();
+            assert_eq!(task.status, TaskStatus::Paused);
+            let pending = store.get_goal_task(&task.id).await.unwrap().unwrap();
+            assert!(pending.pending_call_id.is_some());
+            assert!(pending.pending_tool_batch_id.is_some());
+            release_tx.send(()).unwrap();
+            let late = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                supervisor.launch_after_response(&source, &mut pause),
+            )
+            .await
+            .expect("the delegate must settle")
+            .unwrap()
+            .unwrap();
+            assert!(matches!(late, GoalResponse::Paused(status) if status.resumable));
+            assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(server.received_requests().await.unwrap().len(), 2);
+            assert!(
+                verifier_server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let goal = store.get_goal_task(&task.id).await.unwrap().unwrap();
+            assert_eq!(
+                goal.pause_reason,
+                Some(zeroclaw_goal::GoalPauseReason::OperatorPaused)
+            );
+            assert_eq!(
+                goal.accounting_state,
+                zeroclaw_goal::GoalAccountingState::Complete
+            );
+            assert!(goal.pending_call_id.is_none());
+            assert!(goal.pending_tool_batch_id.is_none());
+            let summary = tracker.get_summary_for_task(&task.id).unwrap();
+            assert_eq!(summary.request_count, 3);
+            assert_eq!(summary.total_tokens, 34);
+            let rows = zeroclaw_infra::session_backend::SessionBackend::load(backend.as_ref(), key);
+            assert_paused_delegate_checkpoint(&rows, interruption);
+            assert_paused_delegate_checkpoint(
+                context
+                    .conversation_histories
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .unwrap(),
+                interruption,
+            );
+            let messages = channel.messages.lock().await;
+            assert!(
+                messages.iter().all(|text| !text.contains("❌")
+                    && !text.contains("⚠️ Error:")
+                    && !text.contains("Goal foreground child operation failed")),
+                "{messages:?}"
+            );
+            return Vec::new();
+        }
         if cancel_inflight {
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),

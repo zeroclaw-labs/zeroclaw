@@ -156,6 +156,8 @@ Ordinary start, resume, pause and budget mutations acknowledge queued work
 promptly and apply at the current turn boundary. Cancel and `pause now`
 interrupt immediately while already admitted usage and cleanup settle. The
 channel-only `/stop` shortcut uses the same immediate-pause semantics.
+A foreground delegate can finish its current step. Its answer or incomplete
+progress is a parent tool result; live child activity stays out of history.
 `resume [RESPONSE]` preserves multiline text in the same durable session when
 execution is acquired, before the next parent prepares its history. Plain
 resume inserts no user response.

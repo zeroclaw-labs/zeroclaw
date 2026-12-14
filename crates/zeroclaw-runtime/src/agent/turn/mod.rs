@@ -4171,6 +4171,7 @@ async fn run_tool_call_loop_body<'a>(
         )
         .await;
         settlement?;
+        crate::agent::goal_delegate::settled_step();
 
         // Backfill the final served route only after protocol classification
         // accepts the response.
@@ -4392,6 +4393,7 @@ async fn run_tool_call_loop_body<'a>(
                 .await;
         }
 
+        crate::agent::goal_delegate::before_next_step().await?;
         let phase_before_preparation = *goal_phase;
         if let Some(phase) = goal_phase.as_mut() {
             phase.open();
@@ -4688,6 +4690,11 @@ async fn run_tool_call_loop_body<'a>(
                         cancellation_token.as_ref(),
                         receipt_generator,
                         ctx.event_tx,
+                        ctx.on_delta
+                            .filter(|_| {
+                                crate::goal_accounting::GoalForegroundContext::is_participating()
+                            })
+                            .map(|tx| (tx, stream_calls.as_slice())),
                     )
                     .await
                 }
@@ -4697,8 +4704,10 @@ async fn run_tool_call_loop_body<'a>(
             execution,
         );
         let execution_result = if cancelled_in_preparation {
+            drop(execution);
             Ok(Vec::new())
         } else if deadline_before_dispatch {
+            drop(execution);
             // Preserve the prepared slots for ordinary interrupted-result
             // pairing even though the deadline prevented batch admission.
             Ok((0..executable_calls.len()).map(|_| None).collect())
@@ -4745,7 +4754,8 @@ async fn run_tool_call_loop_body<'a>(
         let mut executed_completed_calls = Vec::new();
         let mut executed_completed_stream_calls = Vec::new();
         let mut executed_completed_outcomes = Vec::new();
-        let mut child_terminal_error = None;
+        let mut paired_successes = 0;
+        let mut paired_failures = 0;
         for (slot, ((call_idx, call), stream_call)) in executed_slots.into_iter().zip(
             executable_indices
                 .iter()
@@ -4753,9 +4763,13 @@ async fn run_tool_call_loop_body<'a>(
                 .zip(executable_calls.iter())
                 .zip(stream_calls),
         ) {
-            if let Some(mut completed) = slot {
-                if let Some(error) = completed.outcome.terminal_error.take() {
-                    child_terminal_error.get_or_insert(error);
+            if let Some(completed) = slot {
+                if completed.executed_tool_name.is_some() {
+                    if completed.outcome.success {
+                        paired_successes += 1;
+                    } else {
+                        paired_failures += 1;
+                    }
                 }
                 executed_completed_indices.push(call_idx);
                 executed_completed_calls.push(call.clone());
@@ -4784,7 +4798,11 @@ async fn run_tool_call_loop_body<'a>(
         }
 
         let repetition_disposition = if let Some(guard) = repetition_guard.filter(|_| {
-            pacing.loop_detection_enabled && !cancelled_mid_batch && child_terminal_error.is_none()
+            pacing.loop_detection_enabled
+                && !cancelled_mid_batch
+                && executed_completed_outcomes
+                    .iter()
+                    .all(|slot| slot.outcome.terminal_error.is_none())
         }) {
             let mut guard = guard
                 .lock()
@@ -4814,6 +4832,13 @@ async fn run_tool_call_loop_body<'a>(
             iteration,
         )
         .await;
+        let child_terminal_error = ordered_results
+            .iter_mut()
+            .flatten()
+            .find_map(|(_, _, outcome)| outcome.terminal_error.take());
+        let stopped_delegate = child_terminal_error
+            .as_ref()
+            .is_some_and(zeroclaw_goal::accounting::GoalOperationFenced::is_delegate_pause);
         if cancelled_mid_batch {
             // Completed calls already received their after hook; every other
             // executable context of the batch was interrupted before
@@ -4862,7 +4887,7 @@ async fn run_tool_call_loop_body<'a>(
             // ToolResult was never emitted by the executor. A parallel call that
             // completed before the cancellation already emitted its real result;
             // re-emitting here would flip its card from completed to interrupted.
-            if let Some(tx) = ctx.event_tx {
+            if !stopped_delegate && let Some(tx) = ctx.event_tx {
                 let completed: std::collections::HashSet<usize> =
                     executed_completed_indices.iter().copied().collect();
                 for (call_idx, call) in executable_indices.iter().zip(executable_calls.iter()) {
@@ -5019,12 +5044,16 @@ async fn run_tool_call_loop_body<'a>(
 
         if let Some(batch) = pending_goal_tool_batch {
             batch.settle()?;
+            crate::agent::goal_delegate::paired_tools(paired_successes, paired_failures);
         }
 
         if root_goal_turn() && goal_phase.is_some_and(GoalToolPhase::clean) {
-            zeroclaw_goal::control::record_goal_parent_checkpoint_rows(
-                &turn_state.history[paired_rows_start..],
-            );
+            let rows = &turn_state.history[paired_rows_start..];
+            if stopped_delegate {
+                zeroclaw_goal::control::record_stopped_delegate_checkpoint_rows(rows);
+            } else {
+                zeroclaw_goal::control::record_goal_parent_checkpoint_rows(rows);
+            }
         }
         if let Some(stop) = loop_stop {
             let pending = std::collections::VecDeque::from(
@@ -5113,6 +5142,21 @@ async fn run_tool_call_loop_body<'a>(
                     ToolLoopCancelled.into(),
                 ));
             }
+        }
+        if !root_deadline_elapsed
+            && !cancellation_token
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            && crate::agent::goal_delegate::stopping().await?
+        {
+            let pending = std::collections::VecDeque::from(
+                crate::sop::executor::drain_live_actions(&live_sop_queue),
+            );
+            return Err(stop_goal_live_sop_actions(
+                None,
+                &pending,
+                zeroclaw_goal::accounting::GoalOperationFenced::NOT_RUNNING.into(),
+            ));
         }
         if cancelled_mid_batch || root_deadline_elapsed {
             return Err(ToolLoopCancelled.into());
@@ -15038,6 +15082,7 @@ mod tool_lifecycle_abandonment_tests {
     struct CountingGoalTool {
         name: &'static str,
         calls: Arc<AtomicUsize>,
+        pause: Option<Arc<SqliteTaskStore>>,
     }
 
     zeroclaw_api::tool_attribution!(
@@ -15064,6 +15109,23 @@ mod tool_lifecycle_abandonment_tests {
             _args: serde_json::Value,
         ) -> anyhow::Result<crate::tools::ToolResult> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(store) = &self.pause {
+                assert_eq!(
+                    store
+                        .pause_session_goal(
+                            "tool-batch-goal",
+                            "rpc_tool-batch",
+                            1,
+                            GoalPauseState {
+                                reason: zeroclaw_goal::GoalPauseReason::OperatorPaused,
+                                description: None,
+                                blockers: Vec::new(),
+                            },
+                        )
+                        .await?,
+                    GoalTransitionResult::Applied
+                );
+            }
             Ok(crate::tools::ToolResult::ok("counted"))
         }
     }
@@ -15077,6 +15139,10 @@ mod tool_lifecycle_abandonment_tests {
     }
 
     fn goal_tool_batch_fixture() -> GoalToolBatchFixture {
+        tool_batch_with_pause(None)
+    }
+
+    fn tool_batch_with_pause(pause: Option<Arc<SqliteTaskStore>>) -> GoalToolBatchFixture {
         let events = Arc::new(Mutex::new(Vec::new()));
         let calls = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
         GoalToolBatchFixture {
@@ -15095,10 +15161,12 @@ mod tool_lifecycle_abandonment_tests {
                 Box::new(CountingGoalTool {
                     name: "a",
                     calls: Arc::clone(&calls[0]),
+                    pause,
                 }),
                 Box::new(CountingGoalTool {
                     name: "b",
                     calls: Arc::clone(&calls[1]),
+                    pause: None,
                 }),
             ]),
             hooks: lifecycle_runner(Arc::clone(&events), Vec::new()),
@@ -15229,6 +15297,7 @@ mod tool_lifecycle_abandonment_tests {
         let registry = registry_with(vec![Box::new(CountingGoalTool {
             name: "a",
             calls: Arc::clone(&calls),
+            pause: None,
         })]);
         let mut history = vec![ChatMessage::user("perform one action")];
         let workspace = tempfile::TempDir::new().expect("usage tracker directory");
@@ -15887,6 +15956,60 @@ mod tool_lifecycle_abandonment_tests {
                 "after:a:turn-ordinary-batch:0:0",
                 "after:b:turn-ordinary-batch:0:1",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_delegate_pause_during_tool_pairs_it_and_abandons_only_the_tail() {
+        use crate::agent::goal_delegate;
+        use zeroclaw_goal::tool_pairing::{finalize_goal_tool_pairing, scope_goal_tool_pairing};
+
+        let (store, scope) = running_tool_batch_goal().await;
+        let fixture = tool_batch_with_pause(Some(store.clone()));
+        fixture.provider.responses.lock().unwrap()[0].usage = phase_response(vec![]).usage;
+        let mut history = vec![ChatMessage::user("run the tools")];
+        scope_goal_tool_pairing(store, scope, async {
+            let (result, progress) = goal_delegate::track(async {
+                goal_delegate::begin();
+                scope_goal_phase_fixture(run_scripted_loop(
+                    &fixture.provider,
+                    &fixture.registry,
+                    &NoopObserver,
+                    Some(&fixture.hooks),
+                    &zeroclaw_config::schema::PacingConfig::default(),
+                    "child",
+                    false,
+                    None,
+                    &mut history,
+                ))
+                .await
+            })
+            .await;
+            assert!(
+                zeroclaw_goal::accounting::GoalOperationFenced::defer_model_admission_error(
+                    &result.unwrap_err()
+                )
+            );
+            assert!(progress.unwrap().report().contains("1 tool"));
+            finalize_goal_tool_pairing().await.unwrap();
+        })
+        .await;
+        assert_eq!(fixture.calls[0].load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.calls[1].load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *fixture.events.lock().unwrap(),
+            [
+                "before:a:child:0:0",
+                "before:b:child:0:1",
+                "after:a:child:0:0",
+                "abandoned:b:child:0:1"
+            ]
+        );
+        assert!(history.iter().any(|row| row.content.contains("counted")));
+        assert!(
+            history
+                .iter()
+                .any(|row| row.content.contains("interrupted"))
         );
     }
 

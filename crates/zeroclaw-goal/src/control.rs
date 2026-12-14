@@ -597,16 +597,35 @@ impl GoalLocalStop {
     }
 }
 
+enum ParentCheckpoint {
+    Rounds(Vec<ChatMessage>),
+    StoppedDelegate(Vec<ChatMessage>),
+}
+
 tokio::task_local! {
-    pub(crate) static GOAL_PARENT_CHECKPOINT_ROWS: std::cell::RefCell<Option<Vec<ChatMessage>>>;
+    static GOAL_PARENT_CHECKPOINT_ROWS: std::cell::RefCell<Option<ParentCheckpoint>>;
 }
 
 /// Stage exactly the freshly paired rows of a parent tool round. The
 /// controller discards them after an ordinary successful parent turn.
 pub fn record_goal_parent_checkpoint_rows(rows: &[ChatMessage]) {
     let _ = GOAL_PARENT_CHECKPOINT_ROWS.try_with(|pending| {
-        if let Some(checkpoint) = pending.borrow_mut().as_mut() {
-            checkpoint.extend_from_slice(rows);
+        let mut pending = pending.borrow_mut();
+        match pending.as_mut() {
+            Some(ParentCheckpoint::Rounds(checkpoint)) => checkpoint.extend_from_slice(rows),
+            Some(ParentCheckpoint::StoppedDelegate(_)) => *pending = None,
+            None => {}
+        }
+    });
+}
+
+/// Stage only the validated parent round containing a stopped delegate.
+/// Earlier rounds are transient for an operator pause. A duplicate or an
+/// earlier invalidation cannot be repaired by supplying later rows.
+pub fn record_stopped_delegate_checkpoint_rows(rows: &[ChatMessage]) {
+    let _ = GOAL_PARENT_CHECKPOINT_ROWS.try_with(|pending| {
+        if matches!(pending.take(), Some(ParentCheckpoint::Rounds(_))) && !rows.is_empty() {
+            pending.replace(Some(ParentCheckpoint::StoppedDelegate(rows.to_vec())));
         }
     });
 }
@@ -927,8 +946,8 @@ pub trait GoalSessionExecutionLease: Send {
     /// the host boundary under its ordinary suppression and egress policy.
     /// This requires the attempt, not successful delivery; a publication failure
     /// must not replace the original operation error.
-    /// The exception is a pure model-admission refusal identified by
-    /// `GoalOperationFenced::defer_model_admission_error`: the executor
+    /// For a pure model-admission refusal or paired delegate pause identified
+    /// by `GoalOperationFenced::defer_model_admission_error`, the executor
     /// decides whether to deliver an interruption or a native error.
     async fn run_parent_turn(
         &mut self,
@@ -2976,6 +2995,47 @@ fn validate_command_limits(limits: GoalBudgetLimits) -> Result<GoalBudgetLimits>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegate_checkpoint_retains_only_its_paired_parent_round() {
+        let pending = std::cell::RefCell::new(Some(ParentCheckpoint::Rounds(Vec::new())));
+        GOAL_PARENT_CHECKPOINT_ROWS.sync_scope(pending, || {
+            record_goal_parent_checkpoint_rows(&[ChatMessage::assistant("earlier round")]);
+            record_stopped_delegate_checkpoint_rows(&[
+                ChatMessage::assistant("delegate call"),
+                ChatMessage::tool("delegate interrupted"),
+            ]);
+            let Some(ParentCheckpoint::StoppedDelegate(rows)) =
+                GOAL_PARENT_CHECKPOINT_ROWS.with(|rows| rows.take())
+            else {
+                panic!("expected just the stopped delegate");
+            };
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].content, "delegate call");
+            assert_eq!(rows[1].content, "delegate interrupted");
+        });
+    }
+
+    #[test]
+    fn delegate_checkpoint_rejects_invalidated_or_duplicate_rows() {
+        for invalidate in [false, true] {
+            let pending = std::cell::RefCell::new(Some(ParentCheckpoint::Rounds(Vec::new())));
+            GOAL_PARENT_CHECKPOINT_ROWS.sync_scope(pending, || {
+                let rows = [ChatMessage::assistant("call"), ChatMessage::tool("reply")];
+                if invalidate {
+                    invalidate_goal_parent_checkpoint();
+                } else {
+                    record_stopped_delegate_checkpoint_rows(&rows);
+                }
+                record_stopped_delegate_checkpoint_rows(&rows);
+                assert!(
+                    GOAL_PARENT_CHECKPOINT_ROWS
+                        .with(|rows| rows.take())
+                        .is_none()
+                );
+            });
+        }
+    }
 
     #[test]
     fn paired_settings_preserve_config_and_reject_stale_publication() {

@@ -3190,6 +3190,7 @@ impl Tool for DelegateTool {
             }
         };
         if let Some(context) = goal_context {
+            crate::agent::goal_delegate::begin();
             return zeroclaw_goal::child_fence::scope_goal_child(Box::pin(
                 context
                     .child()

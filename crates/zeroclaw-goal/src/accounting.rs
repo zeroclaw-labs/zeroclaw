@@ -50,26 +50,40 @@ impl GoalOperationFenced {
         message: "Goal tool batch lost its execution fence",
     };
 
+    /// The parent paired a synchronous delegate reply or progress report
+    /// after an operator pause. The controller still owns durable settlement.
+    pub const DELEGATE_PAUSED: Self = Self {
+        message: "Goal foreground delegation stopped at the operator pause",
+    };
+
     /// The accountant committed a budget-exhaustion pause before refusing work.
     pub const BUDGET_EXHAUSTED: Self = Self {
         message: "Goal budget is exhausted",
     };
 
-    /// Defer a model-admission refusal to the execution owner. The type does
-    /// not prove a clean pause: the owner must verify the durable fence and
-    /// settlement first. A foreground-child marker alone adds no second fault.
+    /// A completed parent checkpoint must be the sole outcome, never a
+    /// subordinate cause of a child, pairing, or cleanup failure.
+    #[must_use]
+    pub fn is_delegate_pause(error: &anyhow::Error) -> bool {
+        error.chain().len() == 1 && error.downcast_ref::<Self>() == Some(&Self::DELEGATE_PAUSED)
+    }
+
+    /// Defer a model-admission refusal or a paired delegate pause to the
+    /// execution owner. The type does not prove a clean pause: the owner
+    /// must verify the durable fence and settlement first.
     #[must_use]
     pub fn defer_model_admission_error(error: &anyhow::Error) -> bool {
-        matches!(
-            Self::sole_refusal(error),
-            Some(
-                &Self::NO_CURRENT_TASK
-                    | &Self::STALE_TASK
-                    | &Self::NOT_RUNNING
-                    | &Self::STALE_EPOCH
-                    | &Self::ADMISSION_FENCE_LOST
+        Self::is_delegate_pause(error)
+            || matches!(
+                Self::sole_refusal(error),
+                Some(
+                    &Self::NO_CURRENT_TASK
+                        | &Self::STALE_TASK
+                        | &Self::NOT_RUNNING
+                        | &Self::STALE_EPOCH
+                        | &Self::ADMISSION_FENCE_LOST
+                )
             )
-        )
     }
 
     /// Recognize the refusal before dispatch, directly or as the sole cause
@@ -612,6 +626,11 @@ mod tests {
         ));
         assert!(!defer(&GoalOperationFenced::TOOL_BATCH_FENCE_LOST.into()));
         assert!(!defer(&GoalOperationFenced::BUDGET_EXHAUSTED.into()));
+        let pause = || anyhow::Error::new(GoalOperationFenced::DELEGATE_PAUSED);
+        assert!(defer(&pause()));
+        assert!(!defer(&pause().context(GoalChildOperationError)));
+        assert!(!defer(&pause().context("cleanup failed")));
+        assert!(!defer(&anyhow::Error::msg(pause().to_string())));
     }
 
     #[test]

@@ -13,8 +13,10 @@ use zeroclaw_api::agent::{ToolArtifact, TurnEvent};
 use zeroclaw_api::tool::{GoalChildOperationError, ToolExecutionCancelled, ToolExecutionContext};
 
 // Items that still live in `loop_` — import via the parent module.
+use super::goal_delegate;
 use super::loop_::{ParsedToolCall, ToolLoopCancelled, is_tool_loop_cancelled, scrub_credentials};
 use super::turn::{ModelSwitchCallback, TurnMeta, scope_model_switch_state};
+use zeroclaw_goal::accounting::GoalOperationFenced;
 
 /// Where a foreground delegate reports its child's tool calls: the parent
 /// turn's event sender and the parent's delegate tool-call id.
@@ -513,13 +515,13 @@ async fn execute_one_tool_with_provenance(
         // Event delivery above can suspend: recheck at the actual invocation,
         // including for child-capable tools that must not be dropped once started.
         if crate::goal_accounting::GoalForegroundContext::root_deadline_elapsed() {
-            return Err(ToolExecutionCancelled.into());
+            return (Err(ToolExecutionCancelled.into()), None);
         }
         let call = tool.execute_with_context(call_arguments.clone(), &context);
         if possible_child {
-            context.scope_only(call).await
+            goal_delegate::track(context.scope_only(call)).await
         } else {
-            context.run(call).await
+            (context.run(call).await, None)
         }
     };
     let parent_events = event_tx.map(|tx| ParentTurnEvents {
@@ -532,11 +534,12 @@ async fn execute_one_tool_with_provenance(
     // thread stack (cron_uses_memory_free_8695).
     let execute =
         scope_parent_turn_events(parent_events, Box::pin(execute)).instrument(tool_span.clone());
-    let tool_result = if let Some(model_switch_callback) = dispatch.model_switch_callback {
-        scope_model_switch_state(Arc::clone(model_switch_callback), execute).await
-    } else {
-        execute.await
-    };
+    let (tool_result, progress) =
+        if let Some(model_switch_callback) = dispatch.model_switch_callback {
+            scope_model_switch_state(Arc::clone(model_switch_callback), execute).await
+        } else {
+            execute.await
+        };
     if tool_result.as_ref().is_err_and(|error| {
         !(participating && error.is::<GoalChildOperationError>())
             && error.is::<ToolExecutionCancelled>()
@@ -544,10 +547,29 @@ async fn execute_one_tool_with_provenance(
         return Err(ToolLoopCancelled.into());
     }
 
+    // A completed answer wins. Only a sole pre-dispatch refusal can be
+    // replaced by progress; never hide a child, provider or settlement fault.
+    let paused_delegate = if let Some(progress) = progress
+        && match &tool_result {
+            Ok(result) => result.success,
+            Err(error) => {
+                error.is::<GoalChildOperationError>()
+                    && (GoalOperationFenced::defer_model_admission_error(error)
+                        || GoalOperationFenced::is_unstarted_tool_batch_refusal(error))
+            }
+        }
+        && !cancellation_token.is_some_and(CancellationToken::is_cancelled)
+        && !crate::goal_accounting::GoalForegroundContext::root_deadline_elapsed()
+        && zeroclaw_goal::tool_pairing::operator_paused_active_batch().await?
+    {
+        Some(progress)
+    } else {
+        None
+    };
     let outcome = {
         let _result_guard = tool_span.entered();
-        match tool_result {
-            Ok(r) => {
+        match (tool_result, paused_delegate) {
+            (Ok(r), _) => {
                 let duration = start.elapsed();
                 if r.success {
                     ::zeroclaw_log::record!(
@@ -669,7 +691,17 @@ async fn execute_one_tool_with_provenance(
                     })
                 }
             }
-            Err(e) => {
+            (Err(_), Some(progress)) => Ok(ToolExecutionOutcome {
+                output: progress.report(),
+                success: false,
+                error_reason: None,
+                terminal_error: None,
+                duration: start.elapsed(),
+                receipt: None,
+                output_data: None,
+                attachments: Vec::new(),
+            }),
+            (Err(e), None) => {
                 let is_goal_child_error = participating && e.is::<GoalChildOperationError>();
                 let duration = start.elapsed();
                 ::zeroclaw_log::record!(
@@ -745,9 +777,14 @@ async fn execute_one_tool_with_provenance(
         let _ = tx.send(plan_event).await;
     }
 
-    outcome.map(|outcome| CompletedToolExecution {
-        outcome,
-        executed_tool_name: Some(tool.name().to_owned()),
+    outcome.map(|mut outcome| {
+        if paused_delegate.is_some() {
+            outcome.terminal_error = Some(GoalOperationFenced::DELEGATE_PAUSED.into());
+        }
+        CompletedToolExecution {
+            outcome,
+            executed_tool_name: Some(tool.name().to_owned()),
+        }
     })
 }
 
@@ -821,6 +858,7 @@ pub(crate) async fn execute_tools_parallel(
             cancellation_token,
             receipt_generator,
             event_tx,
+            None,
         )
         .await;
     }
@@ -863,14 +901,34 @@ pub(crate) async fn execute_tools_sequential(
     cancellation_token: Option<&CancellationToken>,
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
+    goal_draft: Option<(
+        &Sender<super::turn::events::DraftEvent>,
+        &[Option<super::turn::call_prep::StreamToolCall>],
+    )>,
 ) -> Result<Vec<Option<CompletedToolExecution>>> {
     let mut slots: Vec<Option<CompletedToolExecution>> = Vec::with_capacity(tool_calls.len());
 
-    for call in tool_calls {
+    for (index, call) in tool_calls.iter().enumerate() {
         if cancellation_token.is_some_and(CancellationToken::is_cancelled)
             || crate::goal_accounting::GoalForegroundContext::root_deadline_elapsed()
+            || goal_delegate::stopping().await?
         {
             break;
+        }
+        // Prepared siblings may never run. Open their draft cards only
+        // when sequential execution actually reaches them.
+        if let Some((tx, calls)) = goal_draft
+            && let Some(stream) = &calls[index]
+        {
+            use super::turn::events::{ProgressEvent, StreamDelta, send_progress};
+            send_progress(Some(tx), ProgressEvent::RunningTool).await;
+            let _ = tx
+                .send(StreamDelta::ToolStart {
+                    tool: call.name.clone(),
+                    arguments: Arc::clone(&stream.arguments),
+                    tool_provenance: stream.tool_provenance,
+                })
+                .await;
         }
         // Re-derive the active SOP step's tool scope against the CURRENT
         // callable set, per call rather than per response. `dispatch` carries
@@ -1168,6 +1226,7 @@ mod tests {
                 },
                 &meta,
                 &NoopObserver,
+                None,
                 None,
                 None,
                 None,

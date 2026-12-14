@@ -175,6 +175,12 @@ An ordinary spend-limit refusal in Goal work retains its native cause and operat
 
 A correctly paired parent result does not prove that a spawned child's owner-bound task row settled. If that required cleanup fails, the original error carries negative refusal eligibility through the child, pipeline, and parent boundaries; a later clean outer tool phase cannot clear it. Successful cleanup or adoption of an exact terminal winner leaves the otherwise-qualified ordinary refusal resumable. Neither case adds a provider retry or changes ordinary non-Goal tool error handling.
 
+An immediate Goal operator pause is not child cancellation. A synchronous
+delegate finishes its admitted step and pairs its answer or progress with
+the parent call. The parent pairs unstarted siblings as interrupted without
+dispatching them. This requires a matching operator pause, execution epoch
+and pending batch; it does not turn other child errors into successful results.
+
 In-turn parallel and agentic delegates derive child tokens from this context. Explicit background delegates keep their separate tool-owned cancellation token and remain cancellable through `cancel_task`.
 
 ### Native pipelines in Goal foreground work

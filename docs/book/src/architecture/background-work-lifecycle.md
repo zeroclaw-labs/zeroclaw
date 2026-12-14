@@ -211,8 +211,11 @@ An immediate pause during a Goal turn leaves the Goal paused and resumable
 when that turn's usage and tool results have settled. The interrupted
 operation's error may be shown once. A tool batch refused before dispatch
 solely because execution was interrupted gets an interruption notice, not
-an error. Work the interrupted turn performed
-after its last delivered reply is not carried into the resumed turn. A pause
+an error. Work after the last delivered reply is normally discarded. If an
+immediate operator pause stops a foreground `delegate`, the parent saves the
+paired tool round in its session before clearing the pending batch. Resume
+sees the delegate's answer or an incomplete progress report, not the child's
+private history. A pause
 with unsettled usage or unpaired tool results still fails the Goal.
 
 Resume continues the same durable session and history. An optional, including

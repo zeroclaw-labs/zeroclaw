@@ -3816,8 +3816,9 @@ impl GoalExecutionEngine {
                     Arc::clone(&self.registry),
                     scope.clone(),
                     async {
+                        let pending = super::ParentCheckpoint::Rounds(Vec::new());
                         let (parent_result, checkpoint_rows) = super::GOAL_PARENT_CHECKPOINT_ROWS
-                            .scope(std::cell::RefCell::new(Some(Vec::new())), async {
+                            .scope(std::cell::RefCell::new(Some(pending)), async {
                                 let parent_result = lease
                                     .run_parent_turn(
                                         &operation_scope,
@@ -3833,6 +3834,19 @@ impl GoalExecutionEngine {
                                 (parent_result, rows)
                             })
                             .await;
+                        if parent_result
+                            .as_ref()
+                            .is_err_and(GoalOperationFenced::is_delegate_pause)
+                        {
+                            let result = Box::pin(self.settle_stopped_delegate(
+                                scope,
+                                accountant.as_ref(),
+                                lease,
+                                checkpoint_rows,
+                            ))
+                            .await;
+                            return (parent_result, result);
+                        }
                         if let Err(error) = &parent_result
                             && super::local_parent_stop(error).is_some()
                         {
@@ -3841,7 +3855,9 @@ impl GoalExecutionEngine {
                             {
                                 return (parent_result, Err(pairing));
                             }
-                            let Some(checkpoint_rows) = checkpoint_rows else {
+                            let Some(super::ParentCheckpoint::Rounds(checkpoint_rows)) =
+                                checkpoint_rows
+                            else {
                                 return (
                                     parent_result,
                                     Err(anyhow::Error::msg(
@@ -3870,6 +3886,20 @@ impl GoalExecutionEngine {
             )
             .await;
             let parent = match (parent_result, pairing_result) {
+                (Err(stop), result) if GoalOperationFenced::is_delegate_pause(&stop) => {
+                    // The adapter deferred the provisional stop. Close its
+                    // stream once, showing only a real settlement failure.
+                    let delivery = match &result {
+                        Ok(()) => lease.publish_model_admission_interrupted().await,
+                        Err(error) => lease.publish_goal_core_error(error).await,
+                    };
+                    if let Err(error) = delivery {
+                        log_failure_notice_delivery_error(self, scope, &error);
+                    }
+                    let accounting = result.as_ref().err().and_then(accounting_failure_metadata);
+                    report_run_error(&mut error_report, GoalRunErrorReport::Surfaced(accounting));
+                    return result.map(|()| GoalExecutionOutcome::Fenced);
+                }
                 (Ok(parent), Ok(())) => {
                     self.require_complete_accounting(scope, accountant.as_ref(), &mut error_report)
                         .await?;
@@ -4472,6 +4502,46 @@ impl GoalExecutionEngine {
         }
     }
 
+    async fn settle_stopped_delegate(
+        &self,
+        scope: &GoalExecutionScope,
+        accountant: &dyn crate::accounting::GoalOperationAccounting,
+        lease: &mut dyn GoalSessionExecutionLease,
+        checkpoint: Option<super::ParentCheckpoint>,
+    ) -> Result<()> {
+        // The operator already paused the Goal. The dispatched child may
+        // still owe accounting. This guard owns any accounting transition.
+        self.require_complete_accounting(scope, accountant, &mut None)
+            .await?;
+        let settlement = async {
+            crate::tool_pairing::ensure_goal_tool_pairing_clean()?;
+            let Some(super::ParentCheckpoint::StoppedDelegate(rows)) = checkpoint else {
+                bail!("Goal parent has no paired delegate checkpoint");
+            };
+            ensure!(
+                crate::tool_pairing::operator_paused_active_batch().await?,
+                "Goal delegate checkpoint lost its operator pause"
+            );
+            lease
+                .append_stopped_parent_checkpoint(&rows)
+                .await
+                .context(GoalCheckpointPersistence)?;
+            crate::tool_pairing::finalize_goal_tool_pairing().await
+        }
+        .await;
+        if let Err(error) = settlement {
+            // Never clear the marker on its own after an incomplete append.
+            // Only guarded terminal settlement can release an unpaired batch.
+            let reason = if error.is::<GoalCheckpointPersistence>() {
+                "candidate_persistence_failed"
+            } else {
+                "goal_tool_pairing_incomplete"
+            };
+            return Err(self.fail_with(scope, reason, error).await);
+        }
+        Ok(())
+    }
+
     async fn resolve_operation_fence(
         &self,
         error: &anyhow::Error,
@@ -4480,7 +4550,11 @@ impl GoalExecutionEngine {
         lease: &mut dyn GoalSessionExecutionLease,
         error_report: &mut Option<&mut GoalRunErrorReport>,
     ) -> Result<Option<GoalExecutionOutcome>> {
-        if !error.is::<GoalOperationFenced>() || accounting_failure_metadata(error).is_some() {
+        if !error.is::<GoalOperationFenced>()
+            || accounting_failure_metadata(error).is_some()
+            || error.downcast_ref::<GoalOperationFenced>()
+                == Some(&GoalOperationFenced::DELEGATE_PAUSED)
+        {
             return Ok(None);
         }
         let deferred = GoalOperationFenced::defer_model_admission_error(error);

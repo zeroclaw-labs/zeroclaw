@@ -78,6 +78,13 @@ When parallel tool execution is enabled (`parallel_tools = true` in the runtime 
 
 Goal foreground work keeps `delegate` and `spawn_subagent` available when the existing tool, target, approval, and principal policies permit them, but executes child operations synchronously. Prepared Goal tool batches run sequentially in model order, including calls that do not themselves start children; parallel delegate fan-out is not a foreground Goal path. A completed child returns to depth zero, so a later sibling may run, while a depth-one child cannot start another agent child through any tool. Ordinary non-Goal parallel calls, delegation modes, and their authorization rules are unchanged.
 
+For an active Goal, `/stop` and `/goal pause now` let the current foreground
+delegate's model request or tool finish, then prevent the next step. If that
+request produced a final answer, the parent keeps it. Otherwise the parent
+gets counts of settled model steps and completed tool calls. These counts
+do not identify side effects. On resume, check prior work before delegating
+again. The child itself does not resume.
+
 Goal turns cannot start agents through `cron_run` or `send_message_to_peer`.
 Shell cron jobs and messages to human peers retain their ordinary checks. Run
 manual cron steps sequentially in a Goal pipeline: a job ID alone does not
