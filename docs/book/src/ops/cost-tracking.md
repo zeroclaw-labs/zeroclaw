@@ -201,6 +201,9 @@ prompt for the same period closes and its turn continues. A channel that
 cannot ask still stops at an enforced limit, but benefits from a grant made
 elsewhere. Other shared limits and per-agent or per-hop ceilings still apply;
 if both daily and monthly limits are exceeded, each needs its own approval.
+The prompt is not offered when `cost.enforcement.mode` is `warn` (the
+default). An exceeded limit does not stop the request in that mode, so nothing
+is asked and nothing is granted.
 
 Grants exist only in memory and end at the next UTC day or month rollover,
 or when the daemon restarts. The tracker neither reads nor writes
