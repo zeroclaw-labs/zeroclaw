@@ -649,9 +649,23 @@ impl QdrantMemory {
     /// so this returns `true` on success regardless of how many points
     /// were touched.
     async fn delete_points_matching(&self, fields: &[(&str, &str)]) -> Result<bool> {
+        self.delete_points_matching_except(fields, None).await
+    }
+
+    /// Like [`Self::delete_points_matching`], but keeps the point whose ID is
+    /// `keep_id`. Used after an upsert to drop the points it replaces.
+    async fn delete_points_matching_except(
+        &self,
+        fields: &[(&str, &str)],
+        keep_id: Option<&str>,
+    ) -> Result<bool> {
         self.ensure_initialized().await?;
 
-        let delete_body = serde_json::json!({"filter": Self::must_filter(fields)});
+        let mut filter = Self::must_filter(fields);
+        if let Some(keep_id) = keep_id {
+            filter["must_not"] = serde_json::json!([{"has_id": [keep_id]}]);
+        }
+        let delete_body = serde_json::json!({"filter": filter});
         let resp = self
             .request(
                 reqwest::Method::POST,
@@ -1107,10 +1121,6 @@ impl Memory for QdrantMemory {
             agent_id: Some(resolved_agent_id.clone()),
         };
 
-        self.delete_points_matching(&[("key", key), ("agent_id", resolved_agent_id.as_str())])
-            .await
-            .context("qdrant pre-upsert cleanup failed")?;
-
         let upsert_body = serde_json::json!({
             "points": [{
                 "id": id,
@@ -1135,6 +1145,15 @@ impl Memory for QdrantMemory {
             let text = resp.text().await.unwrap_or_default();
             anyhow::bail!("Qdrant upsert failed ({status}): {text}");
         }
+
+        // Drop the points this write replaces only once it has landed, so a
+        // rejected upsert leaves the previous note readable under its key.
+        self.delete_points_matching_except(
+            &[("key", key), ("agent_id", resolved_agent_id.as_str())],
+            Some(&id),
+        )
+        .await
+        .context("qdrant cleanup of replaced points failed")?;
 
         Ok(())
     }
@@ -1506,6 +1525,70 @@ mod tests {
             let ids: Vec<_> = entries.iter().map(|entry| entry.id.as_str()).collect();
             assert_eq!(ids, ["0", "1", "2"], "recall path {path}");
         }
+    }
+
+    #[tokio::test]
+    async fn store_deletes_replaced_points_only_after_the_upsert_succeeds() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut upserted_id = None;
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let request = read_http_request(&mut stream);
+                let body: serde_json::Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                let (status, response) = if index < 2 {
+                    assert!(
+                        request.starts_with("PUT /collections/mem/points?wait=true "),
+                        "request {index} must be the upsert, got: {}",
+                        request.lines().next().unwrap_or_default()
+                    );
+                    upserted_id = Some(body["points"][0]["id"].clone());
+                    if index == 0 {
+                        ("503 Service Unavailable", r#"{"status":"unavailable"}"#)
+                    } else {
+                        ("200 OK", r#"{"result":{"status":"completed"}}"#)
+                    }
+                } else {
+                    assert!(request.starts_with("POST /collections/mem/points/delete?wait=true "));
+                    let must = body["filter"]["must"].as_array().unwrap();
+                    assert!(must.contains(
+                        &serde_json::json!({"key": "key", "match": {"value": "alpha-key"}})
+                    ));
+                    assert!(must.contains(
+                        &serde_json::json!({"key": "agent_id", "match": {"value": "default"}})
+                    ));
+                    assert_eq!(
+                        body["filter"]["must_not"],
+                        serde_json::json!([{"has_id": [upserted_id.clone().unwrap()]}])
+                    );
+                    ("200 OK", r#"{"result":{"status":"completed"}}"#)
+                };
+                write!(stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response.len(), response).unwrap();
+            }
+        });
+
+        let mem = QdrantMemory::new_lazy("test", &endpoint, "mem", None, Arc::new(VectorEmbedding));
+        mem.initialized.set(()).unwrap();
+
+        let err = Memory::store(&mem, "alpha-key", "new", MemoryCategory::Core, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("503"), "{err}");
+        Memory::store(&mem, "alpha-key", "new", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        server.join().unwrap();
     }
 
     #[tokio::test]
