@@ -241,7 +241,12 @@ impl ResponsesStreamState {
             || event
                 .pointer("/response/usage")
                 .is_some_and(|v| !v.is_null()));
-        if kind.trim().is_empty() || contradictory || !unambiguous_response_fields(wire) {
+        if kind.trim().is_empty()
+            || kind.trim() != kind
+            || event.get("response").is_some_and(|r| !r.is_object())
+            || contradictory
+            || !unambiguous_response_fields(wire)
+        {
             self.ambiguous_identity = true;
         }
         for value in [event.pointer("/response/id"), event.get("response_id")]
@@ -1501,6 +1506,10 @@ pub(crate) fn process_sse_chunk(
         return process_responses_stream_event(event, trimmed, state);
     }
 
+    // The compatibility parser can return on the first line and skip a
+    // terminal marker in the same record. Never use later billing evidence
+    // across a malformed record, even when the live reader keeps going.
+    state.ambiguous_identity |= state.capture_failure;
     let mut emitted = Vec::new();
     for line in data_lines {
         let line = line.trim();
