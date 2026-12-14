@@ -11197,6 +11197,18 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     iteration_config,
                     ownership,
                 );
+                #[cfg(feature = "agent-runtime")]
+                if let Err(error) =
+                    observability::runtime_trace::bind_rolling_limit(authority.live_handle())
+                {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                        "live rolling limit unavailable, keeping the installed log policy"
+                    );
+                }
                 #[cfg(feature = "gateway")]
                 let plugin_webhooks = Arc::new(zeroclaw_api::webhook::PluginWebhookRegistry::new());
                 #[cfg(feature = "gateway")]

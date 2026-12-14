@@ -18,6 +18,14 @@ install keeps the newest 200 events in a rolling JSONL at
 `~/.zeroclaw/data/state/runtime-trace.jsonl`, which holds up to 250 between
 trims, and the dashboard's Logs page works without further configuration.
 
+On a running supervised daemon, a published edit to
+`observability.log_persistence_max_entries` takes effect when the rolling
+writer next processes a row. If publication is in progress, the writer
+retries on the next row. The same 25% trim margin applies. Lowering the
+limit can discard earlier rows, and raising it cannot restore them. The
+installed mode and path must stay the same. Changing the destination or
+switching persistence modes still requires a reload.
+
 `log_persistence = "none"` disables persistence entirely but does not gate the broadcast stream used by dashboard SSE or native OTLP export. The optional typed `Observer` bridge is also independent of persistence, but it receives canonical log events only when explicitly bound; the current production bootstrap does not install that binding.
 
 Persistence is best-effort rather than a transactional audit guarantee. The Observer bridge, native OTLP queue, and broadcast delivery happen before the event is offered to a bounded background-writer queue. A full queue or worker write failure can leave an event out of JSONL. Periodic sync covers the current active file; daily rotation before a new UTC day's first append and size rotation after a threshold-crossing append can rename the active file without first syncing it, so the cadence does not bound durability for a just-rotated archive. See [Logging architecture](../architecture/logging.md#delivery-surfaces-have-different-guarantees) for the separate delivery contracts.
