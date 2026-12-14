@@ -138,12 +138,14 @@ fn dependency_boundary() {
         "CLI_CHANNEL_FN.get",
         "load_peripheral_tools(",
     ];
-    // `run` and `process_message` without capabilities reach these bodies
-    // through one adapter statement that builds the config-backed set. That
-    // statement is the only allowed construction; it appears at most once.
+    // Only the legacy process_message adapter still constructs a config-backed
+    // set inside a checked boundary. The agent runner receives its source.
     const ADAPTER: &str = "letcapabilities=capabilities.unwrap_or_else(||RuntimeCapabilities::config_backed(&config));";
     let boundaries = [
-        ("crates/zeroclaw-runtime/src/agent/loop_.rs", "run_inner"),
+        (
+            "crates/zeroclaw-runtime/src/agent/loop_.rs",
+            "run_with_capability_source",
+        ),
         (
             "crates/zeroclaw-runtime/src/agent/loop_.rs",
             "process_message_inner",
@@ -173,7 +175,11 @@ fn dependency_boundary() {
             compact.matches(ADAPTER).count() <= 1,
             "{path}::{name}: more than one config-backed adapter statement"
         );
-        let compact = compact.replacen(ADAPTER, "", 1);
+        let compact = if name == "process_message_inner" {
+            compact.replacen(ADAPTER, "", 1)
+        } else {
+            compact
+        };
         for constructor in forbidden {
             if compact.contains(constructor) {
                 violations.push(format!("{path}::{name}: {constructor}"));
