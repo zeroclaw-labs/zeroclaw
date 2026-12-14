@@ -36,7 +36,7 @@ pub(crate) async fn gate_tool_approval(
     {
         let request = ApprovalRequest {
             tool_name: tool_name.to_string(),
-            arguments: tool_args.clone(),
+            arguments: crate::tools::goal_ask_user::approval_args(tool_name, tool_args),
         };
 
         // Interactive CLI: prompt the operator.
