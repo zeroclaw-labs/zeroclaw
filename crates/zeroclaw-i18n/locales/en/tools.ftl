@@ -98,7 +98,7 @@ tool-file-download-error-flush = Failed to flush downloaded file: { $err }
 tool-file-download-error-move = Failed to move downloaded file into place: { $err }
 tool-file-download-success = Downloaded { $written } bytes to { $dest_path } ({ $status })
 
-tool-file-read = Read file contents with line numbers. Supports partial reading via offset and limit. Binary and image files are rejected (use the read_image tool to view png, jpeg, webp, gif, tiff, and avif, or image_info for metadata). Set encoding="base64" to return raw bytes base64-encoded (for binary files such as .pdf/.xlsx/.docx); offset/limit are ignored in that mode.
+tool-file-read = Read file contents with line numbers. Supports partial reading via offset and limit. Binary and image files are rejected (use the read_image tool to view png, jpeg, webp, gif, and tiff; avif needs the read-image-avif build feature; or image_info for metadata). Set encoding="base64" to return raw bytes base64-encoded (for binary files such as .pdf/.xlsx/.docx); offset/limit are ignored in that mode.
 
 tool-file-write = Write contents to a file in the workspace
 tool-file-write-error-path-blocked = Path blocked by security policy: '{ $path }'
@@ -197,7 +197,7 @@ tool-proxy-config = Manage ZeroClaw proxy settings (scope: environment | zerocla
 
 tool-pushover = Send a Pushover notification to your device. Requires PUSHOVER_TOKEN and PUSHOVER_USER_KEY in .env file.
 
-tool-read-image = Load a local image file into visual context so you can see it, the way file_read loads text and a user attachment submits a file. Accepts png, jpeg, webp, and gif directly, and tiff and avif by transcoding them to png (first page only for a multi-page tiff). The name and bytes must agree. The image is declared as an attachment on this result and sent to vision-capable models on the next call of this turn; it is not written into the result text. Use image_info for metadata only, or file_read with encoding="base64" for raw bytes.
+tool-read-image = Load a local image file into visual context so you can see it, the way file_read loads text and a user attachment submits a file. Accepts png, jpeg, webp, and gif directly, and tiff by transcoding it to png (first page only for a multi-page tiff). avif is transcoded the same way when this build includes the read-image-avif feature. The name and bytes must agree. The image is declared as an attachment on this result and sent to vision-capable models on the next call of this turn; it is not written into the result text. Use image_info for metadata only, or file_read with encoding="base64" for raw bytes.
 tool-read-image-entered = Entered image into context: { $path } ({ $format }, { $size } bytes). The image is attached for vision-capable models on this turn.
 tool-read-image-entered-transcoded = Entered image into context: { $path } (source { $source_format }, attached as { $format }, { $size } bytes). The image is attached for vision-capable models on this turn.
 tool-read-image-error-missing-path = Missing 'path' parameter
@@ -209,6 +209,7 @@ tool-read-image-error-metadata = Failed to read file metadata: { $error }
 tool-read-image-error-too-large = Image too large: { $size } bytes (max { $max } bytes)
 tool-read-image-error-read = Failed to read image file: { $error }
 tool-read-image-error-not-loadable = { $path } is not a vision-loadable image. read_image accepts png, jpeg, webp, gif, tiff, and avif whose name and bytes agree. Use image_info for metadata, or file_read with encoding="base64" for raw bytes.
+tool-read-image-error-avif-compiled-out = { $path } is an AVIF image, but this build does not include the read-image-avif feature. Rebuild with --features read-image-avif to view it, or convert it to png.
 tool-read-image-error-transcode = Could not transcode { $path } from { $format }: { $error }
 tool-read-image-error-transcode-too-large = Transcoded image of { $path } is { $size } bytes, over the { $max } byte attachment limit.
 tool-read-image-error-contents = { $path } is named as an image but its bytes are not png, jpeg, webp, or gif.

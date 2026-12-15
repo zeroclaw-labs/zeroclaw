@@ -439,6 +439,9 @@ tool-codex-cli = ["zeroclaw-runtime/tool-codex-cli"]
 # release.
 tool-gemini-cli = []
 tool-opencode-cli = ["zeroclaw-runtime/tool-opencode-cli"]
+# Opt-in AVIF decode for the default read_image tool. Not part of dist:
+# it builds the vendored dav1d decoder.
+read-image-avif = ["zeroclaw-runtime/read-image-avif"]
 
 # Major subsystems — each forwards to exactly ONE crate
 gateway = [

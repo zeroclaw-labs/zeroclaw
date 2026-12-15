@@ -28,11 +28,10 @@ futures-util = { version = "0.3", default-features = false }
 fluent = "0.16"
 glob = "0.3"
 hex = "0.4"
-# png encode plus tiff/avif decode. Vision providers accept png, jpeg, webp,
-# and gif only, so read_image transcodes tiff and avif to png before attaching.
-# `avif-native` builds the vendored dav1d decoder; the encode-only `avif`
-# feature is test-only.
-image = { version = "0.25", default-features = false, features = ["png", "tiff", "avif-native"] }
+# png encode plus tiff decode. Vision providers accept png, jpeg, webp, and
+# gif only, so read_image transcodes tiff to png before attaching. AVIF decode
+# pulls the vendored dav1d library and stays behind `read-image-avif`.
+image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
 infer = { version = "0.19", default-features = false }
 fantoccini = { version = "0.22.1", optional = true, default-features = false, features = ["rustls-tls"] }
 nanohtml2text = "0.2"
@@ -97,6 +96,9 @@ tool-claude-code = ["zeroclaw-config/tool-claude-code"]
 tool-claude-code-runner = ["zeroclaw-config/tool-claude-code-runner"]
 tool-codex-cli = ["zeroclaw-config/tool-codex-cli"]
 tool-opencode-cli = ["zeroclaw-config/tool-opencode-cli"]
+# Opt-in AVIF decode for read_image. Off by default: it builds the vendored
+# dav1d decoder. The tool itself stays in the default catalog without this.
+read-image-avif = ["image/avif-native"]
 # Exposes cross-crate test-only constructors (e.g.
 # `McpRegistry::for_test_with_server_count`) so downstream test
 # suites can build registry fixtures without spawning real stdio
@@ -106,7 +108,6 @@ tool-opencode-cli = ["zeroclaw-config/tool-opencode-cli"]
 test-helpers = []
 
 [dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["avif"] }
 zeroclaw-infra.workspace = true
 zeroclaw-providers = { workspace = true, features = ["test-helpers"] }
 rcgen = "0.13"

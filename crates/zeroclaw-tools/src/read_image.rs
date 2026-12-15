@@ -16,7 +16,7 @@ const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Prompt and native-spec description. The English Fluent key `tool-read-image`
 /// must stay identical so text-protocol and native-tool prompts agree.
-pub const DESCRIPTION: &str = "Load a local image file into visual context so you can see it, the way file_read loads text and a user attachment submits a file. Accepts png, jpeg, webp, and gif directly, and tiff and avif by transcoding them to png (first page only for a multi-page tiff). The name and bytes must agree. The image is declared as an attachment on this result and sent to vision-capable models on the next call of this turn; it is not written into the result text. Use image_info for metadata only, or file_read with encoding=\"base64\" for raw bytes.";
+pub const DESCRIPTION: &str = "Load a local image file into visual context so you can see it, the way file_read loads text and a user attachment submits a file. Accepts png, jpeg, webp, and gif directly, and tiff by transcoding it to png (first page only for a multi-page tiff). avif is transcoded the same way when this build includes the read-image-avif feature. The name and bytes must agree. The image is declared as an attachment on this result and sent to vision-capable models on the next call of this turn; it is not written into the result text. Use image_info for metadata only, or file_read with encoding=\"base64\" for raw bytes.";
 
 pub struct ReadImageTool {
     // Pre-canonicalization path-allowlist enforcement lives in the
@@ -85,7 +85,7 @@ impl ReadImageTool {
         let claimed = transcode_extension(file_name);
         let sniffed = sniff_transcode(bytes);
         match (claimed, sniffed) {
-            (Some(claimed), Some(sniffed)) if claimed == sniffed => Ok(Some(claimed)),
+            (Some(claimed), Some(sniffed)) if claimed == sniffed => accept_transcode(path, claimed),
             (Some(claimed), Some(sniffed)) => Err(get_required_tool_string_with_args(
                 "tool-read-image-error-mismatch",
                 &[("path", path), ("declared", claimed), ("actual", sniffed)],
@@ -94,7 +94,8 @@ impl ReadImageTool {
                 "tool-read-image-error-contents",
                 &[("path", path)],
             )),
-            (None, sniffed) => Ok(sniffed),
+            (None, Some(sniffed)) => accept_transcode(path, sniffed),
+            (None, None) => Ok(None),
         }
     }
 }
@@ -139,9 +140,20 @@ fn is_avif(bytes: &[u8]) -> bool {
 }
 
 /// Decode a TIFF or AVIF and return PNG bytes the vision path will accept.
+fn accept_transcode(path: &str, format: &'static str) -> Result<Option<&'static str>, String> {
+    if format == "image/avif" && !cfg!(feature = "read-image-avif") {
+        return Err(get_required_tool_string_with_args(
+            "tool-read-image-error-avif-compiled-out",
+            &[("path", path)],
+        ));
+    }
+    Ok(Some(format))
+}
+
 fn transcode_to_png(source_format: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
     let format = match source_format {
         "image/tiff" => image::ImageFormat::Tiff,
+        #[cfg(feature = "read-image-avif")]
         "image/avif" => image::ImageFormat::Avif,
         other => {
             return Err(format!("unsupported transcode format: {other}"));
@@ -188,7 +200,7 @@ impl Tool for ReadImageTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the image file (absolute or relative to workspace). png, jpeg, webp, and gif are attached directly. tiff and avif are transcoded to png first."
+                    "description": "Path to the image file (absolute or relative to workspace). png, jpeg, webp, and gif are attached directly. tiff is transcoded to png. avif is transcoded the same way when this build includes the read-image-avif feature."
                 }
             },
             "required": ["path"]
@@ -744,14 +756,57 @@ mod tests {
         assert_transcoded("scan.tiff", &encode(image::ImageFormat::Tiff), "image/tiff").await;
     }
 
+    #[cfg(not(feature = "read-image-avif"))]
+    #[tokio::test]
+    async fn execute_rejects_avif_when_decoder_is_not_compiled() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("photo.avif");
+        let mut bytes = vec![0, 0, 0, 0x18];
+        bytes.extend_from_slice(b"ftypavif");
+        tokio::fs::write(&path, &bytes).await.unwrap();
+        let tool = ReadImageTool::new(test_security());
+        let result = tool
+            .execute(json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.output.attachments().is_empty());
+        let error = result.error.unwrap();
+        assert!(
+            error.contains("read-image-avif"),
+            "missing decoder must name the feature, got {error}"
+        );
+    }
+
+    /// 1x1 AVIF produced by the image crate's ravif encoder. Embedded so the
+    /// opt-in decoder test does not need the rav1e encoder in the default build.
+    #[cfg(feature = "read-image-avif")]
+    const TINY_AVIF: &[u8] = &[
+        0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00,
+        0x00, 0x6D, 0x69, 0x66, 0x31, 0x6D, 0x69, 0x61, 0x66, 0x00, 0x00, 0x00, 0xD2, 0x6D, 0x65,
+        0x74, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x68, 0x64, 0x6C, 0x72, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x69, 0x63, 0x74, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0E, 0x70, 0x69,
+        0x74, 0x6D, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1E, 0x69, 0x6C, 0x6F,
+        0x63, 0x00, 0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0xF2, 0x00, 0x00, 0x00, 0x2B, 0x00, 0x00, 0x00, 0x23, 0x69, 0x69, 0x6E,
+        0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x15, 0x69, 0x6E, 0x66, 0x65,
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x61, 0x76, 0x30, 0x31, 0x00, 0x00, 0x00,
+        0x00, 0x56, 0x69, 0x70, 0x72, 0x70, 0x00, 0x00, 0x00, 0x38, 0x69, 0x70, 0x63, 0x6F, 0x00,
+        0x00, 0x00, 0x14, 0x69, 0x73, 0x70, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0C, 0x61, 0x76, 0x31, 0x43, 0x81, 0x3F, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x10, 0x70, 0x69, 0x78, 0x69, 0x00, 0x00, 0x00, 0x00, 0x03, 0x08,
+        0x08, 0x08, 0x00, 0x00, 0x00, 0x16, 0x69, 0x70, 0x6D, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x01, 0x03, 0x01, 0x82, 0x03, 0x00, 0x00, 0x00, 0x33, 0x6D, 0x64,
+        0x61, 0x74, 0x12, 0x00, 0x0A, 0x07, 0x3F, 0xC0, 0x02, 0x10, 0x10, 0xD0, 0x6D, 0x32, 0x1E,
+        0x65, 0x82, 0x2F, 0x43, 0x27, 0x13, 0xFC, 0xC0, 0x00, 0x20, 0x00, 0x10, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x23, 0xE8, 0x22, 0x98, 0xF9, 0x09, 0xF9, 0x28, 0x80,
+    ];
+
+    #[cfg(feature = "read-image-avif")]
     #[tokio::test]
     async fn execute_transcodes_avif_to_png_attachment() {
-        assert_transcoded(
-            "photo.avif",
-            &encode(image::ImageFormat::Avif),
-            "image/avif",
-        )
-        .await;
+        assert_transcoded("photo.avif", TINY_AVIF, "image/avif").await;
     }
 
     #[tokio::test]
