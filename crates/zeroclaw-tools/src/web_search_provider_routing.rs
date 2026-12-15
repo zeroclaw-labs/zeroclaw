@@ -67,6 +67,7 @@ mod tests {
     const KEENABLE_PROVIDER: &str = "keenable";
     const FIRECRAWL_PROVIDER: &str = "firecrawl";
     const AUTOM_PROVIDER: &str = "autom";
+    const SOFYA_PROVIDER: &str = "sofya";
 
     #[test]
     fn resolve_aliases_to_duckduckgo() {
@@ -204,6 +205,17 @@ mod tests {
             let resolved = resolve_web_search_provider(alias);
             assert_eq!(resolved.route, WebSearchProviderRoute::Autom);
             assert_eq!(resolved.canonical_provider, AUTOM_PROVIDER);
+            assert!(!resolved.used_fallback);
+        }
+    }
+
+    #[test]
+    fn resolve_aliases_to_sofya() {
+        let sofya_aliases = ["sofya", "sofya-search", "sofya_search"];
+        for alias in sofya_aliases {
+            let resolved = resolve_web_search_provider(alias);
+            assert_eq!(resolved.route, WebSearchProviderRoute::Sofya);
+            assert_eq!(resolved.canonical_provider, SOFYA_PROVIDER);
             assert!(!resolved.used_fallback);
         }
     }

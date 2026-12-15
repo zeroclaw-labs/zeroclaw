@@ -150,6 +150,20 @@ validate_feature() {
   die "Unknown feature '$1'. Run: $0 --list-features"
 }
 
+# Normalize delimiters, deduplicate, and validate the selected features.
+validate_user_features() {
+  [ -n "$USER_FEATURES" ] || return 0
+  USER_FEATURES=$(printf '%s' "$USER_FEATURES" | tr ',[:space:]' '\n' | grep -v '^$' | sort -u | paste -sd, - || true)
+  [ -n "$USER_FEATURES" ] || return 0
+
+  OLD_IFS="$IFS"
+  IFS=','
+  for feat in $USER_FEATURES; do
+    [ -n "$feat" ] && validate_feature "$feat"
+  done
+  IFS="$OLD_IFS"
+}
+
 selected_feature_enabled() {
   case ",$USER_FEATURES," in
   *",$1,"*) return 0 ;;
@@ -372,9 +386,30 @@ install_prebuilt() {
     return 1
   fi
 
-  expected=$(grep "$asset_name" "$tmp_dir/SHA256SUMS" | awk '{print $1}')
+  expected=$(awk -v asset="$asset_name" '
+    {
+      sub(/\r$/, "")
+      if (NF == 2) {
+        digest = tolower($1)
+        name = $2
+        sub(/^\*/, "", name)
+        sub(/^\.\//, "", name)
+        # Length check, not an interval expression: the mawk that Ubuntu 22.04
+        # and Debian 12 ship as awk reads {64} as literal text.
+        if (name == asset && length(digest) == 64 && digest !~ /[^0-9a-f]/) {
+          count++
+          found = digest
+        }
+      }
+    }
+    END {
+      if (count == 1) {
+        print found
+      }
+    }
+  ' "$tmp_dir/SHA256SUMS")
   if [ -z "$expected" ]; then
-    warn "No pre-built binary published for $triple — falling back to source build"
+    warn "No valid pre-built checksum entry published for $triple — falling back to source build"
     rm -rf "$tmp_dir"
     trap - EXIT
     return 1
@@ -1036,6 +1071,9 @@ if [ "${PREBUILT_OK:-false}" != true ]; then
     fi
     cd "$INSTALL_DIR"
   elif [ "$DRY_RUN" = true ]; then
+    if [ -n "$USER_FEATURES" ]; then
+      warn "[dry-run] Feature validation was skipped because the source checkout is unavailable; user-provided features will be validated during an actual run."
+    fi
     info "[dry-run] Would clone $REPO_URL into $INSTALL_DIR"
     info "[dry-run] Would build from that checkout and install to $CARGO_HOME/bin"
     exit 0
@@ -1122,6 +1160,7 @@ if [ "${PREBUILT_OK:-false}" != true ]; then
 
   # Resolving these presets through Cargo can compile the registry tool.
   if [ "$DRY_RUN" = true ] && { [ "$PRESET" = "full" ] || [ "$PRESET" = "cli-only" ]; }; then
+    validate_user_features
     info "[dry-run] Would resolve the $PRESET feature preset before building and installing to $CARGO_HOME/bin"
     exit 0
   fi
@@ -1194,17 +1233,8 @@ if [ "${PREBUILT_OK:-false}" != true ]; then
   fi
 
   if [ -n "$USER_FEATURES" ]; then
-    # Normalize: treat commas, spaces, tabs as delimiters; deduplicate; trim empty
-    USER_FEATURES=$(printf '%s' "$USER_FEATURES" | tr ',[:space:]' '\n' | grep -v '^$' | sort -u | paste -sd, - || true)
-
+    validate_user_features
     if [ -n "$USER_FEATURES" ]; then
-      # Validate each feature
-      OLD_IFS="$IFS"
-      IFS=','
-      for feat in $USER_FEATURES; do
-        [ -n "$feat" ] && validate_feature "$feat"
-      done
-      IFS="$OLD_IFS"
       CARGO_FLAGS="$CARGO_FLAGS --features $USER_FEATURES"
     fi
   fi

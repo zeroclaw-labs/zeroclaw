@@ -2362,6 +2362,13 @@
           "content": {
             "type": "string"
           },
+          "created_at": {
+            "description": "RFC 3339 store time, absent when the backend cannot supply it.\nACP prompts use the turn start; subsequent rows use finalization.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "kind": {
             "allOf": [
               {

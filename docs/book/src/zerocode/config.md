@@ -42,6 +42,12 @@ Keybindings use canonical modifier names: `control` is literal Control, `primary
   from the backend registry, so the options you see are exactly the ones this
   build supports.
 
+## Field labels and full details
+
+Config field rows use readable labels and keep long values to a one-line preview. Open Help while a field is selected to read its exact configuration path, complete description, and current value. The help view scrolls, including long array values and paths. Filtering matches the relative configuration path or the full readable label, ignoring case.
+
+An unset field is shown as `<unset>`, secret values remain hidden, and environment overrides are marked. Unit and default explanations come from the field description. A current value does not establish whether you explicitly configured it or inherited a default.
+
 ## Saved and applied changes
 
 After a daemon Config edit succeeds, the application summary keeps the saved property and its revision separate from the running targets' outcomes. Press `s` outside an editor or search field to open application status. Use Up/Down or Page Up/Page Down to scroll and Escape to return. The configured `application_status` action can replace the default shortcut.
@@ -81,6 +87,34 @@ target:
 visible = true # show the agent/session sidebar at launch
 width = 24     # target width in terminal columns
 ```
+
+zerocode reopens the sessions that were open when it last quit, in the same
+order and with the same session focused, on the pane you left. The list is kept
+per daemon under `<config-dir>/open-sessions/`, and holds only session ids and
+agent aliases; transcripts stay with the daemon. Only Code sessions are pruned
+against the daemon's session list, with a notice for skipped sessions. Chat
+listings can be incomplete, so saved Chat sessions are checked against their
+stored transcripts instead. A Chat session with no stored history, for example
+one deleted while zerocode was closed, is skipped with the same notice.
+Queued messages and unsent drafts are not saved, and a turn that was running
+when zerocode quit is not resumed or rerun.
+Each zerocode window on a daemon keeps its own list. A second window starts
+empty the first time; close it and open it again while the first is still
+running, and it reopens the sessions the second window had. A session another
+running window has open is not reopened twice, because two windows on one live
+session can cancel each other's turns.
+
+This applies to local daemon connections. A remote (`--connect`) window does not
+save or reopen its list: the daemon admits a remote resume only from the client
+identity that owns the session, and a relaunched window has a new one.
+
+```toml
+[sidebar]
+restore_sessions = true # reopen last launch's sessions (default)
+```
+
+Run `zerocode --fresh` to start one launch with an empty sidebar. That launch
+still saves its own list, so the next ordinary launch reopens what it had open.
 
 Press `Ctrl+B` to show or hide the sidebar. Quickstart remains reachable from
 the keyboard mode bar and also appears as a sidebar launcher, including at

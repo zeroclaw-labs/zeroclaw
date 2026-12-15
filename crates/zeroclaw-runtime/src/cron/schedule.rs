@@ -109,6 +109,58 @@ mod tests {
     use chrono::{Datelike, Offset, TimeZone};
 
     #[test]
+    fn chronology_baseline_named_timezone_transitions_and_exact_boundaries() {
+        let cases = [
+            // The nonexistent 02:30 is skipped.
+            (
+                "30 2 * * *",
+                "America/New_York",
+                "2025-03-09T06:00:00Z",
+                "2025-03-10T06:30:00Z",
+            ),
+            // A fresh search before the fold picks the earlier 01:30.
+            (
+                "30 1 * * *",
+                "America/New_York",
+                "2025-11-02T04:00:00Z",
+                "2025-11-02T05:30:00Z",
+            ),
+            // A new scheduler call at that instant advances past the local
+            // minute. It does not retain the cron iterator's second occurrence.
+            (
+                "30 1 * * *",
+                "America/New_York",
+                "2025-11-02T05:30:00Z",
+                "2025-11-03T06:30:00Z",
+            ),
+            (
+                "0 9 * * *",
+                "UTC",
+                "2025-01-01T09:00:00Z",
+                "2025-01-02T09:00:00Z",
+            ),
+            (
+                "0 9 * * *",
+                "Asia/Kathmandu",
+                "2025-01-01T03:14:59Z",
+                "2025-01-01T03:15:00Z",
+            ),
+        ];
+        for (expr, tz, from, expected) in cases {
+            let schedule = Schedule::Cron {
+                expr: expr.into(),
+                tz: Some(tz.into()),
+            };
+            let from = from.parse::<DateTime<Utc>>().unwrap();
+            assert_eq!(
+                next_run_for_schedule(&schedule, from).unwrap(),
+                expected.parse::<DateTime<Utc>>().unwrap(),
+                "{expr} in {tz} after {from}"
+            );
+        }
+    }
+
+    #[test]
     fn next_run_for_schedule_supports_every_and_at() {
         let now = Utc::now();
         let every = Schedule::Every { every_ms: 60_000 };
