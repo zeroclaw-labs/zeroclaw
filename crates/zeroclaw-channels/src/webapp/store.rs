@@ -779,6 +779,14 @@ mod tests {
         let (never, _) = store
             .insert_inbound_message("alex", "never seen", "c2")
             .expect("never");
+        // Core publishes an inbound message's sync event only after the
+        // agent handoff; both rows stand in for delivered history here.
+        store
+            .publish_inbound_message("alex", delivered)
+            .expect("publish");
+        store
+            .publish_inbound_message("alex", never)
+            .expect("publish");
         // Both predate any window by created_at, but only the delivered one
         // has its clock started — and that clock expired long ago.
         store
