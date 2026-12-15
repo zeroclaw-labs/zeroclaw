@@ -1199,6 +1199,10 @@ impl WeChatChannel {
             return scoped;
         }
         let saved = Self::read_account_data(&legacy);
+        // The last pending scan must keep its directory as other listeners pin theirs.
+        if saved.is_none() && instances.len() > 1 {
+            return scoped;
+        }
         let tag = saved.as_ref().and_then(|a| a.login_alias.as_deref());
         if let Some(owner) = tag.filter(|name| instances.contains_key(*name)) {
             return if owner == alias { legacy } else { scoped };
@@ -1230,7 +1234,7 @@ impl WeChatChannel {
                 name != alias
                     && (channel.state_dir.is_none()
                         && !wechat_alias_dir(config, name).join(ACCOUNT_FILE).is_file()
-                        || saved.is_some() && Self::managed_pairing(config, name).is_some())
+                        || Self::managed_pairing(config, name).is_some())
             })
         {
             legacy
@@ -3825,6 +3829,34 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    fn cli_config(root: &Path, aliases: &[&str]) -> Config {
+        let mut config = Config {
+            data_dir: root.into(),
+            ..Config::default()
+        };
+        let wechat = &mut config.channels.wechat;
+        for &alias in aliases {
+            wechat.entry(alias.into()).or_default().enabled = true;
+        }
+        config
+    }
+
+    #[test]
+    fn pinning_one_cli_login_keeps_the_other_pending_directory() {
+        let root = tempdir().unwrap();
+        let mut config = cli_config(root.path(), &["first", "second"]);
+        let dir = |cfg: &Config, alias: &str| {
+            WeChatChannel::implicit_state_dir(cfg, alias, root.path().join("legacy"))
+        };
+        let first = dir(&config, "first");
+        let second = dir(&config, "second");
+        assert_eq!(first, wechat_alias_dir(&config, "first"));
+        assert_eq!(second, wechat_alias_dir(&config, "second"));
+        WeChatChannel::pin_directory(&mut config, "first", &first).unwrap();
+        fixture_login("first").persist(&first).unwrap();
+        assert_eq!(dir(&config, "second"), second);
+    }
+
     #[test]
     fn authority_persistence_preserves_live_handle_identity() {
         let state_dir = tempdir().unwrap();
@@ -3848,16 +3880,7 @@ mod tests {
     fn cli_directory_ownership_survives_alias_toggles() {
         let root = tempdir().unwrap();
         let legacy = root.path().join("legacy");
-        let mut config = Config {
-            data_dir: root.path().into(),
-            ..Config::default()
-        };
-        config
-            .channels
-            .wechat
-            .entry("old".into())
-            .or_default()
-            .enabled = true;
+        let mut config = cli_config(root.path(), &["old"]);
         let dir =
             |cfg: &Config, name: &str| WeChatChannel::implicit_state_dir(cfg, name, legacy.clone());
         assert_eq!(dir(&config, "old"), legacy);
@@ -3867,12 +3890,8 @@ mod tests {
         assert_eq!(dir(&config, "old"), legacy);
         crate::orchestrator::bind_channel_identity_into(&mut config, "wechat", "old", "original")
             .unwrap();
-        config
-            .channels
-            .wechat
-            .entry("new".into())
-            .or_default()
-            .enabled = true;
+        let wechat = &mut config.channels.wechat;
+        wechat.entry("new".into()).or_default().enabled = true;
         assert_eq!(dir(&config, "old"), legacy);
         let new_dir = dir(&config, "new");
         assert_ne!(new_dir, legacy);
@@ -3896,16 +3915,7 @@ mod tests {
         let root = tempdir().unwrap();
         let legacy = root.path().join("legacy");
         std::fs::create_dir(&legacy).unwrap();
-        let mut config = Config {
-            data_dir: root.path().into(),
-            ..Config::default()
-        };
-        config
-            .channels
-            .wechat
-            .entry("old".into())
-            .or_default()
-            .enabled = true;
+        let mut config = cli_config(root.path(), &["old"]);
         config
             .channels
             .wechat
@@ -3945,12 +3955,8 @@ mod tests {
             WeChatChannel::instance_state_dir(&config, "renamed"),
             scoped
         );
-        config
-            .channels
-            .wechat
-            .entry("office".into())
-            .or_default()
-            .enabled = true;
+        let wechat = &mut config.channels.wechat;
+        wechat.entry("office".into()).or_default().enabled = true;
         assert_ne!(dir(&config, "office"), scoped);
         assert!(WeChatChannel::has_persisted_login(&scoped));
     }
