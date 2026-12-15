@@ -14187,12 +14187,13 @@ fn build_channel_by_id(
             };
             let workspace_dir = one_shot_channel_workspace_dir(&config, "wechat", &alias);
             Ok(Arc::new(
-                WeChatChannel::new(
+                WeChatChannel::new_with_text_format(
                     alias,
                     peer_resolver,
                     wc.api_base_url.clone(),
                     wc.cdn_base_url.clone(),
                     Some(WeChatChannel::resolve_state_dir(wc.state_dir.as_deref())),
+                    wc.text_format,
                 )?
                 .with_persistence_authority(authority.clone())
                 .with_workspace_dir(workspace_dir),
@@ -16470,7 +16471,7 @@ fn collect_configured_channels_with_authority(
             let alias = alias.clone();
             Arc::new(move || cfg_arc.read().channel_external_peers("wechat", &alias))
         };
-        match WeChatChannel::new(
+        match WeChatChannel::new_with_text_format(
             alias.clone(),
             peer_resolver,
             wechat.api_base_url.clone(),
@@ -16478,6 +16479,7 @@ fn collect_configured_channels_with_authority(
             Some(WeChatChannel::resolve_state_dir(
                 wechat.state_dir.as_deref(),
             )),
+            wechat.text_format,
         ) {
             Ok(channel) => {
                 channels.push(ConfiguredChannel {
@@ -18560,12 +18562,13 @@ pub async fn deliver_announcement(
             let peers = config.channel_external_peers("wechat", alias);
             let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
                 Arc::new(move || peers.clone());
-            let ch = WeChatChannel::new(
+            let ch = WeChatChannel::new_with_text_format(
                 alias,
                 peer_resolver,
                 wc.api_base_url.clone(),
                 wc.cdn_base_url.clone(),
                 Some(WeChatChannel::resolve_state_dir(wc.state_dir.as_deref())),
+                wc.text_format,
             )?
             .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;

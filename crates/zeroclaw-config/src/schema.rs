@@ -27,7 +27,7 @@ use tokio::fs::File;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use zeroclaw_api::runtime_status::RuntimeConfigKind;
-use zeroclaw_macros::Configurable;
+use zeroclaw_macros::{ConfigEnum, Configurable};
 
 /// One config snapshot's property application metadata, built once by
 /// [`Config::application_capabilities`] and queried per changed path.
@@ -21682,6 +21682,18 @@ impl ChannelConfig for WeComWsConfig {
     }
 }
 
+/// Outgoing text format for the WeChat personal iLink channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, ConfigEnum)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum WeChatTextFormat {
+    /// Strip Markdown syntax before sending (historical behavior).
+    #[default]
+    Plain,
+    /// Send the original Markdown text unchanged.
+    Native,
+}
+
 /// WeChat personal iLink Bot channel configuration.
 ///
 /// Uses the iLink Bot API (`ilinkai.weixin.qq.com`) with QR-code login.
@@ -21698,6 +21710,13 @@ pub struct WeChatConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub enabled: bool,
+    /// How outgoing text is encoded for iLink.
+    ///
+    /// `plain` preserves the historical behavior and is the safe default.
+    /// `native` sends Markdown syntax unchanged for clients that render it.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub text_format: WeChatTextFormat,
     /// Override the iLink API base URL. Default: `https://ilinkai.weixin.qq.com`.
     #[tab(Advanced)]
     #[serde(default)]

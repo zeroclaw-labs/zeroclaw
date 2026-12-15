@@ -14,6 +14,7 @@ use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
 use zeroclaw_config::paths::{normalize_lexical, resolve_under};
 #[cfg(test)]
 use zeroclaw_config::schema::Config;
+use zeroclaw_config::schema::WeChatTextFormat;
 use zeroclaw_runtime::i18n;
 use zeroclaw_runtime::security::pairing::PairingGuard;
 
@@ -720,6 +721,8 @@ pub struct WeChatChannel {
     account_id: RwLock<Option<String>>,
     /// API base URL.
     api_base_url: String,
+    /// Outgoing text encoding mode.
+    text_format: WeChatTextFormat,
     /// CDN base URL.
     cdn_base_url: String,
     /// The alias key under `[channels.wechat.<alias>]` this handle is
@@ -998,6 +1001,24 @@ impl WeChatChannel {
         cdn_base_url: Option<String>,
         state_dir: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
+        Self::new_with_text_format(
+            alias,
+            peer_resolver,
+            api_base_url,
+            cdn_base_url,
+            state_dir,
+            WeChatTextFormat::default(),
+        )
+    }
+
+    pub fn new_with_text_format(
+        alias: impl Into<String>,
+        peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+        api_base_url: Option<String>,
+        cdn_base_url: Option<String>,
+        state_dir: Option<PathBuf>,
+        text_format: WeChatTextFormat,
+    ) -> anyhow::Result<Self> {
         let api_base_url = https_base_url("api_base_url", api_base_url, DEFAULT_API_BASE_URL)?;
         let cdn_base_url = https_base_url("cdn_base_url", cdn_base_url, CDN_BASE_URL)?;
 
@@ -1052,6 +1073,7 @@ impl WeChatChannel {
             bot_token: RwLock::new(None),
             account_id: RwLock::new(None),
             api_base_url,
+            text_format,
             cdn_base_url,
             alias,
             peer_resolver,
@@ -2477,7 +2499,12 @@ impl WeChatChannel {
             to,
             vec![serde_json::json!({
                 "type": ITEM_TYPE_TEXT,
-                "text_item": { "text": markdown_to_plain_text(text) }
+                "text_item": {
+                    "text": match self.text_format {
+                        WeChatTextFormat::Plain => markdown_to_plain_text(text),
+                        WeChatTextFormat::Native => text.to_string(),
+                    }
+                }
             })],
             context_token,
         )
@@ -4461,6 +4488,101 @@ mod tests {
             markdown_to_plain_text(input),
             "Title\nbold link\n\nlet x = 1;"
         );
+    }
+
+    #[test]
+    fn wechat_text_format_deserializes_and_defaults_to_plain() {
+        use zeroclaw_config::schema::WeChatConfig;
+
+        let default: WeChatConfig = toml::from_str("enabled = true").unwrap();
+        assert_eq!(default.text_format, WeChatTextFormat::Plain);
+
+        let plain: WeChatConfig = toml::from_str("text_format = \"plain\"").unwrap();
+        assert_eq!(plain.text_format, WeChatTextFormat::Plain);
+
+        let native: WeChatConfig = toml::from_str("text_format = \"native\"").unwrap();
+        assert_eq!(native.text_format, WeChatTextFormat::Native);
+        assert!(toml::from_str::<WeChatConfig>("text_format = \"unknown\"").is_err());
+    }
+
+    #[tokio::test]
+    async fn send_text_uses_configured_text_format() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ret": 0,
+                "errcode": 0
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let input = concat!(
+            "# Title\n",
+            "**bold** [link](https://example.com)\n",
+            "| Item | Count |\n",
+            "| --- | --- |\n",
+            "| Alpha | 2 |\n",
+            "```text\n",
+            "code-sample\n",
+            "```\n",
+            "**中文** and *强调*\n",
+            "##### Level five\n",
+            "###### Level six\n",
+            "![Synthetic image](https://example.com/fixture.png)",
+        );
+        for text_format in [WeChatTextFormat::Plain, WeChatTextFormat::Native] {
+            let state = tempdir().unwrap();
+            let mut channel = WeChatChannel::new_with_text_format(
+                "wechat_test_alias",
+                Arc::new(|| vec!["*".into()]),
+                None,
+                None,
+                Some(state.path().to_path_buf()),
+                text_format,
+            )
+            .unwrap();
+            channel.api_base_url = server.uri();
+            *channel.bot_token.write().unwrap() = Some("test-token".into());
+
+            channel
+                .send_text("recipient", input, None)
+                .await
+                .expect("mock iLink send should succeed");
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        let texts: Vec<String> = requests
+            .iter()
+            .map(|request| {
+                serde_json::from_slice::<serde_json::Value>(&request.body)
+                    .unwrap()
+                    .get("msg")
+                    .and_then(|msg| msg.get("item_list"))
+                    .and_then(|items| items.get(0))
+                    .and_then(|item| item.get("text_item"))
+                    .and_then(|text_item| text_item.get("text"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+
+        let expected_plain = concat!(
+            "Title\n",
+            "bold link\n",
+            "Item  Count\n",
+            "Alpha  2\n",
+            "code-sample\n\n",
+            "中文 and 强调\n",
+            "Level five\n",
+            "Level six",
+        );
+        assert_eq!(texts, vec![expected_plain, input]);
     }
 
     #[test]

@@ -24,6 +24,18 @@ The direct adapter is **macOS-only**. It sends through AppleScript automation an
 
 WeChat personal iLink Bot uses QR-code login against the iLink Bot API for personal WeChat conversations.
 
+Configure it under an alias and bind that alias to an agent:
+
+```toml
+[channels.wechat.default]
+enabled = true
+# `plain` is the default and strips Markdown syntax before sending.
+# Use `native` to send Markdown source unchanged.
+text_format = "native"
+```
+
+`text_format` accepts `plain` or `native` and defaults to `plain` for backward compatibility. The `native` mode sends the original Markdown source in the iLink text payload; whether formatting is rendered is determined by the WeChat client/API.
+
 ## WeCom (企业微信 / WeChat Work)
 
 Two WeCom variants are implemented. They map to different WeCom products, build features, and config keys, so pick the one that matches how the bot is provisioned:
