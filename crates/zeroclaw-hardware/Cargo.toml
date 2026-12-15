@@ -50,3 +50,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 [[example]]
 name = "esp32_sim"
 required-features = ["hardware", "dev-sim"]
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

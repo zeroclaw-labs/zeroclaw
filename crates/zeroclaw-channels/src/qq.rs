@@ -258,7 +258,6 @@ fn fix_qq_url(url: &str) -> String {
 /// Generate a message sequence number for QQ API requests.
 /// Based on timestamp low bits XOR random, range 0~65535.
 fn next_msg_seq() -> u32 {
-    #[allow(clippy::cast_possible_truncation)]
     let time_part = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -464,7 +463,6 @@ impl QQChannel {
                     if attempt < AUTH_RETRY_MAX_ATTEMPTS {
                         // Add jitter: 75%-125% of base backoff
                         let jitter_factor = 0.75 + (rand::random::<f64>() * 0.5);
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                         let sleep_ms = (backoff_ms as f64 * jitter_factor) as u64;
                         tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
                         backoff_ms = (backoff_ms * 2).min(AUTH_RETRY_MAX_BACKOFF_MS);
@@ -1394,7 +1392,6 @@ impl Channel for QQChannel {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         ::zeroclaw_log::record!(
             INFO,

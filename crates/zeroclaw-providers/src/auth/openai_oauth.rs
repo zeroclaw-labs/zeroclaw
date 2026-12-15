@@ -86,9 +86,6 @@ struct DeviceTokenPollRequest<'a> {
 struct DeviceAuthCodeSuccess {
     authorization_code: String,
     code_verifier: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    code_challenge: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -697,18 +694,10 @@ async fn import_codex_auth_profile_inner(
         tokens: CodexAuthTokens,
     }
 
-    let raw = std::fs::read_to_string(import_path).with_context(|| {
-        format!(
-            "Failed to read import file {}",
-            import_path.display().to_string()
-        )
-    })?;
-    let imported: CodexAuthFile = serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "Failed to parse import file {}",
-            import_path.display().to_string()
-        )
-    })?;
+    let raw = std::fs::read_to_string(import_path)
+        .with_context(|| format!("Failed to read import file {}", import_path.display()))?;
+    let imported: CodexAuthFile = serde_json::from_str(&raw)
+        .with_context(|| format!("Failed to parse import file {}", import_path.display()))?;
     let expires_at = extract_expiry_from_jwt(&imported.tokens.access_token);
 
     let token_set = crate::auth::profiles::TokenSet {

@@ -1,4 +1,3 @@
-#![allow(clippy::to_string_in_format_args)]
 //! Hardware discovery — USB device enumeration and introspection.
 //! See `docs/book/src/hardware/hardware-peripherals-design.md` for the full design.
 

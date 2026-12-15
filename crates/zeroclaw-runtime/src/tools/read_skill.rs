@@ -147,6 +147,25 @@ mod tests {
         }
     }
 
+    /// Turns the built-in skills on for the `default` agent the tool serves.
+    fn with_builtin_skills(mut config: Config) -> Config {
+        config.runtime_profiles.insert(
+            "docs".into(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                builtin_skills: Some(true),
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "default".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                runtime_profile: "docs".into(),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
     fn agent_workspace(config: &Config, agent_alias: &str) -> std::path::PathBuf {
         config.agent_workspace_dir(agent_alias)
     }
@@ -216,14 +235,14 @@ description = "Ship safely"
         assert!(!result.success);
         assert_eq!(
             result.error.as_deref(),
-            Some("Unknown skill 'calendar'. Available skills: weather, zeroclaw-docs")
+            Some("Unknown skill 'calendar'. Available skills: weather")
         );
     }
 
     #[tokio::test]
     async fn reads_builtin_skill_without_a_filesystem_copy() {
         let tmp = TempDir::new().unwrap();
-        let config = config_for_tmp(&tmp);
+        let config = with_builtin_skills(config_for_tmp(&tmp));
         let copied_path = agent_workspace(&config, "default").join("skills/zeroclaw-docs/SKILL.md");
 
         let result = make_tool(config)
