@@ -25,6 +25,28 @@ pub trait GatewayPortOwner: Send + Sync {
 pub type GatewayPortActivation = Box<dyn FnOnce() -> bool + Send>;
 type GatewayOwnerSlot = Arc<parking_lot::Mutex<Option<std::sync::Weak<dyn GatewayPortOwner>>>>;
 
+/// An installed listener can check a replacement for the same bot before
+/// the writer touches disk. Raw channel credentials never enter status.
+#[async_trait::async_trait]
+pub trait TelegramRotation: Send + Sync {
+    fn eligible(
+        &self,
+        previous: &zeroclaw_config::schema::TelegramConfig,
+        next: &zeroclaw_config::schema::TelegramConfig,
+    ) -> bool;
+    async fn prepare(
+        self: Arc<Self>,
+        previous: &zeroclaw_config::schema::TelegramConfig,
+        next: &zeroclaw_config::schema::TelegramConfig,
+    ) -> Option<PreparedTelegramRotation>;
+}
+
+/// Drop on refusal, validation failure, or a failed save. Installation is a
+/// synchronous change to the live adapter after the commit is published.
+pub type PreparedTelegramRotation = Box<dyn FnOnce() + Send + Sync>;
+type TelegramOwners =
+    Arc<parking_lot::Mutex<HashMap<String, std::sync::Weak<dyn TelegramRotation>>>>;
+
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -46,6 +68,7 @@ pub struct LiveConfigAuthority {
     config_write_lock: Arc<tokio::sync::Mutex<()>>,
     agent_lifecycle: AgentLifecycleCoordinator,
     application_results: Arc<parking_lot::Mutex<ConfigApplicationLedger>>,
+    telegram_owners: TelegramOwners,
 }
 
 impl LiveConfigAuthority {
@@ -58,6 +81,7 @@ impl LiveConfigAuthority {
             config_write_lock: zeroclaw_config::write_lock::shared_config_write_lock(),
             agent_lifecycle: AgentLifecycleCoordinator::default(),
             application_results: Arc::default(),
+            telegram_owners: Arc::default(),
         }
     }
 
@@ -109,6 +133,7 @@ impl LiveConfigAuthority {
             config_write_lock: zeroclaw_config::write_lock::shared_config_write_lock(),
             agent_lifecycle: AgentLifecycleCoordinator::with_ownership(ownership),
             application_results: Arc::default(),
+            telegram_owners: Arc::default(),
         }
     }
 
@@ -117,6 +142,15 @@ impl LiveConfigAuthority {
     /// one pair and exposes no write path.
     pub fn live_handle(&self) -> LiveConfigHandle {
         self.live.handle()
+    }
+
+    /// The receive loop registers under the writer lock. Its local lease is
+    /// the only lasting strong reference, so stopping a poller retires it
+    /// even if a sender still retains the channel.
+    pub fn register_telegram_rotation(&self, alias: &str, owner: Arc<dyn TelegramRotation>) {
+        self.telegram_owners
+            .lock()
+            .insert(alias.to_owned(), Arc::downgrade(&owner));
     }
 
     /// Clone the currently published config.
@@ -215,6 +249,7 @@ impl LiveConfigAuthority {
             gateway: Arc::clone(&self.gateway),
             application_results: Arc::clone(&self.application_results),
             application_attempts: Vec::new(),
+            telegram_owners: self.telegram_owners.clone(),
         })
     }
 
@@ -1526,6 +1561,7 @@ pub struct ConfigCommit {
     live: LiveConfig,
     application_results: Arc<parking_lot::Mutex<ConfigApplicationLedger>>,
     application_attempts: Vec<(ConfigApplicationTarget, Vec<Vec<String>>)>,
+    telegram_owners: TelegramOwners,
 }
 
 impl ConfigCommit {
@@ -1558,6 +1594,71 @@ impl ConfigCommit {
             return Ok(None);
         };
         owner.prepare(candidate)
+    }
+
+    /// Only one changed token on an already enabled alias can qualify.
+    /// Structural and mixed writes retain normal retirement. Never send the
+    /// credential to an adapter under a different alias or configuration.
+    pub async fn prepare_telegram_rotation(
+        &self,
+        current: &Config,
+        next: &Config,
+    ) -> Result<Option<PreparedTelegramRotation>, &'static str> {
+        if self.telegram_owners.lock().is_empty() {
+            return Ok(None);
+        }
+        let Ok(changed) = Config::semantic_changed_paths(current, next) else {
+            return Ok(None);
+        };
+        let [path] = changed.as_slice() else {
+            return Ok(None);
+        };
+        let [root, family, alias, field] = path.as_slice() else {
+            return Ok(None);
+        };
+        if root != "channels" || family != "telegram" || field != "bot_token" {
+            return Ok(None);
+        }
+        let (Some(old), Some(new)) = (
+            current.channels.telegram.get(alias),
+            next.channels.telegram.get(alias),
+        ) else {
+            return Ok(None);
+        };
+        if !old.enabled || !new.enabled || old.bot_token == new.bot_token {
+            return Ok(None);
+        }
+        let owner = self
+            .telegram_owners
+            .lock()
+            .get(alias)
+            .and_then(std::sync::Weak::upgrade);
+        let Some(owner) = owner else { return Ok(None) };
+        if !owner.eligible(old, new) {
+            return Ok(None);
+        }
+        if current.prop_is_env_overridden(&path.join(".")) || new.validate_bot_token(alias).is_err()
+        {
+            return Err("Telegram bot credential cannot be updated in place");
+        }
+        let identity = Arc::downgrade(&owner);
+        let activate =
+            tokio::time::timeout(std::time::Duration::from_secs(3), owner.prepare(old, new))
+                .await
+                .ok()
+                .flatten()
+                .ok_or("Telegram replacement did not confirm the installed bot identity")?;
+        if !self
+            .telegram_owners
+            .lock()
+            .get(alias)
+            .is_some_and(|current| current.ptr_eq(&identity) && current.strong_count() > 0)
+        {
+            return Err("Telegram listener changed while preparing the update");
+        }
+        // New registrations wait for this writer. If the loop exits during
+        // persistence its sender slot still follows the committed token.
+        Ok(Some(activate))
     }
 
     pub(crate) fn register_application(

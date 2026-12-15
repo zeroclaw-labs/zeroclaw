@@ -731,6 +731,7 @@ pub(crate) struct RpcConfigCommitEffects {
     /// Prepared channel-generation retirement for channel-affecting
     /// mutations; drains and schedules the daemon reload.
     channel_generation: Option<PreparedChannelGenerationMutation>,
+    telegram_rotation: Option<crate::live_config_authority::PreparedTelegramRotation>,
 }
 
 /// Save one prepared config snapshot and publish it under its allocated
@@ -3148,6 +3149,9 @@ impl RpcDispatcher {
             let result =
                 save_and_publish_config_detached(&commit, revision, snapshot.clone()).await;
             if result.is_ok() {
+                if let Some(activate) = effects.telegram_rotation {
+                    activate();
+                }
                 let accepted = Arc::new(commit.current_config());
                 publish_accepted_config_policy(&ctx.auth, &accepted);
                 // The daemon's cost tracker keeps its own copy of `[cost]`,
@@ -10259,6 +10263,18 @@ impl RpcDispatcher {
                 }),
             ..RpcConfigCommitEffects::default()
         };
+        // Preparing a drain only captures handles. Retirement happens in
+        // post-commit effects, so a verified rotation can discard the drain.
+        let mut effects = effects;
+        if req.prop.starts_with("channels.telegram.") && req.prop.ends_with(".bot_token") {
+            effects.telegram_rotation = config_commit
+                .prepare_telegram_rotation(&config_commit.current_config(), &config)
+                .await
+                .map_err(|reason| rpc_err(INVALID_PARAMS, reason))?;
+            if effects.telegram_rotation.is_some() {
+                effects.channel_generation = None;
+            }
+        }
         let revision = if let Some(scope) = refresh_scope.as_ref() {
             Box::pin(self.commit_config_with_live_session_refresh(
                 *config,
