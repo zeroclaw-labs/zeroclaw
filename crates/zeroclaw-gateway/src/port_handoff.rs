@@ -1,0 +1,424 @@
+//! A gateway generation owns one listening socket. Replacing only that
+//! socket leaves the router, admitted requests, WebSockets, and drain alone.
+
+use anyhow::{Context, Result, ensure};
+use parking_lot::Mutex;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, watch};
+use zeroclaw_config::schema::Config;
+use zeroclaw_runtime::live_config_authority::{GatewayPortActivation, GatewayPortOwner};
+
+/// The accept loop owns this guard. A concurrent status read or prepare
+/// temporarily borrowing the slot must not hold the port open past shutdown.
+pub(super) struct ServingPort(pub(super) Arc<GatewayListener>);
+
+impl Drop for ServingPort {
+    fn drop(&mut self) {
+        drop(self.0.socket.lock().take());
+    }
+}
+
+pub(super) struct GatewayListener {
+    socket: Mutex<Option<TcpListener>>,
+    changed: Notify,
+    stopping: watch::Receiver<bool>,
+    // The installed transport, not a later edit to the host or TLS policy.
+    eligible: bool,
+    prefix: Option<String>,
+}
+
+fn supports_rebind(config: &Config, addr: SocketAddr) -> bool {
+    addr.ip().is_loopback()
+        && config.gateway.port != 0
+        && zeroclaw_infra::parse_gateway_bind_socket_addr(&config.gateway.host, addr.port())
+            .is_ok_and(|configured| configured == addr)
+        && !config.prop_is_env_overridden("gateway.port")
+        && !config.gateway.tls.as_ref().is_some_and(|tls| tls.enabled)
+        && config.tunnel.tunnel_provider == "none"
+        && !config.security.webauthn.enabled
+        && config.gateway.dashboard_sign_in.oidc.is_empty()
+        && !config.claude_code_runner.enabled
+}
+
+impl GatewayListener {
+    pub(super) fn new(
+        listener: TcpListener,
+        addr: SocketAddr,
+        config: &Config,
+        pinned: bool,
+        stopping: watch::Receiver<bool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            socket: Mutex::new(Some(listener)),
+            changed: Notify::new(),
+            stopping,
+            eligible: !pinned
+                && config.gateway.port == addr.port()
+                && supports_rebind(config, addr),
+            prefix: config.gateway.path_prefix.clone(),
+        })
+    }
+
+    pub(super) async fn accept(
+        &self,
+        readiness: Option<&zeroclaw_runtime::daemon::GatewayReadinessReporter>,
+    ) -> std::io::Result<(TcpStream, SocketAddr)> {
+        loop {
+            // poll_accept registers on the current socket. Re-arm on the new
+            // socket even when no connection ever reaches the old listener.
+            tokio::select! {
+                biased;
+                () = self.changed.notified() => {
+                    // Report from the accept loop, outside config publication.
+                    // Rapid updates may coalesce, so report the socket in use.
+                    if let Some(reporter) = readiness {
+                        let addr = self.socket.lock().as_ref().and_then(|s| s.local_addr().ok());
+                        if let Some(addr) = addr {
+                            reporter.report_ready(addr);
+                        }
+                    }
+                }
+                result = std::future::poll_fn(|cx| {
+                    match self.socket.lock().as_ref() {
+                        Some(listener) => listener.poll_accept(cx),
+                        None => std::task::Poll::Ready(Err(std::io::ErrorKind::NotConnected.into())),
+                    }
+                }) => return result,
+            }
+        }
+    }
+}
+
+impl GatewayPortOwner for GatewayListener {
+    fn bound_port(&self) -> Option<u16> {
+        self.socket
+            .lock()
+            .as_ref()?
+            .local_addr()
+            .ok()
+            .map(|addr| addr.port())
+    }
+
+    fn prepare(self: Arc<Self>, candidate: &Config) -> Result<Option<GatewayPortActivation>> {
+        let Some(active) = self
+            .socket
+            .lock()
+            .as_ref()
+            .map(TcpListener::local_addr)
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        if !self.eligible
+            || !supports_rebind(candidate, active)
+            || candidate.gateway.path_prefix != self.prefix
+        {
+            return Ok(None);
+        }
+        ensure!(!*self.stopping.borrow(), "gateway listener is stopping");
+        let destination = SocketAddr::new(active.ip(), candidate.gateway.port);
+        if destination == active {
+            // Reverting a queued change may select the socket we still own.
+            // Never try to bind over it or acknowledge a retired listener.
+            let owner = Arc::downgrade(&self);
+            return Ok(Some(Box::new(move || {
+                owner.upgrade().is_some_and(|current| {
+                    !*current.stopping.borrow() && current.bound_port() == Some(active.port())
+                })
+            })));
+        }
+        // No DNS or outbound traffic. Bind, listen and register with Tokio
+        // before persistence. Dropping the reservation releases it immediately.
+        let socket = std::net::TcpListener::bind(destination)
+            .context("cannot bind the requested gateway port")?;
+        socket.set_nonblocking(true)?;
+        let replacement = TcpListener::from_std(socket)?;
+        ensure!(
+            replacement.local_addr()? == destination,
+            "gateway port mismatch"
+        );
+        let owner = Arc::downgrade(&self);
+        Ok(Some(Box::new(move || {
+            let Some(owner) = owner.upgrade() else {
+                return false;
+            };
+            let stopping = owner.stopping.borrow();
+            if *stopping {
+                return false;
+            }
+            {
+                let mut slot = owner.socket.lock();
+                let Some(listener) = slot.as_mut() else {
+                    return false;
+                };
+                *listener = replacement;
+            }
+            owner.changed.notify_one();
+            true
+        })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn fixture(pinned: bool) -> (Config, Arc<GatewayListener>, watch::Sender<bool>) {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let mut config = Config::default();
+        config.gateway.host = addr.ip().to_string();
+        config.gateway.port = addr.port();
+        let (stop, rx) = watch::channel(false);
+        let listener = GatewayListener::new(socket, addr, &config, pinned, rx);
+        (config, listener, stop)
+    }
+
+    #[tokio::test]
+    async fn gateway_port_handoff_reselects_a_still_bound_port_without_rebinding() {
+        let (config, listener, _stop) = fixture(false).await;
+        let serving = ServingPort(listener.clone());
+        let mut queued = config.clone();
+        queued.gateway.port = 0;
+        assert!(listener.clone().prepare(&queued).unwrap().is_none());
+        let restore = listener.clone().prepare(&config).unwrap().unwrap();
+        assert!(restore());
+        assert_eq!(listener.bound_port(), Some(config.gateway.port));
+        let stale = listener.clone().prepare(&config).unwrap().unwrap();
+        drop(serving);
+        assert!(!stale());
+    }
+
+    #[tokio::test]
+    async fn gateway_port_handoff_only_accepts_the_installed_listener_scope() {
+        let (config, listener, _stop) = fixture(false).await;
+        let addr = listener
+            .socket
+            .lock()
+            .as_ref()
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        assert!(supports_rebind(&config, addr));
+        let mut public = config.clone();
+        public.gateway.host = "0.0.0.0".into();
+        assert!(!supports_rebind(&public, "0.0.0.0:7000".parse().unwrap()));
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let actual = other.local_addr().unwrap();
+        let override_port =
+            GatewayListener::new(other, actual, &config, false, listener.stopping.clone());
+        assert!(override_port.prepare(&config).unwrap().is_none());
+        for field in [
+            "host",
+            "tls",
+            "port",
+            "tunnel",
+            "runner",
+            "webauthn",
+            "oidc",
+            "environment",
+            "prefix",
+        ] {
+            let mut edited = config.clone();
+            match field {
+                "host" => edited.gateway.host = "127.0.0.2".into(),
+                "tls" => {
+                    edited.gateway.tls = Some(zeroclaw_config::schema::GatewayTlsConfig {
+                        enabled: true,
+                        ..Default::default()
+                    })
+                }
+                "port" => edited.gateway.port = 0,
+                "tunnel" => edited.tunnel.tunnel_provider = "custom".into(),
+                "runner" => edited.claude_code_runner.enabled = true,
+                "webauthn" => edited.security.webauthn.enabled = true,
+                "oidc" => edited.gateway.dashboard_sign_in.oidc.push("local".into()),
+                "environment" => {
+                    edited.env_overridden_paths.insert("gateway.port".into());
+                }
+                "prefix" => edited.gateway.path_prefix = Some("/other".into()),
+                _ => unreachable!(),
+            }
+            assert!(
+                listener.clone().prepare(&edited).unwrap().is_none(),
+                "{field}"
+            );
+        }
+        let (cli, pinned, _stop) = fixture(true).await;
+        assert!(pinned.prepare(&cli).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn gateway_port_handoff_releases_abandoned_and_retired_reservations() {
+        let (mut candidate, listener, stop) = fixture(false).await;
+        let old = listener
+            .socket
+            .lock()
+            .as_ref()
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let destination = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        candidate.gateway.port = destination.port();
+        let abandoned = listener.clone().prepare(&candidate).unwrap().unwrap();
+        assert!(TcpListener::bind(destination).await.is_err());
+        drop(abandoned);
+        assert!(TcpListener::bind(destination).await.is_ok());
+        let cancelled = listener.clone().prepare(&candidate).unwrap().unwrap();
+        stop.send(true).unwrap();
+        assert!(!cancelled());
+        assert!(listener.clone().prepare(&candidate).is_err());
+        assert_eq!(listener.bound_port(), Some(old.port()));
+        stop.send(false).unwrap();
+        let retired = listener.clone().prepare(&candidate).unwrap().unwrap();
+        drop(listener);
+        assert!(!retired());
+        assert!(TcpListener::bind(destination).await.is_ok());
+        assert!(TcpListener::bind(old).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn gateway_port_handoff_rearms_pending_accept_and_keeps_the_old_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut config, listener, _stop) = fixture(false).await;
+        let old = listener
+            .socket
+            .lock()
+            .as_ref()
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut client = TcpStream::connect(old).await.unwrap();
+        let (mut held, _) = listener.accept(None).await.unwrap();
+        let serving = Arc::clone(&listener);
+        let (ready, pending) = tokio::sync::oneshot::channel();
+        let waiting = zeroclaw_spawn::spawn!(async move {
+            let mut accept = std::pin::pin!(serving.accept(None));
+            assert!(futures_util::poll!(accept.as_mut()).is_pending());
+            ready.send(()).unwrap();
+            accept.await
+        });
+        pending.await.unwrap();
+        let destination = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        config.gateway.port = destination.port();
+        let activate = listener.clone().prepare(&config).unwrap().unwrap();
+        assert!(activate());
+        let _new = TcpStream::connect(destination).await.unwrap();
+        let (served, _) = tokio::time::timeout(std::time::Duration::from_secs(3), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(served.local_addr().unwrap(), destination);
+        client.write_all(b"open").await.unwrap();
+        let mut message = [0u8; 4];
+        held.read_exact(&mut message).await.unwrap();
+        assert_eq!(&message, b"open");
+    }
+
+    #[tokio::test]
+    async fn gateway_port_handoff_scopes_and_retires_one_owner() {
+        let (mut candidate, listener, _stop) = fixture(false).await;
+        let authority = zeroclaw_runtime::LiveConfigAuthority::new(candidate.clone());
+        authority.register_gateway_port(&listener).unwrap();
+        let (other_config, other, _stop) = fixture(false).await;
+        assert!(authority.register_gateway_port(&other).is_err());
+        let writer = authority.begin_config_commit().await.unwrap();
+        assert!(writer.prepare_gateway_port(&candidate).unwrap().is_none());
+        candidate.gateway.port = other_config.gateway.port;
+        candidate.gateway.request_timeout_secs += 1;
+        assert!(writer.prepare_gateway_port(&candidate).unwrap().is_none());
+        candidate.gateway.request_timeout_secs -= 1;
+        drop(other);
+        let activation = writer.prepare_gateway_port(&candidate).unwrap();
+        let revision = writer.next_revision().unwrap();
+        // The writer still has a live reference, but the accept loop
+        // retired its port. It cannot resurrect or obstruct a successor.
+        drop(ServingPort(Arc::clone(&listener)));
+        assert!(writer.prepare_gateway_port(&candidate).unwrap().is_none());
+        assert!(
+            !writer
+                .publish_with_gateway_port(revision, candidate, activation)
+                .unwrap()
+        );
+        let status = authority.application_status();
+        assert!(status.records.iter().any(|r| {
+            r.path == ["gateway", "port"]
+                && r.outcome
+                    == zeroclaw_runtime::config_application::ConfigApplicationOutcome::Rejected
+        }));
+        assert_eq!(authority.bound_gateway_port(), None);
+        let (_, replacement, _stop) = fixture(false).await;
+        authority.register_gateway_port(&replacement).unwrap();
+        assert_eq!(authority.bound_gateway_port(), replacement.bound_port());
+        drop(writer);
+        drop(replacement);
+        let writer = authority.begin_config_commit().await.unwrap();
+        let mut repair = writer.current_config();
+        repair.gateway.port = 0;
+        assert!(writer.prepare_gateway_port(&repair).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gateway_port_handoff_local_rpc_refuses_busy_and_moves_on_retry() {
+        use zeroclaw_runtime::rpc::{context::RpcContext, local, session::SessionStore};
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut config, listener, _stop) = fixture(false).await;
+        config.config_path = tmp.path().join("config.toml");
+        config.data_dir = tmp.path().to_owned();
+        let authority = zeroclaw_runtime::LiveConfigAuthority::new(config.clone());
+        authority.register_gateway_port(&listener).unwrap();
+        let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
+            4, 10, 60,
+        ));
+        let sessions = Arc::new(SessionStore::new(16, queue));
+        let ctx = RpcContext::for_authority(&authority, sessions);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let shutting_down = cancel.clone();
+        let server = zeroclaw_spawn::spawn!(async move {
+            local::run_local_listener(ctx, shutting_down, Arc::default(), None).await
+        });
+        let socket = local::socket_path(&config);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !socket.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let edit = || {
+            local::call_local(
+                &config,
+                "config/set",
+                serde_json::json!({"prop":"gateway.port", "value": port.to_string()}),
+            )
+        };
+        let before = authority.published_revision();
+        assert!(edit().await.is_err());
+        assert_eq!(authority.published_revision(), before);
+        assert_eq!(authority.bound_gateway_port(), Some(config.gateway.port));
+        assert!(!config.config_path.exists());
+        drop(busy);
+        edit().await.unwrap();
+        assert_eq!(authority.bound_gateway_port(), Some(port));
+        assert_eq!(authority.live_handle().read().gateway.port, port);
+        let saved: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&config.config_path).unwrap()).unwrap();
+        assert_eq!(saved["gateway"]["port"].as_integer(), Some(i64::from(port)));
+        cancel.cancel();
+        server.await.unwrap().unwrap();
+    }
+}

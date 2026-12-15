@@ -743,11 +743,17 @@ async fn save_and_publish_config_detached(
     revision: zeroclaw_config::live::ConfigRevision,
     mut snapshot: zeroclaw_config::schema::Config,
 ) -> Result<(), JsonRpcError> {
+    let port = commit.prepare_gateway_port(&snapshot).map_err(|e| {
+        rpc_err(
+            INVALID_PARAMS,
+            format!("Gateway port unavailable; nothing saved: {e}"),
+        )
+    })?;
     Box::pin(snapshot.save_dirty())
         .await
         .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config save failed: {e}")))?;
     commit
-        .publish(revision, snapshot)
+        .publish_with_gateway_port(revision, snapshot, port)
         .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config publication failed: {e}")))?;
     Ok(())
 }
