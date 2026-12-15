@@ -57,7 +57,7 @@ fn tools_for_keyword(keyword: &str) -> &'static [&'static str] {
             &["content_search", "glob_search", "web_search_tool"]
         }
         "browser" | "website" | "url" | "http" | "fetch" => &["web_fetch", "web_search_tool"],
-        "image" | "screenshot" | "picture" => &["image_info"],
+        "image" | "screenshot" | "picture" => &["read_image", "image_info"],
         "git" | "commit" | "branch" | "push" | "pull" => &["git_operations", "shell"],
         _ => &[],
     }

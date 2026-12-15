@@ -1,0 +1,566 @@
+use async_trait::async_trait;
+use serde_json::json;
+use std::sync::Arc;
+use zeroclaw_api::media::{
+    MarkerKind, RenderedMarker, image_mime_from_magic, is_provider_image_mime,
+    provider_loadable_image_mime_for,
+};
+use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
+use zeroclaw_config::policy::SecurityPolicy;
+
+use crate::i18n::{get_required_tool_string, get_required_tool_string_with_args};
+
+/// Same byte cap as a user `/attach` upload. A larger file would be declared
+/// and then dropped by provider preparation, which is not "entered into context".
+const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Prompt and native-spec description. The English Fluent key `tool-read-image`
+/// must stay identical so text-protocol and native-tool prompts agree.
+pub const DESCRIPTION: &str = "Load a local image file into visual context so you can see it, the way file_read loads text and a user attachment submits a file. Accepts png, jpeg, webp, and gif whose name and bytes agree. The image is declared as an attachment on this result and sent to vision-capable models on the next call of this turn; it is not written into the result text. Use image_info for metadata only, or file_read with encoding=\"base64\" for raw bytes.";
+
+pub struct ReadImageTool {
+    // Pre-canonicalization path-allowlist enforcement lives in the
+    // PathGuardedTool wrapper. The concrete tool still resolves raw tool
+    // paths and applies the read-side post-canonicalization boundary.
+    security: Arc<SecurityPolicy>,
+}
+
+impl ReadImageTool {
+    pub fn new(security: Arc<SecurityPolicy>) -> Self {
+        Self { security }
+    }
+
+    fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
+        if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+            std::borrow::Cow::Owned(format!(r"\\{rest}"))
+        } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+            std::borrow::Cow::Borrowed(rest)
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        }
+    }
+
+    /// The MIME the vision path will actually send, or a model-facing error.
+    ///
+    /// A declared extension wins in the loader, so a `.png` full of text or a
+    /// `.bmp` whose bytes happen to be a PNG must not earn an attachment. The
+    /// name and the magic bytes have to agree on a provider-accepted format.
+    fn loadable_mime(file_name: &str, path: &str, bytes: &[u8]) -> Result<&'static str, String> {
+        let declared = provider_loadable_image_mime_for(file_name, bytes);
+        let magic = image_mime_from_magic(bytes).filter(|mime| is_provider_image_mime(mime));
+        match (declared, magic) {
+            (Some(declared), Some(magic)) if declared == magic => Ok(declared),
+            (Some(declared), Some(magic)) => Err(get_required_tool_string_with_args(
+                "tool-read-image-error-mismatch",
+                &[("path", path), ("declared", declared), ("actual", magic)],
+            )),
+            (Some(_), None) => Err(get_required_tool_string_with_args(
+                "tool-read-image-error-contents",
+                &[("path", path)],
+            )),
+            (None, _) => Err(get_required_tool_string_with_args(
+                "tool-read-image-error-not-loadable",
+                &[("path", path)],
+            )),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for ReadImageTool {
+    fn name(&self) -> &str {
+        "read_image"
+    }
+
+    fn description(&self) -> &str {
+        DESCRIPTION
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path to the image file (absolute or relative to workspace). png, jpeg, webp, and gif only."
+                }
+            },
+            "required": ["path"]
+        })
+    }
+
+    async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        let path_str = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"param": "path"})),
+                "read_image: missing path parameter"
+            );
+            anyhow::Error::msg(get_required_tool_string(
+                "tool-read-image-error-missing-path",
+            ))
+        })?;
+
+        let full_path = self.security.resolve_tool_path(path_str);
+        let resolved_path = match tokio::fs::canonicalize(&full_path).await {
+            Ok(path) => path,
+            Err(e) => {
+                let error = if e.kind() == std::io::ErrorKind::NotFound {
+                    get_required_tool_string_with_args(
+                        "tool-read-image-error-not-found",
+                        &[("path", path_str)],
+                    )
+                } else {
+                    get_required_tool_string_with_args(
+                        "tool-read-image-error-resolve",
+                        &[("error", &e.to_string())],
+                    )
+                };
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(error),
+                });
+            }
+        };
+
+        if !self.security.is_resolved_path_readable(&resolved_path) {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(get_required_tool_string(
+                    "tool-read-image-error-not-readable",
+                )),
+            });
+        }
+
+        let metadata = tokio::fs::metadata(&resolved_path).await.map_err(|e| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "path": path_str,
+                        "error": format!("{}", e),
+                    })),
+                "read_image: failed to read file metadata"
+            );
+            anyhow::Error::msg(get_required_tool_string_with_args(
+                "tool-read-image-error-metadata",
+                &[("error", &e.to_string())],
+            ))
+        })?;
+
+        if !metadata.is_file() {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(get_required_tool_string_with_args(
+                    "tool-read-image-error-not-file",
+                    &[("path", path_str)],
+                )),
+            });
+        }
+
+        let file_size = metadata.len();
+        if file_size > MAX_IMAGE_BYTES {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(get_required_tool_string_with_args(
+                    "tool-read-image-error-too-large",
+                    &[
+                        ("size", &file_size.to_string()),
+                        ("max", &MAX_IMAGE_BYTES.to_string()),
+                    ],
+                )),
+            });
+        }
+
+        let bytes = tokio::fs::read(&resolved_path).await.map_err(|e| {
+            ::zeroclaw_log::record!(
+                ERROR,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "path": path_str,
+                        "error": format!("{}", e),
+                    })),
+                "read_image: failed to read image file"
+            );
+            anyhow::Error::msg(get_required_tool_string_with_args(
+                "tool-read-image-error-read",
+                &[("error", &e.to_string())],
+            ))
+        })?;
+
+        let file_name = resolved_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(path_str);
+        let format = match Self::loadable_mime(file_name, path_str, &bytes) {
+            Ok(mime) => mime,
+            Err(error) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(error),
+                });
+            }
+        };
+
+        let resolved_display = resolved_path.display().to_string();
+        let marker_path = Self::strip_windows_verbatim_prefix(&resolved_display);
+        // Declared attachment, never marker syntax in the body. A marker in
+        // tool text is prose under the attachment-identity contract and would
+        // not be loaded. The path line keeps the file visible to the model.
+        let output = get_required_tool_string_with_args(
+            "tool-read-image-entered",
+            &[
+                ("path", marker_path.as_ref()),
+                ("format", format),
+                ("size", &file_size.to_string()),
+            ],
+        );
+        Ok(ToolResult {
+            success: true,
+            output: output.into(),
+            error: None,
+        }
+        .with_attachment(RenderedMarker {
+            target: marker_path.into_owned(),
+            kind: MarkerKind::Image,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wrappers::{PathGuardedTool, RateLimitedTool};
+    use std::path::{Component, Path, PathBuf};
+    use tempfile::TempDir;
+    use zeroclaw_config::autonomy::AutonomyLevel;
+    use zeroclaw_config::policy::SecurityPolicy;
+
+    const MINIMAL_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0xE2, 0x21, 0xBC, 0x33, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    fn test_security() -> Arc<SecurityPolicy> {
+        Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: std::env::temp_dir(),
+            workspace_only: false,
+            forbidden_paths: vec![],
+            ..SecurityPolicy::default()
+        })
+    }
+
+    fn workspace_security(workspace: std::path::PathBuf) -> Arc<SecurityPolicy> {
+        Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: workspace,
+            workspace_only: true,
+            ..SecurityPolicy::default()
+        })
+    }
+
+    fn rootless_path(path: &Path) -> PathBuf {
+        let mut relative = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => panic!("test path must not contain parent components"),
+                Component::Normal(part) => relative.push(part),
+            }
+        }
+        relative
+    }
+
+    async fn expected_marker_path(path: &Path) -> String {
+        let canonical = tokio::fs::canonicalize(path).await.unwrap();
+        let display = canonical.display().to_string();
+        ReadImageTool::strip_windows_verbatim_prefix(&display).into_owned()
+    }
+
+    fn wrapped_tool(workspace: std::path::PathBuf) -> Box<dyn Tool> {
+        let security = workspace_security(workspace);
+        Box::new(RateLimitedTool::new(
+            PathGuardedTool::new(ReadImageTool::new(security.clone()), security.clone()),
+            security,
+        ))
+    }
+
+    #[test]
+    fn read_image_tool_name() {
+        let tool = ReadImageTool::new(test_security());
+        assert_eq!(tool.name(), "read_image");
+    }
+
+    #[test]
+    fn read_image_tool_description_names_the_context_contract() {
+        let tool = ReadImageTool::new(test_security());
+        assert!(tool.description().contains("visual context"));
+        assert!(tool.description().contains("file_read"));
+        assert!(tool.description().contains("attachment"));
+        assert!(!tool.description().contains("[IMAGE:"));
+    }
+
+    #[test]
+    fn read_image_tool_schema_is_path_only() {
+        let tool = ReadImageTool::new(test_security());
+        let schema = tool.parameters_schema();
+        assert!(schema["properties"]["path"].is_object());
+        assert!(schema["properties"]["include_base64"].is_null());
+        let required = schema["required"].as_array().unwrap();
+        assert!(required.contains(&json!("path")));
+    }
+
+    #[test]
+    fn strip_verbatim_disk_prefix() {
+        assert_eq!(
+            ReadImageTool::strip_windows_verbatim_prefix(r"\\?\C:\Users\me\Downloads\a.png"),
+            r"C:\Users\me\Downloads\a.png"
+        );
+    }
+
+    #[test]
+    fn strip_verbatim_unc_prefix() {
+        assert_eq!(
+            ReadImageTool::strip_windows_verbatim_prefix(r"\\?\UNC\server\share\pic.png"),
+            r"\\server\share\pic.png"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_missing_path() {
+        let tool = ReadImageTool::new(test_security());
+        let result = tool.execute(json!({})).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn execute_nonexistent_file() {
+        let tool = ReadImageTool::new(test_security());
+        let result = tool
+            .execute(json!({"path": "/tmp/nonexistent_read_image_xyz.png"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.error.as_ref().unwrap().contains("not found"));
+    }
+
+    #[tokio::test]
+    async fn execute_png_declares_an_image_attachment() {
+        let dir = TempDir::new().unwrap();
+        let png_path = dir.path().join("test.png");
+        tokio::fs::write(&png_path, MINIMAL_PNG).await.unwrap();
+
+        let tool = ReadImageTool::new(test_security());
+        let result = tool
+            .execute(json!({"path": png_path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert!(result.output.contains("image/png"));
+        assert!(!result.output.contains("data:"));
+        assert!(!result.output.contains("[IMAGE:"));
+        let marker_path = expected_marker_path(&png_path).await;
+        assert_eq!(
+            result.output.attachments(),
+            &[RenderedMarker {
+                target: marker_path.clone(),
+                kind: MarkerKind::Image,
+            }]
+        );
+        assert!(result.output.contains(&marker_path));
+    }
+
+    #[tokio::test]
+    async fn execute_accepts_jpeg_gif_and_webp_magic() {
+        let dir = TempDir::new().unwrap();
+        let cases: &[(&str, &[u8])] = &[
+            ("photo.jpg", b"\xFF\xD8\xFF\xE0"),
+            ("anim.gif", b"GIF89a"),
+            ("still.webp", b"RIFF\x00\x00\x00\x00WEBP"),
+        ];
+        let tool = ReadImageTool::new(test_security());
+        for (name, bytes) in cases {
+            let path = dir.path().join(name);
+            tokio::fs::write(&path, bytes).await.unwrap();
+            let result = tool
+                .execute(json!({"path": path.to_string_lossy()}))
+                .await
+                .unwrap();
+            assert!(result.success, "{name}: {:?}", result.error);
+            assert_eq!(result.output.attachments().len(), 1, "{name}");
+            assert_eq!(result.output.attachments()[0].kind, MarkerKind::Image);
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_bmp_without_attaching() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("pic.bmp");
+        tokio::fs::write(&path, b"BM\x00\x00").await.unwrap();
+        let tool = ReadImageTool::new(test_security());
+        let result = tool
+            .execute(json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.output.attachments().is_empty());
+        let error = result.error.unwrap();
+        assert!(
+            error.contains("vision-loadable") || error.contains("png, jpeg, webp"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_text_named_as_png() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("notes.png");
+        tokio::fs::write(&path, b"not an image").await.unwrap();
+        let tool = ReadImageTool::new(test_security());
+        let result = tool
+            .execute(json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.output.attachments().is_empty());
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_extension_that_disagrees_with_magic() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("photo.png");
+        tokio::fs::write(&path, b"\xFF\xD8\xFF\xE0").await.unwrap();
+        let tool = ReadImageTool::new(test_security());
+        let result = tool
+            .execute(json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.output.attachments().is_empty());
+        assert!(result.error.unwrap().contains("image/jpeg"));
+    }
+
+    #[tokio::test]
+    async fn execute_accepts_extensionless_png_by_magic() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("clipboard");
+        tokio::fs::write(&path, MINIMAL_PNG).await.unwrap();
+        let tool = ReadImageTool::new(test_security());
+        let result = tool
+            .execute(json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.output.attachments().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_directory() {
+        let dir = TempDir::new().unwrap();
+        let tool = ReadImageTool::new(test_security());
+        let result = tool
+            .execute(json!({"path": dir.path().to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("not a file"));
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_oversized_file_before_reading_bytes() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("huge.png");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_IMAGE_BYTES + 1).unwrap();
+        let tool = ReadImageTool::new(test_security());
+        let result = tool
+            .execute(json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("too large"));
+        assert!(result.output.attachments().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wrapped_blocks_external_absolute_path() {
+        let workspace = std::env::temp_dir().join("zeroclaw_read_image_wrap");
+        let _ = std::fs::create_dir_all(&workspace);
+        let tool = wrapped_tool(workspace);
+
+        #[cfg(unix)]
+        let target = "/etc/passwd";
+        #[cfg(windows)]
+        let target = {
+            let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            format!(r"{sysroot}\System32\drivers\etc\hosts")
+        };
+
+        let result = tool.execute(json!({"path": target})).await.unwrap();
+        assert!(!result.success, "external path must be blocked");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Path blocked"),
+            "expected 'Path blocked' error, got: {:?}",
+            result.error
+        );
+    }
+
+    #[tokio::test]
+    async fn wrapped_blocks_path_traversal() {
+        let workspace = std::env::temp_dir().join("zeroclaw_read_image_trav");
+        let _ = std::fs::create_dir_all(&workspace);
+        let tool = wrapped_tool(workspace);
+        let result = tool
+            .execute(json!({"path": "../../../etc/passwd"}))
+            .await
+            .unwrap();
+        assert!(!result.success, "path traversal must be blocked");
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Path blocked"),
+            "expected 'Path blocked' error, got: {:?}",
+            result.error
+        );
+    }
+
+    #[tokio::test]
+    async fn wrapped_relative_path_attaches_the_canonical_absolute_path() {
+        let root = TempDir::new().unwrap();
+        let workspace = root.path().join("zeroclaw-data").join("workspace");
+        let images_dir = workspace.join("images");
+        tokio::fs::create_dir_all(&images_dir).await.unwrap();
+        let png_path = images_dir.join("one.png");
+        tokio::fs::write(&png_path, MINIMAL_PNG).await.unwrap();
+
+        let workspace_prefixed = rootless_path(&workspace).join("images").join("one.png");
+        let tool = wrapped_tool(workspace);
+        let result = tool
+            .execute(json!({"path": workspace_prefixed.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        let marker_path = expected_marker_path(&png_path).await;
+        assert_eq!(result.output.attachments()[0].target, marker_path);
+        assert!(marker_path.starts_with('/') || marker_path.contains(":\\"));
+    }
+}

@@ -2063,7 +2063,7 @@ pub async fn run_with_capability_source(
             ),
             (
                 "file_read",
-                "Read file contents. Use when: inspecting project files, configs, logs. Don't use when: a targeted search is enough.",
+                "Read file contents. Use when: inspecting project files, configs, logs. Don't use when: a targeted search is enough, or the file is an image (use read_image to view png, jpeg, webp, and gif).",
             ),
             (
                 "file_write",
@@ -2116,6 +2116,10 @@ pub async fn run_with_capability_source(
         "image_info",
         "Read image file metadata (format, dimensions, size) and optionally base64-encode it. Use when: inspecting images, preparing visual data for analysis.",
     ));
+        tool_descs.push((
+            "read_image",
+            "Load a png, jpeg, webp, or gif into visual context so you can see it. Use when: you need to look at an image file. Don't use when: you only need metadata (image_info) or raw bytes (file_read encoding=base64).",
+        ));
         if config.browser.enabled {
             tool_descs.push((
                 "browser_open",
@@ -4149,6 +4153,10 @@ async fn process_message_inner(
             ),
             ("screenshot", "Capture a screenshot."),
             ("image_info", "Read image metadata."),
+            (
+                "read_image",
+                "Load a png, jpeg, webp, or gif into visual context.",
+            ),
         ];
         if crate::skills::skills_require_read_tool(&skills, eff_prompt_injection_mode) {
             tool_descs.push((
