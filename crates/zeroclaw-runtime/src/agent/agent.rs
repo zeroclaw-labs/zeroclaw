@@ -6009,7 +6009,7 @@ impl Agent {
 /// config-backed provider source's switch recipe is this function, so an
 /// agent built from supplied config-backed capabilities switches exactly as
 /// an adapter-built agent does.
-pub(crate) fn config_switch_provider(
+pub fn config_switch_provider(
     config: &Config,
     agent_alias: &str,
     new_model_provider: &str,
