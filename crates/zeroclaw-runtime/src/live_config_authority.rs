@@ -1658,7 +1658,22 @@ impl ConfigCommit {
         }
         // New registrations wait for this writer. If the loop exits during
         // persistence its sender slot still follows the committed token.
-        Ok(Some(activate))
+        let revision = self
+            .next_revision()
+            .map_err(|_| "Config revision unavailable")?;
+        let live = self.live.clone();
+        let results = self.application_results.clone();
+        let path = path.clone();
+        Ok(Some(Box::new(move || {
+            let mut ledger = results.lock();
+            if live.published_revision() != revision {
+                return;
+            }
+            activate();
+            if identity.upgrade().is_some() {
+                ledger.confirm_daemon_handover(revision, path);
+            }
+        })))
     }
 
     pub(crate) fn register_application(

@@ -11176,6 +11176,19 @@ mod tests {
                         .publish(commit.next_revision().unwrap(), next)
                         .unwrap();
                     ready();
+                    let status = authority.application_status();
+                    let record = status
+                        .records
+                        .iter()
+                        .find(|record| {
+                            record.path == ["channels", "telegram", "fixture", "bot_token"]
+                        })
+                        .expect("published token change");
+                    assert_eq!(record.revision, status.published_revision);
+                    assert_eq!(
+                        serde_json::to_value(record.outcome).unwrap(),
+                        "applied_live"
+                    );
                 } else {
                     while channel.listener_health() != Some(ListenerHealth::Healthy) {
                         tokio::time::sleep(Duration::from_millis(10)).await;
