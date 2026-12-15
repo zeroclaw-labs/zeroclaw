@@ -3284,7 +3284,10 @@ fn supervised_config_set(config: &Config, path: &str) -> bool {
         return true;
     }
     match path {
-        "pacing.step_timeout_secs"
+        "gateway.port"
+        | "knowledge.enabled"
+        | "memory.backend"
+        | "pacing.step_timeout_secs"
         | "cost.daily_limit_usd"
         | "cost.monthly_limit_usd"
         | "scheduler.max_concurrent"
@@ -3301,6 +3304,26 @@ fn supervised_config_set(config: &Config, path: &str) -> bool {
         | "knowledge.max_nodes"
         | "observability.log_persistence_max_entries" => return true,
         _ => {}
+    }
+    if let Some(alias) = path
+        .strip_prefix("channels.telegram.")
+        .and_then(|rest| rest.strip_suffix(".bot_token"))
+    {
+        return !alias.is_empty()
+            && !alias.contains('.')
+            && config
+                .channels
+                .telegram
+                .get(alias)
+                .is_some_and(|channel| channel.enabled);
+    }
+    if let Some((alias, field)) = path
+        .strip_prefix("risk_profiles.")
+        .and_then(|rest| rest.split_once('.'))
+    {
+        return !alias.is_empty()
+            && config.risk_profiles.contains_key(alias)
+            && matches!(field, "allowed_commands" | "forbidden_paths");
     }
     if let Some(rest) = path.strip_prefix("runtime_profiles.")
         && let Some((alias, field)) = rest.split_once('.')
@@ -20904,6 +20927,49 @@ mod tests {
 
     #[test]
     #[cfg(feature = "agent-runtime")]
+    fn config_set_routes_existing_handover_inputs_without_expanding_the_whole_section() {
+        let mut cfg = Config::default();
+        cfg.risk_profiles.insert(
+            "desk".into(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
+        cfg.channels.telegram.insert(
+            "news".into(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
+                ..zeroclaw_config::schema::TelegramConfig::default()
+            },
+        );
+        let token_path = "channels.telegram.news.bot_token";
+        assert!(Config::prop_is_secret(token_path));
+        for path in [
+            "gateway.port",
+            "knowledge.enabled",
+            "memory.backend",
+            token_path,
+            "risk_profiles.desk.allowed_commands",
+            "risk_profiles.desk.forbidden_paths",
+        ] {
+            assert!(supervised_config_set(&cfg, path), "{path}");
+        }
+        for path in [
+            "gateway.host",
+            "gateway.port.extra",
+            "knowledge.db_path",
+            "memory.backend.extra",
+            "channels.telegram.unknown.bot_token",
+            "channels.telegram.news.other.bot_token",
+            "channels.telegram.news.api_base_url",
+            "risk_profiles.missing.allowed_commands",
+            "risk_profiles.desk.allowed_commands.extra",
+            "risk_profiles.desk.auto_approve",
+        ] {
+            assert!(!supervised_config_set(&cfg, path), "{path}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
     fn config_set_routes_delivery_edits_only_for_existing_channels() {
         let mut cfg = Config::default();
         let path = "channels.telegram.news.rich_messages";
@@ -20973,7 +21039,6 @@ mod tests {
             "plugins.entries.missing.egress_hosts",
             "providers.models.other.local.temperature",
             "heartbeat.enabled",
-            "knowledge.enabled",
             "observability.log_persistence",
             "scheduler.enabled",
             "reliability.provider_retries",
