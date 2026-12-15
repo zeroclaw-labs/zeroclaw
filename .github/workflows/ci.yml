@@ -180,6 +180,9 @@ jobs:
       - name: Test early Apple release credential validation
         run: python3 scripts/release/apple_preflight_test.py
 
+      - name: Test macOS CLI signing and publication
+        run: python3 scripts/release/sign_macos_cli_test.py
+
       - name: Test monthly outdated result classification
         run: bash scripts/ci/monthly_outdated_result.test.sh
 
