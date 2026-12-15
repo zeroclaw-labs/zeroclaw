@@ -18,9 +18,10 @@ use regex::Regex;
 use zeroclaw_tools::inventory::is_builtin_tool_name;
 
 /// Source trees scanned, relative to the repository root.
-const SOURCE_TREES: [&str; 2] = [
+const SOURCE_TREES: [&str; 3] = [
     "crates/zeroclaw-tools/src",
     "crates/zeroclaw-runtime/src/tools",
+    "crates/zeroclaw-runtime/src/cron/tools",
 ];
 
 /// First-party tools with a literal name that stay out of the inventory, and why.

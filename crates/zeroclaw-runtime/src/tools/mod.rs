@@ -7,13 +7,9 @@ pub mod attribution;
     feature = "tool-opencode-cli"
 ))]
 pub(crate) mod coding_cli_executor;
-pub mod cron_add;
-pub(crate) mod cron_common;
-pub mod cron_list;
-pub mod cron_remove;
-pub mod cron_run;
-pub mod cron_runs;
-pub mod cron_update;
+pub use crate::cron::tools::{
+    cron_add, cron_list, cron_remove, cron_run, cron_runs, cron_update, schedule,
+};
 pub mod delegate;
 mod delegate_activity;
 mod delegate_progress;
@@ -25,7 +21,6 @@ pub mod param_options;
 pub(crate) mod plugin_wake;
 pub mod read_skill;
 mod runtime_command_error;
-pub mod schedule;
 pub mod scoped;
 pub mod security_ops;
 pub mod send_message_to_peer;
@@ -2234,70 +2229,30 @@ fn all_tools_with_runtime_on_thread(
             security.clone(),
         ))
     );
-    register_tool!(
-        "cron_add",
-        Arc::new(CronAddTool::new_with_runtime(
-            config.clone(),
-            security.clone(),
-            agent_alias,
-            runtime.clone(),
-        ))
-    );
-    register_tool!(
-        "cron_list",
-        Arc::new(CronListTool::new(config.clone(), agent_alias))
-    );
-    register_tool!(
-        "cron_remove",
-        Arc::new(CronRemoveTool::new(
-            config.clone(),
-            security.clone(),
-            agent_alias,
-        ))
-    );
-    register_tool!(
-        "cron_update",
-        Arc::new(CronUpdateTool::new_with_runtime(
-            config.clone(),
-            security.clone(),
-            agent_alias,
-            runtime.clone(),
-        ))
-    );
-    register_tool!("cron_run", {
-        let tool = CronRunTool::new_with_runtime_and_capability(
-            config.clone(),
-            security.clone(),
-            agent_alias,
-            runtime.clone(),
-            execution_capability.clone(),
-        );
-        capability_slots.push(tool.capabilities_slot());
-        Arc::new(tool)
-    });
-    register_tool!(
-        "cron_runs",
-        Arc::new(CronRunsTool::new(config.clone(), agent_alias))
+    let cron_request = crate::ports::cron::CronToolBuildRequest {
+        config: &config,
+        root_config_shared: &root_config_shared,
+        security,
+        agent_alias,
+        runtime: &runtime,
+        execution_capability: execution_capability.clone(),
+        has_shell_access,
+    };
+    let cron_port = crate::ports::cron::cron_port();
+    cron_port.register_cron_tools(
+        &cron_request,
+        &mut |name| select_tool!(name),
+        &mut |tool| tool_arcs.push(tool),
+        &mut |slot| capability_slots.push(slot),
     );
     register_tool!("memory_store", construct_memory(NativeMemoryKind::Store));
     register_tool!("memory_recall", construct_memory(NativeMemoryKind::Recall));
     register_tool!("memory_forget", construct_memory(NativeMemoryKind::Forget));
     register_tool!("memory_export", construct_memory(NativeMemoryKind::Export));
     register_tool!("memory_purge", construct_memory(NativeMemoryKind::Purge));
-    // `schedule` creates shell-only jobs, so it needs a shell like `shell` does.
-    if has_shell_access {
-        register_tool!(
-            "schedule",
-            Arc::new(ScheduleTool::new_with_runtime(
-                security.clone(),
-                Arc::clone(&root_config_shared),
-                agent_alias,
-                runtime.clone(),
-            ))
-        );
-    } else {
-        let _ = select_tool!("schedule");
-    }
+    cron_port.register_schedule_tool(&cron_request, &mut |name| select_tool!(name), &mut |tool| {
+        tool_arcs.push(tool)
+    });
     register_tool!("spawn_subagent", {
         let tool = SpawnSubagentTool::new(
             Arc::clone(&root_config_shared),

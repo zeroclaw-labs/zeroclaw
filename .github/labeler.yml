@@ -486,13 +486,13 @@
 "tool:cron":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/tools/cron_add.rs"
-          - "crates/zeroclaw-runtime/src/tools/cron_common.rs"
-          - "crates/zeroclaw-runtime/src/tools/cron_list.rs"
-          - "crates/zeroclaw-runtime/src/tools/cron_remove.rs"
-          - "crates/zeroclaw-runtime/src/tools/cron_run.rs"
-          - "crates/zeroclaw-runtime/src/tools/cron_runs.rs"
-          - "crates/zeroclaw-runtime/src/tools/cron_update.rs"
+          - "crates/zeroclaw-runtime/src/cron/tools/cron_add.rs"
+          - "crates/zeroclaw-runtime/src/cron/tools/cron_common.rs"
+          - "crates/zeroclaw-runtime/src/cron/tools/cron_list.rs"
+          - "crates/zeroclaw-runtime/src/cron/tools/cron_remove.rs"
+          - "crates/zeroclaw-runtime/src/cron/tools/cron_run.rs"
+          - "crates/zeroclaw-runtime/src/cron/tools/cron_runs.rs"
+          - "crates/zeroclaw-runtime/src/cron/tools/cron_update.rs"
 
 "tool:delegate":
   - changed-files:
