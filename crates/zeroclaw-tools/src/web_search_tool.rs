@@ -615,16 +615,7 @@ impl WebSearchTool {
                 || self.admit_codex_dispatch(&selection, reservation),
             )
             .await
-            .map_err(|err| {
-                use zeroclaw_providers::openai_codex::search::SearchCredentialError as Reason;
-                let key = match err.downcast_ref::<Reason>() {
-                    Some(Reason::Expired) => "tool-web-search-tool-error-codex-expired",
-                    Some(Reason::Reauthenticate) => "tool-web-search-tool-error-codex-reauth",
-                    Some(Reason::External) => "tool-web-search-tool-error-codex-external",
-                    None => return err,
-                };
-                anyhow::Error::msg(get_required_tool_string(key))
-            })?;
+            .map_err(codex_search_failure)?;
         Ok(ToolResult::ok(serde_json::to_string(&result)?))
     }
 
@@ -2788,6 +2779,20 @@ const DUCKDUCKGO_BLOCK_MESSAGE_KEY: &str = "tool-web-search-tool-error-duckduckg
 static DUCKDUCKGO_BLOCK_MESSAGE: LazyLock<String> =
     LazyLock::new(|| crate::i18n::get_required_tool_string(DUCKDUCKGO_BLOCK_MESSAGE_KEY));
 
+fn codex_search_failure(err: anyhow::Error) -> anyhow::Error {
+    use zeroclaw_providers::openai_codex::search::SearchError;
+    let key = match err.downcast_ref::<SearchError>() {
+        Some(SearchError::RateLimited) => {
+            return http_search_failure("codex", reqwest::StatusCode::TOO_MANY_REQUESTS);
+        }
+        Some(SearchError::Expired) => "tool-web-search-tool-error-codex-expired",
+        Some(SearchError::Reauthenticate) => "tool-web-search-tool-error-codex-reauth",
+        Some(SearchError::External) => "tool-web-search-tool-error-codex-external",
+        None => return err,
+    };
+    anyhow::Error::msg(get_required_tool_string(key))
+}
+
 /// Fluent key for the HTTP 429 guidance.
 const RATE_LIMITED_HINT_KEY: &str = "tool-web-search-tool-error-rate-limited";
 
@@ -3194,6 +3199,22 @@ fn read_searxng_ca_pem(path: &str) -> anyhow::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_search_uses_shared_guidance_only_for_provider_rate_limits() {
+        use zeroclaw_providers::openai_codex::search::SearchError;
+        let msg = codex_search_failure(SearchError::RateLimited.into()).to_string();
+        assert_eq!(
+            msg,
+            http_search_failure("codex", reqwest::StatusCode::TOO_MANY_REQUESTS).to_string()
+        );
+        assert!(msg.contains("Do not retry or rephrase"), "{msg}");
+        let other = "Codex search returned HTTP 503";
+        assert_eq!(
+            codex_search_failure(anyhow::Error::msg(other)).to_string(),
+            other
+        );
+    }
 
     #[tokio::test]
     async fn codex_search_failure_log_omits_query() {

@@ -1335,6 +1335,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_search_rate_limit_is_typed_without_retry_or_body() {
+        use super::super::search::SearchError;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _proxy = crate::RuntimeProxyTestGuard::acquire().await;
+        let dir = tempfile::tempdir().unwrap();
+        store_profile(&dir, "research", FAKE_ACCOUNT, true).await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().fallback({
+            let hits = hits.clone();
+            move || async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::TOO_MANY_REQUESTS, "private response marker")
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/responses", listener.local_addr().unwrap());
+        let server =
+            zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await.unwrap() });
+        let error = provider_in(&dir, Some("research"))
+            .search_web_at(
+                &url,
+                "test-model",
+                "private query marker",
+                1,
+                Duration::from_secs(5),
+                || Ok(()),
+            )
+            .await
+            .unwrap_err();
+        server.abort();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            error.downcast_ref::<SearchError>(),
+            Some(SearchError::RateLimited)
+        ));
+        assert_eq!(format!("{error:#}"), "Codex search returned HTTP 429");
+    }
+
+    #[tokio::test]
     async fn explicit_search_does_not_change_the_active_usage_account() {
         let _proxy = crate::RuntimeProxyTestGuard::acquire().await;
         let dir = tempfile::tempdir().unwrap();
