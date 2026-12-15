@@ -4866,7 +4866,7 @@ mod tests {
         let candidate = if ask_user {
             let heading =
                 zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-input-heading");
-            format!("{heading}\n{question}\n1. Client\n2. Server")
+            format!("{heading}\n{question}\n\n1. Client\n2. Server")
         } else {
             question.to_owned()
         };
