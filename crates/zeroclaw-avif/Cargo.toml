@@ -3,10 +3,10 @@ name = "zeroclaw-avif"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Opt-in AVIF-to-PNG transcode for read_image. Not built on Windows."
+description = "Opt-in AVIF-to-PNG transcode for read_image. Linked only on non-Windows builds."
 repository.workspace = true
 homepage.workspace = true
-publish = false
+publish = true
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "avif-native"] }
