@@ -1992,16 +1992,99 @@ impl StrictHeredocScan {
 
 fn heredoc_interpreter_runs_stdin(executable: &str, args: &[String]) -> bool {
     let base = command_basename_for_shell(executable, ShellDialect::Posix);
-    match base {
-        "python" | "python3" | "node" | "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh" | "fish" => {
-            let args = match args {
-                [end_of_options, rest @ ..] if end_of_options == "--" => rest,
-                _ => args,
-            };
-            args.first()
-                .is_none_or(|arg| arg.is_empty() || arg.starts_with('-') || arg == "/dev/stdin")
+    if !matches!(
+        base,
+        "python" | "python3" | "node" | "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh" | "fish"
+    ) {
+        return false;
+    }
+    let shell = matches!(base, "sh" | "bash" | "dash" | "ash" | "ksh" | "zsh");
+    let is_stdin = |operand: &str| matches!(operand, "" | "-" | "/dev/stdin");
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return args.next().is_none_or(is_stdin);
         }
-        _ => false,
+        if is_stdin(arg) {
+            return true;
+        }
+        if !arg.starts_with('-') && !(shell && arg.starts_with('+')) {
+            return false;
+        }
+        match interpreter_option_takes_value(base, arg) {
+            Some(false) => {}
+            Some(true) if args.next().is_some() => {}
+            // An option can force stdin, or consume what looks like a script.
+            _ => return true,
+        }
+    }
+    true
+}
+
+fn interpreter_option_takes_value(base: &str, arg: &str) -> Option<bool> {
+    let (option, inline_value) = arg
+        .split_once('=')
+        .map_or((arg, false), |(name, _)| (name, true));
+    match base {
+        "python" | "python3" if option == "--check-hash-based-pycs" => Some(!inline_value),
+        "python" | "python3" => {
+            let mut flags = arg.strip_prefix('-')?.bytes().peekable();
+            while let Some(flag) = flags.next() {
+                match flag {
+                    b'W' | b'X' | b'Q' => return Some(flags.peek().is_none()),
+                    b'b' | b'B' | b'd' | b'E' | b'I' | b'O' | b'P' | b'q' | b's' | b'S' | b'u'
+                    | b'v' | b'x' => {}
+                    _ => return None,
+                }
+            }
+            Some(false)
+        }
+        "node" => match option {
+            "-r"
+            | "--require"
+            | "--import"
+            | "-C"
+            | "--conditions"
+            | "--loader"
+            | "--experimental-loader"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "--input-type"
+            | "--max-old-space-size" => Some(!inline_value),
+            "--trace-warnings"
+            | "--no-warnings"
+            | "--trace-deprecation"
+            | "--no-deprecation"
+            | "--enable-source-maps"
+            | "--experimental-vm-modules"
+            | "--inspect"
+            | "--inspect-brk"
+            | "--check" => Some(false),
+            _ => None,
+        },
+        "fish" => match option {
+            "--no-config" | "-N" | "--login" | "-l" | "--no-execute" | "-n" => Some(false),
+            "--debug" | "-d" | "--debug-output" | "-o" | "--profile" | "-p" => Some(!inline_value),
+            _ => None,
+        },
+        _ if base == "bash" && matches!(option, "--init-file" | "--rcfile") => Some(!inline_value),
+        _ if base == "bash" && matches!(arg, "--noprofile" | "--norc" | "--posix" | "--login") => {
+            Some(false)
+        }
+        _ => {
+            let mut flags = arg.strip_prefix(['-', '+'])?.bytes().peekable();
+            flags.peek()?;
+            while let Some(flag) = flags.next() {
+                match flag {
+                    b'o' if flags.peek().is_none() => return Some(true),
+                    b'O' if base == "bash" && flags.peek().is_none() => return Some(true),
+                    b'a' | b'e' | b'f' | b'h' | b'l' | b'm' | b'n' | b't' | b'u' | b'v' | b'x'
+                    | b'C' => {}
+                    _ => return None,
+                }
+            }
+            Some(false)
+        }
     }
 }
 
@@ -9709,6 +9792,50 @@ mod tests {
         assert!(!policy.is_command_allowed("sh <<'EOF'\necho hello\nEOF"));
         assert!(policy.is_command_allowed("sh script.sh <<'EOF'\nhello world\nEOF"));
         assert!(!policy.is_command_allowed("custom <<'EOF'\nprint(1)\nEOF"));
+    }
+
+    #[test]
+    fn named_interpreter_scripts_accept_literal_heredocs_after_options() {
+        let policy = SecurityPolicy {
+            allowed_commands: vec!["python3".into(), "node".into(), "bash".into()],
+            ..SecurityPolicy::default()
+        };
+        for command in [
+            "python3 -u script.py <<'EOF'\nhello\nEOF",
+            "python3 -uW ignore -X dev script.py <<'EOF'\nhello\nEOF",
+            "python3 -Wignore -- script.py <<'EOF'\nhello\nEOF",
+            "node --trace-warnings app.js <<'EOF'\nhello\nEOF",
+            "node -r preload.cjs app.js <<'EOF'\nhello\nEOF",
+            "node --require=preload.cjs app.js <<'EOF'\nhello\nEOF",
+            "bash -x -o errexit script.sh <<'EOF'\nhello\nEOF",
+        ] {
+            assert!(policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn interpreter_options_do_not_hide_stdin_programs() {
+        let policy = SecurityPolicy {
+            allowed_commands: vec!["python3".into(), "node".into(), "bash".into()],
+            ..SecurityPolicy::default()
+        };
+        for command in [
+            "python3 -u - <<'EOF'\npass\nEOF",
+            "python3 -u <<'EOF'\npass\nEOF",
+            "python3 -W ignore <<'EOF'\npass\nEOF",
+            "python3 -X dev -- - <<'EOF'\npass\nEOF",
+            "python3 -u /dev/stdin <<'EOF'\npass\nEOF",
+            "python3 -Biu script.py <<'EOF'\npass\nEOF",
+            "node --trace-warnings - <<'EOF'\n1 + 1\nEOF",
+            "node --require preload.cjs <<'EOF'\n1 + 1\nEOF",
+            "node --require=preload.cjs <<'EOF'\n1 + 1\nEOF",
+            "node -i app.js <<'EOF'\n1 + 1\nEOF",
+            "bash -x <<'EOF'\necho hello\nEOF",
+            "bash -o errexit <<'EOF'\necho hello\nEOF",
+            "bash -xs script.sh <<'EOF'\necho hello\nEOF",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
     }
 
     #[test]
