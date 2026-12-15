@@ -9452,6 +9452,79 @@ mod tests {
     }
 
     #[test]
+    fn quoted_heredoc_bodies_are_literal_data() {
+        let policy = SecurityPolicy::default();
+        for command in [
+            "cat <<'EOF'\nprint(\"hi\")\nEOF",
+            "cat <<\"EOF\"\nprint(\"hi\")\nEOF",
+            "cat <<-'EOF'\n\tprint(\"hi\")\n\tEOF",
+            "git apply <<'EOF'\n--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-def add(a, b): return a - b\n+def add(a, b): return a + b\nEOF",
+            "cat <<'EOF'\na * b\nEOF",
+            "cat <<'EOF'\n$HOME\nEOF",
+            "cat <<'A' <<'B'\n(\"unterminated\nA\n$HOME\nB\necho done",
+            "echo before; cat <<'EOF'\nprint(1)\nEOF\necho after",
+        ] {
+            assert!(policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn unquoted_heredoc_bodies_keep_strict_checks() {
+        let policy = SecurityPolicy::default();
+        assert!(policy.is_command_allowed("cat <<EOF\nhello world\nEOF"));
+        for command in [
+            "cat <<EOF\nprint(\"hi\")\nEOF",
+            "git apply <<EOF\n--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-def add(a, b): return a - b\n+def add(a, b): return a + b\nEOF",
+            "cat <<EOF\na * b\nEOF",
+            "cat <<EOF\n$HOME\nEOF",
+            "cat <<EOF\n$(echo expanded)\nEOF",
+            "cat <<'LITERAL' <<EOF\nprint(1)\nLITERAL\n$HOME\nEOF",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn commands_around_quoted_heredocs_remain_checked() {
+        let policy = SecurityPolicy::default();
+        for command in [
+            "rm -rf / ; cat <<'EOF'\nprint(1)\nEOF",
+            "cat <<'EOF'; rm -rf /\nprint(1)\nEOF",
+            "cat <<'EOF'\nprint(1)\nEOF\nrm -rf /",
+            "cat $(echo unsafe) <<'EOF'\nprint(1)\nEOF",
+            "cat <<-'EOF'\n\tprint(1)\n\tEOF\nrm -rf /",
+            "cat <<'EOF'\n\"\nEOF\necho $HOME",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn interpreters_cannot_read_a_literal_heredoc_as_a_program() {
+        let policy = SecurityPolicy::default();
+        for command in [
+            "python3 - <<'EOF'\nprint(1)\nEOF",
+            "python3 - <<'EOF'\npass\nEOF",
+            "python3 <<'EOF'\npass\nEOF",
+            "node - <<'EOF'\n1 + 1\nEOF",
+            "node <<'EOF'\n1 + 1\nEOF",
+            "<<'EOF' python3 -\npass\nEOF",
+        ] {
+            assert!(!policy.is_command_allowed(command), "{command:?}");
+        }
+        assert!(policy.is_command_allowed("cat <<'EOF'\nprint(1)\nEOF\npython3 script.py"));
+        assert!(policy.is_command_allowed("python3 script.py <<'EOF'\nhello world\nEOF"));
+
+        let policy = SecurityPolicy {
+            allowed_commands: vec!["patch".into(), "sh".into(), "custom".into()],
+            ..policy
+        };
+        assert!(policy.is_command_allowed("patch <<'EOF'\nprint(1)\nEOF"));
+        assert!(!policy.is_command_allowed("sh <<'EOF'\necho hello\nEOF"));
+        assert!(!policy.is_command_allowed("custom <<'EOF'\nprint(1)\nEOF"));
+    }
+
+    #[test]
     fn redirect_helper_unit_tests() {
         assert!(!contains_unquoted_input_redirect(
             "cat << 'EOF'",
