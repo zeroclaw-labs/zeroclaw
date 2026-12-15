@@ -649,23 +649,9 @@ impl QdrantMemory {
     /// so this returns `true` on success regardless of how many points
     /// were touched.
     async fn delete_points_matching(&self, fields: &[(&str, &str)]) -> Result<bool> {
-        self.delete_points_matching_except(fields, None).await
-    }
-
-    /// Like [`Self::delete_points_matching`], but keeps the point whose ID is
-    /// `keep_id`. Used after an upsert to drop the points it replaces.
-    async fn delete_points_matching_except(
-        &self,
-        fields: &[(&str, &str)],
-        keep_id: Option<&str>,
-    ) -> Result<bool> {
         self.ensure_initialized().await?;
 
-        let mut filter = Self::must_filter(fields);
-        if let Some(keep_id) = keep_id {
-            filter["must_not"] = serde_json::json!([{"has_id": [keep_id]}]);
-        }
-        let delete_body = serde_json::json!({"filter": filter});
+        let delete_body = serde_json::json!({"filter": Self::must_filter(fields)});
         let resp = self
             .request(
                 reqwest::Method::POST,
@@ -684,6 +670,77 @@ impl QdrantMemory {
         }
 
         Ok(true)
+    }
+
+    /// IDs of every point matching every `(field, value)` filter pair.
+    async fn point_ids_matching(&self, fields: &[(&str, &str)]) -> Result<Vec<serde_json::Value>> {
+        self.ensure_initialized().await?;
+
+        let mut ids = Vec::new();
+        let mut next_offset: Option<serde_json::Value> = None;
+        loop {
+            let mut scroll_body = serde_json::json!({
+                "filter": Self::must_filter(fields),
+                "limit": 256,
+                "with_payload": false,
+                "with_vector": false,
+            });
+            if let Some(ref offset) = next_offset {
+                scroll_body["offset"] = offset.clone();
+            }
+
+            let resp = self
+                .request(
+                    reqwest::Method::POST,
+                    &format!("/collections/{}/points/scroll", self.collection),
+                )
+                .json(&scroll_body)
+                .send()
+                .await
+                .context("failed to scroll Qdrant")?;
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                anyhow::bail!("Qdrant scroll failed ({status}): {text}");
+            }
+
+            let page: QdrantScrollResult = resp.json().await?;
+            ids.extend(page.result.points.into_iter().map(|point| point.id));
+
+            match page.result.next_page_offset {
+                Some(offset) if !offset.is_null() => next_offset = Some(offset),
+                _ => break,
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Delete the points with the given IDs. A no-op for an empty list.
+    async fn delete_point_ids(&self, ids: &[serde_json::Value]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.ensure_initialized().await?;
+
+        let resp = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/collections/{}/points/delete", self.collection),
+            )
+            .query(&[("wait", "true")])
+            .json(&serde_json::json!({"points": ids}))
+            .send()
+            .await
+            .context("failed to delete from Qdrant")?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            anyhow::bail!("Qdrant delete failed ({status}): {text}");
+        }
+
+        Ok(())
     }
 }
 
@@ -1121,6 +1178,10 @@ impl Memory for QdrantMemory {
             agent_id: Some(resolved_agent_id.clone()),
         };
 
+        let replaced = self
+            .point_ids_matching(&[("key", key), ("agent_id", resolved_agent_id.as_str())])
+            .await?;
+
         let upsert_body = serde_json::json!({
             "points": [{
                 "id": id,
@@ -1148,12 +1209,11 @@ impl Memory for QdrantMemory {
 
         // Drop the points this write replaces only once it has landed, so a
         // rejected upsert leaves the previous note readable under its key.
-        self.delete_points_matching_except(
-            &[("key", key), ("agent_id", resolved_agent_id.as_str())],
-            Some(&id),
-        )
-        .await
-        .context("qdrant cleanup of replaced points failed")?;
+        // Only the points seen before the upsert are removed: a concurrent
+        // write to the same key cannot have its new point deleted here.
+        self.delete_point_ids(&replaced)
+            .await
+            .context("qdrant cleanup of replaced points failed")?;
 
         Ok(())
     }
@@ -1536,41 +1596,56 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
-            let mut upserted_id = None;
-            for index in 0..3 {
+            // Two stores: scroll + failed upsert, then scroll + upsert + delete.
+            for index in 0..5 {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                     .unwrap();
                 let request = read_http_request(&mut stream);
+                let first_line = request.lines().next().unwrap_or_default().to_string();
                 let body: serde_json::Value =
                     serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
-                let (status, response) = if index < 2 {
-                    assert!(
-                        request.starts_with("PUT /collections/mem/points?wait=true "),
-                        "request {index} must be the upsert, got: {}",
-                        request.lines().next().unwrap_or_default()
-                    );
-                    upserted_id = Some(body["points"][0]["id"].clone());
-                    if index == 0 {
-                        ("503 Service Unavailable", r#"{"status":"unavailable"}"#)
-                    } else {
+                let (status, response) = match index {
+                    0 | 2 => {
+                        assert!(
+                            first_line.starts_with("POST /collections/mem/points/scroll "),
+                            "request {index} must list the replaced points, got: {first_line}"
+                        );
+                        let must = body["filter"]["must"].as_array().unwrap();
+                        assert!(must.contains(
+                            &serde_json::json!({"key": "key", "match": {"value": "alpha-key"}})
+                        ));
+                        assert!(must.contains(
+                            &serde_json::json!({"key": "agent_id", "match": {"value": "default"}})
+                        ));
+                        (
+                            "200 OK",
+                            r#"{"result":{"points":[{"id":"old-point"}],"next_page_offset":null}}"#,
+                        )
+                    }
+                    1 | 3 => {
+                        assert!(
+                            first_line.starts_with("PUT /collections/mem/points?wait=true "),
+                            "request {index} must be the upsert, got: {first_line}"
+                        );
+                        if index == 1 {
+                            ("503 Service Unavailable", r#"{"status":"unavailable"}"#)
+                        } else {
+                            ("200 OK", r#"{"result":{"status":"completed"}}"#)
+                        }
+                    }
+                    _ => {
+                        assert!(
+                            first_line
+                                .starts_with("POST /collections/mem/points/delete?wait=true "),
+                            "request {index} must be the cleanup, got: {first_line}"
+                        );
+                        // Only the points seen before the upsert, never a
+                        // filter that could catch a concurrent write's point.
+                        assert_eq!(body, serde_json::json!({"points": ["old-point"]}));
                         ("200 OK", r#"{"result":{"status":"completed"}}"#)
                     }
-                } else {
-                    assert!(request.starts_with("POST /collections/mem/points/delete?wait=true "));
-                    let must = body["filter"]["must"].as_array().unwrap();
-                    assert!(must.contains(
-                        &serde_json::json!({"key": "key", "match": {"value": "alpha-key"}})
-                    ));
-                    assert!(must.contains(
-                        &serde_json::json!({"key": "agent_id", "match": {"value": "default"}})
-                    ));
-                    assert_eq!(
-                        body["filter"]["must_not"],
-                        serde_json::json!([{"has_id": [upserted_id.clone().unwrap()]}])
-                    );
-                    ("200 OK", r#"{"result":{"status":"completed"}}"#)
                 };
                 write!(stream,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
