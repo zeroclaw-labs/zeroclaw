@@ -13,11 +13,6 @@ use crate::tools::shell::ShellTool;
 use crate::tools::skill_http::SkillHttpTool;
 use crate::tools::skill_manage::{SkillManageTool, SkillViewTool, SkillsListTool};
 use crate::tools::skill_tool::{SkillBuiltinTool, SkillShellTool};
-use crate::tools::sop_advance::SopAdvanceTool;
-use crate::tools::sop_approve::SopApproveTool;
-use crate::tools::sop_execute::SopExecuteTool;
-use crate::tools::sop_list::SopListTool;
-use crate::tools::sop_status::SopStatusTool;
 use crate::tools::spawn_subagent::SpawnSubagentTool;
 
 tool_attribution!(DelegateTool, ToolKind::Plugin);
@@ -33,11 +28,6 @@ tool_attribution!(SkillsListTool, ToolKind::Plugin);
 tool_attribution!(SkillViewTool, ToolKind::Plugin);
 tool_attribution!(SkillManageTool, ToolKind::Plugin);
 tool_attribution!(SkillShellTool, ToolKind::Plugin, ToolProvenance::Extension);
-tool_attribution!(SopAdvanceTool, ToolKind::SopAdvance);
-tool_attribution!(SopApproveTool, ToolKind::SopApprove);
-tool_attribution!(SopExecuteTool, ToolKind::SopExecute);
-tool_attribution!(SopListTool, ToolKind::SopList);
-tool_attribution!(SopStatusTool, ToolKind::SopStatus);
 tool_attribution!(SpawnSubagentTool, ToolKind::SpawnSubagent);
 
 impl Attributable for SkillBuiltinTool {

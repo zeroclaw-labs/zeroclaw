@@ -17665,8 +17665,8 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             canvas_store.clone(),
             false,
             None,
-            sop_engine.clone(),
-            sop_audit.clone(),
+            sop_engine.clone().map(Into::into),
+            sop_audit.clone().map(Into::into),
             Some(config_arc.clone()),
             Some(authority.execution_capability()),
         )?;
