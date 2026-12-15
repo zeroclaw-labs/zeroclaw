@@ -49,7 +49,6 @@ use crate::http_request::HttpRequestTool;
 #[cfg(feature = "tools-external")]
 use crate::image_gen::ImageGenTool;
 use crate::image_info::ImageInfoTool;
-use crate::read_image::ReadImageTool;
 #[cfg(feature = "tool-jira")]
 use crate::jira_tool::JiraTool;
 use crate::knowledge_tool::KnowledgeTool;
@@ -77,6 +76,7 @@ use crate::proxy_config::ProxyConfigTool;
 #[cfg(feature = "tools-external")]
 use crate::pushover::PushoverTool;
 use crate::reaction::ReactionTool;
+use crate::read_image::ReadImageTool;
 #[cfg(feature = "tool-project-intel")]
 use crate::report_template_tool::ReportTemplateTool;
 #[cfg(feature = "tools-external")]

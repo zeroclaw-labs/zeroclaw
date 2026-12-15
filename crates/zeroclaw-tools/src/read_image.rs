@@ -16,7 +16,7 @@ const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Prompt and native-spec description. The English Fluent key `tool-read-image`
 /// must stay identical so text-protocol and native-tool prompts agree.
-pub const DESCRIPTION: &str = "Load a local image file into visual context so you can see it, the way file_read loads text and a user attachment submits a file. Accepts png, jpeg, webp, and gif whose name and bytes agree. The image is declared as an attachment on this result and sent to vision-capable models on the next call of this turn; it is not written into the result text. Use image_info for metadata only, or file_read with encoding=\"base64\" for raw bytes.";
+pub const DESCRIPTION: &str = "Load a local image file into visual context so you can see it, the way file_read loads text and a user attachment submits a file. Accepts png, jpeg, webp, and gif directly, and tiff and avif by transcoding them to png (first page only for a multi-page tiff). The name and bytes must agree. The image is declared as an attachment on this result and sent to vision-capable models on the next call of this turn; it is not written into the result text. Use image_info for metadata only, or file_read with encoding=\"base64\" for raw bytes.";
 
 pub struct ReadImageTool {
     // Pre-canonicalization path-allowlist enforcement lives in the
@@ -40,30 +40,136 @@ impl ReadImageTool {
         }
     }
 
-    /// The MIME the vision path will actually send, or a model-facing error.
+    /// How this file enters visual context.
     ///
-    /// A declared extension wins in the loader, so a `.png` full of text or a
-    /// `.bmp` whose bytes happen to be a PNG must not earn an attachment. The
-    /// name and the magic bytes have to agree on a provider-accepted format.
-    fn loadable_mime(file_name: &str, path: &str, bytes: &[u8]) -> Result<&'static str, String> {
+    /// Provider-loadable formats are attached at their own path. TIFF and AVIF
+    /// are not in that set, so they are transcoded to PNG first; attaching the
+    /// original path would be declared and then dropped.
+    fn classify(file_name: &str, path: &str, bytes: &[u8]) -> Result<EnteredFormat, String> {
         let declared = provider_loadable_image_mime_for(file_name, bytes);
         let magic = image_mime_from_magic(bytes).filter(|mime| is_provider_image_mime(mime));
         match (declared, magic) {
-            (Some(declared), Some(magic)) if declared == magic => Ok(declared),
-            (Some(declared), Some(magic)) => Err(get_required_tool_string_with_args(
-                "tool-read-image-error-mismatch",
-                &[("path", path), ("declared", declared), ("actual", magic)],
-            )),
-            (Some(_), None) => Err(get_required_tool_string_with_args(
-                "tool-read-image-error-contents",
-                &[("path", path)],
-            )),
-            (None, _) => Err(get_required_tool_string_with_args(
+            (Some(declared), Some(magic)) if declared == magic => {
+                return Ok(EnteredFormat::Direct(declared));
+            }
+            (Some(declared), Some(magic)) => {
+                return Err(get_required_tool_string_with_args(
+                    "tool-read-image-error-mismatch",
+                    &[("path", path), ("declared", declared), ("actual", magic)],
+                ));
+            }
+            (Some(_), None) => {
+                return Err(get_required_tool_string_with_args(
+                    "tool-read-image-error-contents",
+                    &[("path", path)],
+                ));
+            }
+            (None, _) => {}
+        }
+        match Self::transcode_format(file_name, path, bytes)? {
+            Some(source_format) => Ok(EnteredFormat::Transcode(source_format)),
+            None => Err(get_required_tool_string_with_args(
                 "tool-read-image-error-not-loadable",
                 &[("path", path)],
             )),
         }
     }
+
+    /// TIFF or AVIF when the name and magic agree, or when magic alone
+    /// identifies one and the name does not claim a different transcode format.
+    fn transcode_format(
+        file_name: &str,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<Option<&'static str>, String> {
+        let claimed = transcode_extension(file_name);
+        let sniffed = sniff_transcode(bytes);
+        match (claimed, sniffed) {
+            (Some(claimed), Some(sniffed)) if claimed == sniffed => Ok(Some(claimed)),
+            (Some(claimed), Some(sniffed)) => Err(get_required_tool_string_with_args(
+                "tool-read-image-error-mismatch",
+                &[("path", path), ("declared", claimed), ("actual", sniffed)],
+            )),
+            (Some(_), None) => Err(get_required_tool_string_with_args(
+                "tool-read-image-error-contents",
+                &[("path", path)],
+            )),
+            (None, sniffed) => Ok(sniffed),
+        }
+    }
+}
+
+enum EnteredFormat {
+    Direct(&'static str),
+    Transcode(&'static str),
+}
+
+fn transcode_extension(file_name: &str) -> Option<&'static str> {
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("");
+    if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") {
+        Some("image/tiff")
+    } else if ext.eq_ignore_ascii_case("avif") {
+        Some("image/avif")
+    } else {
+        None
+    }
+}
+
+fn sniff_transcode(bytes: &[u8]) -> Option<&'static str> {
+    if is_tiff(bytes) {
+        Some("image/tiff")
+    } else if is_avif(bytes) {
+        Some("image/avif")
+    } else {
+        None
+    }
+}
+
+fn is_tiff(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*")
+}
+
+/// Major-brand AVIF only. HEIC shares the `ftyp` box and must not be treated
+/// as an image this tool can transcode.
+fn is_avif(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && matches!(&bytes[8..12], b"avif" | b"avis")
+}
+
+/// Decode a TIFF or AVIF and return PNG bytes the vision path will accept.
+fn transcode_to_png(source_format: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let format = match source_format {
+        "image/tiff" => image::ImageFormat::Tiff,
+        "image/avif" => image::ImageFormat::Avif,
+        other => {
+            return Err(format!("unsupported transcode format: {other}"));
+        }
+    };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(|error| error.to_string())?;
+    let mut png = Vec::new();
+    decoded
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|error| error.to_string())?;
+    Ok(png)
+}
+
+/// Leave a PNG in the temp directory for the provider loader to read later in
+/// this turn. The file is kept, not deleted on drop: the tool result outlives
+/// this function.
+fn persist_transcoded_png(png: &[u8]) -> Result<std::path::PathBuf, String> {
+    let mut file = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+    std::io::Write::write_all(&mut file, png).map_err(|error| error.to_string())?;
+    std::io::Write::flush(&mut file).map_err(|error| error.to_string())?;
+    let (_kept, path) = file.keep().map_err(|error| error.error.to_string())?;
+    Ok(path)
 }
 
 #[async_trait]
@@ -82,7 +188,7 @@ impl Tool for ReadImageTool {
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "Path to the image file (absolute or relative to workspace). png, jpeg, webp, and gif only."
+                    "description": "Path to the image file (absolute or relative to workspace). png, jpeg, webp, and gif are attached directly. tiff and avif are transcoded to png first."
                 }
             },
             "required": ["path"]
@@ -200,8 +306,8 @@ impl Tool for ReadImageTool {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(path_str);
-        let format = match Self::loadable_mime(file_name, path_str, &bytes) {
-            Ok(mime) => mime,
+        let entered = match Self::classify(file_name, path_str, &bytes) {
+            Ok(entered) => entered,
             Err(error) => {
                 return Ok(ToolResult {
                     success: false,
@@ -212,25 +318,116 @@ impl Tool for ReadImageTool {
         };
 
         let resolved_display = resolved_path.display().to_string();
-        let marker_path = Self::strip_windows_verbatim_prefix(&resolved_display);
+        let source_path = Self::strip_windows_verbatim_prefix(&resolved_display);
+        let (attach_path, format, attached_size, source_format) = match entered {
+            EnteredFormat::Direct(mime) => {
+                (source_path.clone().into_owned(), mime, file_size, None)
+            }
+            EnteredFormat::Transcode(source_format) => {
+                let owned = bytes.clone();
+                let png = match tokio::task::spawn_blocking(move || {
+                    transcode_to_png(source_format, &owned)
+                })
+                .await
+                {
+                    Ok(Ok(png)) => png,
+                    Ok(Err(error)) => {
+                        return Ok(ToolResult {
+                            success: false,
+                            output: ToolOutput::default(),
+                            error: Some(get_required_tool_string_with_args(
+                                "tool-read-image-error-transcode",
+                                &[
+                                    ("path", path_str),
+                                    ("format", source_format),
+                                    ("error", &error),
+                                ],
+                            )),
+                        });
+                    }
+                    Err(error) => {
+                        return Ok(ToolResult {
+                            success: false,
+                            output: ToolOutput::default(),
+                            error: Some(get_required_tool_string_with_args(
+                                "tool-read-image-error-transcode",
+                                &[
+                                    ("path", path_str),
+                                    ("format", source_format),
+                                    ("error", &error.to_string()),
+                                ],
+                            )),
+                        });
+                    }
+                };
+                if png.len() as u64 > MAX_IMAGE_BYTES {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(get_required_tool_string_with_args(
+                            "tool-read-image-error-transcode-too-large",
+                            &[
+                                ("path", path_str),
+                                ("size", &png.len().to_string()),
+                                ("max", &MAX_IMAGE_BYTES.to_string()),
+                            ],
+                        )),
+                    });
+                }
+                let persisted = match persist_transcoded_png(&png) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        return Ok(ToolResult {
+                            success: false,
+                            output: ToolOutput::default(),
+                            error: Some(get_required_tool_string_with_args(
+                                "tool-read-image-error-transcode",
+                                &[
+                                    ("path", path_str),
+                                    ("format", source_format),
+                                    ("error", &error),
+                                ],
+                            )),
+                        });
+                    }
+                };
+                let canonical = tokio::fs::canonicalize(&persisted)
+                    .await
+                    .unwrap_or(persisted);
+                let display = canonical.display().to_string();
+                let marker = Self::strip_windows_verbatim_prefix(&display).into_owned();
+                (marker, "image/png", png.len() as u64, Some(source_format))
+            }
+        };
         // Declared attachment, never marker syntax in the body. A marker in
         // tool text is prose under the attachment-identity contract and would
-        // not be loaded. The path line keeps the file visible to the model.
-        let output = get_required_tool_string_with_args(
-            "tool-read-image-entered",
-            &[
-                ("path", marker_path.as_ref()),
-                ("format", format),
-                ("size", &file_size.to_string()),
-            ],
-        );
+        // not be loaded. The path line keeps the source file visible.
+        let output = match source_format {
+            Some(source_format) => get_required_tool_string_with_args(
+                "tool-read-image-entered-transcoded",
+                &[
+                    ("path", source_path.as_ref()),
+                    ("source_format", source_format),
+                    ("format", format),
+                    ("size", &attached_size.to_string()),
+                ],
+            ),
+            None => get_required_tool_string_with_args(
+                "tool-read-image-entered",
+                &[
+                    ("path", source_path.as_ref()),
+                    ("format", format),
+                    ("size", &attached_size.to_string()),
+                ],
+            ),
+        };
         Ok(ToolResult {
             success: true,
             output: output.into(),
             error: None,
         }
         .with_attachment(RenderedMarker {
-            target: marker_path.into_owned(),
+            target: attach_path,
             kind: MarkerKind::Image,
         }))
     }
@@ -309,6 +506,8 @@ mod tests {
         let tool = ReadImageTool::new(test_security());
         assert!(tool.description().contains("visual context"));
         assert!(tool.description().contains("file_read"));
+        assert!(tool.description().contains("tiff"));
+        assert!(tool.description().contains("avif"));
         assert!(tool.description().contains("attachment"));
         assert!(!tool.description().contains("[IMAGE:"));
     }
@@ -492,6 +691,82 @@ mod tests {
             .unwrap();
         assert!(!result.success);
         assert!(result.error.unwrap().contains("too large"));
+        assert!(result.output.attachments().is_empty());
+    }
+
+    fn encode(format: image::ImageFormat) -> Vec<u8> {
+        let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            1,
+            1,
+            image::Rgb([12, 34, 56]),
+        ));
+        let mut bytes = Vec::new();
+        image
+            .write_to(&mut std::io::Cursor::new(&mut bytes), format)
+            .unwrap();
+        bytes
+    }
+
+    async fn assert_transcoded(name: &str, bytes: &[u8], source_format: &str) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(name);
+        tokio::fs::write(&path, bytes).await.unwrap();
+        let tool = ReadImageTool::new(test_security());
+        let result = tool
+            .execute(json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(result.success, "{name}: {:?}", result.error);
+        assert!(
+            result.output.contains(source_format),
+            "{name}: {}",
+            result.output
+        );
+        assert!(!result.output.contains("[IMAGE:"));
+        let marker_path = expected_marker_path(&path).await;
+        assert!(
+            result.output.contains(&marker_path),
+            "confirmation must name the source file, got {}",
+            result.output
+        );
+        let attached = &result.output.attachments()[0];
+        assert_eq!(attached.kind, MarkerKind::Image);
+        assert_ne!(attached.target, marker_path);
+        let png = tokio::fs::read(&attached.target).await.unwrap();
+        assert!(
+            png.starts_with(b"\x89PNG"),
+            "{name} attachment is not a png"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_transcodes_tiff_to_png_attachment() {
+        assert_transcoded("scan.tiff", &encode(image::ImageFormat::Tiff), "image/tiff").await;
+    }
+
+    #[tokio::test]
+    async fn execute_transcodes_avif_to_png_attachment() {
+        assert_transcoded(
+            "photo.avif",
+            &encode(image::ImageFormat::Avif),
+            "image/avif",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_heic_brand_as_not_avif() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("photo.heic");
+        let mut bytes = vec![0, 0, 0, 12];
+        bytes.extend_from_slice(b"ftypheic");
+        tokio::fs::write(&path, &bytes).await.unwrap();
+        let tool = ReadImageTool::new(test_security());
+        let result = tool
+            .execute(json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(!result.success);
         assert!(result.output.attachments().is_empty());
     }
 
