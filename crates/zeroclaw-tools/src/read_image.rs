@@ -141,7 +141,7 @@ fn is_avif(bytes: &[u8]) -> bool {
 
 /// Decode a TIFF or AVIF and return PNG bytes the vision path will accept.
 fn accept_transcode(path: &str, format: &'static str) -> Result<Option<&'static str>, String> {
-    if format == "image/avif" && !cfg!(feature = "read-image-avif") {
+    if format == "image/avif" && !cfg!(all(feature = "read-image-avif", not(windows))) {
         return Err(get_required_tool_string_with_args(
             "tool-read-image-error-avif-compiled-out",
             &[("path", path)],
@@ -151,10 +151,18 @@ fn accept_transcode(path: &str, format: &'static str) -> Result<Option<&'static 
 }
 
 fn transcode_to_png(source_format: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if source_format == "image/avif" {
+        #[cfg(all(feature = "read-image-avif", not(windows)))]
+        {
+            return zeroclaw_avif::transcode_avif_to_png(bytes);
+        }
+        #[cfg(not(all(feature = "read-image-avif", not(windows))))]
+        {
+            return Err("AVIF decoder is not compiled in".to_string());
+        }
+    }
     let format = match source_format {
         "image/tiff" => image::ImageFormat::Tiff,
-        #[cfg(feature = "read-image-avif")]
-        "image/avif" => image::ImageFormat::Avif,
         other => {
             return Err(format!("unsupported transcode format: {other}"));
         }
@@ -756,7 +764,7 @@ mod tests {
         assert_transcoded("scan.tiff", &encode(image::ImageFormat::Tiff), "image/tiff").await;
     }
 
-    #[cfg(not(feature = "read-image-avif"))]
+    #[cfg(not(all(feature = "read-image-avif", not(windows))))]
     #[tokio::test]
     async fn execute_rejects_avif_when_decoder_is_not_compiled() {
         let dir = TempDir::new().unwrap();
@@ -780,7 +788,7 @@ mod tests {
 
     /// 1x1 AVIF produced by the image crate's ravif encoder. Embedded so the
     /// opt-in decoder test does not need the rav1e encoder in the default build.
-    #[cfg(feature = "read-image-avif")]
+    #[cfg(all(feature = "read-image-avif", not(windows)))]
     const TINY_AVIF: &[u8] = &[
         0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00,
         0x00, 0x6D, 0x69, 0x66, 0x31, 0x6D, 0x69, 0x61, 0x66, 0x00, 0x00, 0x00, 0xD2, 0x6D, 0x65,
@@ -803,7 +811,7 @@ mod tests {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x23, 0xE8, 0x22, 0x98, 0xF9, 0x09, 0xF9, 0x28, 0x80,
     ];
 
-    #[cfg(feature = "read-image-avif")]
+    #[cfg(all(feature = "read-image-avif", not(windows)))]
     #[tokio::test]
     async fn execute_transcodes_avif_to_png_attachment() {
         assert_transcoded("photo.avif", TINY_AVIF, "image/avif").await;

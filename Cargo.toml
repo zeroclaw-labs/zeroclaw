@@ -25,6 +25,7 @@ members = [
   "crates/zeroclaw-memory",
   "crates/zeroclaw-channels",
   "crates/zeroclaw-tools",
+  "crates/zeroclaw-avif",
   "crates/zeroclaw-sop-graph",
   "crates/zeroclaw-runtime",
   "crates/zeroclaw-eval",

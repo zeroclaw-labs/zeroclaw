@@ -14122,6 +14122,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-avif"
+version = "0.9.1"
+dependencies = [
+ "image",
+]
+
+[[package]]
 name = "zeroclaw-buildinfo"
 version = "0.9.1"
 
@@ -15035,6 +15042,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "wiremock",
  "zeroclaw-api",
+ "zeroclaw-avif",
  "zeroclaw-config",
  "zeroclaw-infra",
  "zeroclaw-log",
