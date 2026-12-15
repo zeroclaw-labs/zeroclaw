@@ -168,7 +168,11 @@ enum VerifiedVia {
     /// introspection endpoint. The endpoint is the authority, but its
     /// `active` flag alone binds nothing: the response must also carry
     /// `token_type: Bearer`, the configured audience, and a `client_id`
-    /// (see [`OidcValidation::Introspection`]). Only `iss` and `exp` stay
+    /// (see [`OidcValidation::Introspection`]). A response without
+    /// `token_type` is accepted only for an interactive client's own login
+    /// token whose credential is an issuer-signed `at+jwt` (see
+    /// `untyped_introspection_is_own_login_token` and
+    /// `is_issuer_signed_access_token`). Only `iss` and `exp` stay
     /// optional, since the authenticated endpoint speaks for the issuer.
     Introspection,
 }
