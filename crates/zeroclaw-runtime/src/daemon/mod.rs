@@ -4989,7 +4989,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let updated = "schema_version = 4\n[pacing]\nstep_timeout_secs = 90\n# preserve\n";
+        let updated = "schema_version = 4\n[pacing]\nstep_timeout_secs = 90\n# preserve\n[heartbeat]\ninterval_minutes = 27\nadaptive = true\n[reliability]\nscheduler_poll_secs = 21\n";
         let temp = tmp.path().join("replacement");
         std::fs::write(&temp, updated).unwrap();
         std::fs::rename(temp, &path).unwrap();
@@ -5009,6 +5009,9 @@ mod tests {
             .unwrap();
         assert_eq!(exit, DaemonExit::Reload);
         observed.expect("file replacement should publish without reload");
+        assert_eq!(live.read().heartbeat.interval_minutes, 27);
+        assert!(live.read().heartbeat.adaptive);
+        assert_eq!(live.read().reliability.scheduler_poll_secs, 21);
         assert!(live.revision().same_epoch(&before));
         assert_eq!(live.revision().sequence(), before.sequence() + 1);
         assert_eq!(std::fs::read_to_string(path).unwrap(), updated);

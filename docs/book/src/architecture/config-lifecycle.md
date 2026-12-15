@@ -161,6 +161,57 @@ Standalone `zeroclaw gateway start` has no daemon supervisor. Its reload
 endpoint returns a restart-required response because there is no outer daemon
 loop to signal.
 
+### Direct edits to a supervised Unix installation
+
+For a non-ephemeral Unix daemon using its original V4 file, the observer
+checks `config.toml` about once a second and waits another 250 ms for a
+stable edit. It accepts regular files up to 1 MiB owned by the daemon user
+in a directory owned by that user. Symlinks, hard-linked files and files or
+directories writable by a group or other users are ineligible.
+
+You can set an omitted field to an eligible value, including a previously
+unset optional limit. You can edit several of these fields together in one
+revision. Removing the key to restore an inherited default requires an
+explicit reload.
+
+| Section | Eligible fields |
+| --- | --- |
+| `pacing` | `step_timeout_secs` |
+| `scheduler` | `max_tasks`, `max_concurrent`, `max_run_history` |
+| `reliability` | `scheduler_poll_secs`, `scheduler_retries` |
+| `heartbeat` | `interval_minutes`, `min_interval_minutes`, `max_interval_minutes`, `task_timeout_secs`, `max_run_history`, `adaptive` |
+| `knowledge` | `max_nodes` |
+| `observability` | `log_persistence_max_entries` |
+| Existing `runtime_profiles.<alias>` with ASCII letters, digits, underscores or hyphens | `max_history_messages`, `max_system_prompt_chars`, `max_tool_result_chars`, `keep_tool_context_turns`, `memory_recall_limit` |
+
+Use positive integers up to 4,294,967,295. Only `scheduler_retries` and
+`keep_tool_context_turns` also accept a change to or from zero. Use a TOML
+boolean for `adaptive`. A zero on any other field can disable a limit. Use
+the supervised writer to cross that boundary, then deliberately reload to
+resume direct file observation against the new baseline.
+
+For coordinated changes, replace the file atomically. A pause between
+in-place writes can look like a completed edit. Keep the minimum heartbeat
+interval positive and at or below the maximum. The two bounds may be equal.
+
+Removing a field, editing an environment-owned value, adding a profile or
+mixing in any other setting leaves the entire change pending operator
+review. The observer never rewrites the file or requests a daemon reload.
+Changing other TOML content, including through a different writer, suspends
+this path until you restore that content or deliberately reload.
+
+An edit that races a newer publication can be refused. Check RPC
+`config/get` and reconcile the conflicting settings. Re-saving an unchanged
+conflicting value will not replay it. Use the supervised writer to request
+that exact value or restore the current live value on disk before editing
+again. Publication alone does not establish that an individual consumer
+has applied a change.
+
+To roll back an edit to a previously explicit eligible value, set that
+value again. For an added optional key, restore the earlier file and
+explicitly reload to resume inheritance. Increasing a retention limit
+cannot recover entries already trimmed.
+
 ## Published pair and writer serialization
 
 The supervised process keeps one canonical published pair: the `Config` together with its revision, an opaque authority epoch plus a checked sequence. Readers receive a read-only live handle (`zeroclaw_config::live::LiveConfigHandle`) and observe the config and its revision as one unit; that handle neither exposes mutation nor maintains a second config copy.
