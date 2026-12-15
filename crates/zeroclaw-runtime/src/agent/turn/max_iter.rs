@@ -173,8 +173,8 @@ pub(crate) async fn finish_after_max_iterations(
         None => (model_provider, provider_name, model, dispatch_model),
     };
     let summary_prompt = ChatMessage::user(format!(
-        "{exhaustion}. Please provide your best answer based on the work completed so far. \
-         Summarize what you accomplished and what remains to be done."
+        "{exhaustion}{}",
+        crate::agent::history_trim::MAX_ITERATION_SUMMARY_PROMPT_SUFFIX
     ));
     let summary_prompt_mirror = summary_prompt.clone();
 
@@ -2390,5 +2390,24 @@ mod tests {
             tree.to_string(),
             "Agent exhausted the execution-tree iteration budget"
         );
+    }
+
+    /// Transcript owners drop the synthetic summary prompt by shape; the shape
+    /// must follow what this exit actually writes for every limit kind.
+    #[test]
+    fn the_summary_prompt_this_exit_writes_is_recognised() {
+        use crate::agent::history_trim::{
+            MAX_ITERATION_SUMMARY_PROMPT_SUFFIX, is_max_iteration_summary_prompt,
+        };
+        for limit in [
+            CompletionLimit::LocalIterations(10),
+            CompletionLimit::ExecutionTree,
+        ] {
+            let prompt = format!(
+                "{}{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}",
+                limit.explanation()
+            );
+            assert!(is_max_iteration_summary_prompt(&prompt), "{prompt}");
+        }
     }
 }

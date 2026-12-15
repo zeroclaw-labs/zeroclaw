@@ -34,14 +34,41 @@ export interface AgentPickerSummary {
   enabled: boolean;
 }
 
-export interface MemoryBackendDisplay {
-  /** True when the agent's own selector overrides `[memory].backend`. */
-  owns: boolean;
-  /** Effective backend kind, or null when the install-wide value is unknown. */
-  effective: string | null;
-  /** Text for the drawer: the kind, `kind (inherited)`, or just the marker. */
-  label: string;
-}
+export type MemoryBackendSelectorState =
+  | 'override'
+  | 'unknown'
+  | 'inert'
+  | 'inherit';
+
+export type MemoryBackendDisplay =
+  | {
+      state: 'override';
+      selector: string;
+      owns: true;
+      effective: string;
+      label: string;
+    }
+  | {
+      state: 'inert';
+      selector: string;
+      owns: false;
+      effective: string;
+      label: string;
+    }
+  | {
+      state: 'inherit';
+      selector: string | null;
+      owns: false;
+      effective: string;
+      label: string;
+    }
+  | {
+      state: 'unknown';
+      selector: string | null;
+      owns: false;
+      effective: null;
+      label: string;
+    };
 
 const MEMORY_BACKEND_KINDS = new Set([
   'sqlite',
@@ -51,6 +78,11 @@ const MEMORY_BACKEND_KINDS = new Set([
   'markdown',
   'none',
 ]);
+
+// Backends that are selectable per agent but leave the install-wide
+// `[memory].backend` in place. `sqlite` is omitted: it is also the default,
+// so an explicit sqlite selector cannot be told apart from an unset one.
+const INERT_MEMORY_BACKEND_KINDS = new Set(['postgres', 'qdrant', 'lucid']);
 
 /** The backend kind of a dotted `[memory].backend` reference, or null when
  * the reference is empty (the lookup failed). Mirrors the daemon, which
@@ -68,6 +100,10 @@ function installWideKind(reference: string): string | null {
  * and `none` override the install-wide `[memory].backend`. An empty
  * install-wide value means the lookup failed, not that the daemon has no
  * backend, so the label only says the agent inherits.
+ *
+ * The selector state is inferred from the value: config serialization
+ * materializes the default `sqlite`, so `populated` cannot tell an explicit
+ * `sqlite` from an unset one. Any other non-override selector is inert.
  */
 export function memoryBackendDisplay(
   perAgentBackend: string,
@@ -76,13 +112,36 @@ export function memoryBackendDisplay(
 ): MemoryBackendDisplay {
   const selector = perAgentBackend.trim().toLowerCase();
   if (selector === 'markdown' || selector === 'none') {
-    return { owns: true, effective: selector, label: selector };
+    return {
+      state: 'override',
+      selector,
+      owns: true,
+      effective: selector,
+      label: selector,
+    };
   }
   const kind = installWideKind(installWideBackend);
   if (!kind) {
-    return { owns: false, effective: null, label: inheritedMarker };
+    return {
+      state: 'unknown',
+      selector: selector || null,
+      owns: false,
+      effective: null,
+      label: inheritedMarker,
+    };
+  }
+  if (INERT_MEMORY_BACKEND_KINDS.has(selector)) {
+    return {
+      state: 'inert',
+      selector,
+      owns: false,
+      effective: kind,
+      label: `${kind} (${inheritedMarker})`,
+    };
   }
   return {
+    state: 'inherit',
+    selector: selector || null,
     owns: false,
     effective: kind,
     label: `${kind} (${inheritedMarker})`,
