@@ -3788,6 +3788,9 @@ impl DelegateTool {
             },
         };
 
+        // Do not create a task or artifact for an already stale binding. The
+        // worker repeats admission after it is scheduled to cover later edits.
+        self.require_current_native_target(agent_name)?;
         let task_control_plane = match self.background_control_plane().await {
             Ok(handle) => handle,
             Err(error) => {
@@ -25652,14 +25655,15 @@ command = "rm independent-delegate-marker"
             0,
         )
         .await;
-        let mut changed = live.snapshot();
+        let original = live.snapshot();
+        let mut changed = original.clone();
         changed
             .agents
             .get_mut("target")
             .unwrap()
             .skill_bundles
             .push("new".into());
-        live.publish(live.next_revision().unwrap(), changed)
+        live.publish(live.next_revision().unwrap(), changed.clone())
             .unwrap();
         let expected = DispatchPolicyError::BindingChanged.to_string();
         let parallel = fixture
@@ -25671,12 +25675,49 @@ command = "rm independent-delegate-marker"
             !parallel.success && parallel.output.contains(&expected),
             "{parallel:?}"
         );
-        let started = fixture
-            .tool
-            .execute(json!({"agent":"target", "prompt":"check", "background":true}))
-            .await
+        let request = json!({"agent":"target", "prompt":"check", "background":true});
+        let refused = fixture.tool.execute(request.clone()).await.unwrap_err();
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&DispatchPolicyError::BindingChanged)
+        );
+        assert!(store.list_by_agent("target").await.unwrap().is_empty());
+        assert!(!fixture.tool.results_dir().exists());
+
+        // The first poll queues both children and waits on their handles.
+        // Publish a caller change before this thread yields to either child.
+        live.publish(live.next_revision().unwrap(), original.clone())
             .unwrap();
+        let mut batch = fixture
+            .tool
+            .execute(json!({"parallel":["target","target2"],"prompt":"check"}));
+        tokio::select! {
+            biased;
+            result = &mut batch => panic!("expected queued children, got {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        let mut narrowed_caller = original.clone();
+        narrowed_caller
+            .agents
+            .get_mut("caller")
+            .unwrap()
+            .skill_bundles
+            .push("changed".into());
+        live.publish(live.next_revision().unwrap(), narrowed_caller)
+            .unwrap();
+        let result = batch.await.unwrap();
+        assert!(!result.success);
+        assert_eq!(result.output.matches(&expected).count(), 2, "{result:?}");
+
+        // The single-thread runtime cannot poll the spawned worker until we
+        // yield. Restore a valid scope for admission, then narrow it again
+        // before that first poll. Both boundaries must check the same target.
+        live.publish(live.next_revision().unwrap(), original)
+            .unwrap();
+        let started = fixture.tool.execute(request).await.unwrap();
         assert!(started.success, "{started:?}");
+        live.publish(live.next_revision().unwrap(), changed)
+            .unwrap();
         let (task, error) = poll_detached_delegate_outcome(&store, "target").await;
         assert_eq!(task.status, TaskStatus::Failed);
         assert_eq!(error.as_deref(), Some(expected.as_str()));

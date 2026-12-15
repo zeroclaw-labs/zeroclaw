@@ -6,7 +6,7 @@
 //! Pass it explicitly to participating tasks. Detached work must call
 //! [`DispatchPolicy::pin`] again when admitted.
 use super::{SecurityPolicy, command_allowlist_entries_equivalent};
-use crate::live::{ConfigRevision, LiveConfigHandle};
+use crate::live::{ConfigRevision, LiveConfigHandle, LiveConfigReadGuard};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -40,11 +40,18 @@ pub struct NativeToolPolicy {
     live: LiveConfigHandle,
     agent: String,
     original_workspace: PathBuf,
-    session_workspace: bool,
+    workspace: RegisteredWorkspace,
     installed: Arc<SecurityPolicy>,
     // Only bounded children carry this. Share their existing registration
     // config and keep the actual aliases traversed, never a second policy.
     bounded: Option<(Arc<crate::schema::Config>, Vec<String>)>,
+}
+
+#[derive(Clone, Copy)]
+enum RegisteredWorkspace {
+    Agent,
+    Session,
+    Scheduled { base_exclusions: usize },
 }
 
 impl NativeToolPolicy {
@@ -73,10 +80,40 @@ impl NativeToolPolicy {
             live,
             agent: agent.to_owned(),
             original_workspace,
-            session_workspace,
+            workspace: if session_workspace {
+                RegisteredWorkspace::Session
+            } else {
+                RegisteredWorkspace::Agent
+            },
             installed,
             bounded: None,
         }
+    }
+
+    /// The admitted scheduler supplies its run workspace and appends extra
+    /// tool exclusions. Neither is a user-selected session or a new root.
+    pub fn for_scheduled_run(
+        live: LiveConfigHandle,
+        agent: &str,
+        original: &crate::schema::Config,
+        installed: Arc<SecurityPolicy>,
+    ) -> Result<Self, DispatchPolicyError> {
+        let profile = original
+            .risk_profile_for_agent(agent)
+            .ok_or(DispatchPolicyError::BindingChanged)?;
+        if !installed
+            .excluded_tools
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with(&profile.excluded_tools)
+        {
+            return Err(DispatchPolicyError::BindingChanged);
+        }
+        let mut source = Self::new(live, agent, original, installed);
+        source.workspace = RegisteredWorkspace::Scheduled {
+            base_exclusions: profile.excluded_tools.len(),
+        };
+        Ok(source)
     }
 
     /// A bounded child borrows the original objects. Every later invocation
@@ -87,33 +124,54 @@ impl NativeToolPolicy {
         caller: &str,
         target: &str,
     ) -> Result<Arc<Self>, DispatchPolicyError> {
+        self.require_caller(original, caller)?;
         let mut child = self.clone();
-        let (registration, lineage) = child
+        let (_, lineage) = child
             .bounded
             .get_or_insert_with(|| (Arc::clone(original), vec![self.agent.clone()]));
-        if !Arc::ptr_eq(registration, original)
-            || lineage.last().map(String::as_str) != Some(caller)
-        {
-            return Err(DispatchPolicyError::MismatchedScope);
-        }
         lineage.push(target.to_owned());
         child.require_installed()?;
         Ok(Arc::new(child))
     }
 
+    fn require_caller(
+        &self,
+        original: &crate::schema::Config,
+        caller: &str,
+    ) -> Result<(), DispatchPolicyError> {
+        let matches = match &self.bounded {
+            None => self.agent == caller,
+            Some((registration, lineage)) => {
+                std::ptr::eq(registration.as_ref(), original)
+                    && lineage.last().is_some_and(|owner| owner == caller)
+            }
+        };
+        if !matches {
+            return Err(DispatchPolicyError::MismatchedScope);
+        }
+        Ok(())
+    }
+
     /// A concrete tool that cannot project new restrictions must refuse
     /// further calls until its owner installs a compatible registry.
     pub fn require_installed(&self) -> Result<(), DispatchPolicyError> {
-        let effective = self.admit(&self.installed)?;
-        if !Arc::ptr_eq(&effective, &self.installed) {
+        self.require_installed_at(&self.live.read())
+    }
+
+    fn require_installed_at(
+        &self,
+        current: &LiveConfigReadGuard<'_>,
+    ) -> Result<(), DispatchPolicyError> {
+        let pinned =
+            DispatchPolicy::pin_with_workspace(current, &self.agent, &self.installed, Some(self))?;
+        if !Arc::ptr_eq(&pinned.effective, &self.installed) {
             return Err(DispatchPolicyError::BindingChanged);
         }
         Ok(())
     }
 
     /// Recheck both owners on one publication before a queued delegation
-    /// runs. This admits existing authority only. A changed target requires
-    /// a new registry rather than inheriting any stale grants.
+    /// runs. A changed target is refused while its registered grants differ.
     pub fn require_delegate(
         &self,
         live: &LiveConfigHandle,
@@ -124,13 +182,18 @@ impl NativeToolPolicy {
         if !self.live.same_storage(live) {
             return Err(DispatchPolicyError::MismatchedScope);
         }
-        let revision = self.live.revision();
-        self.require_installed()?;
+        self.require_caller(original, caller)?;
         let current = self.live.read_recursive();
-        if current.revision() != revision {
-            return Err(DispatchPolicyError::MismatchedScope);
-        }
-        for alias in [self.agent.as_str(), caller, target] {
+        self.require_installed_at(&current)?;
+        // Bounded registrations already checked the entire lineage under
+        // this guard. A root registration still needs its own grants checked.
+        for alias in self
+            .bounded
+            .is_none()
+            .then_some(caller)
+            .into_iter()
+            .chain([target])
+        {
             if Self::delegation_inputs(original, alias)?
                 != Self::delegation_inputs(&current, alias)?
             {
@@ -192,7 +255,7 @@ impl NativeToolPolicy {
             return Err(DispatchPolicyError::BindingChanged);
         }
         let pinned =
-            DispatchPolicy::pin_with_workspace(&self.live, &self.agent, owner, Some(self))?;
+            DispatchPolicy::pin_with_workspace(&self.live.read(), &self.agent, owner, Some(self))?;
         Ok(pinned.effective)
     }
 }
@@ -206,20 +269,19 @@ impl DispatchPolicy {
         agent: &str,
         installed: &Arc<SecurityPolicy>,
     ) -> Result<Self, DispatchPolicyError> {
-        Self::pin_with_workspace(live, agent, installed, None)
+        Self::pin_with_workspace(&live.read(), agent, installed, None)
     }
 
     fn pin_with_workspace(
-        live: &LiveConfigHandle,
+        config: &LiveConfigReadGuard<'_>,
         agent: &str,
         installed: &Arc<SecurityPolicy>,
         registration: Option<&NativeToolPolicy>,
     ) -> Result<Self, DispatchPolicyError> {
-        let config = live.read();
         if let Some((original, lineage)) = registration.and_then(|r| r.bounded.as_ref()) {
             for alias in lineage {
                 if NativeToolPolicy::delegation_inputs(original, alias)?
-                    != NativeToolPolicy::delegation_inputs(&config, alias)?
+                    != NativeToolPolicy::delegation_inputs(config, alias)?
                 {
                     return Err(DispatchPolicyError::BindingChanged);
                 }
@@ -243,15 +305,34 @@ impl DispatchPolicy {
             return Err(DispatchPolicyError::BindingChanged);
         }
         let mut published =
-            SecurityPolicy::project_agent_policy(&config, agent, profile, &workspace);
-        if registration.is_some_and(|registered| registered.session_workspace) {
-            // Validate the *exact* shape produced at trusted session creation.
-            // Do not accept a root merely because it contains the workspace.
-            published.allowed_roots.push(workspace);
-            if published.allowed_roots != installed.allowed_roots {
-                return Err(DispatchPolicyError::BindingChanged);
+            SecurityPolicy::project_agent_policy(config, agent, profile, &workspace);
+        match registration.map(|registered| registered.workspace) {
+            Some(RegisteredWorkspace::Session) => {
+                // Validate the *exact* shape produced at trusted session creation.
+                // Do not accept a root merely because it contains the workspace.
+                published.allowed_roots.push(workspace);
+                if published.allowed_roots != installed.allowed_roots {
+                    return Err(DispatchPolicyError::BindingChanged);
+                }
+                published.workspace_dir.clone_from(&installed.workspace_dir);
             }
-            published.workspace_dir.clone_from(&installed.workspace_dir);
+            Some(RegisteredWorkspace::Scheduled { base_exclusions }) => {
+                // The scheduler may only append denials. Validate the exact
+                // original prefix and all root grants on every publication.
+                let exclusions = installed.excluded_tools.as_deref().unwrap_or_default();
+                if exclusions.get(..base_exclusions) != Some(profile.excluded_tools.as_slice())
+                    || published.allowed_roots != installed.allowed_roots
+                    || published.allowed_roots_read_only != installed.allowed_roots_read_only
+                    || published.allowed_roots_write_only != installed.allowed_roots_write_only
+                {
+                    return Err(DispatchPolicyError::BindingChanged);
+                }
+                published.workspace_dir.clone_from(&installed.workspace_dir);
+                published
+                    .excluded_tools
+                    .clone_from(&installed.excluded_tools);
+            }
+            _ => {}
         }
         if installed.workspace_dir != published.workspace_dir {
             return Err(DispatchPolicyError::BindingChanged);
@@ -389,6 +470,70 @@ mod tests {
         let mut policy = SecurityPolicy::for_agent(&config, "worker").unwrap();
         policy.max_actions_per_hour = 2;
         (tmp, LiveConfig::new(config), Arc::new(policy))
+    }
+
+    #[test]
+    fn delegation_checks_the_registered_caller_and_every_bounded_hop() {
+        let (_tmp, live, installed) = fixture();
+        let handle = live.handle();
+        let mut config = handle.snapshot();
+        for alias in ["middle", "leaf"] {
+            config
+                .agents
+                .insert(alias.into(), config.agents["worker"].clone());
+        }
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        let original = Arc::new(config);
+        let root = super::NativeToolPolicy::new(handle.clone(), "worker", &original, installed);
+        root.require_delegate(&handle, &original, "worker", "middle")
+            .unwrap();
+        assert_eq!(
+            root.require_delegate(&handle, &original, "middle", "leaf"),
+            Err(Refusal::MismatchedScope)
+        );
+        let middle = root.bounded_child(&original, "worker", "middle").unwrap();
+        middle
+            .require_delegate(&handle, &original, "middle", "leaf")
+            .unwrap();
+        assert_eq!(
+            middle.require_delegate(&handle, &original, "worker", "leaf"),
+            Err(Refusal::MismatchedScope)
+        );
+        let other = original.as_ref().clone();
+        assert_eq!(
+            middle.require_delegate(&handle, &other, "middle", "leaf"),
+            Err(Refusal::MismatchedScope)
+        );
+    }
+
+    #[test]
+    fn equivalent_publications_do_not_interrupt_delegate_admission() {
+        let (_tmp, live, installed) = fixture();
+        let handle = live.handle();
+        let mut original = handle.snapshot();
+        original
+            .agents
+            .insert("leaf".into(), original.agents["worker"].clone());
+        live.publish(live.next_revision().unwrap(), original.clone())
+            .unwrap();
+        let root = super::NativeToolPolicy::new(handle.clone(), "worker", &original, installed);
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                ready.wait();
+                for _ in 0..64 {
+                    live.publish(live.next_revision().unwrap(), original.clone())
+                        .unwrap();
+                }
+            });
+            ready.wait();
+            for _ in 0..64 {
+                root.require_delegate(&handle, &original, "worker", "leaf")
+                    .unwrap();
+            }
+            writer.join().unwrap();
+        });
     }
 
     #[test]

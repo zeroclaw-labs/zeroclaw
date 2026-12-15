@@ -1712,7 +1712,7 @@ pub async fn run_with_capability_source(
         memory_namespace = %memory_composite,
     );
     let __zc_body = async move {
-        let _execution_admission = execution_admission;
+        let turn_admission = execution_admission;
         let agent_alias: &str = __zc_alias.as_str();
         // ── Effective per-agent runtime tunables ──────────────────────
         // Profile values (when set) override the agent's inline fields.
@@ -1838,7 +1838,13 @@ pub async fn run_with_capability_source(
                 live_config: execution_capability
                     .as_ref()
                     .map(AgentExecutionCapability::config_handle),
-                execution_capability: execution_capability.clone(),
+                execution_capability: match (&internal_principal, &turn_admission) {
+                    (
+                        Some(zeroclaw_api::ingress::InternalPrincipal::Cron { .. }),
+                        Some(admission),
+                    ) => Some(admission.cron_registry_capability(&security)),
+                    _ => execution_capability.clone(),
+                },
                 acp_sessions: None,
             })?,
             None => tools::supplied_registry_base()?,

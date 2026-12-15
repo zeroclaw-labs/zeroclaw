@@ -2107,14 +2107,15 @@ fn native_dispatch_policy(
     {
         return Ok(None);
     }
-    Ok(authority.or_else(|| live.cloned()).map(|live| {
-        Arc::new(NativeToolPolicy::new(
-            live,
-            agent_alias,
-            config,
-            Arc::clone(security),
-        ))
-    }))
+    let Some(live) = authority.or_else(|| live.cloned()) else {
+        return Ok(None);
+    };
+    let policy = if capability.is_some_and(|cap| cap.owns_cron_policy(agent_alias, security)) {
+        NativeToolPolicy::for_scheduled_run(live, agent_alias, config, Arc::clone(security))?
+    } else {
+        NativeToolPolicy::new(live, agent_alias, config, Arc::clone(security))
+    };
+    Ok(Some(Arc::new(policy)))
 }
 
 /// Rebuild both path checks around the same narrowed policy. No tools are
@@ -4578,6 +4579,183 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_binding_keeps_the_admitted_cron_workspace_and_stricter_exclusions() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.tools.optional.clear();
+        let mut risk = zeroclaw_config::schema::RiskProfileConfig::default();
+        risk.excluded_tools.push("memory_store".into());
+        config.risk_profiles.insert("role".into(), risk);
+        config.agents.insert(
+            "worker".into(),
+            AliasedAgentConfig {
+                risk_profile: "role".into(),
+                ..Default::default()
+            },
+        );
+        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let admission = authority.execution_capability().admit("worker").unwrap();
+        let mut scheduled = SecurityPolicy::for_agent(&config, "worker").unwrap();
+        scheduled.workspace_dir = tmp.path().join("scheduled");
+        scheduled
+            .excluded_tools
+            .as_mut()
+            .unwrap()
+            .push("cron_add".into());
+        let owner = Arc::new(scheduled);
+        let capability = admission.cron_registry_capability(&owner);
+        let live = capability.config_handle();
+        assert!(!capability.owns_cron_policy("other", &owner));
+        assert!(!capability.owns_cron_policy("worker", &Arc::new((*owner).clone())));
+        assert!(!admission.capability().owns_cron_policy("worker", &owner));
+        let source =
+            native_dispatch_policy(Some(&live), Some(&capability), "worker", &config, &owner)
+                .unwrap()
+                .unwrap();
+        let installed = source.admit(&owner).unwrap();
+        assert!(Arc::ptr_eq(&owner, &installed));
+        assert!(!installed.is_tool_allowed("cron_add"));
+        assert!(!installed.is_tool_allowed("memory_store"));
+        let mut missing = (*owner).clone();
+        missing.excluded_tools = None;
+        let missing = Arc::new(missing);
+        assert!(
+            native_dispatch_policy(
+                Some(&live),
+                Some(&admission.cron_registry_capability(&missing)),
+                "worker",
+                &config,
+                &missing
+            )
+            .is_err()
+        );
+
+        std::fs::create_dir_all(&owner.workspace_dir).unwrap();
+        let marker = owner.workspace_dir.join("marker.txt");
+        std::fs::write(&marker, "scheduled").unwrap();
+        let built = all_tools_with_runtime_and_execution_capability(
+            Arc::new(config.clone()),
+            &owner,
+            &config.risk_profiles["role"],
+            "worker",
+            Arc::new(NativeRuntime::new()),
+            Arc::new(zeroclaw_memory::NoneMemory::new("none")),
+            None,
+            None,
+            &config.browser,
+            &config.http_request,
+            &config.web_fetch,
+            &config.data_dir,
+            &config.agents,
+            None,
+            &config,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(live),
+            Some(capability),
+        )
+        .unwrap();
+        let reader = built
+            .tools
+            .iter()
+            .find(|tool| tool.name() == "file_read")
+            .unwrap();
+        let args = serde_json::json!({"path":"marker.txt"});
+        let result = reader.execute(args.clone()).await.unwrap();
+        assert!(
+            result.success && result.output.contains("scheduled"),
+            "{result:?}"
+        );
+        // No command is submitted. Admission must reach argument validation.
+        let shell = built
+            .tools
+            .iter()
+            .find(|tool| tool.name() == "shell")
+            .unwrap();
+        let validation = shell.execute(serde_json::json!({})).await;
+        assert!(!validation.is_err_and(|error| {
+            error.is::<zeroclaw_config::policy::dispatch::DispatchPolicyError>()
+        }));
+        for drift in ["workspace", "roots", "exclusions"] {
+            let mut changed = config.clone();
+            let profile = changed.risk_profiles.get_mut("role").unwrap();
+            match drift {
+                "workspace" => {
+                    changed.agents.get_mut("worker").unwrap().workspace.path =
+                        Some(tmp.path().join("moved"))
+                }
+                "roots" => profile.allowed_roots.push(tmp.path().display().to_string()),
+                _ => profile.excluded_tools.push("file_read".into()),
+            }
+            authority.publish_for_test(changed);
+            assert!(source.require_installed().is_err(), "{drift}");
+        }
+        let mut narrowed = config.clone();
+        narrowed
+            .risk_profiles
+            .get_mut("role")
+            .unwrap()
+            .forbidden_paths
+            .push(marker.display().to_string());
+        authority.publish_for_test(narrowed);
+        assert!(!reader.execute(args.clone()).await.unwrap().success);
+        authority.publish_for_test(config);
+        assert!(reader.execute(args).await.unwrap().success);
+    }
+
+    #[tokio::test]
+    async fn dispatch_binding_standalone_registry_cannot_delegate_for_an_absent_caller() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.tools.optional = vec!["delegate".into()];
+        config.agents.insert("peer".into(), Default::default());
+        // An unrelated live handle can serve other native tools. It does not
+        // confer an identity or a reachable roster on this collection.
+        assert!(config.reachable_delegate_targets("standalone").is_empty());
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let built = all_tools_with_runtime(
+            Arc::new(config.clone()),
+            &Arc::new(SecurityPolicy::default()),
+            &Default::default(),
+            "standalone",
+            Arc::new(NativeRuntime::new()),
+            Arc::new(zeroclaw_memory::NoneMemory::new("none")),
+            None,
+            None,
+            &config.browser,
+            &config.http_request,
+            &config.web_fetch,
+            tmp.path(),
+            &config.agents,
+            None,
+            &config,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(live.handle()),
+        )
+        .unwrap();
+        let registered = built
+            .tools
+            .iter()
+            .find(|tool| tool.name() == "delegate")
+            .unwrap();
+        let refusal = registered
+            .execute(serde_json::json!({"agent":"peer", "prompt":"check"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refusal.downcast_ref(),
+            Some(&zeroclaw_config::policy::dispatch::DispatchPolicyError::MissingScope)
+        );
     }
 
     #[tokio::test]
