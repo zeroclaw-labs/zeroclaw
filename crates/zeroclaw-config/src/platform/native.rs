@@ -352,8 +352,8 @@ pub struct NativeRuntime {
     ///
     /// Unix: POSIX interpreters are invoked as `<shell> -c "<command>"` (e.g.
     /// `"sh"`, `"bash"`, `"/bin/zsh"`), with user startup files disabled for
-    /// zsh and bash. PowerShell interpreters use `-NoProfile -NonInteractive
-    /// -Command` on every supported desktop host.
+    /// zsh and bash and `BASH_ENV`/`ENV` removed. PowerShell interpreters use
+    /// `-NoProfile -NonInteractive -Command` on every supported desktop host.
     ///
     /// Windows: [`RuntimeAdapter::shell_dialect`] selects the invocation
     /// convention — `cmd.exe /C` or PowerShell (`powershell`/`pwsh`).
@@ -569,6 +569,9 @@ impl RuntimeAdapter for NativeRuntime {
                 process.arg("-c").arg(command);
                 process
             };
+            // Cron reaches this command without scrubbing the daemon's inherited
+            // environment. Never let shell startup-file indirections execute there.
+            process.env_remove("BASH_ENV").env_remove("ENV");
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
@@ -1688,6 +1691,70 @@ mod tests {
         assert!(
             !stdout.contains("BASH_STARTUP_HOOK_RAN") && !stderr.contains("BASH_STARTUP_HOOK_RAN"),
             "bash sourced fixture ~/.bashrc; stdout: {stdout}; stderr: {stderr}"
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    struct EnvVarRestore {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    impl EnvVarRestore {
+        fn set(name: &'static str, value: &OsStr) -> Self {
+            let previous = std::env::var_os(name);
+            // SAFETY: tests that mutate the process environment serialize on
+            // `env_test_lock()`.
+            unsafe { std::env::set_var(name, value) };
+            Self { name, previous }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    impl Drop for EnvVarRestore {
+        fn drop(&mut self) {
+            // SAFETY: tests that mutate the process environment serialize on
+            // `env_test_lock()`.
+            unsafe {
+                match &self.previous {
+                    Some(previous) => std::env::set_var(self.name, previous),
+                    None => std::env::remove_var(self.name),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    async fn bash_command_does_not_source_inherited_bash_env() {
+        let Some(bash) = host_shell("bash") else {
+            eprintln!("skipped: bash is not installed");
+            return;
+        };
+        let _env_lock = crate::env_overrides::env_test_lock().await;
+        let hook_dir = tempfile::tempdir().unwrap();
+        let hook = hook_dir.path().join("bash-env-hook");
+        std::fs::write(&hook, "echo BASH_ENV_HOOK_RAN\n").unwrap();
+        let mut command = NativeRuntime::with_shell(bash)
+            .build_shell_command("echo bash-command-output", &std::env::temp_dir())
+            .unwrap();
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let child = {
+            let _bash_env = EnvVarRestore::set("BASH_ENV", hook.as_os_str());
+            command.spawn().unwrap()
+        };
+        let output = child.wait_with_output().await.unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(output.status.success(), "stderr: {stderr}");
+        assert!(stdout.contains("bash-command-output"), "stdout: {stdout}");
+        assert!(
+            !stdout.contains("BASH_ENV_HOOK_RAN") && !stderr.contains("BASH_ENV_HOOK_RAN"),
+            "bash sourced inherited BASH_ENV; stdout: {stdout}; stderr: {stderr}"
         );
     }
 
