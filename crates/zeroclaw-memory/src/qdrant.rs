@@ -586,36 +586,38 @@ impl QdrantMemory {
         serde_json::json!({"must": must})
     }
 
-    /// Scroll for the first point matching every `(field, value)` filter
+    /// Scroll for the newest point matching every `(field, value)` filter
     /// pair, decoded into a `MemoryEntry`. Returns `None` when nothing
-    /// matches.
+    /// matches. Overlapping stores to one key can leave more than one
+    /// point until the next store cleans up; the latest write wins.
     async fn scroll_first_matching(&self, fields: &[(&str, &str)]) -> Result<Option<MemoryEntry>> {
         self.ensure_initialized().await?;
 
         let scroll_body = serde_json::json!({
             "filter": Self::must_filter(fields),
-            "limit": 1,
+            "limit": 256,
             "with_payload": true,
         });
+        let points = self
+            .scroll_all(scroll_body, "failed to scroll Qdrant")
+            .await?;
 
-        let resp = self
-            .request(
-                reqwest::Method::POST,
-                &format!("/collections/{}/points/scroll", self.collection),
-            )
-            .json(&scroll_body)
-            .send()
-            .await
-            .context("failed to scroll Qdrant")?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Qdrant scroll failed ({status}): {text}");
+        let written_at = |point: &QdrantPoint| {
+            point
+                .payload
+                .as_ref()
+                .and_then(|p| chrono::DateTime::parse_from_rfc3339(&p.timestamp).ok())
+        };
+        let mut newest: Option<QdrantPoint> = None;
+        for point in points {
+            if newest
+                .as_ref()
+                .is_none_or(|best| written_at(&point) > written_at(best))
+            {
+                newest = Some(point);
+            }
         }
-
-        let result: QdrantScrollResult = resp.json().await?;
-        let entry = result.result.points.into_iter().next().and_then(|point| {
+        let entry = newest.and_then(|point| {
             let payload = point.payload?;
             let id = match &point.id {
                 serde_json::Value::String(s) => s.clone(),
@@ -1664,6 +1666,55 @@ mod tests {
             .await
             .unwrap();
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_for_agent_returns_the_newest_of_overlapping_writes() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut stream);
+            assert!(request.starts_with("POST /collections/mem/points/scroll "));
+            // Two stores to one key overlapped and both points survived.
+            let point = |id: &str, content: &str, timestamp: &str| {
+                serde_json::json!({
+                    "id": id,
+                    "payload": {
+                        "key": "alpha-key",
+                        "content": content,
+                        "category": "core",
+                        "timestamp": timestamp,
+                        "agent_id": "alpha"
+                    }
+                })
+            };
+            let response = serde_json::json!({"result": {
+                "points": [
+                    point("p1", "older", "2026-08-25T00:00:01+00:00"),
+                    point("p2", "newest", "2026-08-25T00:00:03+00:00"),
+                    point("p3", "middle", "2026-08-25T00:00:02+00:00"),
+                ],
+                "next_page_offset": null
+            }})
+            .to_string();
+            write!(stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(), response).unwrap();
+        });
+
+        let mem = QdrantMemory::new_lazy("test", &endpoint, "mem", None, Arc::new(VectorEmbedding));
+        mem.initialized.set(()).unwrap();
+        let entry = Memory::get_for_agent(&mem, "alpha-key", "alpha")
+            .await
+            .unwrap()
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(entry.content, "newest");
     }
 
     #[tokio::test]
