@@ -213,6 +213,7 @@ tool-read-image-error-transcode = Could not transcode { $path } from { $format }
 tool-read-image-error-transcode-too-large = Transcoded image of { $path } is { $size } bytes, over the { $max } byte attachment limit.
 tool-read-image-error-contents = { $path } is named as an image but its bytes are not png, jpeg, webp, or gif.
 tool-read-image-error-mismatch = { $path } is named as { $declared } but the bytes are { $actual }. read_image will not attach an image the vision path would drop.
+tool-read-image-error-unreadable = { $path } is a { $format } image but could not be decoded: { $error }. read_image will not declare an image it cannot read.
 
 tool-read-skill = Read the full source file for an available skill by name. Use this when its prompt entry says the instructions load on demand.
 

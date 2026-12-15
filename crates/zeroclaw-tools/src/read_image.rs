@@ -129,6 +129,31 @@ fn is_tiff(bytes: &[u8]) -> bool {
     bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*")
 }
 
+/// Decode a directly-attachable image so a corrupt file is rejected before
+/// the confirmation claims it entered context. Uses the same limits as the
+/// TIFF transcode path.
+fn decode_direct_image(mime: &str, bytes: &[u8]) -> Result<(), String> {
+    let format = match mime {
+        "image/png" => image::ImageFormat::Png,
+        "image/jpeg" => image::ImageFormat::Jpeg,
+        "image/webp" => image::ImageFormat::WebP,
+        "image/gif" => image::ImageFormat::Gif,
+        other => {
+            return Err(format!("unsupported direct format: {other}"));
+        }
+    };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Decode a TIFF and return PNG bytes the vision path will accept.
 fn transcode_to_png(source_format: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
     let format = match source_format {
@@ -307,6 +332,30 @@ impl Tool for ReadImageTool {
             }
         };
 
+        // A direct attachment must decode, or the provider loader would drop
+        // it later in the turn while the confirmation still claimed it entered.
+        if let EnteredFormat::Direct(mime) = &entered {
+            let owned = bytes.clone();
+            let mime = *mime;
+            let decoded =
+                tokio::task::spawn_blocking(move || decode_direct_image(mime, &owned)).await;
+            let decode_error = match decoded {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(error) = decode_error {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(get_required_tool_string_with_args(
+                        "tool-read-image-error-unreadable",
+                        &[("path", path_str), ("format", mime), ("error", &error)],
+                    )),
+                });
+            }
+        }
+
         let resolved_display = resolved_path.display().to_string();
         let source_path = Self::strip_windows_verbatim_prefix(&resolved_display);
         let (attach_path, format, attached_size, source_format) = match entered {
@@ -435,8 +484,8 @@ mod tests {
     const MINIMAL_PNG: &[u8] = &[
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
-        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
-        0xCF, 0xC0, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0xE2, 0x21, 0xBC, 0x33, 0x00, 0x00, 0x00,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xE0,
+        0x51, 0xB2, 0x00, 0x00, 0x00, 0xA4, 0x00, 0x67, 0x98, 0xD0, 0xE0, 0x98, 0x00, 0x00, 0x00,
         0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
 
@@ -573,7 +622,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_accepts_jpeg_gif_and_webp_magic() {
+    async fn execute_accepts_decodable_jpeg_gif_and_webp() {
+        let dir = TempDir::new().unwrap();
+        let cases: &[(&str, image::ImageFormat)] = &[
+            ("photo.jpg", image::ImageFormat::Jpeg),
+            ("anim.gif", image::ImageFormat::Gif),
+            ("still.webp", image::ImageFormat::WebP),
+        ];
+        let tool = ReadImageTool::new(test_security());
+        for (name, format) in cases {
+            let path = dir.path().join(name);
+            tokio::fs::write(&path, encode(*format)).await.unwrap();
+            let result = tool
+                .execute(json!({"path": path.to_string_lossy()}))
+                .await
+                .unwrap();
+            assert!(result.success, "{name}: {:?}", result.error);
+            assert_eq!(result.output.attachments().len(), 1, "{name}");
+            assert_eq!(result.output.attachments()[0].kind, MarkerKind::Image);
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_magic_only_jpeg_gif_and_webp() {
         let dir = TempDir::new().unwrap();
         let cases: &[(&str, &[u8])] = &[
             ("photo.jpg", b"\xFF\xD8\xFF\xE0"),
@@ -588,9 +659,8 @@ mod tests {
                 .execute(json!({"path": path.to_string_lossy()}))
                 .await
                 .unwrap();
-            assert!(result.success, "{name}: {:?}", result.error);
-            assert_eq!(result.output.attachments().len(), 1, "{name}");
-            assert_eq!(result.output.attachments()[0].kind, MarkerKind::Image);
+            assert!(!result.success, "{name}: {:?}", result.error);
+            assert!(result.output.attachments().is_empty(), "{name}");
         }
     }
 

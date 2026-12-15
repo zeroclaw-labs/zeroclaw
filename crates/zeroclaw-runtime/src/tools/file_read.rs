@@ -308,11 +308,12 @@ impl FileReadTool {
                     return Ok(ToolResult {
                         success: false,
                         output: ToolOutput::default(),
-                        error: Some(format!(
-                            "Binary image file detected ({kind}): {}. Use the read_image \
-                             tool to view png, jpeg, webp, gif, and tiff, or image_info for \
-                             metadata. Use encoding=\"base64\" to read the raw bytes.",
-                            resolved_path.display()
+                        error: Some(crate::i18n::get_required_cli_string_with_args(
+                            "tool-file-read-error-image",
+                            &[
+                                ("kind", kind),
+                                ("path", &resolved_path.display().to_string()),
+                            ],
                         )),
                     });
                 }

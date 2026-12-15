@@ -2118,7 +2118,9 @@ pub async fn run_with_capability_source(
     ));
         tool_descs.push((
             "read_image",
-            "Load a png, jpeg, webp, gif, or tiff into visual context so you can see it. tiff is transcoded to png. Use when: you need to look at an image file. Don't use when: you only need metadata (image_info) or raw bytes (file_read encoding=base64).",
+            crate::i18n::get_tool_description("read_image").unwrap_or(
+                "Load a png, jpeg, webp, gif, or tiff into visual context so you can see it. tiff is transcoded to png. Use when: you need to look at an image file. Don't use when: you only need metadata (image_info) or raw bytes (file_read encoding=base64).",
+            ),
         ));
         if config.browser.enabled {
             tool_descs.push((
@@ -4155,7 +4157,8 @@ async fn process_message_inner(
             ("image_info", "Read image metadata."),
             (
                 "read_image",
-                "Load a png, jpeg, webp, gif, or tiff into visual context.",
+                crate::i18n::get_tool_description("read_image")
+                    .unwrap_or("Load a png, jpeg, webp, gif, or tiff into visual context."),
             ),
         ];
         if crate::skills::skills_require_read_tool(&skills, eff_prompt_injection_mode) {
