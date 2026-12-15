@@ -133,6 +133,17 @@ impl LiveConfigAuthority {
         results.status(self.live.published_revision(), visible)
     }
 
+    pub(crate) fn record_registry_admission(
+        &self,
+        observed: zeroclaw_config::live::ConfigRevision,
+        target: ConfigApplicationTarget,
+        installed: bool,
+    ) {
+        self.application_results
+            .lock()
+            .registry_admission(observed, target, installed);
+    }
+
     pub(crate) fn complete_application(
         &self,
         revision: zeroclaw_config::live::ConfigRevision,

@@ -109,6 +109,30 @@ impl ConfigApplicationLedger {
         self.records.retain(|(_, target), _| current(target));
     }
 
+    /// Settle the receipt for the most recent published toggle this session
+    /// observed. Later unrelated publications may have intervened. A newer
+    /// toggle cannot be acknowledged by an earlier admission.
+    pub(crate) fn registry_admission(
+        &mut self,
+        observed: ConfigRevision,
+        target: ConfigApplicationTarget,
+        installed: bool,
+    ) {
+        let key = (vec!["knowledge".into(), "enabled".into()], target);
+        if let Some(result) = self.records.get_mut(&key)
+            && result.outcome == ConfigApplicationOutcome::Pending
+            && (observed == result.revision || observed.succeeds_within_epoch(&result.revision))
+        {
+            if installed {
+                result.outcome = ConfigApplicationOutcome::AppliedLive;
+                result.reason = None;
+            } else {
+                result.outcome = ConfigApplicationOutcome::QueuedForReload;
+                result.reason = Some(ConfigApplicationReason::DaemonReloadRequired);
+            }
+        }
+    }
+
     pub(crate) fn status(
         &self,
         revision: ConfigRevision,
