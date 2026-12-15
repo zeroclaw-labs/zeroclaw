@@ -35,6 +35,7 @@ fn acquire_sqlite_startup_lock() -> MutexGuard<'static, ()> {
 pub struct SqliteMemory {
     alias: String,
     conn: Arc<Mutex<Connection>>,
+    snapshot_path: Option<Arc<Path>>,
     embedder: Arc<RwLock<Arc<dyn EmbeddingProvider>>>,
     vector_weight: f32,
     keyword_weight: f32,
@@ -65,6 +66,7 @@ impl SqliteMemory {
         Ok(Self {
             alias: alias.to_string(),
             conn: Arc::new(Mutex::new(conn)),
+            snapshot_path: None,
             embedder: Arc::new(RwLock::new(Arc::new(
                 zeroclaw_providers::embedding::NoopEmbedding,
             ))),
@@ -92,6 +94,7 @@ impl SqliteMemory {
         Ok(Self {
             alias: alias.to_string(),
             conn: Arc::new(Mutex::new(conn)),
+            snapshot_path: Some(super::snapshot::snapshot_path(workspace_dir).into()),
             embedder: Arc::new(RwLock::new(embedder)),
             vector_weight,
             keyword_weight,
@@ -1855,14 +1858,22 @@ impl Memory for SqliteMemory {
 
     async fn forget(&self, key: &str) -> anyhow::Result<bool> {
         let conn = self.conn.clone();
+        let snapshot_path = self.snapshot_path.clone();
         let key = key.to_string();
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-            let conn = conn.lock();
-            let affected = conn.execute(
+            let mut conn = conn.lock();
+            let tx = conn.transaction()?;
+            let affected = tx.execute(
                 "DELETE FROM memories WHERE key = ?1 AND principal_id IS NULL",
                 params![key],
             )?;
+            if affected > 0
+                && let Some(path) = snapshot_path
+            {
+                super::snapshot::record_clear_if_empty(&tx, &path)?;
+            }
+            tx.commit()?;
             Ok(affected > 0)
         })
         .await?
