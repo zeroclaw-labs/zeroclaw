@@ -212,6 +212,7 @@ use zeroclaw_api::memory_traits::{
     ExportFilter, MemoryCategory, MemoryEntry, MemoryStats, PrincipalScope, ProceduralMessage,
     StoreOptions,
 };
+use zeroclaw_config::policy::dispatch::NativeToolPolicy;
 use zeroclaw_config::schema::{AliasedAgentConfig, Config};
 use zeroclaw_memory::Memory;
 
@@ -346,11 +347,22 @@ fn warn_tool_compiled_out(root_config: &Config, tool: zeroclaw_config::opt_in_to
 #[derive(Clone)]
 struct ArcDelegatingTool {
     inner: Arc<dyn Tool>,
+    policy: Option<Arc<NativeToolPolicy>>,
 }
 
 impl ArcDelegatingTool {
     fn boxed(inner: Arc<dyn Tool>) -> Box<dyn Tool> {
-        Box::new(Self { inner })
+        Box::new(Self {
+            inner,
+            policy: None,
+        })
+    }
+
+    fn guarded(inner: Arc<dyn Tool>, policy: &Arc<NativeToolPolicy>) -> Arc<dyn Tool> {
+        Arc::new(Self {
+            inner,
+            policy: Some(Arc::clone(policy)),
+        })
     }
 }
 
@@ -404,6 +416,9 @@ impl Tool for ArcDelegatingTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+        if let Some(policy) = &self.policy {
+            policy.require_installed()?;
+        }
         self.inner.execute(args).await
     }
 
@@ -412,6 +427,9 @@ impl Tool for ArcDelegatingTool {
         args: serde_json::Value,
         context: &zeroclaw_api::tool::ToolExecutionContext,
     ) -> anyhow::Result<ToolResult> {
+        if let Some(policy) = &self.policy {
+            policy.require_installed()?;
+        }
         self.inner.execute_with_context(args, context).await
     }
 }
@@ -866,6 +884,7 @@ pub(crate) fn supplied_registry_base() -> anyhow::Result<AllToolsResult> {
 pub(crate) struct NativeMemoryBinding {
     original: Arc<dyn Memory>,
     security: Arc<SecurityPolicy>,
+    dispatch: Option<Arc<NativeToolPolicy>>,
     routed: std::sync::OnceLock<Arc<dyn Memory>>,
     operation_started: parking_lot::Mutex<bool>,
 }
@@ -875,6 +894,7 @@ impl NativeMemoryBinding {
         Self {
             original,
             security,
+            dispatch: None,
             routed: std::sync::OnceLock::new(),
             operation_started: parking_lot::Mutex::new(false),
         }
@@ -1373,6 +1393,12 @@ impl NativeMemoryOrigins {
             policies.wrap_act_tool(actual)
         } else {
             actual
+        };
+        // Wrap before witnessing the Arc. All retained views must still
+        // refer to the same native origin when session ownership is pinned.
+        let actual = match &binding.dispatch {
+            Some(policy) => ArcDelegatingTool::guarded(actual, policy),
+            None => actual,
         };
         let witness = Arc::new(NativeMemoryOrigin {
             kind,
@@ -2056,6 +2082,56 @@ pub fn all_tools_with_runtime_and_execution_capability(
     )
 }
 
+fn native_dispatch_policy(
+    live: Option<&zeroclaw_config::live::LiveConfigHandle>,
+    capability: Option<&AgentExecutionCapability>,
+    agent_alias: &str,
+    config: &Config,
+    security: &Arc<SecurityPolicy>,
+) -> anyhow::Result<Option<Arc<NativeToolPolicy>>> {
+    let authority = capability.map(AgentExecutionCapability::config_handle);
+    if let (Some(source), Some(owner)) = (live, &authority) {
+        anyhow::ensure!(
+            source.same_storage(owner),
+            "native tool policy source mismatch"
+        );
+    }
+    // A standalone tool collection may use a live handle for an unrelated
+    // service (e.g. download settings) without having an agent policy.
+    if capability.is_none()
+        && config.agent(agent_alias).is_none()
+        && security.config_path.is_none()
+        && security.data_dir.is_none()
+        && security.risk_profile_name.is_empty()
+        && live.is_none_or(|handle| handle.read_recursive().agent(agent_alias).is_none())
+    {
+        return Ok(None);
+    }
+    Ok(authority.or_else(|| live.cloned()).map(|live| {
+        Arc::new(NativeToolPolicy::new(
+            live,
+            agent_alias,
+            config,
+            Arc::clone(security),
+        ))
+    }))
+}
+
+/// Rebuild both path checks around the same narrowed policy. No tools are
+/// looked up by name and the original registry's admission remains in force.
+fn guarded_native_path<T: Tool + 'static>(
+    security: &Arc<SecurityPolicy>,
+    policy: Option<&Arc<NativeToolPolicy>>,
+    make: impl Fn(Arc<SecurityPolicy>) -> T + Send + Sync + 'static,
+) -> Arc<dyn Tool> {
+    let build =
+        move |policy: Arc<SecurityPolicy>| PathGuardedTool::new(make(Arc::clone(&policy)), policy);
+    Arc::new(
+        RateLimitedTool::new(build(Arc::clone(security)), Arc::clone(security))
+            .with_dispatch_policy(policy, move |_, policy| Ok(build(policy))),
+    )
+}
+
 /// Registry build body; runs on the dedicated builder thread.
 #[allow(
     clippy::implicit_hasher,
@@ -2130,21 +2206,34 @@ fn all_tools_with_runtime_on_thread(
         let pinned = session_memory.pin(Arc::clone(&memory), Arc::clone(security));
         debug_assert!(pinned.is_ok(), "a fresh route holds no other handle");
     }
+    let dispatch = native_dispatch_policy(
+        live_config.as_ref(),
+        execution_capability.as_ref(),
+        agent_alias,
+        root_config,
+        security,
+    )?;
     let mut capability_slots = Vec::new();
     let mut native_memory = NativeMemoryProjection::default();
     let memory_origins = native_memory.origins.clone();
     let memory_binding = std::sync::OnceLock::<Arc<NativeMemoryBinding>>::new();
     let mut construct_memory = |kind| {
         let binding = memory_binding.get_or_init(|| {
-            Arc::new(NativeMemoryBinding::new(
-                Arc::clone(&memory),
-                Arc::clone(security),
-            ))
+            let mut binding = NativeMemoryBinding::new(Arc::clone(&memory), Arc::clone(security));
+            binding.dispatch = dispatch.clone();
+            Arc::new(binding)
         });
         native_memory.binding = Arc::downgrade(binding);
         memory_origins.construct(kind, binding)
     };
     let mut tool_arcs: Vec<Arc<dyn Tool>> = Vec::new();
+    // Guard before the first Arc is captured, including by nested tools.
+    // Projected tools carry a typed dispatch policy themselves. Memory
+    // constructors install the guard before minting their origin witness.
+    let guard_static = |tool: Arc<dyn Tool>| match &dispatch {
+        Some(source) => ArcDelegatingTool::guarded(tool, source),
+        None => tool,
+    };
     let mut reserved_host_names = std::collections::HashSet::new();
     reserve_deferred_host_names(root_config, &mut reserved_host_names);
     macro_rules! select_tool {
@@ -2154,6 +2243,9 @@ fn all_tools_with_runtime_on_thread(
     }
     macro_rules! register_tool {
         ($name:expr, $constructor:expr) => {
+            register_tool!($name, guard_static($constructor), policy_bound);
+        };
+        ($name:expr, $constructor:expr, policy_bound) => {
             register_builtin_tool(
                 &root_config.tools,
                 &mut tool_arcs,
@@ -2166,17 +2258,21 @@ fn all_tools_with_runtime_on_thread(
     if has_shell_access {
         register_tool!(
             "shell",
-            Arc::new(RateLimitedTool::new(
-                shell_tool
-                    .with_timeout_secs(if security.shell_timeout_secs > 0 {
-                        security.shell_timeout_secs
-                    } else {
-                        root_config.shell_tool.timeout_secs
-                    })
-                    .with_shared_tui_env(tui_env)
-                    .with_persistent_writes(persistent_writes),
-                security.clone(),
-            ))
+            Arc::new(
+                RateLimitedTool::new(
+                    shell_tool
+                        .with_timeout_secs(if security.shell_timeout_secs > 0 {
+                            security.shell_timeout_secs
+                        } else {
+                            root_config.shell_tool.timeout_secs
+                        })
+                        .with_shared_tui_env(tui_env)
+                        .with_persistent_writes(persistent_writes),
+                    security.clone(),
+                )
+                .with_dispatch_policy(dispatch.as_ref(), ShellTool::for_dispatch)
+            ),
+            policy_bound
         );
     } else {
         // No shell on this runtime: keep the name reserved so a plugin cannot
@@ -2185,54 +2281,39 @@ fn all_tools_with_runtime_on_thread(
     }
     register_tool!(
         "file_read",
-        Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(
-                FileReadTool::new_with_persistence(security.clone(), persistent_writes),
-                security.clone(),
-            ),
-            security.clone(),
-        ))
+        guarded_native_path(security, dispatch.as_ref(), move |policy| {
+            FileReadTool::new_with_persistence(policy, persistent_writes)
+        }),
+        policy_bound
     );
     register_tool!(
         "deliver_file",
-        Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(DeliverFileTool::new(security.clone()), security.clone()),
-            security.clone(),
-        ))
+        guarded_native_path(security, dispatch.as_ref(), DeliverFileTool::new),
+        policy_bound
     );
     register_tool!(
         "file_write",
-        Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(
-                FileWriteTool::new_with_persistence(security.clone(), persistent_writes),
-                security.clone(),
-            ),
-            security.clone(),
-        ))
+        guarded_native_path(security, dispatch.as_ref(), move |policy| {
+            FileWriteTool::new_with_persistence(policy, persistent_writes)
+        }),
+        policy_bound
     );
     register_tool!(
         "file_edit",
-        Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(
-                FileEditTool::new_with_persistence(security.clone(), persistent_writes),
-                security.clone(),
-            ),
-            security.clone(),
-        ))
+        guarded_native_path(security, dispatch.as_ref(), move |policy| {
+            FileEditTool::new_with_persistence(policy, persistent_writes)
+        }),
+        policy_bound
     );
     register_tool!(
         "glob_search",
-        Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(GlobSearchTool::new(security.clone()), security.clone()),
-            security.clone(),
-        ))
+        guarded_native_path(security, dispatch.as_ref(), GlobSearchTool::new),
+        policy_bound
     );
     register_tool!(
         "content_search",
-        Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(ContentSearchTool::new(security.clone()), security.clone()),
-            security.clone(),
-        ))
+        guarded_native_path(security, dispatch.as_ref(), ContentSearchTool::new),
+        policy_bound
     );
     register_tool!(
         "cron_add",
@@ -2279,11 +2360,31 @@ fn all_tools_with_runtime_on_thread(
         "cron_runs",
         Arc::new(CronRunsTool::new(config.clone(), agent_alias))
     );
-    register_tool!("memory_store", construct_memory(NativeMemoryKind::Store));
-    register_tool!("memory_recall", construct_memory(NativeMemoryKind::Recall));
-    register_tool!("memory_forget", construct_memory(NativeMemoryKind::Forget));
-    register_tool!("memory_export", construct_memory(NativeMemoryKind::Export));
-    register_tool!("memory_purge", construct_memory(NativeMemoryKind::Purge));
+    register_tool!(
+        "memory_store",
+        construct_memory(NativeMemoryKind::Store),
+        policy_bound
+    );
+    register_tool!(
+        "memory_recall",
+        construct_memory(NativeMemoryKind::Recall),
+        policy_bound
+    );
+    register_tool!(
+        "memory_forget",
+        construct_memory(NativeMemoryKind::Forget),
+        policy_bound
+    );
+    register_tool!(
+        "memory_export",
+        construct_memory(NativeMemoryKind::Export),
+        policy_bound
+    );
+    register_tool!(
+        "memory_purge",
+        construct_memory(NativeMemoryKind::Purge),
+        policy_bound
+    );
     // `schedule` creates shell-only jobs, so it needs a shell like `shell` does.
     if has_shell_access {
         register_tool!(
@@ -2484,7 +2585,7 @@ fn all_tools_with_runtime_on_thread(
             browser_config.allowed_private_hosts.clone(),
         ) {
             Ok(tool) => {
-                tool_arcs.push(Arc::new(tool));
+                tool_arcs.push(guard_static(Arc::new(tool)));
             }
             Err(e) => {
                 ::zeroclaw_log::record!(
@@ -2525,7 +2626,10 @@ fn all_tools_with_runtime_on_thread(
             browser_config.allowed_private_hosts.clone(),
         ) {
             Ok(tool) => {
-                tool_arcs.push(Arc::new(RateLimitedTool::new(tool, security.clone())));
+                tool_arcs.push(guard_static(Arc::new(RateLimitedTool::new(
+                    tool,
+                    security.clone(),
+                ))));
             }
             Err(e) => {
                 ::zeroclaw_log::record!(
@@ -2573,7 +2677,10 @@ fn all_tools_with_runtime_on_thread(
             root_config.secrets.encrypt,
         ) {
             Ok(tool) => {
-                tool_arcs.push(Arc::new(RateLimitedTool::new(tool, security.clone())));
+                tool_arcs.push(guard_static(Arc::new(RateLimitedTool::new(
+                    tool,
+                    security.clone(),
+                ))));
             }
             Err(e) => {
                 ::zeroclaw_log::record!(
@@ -2678,7 +2785,10 @@ fn all_tools_with_runtime_on_thread(
             root_config.security.nat64_prefixes.clone(),
         ) {
             Ok(tool) => {
-                tool_arcs.push(Arc::new(RateLimitedTool::new(tool, security.clone())));
+                tool_arcs.push(guard_static(Arc::new(RateLimitedTool::new(
+                    tool,
+                    security.clone(),
+                ))));
             }
             Err(e) => {
                 ::zeroclaw_log::record!(
@@ -2703,7 +2813,7 @@ fn all_tools_with_runtime_on_thread(
             root_config.security.nat64_prefixes.clone(),
         ) {
             Ok(tool) => {
-                tool_arcs.push(Arc::new(tool));
+                tool_arcs.push(guard_static(Arc::new(tool)));
             }
             Err(e) => {
                 ::zeroclaw_log::record!(
@@ -3163,7 +3273,7 @@ fn all_tools_with_runtime_on_thread(
             persistent_writes,
             root_config.security.nat64_prefixes.clone(),
         ) {
-            Ok(tool) => tool_arcs.push(Arc::new(tool)),
+            Ok(tool) => tool_arcs.push(guard_static(Arc::new(tool))),
             Err(e) => {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -3508,7 +3618,7 @@ fn all_tools_with_runtime_on_thread(
             // project tree.
             let cache_dir = root_config.config_path.parent().unwrap_or(workspace_dir);
             match Microsoft365Tool::new(resolved, security.clone(), cache_dir) {
-                Ok(tool) => tool_arcs.push(Arc::new(tool)),
+                Ok(tool) => tool_arcs.push(guard_static(Arc::new(tool))),
                 Err(e) => {
                     ::zeroclaw_log::record!(
                         ERROR,
@@ -3590,6 +3700,7 @@ fn all_tools_with_runtime_on_thread(
             provider_runtime_options.clone(),
         )
         .with_owned_parent_tools(Arc::clone(&parent_tools), memory_origins.clone())
+        .with_native_dispatch(dispatch.clone())
         .with_runtime(runtime.clone())
         .with_multimodal_config(root_config.multimodal.clone())
         .with_delegate_config(root_config.delegate.clone())
@@ -3681,6 +3792,7 @@ fn all_tools_with_runtime_on_thread(
                         &mut registered_names,
                         &mut tool_arcs,
                         Some(agent_alias),
+                        dispatch.as_ref(),
                     );
                 }
                 Err(e) => {
@@ -3791,6 +3903,7 @@ fn register_plugin_tools(
     registered_names: &mut std::collections::HashSet<String>,
     tool_arcs: &mut Vec<Arc<dyn Tool>>,
     caller_alias: Option<&str>,
+    dispatch: Option<&Arc<NativeToolPolicy>>,
 ) {
     let plan = match crate::plugin_runtime::PluginActivationPlan::build(config, host) {
         Ok(plan) => plan,
@@ -3897,7 +4010,11 @@ fn register_plugin_tools(
                         continue;
                     }
                 }
-                tool_arcs.push(Arc::new(tool));
+                let tool: Arc<dyn Tool> = Arc::new(tool);
+                tool_arcs.push(match dispatch {
+                    Some(source) => ArcDelegatingTool::guarded(tool, source),
+                    None => tool,
+                });
                 #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
                 late_tool_search_observer::record(
                     "wasm-admitted",
@@ -4389,6 +4506,329 @@ mod tests {
             config_path: tmp.path().join("config.toml"),
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn dispatch_binding_requires_one_authority_and_preserves_standalone_tools() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp);
+        let owner = crate::LiveConfigAuthority::new(cfg.clone());
+        let capability = owner.execution_capability();
+        let standalone = Arc::new(SecurityPolicy::default());
+        let other = zeroclaw_config::live::LiveConfig::new(cfg.clone());
+        let source =
+            native_dispatch_policy(Some(&other.handle()), None, "worker", &cfg, &standalone)
+                .unwrap();
+        assert!(source.is_none());
+        assert!(
+            native_dispatch_policy(
+                Some(&other.handle()),
+                Some(&capability),
+                "worker",
+                &cfg,
+                &standalone
+            )
+            .is_err()
+        );
+        let bound = native_dispatch_policy(None, Some(&capability), "worker", &cfg, &standalone)
+            .unwrap()
+            .unwrap();
+        assert!(bound.require_installed().is_err());
+        let mut registered = cfg.clone();
+        registered
+            .agents
+            .insert("worker".into(), Default::default());
+        let newer = zeroclaw_config::live::LiveConfig::new(registered.clone());
+        let stale =
+            native_dispatch_policy(Some(&newer.handle()), None, "worker", &cfg, &standalone)
+                .unwrap();
+        assert!(stale.is_some_and(|binding| binding.require_installed().is_err()));
+        assert!(
+            native_dispatch_policy(
+                Some(&other.handle()),
+                None,
+                "worker",
+                &registered,
+                &standalone
+            )
+            .unwrap()
+            .unwrap()
+            .require_installed()
+            .is_err()
+        );
+        for field in ["config", "data", "profile"] {
+            let mut policy = (*standalone).clone();
+            match field {
+                "config" => policy.config_path = Some(cfg.config_path.clone()),
+                "data" => policy.data_dir = Some(cfg.data_dir.clone()),
+                _ => policy.risk_profile_name = "other".into(),
+            }
+            assert!(
+                native_dispatch_policy(
+                    Some(&other.handle()),
+                    None,
+                    "worker",
+                    &cfg,
+                    &Arc::new(policy)
+                )
+                .unwrap()
+                .unwrap()
+                .require_installed()
+                .is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_native_reader_uses_publication_without_resetting_action_budget() {
+        retained_reader(false).await;
+    }
+
+    #[tokio::test]
+    async fn retained_native_reader_uses_publication_in_session_workspace() {
+        retained_reader(true).await;
+    }
+
+    async fn retained_reader(session_workspace: bool) {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.tools.optional = vec![
+            "cron_list".to_string(),
+            "delegate".to_string(),
+            "memory_store".to_string(),
+        ];
+        config.scheduler.enabled = false;
+        config
+            .risk_profiles
+            .insert("bound".into(), Default::default());
+        config
+            .risk_profiles
+            .insert("child-role".into(), Default::default());
+        config.agents.insert(
+            "child".into(),
+            AliasedAgentConfig {
+                risk_profile: "child-role".into(),
+                mcp_bundles: vec!["shared".into()],
+                skill_bundles: vec!["shared".into()],
+                knowledge_bundles: vec!["shared".into()],
+                ..Default::default()
+            },
+        );
+        config
+            .mcp_bundles
+            .insert("shared".into(), Default::default());
+        config
+            .skill_bundles
+            .insert("shared".into(), Default::default());
+        config
+            .knowledge_bundles
+            .insert("shared".into(), Default::default());
+        config.agents.insert(
+            "worker".into(),
+            AliasedAgentConfig {
+                risk_profile: "bound".into(),
+                ..Default::default()
+            },
+        );
+        let mut policy = SecurityPolicy::for_agent(&config, "worker").unwrap();
+        if session_workspace {
+            policy.allowed_roots.push(policy.workspace_dir.clone());
+            policy.workspace_dir = tmp.path().join("selected-workspace");
+            std::fs::create_dir_all(&policy.workspace_dir).unwrap();
+        }
+        policy.max_actions_per_hour = 2;
+        let security = Arc::new(policy);
+        let blocked = security.workspace_dir.join("restricted.txt");
+        std::fs::write(&blocked, "sample").unwrap();
+        std::fs::write(security.workspace_dir.join("public.txt"), "sample").unwrap();
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let built = all_tools_with_runtime(
+            Arc::new(config.clone()),
+            &security,
+            &config.risk_profiles["bound"],
+            "worker",
+            Arc::new(NativeRuntime::new()),
+            Arc::new(zeroclaw_memory::NoneMemory::new("none")),
+            None,
+            None,
+            &config.browser,
+            &config.http_request,
+            &config.web_fetch,
+            &security.workspace_dir,
+            &config.agents,
+            None,
+            &config,
+            None,
+            false,
+            None,
+            None,
+            None,
+            Some(live.handle()),
+        )
+        .unwrap();
+        let delegate = built.delegate_tool.as_ref().unwrap();
+        let tools = &built.tools;
+        let reader = tools
+            .iter()
+            .find(|tool| tool.name() == "file_read")
+            .unwrap();
+        let other = tools
+            .iter()
+            .find(|tool| tool.name() == "cron_list")
+            .unwrap();
+        assert!(other.execute(serde_json::json!({})).await.is_ok());
+        delegate.require_current_native_target("child").unwrap();
+        let mut reordered = config.clone();
+        reordered
+            .risk_profiles
+            .get_mut("bound")
+            .unwrap()
+            .allowed_commands
+            .reverse();
+        live.publish(live.next_revision().unwrap(), reordered)
+            .unwrap();
+        delegate.require_current_native_target("child").unwrap();
+        for key in [
+            "tools",
+            "workspace",
+            "grants",
+            "mcp",
+            "skills",
+            "knowledge",
+            "delegate",
+            "optional",
+        ] {
+            let mut changed = config.clone();
+            match key {
+                "mcp" => changed
+                    .mcp_bundles
+                    .get_mut("shared")
+                    .unwrap()
+                    .exclude
+                    .push("internal".into()),
+                "skills" => changed
+                    .skill_bundles
+                    .get_mut("shared")
+                    .unwrap()
+                    .exclude
+                    .push("internal".into()),
+                "knowledge" => changed
+                    .knowledge_bundles
+                    .get_mut("shared")
+                    .unwrap()
+                    .sources
+                    .push("internal".into()),
+                "delegate" => changed.delegate.timeout_secs += 1,
+                "optional" => changed.tools.optional.clear(),
+                "tools" => changed
+                    .risk_profiles
+                    .get_mut("child-role")
+                    .unwrap()
+                    .excluded_tools
+                    .push("file_read".into()),
+                "workspace" => {
+                    changed.agents.get_mut("child").unwrap().workspace.path =
+                        Some(tmp.path().join("other"))
+                }
+                _ => changed
+                    .agents
+                    .get_mut("child")
+                    .unwrap()
+                    .mcp_bundles
+                    .push("other".into()),
+            }
+            live.publish(live.next_revision().unwrap(), changed)
+                .unwrap();
+            assert!(
+                delegate.require_current_native_target("child").is_err(),
+                "{key}"
+            );
+        }
+        let mut disabled = config.clone();
+        disabled.agents.get_mut("child").unwrap().enabled = false;
+        live.publish(live.next_revision().unwrap(), disabled)
+            .unwrap();
+        assert!(delegate.require_current_native_target("child").is_err());
+        let mut narrowed = config.clone();
+        narrowed
+            .risk_profiles
+            .get_mut("child-role")
+            .unwrap()
+            .allowed_commands
+            .clear();
+        live.publish(live.next_revision().unwrap(), narrowed)
+            .unwrap();
+        assert!(delegate.require_current_native_target("child").is_err());
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        delegate.require_current_native_target("child").unwrap();
+        // No operands. Distinguish normal validation from a policy
+        // refusal before and after publication without starting any work.
+        for name in ["shell", "delegate", "memory_store"] {
+            let held = tools.iter().find(|tool| tool.name() == name).unwrap();
+            let result = held.execute(serde_json::json!({})).await;
+            assert!(!result.is_err_and(|error| {
+                error.is::<zeroclaw_config::policy::dispatch::DispatchPolicyError>()
+            }));
+        }
+        let file = serde_json::json!({"path": "restricted.txt"});
+        let public = serde_json::json!({"path": "public.txt"});
+        assert!(reader.execute(file.clone()).await.unwrap().success);
+        config
+            .risk_profiles
+            .get_mut("bound")
+            .unwrap()
+            .forbidden_paths
+            .push(blocked.display().to_string());
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+        let denied = reader
+            .execute_with_context(file.clone(), &Default::default())
+            .await
+            .unwrap();
+        assert!(
+            !denied.success,
+            "a retained reader must apply the new path restriction"
+        );
+        assert!(!reader.execute(file).await.unwrap().success);
+        // No operands: no process or child can start even if the caller
+        // omits an admission check. Require the typed policy refusal rather
+        // than an unrelated invalid-arguments error.
+        for name in ["shell", "delegate", "memory_store"] {
+            let held = tools.iter().find(|tool| tool.name() == name).unwrap();
+            let refusal = held.execute(serde_json::json!({})).await.unwrap_err();
+            assert!(
+                refusal.is::<zeroclaw_config::policy::dispatch::DispatchPolicyError>(),
+                "{name}: {refusal}"
+            );
+        }
+        let refusal = delegate.execute(serde_json::json!({})).await.unwrap_err();
+        assert!(refusal.is::<zeroclaw_config::policy::dispatch::DispatchPolicyError>());
+        let refusal = delegate
+            .execute_with_context(serde_json::json!({}), &Default::default())
+            .await
+            .unwrap_err();
+        assert!(refusal.is::<zeroclaw_config::policy::dispatch::DispatchPolicyError>());
+        let registered = tools.iter().find(|tool| tool.name() == "delegate").unwrap();
+        for entry in [delegate.as_ref() as &dyn Tool, registered.as_ref()] {
+            for action in ["cancel_task", "await_sessions"] {
+                let management = entry.execute(serde_json::json!({"action":action})).await;
+                assert!(!management.is_err_and(|error| {
+                    error.is::<zeroclaw_config::policy::dispatch::DispatchPolicyError>()
+                }));
+            }
+        }
+        let refusal = other.execute(serde_json::json!({})).await.unwrap_err();
+        assert!(refusal.is::<zeroclaw_config::policy::dispatch::DispatchPolicyError>());
+        let refusal = other
+            .execute_with_context(serde_json::json!({}), &Default::default())
+            .await
+            .unwrap_err();
+        assert!(refusal.is::<zeroclaw_config::policy::dispatch::DispatchPolicyError>());
+        assert!(reader.execute(public.clone()).await.unwrap().success);
+        let exhausted = reader.execute(public).await.unwrap();
+        assert!(!exhausted.success);
+        assert!(exhausted.error.unwrap().contains("Rate limit exceeded"));
     }
 
     /// Puts `agent` on a runtime profile that turns the built-in skills on.
@@ -5226,6 +5666,7 @@ permissions = ["http_client"]
             None,
             &mut registered_names,
             &mut tool_arcs,
+            None,
             None,
         );
         let mut probed = probed.lock().unwrap().clone();
