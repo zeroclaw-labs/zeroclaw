@@ -89,6 +89,7 @@ use crate::sessions_prompt::SessionsPromptTool;
 #[cfg(feature = "tools-external")]
 use crate::text_browser::TextBrowserTool;
 use crate::tool_search::ToolSearchTool;
+use crate::verifiable_intent_tool::VerifiableIntentTool;
 #[cfg(feature = "tools-external")]
 use crate::weather_tool::WeatherTool;
 use crate::web_fetch::WebFetchTool;
@@ -179,6 +180,7 @@ tool_attribution!(SessionsSendTool, ToolKind::Plugin);
 #[cfg(feature = "tools-external")]
 tool_attribution!(TextBrowserTool, ToolKind::Plugin);
 tool_attribution!(ToolSearchTool, ToolKind::Search);
+tool_attribution!(VerifiableIntentTool, ToolKind::Plugin);
 #[cfg(feature = "tools-external")]
 tool_attribution!(WeatherTool, ToolKind::Plugin);
 tool_attribution!(WebFetchTool, ToolKind::FetchUrl);

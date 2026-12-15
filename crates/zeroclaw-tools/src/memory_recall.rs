@@ -97,7 +97,6 @@ impl Tool for MemoryRecallTool {
             });
         }
 
-        #[allow(clippy::cast_possible_truncation)]
         let limit = args
             .get("limit")
             .and_then(serde_json::Value::as_u64)

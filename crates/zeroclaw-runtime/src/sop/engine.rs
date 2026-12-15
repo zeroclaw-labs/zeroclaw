@@ -1505,8 +1505,12 @@ impl SopEngine {
                     .steps
                     .iter()
                     .find(|step| step.number == run.current_step)?;
-                pending_step_blocks_direct_advance(&sop_for_run(sop, run.decided_mode), step)
-                    .then(|| (sop.clone(), step.clone()))
+                pending_step_blocks_direct_advance(
+                    &sop_for_run(sop, run.decided_mode),
+                    step,
+                    run_has_executed_step(run),
+                )
+                .then(|| (sop.clone(), step.clone()))
             }) else {
                 continue;
             };
@@ -2726,6 +2730,7 @@ impl SopEngine {
                 && pending_step_blocks_direct_advance(
                     &sop_for_run(&sop, run.decided_mode),
                     &current_step,
+                    run_has_executed_step(run),
                 )
         }) {
             ::zeroclaw_log::record!(
@@ -3258,6 +3263,10 @@ impl SopEngine {
         // SOP-level mode needs it (strictly stronger than the old
         // approval_mode-conditional escalation), so the mode param is gone.
         let decided_mode = self.active_runs.get(run_id).and_then(|r| r.decided_mode);
+        let run_started = self
+            .active_runs
+            .get(run_id)
+            .is_some_and(run_has_executed_step);
         let sop = sop_for_run(sop, decided_mode);
         let action = resolve_step_action(
             self.execution_capability.as_ref(),
@@ -3265,6 +3274,7 @@ impl SopEngine {
             &step,
             run_id.to_string(),
             context,
+            run_started,
         );
         let parked_for_approval = matches!(action, SopRunAction::WaitApproval { .. });
         let has_prior_gate_presentation = parked_for_approval
@@ -6598,6 +6608,10 @@ impl SopEngine {
                 sop_name,
                 reason: reason.unwrap_or_default(),
             },
+            SopRunStatus::Cancelled => SopRunAction::Cancelled {
+                run_id: run_id_owned,
+                sop_name,
+            },
             _ => SopRunAction::Completed {
                 run_id: run_id_owned,
                 sop_name,
@@ -7181,14 +7195,27 @@ fn sop_for_run(sop: &Sop, decided_mode: Option<SopExecutionMode>) -> std::borrow
     }
 }
 
-fn execution_mode_needs_approval(mode: SopExecutionMode, sop: &Sop, step: &SopStep) -> bool {
+/// Whether the run has executed a step. A supervised run gates once, before
+/// its first executed step; a step that an earlier `decide` answer (or a route)
+/// skipped never executes, so it must not consume that single gate. Recorded
+/// results are the only durable evidence: a step parked at its gate has none.
+fn run_has_executed_step(run: &SopRun) -> bool {
+    run.step_results.iter().any(|result| {
+        matches!(
+            result.status,
+            SopStepStatus::Completed | SopStepStatus::Failed
+        )
+    })
+}
+
+fn execution_mode_needs_approval(mode: SopExecutionMode, sop: &Sop, run_started: bool) -> bool {
     match mode {
         // Deterministic mode is handled via start_deterministic_run;
         // if we reach here via the standard path, treat as Auto.
         SopExecutionMode::Auto | SopExecutionMode::Deterministic => false,
         SopExecutionMode::Supervised => {
-            // Supervised: approval only before the first step
-            step.number == 1
+            // Supervised: approval once, before the first step that actually runs
+            !run_started
         }
         SopExecutionMode::StepByStep => true,
         SopExecutionMode::PriorityBased => match sop.priority {
@@ -7197,24 +7224,24 @@ fn execution_mode_needs_approval(mode: SopExecutionMode, sop: &Sop, step: &SopSt
             SopPriority::Critical | SopPriority::High => true,
             SopPriority::Normal | SopPriority::Low => {
                 // Supervised behavior for normal/low
-                step.number == 1
+                !run_started
             }
         },
     }
 }
 
-fn step_requires_approval_gate(sop: &Sop, step: &SopStep) -> bool {
+fn step_requires_approval_gate(sop: &Sop, step: &SopStep, run_started: bool) -> bool {
     if step.requires_confirmation {
         return true;
     }
 
     let effective_mode = step.mode.unwrap_or(sop.execution_mode);
-    execution_mode_needs_approval(sop.execution_mode, sop, step)
-        || execution_mode_needs_approval(effective_mode, sop, step)
+    execution_mode_needs_approval(sop.execution_mode, sop, run_started)
+        || execution_mode_needs_approval(effective_mode, sop, run_started)
 }
 
-fn pending_step_blocks_direct_advance(sop: &Sop, step: &SopStep) -> bool {
-    step.kind == SopStepKind::Checkpoint || step_requires_approval_gate(sop, step)
+fn pending_step_blocks_direct_advance(sop: &Sop, step: &SopStep, run_started: bool) -> bool {
+    step.kind == SopStepKind::Checkpoint || step_requires_approval_gate(sop, step, run_started)
 }
 
 /// Determine the action for a step based on the effective execution mode.
@@ -7227,6 +7254,7 @@ fn resolve_step_action(
     step: &SopStep,
     run_id: String,
     context: String,
+    run_started: bool,
 ) -> SopRunAction {
     let mut step = step.clone();
     step.agent = step
@@ -7234,7 +7262,7 @@ fn resolve_step_action(
         .map(str::to_string);
     let step = &step;
 
-    if step_requires_approval_gate(sop, step) {
+    if step_requires_approval_gate(sop, step, run_started) {
         SopRunAction::WaitApproval {
             run_id,
             step: step.clone(),
@@ -13448,7 +13476,11 @@ mod tests {
 
         let actions = engine.check_approval_timeouts();
         assert_eq!(actions.len(), 1);
-        assert!(matches!(actions[0], SopRunAction::Completed { .. }));
+        assert!(
+            matches!(actions[0], SopRunAction::Cancelled { .. }),
+            "the action must report the cancellation it stored, got {:?}",
+            actions[0]
+        );
         assert_eq!(
             engine.get_run(&run_id).unwrap().status,
             SopRunStatus::Cancelled,

@@ -1553,9 +1553,9 @@ pub fn run(
     origin: TurnOrigin,
     overrides: AgentRunOverrides,
 ) -> impl std::future::Future<Output = Result<String>> + '_ {
-    run_inner(
+    run_with_capability_source(
         config,
-        None,
+        AgentCapabilitySource::FromConfig(RuntimeCapabilities::config_backed),
         None,
         agent_alias,
         message,
@@ -1595,9 +1595,9 @@ pub async fn run_with_capabilities(
     origin: TurnOrigin,
     overrides: AgentRunOverrides,
 ) -> Result<String> {
-    run_inner(
+    run_with_capability_source(
         config,
-        Some(capabilities),
+        AgentCapabilitySource::Supplied(capabilities),
         principal,
         agent_alias,
         message,
@@ -1614,10 +1614,21 @@ pub async fn run_with_capabilities(
     .await
 }
 
+/// How to obtain capabilities for one agent run.
+pub enum AgentCapabilitySource {
+    /// Reuse a set already assembled by the caller.
+    Supplied(RuntimeCapabilities),
+    /// Build once from the effective configuration after execution admission.
+    FromConfig(fn(&Config) -> RuntimeCapabilities),
+}
+
+/// Run with an application-selected capability source. Admission can replace the
+/// caller's configuration. Resolve the source only after revalidation, alias
+/// checks and per-run restrictions, so it sees the same settings as the turn.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-async fn run_inner(
+pub async fn run_with_capability_source(
     mut config: Config,
-    capabilities: Option<RuntimeCapabilities>,
+    source: AgentCapabilitySource,
     principal: Option<PrincipalId>,
     agent_alias: &str,
     message: Option<String>,
@@ -1654,7 +1665,10 @@ async fn run_inner(
     if overrides.suppress_memory_auto_save {
         config.memory.auto_save = false;
     }
-    let capabilities = capabilities.unwrap_or_else(|| RuntimeCapabilities::config_backed(&config));
+    let capabilities = match source {
+        AgentCapabilitySource::Supplied(capabilities) => capabilities,
+        AgentCapabilitySource::FromConfig(build) => build(&config),
+    };
     let agent = resolved_agent_for_turn(&config, agent_alias)?;
     crate::agent::thinking::validate_thinking_config(&agent.resolved.thinking);
     let risk_profile = config
@@ -2606,7 +2620,18 @@ async fn run_inner(
             if construction == crate::composition::RegistryConstruction::NativeCompat
                 && config.skills.skill_creation.enabled
             {
-                let tool_calls = crate::skills::creator::extract_tool_calls_from_history(&history);
+                let known_tool_names: HashSet<String> =
+                    crate::agent::turn::collect_callable_tool_names(
+                        &tools_registry,
+                        activated_handle.as_ref(),
+                    )
+                    .into_iter()
+                    .map(|name| name.to_ascii_lowercase())
+                    .collect();
+                let tool_calls = crate::skills::creator::extract_tool_calls_from_history(
+                    &history,
+                    &known_tool_names,
+                );
                 if tool_calls.len() >= 2 {
                     let creator = crate::skills::creator::SkillCreator::new(
                         config.agent_workspace_dir(agent_alias),
@@ -25292,7 +25317,7 @@ mod capability_entry_point_tests {
             &self,
             _tx: tokio::sync::mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
         ) -> anyhow::Result<()> {
-            panic!("run_inner must read the child's actual stdin")
+            panic!("the agent loop must read the child's actual stdin")
         }
     }
 
