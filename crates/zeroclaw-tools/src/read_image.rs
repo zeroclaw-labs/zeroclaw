@@ -132,7 +132,14 @@ fn is_tiff(bytes: &[u8]) -> bool {
 /// Decode a directly-attachable image so a corrupt file is rejected before
 /// the confirmation claims it entered context. Uses the same limits as the
 /// TIFF transcode path.
-fn decode_direct_image(mime: &str, bytes: &[u8]) -> Result<(), String> {
+///
+/// The header-only per-image cap gate runs first: `image::Limits` does not
+/// bound a WebP's internal buffers, and a small WebP can declare a small canvas
+/// with a large `VP8` frame, reserving hundreds of MiB during the decode
+/// before anything can reject it.
+fn decode_direct_image(source: &str, mime: &str, bytes: &[u8]) -> Result<(), String> {
+    zeroclaw_providers::multimodal::ensure_decode_within_per_image_cap(source, mime, bytes)
+        .map_err(|error| error.to_string())?;
     let format = match mime {
         "image/png" => image::ImageFormat::Png,
         "image/jpeg" => image::ImageFormat::Jpeg,
@@ -337,8 +344,10 @@ impl Tool for ReadImageTool {
         if let EnteredFormat::Direct(mime) = &entered {
             let owned = bytes.clone();
             let mime = *mime;
+            let source = path_str.to_string();
             let decoded =
-                tokio::task::spawn_blocking(move || decode_direct_image(mime, &owned)).await;
+                tokio::task::spawn_blocking(move || decode_direct_image(&source, mime, &owned))
+                    .await;
             let decode_error = match decoded {
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => Some(error),
@@ -662,6 +671,57 @@ mod tests {
             assert!(!result.success, "{name}: {:?}", result.error);
             assert!(result.output.attachments().is_empty(), "{name}");
         }
+    }
+
+    /// A small still lossy WebP: a `VP8X` canvas with a `VP8` chunk whose own
+    /// header declares a different size. Mirrors the `image-webp` 0.2.4 layout,
+    /// where `read_frame_header` sizes `ybuf`/`ubuf`/`vbuf` from the bitstream
+    /// header, not from the enclosing canvas.
+    fn webp_with_vp8_frame(canvas: (u32, u32), vp8: (u16, u16)) -> Vec<u8> {
+        fn chunk(name: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(name);
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(data);
+            if !data.len().is_multiple_of(2) {
+                out.push(0);
+            }
+            out
+        }
+        let mut vp8x = vec![0x00, 0x00, 0x00, 0x00];
+        vp8x.extend_from_slice(&(canvas.0 - 1).to_le_bytes()[..3]);
+        vp8x.extend_from_slice(&(canvas.1 - 1).to_le_bytes()[..3]);
+        let mut payload = vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a];
+        payload.extend_from_slice(&vp8.0.to_le_bytes());
+        payload.extend_from_slice(&vp8.1.to_le_bytes());
+        let mut body = Vec::new();
+        body.extend_from_slice(&chunk(b"VP8X", &vp8x));
+        body.extend_from_slice(&chunk(b"VP8 ", &payload));
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend_from_slice(&body);
+        bytes
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_webp_with_oversized_vp8_frame_before_allocating() {
+        // A tiny 16x16-canvas WebP whose VP8 header declares 16383x16383, the
+        // largest size the 14-bit header can express. The decode would reserve
+        // roughly 384 MiB of frame planes before anything could reject it.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("hostile.webp");
+        let bytes = webp_with_vp8_frame((16, 16), (16383, 16383));
+        tokio::fs::write(&path, &bytes).await.unwrap();
+        let tool = ReadImageTool::new(test_security());
+        let result = tool
+            .execute(json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(!result.success, "{:?}", result.error);
+        assert!(result.output.attachments().is_empty());
+        let error = result.error.unwrap();
+        assert!(error.contains("VP8 bitstream"), "{error}");
     }
 
     #[tokio::test]
