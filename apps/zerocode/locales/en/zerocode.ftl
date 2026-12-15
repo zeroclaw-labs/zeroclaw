@@ -529,6 +529,9 @@ zc-chat-load-session-not-found = No saved session matches "{ $query }".
 zc-chat-load-session-list-error = Failed to list saved sessions: { $error }
 zc-chat-load-session-already-active = That session is already open in this pane.
 zc-chat-resume-dropped = { $count } prior session(s) could not be re-attached and were retained for retry.
+zc-app-restore-sessions-dropped = { $count } saved session(s) no longer exist and were not reopened.
+zc-app-restore-sessions-save-failed = Could not save the open-session list: { $error }
+zc-app-restore-sessions-other-window = { $count } saved session(s) are open in another zerocode window and were not reopened here.
 zc-chat-reconnect-interrupted = The connection was rebuilt and queued messages were preserved. Waiting for the prior turn to stop before reloading the durable transcript.
 zc-chat-resyncing = Some live updates were missed. Reloading this session before sending queued messages…
 zc-chat-resynced = Live updates were missed, so the durable transcript was reloaded. Any in-progress approval or question was cancelled.
@@ -577,6 +580,12 @@ zc-model-provider-catalog-failed = Could not load model_providers: { $error }
 
 zc-chat-label-you = You:
 zc-chat-label-agent = Agent:
+zc-chat-time-today = Today { $time }
+zc-chat-time-yesterday = Yesterday { $time }
+zc-chat-turn-span = { $start } → { $end } · { $duration }
+zc-chat-duration-seconds = { $seconds }s
+zc-chat-duration-minutes-seconds = { $minutes }m { $seconds }s
+zc-chat-duration-hours-minutes = { $hours }h { $minutes }m
 
 zc-chat-loading-agents = Loading agents…
 zc-chat-loading-agents-msg = Loading agents...
@@ -981,6 +990,9 @@ zc-config-setup-required = required
 zc-config-setup-required-missing = missing
 zc-config-setup-no-filter-matches = No matches. Clear filter.
 
+zc-chat-restore-environment-refused = This saved session cannot be reattached from this terminal environment. The daemon still keeps the old conversation. Starting a new conversation will replace this tab with an empty conversation.
+zc-chat-restore-start-new = Press { $key } to start a new conversation.
+zc-chat-restore-new-conversation = Start a new conversation
 zc-chat-tool-question = question
 
 # URL-scoped remote OIDC login
