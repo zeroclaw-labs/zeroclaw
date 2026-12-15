@@ -629,6 +629,8 @@ cli-sop-ws-invalid-approval = sop approval_response requires run_id and a decisi
 cli-sop-ws-resolve-failed = sop resolve failed: {$error}
 cli-sop-ws-engine-lock-poisoned = SOP engine lock poisoned
 cli-sop-ws-subsystem-disabled = SOP subsystem not enabled
+# gateway WebSocket ask_response error frame (UI-surfaced)
+cli-ws-invalid-ask-response = ask_response requires request_id and exactly one of a non-empty answer (one of the choices, when offered) or dismissed: true
 cli-sop-create-hint = {"  "}Create one: mkdir -p <shared>/sops/my-sop
 cli-sop-create-hint-2 = {"              "}then add SOP.toml and SOP.md
 cli-sop-loaded-header = Loaded SOPs ({$count}):
@@ -1713,6 +1715,7 @@ sop-rpc-policy-unavailable = The parked SOP policy is unavailable: {$reason}.
 
 # ── Runtime command construction — shell and skill shell tools ──
 tool-runtime-command-build-failed = Failed to build runtime command: {$error}
+tool-runtime-command-wait-failed = Failed to wait for runtime command: {$error}
 tool-runtime-command-docker-workspace-path = Failed to build runtime command: Failed to canonicalize Docker workspace path {$path}: {$cause}
 tool-runtime-command-docker-allowed-root = Failed to build runtime command: Failed to canonicalize Docker workspace root {$path}: {$cause}
 tool-file-read-error-pattern-not-allowed = Path not allowed by file_read allowed patterns: '{ $path }'
@@ -1830,6 +1833,9 @@ rpc-config-set-many-entry-rejected = config/set-many entry { $index } (`{ $prop 
 rpc-cron-agent-principal-required = Agent cron jobs do not carry principal restrictions; only administrators may modify or trigger them.
 cron-rpc-requested-agent-forbidden = The principal is not entitled to the requested agent.
 
+tool-shell-memory-unsupported = The shell memory watchdog requires a native Linux, macOS, or Windows command without a Docker sandbox. Use the container runtime's memory limit for containers.
+tool-shell-memory-exceeded = Command exceeded its { $limit } MiB resident-memory threshold (observed { $rss } MiB) and was stopped.
+tool-shell-memory-unavailable = Command stopped because resident-memory monitoring failed: { $error }
 skill-http-request-timeout = HTTP request timed out
 sop-store-busy = SOP storage is busy or unavailable; retry the request.
 sop-store-nonblocking-unavailable = SOP storage cannot provide immediate access; this request was refused.

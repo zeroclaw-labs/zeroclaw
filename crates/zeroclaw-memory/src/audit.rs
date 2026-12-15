@@ -162,7 +162,6 @@ impl<M: Memory> AuditedMemory<M> {
         let conn = self.audit_conn.lock();
         let count: i64 =
             conn.query_row("SELECT COUNT(*) FROM memory_audit", [], |row| row.get(0))?;
-        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
         Ok(count as usize)
     }
 
@@ -891,7 +890,6 @@ mod tests {
         assert_eq!(audited.reindex().await.unwrap(), 0);
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn audited_ops_emit_memory_audit_events_via_bridge() {
         use std::any::Any;

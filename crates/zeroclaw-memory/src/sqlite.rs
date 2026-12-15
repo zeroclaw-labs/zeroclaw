@@ -692,7 +692,6 @@ impl SqliteMemory {
 
         // Store in cache + LRU eviction (offloaded to blocking thread)
         let conn = self.conn.clone();
-        #[allow(clippy::cast_possible_wrap)]
         let cache_max = self.cache_max as i64;
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let conn = conn.lock();
@@ -815,7 +814,6 @@ impl SqliteMemory {
             let id: String = row.get(0)?;
             let score: f64 = row.get(1)?;
             // BM25 returns negative scores (lower = better), negate for ranking
-            #[allow(clippy::cast_possible_truncation)]
             Ok((id, (-score) as f32))
         })?;
 
@@ -2023,7 +2021,6 @@ impl Memory for SqliteMemory {
                 idx += 1;
             }
             let _ = write!(sql, " ORDER BY m.updated_at DESC LIMIT ?{idx}");
-            #[allow(clippy::cast_possible_wrap)]
             param_values.push(Box::new(limit as i64));
 
             let mut stmt = conn.prepare(&sql)?;
@@ -2164,7 +2161,6 @@ impl Memory for SqliteMemory {
                 .map(std::convert::AsRef::as_ref)
                 .collect();
             let count: i64 = conn.query_row(&sql, params_ref.as_slice(), |row| row.get(0))?;
-            #[allow(clippy::cast_sign_loss)]
             Ok(count as usize)
         })
         .await?
@@ -2290,7 +2286,6 @@ impl Memory for SqliteMemory {
                 "DELETE FROM memories WHERE namespace = ?1 AND principal_id IS NULL",
                 params![namespace],
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(affected)
         })
         .await?
@@ -2306,7 +2301,6 @@ impl Memory for SqliteMemory {
                 "DELETE FROM memories WHERE session_id = ?1 AND principal_id IS NULL",
                 params![session_id],
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(affected)
         })
         .await?
@@ -2328,7 +2322,6 @@ impl Memory for SqliteMemory {
                  AND principal_id IS NULL",
                 params![session_id, agent_id],
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(affected)
         })
         .await?
@@ -2345,7 +2338,6 @@ impl Memory for SqliteMemory {
                  AND principal_id IS NULL",
                 params![agent_alias],
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(affected)
         })
         .await?
@@ -2387,7 +2379,6 @@ impl Memory for SqliteMemory {
                 "UPDATE agents SET alias = ?2 WHERE alias = ?1",
                 params![from, to],
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(affected)
         })
         .await?
@@ -2408,7 +2399,6 @@ impl Memory for SqliteMemory {
                 params![agent_alias],
                 |row| row.get(0),
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(count as usize)
         })
         .await?
@@ -2421,7 +2411,6 @@ impl Memory for SqliteMemory {
             let conn = conn.lock();
             let count: i64 =
                 conn.query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(count as usize)
         })
         .await?
@@ -4822,7 +4811,6 @@ mod tests {
         assert_eq!(results.len(), 2);
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn reindex_logs_empty_embedding_responses_and_preserves_rows_for_retry() {
         struct EmptyEmbedding;
