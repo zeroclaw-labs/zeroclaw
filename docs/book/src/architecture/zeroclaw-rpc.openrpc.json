@@ -2531,6 +2531,46 @@
         ],
         "type": "object"
       },
+      "OidcDeviceAuthParams": {
+        "additionalProperties": false,
+        "description": "Request parameters for device-bound OIDC refresh and sign-out calls.\n\nDevice identity is derived strictly from the transport's mTLS peer\ncertificate, never from request parameters, so unknown fields are\nrejected on the wire.",
+        "properties": {
+          "auth_provider": {
+            "description": "Configured OIDC auth provider selection key (for example `oidc.corp`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "auth_provider"
+        ],
+        "type": "object"
+      },
+      "OidcRefreshResult": {
+        "description": "Response payload for a device-bound OIDC access token refresh.",
+        "properties": {
+          "access_token": {
+            "description": "Fresh OIDC access token issued for the mTLS-bound device.",
+            "type": "string"
+          },
+          "expires_in": {
+            "description": "Access token lifetime in seconds, when supplied by the provider.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "access_token"
+        ],
+        "type": "object"
+      },
+      "OidcSignOutResult": {
+        "description": "Empty acknowledgment object returned when a device-bound OIDC sign-out\ncompletes.",
+        "type": "object"
+      },
       "PersonalityFileEntry": {
         "description": "Consolidates gateway `PersonalityIndexEntry`.",
         "properties": {
@@ -8126,6 +8166,62 @@
       "x-zeroclaw-params": {
         "description": "Free-form JSON object shaped by the daemon at runtime; keys are not enumerable here.",
         "shape": "untyped"
+      }
+    },
+    {
+      "name": "auth/refresh",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "auth_provider",
+          "required": true,
+          "schema": {
+            "description": "Configured OIDC auth provider selection key (for example `oidc.corp`).",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/OidcRefreshResult"
+        },
+        "x-zeroclaw-shape": "typed"
+      },
+      "x-zeroclaw-authorization": {
+        "kind": "handshake"
+      },
+      "x-zeroclaw-params": {
+        "shape": "typed",
+        "type": "OidcDeviceAuthParams"
+      }
+    },
+    {
+      "name": "auth/sign_out",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "auth_provider",
+          "required": true,
+          "schema": {
+            "description": "Configured OIDC auth provider selection key (for example `oidc.corp`).",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/OidcSignOutResult"
+        },
+        "x-zeroclaw-shape": "typed"
+      },
+      "x-zeroclaw-authorization": {
+        "kind": "handshake"
+      },
+      "x-zeroclaw-params": {
+        "shape": "typed",
+        "type": "OidcDeviceAuthParams"
       }
     },
     {
