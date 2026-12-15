@@ -1539,14 +1539,25 @@ mod tests {
             "command should contain the passed string, got: {debug}"
         );
 
-        // On Unix the shell is invoked as `<shell> -c "<command>"`. Android
-        // ignores the configured shell and pins `/system/bin/sh` (it is not on
-        // PATH for spawned processes), so mirror that runtime branch here.
+        // On Unix the shell is invoked as `<shell> -c "<command>"`, with user
+        // startup files disabled for bash. Android ignores the configured shell
+        // and pins `/system/bin/sh` (it is not on PATH for spawned processes),
+        // so mirror that runtime branch here.
         #[cfg(not(target_os = "windows"))]
         {
+            let expected = if is_android() {
+                vec![OsStr::new("-c"), OsStr::new(command)]
+            } else {
+                vec![
+                    OsStr::new("--noprofile"),
+                    OsStr::new("--norc"),
+                    OsStr::new("-c"),
+                    OsStr::new(command),
+                ]
+            };
             assert_eq!(
                 cmd.as_std().get_args().collect::<Vec<_>>(),
-                [OsStr::new("-c"), OsStr::new(command)],
+                expected,
                 "shell command must pass the script as the argument to -c"
             );
             if is_android() {
@@ -1638,6 +1649,7 @@ mod tests {
             .build_shell_command("echo zsh-command-output", &std::env::temp_dir())
             .unwrap()
             .env("HOME", home.path())
+            .env_remove("ZDOTDIR")
             .output()
             .await
             .unwrap();
