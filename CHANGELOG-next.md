@@ -143,7 +143,7 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
   - `glob_search` applies the allowed-root check to `~/` and drive-letter patterns (#13120, closes #13116).
   - Unix credential files and macOS user-state directories are forbidden by default (#13076, closes #12139).
   - Agent-spawned zsh and bash commands skip user startup files (#12937, closes #12138).
-    Fresh default path policies also forbid shell startup files. Existing serialized `forbidden_paths` lists are unchanged; add those entries manually if desired.
+    Native shell commands also remove inherited `BASH_ENV` and `ENV` startup hooks. Fresh default path policies forbid shell startup files. Existing serialized `forbidden_paths` lists are unchanged; add those entries manually if desired.
   - MCP tool arguments go through `forbidden_paths` and `workspace_only` (#12800, closes #12799).
   - The Windows private-directory check accepts the token owner as well as the user (#13097).
 - **Network and untrusted input**
