@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import secrets
 import subprocess
 import tempfile
@@ -104,8 +105,12 @@ class SigningTest(unittest.TestCase):
     def test_only_final_archives_reach_smoke_and_publish(self):
         workflow = Path(__file__).resolve().parents[2] / ".github/workflows/release-stable-manual.yml"
         text = workflow.read_text()
-        build, rest = text.split("\n  build:\n")[1].split("\n  sign-macos-cli:\n")
-        signing = rest.split("\n  build-desktop:\n")[0]
+        def job_body(name):
+            return re.split(r"^  [a-zA-Z0-9_-]+:$", text.split(f"\n  {name}:\n", 1)[1],
+                            maxsplit=1, flags=re.MULTILINE)[0]
+
+        build = job_body("build")
+        signing = job_body("sign-macos-cli")
         self.assertNotIn("secrets.APPLE_", build)
         self.assertIn("if: runner.os != 'macOS'\n        with:\n          name: zeroclaw-", build)
         self.assertIn("target: [aarch64-apple-darwin, x86_64-apple-darwin]", signing)
@@ -113,7 +118,7 @@ class SigningTest(unittest.TestCase):
         self.assertLess(signing.index("sign_macos_cli.py"), signing.index("package_release_archive.sh"))
         self.assertLess(signing.index("package_release_archive.sh"), signing.index("name: zeroclaw-"))
         for job in ["plugin-smoke", "publish"]:
-            needs = text.split(f"\n  {job}:\n")[1].split("    needs: ")[1].splitlines()[0]
+            needs = job_body(job).split("    needs: ")[1].splitlines()[0]
             self.assertIn("sign-macos-cli", needs)
 
 

@@ -377,45 +377,6 @@ jobs:
           ZC_DIST_SWAP_IDENTITY: ${{ steps.dist_memory.outputs.swap_identity }}
         run: bash scripts/ci/dist_runner_memory.sh cleanup
 
-  sign-macos-cli:
-    name: Sign and notarize ${{ matrix.target }} CLI
-    needs: build
-    runs-on: macos-15
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: macos-input-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release
-      - name: Sign and notarize CLI binaries
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: python3 scripts/release/sign_macos_cli.py "target/${{ matrix.target }}/release"
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: web-dist
-          path: web/dist/
-      - name: Package signed CLI
-        run: bash scripts/ci/package_release_archive.sh "${{ matrix.target }}" zeroclaw tar.gz "$RUNNER_OS"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: zeroclaw-${{ matrix.target }}
-          path: zeroclaw-${{ matrix.target }}.tar.gz
-          if-no-files-found: error
-          retention-days: 14
-
   build-desktop:
     name: Build Desktop App (macOS Universal)
     needs: [validate, web]
@@ -856,6 +817,45 @@ jobs:
         with:
           name: plugin-smoke-packages
           path: ${{ runner.temp }}/plugin-smoke-packages
+          if-no-files-found: error
+          retention-days: 14
+
+  sign-macos-cli:
+    name: Sign and notarize ${{ matrix.target }} CLI
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: macos-input-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release
+      - name: Sign and notarize CLI binaries
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: python3 scripts/release/sign_macos_cli.py "target/${{ matrix.target }}/release"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: web-dist
+          path: web/dist/
+      - name: Package signed CLI
+        run: bash scripts/ci/package_release_archive.sh "${{ matrix.target }}" zeroclaw tar.gz "$RUNNER_OS"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zeroclaw-${{ matrix.target }}
+          path: zeroclaw-${{ matrix.target }}.tar.gz
           if-no-files-found: error
           retention-days: 14
 
