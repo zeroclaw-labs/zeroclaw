@@ -549,11 +549,11 @@
 "tool:sop":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/tools/sop_advance.rs"
-          - "crates/zeroclaw-runtime/src/tools/sop_approve.rs"
-          - "crates/zeroclaw-runtime/src/tools/sop_execute.rs"
-          - "crates/zeroclaw-runtime/src/tools/sop_list.rs"
-          - "crates/zeroclaw-runtime/src/tools/sop_status.rs"
+          - "crates/zeroclaw-runtime/src/sop/tools/sop_advance.rs"
+          - "crates/zeroclaw-runtime/src/sop/tools/sop_approve.rs"
+          - "crates/zeroclaw-runtime/src/sop/tools/sop_execute.rs"
+          - "crates/zeroclaw-runtime/src/sop/tools/sop_list.rs"
+          - "crates/zeroclaw-runtime/src/sop/tools/sop_status.rs"
 
 "tool:web":
   - changed-files:
