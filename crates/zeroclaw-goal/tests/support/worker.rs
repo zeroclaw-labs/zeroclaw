@@ -6633,7 +6633,7 @@ async fn check_input_pause(choices: Vec<String>) {
     *script.next_parent_candidate.lock().unwrap() = Some(if choices.is_empty() {
         "May I amend the locked plan?"
     } else {
-        "May I amend the locked plan?\n1. Approve\n2. Keep the plan"
+        "May I amend the locked plan?\n\n1. Approve\n2. Keep the plan"
     });
     script.release.add_permits(1);
     tokio::time::timeout(Duration::from_secs(2), async {

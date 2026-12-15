@@ -48,6 +48,9 @@ impl GoalPendingInput {
     pub fn render(&self, heading: &str) -> String {
         use std::fmt::Write;
         let mut text = format!("{heading}\n{}", self.question);
+        if !self.choices.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
         for (i, choice) in self.choices.iter().enumerate() {
             let _ = write!(text, "\n{}. {choice}", i + 1);
         }
@@ -98,7 +101,12 @@ mod tests {
         }
         let input =
             GoalPendingInput::new("Amend?".into(), vec!["Yes".into(), "No".into()]).unwrap();
-        assert_eq!(input.render("❓"), "❓\nAmend?\n1. Yes\n2. No");
+        assert_eq!(input.render("❓"), "❓\nAmend?\n\n1. Yes\n2. No");
+        let free_text = GoalPendingInput::new("Why?".into(), vec![]).unwrap();
+        assert_eq!(free_text.render("❓"), "❓\nWhy?");
+        let multiline =
+            GoalPendingInput::new("Context\nWhich?\n".into(), vec!["One".into()]).unwrap();
+        assert_eq!(multiline.render("❓"), "❓\nContext\nWhich?\n\n1. One");
         let pause = input.pause(1).unwrap();
         let mut record = GoalTaskRecord {
             pause_reason: Some(pause.reason),
