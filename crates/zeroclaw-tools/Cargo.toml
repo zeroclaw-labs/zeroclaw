@@ -29,8 +29,7 @@ fluent = "0.16"
 glob = "0.3"
 hex = "0.4"
 # png encode plus tiff decode. Vision providers accept png, jpeg, webp, and
-# gif only, so read_image transcodes tiff to png before attaching. AVIF decode
-# pulls the vendored dav1d library and stays behind `read-image-avif`.
+# gif only, so read_image transcodes tiff to png before attaching.
 image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
 infer = { version = "0.19", default-features = false }
 fantoccini = { version = "0.22.1", optional = true, default-features = false, features = ["rustls-tls"] }
@@ -73,11 +72,6 @@ windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_F
 
 # `O_NONBLOCK` for the MCP custom-CA loader, so a special file substituted at a
 # configured `tls_ca_cert_path` cannot block MCP registry startup.
-[target.'cfg(not(windows))'.dependencies]
-# Unix and other non-Windows targets only. A Windows `--all-features` build
-# enables the feature but does not compile this crate or dav1d.
-zeroclaw-avif = { path = "../zeroclaw-avif", optional = true }
-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -101,10 +95,6 @@ tool-claude-code = ["zeroclaw-config/tool-claude-code"]
 tool-claude-code-runner = ["zeroclaw-config/tool-claude-code-runner"]
 tool-codex-cli = ["zeroclaw-config/tool-codex-cli"]
 tool-opencode-cli = ["zeroclaw-config/tool-opencode-cli"]
-# Opt-in AVIF decode for read_image. Off by default. The decoder crate is
-# unix-only so Windows `--all-features` builds do not need pkg-config dav1d.
-# The tool itself stays in the default catalog either way.
-read-image-avif = ["dep:zeroclaw-avif"]
 # Exposes cross-crate test-only constructors (e.g.
 # `McpRegistry::for_test_with_server_count`) so downstream test
 # suites can build registry fixtures without spawning real stdio

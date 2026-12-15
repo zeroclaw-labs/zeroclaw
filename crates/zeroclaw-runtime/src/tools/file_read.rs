@@ -52,7 +52,7 @@ impl Tool for FileReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read file contents with line numbers. Supports partial reading via offset and limit. Binary and image files are rejected (use the read_image tool to view png, jpeg, webp, gif, and tiff; avif needs the read-image-avif build feature; or image_info for metadata). Set encoding=\"base64\" to return raw bytes base64-encoded (for binary files such as .pdf/.xlsx/.docx); offset/limit are ignored in that mode."
+        "Read file contents with line numbers. Supports partial reading via offset and limit. Binary and image files are rejected (use the read_image tool to view png, jpeg, webp, gif, and tiff, or image_info for metadata). Set encoding=\"base64\" to return raw bytes base64-encoded (for binary files such as .pdf/.xlsx/.docx); offset/limit are ignored in that mode."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -310,9 +310,8 @@ impl FileReadTool {
                         output: ToolOutput::default(),
                         error: Some(format!(
                             "Binary image file detected ({kind}): {}. Use the read_image \
-                             tool to view png, jpeg, webp, gif, and tiff (avif needs the \
-                             read-image-avif build feature), or image_info for metadata. \
-                             Use encoding=\"base64\" to read the raw bytes.",
+                             tool to view png, jpeg, webp, gif, and tiff, or image_info for \
+                             metadata. Use encoding=\"base64\" to read the raw bytes.",
                             resolved_path.display()
                         )),
                     });

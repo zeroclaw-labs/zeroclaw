@@ -2063,7 +2063,7 @@ pub async fn run_with_capability_source(
             ),
             (
                 "file_read",
-                "Read file contents. Use when: inspecting project files, configs, logs. Don't use when: a targeted search is enough, or the file is an image (use read_image to view png, jpeg, webp, gif, and tiff; avif needs the read-image-avif feature).",
+                "Read file contents. Use when: inspecting project files, configs, logs. Don't use when: a targeted search is enough, or the file is an image (use read_image to view png, jpeg, webp, gif, and tiff).",
             ),
             (
                 "file_write",
@@ -2118,7 +2118,7 @@ pub async fn run_with_capability_source(
     ));
         tool_descs.push((
             "read_image",
-            "Load a png, jpeg, webp, gif, or tiff into visual context so you can see it. tiff is transcoded to png. avif is transcoded the same way when this build includes read-image-avif. Use when: you need to look at an image file. Don't use when: you only need metadata (image_info) or raw bytes (file_read encoding=base64).",
+            "Load a png, jpeg, webp, gif, or tiff into visual context so you can see it. tiff is transcoded to png. Use when: you need to look at an image file. Don't use when: you only need metadata (image_info) or raw bytes (file_read encoding=base64).",
         ));
         if config.browser.enabled {
             tool_descs.push((
@@ -4155,7 +4155,7 @@ async fn process_message_inner(
             ("image_info", "Read image metadata."),
             (
                 "read_image",
-                "Load a png, jpeg, webp, gif, or tiff into visual context. avif needs read-image-avif.",
+                "Load a png, jpeg, webp, gif, or tiff into visual context.",
             ),
         ];
         if crate::skills::skills_require_read_tool(&skills, eff_prompt_injection_mode) {
