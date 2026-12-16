@@ -1792,16 +1792,12 @@ impl Memory for SqliteMemory {
         category: Option<&MemoryCategory>,
         session_id: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        const DEFAULT_LIST_LIMIT: i64 = 1000;
-
         let conn = self.conn.clone();
-        let category = category.cloned();
+        let category = category.map(Self::category_to_str);
         let sid = session_id.map(String::from);
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryEntry>> {
             let conn = conn.lock();
-            let session_ref = sid.as_deref();
-            let mut results = Vec::new();
 
             let row_mapper = |row: &rusqlite::Row| -> rusqlite::Result<MemoryEntry> {
                 Ok(MemoryEntry {
@@ -1824,40 +1820,26 @@ impl Memory for SqliteMemory {
                 })
             };
 
-            if let Some(ref cat) = category {
-                let cat_str = Self::category_to_str(cat);
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id
-                     FROM memories m LEFT JOIN agents a ON a.id = m.agent_id
-                     WHERE m.superseded_by IS NULL AND m.principal_id IS NULL AND m.category = ?1 ORDER BY m.updated_at DESC LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![cat_str, DEFAULT_LIST_LIMIT], row_mapper)?;
-                for row in rows {
-                    let entry = row?;
-                    if let Some(sid) = session_ref
-                        && entry.session_id.as_deref() != Some(sid) {
-                            continue;
-                        }
-                    results.push(entry);
-                }
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id
-                     FROM memories m LEFT JOIN agents a ON a.id = m.agent_id
-                     WHERE m.superseded_by IS NULL AND m.principal_id IS NULL ORDER BY m.updated_at DESC LIMIT ?1",
-                )?;
-                let rows = stmt.query_map(params![DEFAULT_LIST_LIMIT], row_mapper)?;
-                for row in rows {
-                    let entry = row?;
-                    if let Some(sid) = session_ref
-                        && entry.session_id.as_deref() != Some(sid) {
-                            continue;
-                        }
-                    results.push(entry);
-                }
+            // List callers page, export or delete from the complete matching set.
+            let mut sql = String::from(
+                "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id
+                 FROM memories m LEFT JOIN agents a ON a.id = m.agent_id
+                 WHERE m.superseded_by IS NULL AND m.principal_id IS NULL",
+            );
+            let mut filters = Vec::new();
+            if let Some(cat) = category {
+                sql.push_str(" AND m.category = ?");
+                filters.push(cat);
             }
+            if let Some(sid) = sid {
+                sql.push_str(" AND m.session_id = ?");
+                filters.push(sid);
+            }
+            sql.push_str(" ORDER BY m.updated_at DESC");
 
-            Ok(results)
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(filters), row_mapper)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await?
     }
@@ -5804,6 +5786,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_includes_older_sessions_beyond_the_first_thousand_rows() -> anyhow::Result<()> {
+        let (_tmp, mem) = temp_sqlite();
+        mem.store("first", "earlier note", MemoryCategory::Core, Some("early"))
+            .await?;
+        mem.conn.lock().execute(
+            "UPDATE memories SET updated_at = '2000-01-01T00:00:00Z' WHERE key = 'first'",
+            [],
+        )?;
+        for i in 0..1_000 {
+            mem.store(
+                &format!("recent-{i}"),
+                "recent note",
+                MemoryCategory::Core,
+                Some("late"),
+            )
+            .await?;
+        }
+
+        for category in [None, Some(&MemoryCategory::Core)] {
+            let early = mem.list(category, Some("early")).await?;
+            assert_eq!(early.len(), 1);
+            assert_eq!(early[0].key, "first");
+
+            let all = mem.list(category, None).await?;
+            assert_eq!(all.len(), 1_001);
+            assert_eq!(all[1_000].key, "first");
+        }
+        assert!(
+            mem.list(Some(&MemoryCategory::Daily), Some("early"))
+                .await?
+                .is_empty()
+        );
+        Ok(())
     }
 
     #[tokio::test]
