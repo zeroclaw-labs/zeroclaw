@@ -302,6 +302,23 @@ For [#11839](https://github.com/zeroclaw-labs/zeroclaw/issues/11839), run **macO
 
 All three builds consume one dashboard and use the same locked `dist` release recipe with `embedded-web`. The control calls the production universal helper. Two separate jobs call it once per target, using the same macOS runner class as the control. The join checks both producer receipts and thin architectures before `lipo`. Both universal binaries must serve the dashboard from an empty directory. Temporary workflow artifacts expire after one day.
 
+The report separates feature resolution (`cargo run`, including the host build
+of `xtask`) from each kernel compilation (`cargo build --timings`). The serial
+control can reuse the first slice's host build. Compare both rows before
+estimating how much time a shared resolver could save. Wall time uses a
+monotonic clock. CPU time combines user and system time for the child
+processes and can exceed wall time. Max RSS is the child resource usage
+reported by macOS, in MiB when available. It does not measure the combined
+peak of overlapping processes or the runner's total memory use.
+
+Each `sidecar-timings-<job>-<run>-<attempt>` artifact contains `timings.json`
+and one `<job>-<target>.html` Cargo report per compilation. The serial job
+saves the ARM report before Cargo builds the Intel slice. The JSON binds
+the measurements and report digests to the source, dashboard, run, attempt
+and producing job. Download all three artifacts within one day. Stage
+times include measurement overhead. Elapsed times also include uploads.
+Only the manual trial passes `--trial-timings` to the desktop helper.
+
 Rerun **all jobs** for another sample. GitHub can list retained jobs under the latest attempt even when only the report ran again. The report checks the original dashboard receipt and rejects timings carried over from an earlier attempt.
 
 Use the report from at least three complete runs on the same commit. Compare median elapsed time saved, total macOS job-seconds and queue delays. The elapsed clock begins when the dashboard finishes. Parallel overhead includes queue, setup, artifact transfer, join and smoke time outside the longer slice stage. Investigate delays over ten minutes. Reject the change if median savings are under 30 minutes, the runner budget is exceeded or any payload check fails.
