@@ -337,6 +337,9 @@ cannot redirect the question or expire the pause. In Matrix or ZeroCode,
 answer with `/goal resume <response>`. Your answer becomes a user message
 in that same session. Plain `/goal resume` supplies no answer or approval.
 
+In Matrix, Goal questions support emphasis, lists, inline code and fenced
+code blocks. Links, mentions, HTML and attachment markers are treated as text.
+
 Goal questions allow up to 32 choices and 8,192 bytes of text in total
 across the question and choices. Each must contain nonblank text.
 Compatible ZeroCode clients also offer a selector for questions with choices.

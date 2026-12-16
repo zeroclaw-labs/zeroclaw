@@ -885,7 +885,80 @@ fn matrix_goal_safe_outbound_text(
     )
 }
 
-/// A validated question is literal data. Scan it before Markdown escaping can
+/// Matrix extracts media markers before parsing Markdown. Code needs special
+/// handling because character references there are displayed verbatim.
+fn safe_question_markdown(text: &str) -> String {
+    use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
+    let mut code = vec![false; text.len()];
+    let mut block = false;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => block = true,
+            Event::End(TagEnd::CodeBlock) => block = false,
+            Event::Code(_) => code[range].fill(true),
+            Event::Text(_) if block => code[range].fill(true),
+            _ => {}
+        }
+    }
+
+    let mut out = String::with_capacity(text.len());
+    for (i, ch) in text.char_indices() {
+        match ch {
+            '@' => out.push_str("@\u{200b}"),
+            '[' if !code[i] => out.push_str("&#91;"),
+            '<' if !code[i] => out.push_str("&lt;"),
+            '>' if !code[i] => out.push_str("&gt;"),
+            '&' if !code[i] => out.push_str("&amp;"),
+            '\\' if !code[i] => out.push_str("&#92;"),
+            // A truncated code span can be parsed again as prose.
+            '[' => {
+                out.push('[');
+                let rest = &text[i + 1..];
+                if rest
+                    .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+                    .starts_with(':')
+                {
+                    out.push('\u{200b}');
+                }
+            }
+            '<' | '&' | ']' => {
+                out.push(ch);
+                let rest = &text[i + 1..];
+                if (ch == '<' && !rest.starts_with(char::is_whitespace))
+                    || (ch == '&' && (rest.starts_with('#') || rest.starts_with("commat;")))
+                    || (ch == ']' && rest.starts_with(['(', '[', ':']))
+                {
+                    out.push('\u{200b}');
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+
+    // Fail back to literal display if re-parsing changes the syntax.
+    for event in Parser::new_ext(&out, options) {
+        match event {
+            Event::Html(_)
+            | Event::InlineHtml(_)
+            | Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
+                return super::render_matrix_goal_literal(text);
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
+                if !info
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+')) =>
+            {
+                return super::render_matrix_goal_literal(text);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Scan a validated question before Markdown escaping can
 /// split credential patterns, without interpreting tags as model protocol.
 fn matrix_goal_input_literal(
     text: &str,
@@ -897,7 +970,7 @@ fn matrix_goal_input_literal(
         leak_detection,
         super::OutboundContentFormat::PlainText,
     );
-    super::render_matrix_goal_literal(&super::scrub_credentials(&text))
+    safe_question_markdown(&super::scrub_credentials(&text))
 }
 
 fn matrix_goal_error_projection(
@@ -4356,16 +4429,17 @@ mod tests {
             self.streams
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.trace.0.lock().unwrap().push("worker-call".into());
-            let clarification =
-                if self.ask_user {
-                    assert!(request.tools.is_some_and(|tools| tools.iter().any(|spec| {
-                        spec.name == "ask_user" && spec.description.contains("Goal")
-                    })));
-                    StreamEvent::ToolCall(zeroclaw_api::model_provider::ToolCall {
+            let clarification = if self.ask_user {
+                assert!(request.tools.is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|spec| spec.name == "ask_user" && spec.description.contains("Goal"))
+                }));
+                StreamEvent::ToolCall(zeroclaw_api::model_provider::ToolCall {
                         id: "ask-package".into(),
                         name: "ask_user".into(),
                         arguments: serde_json::json!({
-                            "question": "Which package should handle the literal <think> tag?",
+                            "question": "Which package should handle the literal <think> tag? **Pick** `[G3-TEST] hi.`\n\n- *Example*\n\n```rust\nlet x = 1;\n```",
                             "choices": ["Client", "Server"],
                             "channel": "another-channel",
                             "timeout_secs": 1,
@@ -4373,9 +4447,9 @@ mod tests {
                         .to_string(),
                         extra_content: None,
                     })
-                } else {
-                    StreamEvent::TextDelta(StreamChunk::delta("Which package should I update?"))
-                };
+            } else {
+                StreamEvent::TextDelta(StreamChunk::delta("Which package should I update?"))
+            };
             futures_util::stream::iter([
                 Ok(clarification),
                 Ok(StreamEvent::Usage(TokenUsage {
@@ -4464,6 +4538,36 @@ mod tests {
         check_matrix_goal_clarification(false).await;
     }
 
+    #[cfg(feature = "channel-matrix")]
+    #[test]
+    fn matrix_goal_ask_user_keeps_active_syntax_inert() {
+        use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
+
+        for source in [
+            "[file:path] @room <think> [link](https://example.org) ![x](url)",
+            "`[ImG:path] [outer[voice:path]] @user:host <https://example.org>`",
+            "```\n[Doc:path] <script> &#64;room\n```",
+            "[link][a]\n\n[a]: https://example.org",
+            "`[audio:path] @room <b> &#64;room",
+            "```bad\"info\n[file:path]\n```",
+        ] {
+            let body = safe_question_markdown(source);
+            for marker in [
+                "[file:", "[img:", "[voice:", "[doc:", "[audio:", "@room", "@user",
+            ] {
+                assert!(!body.to_ascii_lowercase().contains(marker), "{body}");
+            }
+            for prefix in [body.as_str(), body.trim_end_matches('`')] {
+                let msg = TextMessageEventContent::markdown(prefix);
+                if let Some(formatted) = msg.formatted {
+                    for active in ["<a ", "<img ", "<script", "<think>", "<b>", "@room"] {
+                        assert!(!formatted.body.contains(active), "{}", formatted.body);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn matrix_goal_ask_user_guards_raw_literals_before_escaping_with_live_policy() {
         const TOKEN: &str = "aB3xK9mW2pQ7vL4naB3xK9mW2pQ7vL4n";
@@ -4481,8 +4585,8 @@ mod tests {
             assert!(!literal.contains("matrixSyntheticInputCredential"));
             assert!(!literal.contains("SyntheticValue"));
             assert_eq!(literal.contains(TOKEN), !(enabled && high_entropy_tokens));
-            assert!(literal.contains(r"\<think\>"));
-            assert!(literal.ends_with(r"2\. Keep it"));
+            assert!(literal.contains("&lt;think&gt;"));
+            assert!(literal.ends_with("2. Keep it"));
         }
     }
 
@@ -4773,7 +4877,7 @@ mod tests {
             "goal-mode-paused-blocked"
         });
         let question = if ask_user {
-            "Which package should handle the literal <think> tag?"
+            "Which package should handle the literal <think> tag? **Pick** `[G3-TEST] hi.`\n\n- *Example*\n\n```rust\nlet x = 1;\n```"
         } else {
             "Which package should I update?"
         };
@@ -4839,7 +4943,7 @@ mod tests {
         assert!(goal.pending_call_epoch.is_none());
 
         let candidate = if ask_user {
-            super::super::render_matrix_goal_literal(&candidate)
+            candidate.replace("<think>", "&lt;think&gt;")
         } else {
             candidate
         };
@@ -4859,6 +4963,26 @@ mod tests {
             "duplicate start acknowledgement"
         );
         assert!(bodies.contains(&candidate.as_str()));
+        if ask_user {
+            let content = &recorded
+                .iter()
+                .find(|(_, c)| c["body"] == candidate)
+                .unwrap()
+                .1;
+            let html = content["formatted_body"].as_str().unwrap();
+            for fragment in [
+                "<strong>Pick</strong>",
+                "<code>[G3-TEST] hi.</code>",
+                "<ul>",
+                "<em>Example</em>",
+                "<pre><code",
+                "let x = 1;",
+                "<ol>",
+                "<li>Client</li>",
+            ] {
+                assert!(html.contains(fragment), "{html}");
+            }
+        }
         assert!(bodies.contains(&paused_notice.as_str()));
         let draft = recorded
             .iter()
