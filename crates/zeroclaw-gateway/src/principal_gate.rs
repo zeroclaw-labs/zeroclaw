@@ -195,6 +195,28 @@ impl GatewayInboundAuth {
         self.inner.publish_accepted(persisted, revision)
     }
 
+    pub(crate) fn prepare_device_refresh_fence(
+        &self,
+        candidate: &Config,
+    ) -> anyhow::Result<Option<zeroclaw_runtime::rpc::auth::DeviceRefreshFence>> {
+        self.inner.prepare_device_refresh_fence(candidate)
+    }
+
+    pub(crate) fn finalize_device_refresh_fence(
+        &self,
+        fence: zeroclaw_runtime::rpc::auth::DeviceRefreshFence,
+        accepted: &Config,
+    ) -> anyhow::Result<()> {
+        self.inner.finalize_device_refresh_fence(fence, accepted)
+    }
+
+    pub(crate) fn abort_device_refresh_fence(
+        &self,
+        fence: zeroclaw_runtime::rpc::auth::DeviceRefreshFence,
+    ) -> anyhow::Result<()> {
+        self.inner.abort_device_refresh_fence(fence)
+    }
+
     /// The grants `auth` holds under the accepted policy in force now; see
     /// [`RpcInboundAuth::current_grants`].
     pub(crate) fn current_grants(
@@ -445,6 +467,17 @@ pub struct RequestAuth {
     session: Option<Arc<SessionAuth>>,
 }
 
+#[cfg(test)]
+impl RequestAuth {
+    pub(crate) fn for_test_open(authority: Arc<GatewayInboundAuth>) -> Self {
+        Self {
+            principal: None,
+            authority,
+            session: None,
+        }
+    }
+}
+
 /// The extractor a mutating handler declares to receive its
 /// [`RequestAuth`]. Absent only when the handler is invoked outside the
 /// route group (unit tests call handlers directly); nothing is enforced
@@ -576,22 +609,68 @@ impl ConfigWriteAuthorization {
         Ok(())
     }
 
+    /// Fence provider bindings this candidate would change. No shared device
+    /// refresh owner means the save is not a supervised daemon edit.
+    pub fn prepare_device_refresh_fence(
+        &self,
+        candidate: &Config,
+    ) -> anyhow::Result<Option<zeroclaw_runtime::rpc::auth::DeviceRefreshFence>> {
+        match &self.authority {
+            Some(authority) => authority.prepare_device_refresh_fence(candidate),
+            None => Ok(None),
+        }
+    }
+
+    /// Finalize a fence after the candidate became the accepted policy.
+    pub fn finalize_device_refresh_fence(
+        &self,
+        fence: zeroclaw_runtime::rpc::auth::DeviceRefreshFence,
+        accepted: &Config,
+    ) -> anyhow::Result<()> {
+        match &self.authority {
+            Some(authority) => authority.finalize_device_refresh_fence(fence, accepted),
+            None => Ok(()),
+        }
+    }
+
+    /// Clear a fence after a save that did not replace the config file.
+    pub fn abort_device_refresh_fence(
+        &self,
+        fence: zeroclaw_runtime::rpc::auth::DeviceRefreshFence,
+    ) -> anyhow::Result<()> {
+        match &self.authority {
+            Some(authority) => authority.abort_device_refresh_fence(fence),
+            None => Ok(()),
+        }
+    }
+
     /// Publish the policy compiled from the configuration just persisted.
     /// The persist boundary proves the staged policy compiles before it
     /// writes, so a failure here is an invariant violation: it is logged,
     /// and the previously accepted policy stays in force.
     pub fn publish_persisted(&self, persisted: &Config) {
+        let _ = self.publish_persisted_result(persisted);
+    }
+
+    /// Publish and report whether the accepted policy moved to `persisted`.
+    /// A failure leaves the previous policy in force; the caller must not
+    /// treat the new bindings as authoritative.
+    pub fn publish_persisted_result(&self, persisted: &Config) -> anyhow::Result<()> {
         let Some(authority) = &self.authority else {
-            return;
+            return Ok(());
         };
-        if let Err(error) = authority.publish_persisted(persisted) {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({ "error": format!("{error}") })),
-                "persisted configuration did not compile into an accepted policy; the previous policy stays in force"
-            );
+        match authority.publish_persisted(persisted) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({ "error": format!("{error}") })),
+                    "persisted configuration did not compile into an accepted policy; the previous policy stays in force"
+                );
+                Err(error)
+            }
         }
     }
 }
