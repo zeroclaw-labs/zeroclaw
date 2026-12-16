@@ -2150,10 +2150,6 @@ impl Tool for A2aCancelTool {
 
 #[cfg(test)]
 mod tests {
-    // A2aHttpClient does not impl Debug, so tests use `.err().expect(...)` to
-    // surface the error text of a failed construction/call (`unwrap_err` needs
-    // `T: Debug`). This is the idiomatic pattern here; keep the lint off.
-    #![allow(clippy::err_expect)]
     use super::*;
     use serial_test::serial;
     use zeroclaw_api::a2a_wire::{AgentCard, AgentInterface};
@@ -3518,8 +3514,7 @@ mod tests {
         // `resolved = None` → literal-IP branch.
         let err = client
             .pinned_client(&url, None)
-            .err()
-            .expect("literal-IP under active proxy must fail closed");
+            .expect_err("literal-IP under active proxy must fail closed");
         assert!(
             err.to_string().contains("proxy"),
             "literal-IP must fail closed under an active runtime proxy: {err}"
@@ -4949,7 +4944,7 @@ mod tests {
     }
     #[tokio::test]
     #[serial(a2a)]
-    #[allow(
+    #[expect(
         clippy::disallowed_methods,
         reason = "test spawns a background send to race a live TTL reload"
     )]

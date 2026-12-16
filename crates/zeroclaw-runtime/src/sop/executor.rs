@@ -13,9 +13,9 @@ use super::types::{
     SopExecutionWitness, SopRun, SopRunAction, SopStep, SopStepResult, StepToolCall,
 };
 
-use crate::agent::history::truncate_tool_result;
-use crate::agent::turn::redact::{scrub_credentials, scrub_credentials_value};
 use crate::live_config_authority::AgentExecutionCapability;
+use zeroclaw_infra::redact::{scrub_credentials, scrub_credentials_value};
+use zeroclaw_infra::truncate::truncate_tool_result;
 
 const MAX_STEP_TOOL_CALLS: usize = 256;
 const MAX_STEP_TOOL_OUTPUT_CHARS: usize = 4096;
@@ -214,13 +214,14 @@ pub(crate) fn fail_exhausted_step_budget(engine: &Arc<Mutex<SopEngine>>, run_id:
         guard.fail_headless_step_budget(run_id)
     };
     match terminal {
-        Ok(_) => ::zeroclaw_log::record!(
+        Ok(SopRunAction::Failed { .. }) => ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                 .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                 .with_attrs(::serde_json::json!({"run_id": run_id})),
             "SOP driver: step budget exhausted; run failed"
         ),
+        Ok(_) => {}
         Err(e) => ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -2351,15 +2352,18 @@ mod tests {
         );
     }
 
+    /// `SecurityPolicy::for_agent` creates `agents/<alias>/workspace` under the
+    /// install root (the parent of `config_path`), so the config is rooted in a
+    /// per-test directory. Keep the returned `TempDir` alive for the whole
+    /// test: dropping it deletes the directory.
     fn config_with_agent_profile(
         alias: &str,
         profile: zeroclaw_config::schema::RiskProfileConfig,
-    ) -> zeroclaw_config::schema::Config {
+    ) -> (tempfile::TempDir, zeroclaw_config::schema::Config) {
+        let tmp = tempfile::TempDir::new().unwrap();
         let mut cfg = zeroclaw_config::schema::Config {
-            data_dir: std::path::PathBuf::from("/tmp/zeroclaw-step-turn-security-test"),
-            config_path: std::path::PathBuf::from(
-                "/tmp/zeroclaw-step-turn-security-test/config.toml",
-            ),
+            data_dir: tmp.path().to_path_buf(),
+            config_path: tmp.path().join("config.toml"),
             ..zeroclaw_config::schema::Config::default()
         };
         cfg.risk_profiles.insert("reviewer".into(), profile);
@@ -2370,7 +2374,7 @@ mod tests {
                 ..zeroclaw_config::schema::AliasedAgentConfig::default()
             },
         );
-        cfg
+        (tmp, cfg)
     }
 
     /// A headless step turn must not be able to start, advance, or approve
@@ -2380,7 +2384,7 @@ mod tests {
     /// duplicated when the profile already lists one of them.
     #[test]
     fn step_turn_security_excludes_the_self_drive_sop_tools() {
-        let cfg = config_with_agent_profile(
+        let (_tmp, cfg) = config_with_agent_profile(
             "reviewer",
             zeroclaw_config::schema::RiskProfileConfig {
                 excluded_tools: vec!["browser".into(), "SOP_ADVANCE".into()],
@@ -2421,7 +2425,7 @@ mod tests {
 
     #[test]
     fn step_turn_security_adds_exclusions_to_a_profile_that_has_none() {
-        let cfg = config_with_agent_profile(
+        let (_tmp, cfg) = config_with_agent_profile(
             "reviewer",
             zeroclaw_config::schema::RiskProfileConfig::default(),
         );
@@ -2438,7 +2442,7 @@ mod tests {
 
     #[test]
     fn step_turn_security_fails_for_an_unknown_agent() {
-        let cfg = config_with_agent_profile(
+        let (_tmp, cfg) = config_with_agent_profile(
             "reviewer",
             zeroclaw_config::schema::RiskProfileConfig::default(),
         );

@@ -8,6 +8,7 @@ pub mod decision;
 pub mod dispatch;
 pub mod engine;
 pub mod executor;
+pub mod external_content;
 pub mod graph;
 pub mod metrics;
 pub mod procedural_memory;
@@ -24,7 +25,6 @@ pub mod wire;
 
 pub use approval::ApprovalDecision;
 pub use audit::SopAuditLogger;
-#[allow(unused_imports)]
 pub use binding::{
     BindingContext, BindingRef, BindingScope, ExtractedBinding, extract_bindings, remap_step_refs,
     resolve_args,
@@ -32,7 +32,7 @@ pub use binding::{
 pub use capability::{
     CapabilityContext, CapabilityInfo, CapabilityResult, SopCapability, SopCapabilityRegistry,
 };
-pub use decision::{DecisionModel, SopDecision, SopDecisionSpec, SystemOneClient};
+pub use decision::{SopDecision, SopDecisionSpec};
 pub use engine::{
     CancelOutcome, MaintenanceSummary, OrphanedRunSettlement, SopEngine,
     err_is_cancellation_persistence_retained, err_is_resume_at_capacity,
@@ -70,6 +70,7 @@ pub use types::{
     StepToolCall,
 };
 pub use wire::{WireEdit, WireError, WireOp, apply_wire};
+use zeroclaw_api::decision::DecisionModel;
 
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -116,7 +117,7 @@ pub struct SopEngineAdapters {
     pub llm: Option<Arc<dyn capability::LlmGenerateAdapter>>,
     /// Extra decision models by alias, added to (and overriding) the ones built
     /// from `[decision_models]`. Used by tests and embedders.
-    pub decision: std::collections::HashMap<String, Arc<dyn decision::DecisionModel>>,
+    pub decision: std::collections::HashMap<String, Arc<dyn DecisionModel>>,
 }
 
 /// Build a single shared SopEngine + SopAuditLogger pair.
@@ -196,7 +197,7 @@ pub fn build_sop_engine_with_capability(
         Arc::new(store::InMemoryRunStore::new())
     });
     let (run_tx, _run_rx) = tokio::sync::broadcast::channel(256);
-    // EPIC G: the approval broker (membership + quorum) resolves policies/groups
+    // The approval broker (membership + quorum) resolves policies/groups
     // from the engine's live `[sop.approval]` at use-time. The route adapter
     // delivers approval request/escalation notices to a channel; the daemon injects
     // a real channel-delivering adapter, while CLI/standalone callers pass `None`
@@ -951,6 +952,68 @@ pub fn normalize_step_numbers(sop: &mut Sop) {
     }
 }
 
+/// Whether `path` is a SOP definition directory: a directory holding a
+/// `SOP.toml`. The loader and the disabled-runtime notice share this test, so
+/// the notice counts exactly what the loader would try to load.
+fn is_sop_definition_dir(path: &Path) -> bool {
+    path.is_dir() && path.join("SOP.toml").exists()
+}
+
+/// Number of SOP definition directories directly under `sops_dir`. Read-only:
+/// it never creates the directory, and an absent or unreadable one counts as 0.
+fn count_sop_definitions(sops_dir: &Path) -> usize {
+    std::fs::read_dir(sops_dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| is_sop_definition_dir(&entry.path()))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// The SOP definitions that sit unused because the SOP runtime is off.
+///
+/// Returns the directory and the number of definitions in it when
+/// `SopConfig::runtime_enabled()` is false and the directory the CLI and RPC
+/// surfaces would scan (`resolve_sops_dir`) holds at least one. `None` when the
+/// runtime is enabled, or the directory is absent or has no definitions.
+fn disabled_sop_definitions(config: &SopConfig, install_root: &Path) -> Option<(PathBuf, usize)> {
+    if config.runtime_enabled() {
+        return None;
+    }
+    let dir = resolve_sops_dir(install_root, config.sops_dir.as_deref());
+    match count_sop_definitions(&dir) {
+        0 => None,
+        count => Some((dir, count)),
+    }
+}
+
+/// Log one operator-facing notice when SOP definitions exist but the runtime is
+/// off, so a missing `sop.sops_dir` is not mistaken for broken SOPs. Changes no
+/// state: activation stays with `SopConfig::runtime_enabled()`.
+pub fn warn_if_sop_definitions_disabled(config: &SopConfig, install_root: &Path) {
+    let Some((dir, count)) = disabled_sop_definitions(config, install_root) else {
+        return;
+    };
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+            // Operator-facing notice. Without a category from an enclosing
+            // span an event can store as `internal`, which the dashboard Logs
+            // view hides by default.
+            .with_category(::zeroclaw_log::EventCategory::System)
+            .with_attrs(::serde_json::json!({
+                "sops_dir": dir.display().to_string(),
+                "definitions": count,
+            })),
+        "SOP definitions are present in the default SOP directory, but the SOP runtime is \
+         disabled because `sop.sops_dir` is unset or empty, so they are not loaded or run; \
+         set `sop.sops_dir` to `shared/sops` to enable it"
+    );
+}
+
 /// Load SOPs from a specific directory. Each subdirectory may contain
 /// `SOP.toml` (metadata + triggers) and `SOP.md` (procedure steps).
 pub fn load_sops_from_directory(
@@ -984,12 +1047,7 @@ fn load_sops_from_directory_report(
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-
-        let toml_path = path.join("SOP.toml");
-        if !toml_path.exists() {
+        if !is_sop_definition_dir(&path) {
             continue;
         }
 
@@ -1281,7 +1339,7 @@ pub const SOP_STEP_SYNTAX_CATALOG: &[SopStepSyntaxSpec] = &[
     },
     SopStepSyntaxSpec {
         key: SopStepSyntaxKey::Decide,
-        description: "`- decide:` makes the step a conditional part: a yes/no question the SOP's `[decision]` model answers about the triggering event when the run starts. The step runs only on yes; on no it is recorded as skipped and the run continues. If the model cannot answer, the step runs.",
+        description: "`- decide:` makes the step a conditional part: a yes/no question the SOP's `[decision]` model answers about the triggering event when the run starts. The step runs only on yes; on no it is recorded as skipped and the run continues. If the model cannot answer, or its gate or mode answer is unusable, the step runs.",
     },
     SopStepSyntaxSpec {
         key: SopStepSyntaxKey::UnlessDecided,
@@ -2240,6 +2298,194 @@ mod tests {
         // Whitespace-only is the disabled sentinel `runtime_enabled()` also
         // rejects; the scan root must fall back, not join a garbage segment.
         assert_eq!(resolve_sops_dir(install_root, Some("   ")), canonical);
+    }
+
+    fn write_definition(sops_dir: &Path, name: &str, toml: &str) {
+        let dir = sops_dir.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SOP.toml"), toml).unwrap();
+        std::fs::write(dir.join("SOP.md"), "## Steps\n\n1. **Do it** - do it.\n").unwrap();
+    }
+
+    const VALID_SOP_TOML: &str = "[sop]\nname = \"demo\"\ndescription = \"d\"\n";
+
+    fn config_with_sops_dir(sops_dir: Option<&str>) -> SopConfig {
+        SopConfig {
+            sops_dir: sops_dir.map(str::to_string),
+            ..SopConfig::default()
+        }
+    }
+
+    #[test]
+    fn disabled_sop_definitions_reports_default_dir_for_every_disabled_form() {
+        for disabled in [None, Some(""), Some("   ")] {
+            let root = tempfile::tempdir().unwrap();
+            let sops = root.path().join("shared").join("sops");
+            write_definition(&sops, "demo", VALID_SOP_TOML);
+            write_definition(&sops, "other", VALID_SOP_TOML);
+            let config = config_with_sops_dir(disabled);
+            assert!(!config.runtime_enabled(), "{disabled:?} must be disabled");
+
+            let found = disabled_sop_definitions(&config, root.path());
+
+            assert_eq!(found, Some((sops, 2)), "{disabled:?}");
+        }
+    }
+
+    #[test]
+    fn disabled_sop_definitions_is_quiet_when_the_runtime_is_enabled() {
+        let root = tempfile::tempdir().unwrap();
+        write_definition(
+            &root.path().join("shared").join("sops"),
+            "demo",
+            VALID_SOP_TOML,
+        );
+        let config = config_with_sops_dir(Some("shared/sops"));
+        assert!(config.runtime_enabled());
+
+        assert_eq!(disabled_sop_definitions(&config, root.path()), None);
+    }
+
+    #[test]
+    fn disabled_sop_definitions_is_quiet_for_absent_and_empty_dirs_and_creates_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let sops = root.path().join("shared").join("sops");
+        let config = config_with_sops_dir(None);
+
+        assert_eq!(disabled_sop_definitions(&config, root.path()), None);
+        assert!(!sops.exists(), "the check must not create the directory");
+        assert!(!root.path().join("shared").exists());
+
+        std::fs::create_dir_all(&sops).unwrap();
+        assert_eq!(disabled_sop_definitions(&config, root.path()), None);
+    }
+
+    #[test]
+    fn disabled_sop_definitions_ignores_entries_that_are_not_definitions() {
+        let root = tempfile::tempdir().unwrap();
+        let sops = root.path().join("shared").join("sops");
+        std::fs::create_dir_all(sops.join("no-manifest")).unwrap();
+        std::fs::write(sops.join("no-manifest").join("SOP.md"), "## Steps\n").unwrap();
+        std::fs::write(sops.join("SOP.toml"), VALID_SOP_TOML).unwrap();
+        std::fs::write(sops.join("notes.md"), "not a SOP").unwrap();
+        std::fs::write(sops.join(AUTHORING_LOCK_FILE), "").unwrap();
+
+        assert_eq!(
+            disabled_sop_definitions(&config_with_sops_dir(None), root.path()),
+            None
+        );
+    }
+
+    #[test]
+    fn disabled_sop_definitions_counts_a_malformed_manifest_as_present() {
+        let root = tempfile::tempdir().unwrap();
+        let sops = root.path().join("shared").join("sops");
+        write_definition(&sops, "broken", "this is not toml [");
+
+        assert_eq!(
+            disabled_sop_definitions(&config_with_sops_dir(None), root.path()),
+            Some((sops, 1))
+        );
+    }
+
+    #[test]
+    fn disabled_sop_definitions_counts_what_the_loader_loads() {
+        let root = tempfile::tempdir().unwrap();
+        let sops = root.path().join("shared").join("sops");
+        write_definition(&sops, "demo", VALID_SOP_TOML);
+
+        let loaded = load_sops(root.path(), None, SopExecutionMode::Supervised);
+
+        assert_eq!(loaded.len(), 1, "fixture must be a loadable SOP");
+        assert_eq!(
+            disabled_sop_definitions(&config_with_sops_dir(None), root.path()),
+            Some((sops, loaded.len()))
+        );
+    }
+
+    #[test]
+    fn warn_if_sop_definitions_disabled_logs_one_system_notice_only_when_disabled() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let disabled_root = tempfile::tempdir().unwrap();
+        let disabled_dir = disabled_root.path().join("shared").join("sops");
+        write_definition(&disabled_dir, "demo", VALID_SOP_TOML);
+        write_definition(&disabled_dir, "other", VALID_SOP_TOML);
+        let enabled_root = tempfile::tempdir().unwrap();
+        write_definition(
+            &enabled_root.path().join("shared").join("sops"),
+            "demo",
+            VALID_SOP_TOML,
+        );
+        let empty_root = tempfile::tempdir().unwrap();
+
+        warn_if_sop_definitions_disabled(&config_with_sops_dir(None), disabled_root.path());
+        warn_if_sop_definitions_disabled(
+            &config_with_sops_dir(Some("shared/sops")),
+            enabled_root.path(),
+        );
+        warn_if_sop_definitions_disabled(&config_with_sops_dir(None), empty_root.path());
+
+        // `record_event` forwards to the hook synchronously, so every event this
+        // test caused is already queued; events from other tests are skipped by
+        // matching on this test's temp roots.
+        let roots = [disabled_root.path(), enabled_root.path(), empty_root.path()];
+        let mut ours = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(value) => {
+                    let Ok(event) = serde_json::from_value::<zeroclaw_log::LogEvent>(value) else {
+                        continue;
+                    };
+                    let from_this_test = event
+                        .attributes
+                        .get("sops_dir")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|dir| {
+                            roots.iter().any(|root| Path::new(dir).starts_with(root))
+                        });
+                    if from_this_test {
+                        ours.push(event);
+                    }
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        zeroclaw_log::clear_broadcast_hook();
+
+        assert_eq!(
+            ours.len(),
+            1,
+            "only the disabled-with-definitions case may log: {ours:#?}"
+        );
+        let event = &ours[0];
+        assert_eq!(event.severity_text, "WARN");
+        assert_eq!(event.event.category, "system");
+        assert_eq!(
+            event
+                .attributes
+                .get("sops_dir")
+                .and_then(serde_json::Value::as_str),
+            Some(disabled_dir.display().to_string().as_str())
+        );
+        assert_eq!(
+            event
+                .attributes
+                .get("definitions")
+                .and_then(serde_json::Value::as_u64),
+            Some(2)
+        );
+        let message = event.message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains("sop.sops_dir") && message.contains("shared/sops"),
+            "the notice must name the setting and the value: {message}"
+        );
     }
 
     // Boundary regression: for the documented `sops_dir = "shared/sops"`, the

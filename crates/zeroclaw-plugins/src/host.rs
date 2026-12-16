@@ -25,6 +25,11 @@ pub struct PluginHost {
     loaded: HashMap<String, LoadedPlugin>,
     signature_mode: SignatureMode,
     trusted_publisher_keys: Vec<String>,
+    /// Separate allowlist of builder keys explicitly trusted to attest native
+    /// Wasmtime-precompiled `.cwasm` artifacts (distinct from ordinary plugin
+    /// publisher keys). Empty by default so runtime-only builds fail closed on
+    /// `.cwasm` deserialization unless native compiler provenance is configured.
+    trusted_native_builder_keys: Vec<String>,
 }
 
 struct LoadedPlugin {
@@ -40,6 +45,46 @@ struct LoadedPlugin {
     component: Option<AdmittedComponent>,
 }
 
+/// A package discovery found but the signature policy refused.
+///
+/// The refusal is produced by discovery itself. Callers that need a current
+/// answer resolve it through [`PluginHost::discover_signature_refusal`] or
+/// [`PluginHost::discover_signature_refusals`] rather than a retained snapshot,
+/// because package operations can change the plugins directory after a host
+/// was constructed.
+#[derive(Debug, Clone)]
+pub struct PluginSignatureRefusal {
+    info: PluginInfo,
+    reason: String,
+}
+
+impl PluginSignatureRefusal {
+    fn new(manifest: &PluginManifest, plugin_dir: &Path, reason: String) -> Self {
+        Self {
+            info: plugin_info_from_manifest(manifest, plugin_dir, false),
+            reason,
+        }
+    }
+
+    /// The refused package's manifest metadata. `loaded` is always false.
+    #[must_use]
+    pub fn info(&self) -> &PluginInfo {
+        &self.info
+    }
+
+    /// Admission's own reason for refusing the package.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+#[derive(Default)]
+struct DiscoveryOutcome {
+    loaded: HashMap<String, LoadedPlugin>,
+    signature_refusals: HashMap<String, PluginSignatureRefusal>,
+}
+
 /// Exact executable bytes that passed package confinement and digest policy.
 ///
 /// Runtime adapters consume this artifact instead of reopening a manifest
@@ -47,12 +92,27 @@ struct LoadedPlugin {
 #[derive(Clone)]
 pub struct AdmittedComponent {
     bytes: Arc<[u8]>,
+    #[cfg(all(
+        feature = "plugins-wasmtime",
+        any(test, not(feature = "plugins-wasm-cranelift"))
+    ))]
+    trusted_native_builder: bool,
 }
 
 impl AdmittedComponent {
-    fn new(bytes: Vec<u8>) -> Self {
+    fn new(bytes: Vec<u8>, trusted_native_builder: bool) -> Self {
+        #[cfg(not(all(
+            feature = "plugins-wasmtime",
+            any(test, not(feature = "plugins-wasm-cranelift"))
+        )))]
+        let _ = trusted_native_builder;
         Self {
             bytes: Arc::from(bytes),
+            #[cfg(all(
+                feature = "plugins-wasmtime",
+                any(test, not(feature = "plugins-wasm-cranelift"))
+            ))]
+            trusted_native_builder,
         }
     }
 
@@ -60,12 +120,25 @@ impl AdmittedComponent {
         &self.bytes
     }
 
+    /// True only when this artifact was cryptographically signed by a key
+    /// explicitly authorized in `trusted_native_builder_keys` (separate from
+    /// ordinary plugin publisher keys) and matched the signed `wasm_sha256`
+    /// digest — establishing Wasmtime compiler provenance before native
+    /// `Component::deserialize`.
+    #[cfg(all(
+        feature = "plugins-wasmtime",
+        any(test, not(feature = "plugins-wasm-cranelift"))
+    ))]
+    pub(crate) fn has_trusted_native_builder_provenance(&self) -> bool {
+        self.trusted_native_builder
+    }
+
     // Gated exactly like its callers: every use lives in a `tests` module
     // inside a `plugins-wasmtime` module, so under default features the
     // helper would otherwise be dead code and fail the deny-warnings check.
     #[cfg(all(test, feature = "plugins-wasmtime"))]
     pub(crate) fn test_component(bytes: &[u8]) -> Self {
-        Self::new(bytes.to_vec())
+        Self::new(bytes.to_vec(), false)
     }
 }
 
@@ -241,15 +314,69 @@ impl PluginHost {
             std::fs::create_dir_all(plugins_dir)?;
         }
 
+        Self::discover_with_filter(plugins_dir, signature_mode, trusted_publisher_keys, |_| {
+            true
+        })
+    }
+
+    /// Admit only the requested package names under the normal discovery policy.
+    /// Other packages' manifests can be read to identify them, but their
+    /// components are neither read nor retained.
+    pub fn from_selected_plugins(
+        plugins_dir: &Path,
+        signature_mode: SignatureMode,
+        trusted_publisher_keys: Vec<String>,
+        packages: &HashSet<&str>,
+    ) -> Result<Self, PluginError> {
+        Self::discover_with_filter(
+            plugins_dir,
+            signature_mode,
+            trusted_publisher_keys,
+            |name| packages.contains(name),
+        )
+    }
+
+    fn discover_with_filter(
+        plugins_dir: &Path,
+        signature_mode: SignatureMode,
+        trusted_publisher_keys: Vec<String>,
+        include: impl Fn(&str) -> bool,
+    ) -> Result<Self, PluginError> {
         let mut host = Self {
             plugins_dir: plugins_dir.to_path_buf(),
             recovery_root: std::sync::OnceLock::new(),
             loaded: HashMap::new(),
             signature_mode,
             trusted_publisher_keys,
+            trusted_native_builder_keys: Vec::new(),
         };
 
-        host.discover()?;
+        host.loaded = host.discovered_matching(include)?.loaded;
+        Ok(host)
+    }
+
+    /// [`Self::from_plugins_dir_with_security`] with an explicit allowlist of
+    /// native-artifact builder keys that may attest Wasmtime-precompiled
+    /// `.cwasm` payloads in runtime-only builds.
+    pub fn from_plugins_dir_with_native_builders(
+        plugins_dir: &Path,
+        signature_mode: SignatureMode,
+        trusted_publisher_keys: Vec<String>,
+        trusted_native_builder_keys: Vec<String>,
+    ) -> Result<Self, PluginError> {
+        if !plugins_dir.exists() {
+            std::fs::create_dir_all(plugins_dir)?;
+        }
+
+        let mut host = Self {
+            plugins_dir: plugins_dir.to_path_buf(),
+            recovery_root: std::sync::OnceLock::new(),
+            loaded: HashMap::new(),
+            signature_mode,
+            trusted_publisher_keys,
+            trusted_native_builder_keys,
+        };
+        host.loaded = host.discovered()?.loaded;
         Ok(host)
     }
 
@@ -295,29 +422,20 @@ impl PluginHost {
         })
     }
 
-    /// Discover plugins in the plugins directory.
-    fn discover(&mut self) -> Result<(), PluginError> {
-        self.loaded = self.discovered()?;
-        Ok(())
-    }
-
     /// The packages discovery admits from the plugins directory as it is now.
-    fn discovered(&self) -> Result<HashMap<String, LoadedPlugin>, PluginError> {
-        self.discovered_named(None)
+    fn discovered(&self) -> Result<DiscoveryOutcome, PluginError> {
+        self.discovered_matching(|_| true)
     }
 
-    /// What [`Self::discovered`] admits, restricted to the entries whose
-    /// manifest names `only` when it is given. Every check after a manifest is
-    /// read is keyed by that manifest's name, so skipping the other names
-    /// leaves the outcome for `only` as full discovery decides it, without
-    /// reading any other package's component.
-    fn discovered_named(
+    /// Filter by manifest name before reading or verifying a component.
+    fn discovered_matching(
         &self,
-        only: Option<&str>,
-    ) -> Result<HashMap<String, LoadedPlugin>, PluginError> {
+        include: impl Fn(&str) -> bool,
+    ) -> Result<DiscoveryOutcome, PluginError> {
         let mut loaded = HashMap::new();
+        let mut signature_refusals = HashMap::new();
         if !self.plugins_dir.exists() {
-            return Ok(loaded);
+            return Ok(DiscoveryOutcome::default());
         }
 
         let mut ambiguous_packages = HashSet::new();
@@ -336,7 +454,7 @@ impl PluginHost {
                 if manifest_path.exists()
                     && let Ok((manifest, manifest_toml)) = self.load_manifest(&manifest_path)
                 {
-                    if only.is_some_and(|only| manifest.name != only) {
+                    if !include(&manifest.name) {
                         continue;
                     }
                     if let Err(e) = validate_manifest_shape(&manifest, &path) {
@@ -347,7 +465,7 @@ impl PluginHost {
                     // Verify the manifest, then retain the executable bytes that
                     // match its declared package policy.
                     match self.verify_plugin_signature(&manifest.name, &manifest_toml, &manifest) {
-                        Ok(()) => {
+                        Ok(signature_verified) => {
                             if let Err(e) = validate_manifest_config(&manifest) {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"plugin": path.display().to_string(), "error": format!("{}", e)})), "skipping plugin due to invalid config schema");
                                 continue;
@@ -375,14 +493,19 @@ impl PluginHost {
                             }
                             #[cfg(all(test, unix))]
                             discovery_step(DiscoveryStep::BeforeComponentAdmission);
-                            let component = match admit_component(&path, &manifest, &manifest_toml)
-                            {
+                            let component = match admit_component(
+                                &path,
+                                &manifest,
+                                &manifest_toml,
+                                signature_verified,
+                            ) {
                                 Ok(component) => component,
                                 Err(e) => {
                                     ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"plugin": path.display().to_string(), "error": format!("{}", e)})), "skipping plugin due to executable artifact admission failure");
                                     continue;
                                 }
                             };
+                            signature_refusals.remove(&manifest.name);
                             loaded.insert(
                                 manifest.name.clone(),
                                 LoadedPlugin {
@@ -394,21 +517,43 @@ impl PluginHost {
                             );
                         }
                         Err(e) => {
-                            ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"plugin": path.display().to_string(), "error": format!("{}", e)})), "skipping plugin due to signature verification failure");
+                            let error = e.to_string();
+                            if first_signature_skip_sighting(
+                                &self.plugins_dir,
+                                &path,
+                                self.signature_mode,
+                                &self.trusted_publisher_keys,
+                                &manifest_toml,
+                                &error,
+                            ) {
+                                ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"plugin": path.display().to_string(), "error": error.as_str()})), "skipping plugin due to signature verification failure");
+                            }
+                            if !loaded.contains_key(&manifest.name)
+                                && !ambiguous_packages.contains(&manifest.name)
+                            {
+                                signature_refusals.insert(
+                                    manifest.name.clone(),
+                                    PluginSignatureRefusal::new(&manifest, &path, error),
+                                );
+                            }
                         }
                     }
                 }
             }
         }
 
-        Ok(loaded)
+        Ok(DiscoveryOutcome {
+            loaded,
+            signature_refusals,
+        })
     }
 
     /// What discovery admits under `name` from the plugins directory as it is
     /// now, judged as discovery would judge it, without reading any other
     /// package. [`set_loaded`] records it.
     fn rediscovered(&self, name: &str) -> Result<Option<LoadedPlugin>, PluginError> {
-        Ok(self.discovered_named(Some(name))?.remove(name))
+        let mut discovery = self.discovered_matching(|candidate| candidate == name)?;
+        Ok(discovery.loaded.remove(name))
     }
 
     fn load_manifest(&self, path: &Path) -> Result<(PluginManifest, String), PluginError> {
@@ -418,13 +563,17 @@ impl PluginHost {
     }
 
     /// Verify a plugin's signature against configured policy.
+    /// Returns `Ok(true)` only when the manifest signature verified against a
+    /// key explicitly listed in `trusted_native_builder_keys` (establishing
+    /// Wasmtime compiler provenance, separate from ordinary publisher trust)
+    /// AND `wasm_sha256` is present on the payload.
     fn verify_plugin_signature(
         &self,
         name: &str,
         manifest_toml: &str,
         manifest: &PluginManifest,
-    ) -> Result<(), PluginError> {
-        signature::enforce_signature_policy(
+    ) -> Result<bool, PluginError> {
+        let verification = signature::enforce_signature_policy(
             name,
             manifest_toml,
             manifest.signature.as_deref(),
@@ -438,7 +587,17 @@ impl PluginHost {
         {
             return Err(PluginError::PayloadDigestRequired(name.to_string()));
         }
-        Ok(())
+        let trusted_native_builder = match verification {
+            signature::VerificationResult::Valid { publisher_key } => {
+                manifest.wasm_sha256.is_some()
+                    && self
+                        .trusted_native_builder_keys
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(&publisher_key))
+            }
+            _ => false,
+        };
+        Ok(trusted_native_builder)
     }
 
     /// List all discovered plugins.
@@ -456,6 +615,32 @@ impl PluginHost {
     /// Get info about a specific plugin.
     pub fn get_plugin(&self, name: &str) -> Option<PluginInfo> {
         self.loaded.get(name).map(plugin_info_from_loaded)
+    }
+
+    /// Resolve whether the plugins directory currently holds `name` as a
+    /// package the signature policy refuses. This reruns discovery's own
+    /// manifest and signature checks for that name instead of retaining a
+    /// verdict that package operations could make stale. Component bytes are
+    /// not read for non-matching packages.
+    pub fn discover_signature_refusal(
+        &self,
+        name: &str,
+    ) -> Result<Option<PluginSignatureRefusal>, PluginError> {
+        let mut discovery = self.discovered_matching(|candidate| candidate == name)?;
+        Ok(discovery.signature_refusals.remove(name))
+    }
+
+    /// Resolve every package currently present but refused by signature
+    /// policy, sorted by package name. This is a fresh discovery report, not a
+    /// snapshot retained beside [`Self::list_plugins`].
+    pub fn discover_signature_refusals(&self) -> Result<Vec<PluginSignatureRefusal>, PluginError> {
+        let mut refusals: Vec<_> = self
+            .discovered()?
+            .signature_refusals
+            .into_values()
+            .collect();
+        refusals.sort_by(|a, b| a.info().name.cmp(&b.info().name));
+        Ok(refusals)
     }
 
     /// Return the admitted manifest that owns a plugin's runtime contract.
@@ -588,9 +773,10 @@ impl PluginHost {
             }
             AdmissionTarget::NewPackage | AdmissionTarget::Replacement(_) => {}
         }
-        self.verify_plugin_signature(&manifest.name, &manifest_toml, &manifest)?;
+        let signature_verified =
+            self.verify_plugin_signature(&manifest.name, &manifest_toml, &manifest)?;
         validate_manifest_config(&manifest)?;
-        let component = admit_component_in(dir, &manifest)?;
+        let component = admit_component_in(dir, &manifest, signature_verified)?;
         Ok((manifest, manifest_toml, component))
     }
 
@@ -1146,28 +1332,7 @@ impl PluginHost {
         name: &str,
         keep_going: bool,
     ) -> Result<Vec<PathBuf>, PluginError> {
-        let root = self.root()?;
-        let mut retained = Vec::new();
-        for entry in root.dir.entries()? {
-            match self.sweep_stage(root, name, entry) {
-                Ok(Some(kept)) => retained.push(kept),
-                Ok(None) => {}
-                Err(error) if keep_going && !matches!(error, PluginError::NamespaceChanged(_)) => {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "plugin": name,
-                                "error": error.to_string(),
-                            })),
-                        "leaving an abandoned install stage that could not be cleared"
-                    );
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(retained)
+        sweep_stale_install_stages(self.root()?, &self.plugins_dir, name, keep_going)
     }
 
     /// The `installing` stage of `name` that `source_dir` lies in, if one
@@ -1202,56 +1367,6 @@ impl PluginHost {
                 return Ok(Some(stage));
             }
         }
-        Ok(None)
-    }
-
-    /// Clear `entry` if it is an abandoned leased stage of `name`. Returns
-    /// its path when it is a stage that is kept: a legacy PID-named stage,
-    /// whose owner cannot be proved, or one with no lease that is not empty.
-    fn sweep_stage(
-        &self,
-        root: &recovery::Root,
-        name: &str,
-        entry: std::io::Result<cap_std::fs::DirEntry>,
-    ) -> Result<Option<PathBuf>, PluginError> {
-        let entry = entry?;
-        let Some(entry_name) = entry.file_name().to_str().map(str::to_owned) else {
-            return Ok(None);
-        };
-        if !entry_name.starts_with(&staging_prefix(name)) {
-            return Ok(None);
-        }
-        if !recovery::is_transaction(&entry_name, name, "installing") {
-            let legacy = entry_name
-                .strip_prefix(&staging_prefix(name))
-                .is_some_and(|suffix| {
-                    !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
-                });
-            return Ok(legacy.then(|| self.plugins_dir.join(entry_name)));
-        }
-        #[cfg(test)]
-        sweep_fault::take()?;
-        let Some(tx) = root.reopen_transaction(entry_name.clone())? else {
-            if !root.remove_empty_entry(&entry_name)? {
-                return Ok(Some(self.plugins_dir.join(entry_name)));
-            }
-            return Ok(None);
-        };
-        // A protocol stage's held lease is the ownership fact. Never create
-        // a lease in an unknown directory and call that proof of abandonment.
-        match tx.dir.open_dir(recovery::PACKAGE) {
-            Ok(package) => {
-                #[cfg(test)]
-                recovery::pause("before-stage-delete");
-                root.check()?;
-                recovery::clear_owned(&package)?;
-                drop(package);
-                tx.dir.remove_dir(recovery::PACKAGE)?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        tx.finish(root)?;
         Ok(None)
     }
 
@@ -1334,6 +1449,90 @@ impl PluginHost {
     pub fn plugins_dir(&self) -> &Path {
         &self.plugins_dir
     }
+}
+
+/// Clear the abandoned `installing` stages of `name`, whether an install,
+/// update, or migration left them, and return the stages kept for the caller
+/// to report. The first error ends the sweep, unless `keep_going`: install
+/// then skips a stage it cannot clear and goes on to the rest, and only a
+/// namespace change still ends the sweep at once.
+fn sweep_stale_install_stages(
+    root: &recovery::Root,
+    plugins_dir: &Path,
+    name: &str,
+    keep_going: bool,
+) -> Result<Vec<PathBuf>, PluginError> {
+    let mut retained = Vec::new();
+    for entry in root.dir.entries()? {
+        match sweep_install_stage(root, plugins_dir, name, entry) {
+            Ok(Some(kept)) => retained.push(kept),
+            Ok(None) => {}
+            Err(error) if keep_going && !matches!(error, PluginError::NamespaceChanged(_)) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "plugin": name,
+                            "error": error.to_string(),
+                        })),
+                    "leaving an abandoned install stage that could not be cleared"
+                );
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(retained)
+}
+
+/// Clear `entry` if it is an abandoned leased stage of `name`. Returns its
+/// path when it is a stage that is kept: a legacy PID-named stage, whose owner
+/// cannot be proved, or one with no lease that is not empty.
+fn sweep_install_stage(
+    root: &recovery::Root,
+    plugins_dir: &Path,
+    name: &str,
+    entry: std::io::Result<cap_std::fs::DirEntry>,
+) -> Result<Option<PathBuf>, PluginError> {
+    let entry = entry?;
+    let Some(entry_name) = entry.file_name().to_str().map(str::to_owned) else {
+        return Ok(None);
+    };
+    if !entry_name.starts_with(&staging_prefix(name)) {
+        return Ok(None);
+    }
+    if !recovery::is_transaction(&entry_name, name, "installing") {
+        let legacy = entry_name
+            .strip_prefix(&staging_prefix(name))
+            .is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+            });
+        return Ok(legacy.then(|| plugins_dir.join(entry_name)));
+    }
+    #[cfg(test)]
+    sweep_fault::take()?;
+    let Some(tx) = root.reopen_transaction(entry_name.clone())? else {
+        if !root.remove_empty_entry(&entry_name)? {
+            return Ok(Some(plugins_dir.join(entry_name)));
+        }
+        return Ok(None);
+    };
+    // A protocol stage's held lease is the ownership fact. Never create
+    // a lease in an unknown directory and call that proof of abandonment.
+    match tx.dir.open_dir(recovery::PACKAGE) {
+        Ok(package) => {
+            #[cfg(test)]
+            recovery::pause("before-stage-delete");
+            root.check()?;
+            recovery::clear_owned(&package)?;
+            drop(package);
+            tx.dir.remove_dir(recovery::PACKAGE)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    tx.finish(root)?;
+    Ok(None)
 }
 
 /// Updates: replacing an installed package with an admitted source, and
@@ -1670,7 +1869,7 @@ impl PluginHost {
             // Judged from the plugins directory under the lock, not from this
             // host's earlier view, as recovery judges it.
             if current.is_none() {
-                current = Some(self.discovered()?);
+                current = Some(self.discovered()?.loaded);
             }
             if current
                 .as_ref()
@@ -1744,7 +1943,8 @@ impl PluginHost {
         if !same_manifest {
             return Err(changed());
         }
-        let component = admit_component_in(&claimed, &loaded.manifest).map_err(|_| changed())?;
+        let component =
+            admit_component_in(&claimed, &loaded.manifest, false).map_err(|_| changed())?;
         if component.as_ref().map(AdmittedComponent::bytes)
             != loaded.component.as_ref().map(AdmittedComponent::bytes)
         {
@@ -1944,25 +2144,63 @@ mod replace_hook {
     }
 }
 
+type SignatureSkipKey = (PathBuf, PathBuf, SignatureMode, Vec<String>, String, String);
+
+/// Whether this exact strict-policy skip is the first one reported in the
+/// process. The key carries every input to the decision: plugins root, package
+/// path, policy, trusted keys, signed manifest bytes, and the refusal. Several
+/// subsystem hosts often scan the same unchanged directory during one daemon
+/// startup; their repeated scans are the same decision, not new information.
+fn first_signature_skip_sighting(
+    plugins_dir: &Path,
+    plugin_dir: &Path,
+    mode: SignatureMode,
+    trusted_publisher_keys: &[String],
+    manifest_toml: &str,
+    error: &str,
+) -> bool {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<HashSet<SignatureSkipKey>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+    let key = (
+        plugins_dir.to_path_buf(),
+        plugin_dir.to_path_buf(),
+        mode,
+        trusted_publisher_keys.to_vec(),
+        signature::sha256_hex(manifest_toml.as_bytes()),
+        error.to_string(),
+    );
+    seen.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key)
+}
+
+fn plugin_info_from_manifest(
+    manifest: &PluginManifest,
+    plugin_dir: &Path,
+    loaded: bool,
+) -> PluginInfo {
+    PluginInfo {
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        description: manifest.description.clone(),
+        capabilities: manifest.capabilities.clone(),
+        permissions: manifest.permissions.clone(),
+        wasm_path: manifest
+            .wasm_path
+            .as_deref()
+            .map(|relative| plugin_dir.join(relative)),
+        loaded,
+    }
+}
+
 fn plugin_info_from_loaded(p: &LoadedPlugin) -> PluginInfo {
     let loaded = match &p.component {
         Some(_) => true,
         // Skill-only plugins are "loaded" if their skills/ subtree exists.
         None => p.plugin_dir.join(SKILLS_SUBDIR).is_dir(),
     };
-    PluginInfo {
-        name: p.manifest.name.clone(),
-        version: p.manifest.version.clone(),
-        description: p.manifest.description.clone(),
-        capabilities: p.manifest.capabilities.clone(),
-        permissions: p.manifest.permissions.clone(),
-        wasm_path: p
-            .manifest
-            .wasm_path
-            .as_deref()
-            .map(|relative| p.plugin_dir.join(relative)),
-        loaded,
-    }
+    plugin_info_from_manifest(&p.manifest, &p.plugin_dir, loaded)
 }
 
 /// Admit the component of the package at `plugin_dir`, and prove that the
@@ -1979,6 +2217,7 @@ fn admit_component(
     plugin_dir: &Path,
     manifest: &PluginManifest,
     manifest_toml: &str,
+    signature_verified: bool,
 ) -> Result<Option<AdmittedComponent>, PluginError> {
     let Some(relative) = manifest.wasm_path.as_deref() else {
         return Ok(None);
@@ -2001,7 +2240,7 @@ fn admit_component(
     if let Some(expected) = manifest.wasm_sha256.as_deref() {
         signature::verify_payload_digest(&bytes, expected)?;
     }
-    Ok(Some(AdmittedComponent::new(bytes)))
+    Ok(Some(AdmittedComponent::new(bytes, signature_verified)))
 }
 
 /// Admit the component of the package `dir` holds, reading it through that
@@ -2013,6 +2252,7 @@ fn admit_component(
 fn admit_component_in(
     dir: &Dir,
     manifest: &PluginManifest,
+    signature_verified: bool,
 ) -> Result<Option<AdmittedComponent>, PluginError> {
     manifest
         .wasm_path
@@ -2030,7 +2270,7 @@ fn admit_component_in(
             if let Some(expected) = manifest.wasm_sha256.as_deref() {
                 signature::verify_payload_digest(&bytes, expected)?;
             }
-            Ok(AdmittedComponent::new(bytes))
+            Ok(AdmittedComponent::new(bytes, signature_verified))
         })
         .transpose()
 }
@@ -3387,6 +3627,44 @@ fn copy_skill_data(
     }
 }
 
+/// Copy a legacy package into an owned transaction directory. The source is
+/// outside the plugins root, but every write is handle-relative to that root,
+/// and symlinks are intentionally skipped to match the runtime skill auditor.
+fn copy_dir_recursive_into(src: &Path, dir: &Dir, dest: &Path) -> Result<(), PluginError> {
+    dir.create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let target = dest.join(entry.file_name());
+        if ft.is_dir() {
+            copy_dir_recursive_into(&entry.path(), dir, &target)?;
+        } else if ft.is_file() {
+            let source = std::fs::File::open(entry.path())?;
+            #[cfg(unix)]
+            let executable =
+                std::os::unix::fs::PermissionsExt::mode(&source.metadata()?.permissions()) & 0o111;
+            let mut target_file = dir.create(target)?;
+            let mut source = source;
+            copy_skill_data(&mut source, &mut target_file)?;
+            #[cfg(unix)]
+            {
+                use cap_std::fs::PermissionsExt;
+
+                // Keep the staging file's creation policy for read/write and
+                // special bits; only transfer the source's executable intent.
+                let mut permissions = target_file.metadata()?.permissions();
+                let mode = (permissions.mode() & !0o111) | executable;
+                if mode != permissions.mode() {
+                    permissions.set_mode(mode);
+                    target_file.set_permissions(permissions)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), PluginError> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
@@ -3404,36 +3682,214 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), PluginError> {
     Ok(())
 }
 
-pub fn migrate_plugins_dir(from: &Path, to: &Path) -> Result<usize, PluginError> {
+/// Clear an unpublished migration copy through its held transaction. The
+/// source package still exists in every case this is used, so retaining the
+/// copy would only duplicate bytes.
+fn clear_migration_stage(
+    plugins_dir: &Path,
+    root: &recovery::Root,
+    tx: recovery::Transaction,
+) -> Result<(), PluginError> {
+    match tx.dir.open_dir(recovery::PACKAGE) {
+        Ok(package) => {
+            clear_unpublished_stage(plugins_dir, root, tx, package).map_err(|failure| failure.error)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => tx.finish(root),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Clean up a staged migration copy after `error`, retaining and reporting it
+/// only when cleanup itself cannot complete.
+fn fail_migration_stage(
+    plugins_dir: &Path,
+    root: &recovery::Root,
+    tx: recovery::Transaction,
+    error: PluginError,
+) -> PluginError {
+    if matches!(error, PluginError::NamespaceChanged(_)) {
+        return error;
+    }
+    let path = root.retained_path(&tx);
+    match clear_migration_stage(plugins_dir, root, tx) {
+        Ok(()) => error,
+        Err(cleanup) => PluginError::RecoveryRetained {
+            path,
+            reason: format!("{error}; staged migration cleanup failed: {cleanup}"),
+        },
+    }
+}
+
+/// Test-only interleaving for migration's copy fallback. Production compiles
+/// this away; the test uses it to put an occupant at the destination after
+/// staging/copying and before publication.
+#[cfg(test)]
+mod migrate_fault {
+    use std::path::Path;
+
+    thread_local! {
+        static FORCE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static OCCUPY_DESTINATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) struct Armed;
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            FORCE_COPY.with(|armed| armed.set(false));
+            OCCUPY_DESTINATION.with(|armed| armed.set(false));
+        }
+    }
+
+    pub(super) fn arm_force_copy() -> Armed {
+        FORCE_COPY.with(|armed| armed.set(true));
+        Armed
+    }
+
+    pub(super) fn arm_copy_and_occupy() -> Armed {
+        FORCE_COPY.with(|armed| armed.set(true));
+        OCCUPY_DESTINATION.with(|armed| armed.set(true));
+        Armed
+    }
+
+    pub(super) fn force_copy() -> bool {
+        FORCE_COPY.with(std::cell::Cell::get)
+    }
+
+    pub(super) fn occupy_destination(dest: &Path) {
+        if OCCUPY_DESTINATION.with(|armed| armed.replace(false)) {
+            std::fs::create_dir_all(dest).unwrap();
+            std::fs::write(dest.join("foreign.txt"), b"foreign occupant").unwrap();
+        }
+    }
+}
+
+/// Outcome of migrating one legacy plugins directory.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PluginMigrationReport {
+    /// Packages moved into the current plugins directory.
+    pub moved: usize,
+    /// Package directory names left at their source because their destination
+    /// was occupied. The occupant is never overwritten or merged into.
+    pub skipped: Vec<String>,
+}
+
+/// Move legacy packages into `to` under the same package lock and atomic
+/// no-replace publication contract used by install, update, and remove.
+///
+/// A same-filesystem move is one no-replace rename. When that rename cannot
+/// complete, the package is copied into a leased hidden transaction first and
+/// only then published; publication never replaces an occupied destination.
+/// Occupied names stay untouched at their source and are returned in
+/// [`PluginMigrationReport::skipped`].
+pub fn migrate_plugins_dir(from: &Path, to: &Path) -> Result<PluginMigrationReport, PluginError> {
     let Ok(entries) = std::fs::read_dir(from) else {
-        return Ok(0);
+        return Ok(PluginMigrationReport::default());
     };
 
-    let mut moved = 0usize;
-    for entry in entries.flatten() {
-        let src = entry.path();
-        // Discovery skips linked child packages; leave those links at source.
-        // The root itself may still be a supported legacy-directory alias.
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) || !src.join("manifest.toml").exists()
-        {
-            continue;
-        }
-        let Some(name) = src.file_name() else {
-            continue;
-        };
-        let dest = to.join(name);
-        if dest.exists() {
-            continue; // never clobber an existing plugin
-        }
-        std::fs::create_dir_all(to)?;
-        // `rename` is atomic but fails across filesystems; fall back to copy+remove.
-        if std::fs::rename(&src, &dest).is_err() {
-            copy_dir_recursive(&src, &dest)?;
-            std::fs::remove_dir_all(&src)?;
-        }
-        moved += 1;
+    let candidates: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let src = entry.path();
+            // Discovery skips linked child packages; leave those links at source.
+            // The root itself may still be a supported legacy-directory alias.
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir())
+                || !src.join("manifest.toml").exists()
+            {
+                return None;
+            }
+            src.file_name()
+                .map(|name| name.to_os_string())
+                .map(|name| (name, src))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(PluginMigrationReport::default());
     }
-    Ok(moved)
+
+    std::fs::create_dir_all(to)?;
+    let root = recovery::Root::open(to)?;
+    let _guard = root.lock()?;
+    let source_root = Dir::open_ambient_dir(from, cap_std::ambient_authority())?;
+    let mut report = PluginMigrationReport::default();
+
+    for (name, src) in candidates {
+        root.check()?;
+        let display_name = name.to_string_lossy().into_owned();
+        let package_name = name.to_str();
+        if let Some(name) = package_name {
+            sweep_stale_install_stages(&root, to, name, true)?;
+        }
+
+        #[cfg(test)]
+        let direct = if migrate_fault::force_copy() {
+            Err(std::io::Error::other("injected migration copy fallback"))
+        } else {
+            recovery::rename_new(&source_root, &name, &root.dir, &name)
+        };
+        #[cfg(not(test))]
+        let direct = recovery::rename_new(&source_root, &name, &root.dir, &name);
+        match direct {
+            Ok(()) => {
+                report.moved += 1;
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                report.skipped.push(display_name);
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                return Err(error.into());
+            }
+            Err(_) => {}
+        }
+
+        let Some(name) = package_name else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "legacy package directory names that are not UTF-8 cannot be staged for migration",
+            )
+            .into());
+        };
+        let tx = root.transaction(name, "installing")?;
+        if let Err(error) = copy_dir_recursive_into(&src, &tx.dir, Path::new(recovery::PACKAGE)) {
+            return Err(fail_migration_stage(to, &root, tx, error));
+        }
+        #[cfg(test)]
+        migrate_fault::occupy_destination(&to.join(name));
+
+        if let Err(error) = tx.publish(&root, name) {
+            let occupied = matches!(
+                &error,
+                PluginError::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists
+            );
+            if occupied {
+                let path = root.retained_path(&tx);
+                if let Err(cleanup) = clear_migration_stage(to, &root, tx) {
+                    return Err(PluginError::RecoveryRetained {
+                        path,
+                        reason: format!(
+                            "the destination is occupied; staged migration cleanup failed: {cleanup}"
+                        ),
+                    });
+                }
+                report.skipped.push(display_name);
+                continue;
+            }
+            return Err(fail_migration_stage(to, &root, tx, error));
+        }
+
+        // The package is published. Only the stage's lease and empty entry are
+        // left; as with install, a failure to finish them does not undo the
+        // move, while a namespace change refuses before the source is deleted.
+        if let Err(error @ PluginError::NamespaceChanged(_)) = tx.finish(&root) {
+            return Err(error);
+        }
+        std::fs::remove_dir_all(&src)?;
+        report.moved += 1;
+    }
+
+    Ok(report)
 }
 
 /// Test-only write fault injected into [`write_package`].
@@ -3814,9 +4270,10 @@ capabilities = ["tool"]
         // `beta` already exists in the target → must be skipped, not overwritten.
         write_manifest(to.path(), "beta");
 
-        let moved = migrate_plugins_dir(from.path(), to.path()).unwrap();
+        let report = migrate_plugins_dir(from.path(), to.path()).unwrap();
 
-        assert_eq!(moved, 1, "only alpha should move; beta collides");
+        assert_eq!(report.moved, 1, "only alpha should move; beta collides");
+        assert_eq!(report.skipped, ["beta"]);
         assert!(to.path().join("alpha").join("manifest.toml").exists());
         assert!(!from.path().join("alpha").exists(), "alpha source removed");
         assert!(
@@ -3830,12 +4287,99 @@ capabilities = ["tool"]
         let to = tempdir().unwrap();
         // Missing source.
         assert_eq!(
-            migrate_plugins_dir(&to.path().join("nope"), to.path()).unwrap(),
+            migrate_plugins_dir(&to.path().join("nope"), to.path())
+                .unwrap()
+                .moved,
             0
         );
         // Empty source.
         let empty = tempdir().unwrap();
-        assert_eq!(migrate_plugins_dir(empty.path(), to.path()).unwrap(), 0);
+        assert_eq!(
+            migrate_plugins_dir(empty.path(), to.path()).unwrap().moved,
+            0
+        );
+    }
+
+    #[test]
+    fn migrate_plugins_dir_copy_fallback_never_merges_into_an_occupied_destination() {
+        let from = tempdir().unwrap();
+        let to = tempdir().unwrap();
+        write_manifest(from.path(), "alpha");
+        std::fs::write(from.path().join("alpha/payload"), b"legacy bytes").unwrap();
+        let _armed = migrate_fault::arm_copy_and_occupy();
+
+        let report = migrate_plugins_dir(from.path(), to.path()).unwrap();
+
+        assert_eq!(report.moved, 0, "an occupied destination must be skipped");
+        assert_eq!(report.skipped, ["alpha"]);
+        assert_eq!(
+            std::fs::read(from.path().join("alpha/payload")).unwrap(),
+            b"legacy bytes",
+            "the skipped legacy package stays at its source"
+        );
+        assert_eq!(
+            std::fs::read(to.path().join("alpha/foreign.txt")).unwrap(),
+            b"foreign occupant"
+        );
+        assert!(
+            !to.path().join("alpha/manifest.toml").exists(),
+            "migration merged its package into the foreign occupant"
+        );
+    }
+
+    #[test]
+    fn migrate_plugins_dir_stages_copy_fallback_and_cleans_transaction() {
+        let from = tempdir().unwrap();
+        let to = tempdir().unwrap();
+        write_manifest(from.path(), "alpha");
+        std::fs::write(from.path().join("alpha/payload"), b"legacy bytes").unwrap();
+        let _armed = migrate_fault::arm_force_copy();
+
+        let report = migrate_plugins_dir(from.path(), to.path()).unwrap();
+
+        assert_eq!(report.moved, 1);
+        assert!(report.skipped.is_empty());
+        assert_eq!(
+            std::fs::read(to.path().join("alpha/payload")).unwrap(),
+            b"legacy bytes"
+        );
+        assert!(!from.path().join("alpha").exists());
+        assert_eq!(
+            dir_entries(to.path()),
+            [".zeroclaw-package-lock-v1", "alpha"],
+            "no staged transaction may be left visible or hidden"
+        );
+    }
+
+    #[test]
+    fn migrate_plugins_dir_waits_for_the_package_lock() {
+        let from = tempdir().unwrap();
+        let to = tempdir().unwrap();
+        write_manifest(from.path(), "alpha");
+        let holder = recovery::Root::open(to.path()).unwrap();
+        let held = holder.lock().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let source = from.path().to_path_buf();
+        let target = to.path().to_path_buf();
+        let migration = std::thread::spawn(move || {
+            send.send(migrate_plugins_dir(&source, &target).unwrap().moved)
+                .unwrap();
+        });
+
+        assert!(
+            receive
+                .recv_timeout(std::time::Duration::from_millis(250))
+                .is_err(),
+            "migration completed without waiting for the package lock"
+        );
+        drop(held);
+        assert_eq!(
+            receive
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            1
+        );
+        migration.join().unwrap();
     }
 
     #[test]
@@ -4529,6 +5073,22 @@ capabilities = ["tool"]
         );
         assert_eq!(details[0].0.name, "with-wasm");
         assert_eq!(details[0].1.bytes(), b"\0asm");
+    }
+
+    #[test]
+    fn selected_discovery_admits_only_requested_packages() {
+        let dir = tempdir().unwrap();
+        write_unsigned_tool_plugin(dir.path(), "requested");
+        write_unsigned_tool_plugin(dir.path(), "unrelated");
+        let host = PluginHost::from_selected_plugins(
+            dir.path(),
+            SignatureMode::Disabled,
+            Vec::new(),
+            &HashSet::from(["requested"]),
+        )
+        .unwrap();
+        assert!(host.admitted_component("requested").is_some());
+        assert!(host.manifest("unrelated").is_none());
     }
 
     #[test]
@@ -5769,6 +6329,82 @@ capabilities = ["tool"]
         assert!(later.path().join("late-tool/plugin.wasm").is_file());
     }
 
+    /// Strict discovery drops the package from the loaded set, but the scan's
+    /// admission report resolves the refusal: the CLI can tell "present but
+    /// refused by policy" apart from "not on disk".
+    #[test]
+    fn strict_discovery_reports_a_signature_refusal_for_a_package_it_did_not_load() {
+        let dir = tempdir().unwrap();
+        write_unsigned_tool_plugin(dir.path(), "unsigned-tool");
+
+        let strict = PluginHost::from_plugins_dir_with_security(
+            dir.path(),
+            SignatureMode::Strict,
+            Vec::new(),
+        )
+        .unwrap();
+
+        assert!(strict.get_plugin("unsigned-tool").is_none());
+        let refusal = strict
+            .discover_signature_refusal("unsigned-tool")
+            .expect("the package scan succeeds")
+            .expect("the strict scan reports its refusal");
+        assert_eq!(refusal.info().name, "unsigned-tool");
+        assert_eq!(refusal.info().version, "0.1.0");
+        assert!(!refusal.info().loaded);
+        assert!(
+            refusal.reason().contains("unsigned")
+                && refusal
+                    .reason()
+                    .contains("signature verification is required"),
+            "{}",
+            refusal.reason()
+        );
+        assert_eq!(strict.discover_signature_refusals().unwrap().len(), 1);
+    }
+
+    /// Several subsystem hosts can scan one plugins directory in a single
+    /// daemon startup. The first scan warns about a strict signature refusal;
+    /// later scans of the unchanged package do not repeat the identical warning.
+    #[test]
+    fn strict_signature_skip_warning_is_not_repeated_for_an_unchanged_package() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+
+        let dir = tempdir().unwrap();
+        write_unsigned_tool_plugin(dir.path(), "skip-warning-fixture");
+        for _ in 0..2 {
+            let _ = PluginHost::from_plugins_dir_with_security(
+                dir.path(),
+                SignatureMode::Strict,
+                Vec::new(),
+            )
+            .unwrap();
+        }
+
+        let mut warnings = 0;
+        while let Ok(event) = rx.try_recv() {
+            let is_skip = event
+                .get("message")
+                .and_then(|message| message.as_str())
+                .is_some_and(|message| {
+                    message.contains("skipping plugin due to signature verification failure")
+                });
+            let is_fixture = event
+                .get("attributes")
+                .and_then(|attributes| attributes.get("plugin"))
+                .and_then(|plugin| plugin.as_str())
+                .is_some_and(|plugin| plugin.contains("skip-warning-fixture"));
+            if is_skip && is_fixture {
+                warnings += 1;
+            }
+        }
+        assert_eq!(warnings, 1, "two strict scans of one unchanged package");
+    }
+
     /// Discovery loads a package under the name its manifest declares, from
     /// whatever directory holds it. Removing the directory's own name must not
     /// delete a loaded package's files, even once its manifest no longer
@@ -6327,7 +6963,7 @@ capabilities = ["tool"]
             "the replacement must publish another manifest"
         );
 
-        let admitted = admit_component(&package, &manifest, &manifest_toml);
+        let admitted = admit_component(&package, &manifest, &manifest_toml, false);
 
         assert!(
             matches!(admitted, Err(PluginError::NamespaceChanged(_))),
@@ -6346,7 +6982,7 @@ capabilities = ["tool"]
         let manifest_toml = std::fs::read_to_string(package.join("manifest.toml")).unwrap();
         let manifest: PluginManifest = toml::from_str(&manifest_toml).unwrap();
 
-        let admitted = admit_component(&package, &manifest, &manifest_toml)
+        let admitted = admit_component(&package, &manifest, &manifest_toml, false)
             .unwrap()
             .expect("the package names a component");
 

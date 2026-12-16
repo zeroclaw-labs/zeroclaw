@@ -164,13 +164,11 @@ impl Tool for ContentSearchTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
 
-        #[allow(clippy::cast_possible_truncation)]
         let context_before = args
             .get("context_before")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
 
-        #[allow(clippy::cast_possible_truncation)]
         let context_after = args
             .get("context_after")
             .and_then(|v| v.as_u64())
@@ -181,7 +179,6 @@ impl Tool for ContentSearchTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        #[allow(clippy::cast_possible_truncation)]
         let max_results = args
             .get("max_results")
             .and_then(|v| v.as_u64())
@@ -440,7 +437,10 @@ impl ContentSearchTool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "takes seven search options, both paths, the security policy and the deadline"
+)]
 fn run_internal_search_with_deadline(
     pattern: &str,
     search_path: &Path,
@@ -492,7 +492,10 @@ fn check_internal_deadline(deadline: Instant) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the recursive walk hands every level the settings, output lines and result count"
+)]
 fn visit_internal_search_path(
     path: &Path,
     workspace_canon: &Path,
@@ -617,7 +620,6 @@ fn visit_internal_search_path(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn search_internal_file(
     file: &Path,
     regex: &regex::Regex,
@@ -1432,6 +1434,44 @@ mod tests {
 
         assert!(!result.success);
         assert!(result.error.as_ref().unwrap().contains("ripgrep"));
+    }
+
+    #[tokio::test]
+    async fn internal_search_preserves_unicode_paths_and_counts_matching_lines() {
+        let dir = TempDir::new().unwrap();
+        let relative = PathBuf::from("资料 space").join("🦀.rs");
+        std::fs::create_dir_all(dir.path().join("资料 space")).unwrap();
+        std::fs::write(
+            dir.path().join(&relative),
+            "first 中\r\nsecond 中文🦀\r\nthird 中文 中文 e\u{301}\r\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("excluded.txt"), "中文\n").unwrap();
+        std::fs::write(dir.path().join("unmatched.rs"), "no match\n").unwrap();
+        let tool = ContentSearchTool::new_with_backend(
+            test_security(dir.path().to_path_buf()),
+            SearchBackend::Internal,
+        );
+        let path = relative.display();
+        for (mode, expected) in [
+            (
+                "content",
+                format!(
+                    "{path}:2:second 中文🦀\n{path}:3:third 中文 中文 e\u{301}\n\nTotal: 2 matching lines in 1 files"
+                ),
+            ),
+            ("files_with_matches", format!("{path}\n\nTotal: 1 files")),
+            ("count", format!("{path}:2\n\nTotal: 2 matches in 1 files")),
+        ] {
+            let result = tool
+                .execute(json!({
+                    "pattern": "中文", "include": "*.rs", "output_mode": mode
+                }))
+                .await
+                .unwrap();
+            assert!(result.success, "{mode}: {:?}", result.error);
+            assert_eq!(result.output.as_str(), expected, "{mode}");
+        }
     }
 
     #[tokio::test]
