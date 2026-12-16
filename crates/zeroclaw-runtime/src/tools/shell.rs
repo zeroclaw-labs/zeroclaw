@@ -2368,7 +2368,10 @@ mod tests {
         let output = cmd.as_std_mut().output().expect("child should run");
         assert!(output.status.success());
         let output = String::from_utf8_lossy(&output.stdout);
-        assert!(!env_output_contains_key(&output, "ZEROCLAW_TEST_PRIVATE_ENV"));
+        assert!(!env_output_contains_key(
+            &output,
+            "ZEROCLAW_TEST_PRIVATE_ENV"
+        ));
         assert!(
             env_output_contains_assignment(&output, "ZEROCLAW_CONFIG_DIR", config_dir),
             "child should receive the custom installation directory"
