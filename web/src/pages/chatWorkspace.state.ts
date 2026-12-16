@@ -34,6 +34,7 @@ export interface PersistedState {
   tabs: ChatTab[];
   activeKey: string;
   layout: WorkspaceLayout;
+  missionKeys?: string[];
   splitKeys: [string, string | null];
 }
 
@@ -96,6 +97,7 @@ export function loadPersisted(): Partial<PersistedState> {
         activeKey: candidate.activeKey,
         layout: candidate.layout,
         splitKeys: candidate.splitKeys,
+        missionKeys: Array.isArray(candidate.missionKeys) ? candidate.missionKeys : [],
       };
     }
 
@@ -154,4 +156,15 @@ export function applySessionChange(
   sessionId: string,
 ): ChatTab[] {
   return tabs.map((tb) => (tb.key === key && tb.sessionId !== sessionId ? { ...tb, sessionId } : tb));
+}
+
+/** Resolve only live, authorized tabs. Never put two chats for one agent in the grid. */
+export function missionSelection(tabs: ChatTab[], keys: string[] = []): ChatTab[] {
+  const selected: ChatTab[] = [];
+  for (const key of keys) {
+    const tab = tabs.find((candidate) => candidate.key === key);
+    if (tab && !selected.some((other) => other.alias === tab.alias)) selected.push(tab);
+    if (selected.length === 4) break;
+  }
+  return selected;
 }

@@ -85,6 +85,7 @@ globalThis.fetch = async (input, init) => {
   else if (url.includes('/api/status')) body = { model: 'fixture-model' };
   else if (url.includes('/api/config/prop')) body = { path: '', value: '<unset>' };
   else if (url.includes('/api/config/list')) body = { entries: [] };
+  else if (fixture && path.endsWith('/abort') && method === 'POST') body = { status: 'ok' };
   else if (fixture && sessionRequest) {
     const id = sessionRequest[1]!;
     if (sessionRequest[2] === 'state') body = { session_id: id, state: 'idle' };
@@ -701,5 +702,60 @@ test('ordinary q opens the current conversation and fills its draft', async () =
     assert.equal(chat.box().value, 'hello\nEarlier draft');
     assert.deepEqual(socket.sent, []);
     assert.equal(dom.location.pathname + dom.location.search + dom.location.hash, `${prefix}/agent/ops?keep=1#notes`);
+  } finally { await chat.unmount(); }
+});
+
+test('Mission Control keeps four independent conversations mounted through focus, expansion and removal', async () => {
+  const chat = await mountChatRoute('/agent/ops');
+  const aliases = ['ops', 'build', 'review', 'docs'];
+  const panes = () => Array.from(document.querySelectorAll<HTMLElement>('[role="tabpanel"][aria-hidden="false"]'));
+  const click = async (element: HTMLElement | null | undefined) => {
+    assert.ok(element);
+    await act(async () => { element.click(); });
+    await settle();
+  };
+  try {
+    await click(document.querySelector<HTMLButtonElement>(`button[aria-label="${t('workspace.mission')}"]`));
+    assert.equal(panes().length, 1);
+    for (const [index, alias] of aliases.entries()) {
+      if (index) await chat.go('/agent/' + alias);
+      assert.equal(panes().length, index + 1);
+      if (index === 2) assert.match(panes()[0]!.className, /md:row-span-2/);
+    }
+    assert.match(panes()[0]!.parentElement!.className, /max-md:auto-rows/);
+    assert.ok(document.querySelector<HTMLButtonElement>(`button[aria-label="${t('workspace.open_chat')}"]`)?.disabled);
+    const sockets = aliases.map((alias) => chat.socket(alias));
+    assert.equal(new Set(sockets.map((socket) => socket.session)).size, 4);
+    await act(async () => {
+      sockets.forEach((socket, i) => socket.emit({ type: 'chunk', content: 'progress-' + i }));
+    });
+    const original = panes();
+    await act(async () => { original[1]!.querySelector('button')!.focus(); });
+    await settle();
+    chat.assertAddress('/agent/build');
+    await click(original[1]!.querySelector('button'));
+    assert.equal(panes().length, 1);
+    assert.equal(chat.activePane(), original[1]);
+    await click(original[1]!.querySelector('button'));
+    assert.equal(panes().length, 4);
+    assert.equal(original[0]!.querySelector('textarea')!.value, 'Earlier draft');
+    await click(original[1]!.querySelector<HTMLButtonElement>(`button[aria-label="${t('agent.stop')}"]`));
+    assert.deepEqual(chat.writes.filter((w) => w.path.endsWith('/abort')).map((w) => w.path),
+      [`${prefix}/api/sessions/${sockets[1]!.session}/abort`]);
+    await act(async () => {
+      sockets.forEach((socket, i) => socket.emit({ type: 'done', full_response: 'answer-' + i }));
+    });
+    aliases.forEach((alias, i) => {
+      assert.equal(chat.socket(alias), sockets[i]);
+      assert.equal(panes()[i], original[i]);
+      if (i !== 1) assert.ok(original[i]!.textContent?.includes('answer-' + i));
+    });
+    const picker = () => document.querySelectorAll<HTMLButtonElement>(`[role="group"][aria-label="${t('workspace.mission')}"] button`);
+    await click(picker()[1]);
+    assert.equal(panes().length, 3);
+    await click(picker()[1]);
+    assert.equal(panes()[3], original[1]);
+    await chat.reload();
+    assert.deepEqual(panes().map((p) => p.id), [0, 2, 3, 1].map((i) => original[i]!.id));
   } finally { await chat.unmount(); }
 });
