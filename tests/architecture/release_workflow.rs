@@ -582,7 +582,7 @@ fn assert_release_trace(
 }
 
 // A release gate should identify the broken invariant. Pinning unrelated
-// workflow text made even routine action updates change the same test (#11830).
+// workflow text made even routine action updates change the same test.
 fn assert_stable_publication_controls(release: &str) {
     let concurrency = yaml_block(release, "concurrency:\n");
     for setting in ["group: promote-release", "cancel-in-progress: false"] {
