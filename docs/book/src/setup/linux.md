@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/insta
 
 </div>
 
-The [canonical installation paths](../getting-started/quickstart.md#install) explain the fast and guided routes, source fallback, app selection, PATH handoff, and the next Quickstart step.
+The [canonical installation paths](../getting-started/quickstart.md#install) explain the fast and guided routes, explicit source builds, app selection, PATH handoff, and the next Quickstart step.
 
 ### Homebrew (Linuxbrew)
 
