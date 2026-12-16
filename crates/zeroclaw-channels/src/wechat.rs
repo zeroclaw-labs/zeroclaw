@@ -1156,12 +1156,8 @@ impl WeChatChannel {
 
     /// Explicit paths always win. Infer ownership only for older CLI accounts.
     pub fn instance_state_dir(config: &Config, alias: &str) -> PathBuf {
-        match config
-            .channels
-            .wechat
-            .get(alias)
-            .and_then(|c| c.state_dir.as_deref())
-        {
+        let channel = config.channels.wechat.get(alias);
+        match channel.and_then(|c| c.state_dir.as_deref()) {
             Some(path) => Self::resolve_state_dir(Some(path)),
             None => Self::implicit_state_dir(config, alias, Self::resolve_state_dir(None)),
         }
@@ -1173,11 +1169,8 @@ impl WeChatChannel {
             .wechat
             .get_mut(alias)
             .context("Missing WeChat alias")?;
-        channel.state_dir = Some(
-            dir.to_str()
-                .context("Invalid WeChat state path")?
-                .to_owned(),
-        );
+        let path = dir.to_str().context("Invalid WeChat state path")?;
+        channel.state_dir = Some(path.to_owned());
         config.mark_dirty(&format!("channels.wechat.{alias}.state_dir"));
         Ok(())
     }
@@ -2566,8 +2559,8 @@ impl WeChatChannel {
             // Never apply a late scan to an alias a second writer has moved.
             let config = authority.snapshot_config();
             Self::verify_login_dir(&config, &self.alias, &self.state_dir)?;
-            if let Ok(saved) = Self::read_login_config(&config).await {
-                self.check_cli_target(&config, &saved)?;
+            if let Ok(mut saved) = Self::read_login_config(&config).await {
+                self.check_cli_target(&config, &mut saved)?;
             }
         }
         if let Ok(mut token) = self.bot_token.write() {
@@ -2617,7 +2610,17 @@ impl WeChatChannel {
         Ok(())
     }
 
-    fn check_cli_target(&self, live: &Config, saved: &Config) -> anyhow::Result<()> {
+    fn check_cli_target(&self, live: &Config, saved: &mut Config) -> anyhow::Result<()> {
+        // Replay only this alias's startup overrides on the comparison copy.
+        // set_prop requires an existing alias, so deletion still cancels a late scan.
+        let prefix = format!("channels.wechat.{}.", self.alias);
+        for key in live
+            .env_overridden_paths
+            .iter()
+            .filter(|k| k.starts_with(&prefix))
+        {
+            saved.set_prop(key, &live.get_prop(key)?)?;
+        }
         Self::verify_login_dir(saved, &self.alias, &self.state_dir)?;
         let expected = live.channels.wechat.get(&self.alias);
         anyhow::ensure!(
@@ -2640,8 +2643,8 @@ impl WeChatChannel {
         let dir = self.state_dir.clone();
         Self::verify_login_dir(&config, &self.alias, &dir)?;
         if config.loaded_from.is_some() || config.config_path.try_exists()? {
-            let saved = Self::read_login_config(&config).await?;
-            self.check_cli_target(&config, &saved)?;
+            let mut saved = Self::read_login_config(&config).await?;
+            self.check_cli_target(&config, &mut saved)?;
             config.peer_groups = saved.peer_groups;
         }
         let previous = match std::fs::read(dir.join(ACCOUNT_FILE)) {
@@ -2658,18 +2661,15 @@ impl WeChatChannel {
         )?;
         Self::pin_directory(&mut config, &self.alias, &dir)?;
         login.persist(&dir)?;
-        if !config.dirty_paths.is_empty() {
-            crate::identity_persist::save_peer_update(commit, config, "wechat", move || {
-                if let Some(bytes) = previous {
-                    replace_account(&dir, &bytes)?;
-                } else {
-                    std::fs::remove_file(dir.join(ACCOUNT_FILE))?;
-                }
-                Ok(())
-            })
-            .await?;
-        }
-        Ok(())
+        crate::identity_persist::save_peer_update(commit, config, "wechat", move || {
+            if let Some(bytes) = previous {
+                replace_account(&dir, &bytes)?;
+            } else {
+                std::fs::remove_file(dir.join(ACCOUNT_FILE))?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn send_message_items(
@@ -3964,11 +3964,8 @@ mod tests {
         let other = WeChatChannel::instance_state_dir(&cfg, "personal");
         assert_ne!(other, legacy);
         assert!(!WeChatChannel::has_persisted_login(&other));
-        assert!(
-            WeChatChannel::prepare_relink(&cfg, "personal")
-                .unwrap()
-                .is_empty()
-        );
+        let removed = WeChatChannel::prepare_relink(&cfg, "personal").unwrap();
+        assert!(removed.is_empty());
         let account = WeChatChannel::read_account_data(&legacy).unwrap();
         assert_eq!(account.token.as_deref(), Some("fixture-owner"));
         assert_eq!(std::fs::read(legacy.join(SYNC_FILE)).unwrap(), b"cursor");
@@ -4015,15 +4012,11 @@ mod tests {
             WeChatChannel::new("office", Arc::new(Vec::new), None, None, Some(dir.clone()))
                 .unwrap()
                 .with_persistence_authority(authority.clone());
-        channel
-            .accept_cli_login(fixture_login("second"))
-            .await
-            .unwrap();
+        let login = fixture_login("second");
+        channel.accept_cli_login(login).await.unwrap();
         let mut saved = authority.snapshot_config();
-        assert_eq!(
-            saved.channels.wechat["office"].state_dir.as_deref(),
-            dir.to_str()
-        );
+        let pinned = &saved.channels.wechat["office"].state_dir;
+        assert_eq!(pinned.as_deref(), dir.to_str());
         assert_eq!(saved.channel_external_peers("wechat", "office"), ["second"]);
         for key in ["wechat_office", "wechat_office_2", "paired_wechat_office"] {
             assert_eq!(saved.peer_groups[key].channel.as_str(), "wechat.work");
@@ -4061,12 +4054,8 @@ mod tests {
             assert_eq!(std::fs::read(dir.join(SYNC_FILE)).unwrap(), b"cursor");
         }
         std::fs::write(path, raw).unwrap();
-        assert_eq!(
-            WeChatChannel::prepare_relink(&config, "office")
-                .unwrap()
-                .len(),
-            2
-        );
+        let removed = WeChatChannel::prepare_relink(&config, "office").unwrap();
+        assert_eq!(removed.len(), 2);
     }
 
     #[tokio::test]
@@ -4078,10 +4067,17 @@ mod tests {
         let raw = format!("[channels.wechat.office]\nstate_dir = {quote}\n");
         let mut config: Config = toml::from_str(&raw).unwrap();
         config.config_path = path.clone();
+        for (key, value) in [("enabled", "true"), ("excluded_tools", "one,two")] {
+            let key = format!("channels.wechat.office.{key}");
+            config.set_prop(&key, value).unwrap();
+            config.env_overridden_paths.insert(key);
+        }
         let cli = WeChatChannel::new("office", Arc::new(Vec::new), None, None, Some(dir.clone()))
             .unwrap()
             .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(config));
         for changed in [
+            String::new(),
+            format!("{raw}api_base_url = 'https://changed.invalid'\n"),
             "[channels.wechat.office]\nstate_dir = 'moved'\n".into(),
             format!("{raw}[channels.wechat.other]\nstate_dir = {quote}\n"),
         ] {
@@ -4090,6 +4086,12 @@ mod tests {
             assert!(!dir.exists());
             assert!(cli.get_token().is_none());
         }
+        std::fs::write(&path, &raw).unwrap();
+        let mut login = fixture_login("new");
+        login.user_id = None;
+        cli.accept_cli_login(login).await.unwrap();
+        assert!(WeChatChannel::has_persisted_login(&dir));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), raw);
     }
 
     #[test]
@@ -4107,10 +4109,8 @@ mod tests {
             assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), b"fixture");
         }
         config.channels.wechat.remove("two");
-        assert_eq!(
-            WeChatChannel::prepare_relink(&config, "one").unwrap().len(),
-            2
-        );
+        let removed = WeChatChannel::prepare_relink(&config, "one").unwrap();
+        assert_eq!(removed.len(), 2);
     }
 
     #[tokio::test]
