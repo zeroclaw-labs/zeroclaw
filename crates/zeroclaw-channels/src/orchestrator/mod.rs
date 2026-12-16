@@ -13680,6 +13680,7 @@ fn build_channel_by_id(
             feature = "channel-wechat",
             feature = "channel-wecom",
             feature = "channel-wecom-ws",
+            feature = "channel-zulip",
             feature = "whatsapp-web"
         )),
         expect(
@@ -15295,6 +15296,7 @@ fn collect_configured_channels_with_authority(
             feature = "channel-wecom",
             feature = "channel-wecom-ws",
             feature = "channel-whatsapp-cloud",
+            feature = "channel-zulip",
             feature = "voice-wake",
             feature = "whatsapp-web"
         )),
@@ -18866,6 +18868,7 @@ pub async fn deliver_announcement(
             feature = "channel-telegram",
             feature = "channel-webhook",
             feature = "channel-wechat",
+            feature = "channel-zulip",
             feature = "whatsapp-web"
         )),
         expect(
