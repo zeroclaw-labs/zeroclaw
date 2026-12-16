@@ -595,7 +595,8 @@ impl WebSearchTool {
             secrets_encrypt: self.secrets_encrypt,
             ..Default::default()
         };
-        let provider = OpenAiCodexModelProvider::new("web_search", &options, None)?;
+        let provider = OpenAiCodexModelProvider::new("web_search", &options, None)
+            .map_err(codex_search_failure)?;
         let budget = self.codex_budget.as_ref().ok_or_else(|| {
             anyhow::Error::msg(get_required_tool_string(
                 "tool-web-search-tool-error-codex-budget",
@@ -2780,15 +2781,42 @@ static DUCKDUCKGO_BLOCK_MESSAGE: LazyLock<String> =
     LazyLock::new(|| crate::i18n::get_required_tool_string(DUCKDUCKGO_BLOCK_MESSAGE_KEY));
 
 fn codex_search_failure(err: anyhow::Error) -> anyhow::Error {
-    use zeroclaw_providers::openai_codex::search::SearchError;
-    let key = match err.downcast_ref::<SearchError>() {
-        Some(SearchError::RateLimited) => {
+    use zeroclaw_providers::openai_codex::{search::SearchError, usage::CodexUsageError};
+    // Only the tool's own dispatch callback has already selected a Fluent message.
+    // Never forward an opaque provider error, including its source chain.
+    let key = match err.downcast::<SearchError>() {
+        Ok(SearchError::Dispatch(refusal)) => return refusal,
+        Ok(SearchError::RateLimited) => {
             return http_search_failure("codex", reqwest::StatusCode::TOO_MANY_REQUESTS);
         }
-        Some(SearchError::Expired) => "tool-web-search-tool-error-codex-expired",
-        Some(SearchError::Reauthenticate) => "tool-web-search-tool-error-codex-reauth",
-        Some(SearchError::External) => "tool-web-search-tool-error-codex-external",
-        None => return err,
+        Ok(SearchError::Http(status)) => {
+            return anyhow::Error::msg(get_required_tool_string_with_args(
+                "tool-web-search-tool-error-codex-http",
+                &[("status", &status.to_string())],
+            ));
+        }
+        Ok(SearchError::Expired) => "tool-web-search-tool-error-codex-expired",
+        Ok(SearchError::Reauthenticate) => "tool-web-search-tool-error-codex-reauth",
+        Ok(SearchError::External) => "tool-web-search-tool-error-codex-external",
+        Ok(SearchError::Credentials(reason)) => match reason {
+            CodexUsageError::ProfileNotFound { .. } => "tool-web-search-tool-error-codex-not-found",
+            CodexUsageError::AuthStoreUnreadable => "tool-web-search-tool-error-codex-unreadable",
+            CodexUsageError::AccountIdMismatch => "tool-web-search-tool-error-codex-mismatch",
+            _ => "tool-web-search-tool-error-codex-credentials",
+        },
+        Ok(SearchError::Query) => "tool-web-search-tool-error-codex-query",
+        Ok(SearchError::Model) => "tool-web-search-tool-error-codex-model",
+        Ok(SearchError::Profile) => "tool-web-search-tool-error-codex-profile",
+        Ok(SearchError::Endpoint) => "tool-web-search-tool-error-codex-endpoint",
+        Ok(SearchError::Client) => "tool-web-search-tool-error-codex-client",
+        Ok(SearchError::Request) => "tool-web-search-tool-error-codex-request",
+        Ok(SearchError::Transport) => "tool-web-search-tool-error-codex-transport",
+        Ok(SearchError::Interrupted) => "tool-web-search-tool-error-codex-interrupted",
+        Ok(SearchError::TooLarge) => "tool-web-search-tool-error-codex-too-large",
+        Ok(SearchError::InvalidResponse) => "tool-web-search-tool-error-codex-invalid-response",
+        Ok(SearchError::Incomplete) => "tool-web-search-tool-error-codex-incomplete",
+        Ok(SearchError::Uncited) => "tool-web-search-tool-error-codex-uncited",
+        Err(_) => "tool-web-search-tool-error-codex-failed",
     };
     anyhow::Error::msg(get_required_tool_string(key))
 }
@@ -2845,11 +2873,19 @@ fn classify_http_status(status: reqwest::StatusCode) -> SearchStatus {
 /// its own hint, because retrying is the wrong move for a rate limit.
 fn http_search_failure(provider: &str, status: reqwest::StatusCode) -> anyhow::Error {
     let search_status = classify_http_status(status);
-    let hint = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        RATE_LIMITED_HINT.as_str()
-    } else {
-        search_status_hint(search_status)
-    };
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let summary = get_required_tool_string_with_args(
+            "tool-web-search-tool-error-http-summary",
+            &[("provider", provider)],
+        );
+        return anyhow::Error::msg(format!(
+            "{summary} (search_status={}, http={}). {}",
+            search_status.as_str(),
+            status.as_u16(),
+            RATE_LIMITED_HINT.as_str(),
+        ));
+    }
+    let hint = search_status_hint(search_status);
     anyhow::Error::msg(format!(
         "{provider} search failed (search_status={}, http={status}). {hint}",
         search_status.as_str(),
@@ -3208,12 +3244,71 @@ mod tests {
             msg,
             http_search_failure("codex", reqwest::StatusCode::TOO_MANY_REQUESTS).to_string()
         );
-        assert!(msg.contains("Do not retry or rephrase"), "{msg}");
-        let other = "Codex search returned HTTP 503";
+        assert!(msg.ends_with(RATE_LIMITED_HINT.as_str()), "{msg}");
+        let other = codex_search_failure(SearchError::Http(503).into()).to_string();
         assert_eq!(
-            codex_search_failure(anyhow::Error::msg(other)).to_string(),
-            other
+            other,
+            get_required_tool_string_with_args(
+                "tool-web-search-tool-error-codex-http",
+                &[("status", "503")],
+            )
         );
+        assert!(other.contains("503") && !other.contains(RATE_LIMITED_HINT.as_str()));
+    }
+
+    // Tool locale and catalogs are cached process-wide. Use a fresh process so
+    // neither the default language nor this test leaks into concurrent tests.
+    #[test]
+    fn codex_search_uses_disk_translations_and_safe_fallbacks() {
+        use zeroclaw_providers::openai_codex::search::SearchError;
+        const CHILD: &str = "ZEROCLAW_TEST_CODEX_SEARCH_LOCALE";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let locale = dir.path().join("data/ftl/fi");
+            std::fs::create_dir_all(&locale).unwrap();
+            std::fs::write(dir.path().join("config.toml"), "locale = 'fi'\n").unwrap();
+            std::fs::write(locale.join("tools.ftl"), concat!(
+                "tool-web-search-tool-error-codex-http = Haku palautti HTTP-tilan { $status }.\n",
+                "tool-web-search-tool-error-codex-interrupted = Vastaus katkesi.\n",
+                "tool-web-search-tool-error-http-summary = Haku epäonnistui: { $provider }\n",
+                "tool-web-search-tool-error-rate-limited = Älä yritä uudelleen.\n",
+                "tool-web-search-tool-error-codex-failed = Haku epäonnistui.\n",
+            )).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "web_search_tool::tests::codex_search_uses_disk_translations_and_safe_fallbacks", "--nocapture"])
+                .env(CHILD, "1")
+                .env("ZEROCLAW_CONFIG_DIR", dir.path())
+                .output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+        let render = |reason: SearchError| {
+            let err = codex_search_failure(anyhow::Error::new(reason).context("private marker"));
+            format!("{err:#}")
+        };
+        assert_eq!(
+            render(SearchError::Http(503)),
+            "Haku palautti HTTP-tilan 503."
+        );
+        assert_eq!(render(SearchError::Interrupted), "Vastaus katkesi.");
+        assert_eq!(
+            render(SearchError::RateLimited),
+            "Haku epäonnistui: codex (search_status=unavailable, http=429). Älä yritä uudelleen."
+        );
+        // A missing translation must fall back to the embedded English catalog.
+        assert_eq!(
+            render(SearchError::Incomplete),
+            "Codex search did not complete."
+        );
+        let unknown = codex_search_failure(anyhow::Error::msg("private body or query"));
+        assert_eq!(format!("{unknown:#}"), "Haku epäonnistui.");
+        let refusal = get_required_tool_string("tool-web-search-tool-error-codex-changed");
+        let denied = SearchError::Dispatch(anyhow::Error::msg(refusal.clone()));
+        assert_eq!(codex_search_failure(denied.into()).to_string(), refusal);
     }
 
     #[tokio::test]
@@ -3293,7 +3388,10 @@ mod tests {
         assert!(tool.config_path.is_absolute());
         let tool = tool.rate_limited(budget.clone());
         let error = tool.execute(json!({"query":"query"})).await.unwrap_err();
-        assert!(error.to_string().contains("not found"), "{error}");
+        assert_eq!(
+            error.to_string(),
+            get_required_tool_string("tool-web-search-tool-error-codex-not-found")
+        );
         budget
             .reserve_action()
             .expect("local rejection must not consume budget")

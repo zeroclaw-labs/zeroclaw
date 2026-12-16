@@ -22,6 +22,37 @@ pub enum SearchError {
     External,
     #[error("Codex search returned HTTP 429")]
     RateLimited,
+    #[error("Codex search returned HTTP {0}")]
+    Http(u16),
+    #[error("Codex search requires a query of 1–8192 bytes")]
+    Query,
+    #[error("Codex search requires a model")]
+    Model,
+    #[error("Codex search requires the native endpoint")]
+    Endpoint,
+    #[error("Codex search requires an explicit OAuth profile")]
+    Profile,
+    #[error("Codex search: {0}")]
+    Credentials(CodexUsageError),
+    #[error("Codex search client unavailable")]
+    Client,
+    #[error("Invalid Codex search request")]
+    Request,
+    #[error("Codex search request failed or timed out")]
+    Transport,
+    #[error("Codex search stream interrupted")]
+    Interrupted,
+    #[error("Codex search response too large")]
+    TooLarge,
+    #[error("Invalid Codex search stream")]
+    InvalidResponse,
+    #[error("Codex search did not complete")]
+    Incomplete,
+    #[error("Codex did not return a completed search with a cited answer")]
+    Uncited,
+    /// The caller supplies an already-localized refusal before any I/O.
+    #[error(transparent)]
+    Dispatch(Error),
 }
 const ANSWER_CHARS: usize = 4000;
 const EXCERPT_MARKER: &str = "\n[excerpt truncated]";
@@ -88,43 +119,43 @@ impl OpenAiCodexModelProvider {
     ) -> Result<SearchAnswer> {
         ensure!(
             !self.custom_endpoint && self.responses_url == DEFAULT_CODEX_RESPONSES_URL,
-            "Codex search requires the native endpoint"
+            SearchError::Endpoint
         );
         ensure!(
             !query.trim().is_empty() && query.len() <= 8192,
-            "Codex search requires a query of 1–8192 bytes"
+            SearchError::Query
         );
         ensure!(
             self.auth_profile_override
                 .as_deref()
                 .is_some_and(|p| !p.trim().is_empty()),
-            "Codex search requires an explicit OAuth profile"
+            SearchError::Profile
         );
         let model = model.trim();
         ensure!(
             !normalize_model_id(model).trim().is_empty(),
-            "Codex search requires a model"
+            SearchError::Model
         );
         use crate::auth::profiles::{AccessTokenResolution, OAuthAccessSnapshot};
         let profile = self
             .read_subscription_profile(AccessTokenResolution::LocalOnly)
             .await
-            .map_err(|err| Error::msg(format!("Codex search: {err}")))?;
+            .map_err(SearchError::Credentials)?;
         if matches!(profile, OAuthAccessSnapshot::ExternalReference) {
             return Err(Error::new(SearchError::External));
         }
         let credentials =
             SubscriptionCredentials::from_snapshot(profile).map_err(|err| match err {
                 CodexUsageError::TokenExpired => Error::new(SearchError::Expired),
-                other => Error::msg(format!("Codex search: {other}")),
+                other => Error::new(SearchError::Credentials(other)),
             })?;
         if crate::auth::openai_oauth::extract_expiry_from_jwt(&credentials.access_token)
             .is_some_and(|expiry| expiry <= chrono::Utc::now())
         {
             return Err(Error::new(SearchError::Reauthenticate));
         }
-        let client = subscription_client(timeout, "tool.web_search")
-            .map_err(|_| Error::msg("Codex search client unavailable"))?;
+        let client =
+            subscription_client(timeout, "tool.web_search").map_err(|_| SearchError::Client)?;
         let request = client
             .post(url)
             .bearer_auth(credentials.access_token)
@@ -134,26 +165,25 @@ impl OpenAiCodexModelProvider {
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .json(&request_body(model, query))
             .build()
-            .map_err(|_| Error::msg("Invalid Codex search request"))?;
-        on_dispatch()?;
+            .map_err(|_| SearchError::Request)?;
+        on_dispatch().map_err(SearchError::Dispatch)?;
         let mut response = client
             .execute(request)
             .await
-            .map_err(|_| Error::msg("Codex search request failed or timed out"))?;
+            .map_err(|_| SearchError::Transport)?;
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err(Error::new(SearchError::RateLimited));
         }
         ensure!(
             response.status().is_success(),
-            "Codex search returned HTTP {}",
-            response.status().as_u16()
+            SearchError::Http(response.status().as_u16())
         );
         let mut stream = SearchStream::default();
         let limit = max_sources.clamp(1, 10);
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| Error::msg("Codex search stream interrupted"))?
+            .map_err(|_| SearchError::Interrupted)?
         {
             if let Some(answer) = stream.push(&chunk, limit)? {
                 return Ok(answer);
@@ -199,10 +229,7 @@ impl SearchStream {
     fn push(&mut self, bytes: &[u8], limit: usize) -> Result<Option<SearchAnswer>> {
         for &byte in bytes {
             self.received += 1;
-            ensure!(
-                self.received <= BODY_LIMIT,
-                "Codex search response too large"
-            );
+            ensure!(self.received <= BODY_LIMIT, SearchError::TooLarge);
             if byte != b'\n' {
                 self.line.push(byte);
                 continue;
@@ -219,19 +246,19 @@ impl SearchStream {
             return Ok(answer);
         }
         self.end_line(limit)?
-            .ok_or_else(|| Error::msg("Codex search response missing completion"))
+            .ok_or_else(|| Error::new(SearchError::Incomplete))
     }
     fn end_line(&mut self, limit: usize) -> Result<Option<SearchAnswer>> {
         let line = self.line.strip_suffix(b"\r").unwrap_or(&self.line);
         if !line.is_empty() {
             if let Some(value) = line.strip_prefix(b"data:") {
                 let text = std::str::from_utf8(value.strip_prefix(b" ").unwrap_or(value))
-                    .map_err(|_| Error::msg("Invalid Codex search stream"))?;
+                    .map_err(|_| SearchError::InvalidResponse)?;
                 // Codex also emits one complete JSON object per data line without a blank
                 // separator. Never repeatedly reparse a growing multiline event.
                 if self.data.is_empty() {
                     if text.trim() == "[DONE]" {
-                        bail!("Codex search response missing completion");
+                        bail!(SearchError::Incomplete);
                     }
                     if text.trim_end().ends_with('}')
                         && let Ok(event) = serde_json::from_str(text)
@@ -249,14 +276,13 @@ impl SearchStream {
         self.line.clear();
         let data = self.data.trim();
         if data == "[DONE]" {
-            bail!("Codex search response missing completion");
+            bail!(SearchError::Incomplete);
         }
         if data.is_empty() {
             self.data.clear();
             return Ok(None);
         }
-        let event: Value =
-            serde_json::from_str(data).map_err(|_| Error::msg("Invalid Codex search event"))?;
+        let event: Value = serde_json::from_str(data).map_err(|_| SearchError::InvalidResponse)?;
         self.data.clear();
         self.event(event, limit)
     }
@@ -269,7 +295,7 @@ impl SearchStream {
                         || (kind == "response.completed"
                             && event["response"].is_object()
                             && event["response"].get("status").is_none()),
-                    "Codex search did not complete"
+                    SearchError::Incomplete
                 );
                 if let Some(output) = event["response"]["output"]
                     .as_array_mut()
@@ -280,7 +306,7 @@ impl SearchStream {
                 return cited_answer(std::mem::take(&mut self.items), limit).map(Some);
             }
             Some("response.failed" | "response.incomplete" | "error") => {
-                bail!("Codex search did not complete")
+                bail!(SearchError::Incomplete)
             }
             _ => (),
         }
@@ -328,7 +354,7 @@ fn cited_answer(done_items: Vec<Value>, limit: usize) -> Result<SearchAnswer> {
     }
     ensure!(
         searched && !result.answer.is_empty() && !result.citations.is_empty(),
-        "Codex did not return a completed search with a cited answer"
+        SearchError::Uncited
     );
     if let Some((end, _)) = result.answer.char_indices().nth(ANSWER_CHARS) {
         result.answer.truncate(end);
@@ -406,6 +432,32 @@ mod tests {
         output[1]["content"][0]["annotations"] = json!([]);
         assert!(parse_stream(&end(output), 2).is_err());
     }
+    #[test]
+    fn codex_search_stream_errors_are_typed_without_event_details() {
+        let invalid = parse_stream("data: private marker\n\n", 1).unwrap_err();
+        assert!(matches!(
+            invalid.downcast_ref::<SearchError>(),
+            Some(SearchError::InvalidResponse)
+        ));
+        let missing = parse_stream("data: [DONE]\n\n", 1).unwrap_err();
+        assert!(matches!(
+            missing.downcast_ref::<SearchError>(),
+            Some(SearchError::Incomplete)
+        ));
+        let failed = parse_stream(
+            "data: {\"type\":\"error\",\"message\":\"private marker\"}\n\n",
+            1,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            failed.downcast_ref::<SearchError>(),
+            Some(SearchError::Incomplete)
+        ));
+        for err in [invalid, missing, failed] {
+            assert!(!format!("{err:#}").contains("private marker"));
+        }
+    }
+
     #[test]
     fn codex_search_accepts_successful_terminal_variants_but_not_failed_status() {
         let wire = |kind, status: Option<&str>| {

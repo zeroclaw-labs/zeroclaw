@@ -1336,6 +1336,11 @@ mod tests {
 
     #[tokio::test]
     async fn codex_search_rate_limit_is_typed_without_retry_or_body() {
+        assert_search_http_error(StatusCode::TOO_MANY_REQUESTS).await;
+        assert_search_http_error(StatusCode::SERVICE_UNAVAILABLE).await;
+    }
+
+    async fn assert_search_http_error(status: StatusCode) {
         use super::super::search::SearchError;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1347,7 +1352,7 @@ mod tests {
             let hits = hits.clone();
             move || async move {
                 hits.fetch_add(1, Ordering::SeqCst);
-                (StatusCode::TOO_MANY_REQUESTS, "private response marker")
+                (status, "private response marker")
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1367,11 +1372,18 @@ mod tests {
             .unwrap_err();
         server.abort();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-        assert!(matches!(
-            error.downcast_ref::<SearchError>(),
-            Some(SearchError::RateLimited)
-        ));
-        assert_eq!(format!("{error:#}"), "Codex search returned HTTP 429");
+        match error.downcast_ref::<SearchError>() {
+            Some(SearchError::RateLimited) => assert_eq!(status, StatusCode::TOO_MANY_REQUESTS),
+            Some(SearchError::Http(code)) => {
+                assert_ne!(status, StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(*code, status.as_u16());
+            }
+            _ => panic!("unexpected error: {error}"),
+        }
+        assert_eq!(
+            format!("{error:#}"),
+            format!("Codex search returned HTTP {}", status.as_u16())
+        );
     }
 
     #[tokio::test]
