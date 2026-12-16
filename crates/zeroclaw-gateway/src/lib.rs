@@ -10,7 +10,6 @@ pub mod api_oidc;
 mod api_oidc_enroll;
 pub mod api_pairing;
 pub mod api_personality;
-mod personality_draft;
 pub mod api_plugins;
 pub mod api_quickstart;
 pub mod api_sections;
@@ -37,6 +36,7 @@ pub mod node_tool;
 pub mod nodes;
 mod oidc_refresh_handoff;
 pub mod openapi;
+mod personality_draft;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_webhook;
 pub mod principal_gate;
