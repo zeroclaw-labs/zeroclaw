@@ -941,6 +941,14 @@ fn safe_question_markdown(text: &str) -> String {
     let mut lists = Vec::new();
     for (event, range) in Parser::new_ext(&out, options).into_offset_iter() {
         match event {
+            // Only plain labels can be trusted inside an ordered list.
+            // Even a single "+" can otherwise become an empty nested bullet.
+            Event::Start(tag)
+                if lists.iter().any(Option::is_some)
+                    && !matches!(tag, Tag::Item | Tag::Paragraph) =>
+            {
+                return super::render_matrix_goal_literal(text);
+            }
             Event::Start(Tag::List(start)) => lists.push(start),
             Event::End(TagEnd::List(_)) => {
                 lists.pop();
@@ -958,10 +966,7 @@ fn safe_question_markdown(text: &str) -> String {
                     *next += 1;
                 }
             }
-            // A choice like "---" must not disappear into a horizontal rule.
-            Event::Rule | Event::Start(Tag::Heading { .. } | Tag::CodeBlock(_) | Tag::Table(_))
-                if lists.iter().any(Option::is_some) =>
-            {
+            Event::Rule | Event::Code(_) if lists.iter().any(Option::is_some) => {
                 return super::render_matrix_goal_literal(text);
             }
             Event::Html(_)
@@ -4567,10 +4572,17 @@ mod tests {
     fn matrix_goal_ask_user_preserves_markup_only_choices() {
         use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
 
-        let input = "Which separator?\n\n1. ---\n2. ***";
-        let msg = TextMessageEventContent::markdown(safe_question_markdown(input));
-        let html = msg.formatted.unwrap().body;
-        assert!(html.contains("1. ---") && html.contains("2. ***"), "{html}");
+        for choices in [["---", "***", "+"], ["+", "-", "*"], ["**A**", "A", "`A`"]] {
+            let input = format!(
+                "Which?\n\n1. {}\n2. {}\n3. {}",
+                choices[0], choices[1], choices[2]
+            );
+            let msg = TextMessageEventContent::markdown(safe_question_markdown(&input));
+            let html = msg.formatted.unwrap().body;
+            for (i, label) in choices.iter().enumerate() {
+                assert!(html.contains(&format!("{}. {label}", i + 1)), "{html}");
+            }
+        }
     }
 
     #[cfg(feature = "channel-matrix")]
