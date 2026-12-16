@@ -47,6 +47,7 @@ pub mod platform;
 pub mod plugin_runtime;
 #[cfg(feature = "plugins-wasm")]
 pub(crate) mod plugin_state;
+pub mod ports;
 pub mod quickstart;
 pub use zeroclaw_memory::rag;
 pub mod relay;

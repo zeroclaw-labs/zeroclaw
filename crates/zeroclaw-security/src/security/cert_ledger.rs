@@ -285,10 +285,22 @@ pub struct RefreshProviderBinding {
 }
 
 /// The opaque compare-and-set capability returned by durable fence preparation.
-/// Its ticket and alias set must be carried unchanged into finalization.
+/// Its ticket and alias set must be carried unchanged into finalization or abort.
 pub struct RefreshProviderFence {
     ticket: String,
     touched_aliases: Vec<String>,
+    /// Aliases this preparation inserted. Abort deletes those placeholders;
+    /// every other touched alias only loses this ticket.
+    inserted_aliases: Vec<String>,
+}
+
+impl RefreshProviderFence {
+    /// Whether preparation changed any binding. An empty fence is a no-op for
+    /// both finalization and abort.
+    #[must_use]
+    pub fn affects_bindings(&self) -> bool {
+        !self.touched_aliases.is_empty()
+    }
 }
 
 /// How an issuance was authorized; controls the audit `actor` semantics so the
@@ -507,6 +519,23 @@ impl CertLedger {
     /// creating storage or running the issuance/revocation reconciliation that
     /// belongs to the daemon's normal ledger-open lifecycle.
     pub fn open_existing_for_refresh(data_dir: &Path) -> Result<Option<Self>> {
+        Self::open_existing_for_refresh_inner(data_dir, false)
+    }
+
+    /// Open an existing ledger for daemon-startup refresh reconciliation
+    /// without creating storage or running issuance/CRL reconciliation.
+    ///
+    /// Legacy ledgers (`version < SCHEMA_VERSION`) undergo schema-only
+    /// migration that preserves certificates and discards unproven legacy
+    /// refresh grants; newer schemas (`version > SCHEMA_VERSION`) fail closed.
+    pub fn open_existing_for_refresh_reconciliation(data_dir: &Path) -> Result<Option<Self>> {
+        Self::open_existing_for_refresh_inner(data_dir, true)
+    }
+
+    fn open_existing_for_refresh_inner(
+        data_dir: &Path,
+        migrate_legacy: bool,
+    ) -> Result<Option<Self>> {
         let db_path = data_dir.join("tls").join("ledger.db");
         match std::fs::symlink_metadata(&db_path) {
             Ok(_) => {}
@@ -517,15 +546,23 @@ impl CertLedger {
             }
         }
 
-        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        let mut conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .with_context(|| format!("open existing cert ledger DB: {}", db_path.display()))?;
-        let version: i64 = conn
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .with_context(|| format!("read cert-ledger schema version: {}", db_path.display()))?;
-        if version != SCHEMA_VERSION {
-            bail!(
-                "cert ledger schema version {version} is not supported for refresh; this build requires v{SCHEMA_VERSION}"
-            );
+        if migrate_legacy {
+            Self::configure_connection(&conn)?;
+            Self::migrate_schema(&mut conn)?;
+        } else {
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .with_context(|| {
+                    format!("read cert-ledger schema version: {}", db_path.display())
+                })?;
+            if version != SCHEMA_VERSION {
+                bail!(
+                    "cert ledger schema version {version} is not supported for refresh; this build requires v{SCHEMA_VERSION}"
+                );
+            }
+            Self::configure_connection(&conn)?;
         }
 
         // Resolve aliases before deriving the lock path: every opener for the
@@ -533,7 +570,6 @@ impl CertLedger {
         let canonical_db = db_path
             .canonicalize()
             .with_context(|| format!("resolve cert ledger DB: {}", db_path.display()))?;
-        Self::configure_connection(&conn)?;
         Ok(Some(Self {
             conn: Mutex::new(conn),
             audit: None,
@@ -2438,6 +2474,7 @@ impl CertLedger {
         let existing_aliases: HashSet<String> =
             existing.iter().map(|(alias, _, _)| alias.clone()).collect();
         let mut touched_aliases = Vec::new();
+        let mut inserted_aliases = Vec::new();
         for (alias, issuer, client_id) in existing {
             let unchanged = candidate_by_alias
                 .get(alias.as_str())
@@ -2468,13 +2505,71 @@ impl CertLedger {
                 )
                 .with_context(|| format!("prepare new refresh-provider alias {}", binding.alias))?;
                 touched_aliases.push(binding.alias.clone());
+                inserted_aliases.push(binding.alias.clone());
             }
         }
         tx.commit().context("commit refresh-provider fences")?;
         Ok(RefreshProviderFence {
             ticket,
             touched_aliases,
+            inserted_aliases,
         })
+    }
+
+    /// Clear this operation's fence after a proven pre-replacement save failure.
+    ///
+    /// Existing aliases keep their original incarnation and lose only this
+    /// ticket. Aliases this operation inserted are deleted, because they were
+    /// never accepted bindings. A row that no longer carries this ticket is
+    /// left untouched, so abort cannot clear a newer fence.
+    pub fn abort_refresh_provider_fence(&self, fence: &RefreshProviderFence) -> Result<()> {
+        let mut conn = self.conn.lock();
+        Self::configure_refresh_metadata_writer(&conn)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .context("begin refresh-provider fence abort")?;
+        let inserted: HashSet<&str> = fence.inserted_aliases.iter().map(String::as_str).collect();
+        for alias in &fence.touched_aliases {
+            let stored_ticket: Option<String> = tx
+                .query_row(
+                    "SELECT fence_ticket FROM refresh_provider_bindings WHERE alias = ?1",
+                    params![alias],
+                    |row| row.get(0),
+                )
+                .optional()
+                .context("read refresh-provider fence during abort")?
+                .flatten();
+            if stored_ticket.as_deref() != Some(fence.ticket.as_str()) {
+                continue;
+            }
+            if inserted.contains(alias.as_str()) {
+                let changed = tx
+                    .execute(
+                        "DELETE FROM refresh_provider_bindings
+                             WHERE alias = ?1 AND fence_ticket = ?2",
+                        params![alias, fence.ticket],
+                    )
+                    .with_context(|| {
+                        format!("remove uncommitted refresh-provider alias {alias}")
+                    })?;
+                if changed != 1 {
+                    bail!("refresh-provider fence for alias {alias} changed during abort");
+                }
+            } else {
+                let changed = tx
+                    .execute(
+                        "UPDATE refresh_provider_bindings
+                             SET fence_ticket = NULL
+                             WHERE alias = ?1 AND fence_ticket = ?2",
+                        params![alias, fence.ticket],
+                    )
+                    .with_context(|| format!("clear refresh-provider fence for alias {alias}"))?;
+                if changed != 1 {
+                    bail!("refresh-provider fence for alias {alias} changed during abort");
+                }
+            }
+        }
+        tx.commit().context("commit refresh-provider fence abort")
     }
 
     /// Finalize only rows still carrying this fence's exact ticket. Every
@@ -3279,6 +3374,127 @@ mod tests {
         std::fs::write(dir.path().join("tls").join("ledger.db"), b"not sqlite").unwrap();
 
         assert!(CertLedger::open_existing_for_refresh(dir.path()).is_err());
+        assert!(CertLedger::open_existing_for_refresh_reconciliation(dir.path()).is_err());
+    }
+
+    #[test]
+    fn refresh_reconciliation_open_migrates_v4_without_issuance_or_crl_side_effects() {
+        let missing = tempfile::tempdir().unwrap();
+        assert!(
+            CertLedger::open_existing_for_refresh_reconciliation(missing.path())
+                .unwrap()
+                .is_none()
+        );
+        assert!(!missing.path().join("tls").exists());
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tls")).unwrap();
+        let stale_pending = now_unix() - PENDING_RECONCILE_GRACE_SECS - 1;
+        let stale_undelivered = now_unix() - UNDELIVERED_CERT_TTL_SECS - 1;
+        {
+            let conn = Connection::open(dir.path().join("tls").join("ledger.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE issued_certs (
+                     fingerprint TEXT PRIMARY KEY,
+                     device_id   TEXT NOT NULL,
+                     token_hash  TEXT NOT NULL DEFAULT '',
+                     not_before  INTEGER NOT NULL,
+                     not_after   INTEGER NOT NULL,
+                     status      TEXT NOT NULL DEFAULT 'active',
+                     issued_at   INTEGER NOT NULL,
+                     actor       TEXT NOT NULL,
+                     delivered_at INTEGER
+                 );
+                 CREATE TABLE refresh_grants (
+                     alias         TEXT NOT NULL,
+                     device_id     TEXT NOT NULL,
+                     issuer        TEXT NOT NULL,
+                     client_id     TEXT NOT NULL,
+                     principal     TEXT NOT NULL,
+                     client_auth   TEXT NOT NULL
+                                       CHECK(client_auth IN ('client_secret_basic','client_secret_post')),
+                     refresh_token TEXT NOT NULL,
+                     created_at    INTEGER NOT NULL,
+                     grant_id      TEXT NOT NULL UNIQUE,
+                     version       INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+                     in_flight     INTEGER NOT NULL DEFAULT 0 CHECK(in_flight IN (0, 1)),
+                     uncertain     INTEGER NOT NULL DEFAULT 0 CHECK(uncertain IN (0, 1)),
+                     PRIMARY KEY (alias, device_id)
+                 );
+                 CREATE INDEX idx_refresh_grants_device ON refresh_grants(device_id);
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO issued_certs
+                     (fingerprint, device_id, token_hash, not_before, not_after, status, issued_at,
+                      actor, delivered_at)
+                 VALUES ('fpPending', 'devP', '', 1, ?1, 'pending', ?2, 'operator', NULL),
+                        ('fpUndelivered', 'devU', '', 1, ?1, 'active', ?3, 'operator', NULL),
+                        ('fpLive', 'dev_a', '', 1, ?1, 'active', ?4, 'operator', ?4)",
+                params![
+                    now_unix() + 86_400,
+                    stale_pending,
+                    stale_undelivered,
+                    now_unix()
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO refresh_grants
+                     (alias, device_id, issuer, client_id, principal, client_auth, refresh_token,
+                      created_at, grant_id, version, in_flight, uncertain)
+                 VALUES ('corp', 'dev_a', 'https://idp.example', 'zerocode-cli', 'oidc:alice',
+                         'client_secret_post', 'enc2:sealed-token', 10, 'grant-v4', 7, 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let rows_before = stored_rows(dir.path());
+        let revoked_path = revoked_list_path(dir.path());
+        let sentinel = b"sentinel revocation contents\n";
+        std::fs::write(&revoked_path, sentinel).unwrap();
+
+        let led = CertLedger::open_existing_for_refresh_reconciliation(dir.path())
+            .unwrap()
+            .expect("legacy v4 ledger migrates");
+        assert_eq!(user_version(dir.path()), SCHEMA_VERSION);
+        assert_eq!(
+            stored_rows(dir.path()),
+            rows_before,
+            "schema-only reconciliation must not sweep pending or undelivered certs"
+        );
+        assert_eq!(
+            std::fs::read(&revoked_path).unwrap(),
+            sentinel,
+            "schema-only reconciliation must not materialize the CRL"
+        );
+        assert!(
+            led.refresh_grant("corp", "dev_a").unwrap().is_none(),
+            "unproven legacy v4 grants must be discarded"
+        );
+        let binding = provider_binding("corp", "https://idp.example", "zerocode-cli");
+        led.reconcile_refresh_provider_bindings(std::slice::from_ref(&binding))
+            .unwrap();
+        assert!(
+            led.lookup_refresh_provider_binding(&binding)
+                .unwrap()
+                .is_some()
+        );
+        drop(led);
+
+        // A newer schema version still fails closed.
+        let newer_dir = tempfile::tempdir().unwrap();
+        drop(CertLedger::open(newer_dir.path(), None).unwrap());
+        let conn = Connection::open(newer_dir.path().join("tls").join("ledger.db")).unwrap();
+        conn.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION + 1))
+            .unwrap();
+        drop(conn);
+        let err = match CertLedger::open_existing_for_refresh_reconciliation(newer_dir.path()) {
+            Err(err) => err,
+            Ok(_) => panic!("newer schema version must fail closed"),
+        };
+        assert!(format!("{err:#}").contains("newer"), "got: {err:#}");
     }
 
     fn index_names(dir: &Path) -> Vec<String> {
@@ -5325,6 +5541,55 @@ mod tests {
             .unwrap();
         assert_eq!(sync, 2, "metadata writer must verify synchronous=FULL");
         assert_eq!(journal.to_ascii_lowercase(), "wal");
+    }
+
+    #[test]
+    fn abort_restores_the_original_incarnation_and_drops_placeholders() {
+        let dir = tempfile::tempdir().unwrap();
+        let led = CertLedger::open(dir.path(), None).unwrap();
+        let corp = provider_binding("corp", "https://idp.example", "client-a");
+        let repointed = provider_binding("corp", "https://idp.example", "client-b");
+        let addition = provider_binding("new", "https://idp.example", "client-a");
+        led.reconcile_refresh_provider_bindings(std::slice::from_ref(&corp))
+            .unwrap();
+        let original = led
+            .lookup_refresh_provider_binding(&corp)
+            .unwrap()
+            .expect("current incarnation");
+
+        let fence = led
+            .prepare_refresh_provider_bindings(&[repointed, addition.clone()])
+            .unwrap();
+        assert!(fence.affects_bindings());
+        assert!(
+            led.lookup_refresh_provider_binding(&corp)
+                .unwrap()
+                .is_none()
+        );
+        assert!(provider_row(&led, "new").is_some());
+
+        led.abort_refresh_provider_fence(&fence).unwrap();
+        assert_eq!(
+            led.lookup_refresh_provider_binding(&corp)
+                .unwrap()
+                .as_deref(),
+            Some(original.as_str())
+        );
+        assert_eq!(provider_row(&led, "new"), None);
+
+        let newer = led
+            .prepare_refresh_provider_bindings(&[provider_binding(
+                "corp",
+                "https://other.example",
+                "client-c",
+            )])
+            .unwrap();
+        led.abort_refresh_provider_fence(&fence).unwrap();
+        assert_eq!(
+            provider_row(&led, "corp").unwrap().3.as_deref(),
+            Some(newer.ticket.as_str()),
+            "abort must not clear a newer fence"
+        );
     }
 
     #[test]

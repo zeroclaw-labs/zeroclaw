@@ -785,26 +785,7 @@ impl fmt::Display for SopStepStatus {
 /// make any number of calls (including the same tool repeatedly);
 /// `index` preserves invocation order so authoring surfaces can replay
 /// the sequence and map data between calls.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-pub struct StepToolCall {
-    /// Zero-based invocation order within the step.
-    pub index: u32,
-    pub tool: String,
-    /// Arguments the tool actually received.
-    pub args: serde_json::Value,
-    pub success: bool,
-    /// Display text of the tool output.
-    pub output: String,
-    /// Structured output when the tool declared one (`ToolOutput::data`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_data: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    /// Wall-clock duration in milliseconds.
-    #[serde(default)]
-    pub duration_ms: u64,
-}
+pub use crate::ports::sop::StepToolCall;
 
 /// Result of executing a single SOP step.
 #[derive(Debug, Clone, Serialize, Deserialize)]

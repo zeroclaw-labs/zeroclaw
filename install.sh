@@ -2,7 +2,7 @@
 set -eu
 
 # ── ZeroClaw installer ───────────────────────────────────────────
-# Builds and installs ZeroClaw from source.
+# Downloads a verified release by default. Custom builds use Rust.
 # All feature lists and version info read from Cargo.toml — nothing hardcoded.
 # POSIX sh — no bash required. Works on Alpine, Debian, macOS, everywhere.
 
@@ -332,16 +332,16 @@ install_prebuilt() {
   triple=$(detect_target_triple)
 
   if [ -z "$triple" ]; then
-    warn "No pre-built binary for this platform — falling back to source build"
+    warn "No pre-built binary for this platform"
     return 1
   fi
 
   # Resolve latest release version via GitHub API
-  version=$(curl -fsSL "https://api.github.com/repos/zeroclaw-labs/zeroclaw/releases/latest" |
+  version=$(curl --retry 2 --connect-timeout 10 -fsSL "https://api.github.com/repos/zeroclaw-labs/zeroclaw/releases/latest" |
     grep '"tag_name"' | head -1 | sed 's/.*"tag_name": *"\(.*\)".*/\1/')
 
   if [ -z "$version" ]; then
-    warn "Could not resolve latest release — falling back to source build"
+    warn "Could not resolve latest release"
     return 1
   fi
 
@@ -373,15 +373,11 @@ install_prebuilt() {
   tmp_dir=$(mktemp -d) || die "Could not create a temporary directory for the release download"
   trap 'rm -rf "$tmp_dir"' EXIT
 
-  # Fetch the checksum manifest first — it lists every published asset, so we
-  # can tell "no pre-built binary for this platform" (e.g. Intel macOS, which
-  # ships no release tarball) from a genuine download failure, and we never
-  # pull a tarball we couldn't verify anyway. All failure modes fall back to
-  # source rather than install unverified.
-  if ! curl -fsSL "$sha256_url" -o "$tmp_dir/SHA256SUMS" 2>/dev/null; then
-    warn "Could not fetch SHA256SUMS — falling back to source build"
+  # Require a published checksum before downloading the archive.
+  if ! curl --retry 2 --connect-timeout 10 -fsSL "$sha256_url" -o "$tmp_dir/SHA256SUMS" 2>/dev/null; then
+    warn "Could not fetch SHA256SUMS"
     rm -rf "$tmp_dir"
-    # tmp_dir is local to this function, so its trap cannot outlive a fallback.
+    # The trap must not outlive the local tmp_dir variable.
     trap - EXIT
     return 1
   fi
@@ -409,15 +405,15 @@ install_prebuilt() {
     }
   ' "$tmp_dir/SHA256SUMS")
   if [ -z "$expected" ]; then
-    warn "No valid pre-built checksum entry published for $triple — falling back to source build"
+    warn "No valid pre-built checksum entry published for $triple"
     rm -rf "$tmp_dir"
     trap - EXIT
     return 1
   fi
 
-  curl -fSL --progress-bar "$asset_url" -o "$tmp_dir/$asset_name" ||
+  curl --retry 2 --connect-timeout 10 -fSL --progress-bar "$asset_url" -o "$tmp_dir/$asset_name" ||
     {
-      warn "Download failed — falling back to source build"
+      warn "Download failed"
       rm -rf "$tmp_dir"
       trap - EXIT
       return 1
@@ -428,7 +424,7 @@ install_prebuilt() {
   elif command -v shasum >/dev/null 2>&1; then
     actual=$(shasum -a 256 "$tmp_dir/$asset_name" | awk '{print $1}')
   else
-    warn "No checksum tool available (sha256sum/shasum) — falling back to source build"
+    warn "No checksum tool available (sha256sum/shasum)"
     rm -rf "$tmp_dir"
     trap - EXIT
     return 1
@@ -439,7 +435,7 @@ install_prebuilt() {
   fi
   info "Checksum verified"
 
-  # The caller tests this function in an if statement, so set -e is inactive here.
+  # The caller handles failure explicitly, so set -e is inactive here.
   tar -xzf "$tmp_dir/$asset_name" -C "$tmp_dir" || die "Could not extract the release archive $asset_name"
   mkdir -p "$CARGO_HOME/bin" || die "Could not create the binary install directory $CARGO_HOME/bin"
   install -m 755 "$tmp_dir/zeroclaw" "$CARGO_HOME/bin/zeroclaw" || die "Could not install zeroclaw to $CARGO_HOME/bin"
@@ -468,8 +464,8 @@ $(bold "ZeroClaw installer")
 Usage: $0 [options]
 
 Options:
-  --prebuilt           Download and install a pre-built binary (default when asked)
-  --source             Build from source (skips the pre-built prompt)
+  --prebuilt           Download a pre-built binary only (default)
+  --source             Build locally with Rust (may take 15+ minutes)
   --preset NAME        Named feature preset: 'minimal' (kernel only, ~6.6MB) or
                        'full' (every channel plus heavyweight extras such as
                        whatsapp-web and channel-matrix). Source builds only.
@@ -984,44 +980,31 @@ fi
 # build.
 if [ "$MINIMAL" = true ] || [ -n "$USER_FEATURES" ] || [ -n "$USER_APPS" ] ||
   [ "$WITH_GATEWAY" = "false" ] || [ "$PRESET" = "full" ] || [ "$PRESET" = "cli-only" ]; then
+  [ "$INSTALL_MODE" != "prebuilt" ] || die "--prebuilt cannot customize the archive. Use --source for custom builds."
   INSTALL_MODE="source"
 fi
 
 if [ "$INSTALL_MODE" = "" ]; then
-  triple=$(detect_target_triple)
-  if [ -n "$triple" ]; then
-    if [ "$GUIDED_INSTALL_MODE" = "choice" ] && [ -t 0 ]; then
-      echo
-      printf "  %s\n" "$(bold "How would you like to install ZeroClaw?")"
-      printf "  [P] Pre-built binary  — fast, no Rust required  %s\n" "$(bold "(default)")"
-      printf "  [s] Build from source — custom features, latest code\n"
-      printf "\n  Choice [P/s]: "
-      read -r install_choice
-      case "$install_choice" in
-      [Ss]*) INSTALL_MODE="source" ;;
-      *) INSTALL_MODE="prebuilt" ;;
-      esac
-    else
-      # Non-interactive (curl | bash): default to pre-built silently
-      INSTALL_MODE="$PIPED_INSTALL_MODE"
-    fi
-  else
-    INSTALL_MODE="source"
+  INSTALL_MODE="$PIPED_INSTALL_MODE"
+  if [ "$GUIDED_INSTALL_MODE" = "choice" ] && [ -t 0 ]; then
+    echo
+    printf "  %s\\n" "$(bold "How would you like to install ZeroClaw?")"
+    printf "  [P] Pre-built binary  — fast, no Rust required  %s\\n" "$(bold "(default)")"
+    printf "  [s] Build from source — custom features, latest code, may take 15+ minutes\\n"
+    printf "\\n  Choice [P/s]: "
+    read -r install_choice
+    case "$install_choice" in
+    [Ss]*) INSTALL_MODE="source" ;;
+    esac
   fi
 fi
 
 if [ "$INSTALL_MODE" = "prebuilt" ]; then
-  if install_prebuilt; then
-    PREBUILT_OK=true
-  else
-    warn "Pre-built install failed — continuing with source build"
-    INSTALL_MODE="source"
-    PREBUILT_OK=false
-  fi
+  install_prebuilt || die "Pre-built install failed. Retry the download or explicitly compile with --source (may take 15+ minutes)."
 fi
   # >>> end generated:route-decision <<<
 
-[ "${PREBUILT_OK:-false}" = true ] && [ "$DRY_RUN" != true ] && {
+[ "$INSTALL_MODE" = "prebuilt" ] && [ "$DRY_RUN" != true ] && {
   BIN="$CARGO_HOME/bin/zeroclaw"
   if [ -f "$BIN" ]; then
     NEW_VERSION=$(cli_package_version "$("$BIN" --version 2>/dev/null)" 2>/dev/null || echo "?")
@@ -1045,7 +1028,7 @@ fi
 # ── Locate source ─────────────────────────────────────────────────
 
   # >>> generated:source-dispatch-open by `cargo generate installers` - do not edit <<<
-if [ "${PREBUILT_OK:-false}" != true ]; then
+if [ "$INSTALL_MODE" = "source" ]; then
   # >>> end generated:source-dispatch-open <<<
 
   echo
