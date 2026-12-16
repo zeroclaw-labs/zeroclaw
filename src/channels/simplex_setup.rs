@@ -132,7 +132,7 @@ fn stage(cfg: &mut Config, agent: &str, alias: &str, paired: Pairing) -> Result<
     let owner = cfg
         .agents
         .get_mut(agent)
-        .ok_or_else(|| anyhow::anyhow!("{}", tr("cli-simplex-agent-needed")))?;
+        .ok_or_else(|| anyhow::Error::msg(tr("cli-simplex-agent-needed")))?;
     let group = paired.group;
     owner.channels.push(group.channel.clone().into());
     cfg.channels.simplex.insert(alias.into(), paired.settings);
@@ -176,7 +176,7 @@ pub async fn run(config: &Config, alias: &str) -> Result<()> {
     let mut updated = config.clone();
     stage(&mut updated, &agents[i], alias, paired)?;
     updated.validate()?;
-    updated.save().await?;
+    Box::pin(updated.save()).await?;
     println!("{}", tr("cli-simplex-saved"));
     Ok(())
 }
