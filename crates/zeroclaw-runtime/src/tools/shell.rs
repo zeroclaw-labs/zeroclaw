@@ -9,12 +9,14 @@ use std::ffi::OsStr;
 use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_api::platform::is_android;
+use zeroclaw_api::runtime_traits::ShellCommandCleanup;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
 use zeroclaw_config::policy::ShellTarget;
 
 /// Maximum output size in bytes (1MB).
 const MAX_OUTPUT_BYTES: usize = 1_048_576;
 const POST_EXIT_DRAIN: Duration = Duration::from_millis(250);
+const RUNTIME_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 const CHILD_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Drop guard that SIGKILLs the child's process group on cancel/timeout paths.
@@ -340,6 +342,42 @@ impl Tool for ShellTool {
             });
         }
 
+        let cleanup = match self.runtime.shell_command_cleanup(&cmd) {
+            Ok(cleanup) => cleanup,
+            Err(error) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(crate::i18n::get_required_cli_string_with_args(
+                        "tool-shell-cleanup-prepare-failed",
+                        &[("error", &error.to_string())],
+                    )),
+                });
+            }
+        };
+
+        // A runtime-owned resource needs its own cleanup protocol. It cannot
+        // use the native ManagedChild watchdog without losing that ownership.
+        if cleanup.is_some() && self.security.shell_max_memory_mb != 0 {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_cli_string(
+                    "tool-shell-memory-unsupported",
+                )),
+            });
+        }
+
+        if cleanup.is_some() && !self.sandbox.allows_unwrapped_runtime_cleanup() {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(crate::i18n::get_required_cli_string(
+                    "tool-shell-cleanup-sandbox-unsupported",
+                )),
+            });
+        }
+
         // Apply sandbox wrapping before execution.
         // The Sandbox trait operates on std::process::Command, so use as_std_mut
         // to get a mutable reference to the underlying command.
@@ -385,8 +423,46 @@ impl Tool for ShellTool {
             cmd.env("PATH", android_child_path(tui_path, &ambient));
         }
 
-        let mut result =
-            run_shell_command(cmd, self.timeout_secs, self.security.shell_max_memory_mb).await;
+        let mut result = if let Some(cleanup) = cleanup {
+            let timeout_secs = self.timeout_secs;
+            prepare_shell_command(&mut cmd);
+            let child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(format!("Failed to spawn command: {e}")),
+                    });
+                }
+            };
+
+            let (cancel, cancelled) = tokio::sync::oneshot::channel();
+            let execution = wait_for_shell_command(child, cmd, timeout_secs, cleanup, cancelled);
+            // Dropping the caller closes `cancel`, but does not abort the
+            // resource owner. It removes the runtime resource before reaping
+            // the local launcher, including while Docker is still creating it.
+            let result = zeroclaw_spawn::spawn!(execution).await.map_err(|error| {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(serde_json::json!({"error_key": "shell_execution_task_failed", "error": error.to_string()})),
+                    "shell execution task failed"
+                );
+                anyhow::Error::msg(crate::i18n::get_required_cli_string_with_args(
+                    "tool-shell-worker-failed",
+                    &[("error", &error.to_string())],
+                ))
+            })?;
+            // Keep `cancel` alive across `.await`; dropping the caller closes the
+            // channel and signals cancellation to the detached cleanup owner.
+            drop(cancel);
+
+            result
+        } else {
+            run_shell_command(cmd, self.timeout_secs, self.security.shell_max_memory_mb).await
+        };
 
         // The command ran inside an ephemeral workspace: any files it wrote are
         // invisible on the host and discarded at session end
@@ -403,13 +479,7 @@ impl Tool for ShellTool {
     }
 }
 
-/// Shared command boundary for built-in and skill shell tools. Output remains
-/// bounded independently of the child's resident-memory threshold.
-pub(super) async fn run_shell_command(
-    mut cmd: tokio::process::Command,
-    timeout_secs: u64,
-    memory_mb: u64,
-) -> ToolResult {
+fn prepare_shell_command(cmd: &mut tokio::process::Command) {
     // A process group alone still inherits the daemon's controlling terminal.
     // A new session detaches it and gives ChildGroupGuard the same child-owned PGID.
     #[cfg(unix)]
@@ -428,9 +498,21 @@ pub(super) async fn run_shell_command(
             });
         }
     }
+    cmd.kill_on_drop(true);
+    // `output()` pipes stdio implicitly; `spawn()` does not.
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
     cmd.stdin(std::process::Stdio::null());
+}
+
+/// Shared command boundary for built-in and skill shell tools. Output remains
+/// bounded independently of the child's resident-memory threshold.
+pub(super) async fn run_shell_command(
+    mut cmd: tokio::process::Command,
+    timeout_secs: u64,
+    memory_mb: u64,
+) -> ToolResult {
+    prepare_shell_command(&mut cmd);
 
     let mut child = match super::subprocess_memory::ManagedChild::spawn(cmd, memory_mb) {
         Ok(child) => child,
@@ -512,6 +594,150 @@ pub(super) async fn run_shell_command(
         output: stdout.into(),
         error: Some(error),
     }
+}
+
+enum ShellCommandExit {
+    Finished(std::io::Result<std::process::ExitStatus>),
+    TimedOut,
+    Cancelled,
+}
+
+async fn wait_for_shell_command(
+    mut child: tokio::process::Child,
+    process: tokio::process::Command,
+    timeout_secs: u64,
+    mut cleanup: Box<dyn ShellCommandCleanup>,
+    cancelled: tokio::sync::oneshot::Receiver<()>,
+) -> ToolResult {
+    let stdout_drain = spawn_drain(child.stdout.take(), MAX_OUTPUT_BYTES);
+    let stderr_drain = spawn_drain(child.stderr.take(), MAX_OUTPUT_BYTES);
+    let exit = tokio::select! {
+        status = child.wait() => ShellCommandExit::Finished(status),
+        _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => ShellCommandExit::TimedOut,
+        _ = cancelled => ShellCommandExit::Cancelled,
+    };
+    let needs_cleanup =
+        !matches!(&exit, ShellCommandExit::Finished(Ok(status)) if status.success());
+    let preserve_command_error = matches!(&exit, ShellCommandExit::Finished(_));
+
+    let mut result = match exit {
+        ShellCommandExit::Finished(Ok(status)) => {
+            let (stdout_capture, stderr_capture) =
+                tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
+            let mut stdout = decode_capture(&stdout_capture);
+            let mut stderr = decode_capture(&stderr_capture);
+            if stdout_capture.truncated || stdout.len() > MAX_OUTPUT_BYTES {
+                append_truncation_marker(&mut stdout, "\n... [output truncated at 1MB]");
+            }
+            if stderr_capture.truncated || stderr.len() > MAX_OUTPUT_BYTES {
+                append_truncation_marker(&mut stderr, "\n... [stderr truncated at 1MB]");
+            }
+            let success = status.success();
+            // Avoid returning a duplicate when stdout supplies the diagnostic.
+            let used_stdout_as_error =
+                !success && stderr.trim_end().is_empty() && !stdout.trim_end().is_empty();
+            ToolResult {
+                success,
+                output: if used_stdout_as_error {
+                    ToolOutput::default()
+                } else {
+                    stdout.clone().into()
+                },
+                error: if success {
+                    if stderr.is_empty() {
+                        None
+                    } else {
+                        Some(stderr)
+                    }
+                } else {
+                    Some(format_shell_failure_error(status, &stderr, &stdout))
+                },
+            }
+        }
+        ShellCommandExit::Finished(Err(error)) => {
+            tokio::join!(abort_drain(stdout_drain), abort_drain(stderr_drain));
+            ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(format!("Failed to execute command: {error}")),
+            }
+        }
+        ShellCommandExit::TimedOut | ShellCommandExit::Cancelled => {
+            tokio::join!(abort_drain(stdout_drain), abort_drain(stderr_drain));
+            ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(match exit {
+                    ShellCommandExit::TimedOut => {
+                        format!("Command timed out after {timeout_secs}s and was killed")
+                    }
+                    _ => crate::i18n::get_required_cli_string("tool-shell-cancelled"),
+                }),
+            }
+        }
+    };
+
+    if needs_cleanup {
+        let removal = tokio::time::timeout(
+            RUNTIME_CLEANUP_TIMEOUT,
+            cleanup.cleanup(&mut child, &process),
+        )
+        .await;
+        let error = match removal {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(_) => Some(crate::i18n::get_required_cli_string_with_args(
+                "tool-shell-cleanup-timed-out",
+                &[("seconds", &RUNTIME_CLEANUP_TIMEOUT.as_secs().to_string())],
+            )),
+        };
+        if let Some(error) = error {
+            ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(serde_json::json!({"error_key": "shell_runtime_cleanup_failed", "error": error})),
+                    "shell runtime resource cleanup failed"
+                );
+            // Do not claim that the command was killed if the daemon did
+            // not confirm removal of its resource; preserve finished-command
+            // exit diagnostics while reporting unconfirmed cleanup.
+            result.error = Some(format_cleanup_failure_error(
+                preserve_command_error,
+                result.error.take(),
+                &error,
+            ));
+        }
+        // Cleanup may have reaped the launcher. Resolve its still-owned
+        // PID now, and signal its host helpers before the final wait.
+        #[cfg(unix)]
+        drop(ChildGroupGuard::new(child.id()));
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(POST_EXIT_DRAIN, child.wait()).await;
+    }
+    result
+}
+
+fn format_cleanup_failure_error(
+    preserve_command_error: bool,
+    previous_error: Option<String>,
+    cleanup_error: &str,
+) -> String {
+    let cleanup_message = crate::i18n::get_required_cli_string_with_args(
+        "tool-shell-cleanup-failed",
+        &[("error", cleanup_error)],
+    );
+    match (preserve_command_error, previous_error) {
+        (true, Some(existing)) if !existing.trim().is_empty() => {
+            format!("{existing}\n{cleanup_message}")
+        }
+        _ => cleanup_message,
+    }
+}
+
+async fn abort_drain(drain: DrainHandle) {
+    drain.task.abort();
+    let _ = drain.task.await;
 }
 
 struct DrainHandle {
@@ -783,6 +1009,9 @@ pub(crate) mod shell_grammar_test_support {
         }
     }
 }
+
+#[cfg(test)]
+mod cleanup_tests;
 
 #[cfg(test)]
 mod tests {
