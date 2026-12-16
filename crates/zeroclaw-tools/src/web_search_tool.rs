@@ -1,6 +1,7 @@
 mod aimlapi;
 mod autom;
 mod parallel;
+mod sofya;
 
 use super::web_search_provider_routing::{
     SearchStatus, WebSearchProviderRoute, resolve_web_search_provider,
@@ -201,21 +202,21 @@ impl SerplyConfigParseFailure {
 /// Serply (Google web results, requires API key), Parallel (keyless), Keenable
 /// (keyless public endpoint; an optional API key lifts rate limits), Firecrawl
 /// (requires API key), Autom (Google, Google News, Bing, Brave, DuckDuckGo
-/// or Yahoo results, requires API key), and the AI/ML API Toolbox (requires
-/// API key).
+/// or Yahoo results, requires API key), Sofya (requires API key), and the
+/// AI/ML API Toolbox (requires API key).
 ///
 /// API keys are resolved lazily at execution time: if the boot-time key
 /// is missing or still encrypted, the tool re-reads `config.toml`, decrypts the
 /// corresponding `[web_search]` field, and uses the result. This ensures that
 /// keys set or rotated after boot, and encrypted keys, are correctly picked up.
-/// The Bocha, AnySearch, Serply, Keenable, Firecrawl and Autom keys have no boot-time snapshot at all: they
+/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, Autom and Sofya keys have no boot-time snapshot at all: they
 /// are always resolved from `config.toml` at use time, so their canonical
 /// `[web_search]` fields stay the single source of truth and rotation/removal
 /// takes effect without a restart. The exception is a schema-mirror env
 /// override (`ZEROCLAW_web_search__anysearch_api_key`,
 /// `ZEROCLAW_web_search__serply_api_key`, `ZEROCLAW_web_search__keenable_api_key`,
 /// `ZEROCLAW_web_search__firecrawl_api_key`,
-/// `ZEROCLAW_web_search__autom_api_key`,
+/// `ZEROCLAW_web_search__autom_api_key`, `ZEROCLAW_web_search__sofya_api_key`,
 /// `ZEROCLAW_web_search__aimlapi_api_key`):
 /// the loader applies it to the
 /// in-memory `Config` only, so the runtime hands the effective value to the
@@ -271,6 +272,10 @@ pub struct WebSearchTool {
     /// selects Google), `None` when no override is active and
     /// `[web_search] autom_engine` is resolved from `config.toml` at use time.
     autom_engine_override: Option<Option<String>>,
+    /// Effective Sofya credential when `ZEROCLAW_web_search__sofya_api_key`
+    /// is applied by the config loader, with the same three states as
+    /// `firecrawl_api_key_override`.
+    sofya_api_key_override: Option<Option<String>>,
     /// Effective AI/ML API credential when `ZEROCLAW_web_search__aimlapi_api_key`
     /// is applied by the config loader. Same shape and contract as
     /// `firecrawl_api_key_override`.
@@ -302,6 +307,7 @@ impl WebSearchTool {
             firecrawl_api_key_override: None,
             autom_api_key_override: None,
             autom_engine_override: None,
+            sofya_api_key_override: None,
             aimlapi_api_key_override: None,
         }
     }
@@ -383,6 +389,7 @@ impl WebSearchTool {
             firecrawl_api_key_override: None,
             autom_api_key_override: None,
             autom_engine_override: None,
+            sofya_api_key_override: None,
             aimlapi_api_key_override: None,
         }
     }
@@ -2891,6 +2898,7 @@ impl Tool for WebSearchTool {
             WebSearchProviderRoute::Keenable => self.search_keenable(query).await?,
             WebSearchProviderRoute::Firecrawl => self.search_firecrawl(query).await?,
             WebSearchProviderRoute::Autom => self.search_autom(query).await?,
+            WebSearchProviderRoute::Sofya => self.search_sofya(query).await?,
             WebSearchProviderRoute::AimlApi => self.search_aimlapi(query).await?,
         };
 
@@ -3972,6 +3980,7 @@ mod tests {
             firecrawl_api_key_override: None,
             autom_api_key_override: None,
             autom_engine_override: None,
+            sofya_api_key_override: None,
             aimlapi_api_key_override: None,
         };
         let url = tool.resolve_searxng_instance_url().unwrap();
