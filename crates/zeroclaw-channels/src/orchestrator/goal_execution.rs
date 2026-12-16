@@ -942,8 +942,26 @@ fn safe_question_markdown(text: &str) -> String {
     }
 
     // Fail back to literal display if re-parsing changes the syntax.
-    for event in Parser::new_ext(&out, options) {
+    let mut lists = Vec::new();
+    for (event, range) in Parser::new_ext(&out, options).into_offset_iter() {
         match event {
+            Event::Start(Tag::List(start)) => lists.push(start),
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+            }
+            Event::Start(Tag::Item) => {
+                // Blank lines do not end a Markdown list. Never let an earlier
+                // list silently renumber the choices appended by GoalPendingInput.
+                if let Some(Some(next)) = lists.last_mut() {
+                    let item = out[range].trim_start();
+                    if !item.starts_with(&format!("{next}."))
+                        && !item.starts_with(&format!("{next})"))
+                    {
+                        return super::render_matrix_goal_literal(text);
+                    }
+                    *next += 1;
+                }
+            }
             Event::Html(_)
             | Event::InlineHtml(_)
             | Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
@@ -4622,6 +4640,21 @@ mod tests {
     #[tokio::test]
     async fn matrix_goal_clarification_reaches_sdk_before_needs_user_input_pause() {
         check_matrix_goal_clarification(false).await;
+    }
+
+    #[cfg(feature = "channel-matrix")]
+    #[test]
+    fn matrix_goal_ask_user_keeps_choice_numbers_after_an_ordered_list() {
+        use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
+
+        let input = "Which?\n\n1. Context A\n2. Context B\n\n1. Client\n2. Server";
+        let msg = TextMessageEventContent::markdown(safe_question_markdown(input));
+        let html = msg.formatted.unwrap().body;
+        assert!(!html.contains("<ol>"), "{html}");
+        assert!(
+            html.contains("1. Client") && html.contains("2. Server"),
+            "{html}"
+        );
     }
 
     #[cfg(feature = "channel-matrix")]
