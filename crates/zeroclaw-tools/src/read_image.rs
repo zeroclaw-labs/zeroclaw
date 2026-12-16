@@ -183,11 +183,17 @@ fn transcode_to_png(source_format: &str, bytes: &[u8]) -> Result<Vec<u8>, String
     Ok(png)
 }
 
-/// Leave a PNG in the temp directory for the provider loader to read later in
-/// this turn. The file is kept, not deleted on drop: the tool result outlives
-/// this function.
-fn persist_transcoded_png(png: &[u8]) -> Result<std::path::PathBuf, String> {
-    let mut file = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+/// Leave the PNG in a workspace-owned scratch directory for the provider loader
+/// to read later in this turn. The file is kept, not deleted on drop: the tool
+/// result outlives this function. Workspace-owned rather than a system temp
+/// file, so copies of user images do not pile up outside the workspace.
+fn persist_transcoded_png(
+    workspace_dir: &std::path::Path,
+    png: &[u8],
+) -> Result<std::path::PathBuf, String> {
+    let scratch = workspace_dir.join(".zeroclaw").join("read-image");
+    std::fs::create_dir_all(&scratch).map_err(|error| error.to_string())?;
+    let mut file = tempfile::NamedTempFile::new_in(&scratch).map_err(|error| error.to_string())?;
     std::io::Write::write_all(&mut file, png).map_err(|error| error.to_string())?;
     std::io::Write::flush(&mut file).map_err(|error| error.to_string())?;
     let (_kept, path) = file.keep().map_err(|error| error.error.to_string())?;
@@ -422,7 +428,7 @@ impl Tool for ReadImageTool {
                         )),
                     });
                 }
-                let persisted = match persist_transcoded_png(&png) {
+                let persisted = match persist_transcoded_png(&self.security.workspace_dir, &png) {
                     Ok(path) => path,
                     Err(error) => {
                         return Ok(ToolResult {
@@ -831,7 +837,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join(name);
         tokio::fs::write(&path, bytes).await.unwrap();
-        let tool = ReadImageTool::new(test_security());
+        let tool = ReadImageTool::new(workspace_security(dir.path().to_path_buf()));
         let result = tool
             .execute(json!({"path": path.to_string_lossy()}))
             .await
@@ -852,6 +858,14 @@ mod tests {
         let attached = &result.output.attachments()[0];
         assert_eq!(attached.kind, MarkerKind::Image);
         assert_ne!(attached.target, marker_path);
+        let scratch = tokio::fs::canonicalize(dir.path().join(".zeroclaw").join("read-image"))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::path::Path::new(&attached.target).parent().unwrap(),
+            scratch.as_path(),
+            "the transcoded PNG must land in the workspace scratch dir"
+        );
         let png = tokio::fs::read(&attached.target).await.unwrap();
         assert!(
             png.starts_with(b"\x89PNG"),
