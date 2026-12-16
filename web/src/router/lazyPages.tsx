@@ -8,6 +8,7 @@ function lazyPage<T extends ComponentType<any>>(load: () => Promise<{ default: T
 
 export const Dashboard = lazyPage(() => import('../pages/Dashboard'));
 export const AgentChat = lazyPage(() => import('../pages/AgentChat'));
+export const AgentWorkspace = lazyPage(() => import('../pages/AgentWorkspace'));
 export const AgentsList = lazyPage(() => import('../pages/AgentsList'));
 export const AgentWorkspaceExplorer = lazyPage(() => import('../pages/AgentWorkspaceExplorer'));
 export const Tools = lazyPage(() => import('../pages/Tools'));
