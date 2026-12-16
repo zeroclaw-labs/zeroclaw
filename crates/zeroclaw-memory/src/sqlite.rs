@@ -2810,8 +2810,9 @@ impl Memory for SqliteMemory {
                 [],
                 |row| row.get::<_, u64>(0),
             )?;
+            // Match byte budgeting: SQLite length(TEXT) counts characters.
             let bytes = conn.query_row(
-                "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM memories",
+                "SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) FROM memories",
                 [],
                 |row| row.get::<_, u64>(0),
             )?;
@@ -5898,7 +5899,7 @@ mod tests {
 
         mem.store_with_options(
             "core_alpha",
-            "core alpha",
+            "core alpha 界🦀",
             MemoryCategory::Core,
             None,
             StoreOptions {
@@ -5928,7 +5929,7 @@ mod tests {
         assert_eq!(stats.pinned_rows, 1);
         assert_eq!(
             stats.bytes,
-            "core alpha".len() as u64 + "daily alpha".len() as u64 + "core beta".len() as u64
+            "core alpha 界🦀".len() as u64 + "daily alpha".len() as u64 + "core beta".len() as u64
         );
 
         let by_category: std::collections::HashMap<_, _> = stats.by_category.into_iter().collect();
