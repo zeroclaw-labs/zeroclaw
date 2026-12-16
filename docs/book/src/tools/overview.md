@@ -360,23 +360,26 @@ without TLS; use a trusted network or an encrypted transport. It cannot be
 selected through tool arguments. Redirects remain refused, and credentials,
 query parameters and fragments remain forbidden in the provider URI.
 
-A key file must use an absolute path and is read on each request. If no file is
-configured, `api_key_env` names the token environment variable, defaulting to
+Use an absolute path to a regular key file of at most 16 KiB, including any
+trailing newline. The tool reads it on each request. If no file is configured,
+`api_key_env` names the token environment variable, defaulting to
 `OPENAI_API_KEY`. Credentials are not exposed as tool arguments. The endpoint
 and selected model must already be ready; this tool does not load models.
 
-The tool sends standard `model`, `prompt`, `size`, and `n = 1` fields. Size can
-be `WIDTHxHEIGHT`, `auto`, or an existing aspect-ratio preset. The provider
-validates supported dimensions. Optional tool `extra_body` parameters override
+The tool sends standard `model`, `prompt`, `size`, and `n = 1` fields. Omit `size`
+for `1024x1024`, or supply a string containing `WIDTHxHEIGHT`, `auto`, or an
+existing aspect-ratio preset. The provider validates supported dimensions.
+Optional tool `extra_body` parameters override
 provider-specific defaults, allowing settings such as seed, steps, guidance,
 or negative prompt when the service supports them. Extras cannot override
 model, prompt, size, count, streaming, endpoint, or authentication. If supplied,
 `response_format` must be `b64_json` and `output_format` must be `png`.
 
-This implementation supports one base64 PNG in `data[0].b64_json`, decoded to at
-most 20 MiB and saved under the workspace `images/` directory as a declared image
-attachment. JSON is bounded before parsing and decoded bytes are checked before
-writing. URL responses, multiple images, edits, and streaming are not supported.
+The endpoint must return one static PNG in `data[0].b64_json`. The PNG file
+can contain at most 16,777,216 pixels and occupy at most 20 MiB after base64
+decoding. The tool bounds JSON before parsing and validates the PNG pixel data
+before saving the attachment under the workspace `images/` directory.
+URL responses, multiple images, edits, and streaming are not supported.
 Omit `image_gen.provider` to retain existing fal.ai behavior and settings.
 
 Malformed size or extra parameters and explicit endpoint request rejections

@@ -17,6 +17,8 @@ use zeroclaw_config::schema::OpenAIImageProviderConfig;
 const FAL_RESPONSE_LIMIT_BYTES: usize = 1024 * 1024;
 const FAL_ERROR_LIMIT_BYTES: usize = 16 * 1024;
 const GENERATED_IMAGE_LIMIT_BYTES: usize = 20 * 1024 * 1024;
+const GENERATED_IMAGE_MAX_PIXELS: u64 = 4096 * 4096;
+const IMAGE_KEY_LIMIT_BYTES: usize = 16 * 1024;
 const MAX_IMAGE_REDIRECTS: usize = 10;
 const OPENAI_RESPONSE_LIMIT_BYTES: usize = GENERATED_IMAGE_LIMIT_BYTES.div_ceil(3) * 4 + 64 * 1024;
 
@@ -86,10 +88,33 @@ async fn read_openai_image_body(response: reqwest::Response) -> anyhow::Result<V
         bytes.len() <= GENERATED_IMAGE_LIMIT_BYTES,
         get_required_tool_string("image-gen-error-json-limit")
     );
-    anyhow::ensure!(
-        bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-        get_required_tool_string("image-gen-error-endpoint-png")
+    tokio::task::spawn_blocking(move || validate_generated_png(bytes))
+        .await?
+        .map_err(|_| anyhow::Error::msg(get_required_tool_string("image-gen-error-endpoint-png")))
+}
+
+fn validate_generated_png(bytes: Vec<u8>) -> Result<Vec<u8>, png::DecodingError> {
+    // The compressed file limit alone does not bound the decoded image.
+    let mut decoder = png::Decoder::new_with_limits(
+        std::io::Cursor::new(&bytes),
+        png::Limits {
+            bytes: 64 * 1024 * 1024,
+        },
     );
+    decoder.ignore_checksums(false);
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    let header = decoder.read_header_info()?;
+    if u64::from(header.width) * u64::from(header.height) > GENERATED_IMAGE_MAX_PIXELS {
+        return Err(png::DecodingError::LimitsExceeded);
+    }
+    let mut reader = decoder.read_info()?;
+    if reader.info().animation_control.is_some() {
+        return Err(png::DecodingError::LimitsExceeded);
+    }
+    // Validate the pixel stream one row at a time, then require a complete IEND.
+    while reader.next_row()?.is_some() {}
+    reader.finish()?;
     Ok(bytes)
 }
 
@@ -350,11 +375,30 @@ impl ImageGenTool {
         let Some(path) = &self.api_key_file else {
             return Self::read_api_key(&self.api_key_env);
         };
-        let key = tokio::fs::read_to_string(path)
+        use tokio::io::AsyncReadExt as _;
+        let read_error = |_| get_required_tool_string("image-gen-error-key-read");
+        let mut options = tokio::fs::OpenOptions::new();
+        options.read(true);
+        // A FIFO can block the open itself. Check the opened handle so rotated
+        // secret symlinks work without a race between checking and opening.
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
+        let file = options.open(path).await.map_err(read_error)?;
+        if !file.metadata().await.map_err(read_error)?.is_file() {
+            return Err(get_required_tool_string("image-gen-error-key-read"));
+        }
+        let mut bytes = Vec::new();
+        file.take(IMAGE_KEY_LIMIT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
             .await
-            .map_err(|_| get_required_tool_string("image-gen-error-key-read"))?;
-        let key = key.trim();
-        if key.is_empty() || key.len() > 16384 || key.chars().any(char::is_control) {
+            .map_err(read_error)?;
+        if bytes.len() > IMAGE_KEY_LIMIT_BYTES {
+            return Err(get_required_tool_string("image-gen-error-key-invalid"));
+        }
+        let key = std::str::from_utf8(&bytes)
+            .map_err(|_| get_required_tool_string("image-gen-error-key-invalid"))?
+            .trim();
+        if key.is_empty() || key.chars().any(char::is_control) {
             return Err(get_required_tool_string("image-gen-error-key-invalid"));
         }
         Ok(key.to_owned())
@@ -506,10 +550,17 @@ impl ImageGenTool {
         let safe_name =
             resolve_image_filename(args.get("filename").and_then(|v| v.as_str()), nanos);
 
-        let size = args
-            .get("size")
-            .and_then(|v| v.as_str())
-            .unwrap_or("square_hd");
+        let size = match args.get("size") {
+            Some(serde_json::Value::String(size)) => size.as_str(),
+            Some(_) if self.openai.is_some() => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(get_required_tool_string("image-gen-error-size")),
+                });
+            }
+            _ => "square_hd",
+        };
 
         // Validate size enum.
         const VALID_SIZES: &[&str] = &[
@@ -806,7 +857,7 @@ mod tests {
     }
     fn png_fixture() -> Vec<u8> {
         base64::engine::general_purpose::STANDARD.decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0qkAAAAASUVORK5CYII=").unwrap()
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGP4/x8AAwAB//wl3FEAAAAASUVORK5CYII=").unwrap()
     }
     #[test]
     fn openai_image_provider_rejects_unsafe_transport_and_embedded_credentials() {
@@ -931,27 +982,72 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn openai_image_rejects_oversized_dimensions_before_reading_pixels() {
+        let mut bytes = Vec::new();
+        png::Encoder::new(&mut bytes, 4096, 4097)
+            .write_header()
+            .unwrap();
+        assert!(matches!(
+            validate_generated_png(bytes),
+            Err(png::DecodingError::LimitsExceeded)
+        ));
+    }
+
     #[tokio::test]
     async fn openai_image_provider_rejects_redirects_error_bodies_and_malformed_results() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_partial_json, method},
+        };
         let workspace = tempfile::tempdir().unwrap();
         let key = workspace.path().join("api.key");
         tokio::fs::write(&key, "fixture-private-key").await.unwrap();
-        let valid =
-            json!({"b64_json":base64::engine::general_purpose::STANDARD.encode(png_fixture())});
-        for (status, body) in [(302, "redirect".into()), (401, "fixture-private-key".into()),
-            (408, "timeout".into()), (500, "server failure".into()),
-            (200, "not JSON".into()), (200, json!({"data":[]}).to_string()),
-            (200, json!({"data":[{"url":"http://127.0.0.1:1/must-not-fetch"}]}).to_string()),
-            (200, json!({"data":[{"b64_json":"not-base64!"}]}).to_string()),
+        let image = |bytes: &[u8]| json!({"b64_json":base64::engine::general_purpose::STANDARD.encode(bytes)});
+        let png = png_fixture();
+        let valid = image(&png);
+        let mut corrupt = png.clone();
+        corrupt[42] ^= 1; // IDAT payload
+        for (status, body) in [
+            (302, "redirect".into()),
+            (401, "fixture-private-key".into()),
+            (408, "timeout".into()),
+            (500, "server failure".into()),
+            (200, "not JSON".into()),
+            (200, json!({"data":[]}).to_string()),
+            (
+                200,
+                json!({"data":[{"url":"http://127.0.0.1:1/must-not-fetch"}]}).to_string(),
+            ),
+            (
+                200,
+                json!({"data":[{"b64_json":"not-base64!"}]}).to_string(),
+            ),
             (200, json!({"data":[valid.clone(),valid]}).to_string()),
-            (200, json!({"data":[{"b64_json":base64::engine::general_purpose::STANDARD.encode("not PNG")}]}).to_string())] {
+            (200, json!({"data":[image(b"not PNG")]}).to_string()),
+            (200, json!({"data":[image(&png[..8])]}).to_string()),
+            (
+                200,
+                json!({"data":[image(&png[..png.len()-12])]}).to_string(),
+            ),
+            (200, json!({"data":[image(&corrupt)]}).to_string()),
+        ] {
             let server = MockServer::start().await;
-            Mock::given(method("POST")).respond_with(ResponseTemplate::new(status)
-                .insert_header("Location", "http://127.0.0.1:1/must-not-follow").set_body_string(body))
-                .expect(1).mount(&server).await;
-            let mut tool = test_tool(); tool.workspace_dir = workspace.path().into();
-            let tool = tool.with_openai_profile(&openai_profile(&server.uri(), Some(key.clone()))).unwrap();
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"size":"1024x1024"})))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("Location", "http://127.0.0.1:1/must-not-follow")
+                        .set_body_string(body),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut tool = test_tool();
+            tool.workspace_dir = workspace.path().into();
+            let tool = tool
+                .with_openai_profile(&openai_profile(&server.uri(), Some(key.clone())))
+                .unwrap();
             let result = tool.execute(json!({"prompt":"A blue circle"})).await;
             let error = if status == 401 {
                 let result = result.unwrap();
@@ -1014,11 +1110,24 @@ mod tests {
         assert_eq!(result.output.attachments().len(), 1);
         assert!(result.output.to_string().contains("1x1"));
         let count = server.received_requests().await.unwrap().len();
-        let invalid = tool
-            .execute(json!({"prompt":"A circle", "size":"not-a-size"}))
-            .await
-            .unwrap();
-        assert!(!invalid.success);
+        for size in [
+            json!("not-a-size"),
+            json!([512, 768]),
+            json!(null),
+            json!(512),
+            json!(false),
+            json!({}),
+        ] {
+            let invalid = tool
+                .execute(json!({"prompt":"A circle", "size":size}))
+                .await
+                .unwrap();
+            assert!(!invalid.success);
+            assert_eq!(
+                invalid.error,
+                Some(get_required_tool_string("image-gen-error-size"))
+            );
+        }
         assert_eq!(server.received_requests().await.unwrap().len(), count);
     }
 
@@ -1075,6 +1184,38 @@ mod tests {
                 .contains("empty")
         );
     }
+    #[tokio::test]
+    async fn openai_image_key_limit_includes_whitespace_before_trimming() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("api.key");
+        let tool = test_tool()
+            .with_openai_profile(&openai_profile("http://127.0.0.1:1/v1", Some(path.clone())))
+            .unwrap();
+        let key = "a".repeat(IMAGE_KEY_LIMIT_BYTES);
+        tokio::fs::write(&path, &key).await.unwrap();
+        assert_eq!(tool.configured_api_key().await.unwrap(), key);
+        tokio::fs::write(&path, format!("{key}\n")).await.unwrap();
+        assert_eq!(
+            tool.configured_api_key().await.unwrap_err(),
+            get_required_tool_string("image-gen-error-key-invalid")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn openai_image_key_rejects_special_files() {
+        let tool = test_tool()
+            .with_openai_profile(&openai_profile(
+                "http://127.0.0.1:1/v1",
+                Some("/dev/null".into()),
+            ))
+            .unwrap();
+        assert_eq!(
+            tool.configured_api_key().await.unwrap_err(),
+            get_required_tool_string("image-gen-error-key-read")
+        );
+    }
+
     #[test]
     fn openai_image_sizes_preserve_rectangles_and_validate_dimensions() {
         assert_eq!(openai_image_size("512x512").as_deref(), Some("512x512"));
