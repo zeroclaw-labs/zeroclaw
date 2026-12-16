@@ -43,7 +43,24 @@ pub trait CronRuntimePort: Send + Sync {
     );
 }
 
+/// First-party cron management tool names owned by [`CronRuntimePort`].
+pub const CRON_TOOL_NAMES: &[&str] = &[
+    "cron_add",
+    "cron_list",
+    "cron_remove",
+    "cron_update",
+    "cron_run",
+    "cron_runs",
+];
+
+/// First-party shell-backed schedule tool name owned by [`CronRuntimePort`].
+pub const SCHEDULE_TOOL_NAME: &str = "schedule";
+
 /// Fail-closed no-op implementation used when no cron subsystem is installed.
+///
+/// Reserves every first-party cron and schedule tool name via `should_register`
+/// without constructing any tools so supplied tools or WASM plugins cannot
+/// claim those names when the cron subsystem is absent.
 #[derive(Debug, Default)]
 pub struct NoopCronRuntimePort;
 
@@ -51,18 +68,22 @@ impl CronRuntimePort for NoopCronRuntimePort {
     fn register_cron_tools(
         &self,
         _request: &CronToolBuildRequest<'_>,
-        _should_register: &mut dyn FnMut(&str) -> bool,
+        should_register: &mut dyn FnMut(&str) -> bool,
         _push_tool: &mut dyn FnMut(Arc<dyn Tool>),
         _push_capability_slot: &mut dyn FnMut(CapabilitySlot),
     ) {
+        for name in CRON_TOOL_NAMES {
+            let _ = should_register(name);
+        }
     }
 
     fn register_schedule_tool(
         &self,
         _request: &CronToolBuildRequest<'_>,
-        _should_register: &mut dyn FnMut(&str) -> bool,
+        should_register: &mut dyn FnMut(&str) -> bool,
         _push_tool: &mut dyn FnMut(Arc<dyn Tool>),
     ) {
+        let _ = should_register(SCHEDULE_TOOL_NAME);
     }
 }
 
@@ -86,7 +107,7 @@ mod tests {
     use crate::platform::NativeRuntime;
 
     #[test]
-    fn noop_cron_port_registers_no_tools() {
+    fn noop_cron_port_reserves_names_without_registering_tools() {
         let noop = NoopCronRuntimePort;
         let cfg = Arc::new(Config::default());
         let security = Arc::new(SecurityPolicy::default());
@@ -100,13 +121,39 @@ mod tests {
             execution_capability: None,
             has_shell_access: true,
         };
+        let mut reserved = Vec::new();
         let mut tools = Vec::new();
         let mut slots = Vec::new();
-        noop.register_cron_tools(&req, &mut |_| true, &mut |t| tools.push(t), &mut |s| {
-            slots.push(s)
-        });
-        noop.register_schedule_tool(&req, &mut |_| true, &mut |t| tools.push(t));
+        noop.register_cron_tools(
+            &req,
+            &mut |name| {
+                reserved.push(name.to_string());
+                true
+            },
+            &mut |t| tools.push(t),
+            &mut |s| slots.push(s),
+        );
+        noop.register_schedule_tool(
+            &req,
+            &mut |name| {
+                reserved.push(name.to_string());
+                true
+            },
+            &mut |t| tools.push(t),
+        );
         assert!(tools.is_empty());
         assert!(slots.is_empty());
+        assert_eq!(
+            reserved,
+            vec![
+                "cron_add",
+                "cron_list",
+                "cron_remove",
+                "cron_update",
+                "cron_run",
+                "cron_runs",
+                "schedule",
+            ]
+        );
     }
 }
