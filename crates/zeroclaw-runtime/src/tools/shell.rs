@@ -80,6 +80,25 @@ pub struct ShellTool {
 }
 
 impl ShellTool {
+    /// Preserve all registration-owned resources, including the initialized
+    /// sandbox and this session's forwarded environment, across dispatches.
+    pub(super) fn for_dispatch(&self, security: Arc<SecurityPolicy>) -> anyhow::Result<Self> {
+        // The installed sandbox was prepared at construction. A newly
+        // forbidden path must never be left to command parsing alone.
+        anyhow::ensure!(
+            security.forbidden_paths == self.security.forbidden_paths,
+            zeroclaw_config::policy::dispatch::DispatchPolicyError::BindingChanged
+        );
+        Ok(Self {
+            security,
+            runtime: Arc::clone(&self.runtime),
+            sandbox: Arc::clone(&self.sandbox),
+            timeout_secs: self.timeout_secs,
+            tui_env: self.tui_env.clone(),
+            persistent_writes: self.persistent_writes,
+        })
+    }
+
     pub fn new(security: Arc<SecurityPolicy>, runtime: Arc<dyn RuntimeAdapter>) -> Self {
         let timeout_secs = security.shell_timeout_secs;
         Self {
@@ -957,6 +976,26 @@ mod tests {
             block_high_risk_commands: false,
             ..SecurityPolicy::default()
         })
+    }
+
+    #[test]
+    fn dispatch_binding_preserves_sandbox_and_rejects_new_path_requirements() {
+        let original =
+            test_security_with_allowed_commands(AutonomyLevel::Supervised, &["echo", "pwd"]);
+        let installed = ShellTool::new(original.clone(), test_runtime())
+            .with_timeout_secs(17)
+            .with_persistent_writes(false);
+        let mut limited = (*original).clone();
+        limited.allowed_commands = vec!["echo".into()];
+        let next = installed.for_dispatch(Arc::new(limited.clone())).unwrap();
+        assert!(!next.security.is_command_allowed("pwd"));
+        assert!(next.security.is_command_allowed("echo"));
+        assert!(Arc::ptr_eq(&next.sandbox, &installed.sandbox));
+        assert!(Arc::ptr_eq(&next.runtime, &installed.runtime));
+        assert_eq!(next.timeout_secs, 17);
+        assert!(!next.persistent_writes);
+        limited.forbidden_paths.push("restricted".into());
+        assert!(installed.for_dispatch(Arc::new(limited)).is_err());
     }
 
     fn test_runtime() -> Arc<dyn RuntimeAdapter> {

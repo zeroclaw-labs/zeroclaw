@@ -5,6 +5,7 @@ use std::sync::Arc;
 use zeroclaw_api::attribution::{Attributable, Role, ToolProvenance};
 use zeroclaw_api::tool::{Tool, ToolExecutionContext, ToolOutput, ToolResult};
 use zeroclaw_config::policy::SecurityPolicy;
+use zeroclaw_config::policy::dispatch::NativeToolPolicy;
 
 /// Type alias for a path-extraction closure used by [`PathGuardedTool`].
 type PathExtractor = dyn Fn(&serde_json::Value) -> Option<String> + Send + Sync;
@@ -14,11 +15,52 @@ type PathExtractor = dyn Fn(&serde_json::Value) -> Option<String> + Send + Sync;
 pub struct RateLimitedTool<T: Tool> {
     inner: T,
     security: Arc<SecurityPolicy>,
+    dispatch: Option<Box<DispatchBinding<T>>>,
+}
+
+type BindPolicy<T> = dyn Fn(&T, Arc<SecurityPolicy>) -> anyhow::Result<T> + Send + Sync;
+
+struct DispatchBinding<T> {
+    source: Arc<NativeToolPolicy>,
+    bind: Box<BindPolicy<T>>,
 }
 
 impl<T: Tool> RateLimitedTool<T> {
     pub fn new(inner: T, security: Arc<SecurityPolicy>) -> Self {
-        Self { inner, security }
+        Self {
+            inner,
+            security,
+            dispatch: None,
+        }
+    }
+
+    /// Bind only concrete native tools whose entire policy chain can be
+    /// projected onto one dispatch. The registered instance owns the sandbox,
+    /// runtime and usage tracker. Children that capture the same tool handle
+    /// enter here again, including when no task-local context is available.
+    pub fn with_dispatch_policy(
+        mut self,
+        source: Option<&Arc<NativeToolPolicy>>,
+        bind: impl Fn(&T, Arc<SecurityPolicy>) -> anyhow::Result<T> + Send + Sync + 'static,
+    ) -> Self {
+        self.dispatch = source.map(|source| {
+            Box::new(DispatchBinding {
+                source: source.clone(),
+                bind: Box::new(bind),
+            })
+        });
+        self
+    }
+
+    fn admitted_view(&self) -> anyhow::Result<Option<T>> {
+        let Some(binding) = &self.dispatch else {
+            return Ok(None);
+        };
+        let policy = binding.source.admit(&self.security)?;
+        if Arc::ptr_eq(&policy, &self.security) {
+            return Ok(None);
+        }
+        (binding.bind)(&self.inner, policy).map(Some)
     }
 }
 
@@ -70,6 +112,10 @@ impl<T: Tool> Tool for RateLimitedTool<T> {
         args: serde_json::Value,
         context: &ToolExecutionContext,
     ) -> anyhow::Result<ToolResult> {
+        // Pin before the first await. A refusal cannot spend a reservation
+        // or fall through to the stale inner tool.
+        let view = self.admitted_view()?;
+        let inner = view.as_ref().unwrap_or(&self.inner);
         let reservation = match self.security.reserve_action() {
             Some(reservation) => reservation,
             None => {
@@ -81,7 +127,7 @@ impl<T: Tool> Tool for RateLimitedTool<T> {
             }
         };
 
-        let result = self.inner.execute_with_context(args, context).await?;
+        let result = inner.execute_with_context(args, context).await?;
 
         if result.success {
             reservation.commit();
@@ -279,6 +325,116 @@ mod tests {
     }
 
     // ── RateLimitedTool tests ─────────────────────────────────────────────────
+
+    struct DispatchProbe {
+        policy: Arc<SecurityPolicy>,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    zeroclaw_api::mock_tool_attribution!(DispatchProbe);
+
+    #[async_trait]
+    impl Tool for DispatchProbe {
+        fn name(&self) -> &str {
+            "dispatch_probe"
+        }
+        fn description(&self) -> &str {
+            "checks the admitted view without starting a process"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+
+        async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
+            if args["wait"] == true {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            // Child work receives the actual policy handle, even with no
+            // task-local execution context on the spawned task.
+            let policy = Arc::clone(&self.policy);
+            let mut jobs = tokio::task::JoinSet::new();
+            jobs.spawn(async move { policy.is_command_allowed("pwd") });
+            let allowed = jobs.join_next().await.unwrap()?;
+            Ok(ToolResult {
+                success: allowed,
+                output: "probe".into(),
+                error: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_binding_pins_one_operation_and_rechecks_the_next() {
+        use zeroclaw_config::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            config_path: tmp.path().join("config.toml"),
+            data_dir: tmp.path().join("data"),
+            ..Config::default()
+        };
+        config.risk_profiles.insert(
+            "bound".into(),
+            RiskProfileConfig {
+                allowed_commands: vec!["echo".into(), "pwd".into()],
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "worker".into(),
+            AliasedAgentConfig {
+                risk_profile: "bound".into(),
+                ..Default::default()
+            },
+        );
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let policy = Arc::new(SecurityPolicy::for_agent(&config, "worker").unwrap());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let probe = DispatchProbe {
+            policy: Arc::clone(&policy),
+            entered: entered.clone(),
+            release: release.clone(),
+        };
+        let source = Arc::new(NativeToolPolicy::new(
+            live.handle(),
+            "worker",
+            &config,
+            policy.clone(),
+        ));
+        let tool = Arc::new(RateLimitedTool::new(probe, policy).with_dispatch_policy(
+            Some(&source),
+            |inner, policy| {
+                Ok(DispatchProbe {
+                    policy,
+                    entered: inner.entered.clone(),
+                    release: inner.release.clone(),
+                })
+            },
+        ));
+        let first = Arc::clone(&tool);
+        let mut calls = tokio::task::JoinSet::new();
+        calls.spawn(async move { first.execute(serde_json::json!({"wait":true})).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        config
+            .risk_profiles
+            .get_mut("bound")
+            .unwrap()
+            .allowed_commands = vec!["echo".into()];
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        release.notify_one();
+        assert!(calls.join_next().await.unwrap().unwrap().unwrap().success);
+        let next = Arc::clone(&tool);
+        calls.spawn(async move { next.execute(serde_json::json!({})).await });
+        assert!(!calls.join_next().await.unwrap().unwrap().unwrap().success);
+        config.agents.get_mut("worker").unwrap().enabled = false;
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+        assert!(tool.execute(serde_json::json!({})).await.is_err());
+    }
 
     #[tokio::test]
     async fn rate_limited_allows_call_within_budget() {
