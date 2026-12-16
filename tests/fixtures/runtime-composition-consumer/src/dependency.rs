@@ -191,4 +191,33 @@ fn dependency_boundary() {
         "generic construction boundary violated (retained compatibility edges are not waivers):\n{}",
         violations.join("\n")
     );
+
+    // Concrete provider and memory construction moved to the application crate.
+    // The runtime composition module may register a factory; it must not build
+    // those capabilities itself. The test-only historical recipe is excluded.
+    let composition =
+        std::fs::read_to_string(root.join("crates/zeroclaw-runtime/src/composition.rs")).unwrap();
+    for constructor in ["zeroclaw_providers::create_", "zeroclaw_memory::create_"] {
+        assert!(
+            !composition.contains(constructor),
+            "composition.rs constructs concrete capabilities via {constructor}"
+        );
+    }
+    for entry in std::fs::read_dir(root.join("crates/zeroclaw-runtime/src/composition")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("rs")
+            || name == "config_backed_test.rs"
+            || name == "supplied_only_traps.rs"
+        {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for constructor in ["zeroclaw_providers::create_", "zeroclaw_memory::create_"] {
+            assert!(
+                !text.contains(constructor),
+                "{name} constructs concrete capabilities via {constructor}"
+            );
+        }
+    }
 }
