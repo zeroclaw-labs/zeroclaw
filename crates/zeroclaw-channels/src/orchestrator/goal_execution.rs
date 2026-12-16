@@ -962,6 +962,12 @@ fn safe_question_markdown(text: &str) -> String {
                     *next += 1;
                 }
             }
+            // A choice like "---" must not disappear into a horizontal rule.
+            Event::Rule | Event::Start(Tag::Heading { .. } | Tag::CodeBlock(_) | Tag::Table(_))
+                if lists.iter().any(Option::is_some) =>
+            {
+                return super::render_matrix_goal_literal(text);
+            }
             Event::Html(_)
             | Event::InlineHtml(_)
             | Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
@@ -4640,6 +4646,17 @@ mod tests {
     #[tokio::test]
     async fn matrix_goal_clarification_reaches_sdk_before_needs_user_input_pause() {
         check_matrix_goal_clarification(false).await;
+    }
+
+    #[cfg(feature = "channel-matrix")]
+    #[test]
+    fn matrix_goal_ask_user_preserves_markup_only_choices() {
+        use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
+
+        let input = "Which separator?\n\n1. ---\n2. ***";
+        let msg = TextMessageEventContent::markdown(safe_question_markdown(input));
+        let html = msg.formatted.unwrap().body;
+        assert!(html.contains("1. ---") && html.contains("2. ***"), "{html}");
     }
 
     #[cfg(feature = "channel-matrix")]
