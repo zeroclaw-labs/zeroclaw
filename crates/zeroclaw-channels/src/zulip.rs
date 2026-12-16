@@ -667,6 +667,14 @@ fn neutralize_gate_markers(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+fn t(key: &str) -> String {
+    zeroclaw_runtime::i18n::get_required_cli_string(key)
+}
+
+fn t_args(key: &str, args: &[(&str, &str)]) -> String {
+    zeroclaw_runtime::i18n::get_required_cli_string_with_args(key, args)
+}
+
 /// What to approve stays in view; the text-reply form and the marker go in a
 /// collapsed spoiler. When the prompt offers reactions, the body is the context
 /// without the how-to-answer text (`resolved_description`): the reactions are
@@ -676,8 +684,8 @@ fn render_gate_prompt(prompt: &ChannelGatePrompt, emojis: &[&str], signature: &s
         .iter()
         .filter_map(|e| {
             let word = match gate_choice_for_emoji(e)? {
-                GateChoiceKind::Approve => "approve",
-                GateChoiceKind::Deny => "deny",
+                GateChoiceKind::Approve => t("channel-zulip-gate-choice-approve"),
+                GateChoiceKind::Deny => t("channel-zulip-gate-choice-deny"),
                 GateChoiceKind::Edit | GateChoiceKind::Revise => return None,
             };
             Some(format!(":{e}: {word}"))
@@ -689,8 +697,16 @@ fn render_gate_prompt(prompt: &ChannelGatePrompt, emojis: &[&str], signature: &s
     };
     let head = format!("**{}**\n\n", neutralize_gate_markers(&prompt.title));
     let reference = &prompt.reference;
+    let details = t("channel-zulip-gate-details");
+    let reply_hint = t_args(
+        "channel-zulip-gate-reply-hint",
+        &[
+            ("approve_command", &format!("approve {reference}")),
+            ("deny_command", &format!("deny {reference}")),
+        ],
+    );
     let tail = format!(
-        "{hint}\n\n```spoiler Details\nOr reply `approve {reference}` / `deny {reference}`.\n\n\
+        "{hint}\n\n```spoiler {details}\n{reply_hint}\n\n\
          {GATE_MARKER_PREFIX}{reference}:{signature}`\n```"
     );
     // The marker must never be cut: the body is shortened instead.
@@ -701,16 +717,19 @@ fn render_gate_prompt(prompt: &ChannelGatePrompt, emojis: &[&str], signature: &s
 }
 
 /// Outcome line appended to an approval prompt once it is decided.
-fn approval_outcome_line(attributed: &AttributedApprovalResponse) -> &'static str {
-    match (attributed.source, &attributed.response) {
-        (ApprovalSource::TimedOut, _) => "**⏱ Expired, denied.**",
-        (ApprovalSource::Operator, ChannelApprovalResponse::Approve) => "**✅ Approved.**",
-        (ApprovalSource::Operator, ChannelApprovalResponse::AlwaysApprove) => {
-            "**✅ Approved for this session.**"
+fn approval_outcome_line(attributed: &AttributedApprovalResponse) -> String {
+    let key = match (attributed.source, &attributed.response) {
+        (ApprovalSource::TimedOut, _) => "channel-zulip-approval-expired",
+        (ApprovalSource::Operator, ChannelApprovalResponse::Approve) => {
+            "channel-zulip-approval-approved"
         }
-        (ApprovalSource::Operator, _) => "**❌ Denied.**",
-        _ => "**❌ Denied (no answer could be received).**",
-    }
+        (ApprovalSource::Operator, ChannelApprovalResponse::AlwaysApprove) => {
+            "channel-zulip-approval-approved-session"
+        }
+        (ApprovalSource::Operator, _) => "channel-zulip-approval-denied",
+        _ => "channel-zulip-approval-unreachable",
+    };
+    format!("**{}**", t(key))
 }
 
 fn render_resolved_gate(title: &str, resolved_description: Option<&str>, outcome: &str) -> String {
@@ -735,11 +754,15 @@ fn gate_title_from_content(content: &str) -> String {
 fn gate_body_from_content(content: &str) -> Option<String> {
     let (_, rest) = content.split_once("\n\n")?;
     let body = rest
-        .rsplit_once("\n\n```spoiler Details")
+        .rsplit_once("\n\n```spoiler ")
         .map_or(rest, |(body, _)| body);
+    // The hint is `:emoji: word` per choice; the word is localized, the emoji is not
     let is_hint = |line: &str| {
-        line.split(" · ")
-            .all(|l| l.starts_with(':') && (l.ends_with(" approve") || l.ends_with(" deny")))
+        line.split(" · ").all(|l| {
+            l.strip_prefix(':')
+                .and_then(|r| r.split_once(": "))
+                .is_some_and(|(emoji, _)| gate_choice_for_emoji(emoji).is_some())
+        })
     };
     let body = match body.rsplit_once("\n\n") {
         Some((body, last)) if is_hint(last) => body,
@@ -1457,7 +1480,7 @@ impl ZulipChannel {
                 let id: u64 = c[1].parse().unwrap_or_default();
                 match names.get(&id).and_then(Option::as_deref) {
                     Some(name) => format!("@_**{}|{id}**", name.replace(['*', '|'], "")),
-                    None => format!("user {id}"),
+                    None => t_args("channel-zulip-unknown-user", &[("id", &id.to_string())]),
                 }
             })
             .into_owned()
@@ -1527,14 +1550,20 @@ impl ZulipChannel {
 
     async fn remind_pending_approval(&self, reply_target: &str, tokens: &[String]) {
         let example = tokens.first().map(String::as_str).unwrap_or_default();
-        let text = format!(
-            "An approval is still waiting here ({}). React with :{APPROVAL_EMOJI_APPROVE}: or \
-             :{APPROVAL_EMOJI_DENY}: on the prompt, or reply `{example} yes` / `{example} no`.",
-            tokens
-                .iter()
-                .map(|t| format!("`{t}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
+        let tokens = tokens
+            .iter()
+            .map(|t| format!("`{t}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = t_args(
+            "channel-zulip-approval-reminder",
+            &[
+                ("tokens", &tokens),
+                ("approve_emoji", APPROVAL_EMOJI_APPROVE),
+                ("deny_emoji", APPROVAL_EMOJI_DENY),
+                ("yes_command", &format!("{example} yes")),
+                ("no_command", &format!("{example} no")),
+            ],
         );
         let sent = match Target::parse(reply_target) {
             Ok(target) => self.send_one(&target, &text).await,
@@ -2811,6 +2840,14 @@ mod tests {
         assert_eq!(
             gate_body_from_content("**T**\n\n:check: approve\n\n```spoiler Details\nx\n```"),
             None
+        );
+        // A prompt posted under another locale is recovered the same way
+        assert_eq!(
+            gate_body_from_content(
+                "**T**\n\nDeploy v1.2\n\n:check: 承認 · :cross_mark: 拒否\n\n```spoiler 詳細\nx\n```"
+            )
+            .as_deref(),
+            Some("Deploy v1.2")
         );
     }
 
