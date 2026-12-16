@@ -34,7 +34,7 @@ enabled = true
 text_format = "native"
 ```
 
-`text_format` accepts `plain` or `native` and defaults to `plain` for backward compatibility. The `native` mode sends the original Markdown source in the iLink text payload; whether formatting is rendered is determined by the WeChat client/API.
+`text_format` accepts `plain` or `native` and defaults to `plain` for backward compatibility. The `native` mode is an explicit raw-pass-through option, not a Tencent-compatible Markdown policy: it sends the original Markdown source in the iLink text payload, so Markdown images, H5/H6 headings, and some CJK emphasis may be displayed literally by receiving clients that do not support them. Whether formatting is rendered is determined by the WeChat client/API.
 
 ## WeCom (企业微信 / WeChat Work)
 
