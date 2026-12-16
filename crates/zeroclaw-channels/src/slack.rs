@@ -5993,6 +5993,7 @@ impl Channel for SlackChannel {
         let mut discovered_channels: Vec<String> = Vec::new();
         let mut last_discovery = Instant::now();
         let mut last_ts_by_channel: HashMap<String, String> = HashMap::new();
+        let mut need_readiness = poll;
         // Active thread tracker: thread_ts -> (channel_id, last_seen_reply_ts, last_activity)
         let mut active_threads: HashMap<String, (String, String, Instant)> = HashMap::new();
 
@@ -6076,6 +6077,34 @@ impl Channel for SlackChannel {
                 continue;
             }
 
+            // The supervisor holds delivery until receive readiness. Prove a
+            // multi-room sweep without filling that queue or advancing a cursor.
+            // Each subsequent normal fetch starts at the same bootstrap cursor.
+            if need_readiness && target_channels.len() > 1 {
+                for channel_id in &target_channels {
+                    let cursor = Self::ensure_poll_cursor(
+                        &mut last_ts_by_channel,
+                        channel_id,
+                        &Self::slack_now_ts(),
+                    );
+                    let params = vec![
+                        ("channel", channel_id.clone()),
+                        ("limit", "1".to_owned()),
+                        ("oldest", cursor),
+                    ];
+                    let history = self.fetch_history_with_retry(channel_id, &params).await;
+                    sweep_ok &= history
+                        .as_ref()
+                        .is_some_and(|data| data["ok"] == true && data["messages"].is_array());
+                }
+                if !sweep_ok {
+                    *self.inbound_health.lock() = InboundHealth::Unhealthy;
+                    continue;
+                }
+                *self.inbound_health.lock() =
+                    InboundHealth::ReceivingUntil(TokioInstant::now() + SLACK_POLL_STALL_TIMEOUT);
+                need_readiness = false;
+            }
             for channel_id in target_channels {
                 let had_cursor = last_ts_by_channel.contains_key(&channel_id);
                 let bootstrap_ts = Self::slack_now_ts();
@@ -6110,6 +6139,12 @@ impl Channel for SlackChannel {
                     continue;
                 };
 
+                if need_readiness && sweep_ok {
+                    *self.inbound_health.lock() = InboundHealth::ReceivingUntil(
+                        TokioInstant::now() + SLACK_POLL_STALL_TIMEOUT,
+                    );
+                    need_readiness = false;
+                }
                 if let Some(messages) = data.get("messages").and_then(|m| m.as_array()) {
                     // Register thread parents discovered in channel history for
                     // reply polling. `seen_threads` is independent and is
@@ -8168,6 +8203,124 @@ mod tests {
             );
         }
         assert_eq!(api.received_requests().await.unwrap().len(), 6);
+    }
+
+    /// Adapter-only timing probe. Use the actual polling interval, independent
+    /// tokens and a fresh adapter for each activation of the same alias.
+    #[tokio::test]
+    #[ignore = "loopback timing probe uses three real Slack polling intervals"]
+    async fn supervised_slack_polling_lifecycle_timing() {
+        use tokio_util::sync::CancellationToken;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let api = MockServer::start().await;
+        let auth = format!("{}/auth.test", api.uri());
+        Mock::given(method("GET"))
+            .and(path("/auth.test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true, "user_id": "U_BOT", "bot_id": "B_FIXTURE"
+            })))
+            .mount(&api)
+            .await;
+        let cfg = zeroclaw_config::schema::SlackConfig {
+            enabled: true,
+            bot_token: Some(unique_test_bot_token()),
+            channel_ids: vec!["D_FIXTURE".into()],
+            ..Default::default()
+        };
+        let parent = CancellationToken::new();
+        let mut retired: Vec<Arc<SlackChannel>> = Vec::new();
+        for cycle in 1..=3 {
+            let content = format!("probe {cycle}");
+            Mock::given(method("GET"))
+                .and(path("/conversations.history"))
+                .and(query_param("channel", "D_FIXTURE"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "ok": true, "messages": [{
+                        "ts": format!("9999999999.{cycle:06}"),
+                        "user": "U_PEER", "text": content
+                    }]
+                })))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&api)
+                .await;
+
+            let start = Instant::now();
+            assert!(SlackChannel::verify_listener_at(&cfg, &auth).await);
+            let preflight = start.elapsed();
+            let channel = Arc::new(
+                SlackChannel::new(
+                    cfg.resolved_bot_token().unwrap(),
+                    None,
+                    cfg.channel_ids.clone(),
+                    "fixture",
+                    Arc::new(|| vec!["U_PEER".into()]),
+                )
+                .with_api_base_url(api.uri())
+                .with_supervised_poll_health(),
+            );
+            // Keep display-name resolution local too. No users.info request.
+            channel.cache_sender_display_name("U_PEER", "Fixture");
+            assert_eq!(channel.listener_health(), Some(ListenerHealth::Pending));
+            let token = parent.child_token();
+            channel.set_cancel_token(token.clone());
+            assert!(!channel.uses_cancel_token());
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let worker = channel.clone();
+            let cancel = token.clone();
+            let task = zeroclaw_spawn::spawn!(async move {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {}
+                    _ = worker.listen(tx) => panic!("Slack listener ended before cancellation"),
+                }
+            });
+            let msg = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+                .await
+                .unwrap()
+                .expect("poll must deliver a message");
+            let delivery = start.elapsed();
+            assert_eq!(msg.channel_alias.as_deref(), Some("fixture"));
+            assert_eq!(msg.content, content);
+            assert_eq!(msg.sender, "Fixture");
+            assert_eq!(channel.listener_health(), Some(ListenerHealth::Healthy));
+            let stop = Instant::now();
+            token.cancel();
+            tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap();
+            let joined = stop.elapsed();
+            assert!(rx.recv().await.is_none());
+            assert!(!parent.is_cancelled());
+            retired.push(channel);
+            assert!(
+                retired
+                    .iter()
+                    .all(|old| old.listener_health() == Some(ListenerHealth::Unhealthy))
+            );
+            println!(
+                "slack_polling cycle={cycle} preflight_us={} first_delivery_us={} cancel_join_us={}",
+                preflight.as_micros(),
+                delivery.as_micros(),
+                joined.as_micros()
+            );
+        }
+        let requests = api.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| matches!(r.url.path(), "/auth.test" | "/conversations.history"))
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/conversations.history")
+                .count(),
+            3
+        );
     }
 
     #[tokio::test(start_paused = true)]

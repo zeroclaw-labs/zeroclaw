@@ -17585,6 +17585,33 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
 ) -> Result<()> {
+    let (owner, mut changes) = listener_updates::Owner::new(cancel.clone());
+    let mut first = None;
+    // An empty daemon parks before provider, memory, tool and adapter
+    // construction. The writer wakes it only after one verified save.
+    let empty = !authority.live_handle().read().channels.has_any_enabled();
+    #[cfg(test)]
+    let empty = empty && CHANNEL_STARTUP_PROBE.try_with(|_| ()).is_err();
+    if empty {
+        let guard = tokio::select! {
+            biased;
+            _=cancel.cancelled()=>return Ok(()),
+            guard=authority.lock_config_writer()=>guard,
+        };
+        if !authority.live_handle().read().channels.has_any_enabled() {
+            authority.register_listener_owner(owner.clone());
+            drop(guard);
+            first = tokio::select! {
+                biased;
+                _=cancel.cancelled()=>return Ok(()),
+                value=changes.recv()=>value,
+            };
+            if first.is_none() {
+                return Ok(());
+            }
+        }
+    }
+
     let plugin_webhook_registry_lease = plugin_webhooks
         .as_ref()
         .map(|registry| registry.start_generation());
@@ -17604,6 +17631,10 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
              (complete onboarding at /onboard or set \
              [providers.models.<type>.<alias>] model = \"...\" and reload)."
         );
+        // A parked writer must never enqueue to an abandoned receiver.
+        drop(changes);
+        drop(owner);
+        drop(first);
         cancel.cancelled().await;
         return Ok(());
     }
@@ -18095,6 +18126,10 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                     "No active channels to supervise (none configured or all disabled). \
                      Waiting for reload signal."
                 );
+                // A parked writer must never enqueue to an abandoned receiver.
+                drop(changes);
+                drop(owner);
+                drop(first);
                 cancel.cancelled().await;
                 return Ok(());
             }
@@ -18358,6 +18393,23 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     .with_agent_lifecycle(authority.agent_lifecycle())
     .with_execution_capability(authority.execution_capability());
 
+    let mut installation = listener_updates::Installation::new(
+        authority.clone(),
+        listeners,
+        prepared_channels,
+        router,
+        live_handles,
+        listener_tools,
+    );
+    let starting = installation
+        .prepare_first(&config, first.as_ref(), &cancel)
+        .await;
+    if starting.is_none()
+        && let Some(command) = first.take()
+    {
+        installation.discard_first(command).await;
+    }
+
     // Retirement holds this same lock while clearing the registry and draining
     // startup. Cancellation must release this wait to avoid a lock/drain cycle.
     let config_write_lock = zeroclaw_config::write_lock::shared_config_write_lock();
@@ -18371,17 +18423,12 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     if cancel.is_cancelled() {
         return Ok(());
     }
-    let (owner, mut changes) = listener_updates::Owner::new(cancel.clone());
-    let mut installation = listener_updates::Installation::new(
-        authority.clone(),
-        listeners,
-        prepared_channels,
-        router.clone(),
-        live_handles,
-        listener_tools,
-    );
-    let (inbox, mut routes) = installation.launch(&owner, &config);
+    let (inbox, mut routes) = installation.launch(&owner, &config, starting);
+    let router = routes.initial_router();
     authority.register_listener_owner(owner.clone());
+    if let Some(command) = first {
+        command.receipt.complete(true);
+    }
     drop(publication_guard);
     zeroclaw_runtime::health::mark_component_ok("channels");
     println!("  Listening for messages... (Ctrl+C to stop)");
