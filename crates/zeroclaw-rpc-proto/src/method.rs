@@ -136,6 +136,12 @@ pub enum Method {
 
     // Certificates (mTLS client-cert lifecycle)
     CertRenew,
+    /// Redeem the presenting device's refresh grant. Admitted by the
+    /// certificate, not by `initialize`.
+    OidcRefresh,
+    /// Delete the presenting device's refresh grant. Admitted by the
+    /// certificate, not by `initialize`.
+    OidcSignOut,
 
     SopsList,
     SopsGet,
@@ -265,6 +271,8 @@ impl Method {
         (Method::QuickstartApply, "quickstart/apply"),
         (Method::QuickstartDismiss, "quickstart/dismiss"),
         (Method::CertRenew, "cert/renew"),
+        (Method::OidcRefresh, "auth/refresh"),
+        (Method::OidcSignOut, "auth/sign_out"),
         (Method::SopsList, "sops/list"),
         (Method::SopsGet, "sops/get"),
         (Method::SopsGraph, "sops/graph"),
@@ -471,6 +479,8 @@ impl Method {
 
             // Transport-authenticated certificate renewal
             M::CertRenew => (Untyped, Untyped),
+            M::OidcRefresh => (Typed("OidcDeviceAuthParams"), Typed("OidcRefreshResult")),
+            M::OidcSignOut => (Typed("OidcDeviceAuthParams"), Typed("OidcSignOutResult")),
 
             // SOPs
             M::SopsList => (None, Untyped),
