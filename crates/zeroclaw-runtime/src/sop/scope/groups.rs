@@ -94,7 +94,7 @@ mod tests {
             None,
             false,
             None,
-            Some(engine),
+            Some(engine.into()),
             None,
             None,
         )

@@ -205,19 +205,52 @@ async fn apply_reserved(
     // committed config without its publication, and a post-commit
     // personality failure still publishes the committed config while the
     // truthful errors reach the caller below.
-    let task =
-        zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(Box::pin(async move {
+    let task = zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(Box::pin(
+        async move {
+            let refresh_fence = match authorization.prepare_device_refresh_fence(&working) {
+                Ok(fence) => fence,
+                Err(error) => {
+                    return (
+                        false,
+                        (
+                            Err(vec![QuickstartError {
+                                step: QuickstartStep::Agent,
+                                field: String::new(),
+                                message: format!(
+                                    "provider binding change refused; device refresh grants could not be fenced: {error:#}"
+                                ),
+                            }]),
+                            None,
+                        ),
+                    );
+                }
+            };
             let mut completion = zeroclaw_runtime::quickstart::complete_staged_apply_as_commit(
                 staged, &commit, revision,
             )
             .await;
             let published = completion.published;
             if published {
-                authorization.publish_persisted(&commit.current_config());
+                let accepted = commit.current_config();
+                let accepted_policy = authorization.publish_persisted_result(&accepted);
+                if accepted_policy.is_ok()
+                    && let Some(fence) = refresh_fence
+                    && let Err(error) =
+                        authorization.finalize_device_refresh_fence(fence, &accepted)
+                {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({ "error": format!("{error:#}") })),
+                        "device refresh fence could not be finalized; affected refresh stays unavailable"
+                    );
+                }
             }
             completion.release_config_commit(commit);
             (published, completion.finish_for_response().await)
-        }));
+        },
+    ));
     let (published, (result, detail)) = match task.await {
         Ok(result) => result,
         Err(e) => {
