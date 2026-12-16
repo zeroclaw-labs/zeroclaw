@@ -691,10 +691,16 @@ impl SqliteMemory {
         let bytes = vector::vec_to_bytes(&embedding);
 
         // Store in cache + LRU eviction (offloaded to blocking thread)
+        let current = self.embedder.clone();
         let conn = self.conn.clone();
         let cache_max = self.cache_max as i64;
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let conn = conn.lock();
+            // Serialize with swap_embedder. A late result still belongs to its
+            // caller, but must never populate the new provider's cache.
+            if !Arc::ptr_eq(&current.read(), &embedder) {
+                return Ok(());
+            }
             conn.execute(
                 "INSERT OR REPLACE INTO embedding_cache (content_hash, embedding, created_at, accessed_at)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -1478,13 +1484,16 @@ impl SqliteMemory {
     /// holders observe the new embedder on their next embed without rebuilding
     /// the handle.
     pub(crate) fn swap_embedder(&self, embedder: Arc<dyn EmbeddingProvider>) {
+        // Publish the new provider and invalidate old entries under the same
+        // connection lock used by cache reads and writes.
+        let conn = self.conn.lock();
         *self.embedder.write() = embedder;
         // `embedding_cache` is keyed by content hash only, so every cached
         // vector belongs to the *previous* provider/model/dimensions. Drop the
         // cache on swap so the next embed goes through the new embedder instead
         // of returning a stale vector. Best-effort - a cache-clear failure must
         // not block the swap.
-        if let Err(e) = self.conn.lock().execute("DELETE FROM embedding_cache", []) {
+        if let Err(e) = conn.execute("DELETE FROM embedding_cache", []) {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -4334,6 +4343,35 @@ mod tests {
             1,
             "cache must have been invalidated so the new provider is called"
         );
+    }
+
+    #[tokio::test]
+    async fn swap_embedder_ignores_late_cache_writes() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let (_tmp, mem) = temp_sqlite();
+        let first = Arc::new(PausedKeyedEmbedding::default());
+        let next = Arc::new(StubEmbedding::new(4, 0.9));
+        mem.swap_embedder(first.clone());
+
+        let swap = async {
+            first.started.notified().await;
+            mem.swap_embedder(next.clone());
+            let fresh = mem.get_or_compute_embedding(OLD_TEXT).await;
+            first.resume.notify_one();
+            fresh
+        };
+        let (late, fresh) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(mem.get_or_compute_embedding(OLD_TEXT), swap)
+        })
+        .await?;
+        let fresh = fresh?;
+        assert_eq!(fresh, Some(vec![0.9; 4]));
+        assert_eq!(late?, Some(vec![1.0, 0.0, 0.0, 0.0]));
+
+        assert_eq!(mem.get_or_compute_embedding(OLD_TEXT).await?, fresh);
+        assert_eq!(next.calls.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 
     #[test]
