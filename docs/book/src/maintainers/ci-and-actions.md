@@ -191,6 +191,8 @@ Triggered on tag push (and `workflow_dispatch`); builds and publishes versioned 
 
 Runs on pull requests that move the `docs/book/po` submodule gitlink, change `.gitmodules`, or change this workflow. It checks out the catalogues at the pinned submodule commit and fails if that commit holds no `.po` files, if any catalogue fails `msgfmt --check-format`, or if any catalogue's set of source strings (`msgid` entries) differs from the others. `scripts/release/bump-version.sh` leaves the pin alone. After the version bump, `scripts/release/refresh-translations.sh` tags the catalogues and pins the gitlink to that tag (see [Release Runbook → Refresh and pin translations](./release-runbook.md#refresh-and-pin-translations)), and this check validates that pin before it merges.
 
+When the PR changes the gitlink relative to the merge commit's first parent, the workflow also runs the strict `mdbook check --release-examples` checks. A workflow-only change keeps validating the existing pin with the original format and parity checks.
+
 ### Docker Image PR Check (`docker-image-pr.yml`)
 
 Runs only when Docker image, Compose, or release-Docker context files change. It validates the merged default-plus-Alpine Compose configuration and, for changes beyond Compose-only edits, builds the default and Debian prebuilt smoke images plus the source Dockerfiles without pushing them. When the only Docker-path change is `release-stable-manual.yml`, it builds just the prebuilt smoke images: the release workflow's Docker job packages prebuilt binaries through `scripts/ci/prepare_docker_context.sh`, which those images exercise, and it never consumes the source Dockerfiles. A diff that also touches any source-image input (a Dockerfile, the Containerfile, Compose files, `.dockerignore`, the config template, the Docker context scripts, or this workflow) still builds the full source matrix. The default and Alpine source images build for `linux/amd64` and `linux/arm64`; the Debian source image builds for `linux/amd64`. Separate Alpine and Debian `linux/amd64` lanes enable `plugins-wasm-runtime-only` so their builder contexts continuously prove that the repository WIT contract is available to plugin-enabled source builds.
@@ -293,6 +295,18 @@ execution is not Ubuntu22 ARM64 runtime proof. ARM32, companion execution,
 Darwin, MUSL, Android, Windows, Stable's full matrix, and release
 readiness require their own evidence. A source change alone proves none of
 these runtime results.
+
+### macOS sidecar timing trial (`macos-sidecar-trial.yml`)
+
+For [#11839](https://github.com/zeroclaw-labs/zeroclaw/issues/11839), run **macOS sidecar timing trial** manually on a reviewed revision with an agreed runner budget. Each dispatch uses one Linux dashboard build, three concurrent macOS builds, a macOS join job and a Linux report. The trial uses standard hosted runners with no restored Cargo caches. It has no publishing permissions or Apple credentials.
+
+All three builds consume one dashboard and use the same locked `dist` release recipe with `embedded-web`. The control calls the production universal helper. Two separate jobs call it once per target, using the same macOS runner class as the control. The join checks both producer receipts and thin architectures before `lipo`. Both universal binaries must serve the dashboard from an empty directory. Temporary workflow artifacts expire after one day.
+
+Rerun **all jobs** for another sample. GitHub can list retained jobs under the latest attempt even when only the report ran again. The report checks the original dashboard receipt and rejects timings carried over from an earlier attempt.
+
+Use the report from at least three complete runs on the same commit. Compare median elapsed time saved, total macOS job-seconds and queue delays. The elapsed clock begins when the dashboard finishes. Parallel overhead includes queue, setup, artifact transfer, join and smoke time outside the longer slice stage. Investigate delays over ten minutes. Reject the change if median savings are under 30 minutes, the runner budget is exceeded or any payload check fails.
+
+The trial ends before Tauri packaging. A separate reviewed change must demonstrate signing, notarization and installer parity before adoption. To stop the experiment, stop dispatching it. Stable does not consume these artifacts.
 
 ### Cross-Platform Clippy (`cross-platform-clippy.yml`)
 
@@ -464,13 +478,14 @@ All third-party refs are pinned to a full commit SHA with a trailing version com
 | Action | Used in | Purpose |
 |---|---|---|
 | `actions/checkout` (`v6.0.2`) | Most workflows | Repository checkout |
+| `dtolnay/rust-toolchain` (`stable`) | `validate-translations-pin.yml` | Build the release example checker only for a changed translation pin |
 | `actions/cache` (`v4.2.3`, `v5.0.5`) | `docker-image-pr.yml`, `tweet-release.yml` | Generic dependency and Trivy database caching |
-| `actions/setup-node` (`v7.0.0`) | `ci-sbom.yml`, `ci.yml`, `cross-platform-build-manual.yml`, `daily-npm-audit.yml`, `pub-crates.yml`, `release-stable-manual.yml` | Node toolchain for npm SBOM generation, web tests/audit, and web/desktop builds |
-| `actions/upload-artifact` (`v7.0.1`) | `release-stable-manual.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | Upload build artifacts and Trivy SARIF handoff artifacts |
-| `actions/download-artifact` (`v8.0.1`) | `release-stable-manual.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml` | Download build artifacts and Trivy SARIF handoff artifacts |
+| `actions/setup-node` (`v7.0.0`) | `ci-sbom.yml`, `ci.yml`, `cross-platform-build-manual.yml`, `daily-npm-audit.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml` | Node toolchain for npm SBOM generation, web tests/audit, and web/desktop builds |
+| `actions/upload-artifact` (`v7.0.1`) | `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | Upload build artifacts and Trivy SARIF handoff artifacts |
+| `actions/download-artifact` (`v8.0.1`) | `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml` | Download build artifacts and Trivy SARIF handoff artifacts |
 | `actions/attest` (`v4.2.2`) | `release-stable-manual.yml` | Generate GitHub-hosted Build Level 2 provenance for release assets |
 | `actions/labeler` (`v6.1.0`) | `pr-path-labeler.yml` | Apply path/scope labels from `.github/labeler.yml` |
-| `dtolnay/rust-toolchain` (`stable`, `v1`) | `ci.yml`, `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `daily-audit.yml`, `desktop-check.yml`, `docs-deploy.yml`, `codeql.yml` | Install Rust toolchain |
+| `dtolnay/rust-toolchain` (`stable`, `v1`) | `ci.yml`, `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `daily-audit.yml`, `desktop-check.yml`, `docs-deploy.yml`, `codeql.yml` | Install Rust toolchain |
 | `Swatinem/rust-cache` (`v2.9.2`) | `ci.yml` (GitHub-hosted composite path and direct Blacksmith Windows recovery), `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `desktop-check.yml`, `docs-deploy.yml` | Cargo build/dependency caching on GitHub-hosted runners and Blacksmith Windows recovery |
 | `useblacksmith/rust-cache` (`v3.0.1`) | `ci.yml` (Blacksmith path of `./.github/actions/rust-cache`) | Cargo build/dependency caching on Blacksmith sticky disk; selected by the `use-blacksmith: 'true'` input each Blacksmith compile job passes to the composite (a checked-in constant) |
 | `docker/setup-buildx-action` (`v3.11.1`, `v4.0.0`) | `release-stable-manual.yml`, `docker-publish.yml` | Docker Buildx setup |
