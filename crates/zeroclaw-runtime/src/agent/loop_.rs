@@ -728,7 +728,7 @@ pub(crate) fn merge_sop_step_exclusions(
     excluded: &mut Vec<String>,
     tools_registry: &[Box<dyn Tool>],
     activated_tools: Option<&Arc<std::sync::Mutex<crate::tools::ActivatedToolSet>>>,
-    sop_step_scope: Option<&crate::sop::active_scope::HeadlessStepScope>,
+    sop_step_scope: Option<&dyn crate::ports::sop::StepScopeFilter>,
 ) {
     let Some(scope) = sop_step_scope else {
         return;
@@ -1458,7 +1458,7 @@ pub struct AgentRunOverrides {
     /// turn. Also `Some` on a child run started from inside such a step, which
     /// inherits the step's boundary rather than rebuilding the agent's full
     /// surface. `None` for every ordinary agent run.
-    pub sop_step_scope: Option<crate::sop::active_scope::HeadlessStepScope>,
+    pub sop_step_scope: Option<crate::ports::sop::ActiveStepScopeHandle>,
 }
 
 fn agent_provider_composite(
@@ -1853,16 +1853,14 @@ pub async fn run_with_capability_source(
             == crate::composition::RegistryConstruction::NativeCompat
             && config.sop.runtime_enabled()
         {
-            let (engine, audit) = crate::sop::build_sop_engine_with_capability(
-                config.sop.clone(),
-                &config.decision_models,
-                &config.data_dir,
-                &config.install_root_dir(),
+            match crate::ports::sop::sop_port().build_sop_engine(
+                &config,
                 Arc::clone(&mem),
-                Default::default(),
                 execution_capability.clone(),
-            );
-            (Some(engine), Some(audit))
+            ) {
+                Some((engine, audit)) => (Some(engine), Some(audit)),
+                None => (None, None),
+            }
         } else {
             (None, None)
         };
@@ -2238,7 +2236,7 @@ pub async fn run_with_capability_source(
                 &mut excluded,
                 &tools_registry,
                 activated_handle.as_ref(),
-                sop_step_scope.as_ref(),
+                sop_step_scope.as_deref(),
             );
             excluded
         };
@@ -2343,7 +2341,7 @@ pub async fn run_with_capability_source(
                     &mut excluded,
                     &tools_registry,
                     activated_handle.as_ref(),
-                    sop_step_scope.as_ref(),
+                    sop_step_scope.as_deref(),
                 );
                 excluded
             };
@@ -2472,7 +2470,7 @@ pub async fn run_with_capability_source(
                     &mut excluded,
                     &tools_registry,
                     activated_handle.as_ref(),
-                    sop_step_scope.as_ref(),
+                    sop_step_scope.as_deref(),
                 );
                 excluded
             };
@@ -3012,7 +3010,7 @@ pub async fn run_with_capability_source(
                         &mut excluded,
                         &tools_registry,
                         activated_handle.as_ref(),
-                        sop_step_scope.as_ref(),
+                        sop_step_scope.as_deref(),
                     );
                     excluded
                 };
@@ -4027,16 +4025,14 @@ async fn process_message_inner(
             == crate::composition::RegistryConstruction::NativeCompat
             && config.sop.runtime_enabled()
         {
-            let (engine, audit) = crate::sop::build_sop_engine_with_capability(
-                config.sop.clone(),
-                &config.decision_models,
-                &config.data_dir,
-                &config.install_root_dir(),
+            match crate::ports::sop::sop_port().build_sop_engine(
+                &config,
                 Arc::clone(&mem),
-                Default::default(),
                 execution_capability.clone(),
-            );
-            (Some(engine), Some(audit))
+            ) {
+                Some((engine, audit)) => (Some(engine), Some(audit)),
+                None => (None, None),
+            }
         } else {
             (None, None)
         };
