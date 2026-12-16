@@ -1091,9 +1091,9 @@ mod tests {
             duration: Duration::ZERO,
             receipt: None,
         }).collect();
-        let sink = crate::sop::executor::new_step_call_sink();
+        let sink = crate::ports::sop::new_step_call_sink();
         let mut results = (0..calls.len()).map(|_| None).collect::<Vec<_>>();
-        crate::sop::executor::scope_step_call_sink(Arc::clone(&sink), async {
+        crate::ports::sop::scope_step_call_sink(Arc::clone(&sink), async {
             record_executed_outcomes(
                 &ctx,
                 &(0..calls.len()).collect::<Vec<_>>(),
@@ -1107,7 +1107,7 @@ mod tests {
             .await;
         })
         .await;
-        let captured = crate::sop::executor::drain_step_calls(&sink);
+        let captured = crate::ports::sop::drain_step_calls(&sink);
         assert_eq!(captured.len(), 1);
         assert_eq!(captured[0].tool, "ordinary_tool");
         assert_eq!(captured[0].args, serde_json::json!({"value": "public"}));

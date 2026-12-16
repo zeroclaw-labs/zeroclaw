@@ -731,7 +731,7 @@ pub(crate) fn merge_sop_step_exclusions(
     excluded: &mut Vec<String>,
     tools_registry: &[Box<dyn Tool>],
     activated_tools: Option<&Arc<std::sync::Mutex<crate::tools::ActivatedToolSet>>>,
-    sop_step_scope: Option<&crate::sop::active_scope::HeadlessStepScope>,
+    sop_step_scope: Option<&dyn crate::ports::sop::StepScopeFilter>,
 ) {
     let Some(scope) = sop_step_scope else {
         return;
@@ -1482,7 +1482,7 @@ pub struct AgentRunOverrides {
     /// turn. Also `Some` on a child run started from inside such a step, which
     /// inherits the step's boundary rather than rebuilding the agent's full
     /// surface. `None` for every ordinary agent run.
-    pub sop_step_scope: Option<crate::sop::active_scope::HeadlessStepScope>,
+    pub sop_step_scope: Option<crate::ports::sop::ActiveStepScopeHandle>,
 }
 
 fn agent_provider_composite(
@@ -1577,9 +1577,9 @@ pub fn run(
     origin: TurnOrigin,
     overrides: AgentRunOverrides,
 ) -> impl std::future::Future<Output = Result<String>> + '_ {
-    run_inner(
+    run_with_capability_source(
         config,
-        None,
+        AgentCapabilitySource::FromConfig(RuntimeCapabilities::config_backed),
         None,
         agent_alias,
         message,
@@ -1619,9 +1619,9 @@ pub async fn run_with_capabilities(
     origin: TurnOrigin,
     overrides: AgentRunOverrides,
 ) -> Result<String> {
-    run_inner(
+    run_with_capability_source(
         config,
-        Some(capabilities),
+        AgentCapabilitySource::Supplied(capabilities),
         principal,
         agent_alias,
         message,
@@ -1638,10 +1638,21 @@ pub async fn run_with_capabilities(
     .await
 }
 
+/// How to obtain capabilities for one agent run.
+pub enum AgentCapabilitySource {
+    /// Reuse a set already assembled by the caller.
+    Supplied(RuntimeCapabilities),
+    /// Build once from the effective configuration after execution admission.
+    FromConfig(fn(&Config) -> RuntimeCapabilities),
+}
+
+/// Run with an application-selected capability source. Admission can replace the
+/// caller's configuration. Resolve the source only after revalidation, alias
+/// checks and per-run restrictions, so it sees the same settings as the turn.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-async fn run_inner(
+pub async fn run_with_capability_source(
     mut config: Config,
-    capabilities: Option<RuntimeCapabilities>,
+    source: AgentCapabilitySource,
     principal: Option<PrincipalId>,
     agent_alias: &str,
     message: Option<String>,
@@ -1678,7 +1689,10 @@ async fn run_inner(
     if overrides.suppress_memory_auto_save {
         config.memory.auto_save = false;
     }
-    let capabilities = capabilities.unwrap_or_else(|| RuntimeCapabilities::config_backed(&config));
+    let capabilities = match source {
+        AgentCapabilitySource::Supplied(capabilities) => capabilities,
+        AgentCapabilitySource::FromConfig(build) => build(&config),
+    };
     let agent = resolved_agent_for_turn(&config, agent_alias)?;
     crate::agent::thinking::validate_thinking_config(&agent.resolved.thinking);
     let risk_profile = config
@@ -1823,16 +1837,14 @@ async fn run_inner(
             == crate::composition::RegistryConstruction::NativeCompat
             && config.sop.runtime_enabled()
         {
-            let (engine, audit) = crate::sop::build_sop_engine_with_capability(
-                config.sop.clone(),
-                &config.decision_models,
-                &config.data_dir,
-                &config.install_root_dir(),
+            match crate::ports::sop::sop_port().build_sop_engine(
+                &config,
                 Arc::clone(&mem),
-                Default::default(),
                 execution_capability.clone(),
-            );
-            (Some(engine), Some(audit))
+            ) {
+                Some((engine, audit)) => (Some(engine), Some(audit)),
+                None => (None, None),
+            }
         } else {
             (None, None)
         };
@@ -2208,7 +2220,7 @@ async fn run_inner(
                 &mut excluded,
                 &tools_registry,
                 activated_handle.as_ref(),
-                sop_step_scope.as_ref(),
+                sop_step_scope.as_deref(),
             );
             excluded
         };
@@ -2313,7 +2325,7 @@ async fn run_inner(
                     &mut excluded,
                     &tools_registry,
                     activated_handle.as_ref(),
-                    sop_step_scope.as_ref(),
+                    sop_step_scope.as_deref(),
                 );
                 excluded
             };
@@ -2442,7 +2454,7 @@ async fn run_inner(
                     &mut excluded,
                     &tools_registry,
                     activated_handle.as_ref(),
-                    sop_step_scope.as_ref(),
+                    sop_step_scope.as_deref(),
                 );
                 excluded
             };
@@ -2952,7 +2964,7 @@ async fn run_inner(
                         &mut excluded,
                         &tools_registry,
                         activated_handle.as_ref(),
-                        sop_step_scope.as_ref(),
+                        sop_step_scope.as_deref(),
                     );
                     excluded
                 };
@@ -3979,16 +3991,14 @@ async fn process_message_inner(
             == crate::composition::RegistryConstruction::NativeCompat
             && config.sop.runtime_enabled()
         {
-            let (engine, audit) = crate::sop::build_sop_engine_with_capability(
-                config.sop.clone(),
-                &config.decision_models,
-                &config.data_dir,
-                &config.install_root_dir(),
+            match crate::ports::sop::sop_port().build_sop_engine(
+                &config,
                 Arc::clone(&mem),
-                Default::default(),
                 execution_capability.clone(),
-            );
-            (Some(engine), Some(audit))
+            ) {
+                Some((engine, audit)) => (Some(engine), Some(audit)),
+                None => (None, None),
+            }
         } else {
             (None, None)
         };
@@ -25724,7 +25734,7 @@ mod capability_entry_point_tests {
             &self,
             _tx: tokio::sync::mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
         ) -> anyhow::Result<()> {
-            panic!("run_inner must read the child's actual stdin")
+            panic!("the agent loop must read the child's actual stdin")
         }
     }
 

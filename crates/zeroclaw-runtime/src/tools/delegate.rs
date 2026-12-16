@@ -1065,17 +1065,6 @@ impl DelegateTool {
         self
     }
 
-    /// Set the delegation chain above this tool's `caller_alias`, root caller
-    /// first. Bounded sub-delegate constructions derive it from their parent
-    /// tool via `lineage`; this setter is for tests and other manual assembly.
-    pub fn with_originator_chain(
-        mut self,
-        chain: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Self {
-        self.originator_chain = chain.into_iter().map(Into::into).collect();
-        self
-    }
-
     /// The full caller chain of any task this tool starts, root first and
     /// ending with this tool's own caller identity. Used both to stamp
     /// background task rows and to build the nested sub-delegate tool's
@@ -3918,7 +3907,7 @@ impl DelegateTool {
         // Captured here and restored inside the task: a background delegation
         // leaves the caller's task, and with it the SOP step scope this call was
         // made under. Backgrounding the work must not widen what it may do.
-        let parent_step_scope = crate::sop::active_scope::active_headless_step_scope();
+        let parent_step_scope = crate::ports::sop::active_step_scope();
         let __zc_delegate_alias = agent_name_owned.clone();
 
         // Build the target's cost-tracking context BEFORE the detached spawn
@@ -3958,7 +3947,7 @@ impl DelegateTool {
                 scope_delegate_session_context(
                     parent_session_key,
                     parent_session_id,
-                    crate::sop::active_scope::with_inherited_headless_step_scope(
+                    crate::ports::sop::with_inherited_step_scope(
                         parent_step_scope,
                         // Detached receipt scope: the launching turn's generator with a
                         // fresh per-task collector; nothing appends to the launching
@@ -4263,7 +4252,7 @@ impl DelegateTool {
         // target runs on its own spawned task, which does not inherit the SOP
         // step scope this call was made under. Fanning work out must not widen
         // it any more than backgrounding it does.
-        let parent_step_scope = crate::sop::active_scope::active_headless_step_scope();
+        let parent_step_scope = crate::ports::sop::active_step_scope();
 
         // Spawn all agents concurrently
         let mut handles = Vec::with_capacity(agent_names.len());
@@ -4393,7 +4382,7 @@ impl DelegateTool {
                         inherited_budget,
                         TOOL_LOOP_THREAD_ID.scope(
                             thread_scope,
-                            crate::sop::active_scope::with_inherited_headless_step_scope(
+                            crate::ports::sop::with_inherited_step_scope(
                                 step_scope,
                                 scope_delegate_session_context(
                                     session_key,
@@ -5702,7 +5691,7 @@ impl DelegateTool {
         // knows about the step. Handing work to another agent is not a way to
         // run what the step denied — including the SOP control tools, which
         // would otherwise let the target drive the very run it is a step of.
-        if let Some(scope) = crate::sop::active_scope::active_headless_step_scope() {
+        if let Some(scope) = crate::ports::sop::active_step_scope() {
             let names: Vec<String> = sub_tools.iter().map(|t| t.name().to_string()).collect();
             let excluded = scope.excluded(&names);
             sub_tools.retain(|tool| {
