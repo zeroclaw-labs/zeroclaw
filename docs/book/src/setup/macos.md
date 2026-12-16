@@ -22,7 +22,7 @@ curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/insta
 
 </div>
 
-The [canonical installation paths](../getting-started/quickstart.md#install) explain the fast and guided routes, source fallback, app selection, PATH handoff, and the next Quickstart step.
+The [canonical installation paths](../getting-started/quickstart.md#install) explain the fast and guided routes, explicit source builds, app selection, PATH handoff, and the next Quickstart step.
 
 ### Homebrew
 
@@ -199,7 +199,7 @@ rm -rf ~/.zeroclaw ~/.config/zeroclaw
 
 - **Homebrew config path mismatch.** The `brew services` daemon reads config from `$HOMEBREW_PREFIX/var/zeroclaw/`, not `~/.zeroclaw/`. If your service is reading stale config, check which one the daemon sees and set `ZEROCLAW_WORKSPACE` accordingly.
 - **First launch of the browser tool** downloads Chromium (~150 MB) via Playwright.
-- **Apple Silicon and Intel:** the bootstrap script detects the architecture and uses a matching prebuilt release artifact when one is available. If the release has no matching artifact, it falls back to a source build. Homebrew selects the appropriate package for the host.
+- **Apple Silicon and Intel:** the bootstrap script detects the architecture and uses a matching prebuilt release artifact when one is available. If the release has no matching artifact, the installer stops. Use `--source` to compile locally. Homebrew selects the appropriate package for the host.
 
 ## Next
 
