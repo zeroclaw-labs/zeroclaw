@@ -8,6 +8,7 @@
 // read and saved.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import PersonalityGenerator from './PersonalityGenerator';
 import MarkdownEditor from '@/components/MarkdownEditor';
 import ReactMarkdown from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
@@ -152,7 +153,7 @@ export default function PersonalityEditor({ agent }: Props) {
     async (filename: string) => {
       try {
         const file = await getPersonalityFile(filename, agent);
-        setBuffers((prev) => ({
+        setBuffers((prev) => prev[filename] ? prev : ({
           ...prev,
           [filename]: {
             loaded: file.content,
@@ -338,6 +339,43 @@ export default function PersonalityEditor({ agent }: Props) {
       <p className="text-sm" style={{ color: 'var(--pc-text-muted)' }}>
         {t('personality.editor_intro')}
       </p>
+
+      {agent && (
+        <PersonalityGenerator
+          agent={agent}
+          prepare={async () => {
+            const files = await Promise.all(
+              (['IDENTITY.md', 'SOUL.md'] as const).map((file) => getPersonalityFile(file, agent)),
+            );
+            setBuffers((prev) => {
+              const next = { ...prev };
+              for (const file of files) {
+                next[file.filename] ??= {
+                  loaded: file.content, draft: file.content, loadedMtimeMs: file.mtime_ms,
+                  exists: file.exists, truncated: file.truncated,
+                };
+              }
+              return next;
+            });
+          }}
+          disabled={saving || !!conflict}
+          onStage={(draft) => {
+            const identity = buffers['IDENTITY.md'];
+            const soul = buffers['SOUL.md'];
+            if (!identity || !soul) return false;
+            if ([identity, soul].some((b) => b.draft !== b.loaded)
+                && !window.confirm(t('personality.replace_edits'))) return false;
+            setBuffers((prev) => ({
+              ...prev,
+              'IDENTITY.md': { ...identity, draft: draft.identity },
+              'SOUL.md': { ...soul, draft: draft.soul },
+            }));
+            setActive('IDENTITY.md');
+            setPreview(false);
+            return true;
+          }}
+        />
+      )}
 
       <div
         className="flex flex-wrap gap-1 border-b"

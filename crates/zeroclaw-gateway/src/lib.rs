@@ -10,6 +10,7 @@ pub mod api_oidc;
 mod api_oidc_enroll;
 pub mod api_pairing;
 pub mod api_personality;
+mod personality_draft;
 pub mod api_plugins;
 pub mod api_quickstart;
 pub mod api_sections;
@@ -936,6 +937,7 @@ impl DashboardFeed {
 /// whatever its URL prefix.
 fn config_admin_router(route_auth: principal_gate::ConfigRouteAuth) -> Router<AppState> {
     Router::new()
+        .route("/api/personality/draft", post(personality_draft::generate))
         .route(
             "/api/config",
             get(api_config::handle_config_get)
