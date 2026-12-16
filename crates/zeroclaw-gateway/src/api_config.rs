@@ -494,8 +494,9 @@ async fn persist_and_swap_retaining(
     let controls = state.reload_tx.clone();
     let task =
         zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(Box::pin(async move {
+            let mut guard = guard;
             let prepared = persist_and_swap_prepared(
-                &guard,
+                &mut guard,
                 Arc::clone(&pending_reload),
                 controls,
                 new_config,
@@ -628,7 +629,7 @@ mod test_pre_save_pause_gate {
     )
 )]
 async fn persist_and_swap_prepared(
-    commit: &ConfigWriteGuard,
+    commit: &mut ConfigWriteGuard,
     pending_reload: Arc<std::sync::atomic::AtomicBool>,
     reload_controls: Option<zeroclaw_runtime::daemon::GatewayReloadControls>,
     mut new_config: zeroclaw_config::schema::Config,
@@ -649,13 +650,13 @@ async fn persist_and_swap_prepared(
             format!("authorization policy would not compile: {e}"),
         )));
     }
-    let (channel_generation_changed, telegram_rotation) = {
+    let (channel_generation_changed, channel_update) = {
         let current = commit.current_config();
         let changed =
             channel_generation_projection(&current) != channel_generation_projection(&new_config);
-        let rotation = if changed && reload_controls.is_some() {
+        let update = if changed && reload_controls.is_some() {
             commit
-                .prepare_telegram_rotation(&current, &new_config)
+                .prepare_channel_update(&current, &new_config)
                 .await
                 .map_err(|reason| {
                     error_response(ConfigApiError::new(ConfigApiCode::ValidationFailed, reason))
@@ -663,7 +664,7 @@ async fn persist_and_swap_prepared(
         } else {
             None
         };
-        (changed && rotation.is_none(), rotation)
+        (changed && update.is_none(), update)
     };
     let prepared_channel_generation = if channel_generation_changed {
         match reload_controls {
@@ -722,7 +723,7 @@ async fn persist_and_swap_prepared(
     let port_applied = commit
         .publish_with_gateway_port(revision, new_config, port)
         .map_err(|e| error_response(config_commit_publish_error(e)))?;
-    if let Some(activate) = telegram_rotation {
+    if let Some(activate) = channel_update {
         activate();
     } else if !port_applied {
         pending_reload.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1997,8 +1998,9 @@ async fn delete_agent_cascade(
             // Save the prepared config and install the matching live snapshot;
             // a true pre-commit save error rolls back disk state and ends this
             // task with the reservation uncommitted and generations unchanged.
+            let mut guard = guard;
             let prepared = persist_and_swap_prepared(
-                &guard,
+                &mut guard,
                 pending_reload.clone(),
                 reload_controls,
                 working.clone(),
@@ -2757,9 +2759,10 @@ async fn rename_agent_cascade(
         // and ends this task with both reservations uncommitted and
         // generations unchanged. A resume run (config already committed
         // `from -> to` by a prior crashed attempt) skips the persist.
+        let mut guard = guard;
         let prepared = if !skip_persist {
             persist_and_swap_prepared(
-                &guard,
+                &mut guard,
                 pending_reload.clone(),
                 reload_controls,
                 working.clone(),
@@ -7516,5 +7519,129 @@ mod tests {
                 .unwrap(),
             "Bearer test-api-key-123"
         );
+    }
+
+    struct TestListenerOwner(
+        tokio::sync::mpsc::UnboundedSender<
+            zeroclaw_runtime::live_config_authority::ListenerReceipt,
+        >,
+    );
+
+    #[async_trait::async_trait]
+    impl zeroclaw_runtime::live_config_authority::ListenerOwner for TestListenerOwner {
+        async fn prepare(
+            &self,
+            _: &zeroclaw_config::schema::Config,
+            _: &zeroclaw_config::schema::Config,
+            path: &[String],
+        ) -> Result<Option<zeroclaw_runtime::live_config_authority::PreparedListener>, &'static str>
+        {
+            assert_eq!(path, ["channels", "slack", "desk", "enabled"]);
+            let tx = self.0.clone();
+            Ok(Some(Box::new(move |receipt| {
+                assert!(tx.send(receipt).is_ok());
+            })))
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_listener_http_save_survives_cancellation_without_retiring_siblings() {
+        use zeroclaw_runtime::config_application::ConfigApplicationOutcome;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.channels.slack.insert(
+            "desk".into(),
+            zeroclaw_config::schema::SlackConfig {
+                bot_token: Some("fixture".into()),
+                ..Default::default()
+            },
+        );
+        config.save().await.unwrap();
+        let gate = test_pre_save_pause_gate::arm(config.config_path.clone());
+        let mut state = test_state(config);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let owner = Arc::new(TestListenerOwner(tx));
+        state
+            .config_authority
+            .register_listener_owner(owner.clone());
+        let controls = install_channel_generation_controls(
+            &mut state,
+            Arc::new(|| panic!("unexpected retirement")),
+        );
+        let request_state = state.clone();
+        let request = zeroclaw_spawn::spawn!(handle_prop_put(
+            State(request_state),
+            None,
+            axum::Json(PropPutBody {
+                path: "channels.slack.desk.enabled".into(),
+                value: serde_json::json!(true),
+                comment: None,
+            }),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_paused())
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        request.abort();
+        let _ = request.await;
+        gate.release();
+        let receipt = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let _writer = state.config_authority.lock_config_writer().await;
+        assert!(state.config.read().channels.slack["desk"].enabled);
+        assert!(
+            !state
+                .pending_reload
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert!(!*controls.borrow());
+        let outcome = || state.config_authority.application_status().records[0].outcome;
+        assert_eq!(outcome(), ConfigApplicationOutcome::Pending);
+        receipt.complete(true);
+        assert_eq!(outcome(), ConfigApplicationOutcome::AppliedLive);
+    }
+
+    #[tokio::test]
+    async fn scoped_listener_http_failed_save_discards_preparation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.channels.slack.insert(
+            "desk".into(),
+            zeroclaw_config::schema::SlackConfig {
+                bot_token: Some("fixture".into()),
+                ..Default::default()
+            },
+        );
+        config.save().await.unwrap();
+        let mut state = test_state(config.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let owner = Arc::new(TestListenerOwner(tx));
+        state
+            .config_authority
+            .register_listener_owner(owner.clone());
+        let controls = install_channel_generation_controls(
+            &mut state,
+            Arc::new(|| panic!("unexpected retirement")),
+        );
+        let initial = state.config_authority.published_revision();
+        let guard = state.begin_config_commit().await.unwrap();
+        let auth = authorize_config_write(&None, ConfigWriteSet::default(), &guard).unwrap();
+        config.channels.slack.get_mut("desk").unwrap().enabled = true;
+        config.mark_dirty("channels.slack.desk.enabled");
+        config.config_path = tmp.path().to_owned();
+        assert!(persist_and_swap(&state, auth, config, guard).await.is_err());
+        assert_eq!(state.config_authority.published_revision(), initial);
+        assert!(!state.config.read().channels.slack["desk"].enabled);
+        assert!(rx.try_recv().is_err());
+        assert!(
+            state
+                .config_authority
+                .application_status()
+                .records
+                .is_empty()
+        );
+        assert!(!*controls.borrow());
     }
 }
