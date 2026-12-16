@@ -79,28 +79,39 @@ impl ListenerTasks {
         let (admit, ready) = tokio::sync::oneshot::channel();
         let life = cancel.clone();
         let forwarder = zeroclaw_spawn::spawn!(async move {
-            tokio::select! {
+            let admitted = tokio::select! {
                 biased;
-                _=life.cancelled()=>return,
-                ok=ready=> if ok.is_err(){return;},
-            }
-            loop {
-                let Some(message) = (tokio::select! {
-                    biased;
-                    _ = life.cancelled() => return,
-                    item = incoming.recv() => item,
-                }) else {
-                    return;
-                };
-                let envelope = Envelope {
-                    message,
-                    life: life.clone(),
-                };
-                tokio::select! {
-                    biased;
-                    _ = life.cancelled() => return,
-                    result = tx.send(envelope) => if result.is_err(){return;},
+                _=life.cancelled()=>false,
+                ok=ready=>ok.is_ok(),
+            };
+            if admitted {
+                loop {
+                    let message: ChannelMessage = tokio::select! {
+                        biased;
+                        _=life.cancelled()=>break,
+                        item=incoming.recv()=>match item {Some(msg)=>msg,None=>return},
+                    };
+                    let capacity = tokio::select! {
+                        biased;
+                        _=life.cancelled()=>None,
+                        permit=tx.reserve()=>permit.ok(),
+                    };
+                    if let Some(permit) = capacity {
+                        permit.send(Envelope {
+                            message,
+                            life: life.clone(),
+                        });
+                    } else {
+                        super::ModelPickerDispatchOwnership::hold(&message.id).release();
+                        break;
+                    }
                 }
+            }
+            // A dropped private queue has no dispatcher to settle these
+            // deliveries. Only settle this lifetime's messages.
+            incoming.close();
+            while let Some(message) = incoming.recv().await {
+                super::ModelPickerDispatchOwnership::hold(&message.id).release();
             }
         });
         let task = spawn_supervised_listener(

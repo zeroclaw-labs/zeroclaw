@@ -14704,7 +14704,12 @@ fn find_channel_for_message<'a>(
         }
         // A missing explicit destination cannot fall through to the last
         // remaining bot of that family after a live removal.
-        if matches!(msg.channel.as_str(), "telegram" | "slack") {
+        if matches!(msg.channel.as_str(), "telegram" | "slack")
+            && channels.keys().any(|key| {
+                key.split_once('.')
+                    .is_some_and(|(family, _)| family == msg.channel)
+            })
+        {
             return None;
         }
     }
@@ -51192,6 +51197,21 @@ This is an example JSON object for profile settings."#;
     }
 
     #[test]
+    fn retired_alias_does_not_redirect_to_a_surviving_singleton() {
+        let sender: Arc<dyn Channel> = Arc::new(TelegramRecordingChannel::default());
+        let mut channels = HashMap::from([("telegram".to_string(), sender.clone())]);
+        let mut msg =
+            zeroclaw_api::channel::ChannelMessage::new("id", "peer", "peer", "text", "telegram", 0);
+        msg.channel_alias = Some("removed".to_owned());
+        // A legacy bare-only transport never had an alias table.
+        assert!(find_channel_for_message(&channels, &msg).is_some());
+        channels.insert("telegram.survivor".to_owned(), sender);
+        assert!(find_channel_for_message(&channels, &msg).is_none());
+        msg.channel_alias = Some("survivor".to_owned());
+        assert!(find_channel_for_message(&channels, &msg).is_some());
+    }
+
+    #[test]
     fn compiled_channel_families_have_listener_registration_or_explicit_runtime_ownership() {
         let source = include_str!("mod.rs");
         let collector = source
@@ -51224,6 +51244,15 @@ This is an example JSON object for profile settings."#;
                 source_block_after_channel_loop(collector, &field).is_some_and(|loop_body| {
                     if matches!(*key, "whatsapp" | "whatsapp-web" | "whatsapp_web") {
                         whatsapp_listener_registration_in_loop(loop_body, key)
+                    } else if matches!(*key, "telegram" | "slack") {
+                        let helper = format!("configured_{field}(");
+                        loop_body.contains(&helper)
+                            && loop_body.contains("channels.push(entry)")
+                            && source_block_after(collector, &format!("fn {helper}"), "")
+                                .is_some_and(|body| {
+                                    body.contains("Some(ConfiguredChannel {")
+                                        && body.contains("ListenerTasks::wrap(")
+                                })
                     } else {
                         loop_body.contains("channels.push(ConfiguredChannel {")
                     }
@@ -51267,7 +51296,7 @@ This is an example JSON object for profile settings."#;
                 "plugin" => source_segment_between(
                     async_assembly,
                     "zeroclaw_runtime::plugin_runtime::configured_plugin_channels_with_webhooks(",
-                    "publish_cron_channel_registry(&prepared_channels)",
+                    "installation.launch(",
                 )
                 .is_some_and(|block| {
                     block.contains("append_configured_plugin_channels(")
