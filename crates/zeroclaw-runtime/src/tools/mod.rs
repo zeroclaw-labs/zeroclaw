@@ -30,12 +30,9 @@ pub(crate) use zeroclaw_infra::shell_output;
 pub mod skill_http;
 pub mod skill_manage;
 pub mod skill_tool;
-pub mod sop_advance;
-pub mod sop_approve;
-pub mod sop_execute;
-pub mod sop_list;
-pub mod sop_status;
-pub mod sop_workshop;
+pub use crate::sop::tools::{
+    sop_advance, sop_approve, sop_execute, sop_list, sop_status, sop_workshop,
+};
 pub mod spawn_subagent;
 mod subprocess_memory;
 pub mod todo_write;
@@ -195,14 +192,15 @@ pub use verifiable_intent::VerifiableIntentTool;
 pub const REENTRANT_AGENT_TOOLS: &[&str] = &[SpawnSubagentTool::NAME, DelegateTool::NAME];
 
 use crate::platform::{NativeRuntime, RuntimeAdapter};
+use crate::ports::sop::{SopAuditHandle, SopEngineHandle};
 use crate::security::{Sandbox, SecurityPolicy, create_sandbox};
-use crate::sop::audit::SopAuditLogger;
-use crate::sop::engine::SopEngine;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use zeroclaw_api::memory_traits::{
     ExportFilter, MemoryCategory, MemoryEntry, MemoryStats, PrincipalScope, ProceduralMessage,
     StoreOptions,
@@ -1802,8 +1800,8 @@ pub fn all_tools_with_runtime(
     canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<HashMap<String, String>>,
-    sop_engine: Option<Arc<Mutex<SopEngine>>>,
-    sop_audit: Option<Arc<SopAuditLogger>>,
+    sop_engine: Option<SopEngineHandle>,
+    sop_audit: Option<SopAuditHandle>,
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
 ) -> anyhow::Result<AllToolsResult> {
     all_tools_with_runtime_and_acp_sessions(
@@ -1857,8 +1855,8 @@ pub(crate) fn all_tools_with_runtime_context(
     canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<ForwardedEnvironment>,
-    sop_engine: Option<Arc<Mutex<SopEngine>>>,
-    sop_audit: Option<Arc<SopAuditLogger>>,
+    sop_engine: Option<SopEngineHandle>,
+    sop_audit: Option<SopAuditHandle>,
     // Live config handle for `send_via` peer-group authority. `Some` from the
     // channel daemon (so reloads take effect); `None` for one-shot / non-channel
     // callers, which fall back to a snapshot of `root_config`.
@@ -1958,8 +1956,8 @@ pub fn all_tools_with_runtime_and_acp_sessions(
     canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<ForwardedEnvironment>,
-    sop_engine: Option<Arc<Mutex<SopEngine>>>,
-    sop_audit: Option<Arc<SopAuditLogger>>,
+    sop_engine: Option<SopEngineHandle>,
+    sop_audit: Option<SopAuditHandle>,
     // Live config handle for `send_via` peer-group authority. `Some` from the
     // channel daemon (so reloads take effect); `None` for one-shot / non-channel
     // callers, which fall back to a snapshot of `root_config`.
@@ -2019,8 +2017,8 @@ pub fn all_tools_with_runtime_and_execution_capability(
     canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<HashMap<String, String>>,
-    sop_engine: Option<Arc<Mutex<SopEngine>>>,
-    sop_audit: Option<Arc<SopAuditLogger>>,
+    sop_engine: Option<SopEngineHandle>,
+    sop_audit: Option<SopAuditHandle>,
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
 ) -> anyhow::Result<AllToolsResult> {
@@ -2076,8 +2074,8 @@ fn all_tools_with_runtime_on_thread(
     canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<ForwardedEnvironment>,
-    sop_engine: Option<Arc<Mutex<SopEngine>>>,
-    sop_audit: Option<Arc<SopAuditLogger>>,
+    sop_engine: Option<SopEngineHandle>,
+    sop_audit: Option<SopAuditHandle>,
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
     acp_sessions: Option<AcpSessionReadView>,
@@ -3209,82 +3207,17 @@ fn all_tools_with_runtime_on_thread(
 
     // SOP tools (registered when engine handle is provided)
     if let Some(ref sop_engine) = sop_engine {
-        register_tool!(
-            "sop_list",
-            Arc::new(SopListTool::new(Arc::clone(sop_engine)))
+        crate::ports::sop::sop_port().register_sop_tools(
+            crate::ports::sop::SopToolBuildRequest {
+                sop_engine,
+                sop_audit: sop_audit.as_ref(),
+                session_memory: &session_memory,
+                agent_alias,
+                root_config,
+            },
+            &mut |name| select_tool!(name),
+            &mut |tool| tool_arcs.push(tool),
         );
-        if let Some(ref sop_audit) = sop_audit {
-            // The audit logger follows the session too: once it is pinned to an
-            // owner, run payloads and step outputs are audited on that owner's
-            // plane rather than through the shared logger captured here.
-            register_tool!(
-                "sop_execute",
-                Arc::new(
-                    SopExecuteTool::new(Arc::clone(sop_engine))
-                        .with_audit(Arc::clone(sop_audit))
-                        .with_session_memory(Arc::clone(&session_memory))
-                        .with_initiator(agent_alias),
-                )
-            );
-            register_tool!(
-                "sop_advance",
-                Arc::new(
-                    SopAdvanceTool::new(Arc::clone(sop_engine))
-                        .with_audit(Arc::clone(sop_audit))
-                        .with_session_memory(Arc::clone(&session_memory)),
-                )
-            );
-            register_tool!(
-                "sop_approve",
-                Arc::new(
-                    SopApproveTool::new(Arc::clone(sop_engine))
-                        .with_agent_alias(agent_alias)
-                        .with_audit(Arc::clone(sop_audit))
-                        .with_session_memory(Arc::clone(&session_memory)),
-                )
-            );
-        } else {
-            register_tool!(
-                "sop_execute",
-                Arc::new(
-                    SopExecuteTool::new(Arc::clone(sop_engine))
-                        .with_session_memory(Arc::clone(&session_memory))
-                        .with_initiator(agent_alias),
-                )
-            );
-            register_tool!(
-                "sop_advance",
-                Arc::new(
-                    SopAdvanceTool::new(Arc::clone(sop_engine))
-                        .with_session_memory(Arc::clone(&session_memory)),
-                )
-            );
-            register_tool!(
-                "sop_approve",
-                Arc::new(
-                    SopApproveTool::new(Arc::clone(sop_engine))
-                        .with_session_memory(Arc::clone(&session_memory))
-                        .with_agent_alias(agent_alias),
-                )
-            );
-        }
-        register_tool!(
-            "sop_status",
-            Arc::new(
-                SopStatusTool::new(Arc::clone(sop_engine))
-                    .with_session_memory(Arc::clone(&session_memory))
-                    .with_collector(crate::sop::SopMetricsCollector::shared()),
-            )
-        );
-        if root_config.sop.procedural_memory_enabled {
-            register_tool!(
-                "sop_workshop",
-                Arc::new(SopWorkshopTool::new(
-                    Arc::clone(sop_engine),
-                    root_config.install_root_dir(),
-                ))
-            );
-        }
     }
 
     #[cfg(not(feature = "tool-composio"))]
@@ -3893,6 +3826,7 @@ fn register_plugin_tools(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sop::SopEngine;
     use tempfile::TempDir;
     use zeroclaw_config::schema::{
         ApprovalGroupConfig, ApprovalPolicyConfig, BrowserConfig, Config, FileDownloadConfig,
@@ -6082,7 +6016,7 @@ permissions = ["http_client"]
             None,
             false,
             None,
-            Some(engine),
+            Some(engine.into()),
             None,
             None,
         )
@@ -6568,7 +6502,7 @@ permissions = ["http_client"]
             None,
             false,
             None,
-            Some(engine),
+            Some(engine.into()),
             None,
             None,
         )
@@ -6626,8 +6560,8 @@ permissions = ["http_client"]
             None,
             false,
             None,
-            Some(shared_engine.clone()),
-            Some(shared_audit.clone()),
+            Some(shared_engine.clone().into()),
+            Some(shared_audit.clone().into()),
             None,
         )
         .expect("first tool registry builds");
@@ -6650,8 +6584,8 @@ permissions = ["http_client"]
             None,
             false,
             None,
-            Some(shared_engine.clone()),
-            Some(shared_audit.clone()),
+            Some(shared_engine.clone().into()),
+            Some(shared_audit.clone().into()),
             None,
         )
         .expect("second tool registry builds");
@@ -6778,7 +6712,7 @@ permissions = ["http_client"]
                 None,
                 false,
                 None,
-                Some(shared_engine.clone()),
+                Some(shared_engine.clone().into()),
                 None,
                 None,
             )
@@ -7551,8 +7485,8 @@ permissions = ["http_client"]
                 None,
                 false,
                 None,
-                Some(sop_engine),
-                Some(sop_audit),
+                Some(sop_engine.into()),
+                Some(sop_audit.into()),
                 None,
             )
             .expect("tool registry builds")
@@ -8613,8 +8547,8 @@ permissions = ["http_client"]
             None,
             false,
             None,
-            Some(sop_engine),
-            Some(sop_audit),
+            Some(sop_engine.into()),
+            Some(sop_audit.into()),
             None,
         )
         .expect("tool registry builds");
