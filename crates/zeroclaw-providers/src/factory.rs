@@ -695,6 +695,18 @@ impl CompatFamilySpec for AimlapiModelProviderConfig {
     const DISPLAY: &'static str = "AI/ML API";
     const DEFAULT_URL: &'static str = zeroclaw_config::schema::AimlapiEndpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
+
+    // `/v1/models` also lists image, audio and embedding models; a configured
+    // alias must offer chat-completions models only.
+    fn build_compat(
+        &self,
+        alias: &str,
+        key: Option<&str>,
+        api_url: Option<&str>,
+    ) -> crate::compatible::OpenAiCompatibleBuilder {
+        self.build_compat_base(alias, key, api_url)
+            .model_type_filter(crate::catalog::AIMLAPI_CHAT_MODEL_TYPE)
+    }
 }
 impl CompatFamilySpec for ZerorouterModelProviderConfig {
     const DISPLAY: &'static str = "ZeroRouter";

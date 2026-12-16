@@ -261,12 +261,13 @@ impl WebSearchTool {
         let output = json
             .get("output")
             .ok_or_else(Self::aimlapi_invalid_response)?;
-        let results = match output.get("results") {
-            None | Some(serde_json::Value::Null) => return Ok(no_results_message(query)),
-            Some(results) => results
-                .as_array()
-                .ok_or_else(Self::aimlapi_invalid_response)?,
-        };
+        // Only an explicit array is a valid answer: `[]` means nothing was
+        // found, while a missing, null or non-array `results` is a malformed
+        // response and must not be reported as an empty search.
+        let results = output
+            .get("results")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(Self::aimlapi_invalid_response)?;
 
         let results_with_url = results.iter().filter_map(|result| {
             let field = |name: &str| {
@@ -521,5 +522,28 @@ mod tests {
             tool.parse_aimlapi_results(&serde_json::json!({"is_error": false}), "rust")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parse_rejects_missing_null_or_non_array_results() {
+        let tool = WebSearchTool::new("aimlapi".to_string(), None, None, 5, 15);
+        for output in [
+            serde_json::json!({}),
+            serde_json::json!({"results": null}),
+            serde_json::json!({"results": {"title": "Rust"}}),
+            serde_json::json!({"results": "none"}),
+        ] {
+            let err = tool
+                .parse_aimlapi_results(
+                    &serde_json::json!({"is_error": false, "output": output}),
+                    "rust",
+                )
+                .expect_err("malformed results must be a response error");
+            let message = err.to_string();
+            assert!(
+                !message.contains("No results found"),
+                "malformed results reported as empty: {message}"
+            );
+        }
     }
 }

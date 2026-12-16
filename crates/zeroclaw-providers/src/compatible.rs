@@ -117,6 +117,10 @@ pub struct OpenAiCompatibleModelProvider {
     /// providers so missing credentials still fall through to catalog sources.
     /// When `true`, the `/models` endpoint is treated as publicly accessible.
     public_model_listing: bool,
+    /// When set, the native `/models` listing keeps only entries whose `type`
+    /// equals this value. Catalogs that mix chat, image and audio models (for
+    /// example AI/ML API) use it so a chat picker offers chat models only.
+    model_type_filter: Option<String>,
     /// Raw PEM bytes of a custom CA certificate for TLS connections.
     /// Loaded from disk once at construction; not refreshed across config reloads.
     tls_ca_cert_pem: Option<Vec<u8>>,
@@ -422,6 +426,10 @@ pub(crate) struct ModelsResponse {
 #[derive(Deserialize)]
 struct ModelEntry {
     id: String,
+    /// Model kind reported by catalogs that mix model types, such as
+    /// `"openai/chat-completions"`. Absent on most OpenAI-compatible servers.
+    #[serde(default, rename = "type")]
+    model_type: Option<String>,
     /// Pricing data from the provider's `/models` endpoint.
     /// Kilo Gateway: `{"pricing": {"prompt": "0", "completion": "0"}}`
     /// OpenRouter: `{"pricing": {"prompt": "0.000003", "completion": "0.000015"}}`
@@ -459,6 +467,14 @@ fn normalize_model_ids(body: ModelsResponse) -> Vec<String> {
         .collect();
     ids.sort();
     ids
+}
+
+/// Keep only entries whose `type` equals `model_type`; no filter keeps all.
+fn retain_model_type(body: &mut ModelsResponse, model_type: Option<&str>) {
+    if let Some(model_type) = model_type {
+        body.data
+            .retain(|entry| entry.model_type.as_deref() == Some(model_type));
+    }
 }
 
 pub(crate) fn parse_model_ids_from_bytes(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
@@ -564,6 +580,7 @@ pub struct OpenAiCompatibleBuilder {
     openrouter_vendor_prefix: Option<String>,
     local_model_tool_sanitize: bool,
     public_model_listing: bool,
+    model_type_filter: Option<String>,
     tls_ca_cert_path: Option<String>,
     extra_body: Option<serde_json::Value>,
     auth_model_provider: Option<String>,
@@ -789,6 +806,12 @@ impl OpenAiCompatibleBuilder {
         self
     }
 
+    /// Keep only native `/models` entries whose `type` equals `model_type`.
+    pub fn model_type_filter(mut self, model_type: &str) -> Self {
+        self.model_type_filter = Some(model_type.to_string());
+        self
+    }
+
     /// Path to a PEM-encoded custom CA certificate for TLS connections.
     /// The file is read once at [`Self::build`] time; failures are logged
     /// at WARN and TLS falls back to the system trust store.
@@ -899,6 +922,7 @@ impl OpenAiCompatibleBuilder {
             openrouter_vendor_prefix: self.openrouter_vendor_prefix,
             local_model_tool_sanitize: self.local_model_tool_sanitize,
             public_model_listing: self.public_model_listing,
+            model_type_filter: self.model_type_filter,
             tls_ca_cert_pem,
             extra_body: self.extra_body,
             schema_cache: std::sync::Arc::new(zeroclaw_api::schema::SchemaCleanCache::new()),
@@ -944,6 +968,7 @@ impl OpenAiCompatibleModelProvider {
             openrouter_vendor_prefix: None,
             local_model_tool_sanitize: false,
             public_model_listing: false,
+            model_type_filter: None,
             tls_ca_cert_path: None,
             extra_body: None,
             auth_model_provider: None,
@@ -4248,7 +4273,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                         self.name
                     ))
                 })?;
-            let body: ModelsResponse = serde_json::from_slice(&raw).map_err(|e| {
+            let mut body: ModelsResponse = serde_json::from_slice(&raw).map_err(|e| {
                 ::zeroclaw_log::record!(
                     ERROR,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -4265,6 +4290,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     self.name
                 ))
             })?;
+            retain_model_type(&mut body, self.model_type_filter.as_deref());
             return Ok(normalize_model_ids(body));
         }
         // No credential — try models.dev first, then OpenRouter as a
@@ -4351,7 +4377,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                         self.name
                     ))
                 })?;
-            let body: ModelsResponse = serde_json::from_slice(&raw).map_err(|e| {
+            let mut body: ModelsResponse = serde_json::from_slice(&raw).map_err(|e| {
                 ::zeroclaw_log::record!(
                     ERROR,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -4368,6 +4394,7 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                     self.name
                 ))
             })?;
+            retain_model_type(&mut body, self.model_type_filter.as_deref());
             return Ok(normalize_models_with_pricing(body));
         }
         // No credential — try models.dev first (no pricing from that source),

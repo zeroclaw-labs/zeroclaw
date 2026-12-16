@@ -12,7 +12,7 @@ const ATLASCLOUD_CATALOG_URL: &str = "https://api.atlascloud.ai/v1/models";
 const OBSCURIFY_CATALOG_URL: &str = "https://obscurify.ai/v1/models";
 const AIMLAPI_CATALOG_URL: &str = "https://api.aimlapi.com/v1/models";
 /// Catalog `type` of models served through `POST /v1/chat/completions`.
-const AIMLAPI_CHAT_MODEL_TYPE: &str = "openai/chat-completions";
+pub(crate) const AIMLAPI_CHAT_MODEL_TYPE: &str = "openai/chat-completions";
 const FETCH_TIMEOUT_SECS: u64 = 10;
 
 /// `(models.dev key, openrouter.ai vendor prefix)` for a family name.
@@ -592,6 +592,56 @@ mod tests {
                 "deepseek/deepseek-v4.1-flash".to_string(),
                 "openai/gpt-5.6-luna".to_string(),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn aimlapi_configured_alias_discovery_lists_only_chat_models() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [
+                    {"id": "openai/gpt-5.6-luna", "type": "openai/chat-completions"},
+                    {"id": "flux/schnell", "type": "image"},
+                    {"id": "deepseek/deepseek-v4.1-flash", "type": "openai/chat-completions"},
+                    {"id": "elevenlabs/v3", "type": "tts"},
+                    {"id": "untyped/model"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+        let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
+            r#"
+[providers.models.aimlapi.default]
+uri = "{}/v1"
+api_key = "provider-test-credential"
+model = "openai/gpt-5.6-luna"
+"#,
+            server.uri()
+        ))
+        .unwrap();
+
+        let (ids, _pricing, live) =
+            model_catalog_with_config_result(Some(&config), "aimlapi.default")
+                .await
+                .unwrap();
+        assert!(live);
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            vec!["deepseek/deepseek-v4.1-flash", "openai/gpt-5.6-luna"]
+        );
+
+        let provider = crate::create_model_provider_from_ref(&config, "aimlapi.default").unwrap();
+        assert_eq!(
+            provider.list_models().await.unwrap(),
+            vec!["deepseek/deepseek-v4.1-flash", "openai/gpt-5.6-luna"]
         );
     }
 
