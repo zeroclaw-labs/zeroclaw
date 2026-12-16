@@ -44,14 +44,20 @@ pub struct FieldsRequest {
 #[derive(Debug, Serialize)]
 pub struct FieldsResult {
     pub fields: Vec<zeroclaw_runtime::quickstart::FieldDescriptor>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub supports_catalog_uri: bool,
 }
 
 pub async fn handle_fields(
     State(_state): State<AppState>,
     Json(req): Json<FieldsRequest>,
 ) -> impl IntoResponse {
+    let fields = zeroclaw_runtime::quickstart::field_shape(req.section, &req.type_key);
     let body = FieldsResult {
-        fields: zeroclaw_runtime::quickstart::field_shape(req.section, &req.type_key),
+        supports_catalog_uri: req.section
+            == zeroclaw_runtime::quickstart::FieldSection::ModelProvider
+            && super::api_sections::supports_draft_catalog_uri(&req.type_key, &fields),
+        fields,
     };
     (StatusCode::OK, Json(body)).into_response()
 }

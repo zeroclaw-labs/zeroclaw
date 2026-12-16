@@ -354,6 +354,7 @@ pub enum TranscriptionProviderKind {
     Groq,
     AssemblyAi,
     Google,
+    Custom,
     Plugin,
 }
 

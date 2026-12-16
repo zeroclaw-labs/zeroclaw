@@ -21,11 +21,13 @@ import {
 import { Button, Card } from '@/components/ui';
 import { NotAvailable } from '@/components/auth/NotAvailable';
 import ChatWorkspace from '@/pages/ChatWorkspace';
+import { awaitsExplicitSend, holdForExplicitSend, releaseExplicitSend } from '@/pages/chatUrlPrompt.logic';
 
 import ToolCallCard from '@/components/ToolCallCard';
 import ApprovalBanner from '@/components/ApprovalBanner';
 import { CONTEXT_BAR_WIDTH, resolveContextBarState } from '@/lib/contextBar';
 import SessionPicker from '@/components/SessionPicker';
+import { chatInputFocusOwner, nextChatInputRefocus } from '@/pages/chatInputRefocus.logic';
 import { isNearBottom } from './agentChatScroll';
 
 const DRAFT_KEY_PREFIX = 'agent-chat';
@@ -41,13 +43,13 @@ const markdownComponents: Components = {
     ),
 };
 
-/** Format token count with commas (e.g., 12345 -> "12,345"). */
 /** Grow the message box to fit its text, up to the height at which it scrolls. */
 function fitComposerHeight(field: HTMLTextAreaElement): void {
   field.style.height = 'auto';
   field.style.height = `${Math.min(field.scrollHeight, 200)}px`;
 }
 
+/** Format token count with commas (e.g., 12345 -> "12,345"). */
 function fmtTokens(n: number): string {
   return n.toLocaleString();
 }
@@ -103,12 +105,8 @@ function ContextBar({ contextMaxTokens, contextModelWindow, contextInputTokens, 
 }
 
 /**
- * Route entry point for `/agent/:alias`. Reads the alias from the URL and
- * hands it to the multi-agent ChatWorkspace as the initial chat to open and
- * activate. The workspace itself owns the set of open chats and never
- * remounts on tab/layout switches, so the alias is passed as a prop (not used
- * as a React `key`) — that keeps every chat's AgentProvider WebSocket alive
- * across tab switches. Missing alias → redirect to the agents list.
+ * Passes the route's alias to ChatWorkspace. The unkeyed workspace keeps its
+ * open panes and their WebSockets across chat routes and tab switches.
  */
 export default function AgentChat() {
   const { alias } = useParams<{ alias: string }>();
@@ -182,6 +180,12 @@ export interface AgentChatStatus {
   messageCount: number;
 }
 
+interface ChatUrlRequest {
+  fresh: boolean;
+  prompt: string | null;
+  finish: () => void;
+}
+
 /**
  * Full chat view for a single agent. Must be rendered inside an
  * `<AgentProvider>` (it calls `useAgent()` internally). Exported so the
@@ -192,17 +196,17 @@ export interface AgentChatStatus {
  * changes per pane without itself subscribing to the agent context — used to
  * drive the streaming and unread indicators in the tab bar.
  *
- * `takeUrlPrompt` is given to the one pane a `?q=` link opened. It returns the
- * link's prompt the first time it is called and null after that.
+ * `urlRequest` belongs to the pane opened by the link. The workspace supplies
+ * a new request for each navigation.
  */
 export function AgentChatInner({
   agentAlias,
   onStatus,
-  takeUrlPrompt,
+  urlRequest,
 }: {
   agentAlias: string;
   onStatus?: (s: AgentChatStatus) => void;
-  takeUrlPrompt?: () => string | null;
+  urlRequest?: ChatUrlRequest;
 }) {
   const {
     messages,
@@ -241,6 +245,11 @@ export function AgentChatInner({
   // agent's workspace.
   const operator = useNavAccess().operatorPages;
   const commands = useMemo(() => commandsFor(operator), [operator]);
+  // The command popover shows while the box holds only a command token (a
+  // single leading '/' with no space yet) that matches at least one command.
+  const commandHintFor = useCallback((value: string): boolean => (
+    /^\/[^/\s]*$/.test(value) && matchCommands(value.slice(1), commands).length > 0
+  ), [commands]);
   // With one conversation per socket, no socket is open between
   // conversations, and a message is what opens the next one.
   const canSend = connected || startsConversationOnSend;
@@ -347,29 +356,59 @@ export function AgentChatInner({
   }, [unsentMessage, prependToComposer, takeUnsentMessage]);
 
   // A prompt the page URL carried (`?q=`) is put in the composer and left
-  // there: a link can fill the box, and only the operator's Enter sends it.
-  const [focusComposerWhenReady, setFocusComposerWhenReady] = useState(false);
+  // there: a link can fill the box, and only the operator's Enter or Send
+  // sends it. Until then the prompt is held, and dictation's silence timeout
+  // does not send a box that contains it (see below).
+  // The conversation whose composer gets the caret once it can be typed in.
+  const [caretPendingFor, setCaretPendingFor] = useState<string | null>(null);
+  const urlProgress = useRef<{ request: ChatUrlRequest; outgoingSession: string | null } | null>(null);
   useEffect(() => {
-    const prompt = takeUrlPrompt?.();
-    if (!prompt) return;
-    prependToComposer(prompt);
-    setFocusComposerWhenReady(true);
-  }, [takeUrlPrompt, prependToComposer]);
-
-  // A disabled field cannot take focus, so the caret goes to the end of the
-  // prompt once the conversation has loaded and the composer can be typed in.
-  // The box grows to the prompt as it does for typed text, so a prompt of
-  // several lines is in view before it can be sent.
-  useEffect(() => {
-    if (!focusComposerWhenReady || composerDisabled) return;
-    const field = inputRef.current;
-    if (field) {
-      fitComposerHeight(field);
-      field.focus();
-      field.setSelectionRange(field.value.length, field.value.length);
+    if (!urlRequest) {
+      urlProgress.current = null;
+      return;
     }
-    setFocusComposerWhenReady(false);
-  }, [focusComposerWhenReady, composerDisabled]);
+    const progress = urlProgress.current;
+    if (progress?.request === urlRequest) {
+      // Wait for the provider to commit the switch before writing any draft.
+      if (progress.outgoingSession === null || progress.outgoingSession === sessionId) return;
+    } else if (urlRequest.fresh && !conversationPerSocket) {
+      // The first hydration resolves whether the gateway stores conversations.
+      if (!hydrated) return;
+      if (startNewSession({ keepRunningTurn: true })) {
+        urlProgress.current = { request: urlRequest, outgoingSession: sessionId };
+        return;
+      }
+    }
+    urlProgress.current = { request: urlRequest, outgoingSession: null };
+    if (urlRequest.prompt) {
+      prependToComposer(urlRequest.prompt);
+      holdForExplicitSend(draftKey, urlRequest.prompt);
+      setCaretPendingFor(draftKey);
+    }
+    urlRequest.finish();
+  }, [urlRequest, conversationPerSocket, hydrated, startNewSession, sessionId, draftKey, prependToComposer]);
+
+  // The box grows to the prompt at once, as it does for typed text, so a
+  // prompt of several lines is in view even before the conversation loads. A
+  // disabled field cannot take focus, so the caret waits until the composer
+  // can be typed in, and is dropped if the conversation changes first or the
+  // operator has put focus somewhere else in the meantime.
+  useEffect(() => {
+    if (caretPendingFor === null) return;
+    const field = inputRef.current;
+    if (caretPendingFor !== draftKey || !field) {
+      setCaretPendingFor(null);
+      return;
+    }
+    fitComposerHeight(field);
+    if (composerDisabled) return;
+    setCaretPendingFor(null);
+    setShowCommandHint(commandHintFor(field.value));
+    const focused = document.activeElement;
+    if (focused && focused !== document.body && focused !== field) return;
+    field.focus();
+    field.setSelectionRange(field.value.length, field.value.length);
+  }, [caretPendingFor, draftKey, composerDisabled, commandHintFor]);
 
   // Report live status (typing + message count) up to the host workspace so it
   // can render streaming / unread indicators in the tab bar. Fires on every
@@ -378,6 +417,32 @@ export function AgentChatInner({
   useEffect(() => {
     onStatus?.({ typing, messageCount: messages.length });
   }, [typing, messages.length, onStatus]);
+
+  // The message box is disabled for the whole turn, which drops the focus
+  // handleSend gave it. Give it back when the turn ends, unless this pane is
+  // hidden or the user focused something else meanwhile.
+  const refocusArmedRef = useRef(false);
+  const composerActionRef = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    const el = inputRef.current;
+    const action = nextChatInputRefocus({
+      armed: refocusArmedRef.current,
+      typing,
+      // Same readiness as the textarea's `disabled` prop: with one conversation
+      // per socket, a close mid-turn leaves the box usable while disconnected.
+      inputEnabled: canSend && hydrated,
+      inputVisible: el !== null && el.getClientRects().length > 0,
+      focusOwner: chatInputFocusOwner(
+        document.activeElement,
+        document.body,
+        el,
+        composerActionRef.current?.querySelector('button') ?? null,
+      ),
+    });
+    if (action === 'arm') refocusArmedRef.current = true;
+    if (action === 'focus' || action === 'skip') refocusArmedRef.current = false;
+    if (action === 'focus') el?.focus();
+  }, [typing, canSend, hydrated]);
 
   const scrollToTail = useCallback(() => {
     const pane = messagesContainerRef.current;
@@ -564,6 +629,7 @@ export function AgentChatInner({
     setShowCommandHint(false);
     writeInput('');
     clearDraft();
+    releaseExplicitSend(draftKey, input);
     if (inputRef.current) {
       inputRef.current.style.height = 'auto';
       inputRef.current.focus();
@@ -573,8 +639,10 @@ export function AgentChatInner({
   useEffect(() => {
     if (!voiceSubmitRequested) return;
     setVoiceSubmitRequested(null);
-    // A voice timeout submits a normal ready draft, never a local slash command.
-    if (voiceSubmitRequested === draftKey && canSend && (hydrated || startsConversationOnSend) && !typing && input.trim() && !isSlashCommand(input.trim())) handleSend();
+    // A voice timeout submits a normal ready draft, never a local slash command,
+    // and never a box that still holds a prompt a link put there: that waits
+    // for the operator's own Enter or Send, with the dictated text after it.
+    if (voiceSubmitRequested === draftKey && !awaitsExplicitSend(draftKey, input) && canSend && (hydrated || startsConversationOnSend) && !typing && input.trim() && !isSlashCommand(input.trim())) handleSend();
   });
 
   const isComposingRef = useRef(false);
@@ -663,11 +731,9 @@ export function AgentChatInner({
   const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
     applyInput(value);
-    // Show the command popover while typing the command token (a single
-    // leading '/' with no space yet). Hide once the user moves to arguments or
-    // the token no longer matches any command.
-    const showHint = /^\/[^/\s]*$/.test(value) && matchCommands(value.slice(1), commands).length > 0;
-    setShowCommandHint(showHint);
+    // Hide the command popover once the user moves to arguments or the token
+    // no longer matches any command.
+    setShowCommandHint(commandHintFor(value));
     fitComposerHeight(e.target);
   };
 
@@ -1120,6 +1186,9 @@ export function AgentChatInner({
             className="flex-1 px-4 text-sm resize-none rounded-[var(--radius-md)] border border-pc-border bg-pc-input text-pc-text placeholder:text-pc-text-muted transition-colors focus:outline-none focus:border-pc-accent focus:ring-2 focus:ring-pc-accent/30 disabled:opacity-40"
             style={{ minHeight: '40px', maxHeight: '200px', paddingTop: '9px', paddingBottom: '9px' }}
           />
+          {/* Stop and Send render as the same <button>; the refocus effect
+              reads it here so pressing Stop still returns focus to the box. */}
+          <span ref={composerActionRef} className="contents">
           {typing ? (
             <Button
               variant="danger"
@@ -1143,6 +1212,7 @@ export function AgentChatInner({
               <Send className="h-4 w-4" />
             </Button>
           )}
+          </span>
         </div>
         <div className="flex items-center justify-between mt-2 gap-2 max-w-4xl mx-auto">
           <div className="flex items-center gap-2">
