@@ -95,9 +95,19 @@ restart.
 
 ## Handshake
 
-The first RPC call must be `initialize`. The daemon rejects all other methods
-until `initialize` succeeds. Protocol version mismatch produces a structured
-error with code `-32011`.
+The first RPC call on the local socket must be `initialize`. The daemon rejects
+other methods until `initialize` succeeds, except `cert/renew`, `auth/refresh`,
+and `auth/sign_out`. Those three are admitted only on the mutually authenticated
+WSS plane, by the presenting device certificate, and are denied on the local
+socket. `auth/refresh` takes `auth_provider` (for example `oidc.corp`) and
+returns only a verified `access_token` plus an optional `expires_in` that does
+not exceed the verified credential's remaining lifetime. It does not bind a
+principal; `initialize` remains that step. `auth/sign_out` deletes the
+presenting device's local refresh grant before attempting issuer revocation,
+and still succeeds when the grant was already absent or the issuer cannot be
+reached. A notification does not redeem or delete a grant. Production
+enrollment does not retain refresh grants until a later per-provider opt-in.
+Protocol version mismatch produces a structured error with code `-32011`.
 
 ```json
 {
@@ -121,6 +131,8 @@ the operating system:
 | Method | Direction | Description |
 |---|---|---|
 | `initialize` | client -> daemon | Authenticate and negotiate protocol version |
+| `auth/refresh` | client -> daemon | WSS device certificate only. Returns a verified access token; does not bind a principal |
+| `auth/sign_out` | client -> daemon | WSS device certificate only. Deletes that device's refresh grant, then attempts issuer revocation |
 | `session/new` | client -> daemon | Create an agent session (requires `agentAlias`, optional `cwd`, `sessionId`; an ID that is already live rebinds the caller to that canonical in-memory session instead of replacing its agent history, and is refused with `FORBIDDEN` when the forwarded environment the caller may use under its current grants differs from the one that session was created with; optional `keep_siblings` suppresses the idle same-mode sibling eviction for multi-session clients that manage sibling lifecycle themselves) |
 | `session/close` | client -> daemon | Remove the live session owner; ACP durable history remains resumable |
 | `session/kill` | client -> daemon | Remove the live session and tombstone its ACP durable history |

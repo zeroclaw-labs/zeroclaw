@@ -864,24 +864,40 @@ async fn persist_and_swap_prepared(
 
     // Snapshot pre-write disk state (used for revert on save failure). Only
     // NotFound means the file was absent. Any other read failure must stop
-    // before the save because treating an unreadable file as absent would
-    // let the rollback path delete an existing canonical config.
+    // before fencing or saving because treating an unreadable file as absent
+    // would let the rollback path delete an existing canonical config.
     let snapshot = read_config_snapshot(&config_path)
         .await
         .map_err(|error| PreparedWriteError::Before(error_response(error)))?;
-    let cutover = zeroclaw_runtime::daemon::begin_live_goal_policy_cutover(commit, &new_config)
-        .await
-        .map_err(|_error| {
+    let refresh_fence = authorization
+        .prepare_device_refresh_fence(&new_config)
+        .map_err(|e| {
             PreparedWriteError::Before(error_response(ConfigApiError::new(
-                ConfigApiCode::InternalError,
-                "Goal policy could not be applied; nothing was saved",
+                ConfigApiCode::ValidationFailed,
+                format!(
+                    "provider binding change refused; device refresh grants could not be fenced: {e:#}"
+                ),
             )))
         })?;
+    let cutover =
+        match zeroclaw_runtime::daemon::begin_live_goal_policy_cutover(commit, &new_config).await {
+            Ok(cutover) => cutover,
+            Err(_) => {
+                abort_config_refresh_fence(&authorization, refresh_fence);
+                return Err(PreparedWriteError::Before(error_response(
+                    ConfigApiError::new(
+                        ConfigApiCode::InternalError,
+                        "Goal policy could not be applied; nothing was saved",
+                    ),
+                )));
+            }
+        };
 
     #[cfg(test)]
     test_pre_save_pause_gate::pause(&config_path).await;
 
     if let Err(e) = new_config.save_dirty().await {
+        abort_config_refresh_fence(&authorization, refresh_fence);
         let mut primary: anyhow::Error = e.context("save failed");
         if let Some(prev) = snapshot
             && let Err(restore) = tokio::fs::write(&config_path, prev).await
@@ -901,7 +917,19 @@ async fn persist_and_swap_prepared(
     #[cfg(test)]
     test_pre_save_pause_gate::pause_post_save(&config_path).await;
 
-    authorization.publish_persisted(&new_config);
+    let published = authorization.publish_persisted_result(&new_config);
+    if published.is_ok()
+        && let Some(fence) = refresh_fence
+        && let Err(error) = authorization.finalize_device_refresh_fence(fence, &new_config)
+    {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({ "error": format!("{error:#}") })),
+            "device refresh fence could not be finalized; affected refresh stays unavailable"
+        );
+    }
     if let Err(e) = commit.publish(revision, new_config) {
         return Err(PreparedWriteError::After {
             cutover,
@@ -911,6 +939,23 @@ async fn persist_and_swap_prepared(
     }
     pending_reload.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok((prepared_channel_generation, cutover))
+}
+
+fn abort_config_refresh_fence(
+    authorization: &ConfigWriteAuthorization,
+    fence: Option<zeroclaw_runtime::rpc::auth::DeviceRefreshFence>,
+) {
+    if let Some(fence) = fence
+        && let Err(error) = authorization.abort_device_refresh_fence(fence)
+    {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({ "error": format!("{error:#}") })),
+            "device refresh fence could not be cleared; affected refresh stays unavailable"
+        );
+    }
 }
 
 /// Drain the prepared channel generation and schedule the daemon reload.
@@ -3730,6 +3775,18 @@ pub async fn handle_migrate(
                 Err(e) => return error_response(config_commit_admission_error(e)),
             };
 
+            let refresh_fence = match authorization.prepare_device_refresh_fence(&prepared) {
+                Ok(fence) => fence,
+                Err(e) => {
+                    return error_response(ConfigApiError::new(
+                        ConfigApiCode::ValidationFailed,
+                        format!(
+                            "provider binding change refused; device refresh grants could not be fenced: {e:#}"
+                        ),
+                    ));
+                }
+            };
+
             // The replacement dance (temp write, backup, atomic rename)
             // plus the publication run retained on the admitted commit: a
             // dropped request cannot leave a replaced file without its
@@ -3740,16 +3797,22 @@ pub async fn handle_migrate(
             let pending_reload = Arc::clone(&state.pending_reload);
             let task = zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(
                 Box::pin(async move {
-                    let mut cutover = zeroclaw_runtime::daemon::begin_live_goal_policy_cutover(
-                        &commit, &prepared,
-                    )
-                    .await
-                    .map_err(|_error| {
-                        error_response(ConfigApiError::new(
-                            ConfigApiCode::InternalError,
-                            "Goal policy could not be applied; nothing was saved",
-                        ))
-                    })?;
+                    let mut refresh_fence = refresh_fence;
+                    let mut cutover =
+                        match zeroclaw_runtime::daemon::begin_live_goal_policy_cutover(
+                            &commit, &prepared,
+                        )
+                        .await
+                        {
+                            Ok(cutover) => cutover,
+                            Err(_) => {
+                                abort_config_refresh_fence(&authorization, refresh_fence.take());
+                                return Err(error_response(ConfigApiError::new(
+                                    ConfigApiCode::InternalError,
+                                    "Goal policy could not be applied; nothing was saved",
+                                )));
+                            }
+                        };
                     let mut published = false;
                     let mut disk_may_differ = false;
                     let mut failure_code = ConfigApiCode::InternalError;
@@ -3833,7 +3896,23 @@ pub async fn handle_migrate(
                         // The prepared value now represents the file successfully replaced
                         // above, so later full saves retain that target's load provenance.
                         prepared.loaded_from = Some(replace_config_path.clone());
-                        authorization.publish_persisted(&prepared);
+                    let accepted_policy = authorization.publish_persisted_result(&prepared);
+                    if accepted_policy.is_ok()
+                        && let Some(fence) = refresh_fence.take()
+                        && let Err(error) =
+                            authorization.finalize_device_refresh_fence(fence, &prepared)
+                    {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({ "error": format!("{error:#}") })),
+                            "device refresh fence could not be finalized; affected refresh stays unavailable"
+                        );
+                    }
                         if let Err(e) = commit.publish(revision, prepared) {
                             failure_code = ConfigApiCode::ReloadFailed;
                             return Err(anyhow::Error::new(e).context("config publication failed"));
@@ -3843,6 +3922,9 @@ pub async fn handle_migrate(
                         Ok(())
                     }
                     .await;
+                    if !disk_may_differ {
+                        abort_config_refresh_fence(&authorization, refresh_fence.take());
+                    }
                     cutover.release_config_commit(commit);
                     finish_goal_policy_cutover(
                         cutover,
@@ -4402,6 +4484,10 @@ mod tests {
         }
 
         async fn build(shape: GatewayPolicyFixtureShape) -> Self {
+            Self::build_with_oidc(shape, false).await
+        }
+
+        async fn build_with_oidc(shape: GatewayPolicyFixtureShape, oidc: bool) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let mut config = temp_config(&directory);
             config.goal.enabled = true;
@@ -4441,7 +4527,21 @@ mod tests {
             }
             config.risk_profiles.entry("default".into()).or_default();
             config.runtime_profiles.entry("default".into()).or_default();
+            if oidc {
+                config.secrets.encrypt = true;
+                config
+                    .permission_profiles
+                    .entry("operator".into())
+                    .or_default();
+                config.oidc.insert(
+                    "corp".into(),
+                    oidc_test_entry("https://idp-a.example", "client-a"),
+                );
+            }
             config.save().await.unwrap();
+            if oidc {
+                seed_oidc_ledger_grant(&config, "corp", "https://idp-a.example", "client-a");
+            }
             let authority =
                 zeroclaw_runtime::LiveConfigAuthority::new_owned(config.clone()).unwrap();
             let mut state = test_state_from_authority(&authority);
@@ -4544,6 +4644,11 @@ mod tests {
                 writer,
                 notifications: Vec::new(),
             };
+            if oidc {
+                // The combined write fixture exercises the shared Gateway
+                // writer, not unauthenticated IPC admission.
+                return fixture;
+            }
             let tui_sig = fixture
                 .context
                 .tui_registry
@@ -12425,6 +12530,402 @@ mod tests {
                 .to_str()
                 .unwrap(),
             "Bearer test-api-key-123"
+        );
+    }
+
+    fn oidc_test_entry(issuer: &str, client_id: &str) -> zeroclaw_config::schema::OidcConfig {
+        zeroclaw_config::schema::OidcConfig {
+            issuer: issuer.to_string(),
+            audience: "zeroclaw".to_string(),
+            client_id: client_id.to_string(),
+            client_secret: Some("s3cret".to_string()),
+            validation: zeroclaw_config::schema::OidcValidation::Introspection,
+            claim_path: "groups".to_string(),
+            profile_map: std::collections::HashMap::from([(
+                "ops".to_string(),
+                "operator".to_string(),
+            )]),
+            interactive_clients: vec![client_id.to_string()],
+            ..zeroclaw_config::schema::OidcConfig::default()
+        }
+    }
+
+    fn seed_oidc_ledger_grant(
+        config: &zeroclaw_config::schema::Config,
+        alias: &str,
+        issuer: &str,
+        client_id: &str,
+    ) -> String {
+        use zeroclaw_security::security::auth_provider::{
+            GrantBinding, PendingGrant, enrollment::ClientAuthentication,
+        };
+        use zeroclaw_security::security::cert_ledger::{
+            CertLedger, CertStatus, LedgerEntry, RefreshProviderBinding,
+        };
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let ledger = CertLedger::open(&config.data_dir, None).unwrap();
+        let binding = RefreshProviderBinding {
+            alias: alias.to_string(),
+            issuer: issuer.to_string(),
+            client_id: client_id.to_string(),
+        };
+        ledger
+            .reconcile_refresh_provider_bindings(std::slice::from_ref(&binding))
+            .unwrap();
+        let incarnation = ledger
+            .lookup_refresh_provider_binding(&binding)
+            .unwrap()
+            .expect("initial incarnation");
+        let store = zeroclaw_config::secrets::SecretStore::new(&config.install_root_dir(), true);
+        let sealed = PendingGrant::new(
+            GrantBinding {
+                alias: alias.to_string(),
+                issuer: issuer.to_string(),
+                client_id: client_id.to_string(),
+                principal: zeroclaw_api::principal::PrincipalId::for_oidc(issuer, "alice"),
+            },
+            ClientAuthentication::ClientSecretBasic,
+            "rt-initial".to_string(),
+            incarnation.clone(),
+        )
+        .seal(&store)
+        .unwrap();
+        ledger
+            .record_issued_with_refresh_grant(
+                &LedgerEntry {
+                    device_id: "dev_gw".to_string(),
+                    fingerprint: "fp_gw".to_string(),
+                    not_before: now - 60,
+                    not_after: now + 3600,
+                    status: CertStatus::Active,
+                    token_hash: String::new(),
+                    actor: format!("oidc:{issuer}:alice"),
+                    issued_at: now,
+                },
+                &sealed,
+            )
+            .unwrap();
+        ledger.mark_delivered("fp_gw").unwrap();
+        incarnation
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_goal_policy_gateway_repoint_and_disable_share_one_config_write() {
+        use zeroclaw_security::security::cert_ledger::{CertLedger, RefreshProviderBinding};
+
+        if !live_goal_policy_gateway_child(
+            "api_config::tests::live_goal_policy_gateway_repoint_and_disable_share_one_config_write",
+        ).await {
+            return;
+        }
+        let fixture =
+            GatewayPolicyFixture::build_with_oidc(GatewayPolicyFixtureShape::AgentDelete, true)
+                .await;
+        let goal = seed_gateway_matrix_goal("gateway-oidc-cutover", false).await;
+        let config = fixture.authority.snapshot_config();
+        let revision = fixture.authority.published_revision();
+        let inbound = Arc::new(crate::principal_gate::GatewayInboundAuth::from_shared(
+            Arc::clone(&fixture.context.auth),
+        ));
+        let request = Some(axum::Extension(
+            crate::principal_gate::RequestAuth::for_test_open(inbound),
+        ));
+        let old_binding = RefreshProviderBinding {
+            alias: "corp".into(),
+            issuer: "https://idp-a.example".into(),
+            client_id: "client-a".into(),
+        };
+        let probe = CertLedger::open_existing_for_refresh(&config.data_dir)
+            .unwrap()
+            .unwrap();
+        let original = probe
+            .lookup_refresh_provider_binding(&old_binding)
+            .unwrap()
+            .unwrap();
+        let mut working = config.clone();
+        working.oidc.insert(
+            "corp".into(),
+            oidc_test_entry("https://idp-b.example", "client-b"),
+        );
+        working.mark_dirty("oidc.corp");
+        working.goal.enabled = false;
+        working.mark_dirty("goal.enabled");
+        let conn = rusqlite::Connection::open(config.data_dir.join("control_plane.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_combined_cutover BEFORE UPDATE OF status ON tasks
+            WHEN OLD.id = 'gateway-oidc-cutover' AND NEW.status = 'cancelled'
+            BEGIN SELECT RAISE(ABORT, 'combined cutover fixture'); END;",
+        )
+        .unwrap();
+        let commit = fixture.state.begin_config_commit().await.unwrap();
+        let auth = authorize_config_write(&request, ConfigWriteSet::default(), &commit).unwrap();
+        let refusal = persist_and_swap(&fixture.state, auth, working.clone(), commit)
+            .await
+            .err()
+            .expect("Goal cutover failure must refuse the write");
+        let (status, body) = response_json(refusal).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(
+            body["message"],
+            "Goal policy could not be applied; nothing was saved"
+        );
+        assert_eq!(fixture.authority.published_revision(), revision);
+        assert_eq!(
+            probe.lookup_refresh_provider_binding(&old_binding).unwrap(),
+            Some(original)
+        );
+        assert!(probe.refresh_grant("corp", "dev_gw").unwrap().is_some());
+        let plane = zeroclaw_runtime::control_plane::control_plane().unwrap();
+        assert_eq!(
+            plane.store.get(&goal.id).await.unwrap().unwrap().status,
+            goal.status
+        );
+
+        conn.execute_batch("DROP TRIGGER reject_combined_cutover")
+            .unwrap();
+        let commit = fixture.state.begin_config_commit().await.unwrap();
+        let auth = authorize_config_write(&request, ConfigWriteSet::default(), &commit).unwrap();
+        assert!(
+            persist_and_swap(&fixture.state, auth, working, commit)
+                .await
+                .is_ok()
+        );
+        assert!(!fixture.authority.snapshot_config().goal.enabled);
+        assert_eq!(
+            plane.store.get(&goal.id).await.unwrap().unwrap().status,
+            zeroclaw_runtime::control_plane::TaskStatus::Cancelled
+        );
+        let current_binding = RefreshProviderBinding {
+            alias: "corp".into(),
+            issuer: "https://idp-b.example".into(),
+            client_id: "client-b".into(),
+        };
+        assert!(
+            probe
+                .lookup_refresh_provider_binding(&current_binding)
+                .unwrap()
+                .is_some()
+        );
+        assert!(probe.refresh_grant("corp", "dev_gw").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn oidc_binding_edit_fences_before_save_and_finalizes_after_publish() {
+        use zeroclaw_security::security::cert_ledger::{CertLedger, RefreshProviderBinding};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.secrets.encrypt = true;
+        config.permission_profiles.insert(
+            "operator".to_string(),
+            zeroclaw_config::schema::PermissionProfileConfig::default(),
+        );
+        config.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-a.example", "client-a"),
+        );
+        config.save().await.unwrap();
+        let original_incarnation =
+            seed_oidc_ledger_grant(&config, "corp", "https://idp-a.example", "client-a");
+
+        let rpc_auth = zeroclaw_runtime::rpc::auth::RpcInboundAuth::for_tests(&config);
+        rpc_auth.attach_device_refresh(&config, false).unwrap();
+        let inbound = Arc::new(crate::principal_gate::GatewayInboundAuth::from_shared(
+            Arc::clone(&rpc_auth),
+        ));
+        let request: crate::principal_gate::RequestPrincipal = Some(axum::Extension(
+            crate::principal_gate::RequestAuth::for_test_open(Arc::clone(&inbound)),
+        ));
+        let state = test_state(config.clone());
+
+        let mut working = config.clone();
+        working.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-b.example", "client-b"),
+        );
+        working.mark_dirty("oidc.corp");
+
+        let gate = test_pre_save_pause_gate::arm(config.config_path.clone());
+        let state_for_save = state.clone();
+        let save_task = zeroclaw_spawn::spawn!(async move {
+            let guard = state_for_save.begin_config_commit().await.unwrap();
+            let authorization =
+                authorize_config_write(&request, ConfigWriteSet::default(), &guard).unwrap();
+            persist_and_swap(&state_for_save, authorization, working, guard).await
+        });
+
+        // Pause right before `save_dirty` replaces config.toml: the fence must
+        // ALREADY be durable in the ledger and the outgoing grant unredeemable.
+        gate.wait_paused().await;
+        let old_binding = RefreshProviderBinding {
+            alias: "corp".to_string(),
+            issuer: "https://idp-a.example".to_string(),
+            client_id: "client-a".to_string(),
+        };
+        let probe = CertLedger::open_existing_for_refresh(&config.data_dir)
+            .unwrap()
+            .expect("ledger exists");
+        assert!(
+            probe
+                .lookup_refresh_provider_binding(&old_binding)
+                .unwrap()
+                .is_none(),
+            "provider binding must be fenced BEFORE config.toml is replaced"
+        );
+        assert!(
+            probe.refresh_grant("corp", "dev_gw").unwrap().is_none(),
+            "fenced grant must be unredeemable before config save completes"
+        );
+        let on_disk_before = std::fs::read_to_string(&config.config_path).unwrap();
+        assert!(
+            on_disk_before.contains("idp-a.example"),
+            "config.toml has not been replaced yet"
+        );
+
+        gate.release();
+        save_task
+            .await
+            .unwrap()
+            .expect("repointing save must succeed");
+
+        let new_binding = RefreshProviderBinding {
+            alias: "corp".to_string(),
+            issuer: "https://idp-b.example".to_string(),
+            client_id: "client-b".to_string(),
+        };
+        let new_incarnation = probe
+            .lookup_refresh_provider_binding(&new_binding)
+            .unwrap()
+            .expect("finalized binding must be current and unfenced");
+        assert_ne!(new_incarnation, original_incarnation);
+        assert!(probe.refresh_grant("corp", "dev_gw").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn oidc_binding_edit_aborts_fence_when_pre_replacement_save_fails() {
+        use zeroclaw_security::security::cert_ledger::{CertLedger, RefreshProviderBinding};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.secrets.encrypt = true;
+        config.permission_profiles.insert(
+            "operator".to_string(),
+            zeroclaw_config::schema::PermissionProfileConfig::default(),
+        );
+        config.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-a.example", "client-a"),
+        );
+        let original_incarnation =
+            seed_oidc_ledger_grant(&config, "corp", "https://idp-a.example", "client-a");
+
+        // Make `config_path` a directory so `save_dirty` fails before replacement.
+        let bad_config_path = tmp.path().join("config-dir");
+        std::fs::create_dir_all(&bad_config_path).unwrap();
+        config.config_path = bad_config_path;
+
+        let rpc_auth = zeroclaw_runtime::rpc::auth::RpcInboundAuth::for_tests(&config);
+        rpc_auth.attach_device_refresh(&config, false).unwrap();
+        let inbound = Arc::new(crate::principal_gate::GatewayInboundAuth::from_shared(
+            Arc::clone(&rpc_auth),
+        ));
+        let request: crate::principal_gate::RequestPrincipal = Some(axum::Extension(
+            crate::principal_gate::RequestAuth::for_test_open(Arc::clone(&inbound)),
+        ));
+        let state = test_state(config.clone());
+
+        let mut working = config.clone();
+        working.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-b.example", "client-b"),
+        );
+        working.mark_dirty("oidc.corp");
+        let guard = state.begin_config_commit().await.unwrap();
+        let authorization =
+            authorize_config_write(&request, ConfigWriteSet::default(), &guard).unwrap();
+        assert!(
+            persist_and_swap(&state, authorization, working, guard)
+                .await
+                .is_err(),
+            "save over a directory must fail"
+        );
+
+        let probe = CertLedger::open_existing_for_refresh(&config.data_dir)
+            .unwrap()
+            .expect("ledger exists");
+        let old_binding = RefreshProviderBinding {
+            alias: "corp".to_string(),
+            issuer: "https://idp-a.example".to_string(),
+            client_id: "client-a".to_string(),
+        };
+        assert_eq!(
+            probe
+                .lookup_refresh_provider_binding(&old_binding)
+                .unwrap()
+                .as_deref(),
+            Some(original_incarnation.as_str()),
+            "pre-replacement save failure must clear the fence and preserve the original incarnation"
+        );
+        assert!(
+            probe.refresh_grant("corp", "dev_gw").unwrap().is_some(),
+            "existing grant must remain intact after an aborted save"
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc_binding_edit_is_refused_before_save_when_fence_cannot_be_persisted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.secrets.encrypt = true;
+        config.permission_profiles.insert(
+            "operator".to_string(),
+            zeroclaw_config::schema::PermissionProfileConfig::default(),
+        );
+        config.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-a.example", "client-a"),
+        );
+        config.save().await.unwrap();
+        let original_on_disk = std::fs::read_to_string(&config.config_path).unwrap();
+
+        // Attach with no ledger yet, then place a corrupt ledger file so
+        // `prepare_device_refresh_fence` fails when opening it.
+        let rpc_auth = zeroclaw_runtime::rpc::auth::RpcInboundAuth::for_tests(&config);
+        rpc_auth.attach_device_refresh(&config, false).unwrap();
+        std::fs::create_dir_all(config.data_dir.join("tls")).unwrap();
+        std::fs::write(config.data_dir.join("tls").join("ledger.db"), b"not sqlite").unwrap();
+
+        let inbound = Arc::new(crate::principal_gate::GatewayInboundAuth::from_shared(
+            Arc::clone(&rpc_auth),
+        ));
+        let request: crate::principal_gate::RequestPrincipal = Some(axum::Extension(
+            crate::principal_gate::RequestAuth::for_test_open(Arc::clone(&inbound)),
+        ));
+        let state = test_state(config.clone());
+
+        let mut working = config.clone();
+        working.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-b.example", "client-b"),
+        );
+        working.mark_dirty("oidc.corp");
+        let guard = state.begin_config_commit().await.unwrap();
+        let authorization =
+            authorize_config_write(&request, ConfigWriteSet::default(), &guard).unwrap();
+        let Err(err_response) = persist_and_swap(&state, authorization, working, guard).await
+        else {
+            panic!("fence write failure must refuse the binding edit");
+        };
+        assert_eq!(err_response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            std::fs::read_to_string(&config.config_path).unwrap(),
+            original_on_disk,
+            "config.toml must remain untouched when fencing fails"
         );
     }
 }
