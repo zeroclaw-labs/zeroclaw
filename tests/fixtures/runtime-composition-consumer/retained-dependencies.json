@@ -38,12 +38,12 @@
       "reason": "Canonical attributed runtime events and observer projection; the turn lifecycle is the producer."
     },
     "zeroclaw-providers": {
-      "owner": "crates/zeroclaw-runtime/src/composition/config_backed.rs",
-      "reason": "Compatibility ConfigProviders, existing provider-switch adapter and doctor/quickstart probes still construct native providers; generic capability entries must never invoke them. Agent model-route resolution also uses the shared router value without constructing a concrete provider. Application composition owns default-source selection."
+      "owner": "crates/zeroclaw-runtime/src/agent/agent.rs",
+      "reason": "The application owns default provider selection. This edge remains for the config-snapshot switch recipe, doctor and quickstart probes, and vision-route fallback for turns not built from a provider source. Generic capability entries must never invoke these constructors."
     },
     "zeroclaw-memory": {
-      "owner": "crates/zeroclaw-runtime/src/composition/config_backed.rs",
-      "reason": "Compatibility ConfigMemory and legacy memory-free ACP adapters still open or substitute native memory; existing response/session caches retain their memory owner. Generic supplied-memory requests must use MemorySource. Application composition owns default backend selection."
+      "owner": "crates/zeroclaw-runtime/src/daemon/mod.rs",
+      "reason": "The application owns default memory selection. This edge remains for daemon heartbeat stores, SOP engine memory, and legacy adapters that still open a store directly. Generic supplied-memory requests must use MemorySource."
     },
     "zeroclaw-tools": {
       "owner": "crates/zeroclaw-runtime/src/tools/mod.rs",
