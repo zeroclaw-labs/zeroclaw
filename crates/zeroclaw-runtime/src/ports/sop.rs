@@ -439,7 +439,7 @@ pub fn register_sop_port(port: Arc<dyn SopRuntimePort>) -> bool {
 /// Transitional fallback: lazily initializes with `crate::sop::default_sop_runtime_port`
 /// when nothing was registered at startup so existing entry points and tests keep
 /// working until `zeroclaw-kernel` extraction moves default registration to the
-/// composition root (#12697).
+/// composition root.
 pub fn sop_port() -> &'static dyn SopRuntimePort {
     SOP_PORT
         .get_or_init(crate::sop::default_sop_runtime_port)
