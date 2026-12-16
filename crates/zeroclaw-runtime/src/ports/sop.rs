@@ -359,7 +359,23 @@ pub trait SopRuntimePort: Send + Sync {
     ) -> Result<BoxedLiveSopAction>;
 }
 
+/// First-party SOP tool names always owned by [`SopRuntimePort`].
+pub const SOP_TOOL_NAMES: &[&str] = &[
+    "sop_list",
+    "sop_execute",
+    "sop_advance",
+    "sop_approve",
+    "sop_status",
+];
+
+/// Opt-in SOP authoring tool name reserved when procedural memory is enabled.
+pub const SOP_WORKSHOP_TOOL_NAME: &str = "sop_workshop";
+
 /// Fail-closed no-op implementation used when no SOP subsystem is installed.
+///
+/// Reserves first-party SOP tool names via `should_register` without
+/// constructing any tools so supplied tools or WASM plugins cannot claim those
+/// names when the SOP subsystem is absent.
 #[derive(Debug, Default)]
 pub struct NoopSopRuntimePort;
 
@@ -376,10 +392,16 @@ impl SopRuntimePort for NoopSopRuntimePort {
 
     fn register_sop_tools(
         &self,
-        _request: SopToolBuildRequest<'_>,
-        _should_register: &mut dyn FnMut(&str) -> bool,
+        request: SopToolBuildRequest<'_>,
+        should_register: &mut dyn FnMut(&str) -> bool,
         _push_tool: &mut dyn FnMut(Arc<dyn Tool>),
     ) {
+        for name in SOP_TOOL_NAMES {
+            let _ = should_register(name);
+        }
+        if request.root_config.sop.procedural_memory_enabled {
+            let _ = should_register(SOP_WORKSHOP_TOOL_NAME);
+        }
     }
 
     fn poll_live_action(
@@ -402,12 +424,22 @@ impl SopRuntimePort for NoopSopRuntimePort {
 
 static SOP_PORT: OnceLock<Arc<dyn SopRuntimePort>> = OnceLock::new();
 
-/// Register the process-wide SOP runtime port. The first registration wins.
+/// Register the process-wide SOP runtime port.
+///
+/// Intended to be called once during process startup by the composition root:
+/// this is a process-wide, first-wins override covering SOP engine construction,
+/// SOP tool registration, and live SOP step execution. Subsequent calls return
+/// `false` and leave the initial port installed.
 pub fn register_sop_port(port: Arc<dyn SopRuntimePort>) -> bool {
     SOP_PORT.set(port).is_ok()
 }
 
 /// Resolve the active SOP runtime port.
+///
+/// Transitional fallback: lazily initializes with `crate::sop::default_sop_runtime_port`
+/// when nothing was registered at startup so existing entry points and tests keep
+/// working until `zeroclaw-kernel` extraction moves default registration to the
+/// composition root (#12697).
 pub fn sop_port() -> &'static dyn SopRuntimePort {
     SOP_PORT
         .get_or_init(crate::sop::default_sop_runtime_port)
@@ -506,9 +538,68 @@ mod tests {
     #[tokio::test]
     async fn noop_sop_port_fails_closed() {
         let noop = NoopSopRuntimePort;
-        let config = Config::default();
+        let mut config = Config::default();
         let mem: Arc<dyn Memory> = Arc::new(zeroclaw_memory::NoneMemory::new("test"));
         assert!(noop.build_sop_engine(&config, mem, None).is_none());
+
+        let engine_handle = SopEngineHandle::new(Arc::new(()));
+        let session_memory = Arc::new(SessionMemoryRoute::default());
+        let mut reserved = Vec::new();
+        let mut tools = Vec::new();
+        noop.register_sop_tools(
+            SopToolBuildRequest {
+                sop_engine: &engine_handle,
+                sop_audit: None,
+                session_memory: &session_memory,
+                agent_alias: "default",
+                root_config: &config,
+            },
+            &mut |name| {
+                reserved.push(name.to_string());
+                true
+            },
+            &mut |t| tools.push(t),
+        );
+        assert!(tools.is_empty());
+        assert_eq!(
+            reserved,
+            vec![
+                "sop_list",
+                "sop_execute",
+                "sop_advance",
+                "sop_approve",
+                "sop_status",
+            ]
+        );
+
+        config.sop.procedural_memory_enabled = true;
+        reserved.clear();
+        noop.register_sop_tools(
+            SopToolBuildRequest {
+                sop_engine: &engine_handle,
+                sop_audit: None,
+                session_memory: &session_memory,
+                agent_alias: "default",
+                root_config: &config,
+            },
+            &mut |name| {
+                reserved.push(name.to_string());
+                true
+            },
+            &mut |t| tools.push(t),
+        );
+        assert!(tools.is_empty());
+        assert_eq!(
+            reserved,
+            vec![
+                "sop_list",
+                "sop_execute",
+                "sop_advance",
+                "sop_approve",
+                "sop_status",
+                "sop_workshop",
+            ]
+        );
 
         let mut driven = 0;
         assert!(matches!(
