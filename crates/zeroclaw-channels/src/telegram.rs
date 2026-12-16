@@ -10962,7 +10962,71 @@ impl TelegramChannel {
     }
 }
 
+impl TelegramChannel {
+    pub(crate) async fn verify_listener_start(
+        config: &zeroclaw_config::schema::TelegramConfig,
+    ) -> bool {
+        let probe = ListeningBot {
+            bot_token: tokio::sync::watch::channel(config.bot_token.clone()).0,
+            api_base: normalize_telegram_api_base(&config.api_base_url),
+            proxy_url: config.proxy_url.clone(),
+            known_id: Arc::new(Mutex::new(None)),
+        };
+        let Some(expected) = probe.matching_id(config, config) else {
+            return false;
+        };
+        probe
+            .verify_identity(&config.bot_token, expected)
+            .await
+            .is_some()
+    }
+}
+
 impl ListeningBot {
+    async fn verify_identity(&self, token: &str, expected: i64) -> Option<()> {
+        if self
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .is_some_and(|url| reqwest::Proxy::all(url).is_err())
+        {
+            return None;
+        }
+        // The probe uses the installed route, never follows redirects and
+        // never includes provider errors or the credential in diagnostics.
+        let client = zeroclaw_config::schema::apply_channel_proxy_to_builder(
+            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
+            "channel.telegram",
+            self.proxy_url.as_deref(),
+        )
+        .build()
+        .ok()?;
+        let mut response = client
+            .get(format!("{}/bot{}/getMe", self.api_base, token))
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let reply: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        if reply["ok"] != true
+            || reply["result"]["is_bot"] != true
+            || reply["result"]["id"].as_i64() != Some(expected)
+        {
+            return None;
+        }
+        Some(())
+    }
+
     fn matching_id(
         &self,
         previous: &zeroclaw_config::schema::TelegramConfig,
@@ -10980,7 +11044,8 @@ impl ListeningBot {
         }
         let bot_id = |token: &str| {
             let (id, value) = token.split_once(':')?;
-            if !id.bytes().all(|b| b.is_ascii_digit())
+            if id.starts_with('0')
+                || !id.bytes().all(|b| b.is_ascii_digit())
                 || value.is_empty()
                 || !value
                     .bytes()
@@ -11027,37 +11092,7 @@ impl zeroclaw_runtime::live_config_authority::TelegramRotation for ListeningBot 
         next: &zeroclaw_config::schema::TelegramConfig,
     ) -> Option<zeroclaw_runtime::live_config_authority::PreparedTelegramRotation> {
         let expected = self.matching_id(previous, next)?;
-        // The probe uses the installed route, never follows redirects and
-        // never includes provider errors or the credential in diagnostics.
-        let client = zeroclaw_config::schema::apply_channel_proxy_to_builder(
-            reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()),
-            "channel.telegram",
-            self.proxy_url.as_deref(),
-        )
-        .build()
-        .ok()?;
-        let mut response = client
-            .get(format!("{}/bot{}/getMe", self.api_base, next.bot_token))
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
-                return None;
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let reply: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        if reply["ok"] != true
-            || reply["result"]["is_bot"] != true
-            || reply["result"]["id"].as_i64() != Some(expected)
-        {
-            return None;
-        }
+        self.verify_identity(&next.bot_token, expected).await?;
         let token = next.bot_token.clone();
         let slot = self.bot_token.clone();
         Some(Box::new(move || {
