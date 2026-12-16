@@ -8,9 +8,9 @@ use crate::approval::ApprovalManager;
 use crate::live_config_authority::AgentExecutionCapability;
 use crate::observability::{Observer, ObserverEvent};
 use crate::platform;
+use crate::ports::sop::{SopAuditHandle, SopEngineHandle};
 use crate::security::SecurityPolicy;
 use crate::security::ingress::{IngressPolicy, steering_policy};
-use crate::sop::{SopAuditLogger, SopEngine};
 use crate::tools::{self, Tool};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashSet};
@@ -3363,8 +3363,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         acp_delivery: bool,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         canvas_store: Option<tools::CanvasStore>,
     ) -> Result<Self> {
         Self::from_config_with_session_cwd_and_mcp_backchannel_with_capability(
@@ -3389,8 +3389,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         acp_delivery: bool,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         canvas_store: Option<tools::CanvasStore>,
         execution_capability: Option<AgentExecutionCapability>,
     ) -> Result<Self> {
@@ -3423,8 +3423,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         acp_delivery: bool,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         canvas_store: Option<tools::CanvasStore>,
         acp_session_store: Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
     ) -> Result<Self> {
@@ -3460,8 +3460,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         acp_delivery: bool,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         canvas_store: Option<tools::CanvasStore>,
     ) -> Result<Self> {
         Self::from_live_config_with_session_cwd_and_mcp_backchannel_with_capability(
@@ -3486,8 +3486,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         acp_delivery: bool,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         canvas_store: Option<tools::CanvasStore>,
         execution_capability: Option<AgentExecutionCapability>,
     ) -> Result<Self> {
@@ -3523,8 +3523,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         acp_delivery: bool,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         canvas_store: Option<tools::CanvasStore>,
     ) -> Result<Self> {
         Self::from_pinned_live_config_with_session_cwd_and_mcp_backchannel(
@@ -3548,8 +3548,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         acp_delivery: bool,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         canvas_store: Option<tools::CanvasStore>,
         acp_session_store: Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
     ) -> Result<Self> {
@@ -3577,8 +3577,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         acp_delivery: bool,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         canvas_store: Option<tools::CanvasStore>,
         acp_session_store: Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
         execution_capability: Option<AgentExecutionCapability>,
@@ -3617,8 +3617,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         tui_env: Option<std::collections::HashMap<String, String>>,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
     ) -> Result<Self> {
         Self::from_config_with_tui_env_with_capability(
             config,
@@ -3641,8 +3641,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         tui_env: Option<std::collections::HashMap<String, String>>,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         execution_capability: Option<AgentExecutionCapability>,
     ) -> Result<Self> {
         Self::from_config_with_session_cwd_and_mcp_approval_mode(
@@ -3678,8 +3678,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         tui_env: Option<std::collections::HashMap<String, String>>,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
     ) -> Result<Self> {
         Self::from_live_config_with_tui_env_and_principal_tools(
             live_config,
@@ -3705,8 +3705,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         tui_env: Option<std::collections::HashMap<String, String>>,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         principal_allowed_tools: Option<Vec<String>>,
     ) -> Result<Self> {
         Self::from_live_config_bound(
@@ -3736,8 +3736,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         tui_env: Option<std::collections::HashMap<String, String>>,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         principal_allowed_tools: Option<Vec<String>>,
         capabilities: crate::composition::RuntimeCapabilities,
         principal: Option<zeroclaw_api::principal::PrincipalId>,
@@ -3771,8 +3771,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         tui_env: Option<std::collections::HashMap<String, String>>,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         acp_session_store: Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>,
         principal_allowed_tools: Option<Vec<String>>,
         capabilities: crate::composition::RuntimeCapabilities,
@@ -3807,8 +3807,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         tui_env: Option<std::collections::HashMap<String, String>>,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         acp_session_store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
         principal_allowed_tools: Option<Vec<String>>,
         binding: CapabilityBinding,
@@ -3844,8 +3844,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         capabilities: &crate::composition::RuntimeCapabilities,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         canvas: Option<tools::CanvasStore>,
         store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
         live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
@@ -3922,8 +3922,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         tui_env: Option<std::collections::HashMap<String, String>>,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         execution_capability: Option<AgentExecutionCapability>,
     ) -> Result<Self> {
         let config = Box::new(live_config.read().clone());
@@ -3954,8 +3954,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         tui_env: Option<std::collections::HashMap<String, String>>,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         principal_allowed_tools: Option<Vec<String>>,
         execution_capability: Option<AgentExecutionCapability>,
         acp_session_store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
@@ -3987,8 +3987,8 @@ impl Agent {
         initialize_mcp: bool,
         exclude_memory: bool,
         tui_env: Option<std::collections::HashMap<String, String>>,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         principal_allowed_tools: Option<Vec<String>>,
         execution_capability: Option<AgentExecutionCapability>,
         acp_session_store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
@@ -4050,8 +4050,8 @@ impl Agent {
         exclude_memory: bool,
         acp_delivery: bool,
         tui_env: Option<std::collections::HashMap<String, String>>,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         canvas_store: Option<tools::CanvasStore>,
         acp_session_store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
         live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
@@ -4115,8 +4115,8 @@ impl Agent {
         exclude_memory: bool,
         acp_delivery: bool,
         tui_env: Option<std::collections::HashMap<String, String>>,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
+        sop_engine: Option<SopEngineHandle>,
+        sop_audit: Option<SopAuditHandle>,
         canvas_store: Option<tools::CanvasStore>,
         acp_session_store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
         live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
@@ -4227,16 +4227,14 @@ impl Agent {
                 if construction == crate::composition::RegistryConstruction::NativeCompat
                     && config.sop.runtime_enabled() =>
             {
-                let (engine, audit) = crate::sop::build_sop_engine_with_capability(
-                    config.sop.clone(),
-                    &config.decision_models,
-                    &config.data_dir,
-                    &config.install_root_dir(),
+                match crate::ports::sop::sop_port().build_sop_engine(
+                    config,
                     Arc::clone(&memory),
-                    Default::default(),
                     execution_capability.clone(),
-                );
-                (Some(engine), Some(audit))
+                ) {
+                    Some((engine, audit)) => (Some(engine), Some(audit)),
+                    None => (None, None),
+                }
             }
             supplied => supplied,
         };
@@ -6843,7 +6841,7 @@ impl Agent {
 /// config-backed provider source's switch recipe is this function, so an
 /// agent built from supplied config-backed capabilities switches exactly as
 /// an adapter-built agent does.
-pub(crate) fn config_switch_provider(
+pub fn config_switch_provider(
     config: &Config,
     agent_alias: &str,
     new_model_provider: &str,
@@ -8871,8 +8869,8 @@ mod tests {
             None,
             false,
             None,
-            Some(Arc::clone(&engine)),
-            shared_audit,
+            Some(Arc::clone(&engine).into()),
+            shared_audit.map(Into::into),
             None,
         )
         .expect("the tool factory builds");
@@ -28993,6 +28991,7 @@ mod capability_construction_tests {
         }
     }
 
+    use crate::sop::SopAuditLogger;
     struct AuditProbe(Arc<SopAuditLogger>);
     zeroclaw_api::mock_tool_attribution!(AuditProbe);
 
@@ -29047,7 +29046,13 @@ mod capability_construction_tests {
                 assert!(Arc::ptr_eq(inputs.request.memory, &request_memory));
                 assert!(inputs.sop_engine.is_some());
                 Ok(crate::tools::AllToolsResult::from_prebuilt_tools(vec![
-                    Box::new(AuditProbe(inputs.sop_audit.unwrap())),
+                    Box::new(AuditProbe(
+                        inputs
+                            .sop_audit
+                            .unwrap()
+                            .downcast_arc::<SopAuditLogger>()
+                            .unwrap(),
+                    )),
                 ]))
             }),
             refuse_selection: false,
@@ -29097,11 +29102,21 @@ mod capability_construction_tests {
         let source = StatefulRecipe {
             recipe: Box::new(move |inputs: crate::composition::NativeRecipeInputs<'_>| {
                 assert!(Arc::ptr_eq(
-                    inputs.sop_engine.as_ref().unwrap(),
+                    &inputs
+                        .sop_engine
+                        .as_ref()
+                        .unwrap()
+                        .downcast_arc::<std::sync::Mutex<crate::sop::SopEngine>>()
+                        .unwrap(),
                     &expected_engine.upgrade().unwrap()
                 ));
                 assert!(Arc::ptr_eq(
-                    inputs.sop_audit.as_ref().unwrap(),
+                    &inputs
+                        .sop_audit
+                        .as_ref()
+                        .unwrap()
+                        .downcast_arc::<SopAuditLogger>()
+                        .unwrap(),
                     &expected_audit.upgrade().unwrap()
                 ));
                 Ok(crate::tools::AllToolsResult::from_prebuilt_tools(Vec::new()))
@@ -29119,8 +29134,8 @@ mod capability_construction_tests {
             false,
             false,
             None,
-            Some(engine),
-            Some(audit),
+            Some(engine.into()),
+            Some(audit.into()),
             None,
             caps,
             None,
