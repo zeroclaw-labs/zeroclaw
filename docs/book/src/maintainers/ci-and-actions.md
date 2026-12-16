@@ -205,6 +205,17 @@ Builds, signs, and scans the generated four-variant matrix from `dev/ci/docker-t
 
 This matrix supplements rather than replaces the stable release's prebuilt `latest`, versioned, and `debian` images. The two paths use different build inputs and publish distinct tags.
 
+For a manual repair, dispatch Docker Publish from `master`. Set `release_ref`
+to an existing `vX.Y.Z` tag and use `stems` to select the affected variants.
+Leaving `stems` empty also builds the relay. Dry runs accept a branch, tag
+or commit. With `push` enabled, all builds use the commit resolved from the
+release tag, even if a branch has the same name.
+
+Keep `floating` off for an older release. A manual floating update checks
+GitHub Latest before building and again before promoting each signed image
+digest. If Latest changes during a build, the versioned image may already
+be published. Check its digest and the current floating tag before retrying.
+
 ### Discord Release (`discord-release.yml`)
 
 Fires after a successful stable release. Posts the release notes to the community Discord.
