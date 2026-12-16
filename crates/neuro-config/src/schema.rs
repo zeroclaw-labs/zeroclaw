@@ -17272,6 +17272,23 @@ pub enum StreamMode {
     MultiMessage,
 }
 
+/// How the Telegram channel renders agent replies.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, neuro_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum TelegramMessageFormat {
+    /// Markdown converted to Telegram HTML and sent with `sendMessage`
+    /// (default). Works on every client.
+    #[default]
+    Classic,
+    /// Rich messages (Bot API 10.1+): headings, tables, lists and quotes are
+    /// rendered natively. Falls back to `classic` when Telegram rejects the
+    /// rich request.
+    Rich,
+}
+
 /// Matrix streaming mode for progressive response delivery.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, neuro_macros::ConfigEnum,
@@ -17448,6 +17465,12 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub stream_mode: StreamMode,
+    /// Reply rendering: `classic` (default, Telegram HTML via `sendMessage`)
+    /// or `rich` (Bot API 10.1+ rich messages with native tables and
+    /// headings; falls back to `classic` if Telegram rejects the request).
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub message_format: TelegramMessageFormat,
     /// Minimum interval (ms) between draft message edits to avoid rate limits.
     #[tab(Behavior)]
     #[serde(default = "default_draft_update_interval_ms")]
@@ -17572,6 +17595,7 @@ impl Default for TelegramConfig {
             bot_token: String::new(),
             api_base_url: default_telegram_api_base_url(),
             stream_mode: StreamMode::default(),
+            message_format: TelegramMessageFormat::default(),
             draft_update_interval_ms: default_draft_update_interval_ms(),
             multi_message_delay_ms: default_multi_message_delay_ms(),
             interrupt_on_new_message: false,
@@ -37541,6 +37565,7 @@ default_temperature = 0.7
             bot_token: "123:XYZ".into(),
             api_base_url: default_telegram_api_base_url(),
             stream_mode: StreamMode::Partial,
+            message_format: TelegramMessageFormat::default(),
             draft_update_interval_ms: 500,
             multi_message_delay_ms: default_multi_message_delay_ms(),
             interrupt_on_new_message: true,
@@ -44369,6 +44394,7 @@ high_entropy_tokens = false
                 bot_token: plaintext_token.into(),
                 api_base_url: default_telegram_api_base_url(),
                 stream_mode: StreamMode::default(),
+                message_format: TelegramMessageFormat::default(),
                 draft_update_interval_ms: default_draft_update_interval_ms(),
                 multi_message_delay_ms: default_multi_message_delay_ms(),
                 interrupt_on_new_message: false,

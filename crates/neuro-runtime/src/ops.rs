@@ -1422,6 +1422,7 @@ pub async fn bind_dedicated_telegram(
             bot_token: token.to_string(),
             api_base_url: template.api_base_url,
             stream_mode: template.stream_mode,
+            message_format: template.message_format,
             draft_update_interval_ms: template.draft_update_interval_ms,
             interrupt_on_new_message: template.interrupt_on_new_message,
             mention_only: template.mention_only,

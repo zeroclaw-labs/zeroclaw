@@ -56,6 +56,9 @@ const NEURO_TG_UI_PREFIX: &str = "__NEURO_TG_UI__";
 
 /// Telegram's maximum message length for text messages
 const TELEGRAM_MAX_MESSAGE_LENGTH: usize = 4096;
+/// Rich message text ceiling (Bot API 10.1 "Rich Message Limits"): UTF-8
+/// characters in the `markdown` field.
+const TELEGRAM_RICH_MAX_MESSAGE_LENGTH: usize = 32_768;
 /// Read/publish adapter over the daemon generation's live-config authority.
 ///
 /// The Neuro operator surfaces (`/agents`, `/settings`, MCP secrets, key
@@ -500,6 +503,25 @@ fn fit_telegram_bot_commands_to_body_budget(commands: &mut Vec<serde_json::Value
 /// Tries to split at word boundaries when possible, and handles continuation.
 /// The split budget includes continuation markers and synthetic code fences
 /// exactly as `send_text_chunks` will send them.
+/// True when `message` can go out as one rich message. Longer answers keep the
+/// classic chunked path, which already handles continuation markers.
+fn fits_in_rich_message(message: &str) -> bool {
+    !message.is_empty() && message.chars().count() <= TELEGRAM_RICH_MAX_MESSAGE_LENGTH
+}
+
+/// `sendRichMessage` request body. Agent replies are GitHub-flavoured Markdown,
+/// which the Rich Markdown style accepts as-is, so no HTML conversion happens.
+fn rich_message_body(chat_id: &str, thread_id: Option<&str>, message: &str) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "chat_id": chat_id,
+        "rich_message": { "markdown": message },
+    });
+    if let Some(tid) = thread_id {
+        body["message_thread_id"] = serde_json::Value::String(tid.to_string());
+    }
+    body
+}
+
 fn split_message_for_telegram(message: &str) -> Vec<String> {
     if message.chars().count() <= TELEGRAM_MAX_MESSAGE_LENGTH {
         return vec![message.to_string()];
@@ -3175,6 +3197,80 @@ impl TelegramChannel {
             draft_update_interval_ms
         };
         self
+    }
+
+    /// Canonical source: `[channels.telegram.<alias>].message_format`. Resolved
+    /// per send so a config reload takes effect without rebuilding the channel;
+    /// a handle without a live config stays on the classic format.
+    fn resolve_message_format(&self) -> neuro_config::schema::TelegramMessageFormat {
+        self.persist
+            .as_ref()
+            .and_then(|config| {
+                config
+                    .live_handle()
+                    .read()
+                    .channels
+                    .telegram
+                    .get(&self.alias)
+                    .map(|tg| tg.message_format)
+            })
+            .unwrap_or_default()
+    }
+
+    /// One `sendRichMessage` attempt for the whole message.
+    ///
+    /// `Ok(true)` means Telegram accepted it. `Ok(false)` means the rich path
+    /// is unavailable (old Bot API server, unsupported chat, rejected markup)
+    /// and the caller must use the classic path. A flood limit is returned as
+    /// an error instead: Telegram asked for no requests until `retry_after`,
+    /// so the classic fallback must not fire inside that window.
+    async fn try_send_rich_message(
+        &self,
+        message: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+    ) -> Result<bool, SendChunksError> {
+        let body = rich_message_body(chat_id, thread_id, message);
+        let resp = match self
+            .http_client()
+            .post(self.api_url("sendRichMessage"))
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(_) => {
+                ::neuro_log::record!(
+                    WARN,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                        .with_outcome(::neuro_log::EventOutcome::Unknown),
+                    "Telegram sendRichMessage request failed; falling back to classic format"
+                );
+                return Ok(false);
+            }
+        };
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(true);
+        }
+        let text = resp.text().await.unwrap_or_default();
+        if telegram_retry_after(status, &text).is_some() {
+            return Err(SendChunksError {
+                delivered: 0,
+                rate_limited: true,
+                source: anyhow::Error::msg(format!(
+                    "Telegram sendRichMessage rate limited ({status}): {text}"
+                )),
+            });
+        }
+        ::neuro_log::record!(
+            WARN,
+            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"status": status.to_string()})),
+            "Telegram sendRichMessage rejected; falling back to classic format"
+        );
+        Ok(false)
     }
 
     /// Canonical source: `[channels.telegram.<alias>].multi_message_delay_ms`.
@@ -11838,6 +11934,19 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         thread_id: Option<&str>,
         skip_chunks: usize,
     ) -> Result<usize, SendChunksError> {
+        // Rich format sends the whole answer as one message. A resumed send
+        // (`skip_chunks > 0`) continues a classic prefix already on the wire,
+        // so it stays classic to avoid duplicating or reordering content.
+        if skip_chunks == 0
+            && fits_in_rich_message(message)
+            && self.resolve_message_format() == neuro_config::schema::TelegramMessageFormat::Rich
+            && self
+                .try_send_rich_message(message, chat_id, thread_id)
+                .await?
+        {
+            return Ok(1);
+        }
+
         let chunks = split_message_for_telegram(message);
 
         for (index, chunk) in chunks.iter().enumerate() {
@@ -31666,5 +31775,207 @@ mod tests {
     #[tokio::test]
     async fn finalize_draft_multi_message_stops_on_narration_flood_limit_after_accepted_prefix() {
         assert_finalize_stops_on_narration_flood_limit(1).await;
+    }
+
+    fn rich_format_test_channel(
+        api_base: String,
+        format: neuro_config::schema::TelegramMessageFormat,
+    ) -> TelegramChannel {
+        let alias = "telegram_test_alias";
+        let mut config = Config::default();
+        config.channels.telegram.insert(
+            alias.to_string(),
+            TelegramConfig {
+                bot_token: "fake-token".into(),
+                message_format: format,
+                ..TelegramConfig::default()
+            },
+        );
+        TelegramChannel::new(
+            "fake-token".into(),
+            alias,
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_persistence_authority(LiveConfigAuthority::new(config))
+        .with_mock_api_base(api_base)
+    }
+
+    fn ok_message_response() -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "ok": true,
+            "result": { "message_id": 7 }
+        }))
+    }
+
+    #[test]
+    fn message_format_defaults_to_classic() {
+        use neuro_config::schema::TelegramMessageFormat;
+        assert_eq!(
+            TelegramConfig::default().message_format,
+            TelegramMessageFormat::Classic
+        );
+        let parsed: TelegramConfig = toml::from_str("bot_token = \"t\"").unwrap();
+        assert_eq!(parsed.message_format, TelegramMessageFormat::Classic);
+        let rich: TelegramConfig =
+            toml::from_str("bot_token = \"t\"\nmessage_format = \"rich\"").unwrap();
+        assert_eq!(rich.message_format, TelegramMessageFormat::Rich);
+    }
+
+    #[test]
+    fn rich_message_body_passes_markdown_and_thread() {
+        let body = rich_message_body("123", Some("9"), "# Title\n\n| a | b |\n|---|---|");
+        assert_eq!(body["chat_id"], "123");
+        assert_eq!(body["message_thread_id"], "9");
+        assert_eq!(
+            body["rich_message"]["markdown"],
+            "# Title\n\n| a | b |\n|---|---|"
+        );
+        assert!(
+            rich_message_body("123", None, "x")
+                .get("message_thread_id")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rich_message_fit_uses_rich_limit_in_characters() {
+        assert!(!fits_in_rich_message(""));
+        assert!(fits_in_rich_message(
+            &"я".repeat(TELEGRAM_RICH_MAX_MESSAGE_LENGTH)
+        ));
+        assert!(!fits_in_rich_message(
+            &"a".repeat(TELEGRAM_RICH_MAX_MESSAGE_LENGTH + 1)
+        ));
+    }
+
+    #[tokio::test]
+    async fn classic_format_never_calls_send_rich_message() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ok_message_response())
+            .mount(&mock_server)
+            .await;
+
+        let ch = rich_format_test_channel(
+            mock_server.uri(),
+            neuro_config::schema::TelegramMessageFormat::Classic,
+        );
+        assert_eq!(ch.send_text_chunks("hi", "123", None, 0).await.unwrap(), 1);
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].url.path().ends_with("/sendMessage"));
+    }
+
+    #[tokio::test]
+    async fn rich_format_sends_one_rich_message() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendRichMessage$"))
+            .respond_with(ok_message_response())
+            .mount(&mock_server)
+            .await;
+
+        let ch = rich_format_test_channel(
+            mock_server.uri(),
+            neuro_config::schema::TelegramMessageFormat::Rich,
+        );
+        let text = "# Title\n\n| a | b |\n|---|---|\n| 1 | 2 |";
+        assert_eq!(ch.send_text_chunks(text, "123", None, 0).await.unwrap(), 1);
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["rich_message"]["markdown"], text);
+    }
+
+    #[tokio::test]
+    async fn rich_format_falls_back_to_classic_when_rejected() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendRichMessage$"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "ok": false,
+                "error_code": 404,
+                "description": "Not Found"
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ok_message_response())
+            .mount(&mock_server)
+            .await;
+
+        let ch = rich_format_test_channel(
+            mock_server.uri(),
+            neuro_config::schema::TelegramMessageFormat::Rich,
+        );
+        assert_eq!(ch.send_text_chunks("hi", "123", None, 0).await.unwrap(), 1);
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].url.path().ends_with("/sendRichMessage"));
+        assert!(requests[1].url.path().ends_with("/sendMessage"));
+    }
+
+    #[tokio::test]
+    async fn rich_format_flood_limit_does_not_fall_back() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendRichMessage$"))
+            .respond_with(flood_limit_response(30))
+            .mount(&mock_server)
+            .await;
+
+        let ch = rich_format_test_channel(
+            mock_server.uri(),
+            neuro_config::schema::TelegramMessageFormat::Rich,
+        );
+        let err = ch.send_text_chunks("hi", "123", None, 0).await.unwrap_err();
+        assert!(err.rate_limited);
+        assert_eq!(err.delivered, 0);
+        assert_eq!(mock_server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rich_format_resumed_send_stays_classic() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ok_message_response())
+            .mount(&mock_server)
+            .await;
+
+        let ch = rich_format_test_channel(
+            mock_server.uri(),
+            neuro_config::schema::TelegramMessageFormat::Rich,
+        );
+        let long = "a".repeat(TELEGRAM_MAX_MESSAGE_LENGTH * 2);
+        ch.send_text_chunks(&long, "123", None, 1).await.unwrap();
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| r.url.path().ends_with("/sendMessage"))
+        );
     }
 }
