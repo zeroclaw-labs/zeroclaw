@@ -1047,17 +1047,6 @@ impl DelegateTool {
         self
     }
 
-    /// Set the delegation chain above this tool's `caller_alias`, root caller
-    /// first. Bounded sub-delegate constructions derive it from their parent
-    /// tool via `lineage`; this setter is for tests and other manual assembly.
-    pub fn with_originator_chain(
-        mut self,
-        chain: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Self {
-        self.originator_chain = chain.into_iter().map(Into::into).collect();
-        self
-    }
-
     /// The full caller chain of any task this tool starts, root first and
     /// ending with this tool's own caller identity. Used both to stamp
     /// background task rows and to build the nested sub-delegate tool's
