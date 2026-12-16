@@ -13632,7 +13632,7 @@ impl std::fmt::Display for UnknownChannelId {
         write!(
             f,
             "Unknown channel '{channel_id}'. Supported: telegram, discord, slack, mattermost, \
-            signal, matrix, whatsapp, qq, lark, feishu, dingtalk, wecom, wecom_ws, nextcloud_talk, \
+            zulip, signal, matrix, whatsapp, qq, lark, feishu, dingtalk, wecom, wecom_ws, nextcloud_talk, \
             linq, email, gmail_push, git, twitter, mochat, imessage, line, voice-call"
         )
     }
@@ -15620,7 +15620,7 @@ fn collect_configured_channels_with_authority(
                         .with_attrs(
                             ::serde_json::json!({"alias": alias, "error": format!("{error:#}")})
                         ),
-                    "Zulip channel skipped: "
+                    "Zulip channel skipped: invalid configuration"
                 );
                 continue;
             }

@@ -1995,9 +1995,19 @@ impl Channel for ZulipChannel {
                 // parked for hours: then the outcome goes in a reply in the
                 // same place.
                 Err(ZulipError::Api { .. }) => {
-                    let target = Target::parse(&record.target)?;
                     let note = format!("**{}**\n\n{outcome}", record.title);
-                    self.send_one(&target, &note).await?;
+                    let sent = match Target::parse(&record.target) {
+                        Ok(target) => self.send_one(&target, &note).await,
+                        Err(e) => Err(e),
+                    };
+                    // Reply failed too: keep every record, a later event will retry
+                    if let Err(e) = sent {
+                        record_gate_prompt(reference, record);
+                        for remaining in records {
+                            record_gate_prompt(reference, remaining);
+                        }
+                        return Err(e);
+                    }
                 }
                 // Transient error: put the records back, a later event will retry
                 Err(e) => {
@@ -3355,6 +3365,64 @@ mod wire_tests {
             .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/v1/messages")
             .count();
         assert_eq!(replies, 2, "prompt plus the outcome reply");
+    }
+
+    #[tokio::test]
+    async fn failed_outcome_reply_keeps_every_gate_record_for_a_retry() {
+        let server = MockServer::start().await;
+        for id in [802, 803] {
+            Mock::given(method("POST"))
+                .and(path("/api/v1/messages"))
+                .respond_with(ok(serde_json::json!({ "id": id })))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/api/v1/messages"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "result": "error", "msg": "Not allowed to post in this stream",
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_send(&server, 804).await;
+        Mock::given(method("PATCH"))
+            .and(path_regex(r"^/api/v1/messages/80[23]$"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "result": "error", "msg": "The time limit for editing this message has passed",
+            })))
+            .mount(&server)
+            .await;
+
+        let ch = channel_for(&server);
+        for target in ["stream:5:approvals", "stream:6:approvals"] {
+            assert!(ch.send_gate_prompt(target, &gate("run-w9")).await.unwrap());
+        }
+        assert!(
+            ch.finalize_gate_prompt("run-w9", "Denied by 10")
+                .await
+                .is_err()
+        );
+        assert!(
+            ch.finalize_gate_prompt("run-w9", "Denied by 10")
+                .await
+                .unwrap(),
+            "both records survive the failed reply"
+        );
+        assert!(
+            !ch.finalize_gate_prompt("run-w9", "Denied by 10")
+                .await
+                .unwrap()
+        );
+        let posts = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/api/v1/messages")
+            .count();
+        assert_eq!(posts, 5, "two prompts, the failed reply, then both replies");
     }
 
     async fn mount_posted_message(server: &MockServer, id: u64, sender: u64, content: &str) {
