@@ -561,12 +561,22 @@ impl SkillRuntimePort for NoopSkillRuntimePort {
 
 static SKILL_PORT: OnceLock<Arc<dyn SkillRuntimePort>> = OnceLock::new();
 
-/// Register the process-wide skills runtime port. The first registration wins.
+/// Register the process-wide skills runtime port.
+///
+/// Intended to be called once during process startup by the composition root:
+/// this is a process-wide, first-wins override covering skill loading, prompt
+/// rendering, and scoped skill elevation. Subsequent calls return `false` and
+/// leave the initial port installed.
 pub fn register_skill_port(port: Arc<dyn SkillRuntimePort>) -> bool {
     SKILL_PORT.set(port).is_ok()
 }
 
 /// Resolve the active skills runtime port.
+///
+/// Transitional fallback: lazily initializes with `crate::skills::default_skill_runtime_port`
+/// when nothing was registered at startup so existing entry points and tests keep
+/// working until `zeroclaw-kernel` extraction moves default registration to the
+/// composition root (#12697).
 pub fn skill_port() -> &'static dyn SkillRuntimePort {
     SKILL_PORT
         .get_or_init(crate::skills::default_skill_runtime_port)

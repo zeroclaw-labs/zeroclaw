@@ -221,6 +221,7 @@ fn scan_reads_both_source_trees_and_patterns() {
         ("delegate", "crates/zeroclaw-runtime/src/tools/"),
         ("cron_add", "crates/zeroclaw-runtime/src/cron/tools/"),
         ("schedule", "crates/zeroclaw-runtime/src/cron/tools/"),
+        ("read_skill", "crates/zeroclaw-runtime/src/skills/tools/"),
         ("sop_list", "crates/zeroclaw-runtime/src/sop/tools/"),
     ] {
         assert!(
