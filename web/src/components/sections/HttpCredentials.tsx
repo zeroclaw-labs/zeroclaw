@@ -129,7 +129,7 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
             <Button size="sm" disabled={disabled} onClick={() => { setRemoving(null); setEditing(row); }}>
               {t("plugin_tls.replace")}
             </Button>
-            <Button size="sm" variant="ghost" disabled={disabled} onClick={() => { setEditing(null); setRemoving(row); }}>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => { setEditing(null); setRemoving(row); }}>
               {t("plugin_tls.delete")}
             </Button>
           </div>

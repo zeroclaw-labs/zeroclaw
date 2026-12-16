@@ -91,6 +91,10 @@ fn attrs_have_serde_meta(attrs: &[syn::Attribute], ident: &str) -> bool {
 /// - `encrypt_secrets(&mut self, store: &SecretStore) -> Result<()>`
 /// - `decrypt_secrets(&mut self, store: &SecretStore) -> Result<()>`
 ///
+/// `#[secret(defer_decryption)]` preserves ciphertext during generic loading.
+/// Masking and encrypted saves still apply; the trusted consumer must resolve
+/// the value at use time and handle an unreadable record independently.
+///
 /// ## Property methods
 /// - `prop_fields(&self) -> Vec<PropFieldInfo>` — enumerate all fields
 /// - `get_prop(&self, name: &str) -> Result<String>` — get current value as string
@@ -333,13 +337,21 @@ pub fn derive_configurable(input: TokenStream) -> TokenStream {
                     #full_name_lit,
                 )?;
             });
-            decrypt_ops.push(quote! {
+            let defer_decryption = field.attrs.iter().any(|attr| {
+                attr.path().is_ident("secret")
+                    && attr
+                        .parse_args::<syn::Path>()
+                        .is_ok_and(|path| path.is_ident("defer_decryption"))
+            });
+            if !defer_decryption {
+                decrypt_ops.push(quote! {
                 crate::traits::SecretField::decrypt_in_place(
                     &mut self.#field_ident,
                     store,
                     #full_name_lit,
                 )?;
-            });
+                });
+            }
 
             let is_option = is_option_type(&field.ty);
             let shape_ty = extract_option_inner(&field.ty).unwrap_or(&field.ty);
