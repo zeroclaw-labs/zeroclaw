@@ -1904,3 +1904,17 @@ channel-simplex-progress-interrupted = [Interrupted]
 
 channel-simplex-file-failed = The file transfer could not be confirmed. Check the file and permissions before retrying.
 channel-simplex-file-caption = Attachment
+
+cli-simplex-in-use = Choose an unused SimpleX alias and dedicated port. Existing bindings cannot be overwritten.
+cli-simplex-tty = SimpleX pairing requires an interactive terminal.
+cli-simplex-mode = How should ZeroClaw connect to SimpleX?
+cli-simplex-managed = Set up a dedicated SimpleX identity automatically
+cli-simplex-external = Use a dedicated SimpleX CLI already running on this computer
+cli-simplex-install = Install or reuse the verified SimpleX CLI v7.1.6 from GitHub (91 MB) and run it locally for this channel?
+cli-simplex-port = Local SimpleX CLI port (use a private bot with no other listeners)
+cli-simplex-preparing = Preparing the private SimpleX identity…
+cli-simplex-scan = In SimpleX on your phone, scan this private invitation within three minutes. Keep this screen private.
+cli-simplex-allow = Allow { $name } (contact { $id }) to use the agent and its tools? Confirm only if you just connected this device.
+cli-simplex-agent-needed = Create an agent with quickstart before pairing.
+cli-simplex-agent = Which agent should answer this contact?
+cli-simplex-saved = SimpleX contact authorized. Restart the daemon to activate the channel.

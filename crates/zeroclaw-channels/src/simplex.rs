@@ -30,11 +30,13 @@ mod cli;
 mod format;
 mod ingress;
 mod live_text;
+pub mod managed;
 #[cfg(feature = "simplex-native-call")]
 mod native_call;
 mod note_audio;
 mod notes;
 mod recovery;
+pub mod setup;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
@@ -433,6 +435,12 @@ impl SimplexChannel {
         {
             return Ok(cli);
         }
+        // Managed credentials belong only to the child owned by listen().
+        // Never fall back to another process that acquired the same port.
+        ensure!(
+            !settings.managed_cli,
+            "simplex_managed_listener_unavailable"
+        );
         cli::Cli::connect(&settings, &self.inner.alias).await
     }
 
@@ -1561,6 +1569,12 @@ impl Channel for SimplexChannel {
             !settings.calls_enabled || cfg!(feature = "simplex-native-call"),
             "simplex_native_calls_not_compiled"
         );
+        let _managed = if settings.managed_cli {
+            let data = self.inner.config.read().data_dir.clone();
+            Some(managed::start(&data, &self.inner.alias, &settings, false).await?)
+        } else {
+            None
+        };
         let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
         let cancel = self.inner.cancel.lock().clone();
         let mut ingress =

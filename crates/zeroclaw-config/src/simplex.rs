@@ -15,6 +15,8 @@ pub struct SimplexConfig {
     /// The CLI serves a plain WebSocket, not TLS; keep it on a trusted local
     /// host and never expose it through a proxy or a network listener.
     pub websocket_url: String,
+    /// Run the verified, dedicated CLI provisioned by interactive setup.
+    pub managed_cli: bool,
     /// Accept encrypted audio calls from explicitly authorized contacts. Default: false.
     pub calls_enabled: bool,
     /// Allow direct file and image transfers, up to 5 MiB per file. Disabled by default.

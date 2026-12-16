@@ -265,6 +265,16 @@ Examples:
         /// Channel name to remove
         name: String,
     },
+    /// Pair a new SimpleX channel with an existing agent
+    #[cfg(feature = "channel-simplex")]
+    Setup {
+        /// Channel to set up
+        #[arg(value_parser = ["simplex"])]
+        channel: String,
+        /// New SimpleX alias
+        #[arg(long, default_value = "personal")]
+        alias: String,
+    },
     /// Bind a Telegram identity (username or numeric user ID) into allowlist
     // i18n-exempt: clap derive help — framework requires a compile-time literal
     #[command(long_about = "\

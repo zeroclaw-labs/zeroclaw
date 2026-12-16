@@ -267,7 +267,7 @@ whatsapp-web = [
 # Channels with no optional deps (cfg gate only)
 channel-discord = ["ws-transport"]
 channel-slack = ["ws-transport"]
-channel-simplex = ["image-normalization","ws-transport", "dep:symphonia", "dep:symphonia-opus", "dep:oxideav-aac", "dep:muxide"]
+channel-simplex = ["dep:qrcode", "image-normalization","ws-transport", "dep:symphonia", "dep:symphonia-opus", "dep:oxideav-aac", "dep:muxide"]
 simplex-native-call = [
   "channel-simplex", "dep:lz-str", "dep:opus-rs", "dep:ring", "dep:str0m",
   "dep:rubato", "dep:turn-client-proto", "dep:tokio-rustls", "dep:webpki-roots", "dep:rustls", "tokio/io-std",
