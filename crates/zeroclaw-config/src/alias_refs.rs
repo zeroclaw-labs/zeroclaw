@@ -1,6 +1,7 @@
 //! Alias reference discovery for typed delete-with-cascade
 
-use crate::schema::Config;
+use crate::schema::{Config, expand_tilde_path};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AliasKind {
@@ -586,24 +587,36 @@ pub struct RenameReport {
     pub dirty_paths: Vec<String>,
 }
 
-/// Original single-account CLI path, independent of the active profile.
-pub fn wechat_default_dir() -> std::path::PathBuf {
-    directories::UserDirs::new()
-        .map(|u| u.home_dir().join(".zeroclaw").join("wechat"))
-        .unwrap_or_else(|| ".zeroclaw/wechat".into())
+/// Keep the original CLI fallback even when no home directory can be found.
+pub fn wechat_state_dir(configured: Option<&str>) -> PathBuf {
+    const DEFAULT: &str = "~/.zeroclaw/wechat";
+    let dir = expand_tilde_path(configured.unwrap_or(DEFAULT));
+    if dir == Path::new(DEFAULT) {
+        ".zeroclaw/wechat".into()
+    } else {
+        dir
+    }
 }
 
-fn wechat_dir_claimed(cfg: &Config, dir: &std::path::Path) -> bool {
+/// Explicit paths reserve both their spelling and any existing filesystem alias.
+pub fn wechat_dir_claimed(cfg: &Config, dir: &Path) -> bool {
+    let real = std::cell::LazyCell::new(|| dir.canonicalize().ok());
     cfg.channels
         .wechat
         .values()
         .filter_map(|c| c.state_dir.as_deref())
-        .any(|path| std::path::Path::new(shellexpand::tilde(path).as_ref()) == dir)
+        .any(|value| {
+            let path = wechat_state_dir(Some(value));
+            path == dir
+                || real
+                    .as_ref()
+                    .is_some_and(|p| path.canonicalize().as_ref().ok() == Some(p))
+        })
 }
 
 /// Per-alias fallback for WeChat installations with multiple CLI accounts.
 /// An invalid key must never address a directory outside the data root.
-pub fn wechat_alias_dir(cfg: &Config, alias: &str) -> std::path::PathBuf {
+pub fn wechat_alias_dir(cfg: &Config, alias: &str) -> PathBuf {
     let key: String = url::form_urlencoded::byte_serialize(alias.as_bytes()).collect();
     let mut dir = cfg.data_dir.join("wechat").join(format!("alias-{key}"));
     // A renamed account may still own this path when its old name is reused.
@@ -617,7 +630,7 @@ pub fn wechat_alias_dir(cfg: &Config, alias: &str) -> std::path::PathBuf {
 
 // The old name can be reused immediately. Pin its directory in the same
 // config change without rewriting account.json outside the config commit.
-fn renamed_wechat_dir(cfg: &Config, old: &str, legacy: std::path::PathBuf) -> Option<String> {
+fn renamed_wechat_dir(cfg: &Config, old: &str, legacy: PathBuf) -> Option<String> {
     let scoped = wechat_alias_dir(cfg, old);
     if scoped.join("account.json").is_file() {
         return Some(scoped.to_string_lossy().into_owned());
@@ -697,7 +710,7 @@ pub fn rename_with_cascade(
     }
 
     if section == "channels.wechat" && cfg.channels.wechat[new_alias].state_dir.is_none() {
-        let dir = renamed_wechat_dir(cfg, old_alias, wechat_default_dir());
+        let dir = renamed_wechat_dir(cfg, old_alias, wechat_state_dir(None));
         if let Some(channel) = cfg.channels.wechat.get_mut(new_alias) {
             channel.state_dir = dir;
         }

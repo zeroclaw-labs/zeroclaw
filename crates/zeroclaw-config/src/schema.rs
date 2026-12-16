@@ -23031,7 +23031,7 @@ impl ConfigResolutionSource {
 /// In non-TTY environments (e.g. cron), HOME may not be set, causing
 /// `shellexpand::tilde` to return the literal `~` unexpanded. This helper
 /// detects that case and uses `directories::UserDirs` as a fallback.
-fn expand_tilde_path(path: &str) -> PathBuf {
+pub(crate) fn expand_tilde_path(path: &str) -> PathBuf {
     let expanded = shellexpand::tilde(path);
     let expanded_str = expanded.as_ref();
 
