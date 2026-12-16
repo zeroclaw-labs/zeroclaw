@@ -1,0 +1,145 @@
+name: macOS sidecar timing trial
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-sidecar-trial
+  cancel-in-progress: false
+
+jobs:
+  web:
+    name: Dashboard
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      receipt: ${{ steps.web.outputs.receipt }}
+    steps:
+      - &checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # stable
+        with:
+          toolchain: 1.98.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: '.nvmrc'
+      - run: cargo web build
+      - id: web
+        run: python3 -I scripts/github/macos_sidecar.py web
+      - id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: trial-dashboard-${{ github.run_attempt }}
+          path: web/dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  arm:
+    name: Arm slice
+    runs-on: macos-15
+    needs: web
+    timeout-minutes: 240
+    outputs: &slice-outputs
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      receipt: ${{ steps.stage.outputs.receipt }}
+    steps: &build
+      - *checkout
+      - name: Require a specific dashboard artifact
+        env:
+          WEB_ID: ${{ needs.web.outputs.artifact }}
+        run: '[[ "$WEB_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.web.outputs.artifact }}
+          merge-multiple: true
+          path: web/dist/
+      - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # stable
+        with:
+          toolchain: 1.98.0
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Stage embedded kernel
+        id: stage
+        env:
+          WEB_RECEIPT: ${{ needs.web.outputs.receipt }}
+        run: python3 -I scripts/github/macos_sidecar.py build
+      - id: upload
+        if: steps.stage.outputs.slice != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: trial-${{ github.job }}-${{ github.run_attempt }}
+          path: ${{ steps.stage.outputs.slice }}
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  intel:
+    name: Intel slice
+    runs-on: macos-15
+    needs: web
+    timeout-minutes: 240
+    outputs: *slice-outputs
+    steps: *build
+
+  serial:
+    name: Serial control
+    runs-on: macos-15
+    needs: web
+    timeout-minutes: 240
+    steps: *build
+
+  join:
+    name: Join and smoke
+    runs-on: macos-15
+    needs: [web, arm, intel]
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - name: Require two distinct slice artifacts
+        env:
+          ARM_ID: ${{ needs.arm.outputs.artifact }}
+          INTEL_ID: ${{ needs.intel.outputs.artifact }}
+        run: |
+          [[ "$ARM_ID" =~ ^[1-9][0-9]*$ && "$INTEL_ID" =~ ^[1-9][0-9]*$ && "$ARM_ID" != "$INTEL_ID" ]]
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.arm.outputs.artifact }}
+          merge-multiple: true
+          path: slices/arm
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.intel.outputs.artifact }}
+          merge-multiple: true
+          path: slices/intel
+      # Keep the producer evidence separate from the binaries. See #11839.
+      - name: Verify both slices before joining and launching the kernel
+        env:
+          WEB_RECEIPT: ${{ needs.web.outputs.receipt }}
+          ARM_RECEIPT: ${{ needs.arm.outputs.receipt }}
+          INTEL_RECEIPT: ${{ needs.intel.outputs.receipt }}
+        run: python3 -I scripts/github/macos_sidecar.py join
+
+  report:
+    name: Compare elapsed and runner time
+    needs: [web, serial, join]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - *checkout
+      - name: Read timestamps for this attempt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > "$RUNNER_TEMP/jobs.json"
+      - name: Verify the dashboard attempt and compare the timings
+        env:
+          WEB_RECEIPT: ${{ needs.web.outputs.receipt }}
+        run: python3 -I scripts/github/macos_sidecar.py report < "$RUNNER_TEMP/jobs.json" >> "$GITHUB_STEP_SUMMARY"
