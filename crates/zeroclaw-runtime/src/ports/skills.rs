@@ -576,7 +576,7 @@ pub fn register_skill_port(port: Arc<dyn SkillRuntimePort>) -> bool {
 /// Transitional fallback: lazily initializes with `crate::skills::default_skill_runtime_port`
 /// when nothing was registered at startup so existing entry points and tests keep
 /// working until `zeroclaw-kernel` extraction moves default registration to the
-/// composition root (#12697).
+/// composition root.
 pub fn skill_port() -> &'static dyn SkillRuntimePort {
     SKILL_PORT
         .get_or_init(crate::skills::default_skill_runtime_port)
