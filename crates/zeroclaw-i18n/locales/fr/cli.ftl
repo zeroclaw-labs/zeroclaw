@@ -1419,3 +1419,17 @@ channel-approval-opt-allow-always = Toujours autoriser
 channel-approval-opt-reject = Rejeter
 channel-approval-opt-reject-with-edit = Rejeter avec modification
 tool-git-operations-error-docker-runtime-write-unsupported = Les commandes d’écriture Git ne sont pas disponibles avec l’environnement d’exécution Docker, car elles ne peuvent pas être confinées à son conteneur.
+
+cli-simplex-in-use = Choisissez un alias SimpleX inutilisé et un port dédié libre. Les autorisations existantes seront préservées.
+cli-simplex-tty = L’association SimpleX nécessite un terminal interactif.
+cli-simplex-mode = Comment ZeroClaw doit-il se connecter à SimpleX ?
+cli-simplex-managed = Configurer automatiquement une identité SimpleX dédiée
+cli-simplex-external = Utiliser une CLI SimpleX dédiée déjà en cours d’exécution sur cet ordinateur
+cli-simplex-install = Installer ou réutiliser la CLI SimpleX v7.1.6 vérifiée depuis GitHub (91 Mo) et l’exécuter localement pour ce canal ?
+cli-simplex-port = Port local de la CLI SimpleX (utilisez un bot privé sans autre client)
+cli-simplex-preparing = Préparation de l’identité SimpleX privée…
+cli-simplex-scan = Scannez cette invitation dans SimpleX sur votre téléphone sous trois minutes. Ne partagez pas cet écran.
+cli-simplex-allow = Autoriser { $name } (contact { $id }) à utiliser l’agent et ses outils ? Confirmez uniquement si vous venez de connecter cet appareil.
+cli-simplex-agent-needed = Créez un agent avec quickstart avant l’association.
+cli-simplex-agent = Quel agent doit répondre à ce contact ?
+cli-simplex-saved = Contact SimpleX autorisé. Redémarrez le service pour activer le canal.

@@ -21,14 +21,48 @@ to move optional channels to registry plugins as those capabilities become
 available. Placement of this adapter and its shared channel lifecycle hooks
 still requires Core Team agreement under that migration plan (#8850).
 
-## Install
+## Pair a phone
+
+Use a build with `agent-runtime` and `channel-simplex`. For a new agent,
+run `zeroclaw quickstart`, open **Channels**, add a new channel and choose
+**SimpleX**. For an existing agent, run this in an interactive terminal.
+
+```sh
+zeroclaw channel setup simplex
+```
+
+1. Select the agent if prompted. The standalone command uses the alias
+   `personal` by default. Pass `--alias phone` to choose another unused alias.
+2. On Linux x86-64 with glibc, choose automatic setup to install or reuse
+   the [official SimpleX CLI v7.1.6](https://github.com/simplex-chat/simplex-chat/releases/tag/v7.1.6).
+   After confirmation, ZeroClaw checks the pinned SHA-256 digest and starts
+   a dedicated bot on guest loopback. Alternatively, start a dedicated CLI
+   as described below and choose its port. Other platforms use this second path.
+3. Scan the private invitation with SimpleX on your phone within three
+   minutes. Only confirm the contact if you initiated that connection.
+   Approval lets this contact use the selected agent's tools and permissions.
+   Calls and file transfers stay off.
+4. Finish quickstart if applicable. Start or restart the daemon, then send
+   a new message from the phone.
+
+The wizard binds the numeric ID matching the invitation's connection, even
+when other contacts are present. Declining leaves the config unchanged.
+The CLI may retain its local identity and contact even after cancellation.
+Automatic setup stores the executable and private `simplex/<alias>` databases
+under the profile data directory. Back up the databases and configuration
+together while the daemon is stopped. Never reuse grants with a replacement
+database. The listener starts the verified executable on each managed launch
+and refuses to recreate a missing identity. Existing externally managed
+channels keep their own service lifecycle.
+
+## Manual installation
 
 Build with `cargo build --release --features channel-simplex` for messages and
 voice notes, or build with `--features simplex-native-call` for calls. Add
 `embedded-web` if you also want the bundled dashboard. The Rust transport
 does not run Node, Chromium, ffmpeg, or ffprobe.
 
-The Rust path is the only supported transport. The official SimpleX CLI
+For manual setup, the official SimpleX CLI
 remains an external dependency: install and run it for your platform. For
 calls, supply TURN credentials through the daemon environment.
 
