@@ -545,5 +545,14 @@ mod tests {
                 "malformed results reported as empty: {message}"
             );
         }
+        for json in [
+            serde_json::json!({"is_error": false, "output": null}),
+            serde_json::json!({"is_error": false}),
+        ] {
+            let err = tool
+                .parse_aimlapi_results(&json, "rust")
+                .expect_err("missing or null output must be a response error");
+            assert!(!err.to_string().contains("No results found"));
+        }
     }
 }
