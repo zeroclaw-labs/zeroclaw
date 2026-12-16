@@ -5268,6 +5268,7 @@ mod tests {
                 tool_call_id: "call-1".into(),
                 content: "ok".into(),
                 tool_name: "shell".into(),
+                session_prompt_tool_result: false,
             }]),
             // A later visible user row has no separately recorded arrival.
             ConversationMessage::Chat(ChatMessage::user("steering")),
