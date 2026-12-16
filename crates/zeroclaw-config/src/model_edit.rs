@@ -37,7 +37,10 @@ impl Config {
         let mut source = Box::new(self.clone());
         let (alias, target) = (alias.map(str::to_owned), target.to_owned());
         tokio::task::spawn_blocking(move || {
-            let mut disk = Box::new(crate::migration::migrate_to_current(&raw)?);
+            // Parse errors can quote the offending TOML line. The guard's
+            // errors are returned to the caller through config/set.
+            let mut disk = Box::new(crate::migration::migrate_to_current(&raw)
+                .map_err(|_| anyhow::Error::msg("cannot parse model settings on disk"))?);
             if let Some(alias) = alias {
                 ensure!(
                     disk.agent(&alias).map(|a| &a.model_provider)
@@ -49,24 +52,24 @@ impl Config {
             // Compare these references literally, without executing a subprocess.
             let overrides = std::mem::take(&mut source.pre_override_snapshots);
             let external = std::mem::take(&mut source.onepassword_reference_snapshots);
-            for (path, original) in overrides.into_iter().chain(external) {
-                if path.starts_with("providers.models.") || path.starts_with("model_routes.") {
-                    source.set_prop(&path, &original)?;
-                }
-            }
-            let root = source.config_path.parent().context("missing config directory")?;
-            let store = SecretStore::new(root, disk.secrets.encrypt);
-            let decode = |text: &mut String| -> Result<()> {
-                if SecretStore::is_encrypted(text) && !SecretStore::is_onepassword_ref(text) {
-                    *text = store.decrypt(text)?;
+            let restore = |config: &mut Config, prefix: &str| -> Result<()> {
+                for (path, original) in overrides.iter().chain(&external) {
+                    if path.starts_with(prefix) {
+                        config.set_prop(path, original)
+                            .map_err(|_| anyhow::Error::msg("cannot restore original model settings"))?;
+                    }
                 }
                 Ok(())
             };
+            restore(&mut source, "model_routes.")?;
+            let root = source.config_path.parent().context("missing config directory")?;
+            // Use the same #[secret] traversal as normal loading, scoped to
+            // the selected dependency graph and without resolving op://.
+            let store = SecretStore::for_local_comparison(root, disk.secrets.encrypt);
             let mut pending = vec![target];
             for route in &mut disk.model_routes {
-                if let Some(value) = &mut route.api_key {
-                    decode(value)?;
-                }
+                route.decrypt_secrets(&store)
+                    .map_err(|_| anyhow::Error::msg("cannot verify model route credentials on disk"))?;
                 pending.push(route.model_provider.clone());
             }
             ensure!(serde_json::to_value(&disk.model_routes)? == serde_json::to_value(&source.model_routes)?,
@@ -84,21 +87,20 @@ impl Config {
                     "provider reference changed on disk, reload before editing");
                 let Some((family, name)) = resolved else {continue};
                 if !visited.insert((family, name.clone())) {continue}
-                let profile = saved.ensure(family, &name).context("missing provider profile")?;
-                for value in profile.api_key.iter_mut().chain(profile.extra_headers.values_mut()) {
-                    decode(value)?;
-                }
-                pending.extend(profile.fallback.iter().map(ToString::to_string));
-                if family == "openrouter"
-                    && let Some(value) = saved.openrouter.get_mut(&name).and_then(|p| p.management_api_key.as_mut())
-                {
-                    decode(value)?;
+                if !overrides.is_empty() || !external.is_empty() {
+                    restore(&mut source, &format!("providers.models.{family}.{name}."))?;
                 }
                 macro_rules! unchanged {
                     ($(($field:ident, $kind:literal, $ty:ty)),+ $(,)?) => {
                         match family {
-                            $($kind => serde_json::to_value(saved.$field.get(&name))?
-                                == serde_json::to_value(source.providers.models.$field.get(&name))?,)+
+                            $($kind => {
+                                let profile = saved.$field.get_mut(&name).context("missing provider profile")?;
+                                profile.decrypt_secrets(&store)
+                                    .map_err(|_| anyhow::Error::msg("cannot verify provider credentials on disk"))?;
+                                pending.extend(profile.base.fallback.iter().map(ToString::to_string));
+                                serde_json::to_value(profile)?
+                                    == serde_json::to_value(source.providers.models.$field.get(&name))?
+                            },)+
                             _ => false,
                         }
                     };
@@ -219,6 +221,139 @@ api_key = "{protected}"
         cfg.model_routes[0].api_key = Some("different".into());
         assert!(
             cfg.check_model_edit_base("research", "custom.b")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_compares_family_credentials_after_normal_decryption() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(dir.path(), true);
+        for (family, field) in [
+            ("qwen", "oauth_refresh_token"),
+            ("minimax", "oauth_refresh_token"),
+            ("gemini", "oauth_client_id"),
+            ("gemini", "oauth_client_secret"),
+            ("openrouter", "management_api_key"),
+        ] {
+            let target = format!("{family}.selected");
+            let input = |secret: &str| {
+                let encrypted = store.encrypt(secret).unwrap();
+                format!(
+                    "{INPUT}\n[secrets]\nencrypt = true\n[providers.models.{target}]\nmodel = \"demo\"\n{field} = \"{encrypted}\"\n"
+                )
+            };
+            let mut cfg = committed(&dir, &input("original-fixture"));
+            cfg.decrypt_secrets(&store).unwrap();
+            // Saving the same value with a new nonce is not credential drift.
+            std::fs::write(&cfg.config_path, input("original-fixture")).unwrap();
+            cfg.check_model_edit_base("research", &target)
+                .await
+                .unwrap();
+
+            let changed = input("updated-fixture");
+            std::fs::write(&cfg.config_path, &changed).unwrap();
+            let err = cfg
+                .check_model_edit_base("research", &target)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                "provider settings changed on disk, reload before editing"
+            );
+            assert_eq!(std::fs::read_to_string(&cfg.config_path).unwrap(), changed);
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_never_echoes_invalid_config_or_override_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = committed(&dir, INPUT);
+        std::fs::write(&cfg.config_path, "api_key = \"broken-fixture").unwrap();
+        let err = cfg
+            .check_model_edit_base("research", "custom.b")
+            .await
+            .unwrap_err();
+        assert_eq!(format!("{err:#}"), "cannot parse model settings on disk");
+
+        std::fs::write(&cfg.config_path, INPUT).unwrap();
+        cfg.pre_override_snapshots.insert(
+            "providers.models.custom.b.max_tokens".into(),
+            "bad-override-fixture".into(),
+        );
+        cfg.check_model_edit_base("research", "custom.a")
+            .await
+            .unwrap();
+        let err = cfg
+            .check_model_edit_base("research", "custom.b")
+            .await
+            .unwrap_err();
+        assert_eq!(format!("{err:#}"), "cannot restore original model settings");
+    }
+
+    #[tokio::test]
+    async fn guard_compares_encrypted_credentials_through_multiple_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(dir.path(), true);
+        let input = INPUT
+            .replace("9001\"", "9001\"\nfallback = [\"custom.b\"]")
+            .replace("9002\"", "9002\"\nfallback = [\"qwen.secondary\"]");
+        let token = store.encrypt("original-fixture").unwrap();
+        let input = format!(
+            "{input}\n[providers.models.qwen.secondary]\nmodel = \"demo\"\noauth_refresh_token = \"{token}\"\n"
+        );
+        let mut cfg = committed(&dir, &input);
+        cfg.decrypt_secrets(&store).unwrap();
+        cfg.check_model_edit_base("research", "custom.a")
+            .await
+            .unwrap();
+        let changed = input.replace(&token, &store.encrypt("updated-fixture").unwrap());
+        std::fs::write(&cfg.config_path, changed).unwrap();
+        assert!(
+            cfg.check_model_edit_base("research", "custom.a")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_leaves_external_credentials_literal_and_only_decrypts_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = format!(
+            r#"{INPUT}
+[providers.models.qwen.selected]
+model = "demo"
+oauth_refresh_token = "op://test/fixture/reference"
+[providers.models.gemini.other]
+model = "demo"
+oauth_client_secret = "enc2:invalid-fixture"
+"#
+        );
+        let mut cfg = committed(&dir, &input);
+        let key = "providers.models.qwen.selected.oauth_refresh_token";
+        cfg.onepassword_reference_snapshots
+            .insert(key.into(), "op://test/fixture/reference".into());
+        cfg.set_prop(key, "resolved-fixture").unwrap();
+        cfg.check_model_edit_base("research", "qwen.selected")
+            .await
+            .unwrap();
+        let err = cfg
+            .check_model_edit_base("research", "gemini.other")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "cannot verify provider credentials on disk"
+        );
+        assert!(!dir.path().join(".secret_key").exists());
+        std::fs::write(
+            &cfg.config_path,
+            input.replace("fixture/reference", "fixture/other"),
+        )
+        .unwrap();
+        assert!(
+            cfg.check_model_edit_base("research", "qwen.selected")
                 .await
                 .is_err()
         );
