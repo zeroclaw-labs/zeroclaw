@@ -13,16 +13,20 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
   const mutations: unknown[] = [];
   let unavailable = ['BROKEN'];
   let failRefresh = false;
+  let encryptionEnabled = true;
+  let healthy = true;
   globalThis.fetch = async (_input, init) => {
     if (init?.method === 'POST') {
       mutations.push(JSON.parse(String(init.body)));
       unavailable = [];
+      if (JSON.parse(String(init.body)).name === 'HEALTHY'
+        && JSON.parse(String(init.body)).operation === 'delete') healthy = false;
       return new Response(null, { status: 204 });
     }
     if (failRefresh) throw new Error('synthetic refresh failure');
-    return Response.json({ encryption_enabled: true, credentials: [
+    return Response.json({ encryption_enabled: encryptionEnabled, credentials: healthy ? [
       { name: 'HEALTHY', kind: 'api_key', origin: 'https://example.com', http_use_allowed: false, revision: 'revision-1' },
-    ], unavailable_credentials: unavailable });
+    ] : [], unavailable_credentials: unavailable });
   };
   const { createRoot } = await import('react-dom/client');
   const jiti = createJiti(import.meta.url, { jsx: { runtime: 'automatic' }, tsconfigPaths: true });
@@ -52,6 +56,29 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
     await act(async () => { grant.click(); });
     assert.deepEqual(mutations[mutations.length - 1], { name: 'HEALTHY', operation: 'replace', permissions: { expected_revision: 'revision-1', http_use_allowed: true } });
     assert.match(container.textContent ?? '', /change was saved.*list could not be refreshed/i);
+
+    failRefresh = false;
+    encryptionEnabled = false;
+    await act(async () => { root.unmount(); });
+    const disabledEncryptionRoot = createRoot(container);
+    try {
+      await act(async () => { disabledEncryptionRoot.render(createElement(HttpCredentials, { kind: 'api_key' })); });
+      const healthyRow = Array.from(container.querySelectorAll('div')).find(el => el.querySelector('p')?.textContent === 'HEALTHY')!;
+      const rowButtons = Array.from(healthyRow.querySelectorAll('button'));
+      assert.equal(rowButtons.find(button => button.textContent?.includes('Grant HTTP'))?.disabled, true);
+      assert.equal(rowButtons.find(button => button.textContent === 'Replace')?.disabled, true);
+      const remove = rowButtons.find(button => button.textContent === 'Delete')!;
+      assert.equal(remove.disabled, false, 'deletion does not require encryption');
+      const before = mutations.length;
+      await act(async () => { remove.click(); });
+      assert.equal(mutations.length, before, 'deletion still needs confirmation');
+      const confirms = Array.from(container.querySelectorAll('button')).filter(button => button.textContent === 'Delete');
+      await act(async () => { confirms[confirms.length - 1]!.click(); });
+      assert.deepEqual(mutations[mutations.length - 1], { name: 'HEALTHY', operation: 'delete' });
+      assert.doesNotMatch(container.textContent ?? '', /HEALTHY/);
+    } finally {
+      await act(async () => { disabledEncryptionRoot.unmount(); });
+    }
 
   } finally {
     await act(async () => { root.unmount(); });

@@ -9562,8 +9562,10 @@ pub struct HttpRequestConfig {
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub secrets: HashMap<String, String>,
     /// Encrypted, origin-bound HTTP credentials managed by the operator.
+    /// The trusted HTTP consumer resolves each record at use time so an
+    /// unreadable alias cannot prevent access to the operator's recovery UI.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    #[secret]
+    #[secret(defer_decryption)]
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub scoped_credentials: HashMap<String, String>,
@@ -45149,6 +45151,72 @@ group_policy = "disabled"
                 vec!["second.example"]
             );
         }
+    }
+
+    #[test]
+    async fn load_scoped_http_credentials_isolates_unreadable_aliases() {
+        let _env_guard = env_override_lock().await;
+        let tmp = TempDir::new().unwrap();
+        let _config_dir_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", tmp.path());
+        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+        let config_path = tmp.path().join("config.toml");
+        let mut seed = Config {
+            config_path: config_path.clone(),
+            data_dir: tmp.path().join("data"),
+            ..Config::default()
+        };
+        seed.secrets.encrypt = true;
+        let plaintext = r#"{"origin":"https://example.org","http_use_allowed":false,"auth":{"kind":"api_key","value":"synthetic-catalog-secret","header":"bearer"}}"#;
+        seed.http_request
+            .scoped_credentials
+            .insert("HEALTHY".into(), plaintext.into());
+        seed.http_request
+            .scoped_credentials
+            .insert("BROKEN".into(), "enc2:invalid-catalog-ciphertext".into());
+        seed.save().await.unwrap();
+        let disk: Config = toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        let ciphertext = disk.http_request.scoped_credentials["HEALTHY"].clone();
+        assert!(ciphertext.starts_with("enc2:"));
+        let mut loaded = Box::pin(Config::load_or_init()).await.unwrap();
+        assert_eq!(
+            loaded.http_request.scoped_credentials,
+            disk.http_request.scoped_credentials
+        );
+        let store = crate::secrets::SecretStore::new(tmp.path(), true);
+        assert_eq!(store.decrypt(&ciphertext).unwrap(), plaintext);
+        assert!(Config::prop_is_secret(
+            "http_request.scoped_credentials.HEALTHY"
+        ));
+        let display = loaded
+            .get_prop("http_request.scoped_credentials.HEALTHY")
+            .unwrap();
+        assert!(!display.contains("enc2:"));
+        assert!(!display.contains("synthetic-catalog-secret"));
+        loaded.http_request.timeout_secs += 1;
+        loaded.mark_dirty("http_request.timeout_secs");
+        loaded.save_dirty().await.unwrap();
+        loaded.save().await.unwrap();
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!saved.contains("synthetic-catalog-secret"));
+        let saved: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(
+            saved.http_request.scoped_credentials,
+            disk.http_request.scoped_credentials
+        );
+
+        std::fs::remove_file(tmp.path().join(".secret_key")).unwrap();
+        let mut without_key = Box::pin(Config::load_or_init()).await.unwrap();
+        assert_eq!(
+            without_key.http_request.scoped_credentials,
+            disk.http_request.scoped_credentials
+        );
+        assert!(!tmp.path().join(".secret_key").exists());
+        without_key.http_request.scoped_credentials.remove("BROKEN");
+        without_key.mark_dirty("http_request.scoped_credentials.BROKEN");
+        without_key.save_dirty().await.unwrap();
+        let after: Config = toml::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
+        assert!(!after.http_request.scoped_credentials.contains_key("BROKEN"));
+        assert_eq!(after.http_request.scoped_credentials["HEALTHY"], ciphertext);
     }
 
     #[test]
