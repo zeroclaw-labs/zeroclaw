@@ -1778,8 +1778,8 @@ pub async fn run_gateway_with_plugin_webhooks(
                 Some(canvas_store.clone()),
                 false,
                 None,
-                sop_engine.clone(),
-                sop_audit.clone(),
+                sop_engine.clone().map(Into::into),
+                sop_audit.clone().map(Into::into),
                 None,
             ) {
                 Ok(all_tools_result) => {
@@ -1929,8 +1929,8 @@ pub async fn run_gateway_with_plugin_webhooks(
             Some(canvas_store.clone()),
             false,
             None,
-            sop_engine.clone(),
-            sop_audit.clone(),
+            sop_engine.clone().map(Into::into),
+            sop_audit.clone().map(Into::into),
             None,
         ) {
             Ok(result) => result,
@@ -4998,8 +4998,8 @@ async fn dispatch_gateway_turn_streaming_with_agent(
             true,
             false,
             false,
-            state.sop_engine.clone(),
-            state.sop_audit.clone(),
+            state.sop_engine.clone().map(Into::into),
+            state.sop_audit.clone().map(Into::into),
             Some(state.canvas_store.clone()),
             Some(execution_capability),
         )
