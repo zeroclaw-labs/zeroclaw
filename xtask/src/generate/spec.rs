@@ -61,7 +61,6 @@ pub enum Interaction {
 /// Which install branch or branches the route can use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BranchPolicy {
-    PreferPrebuiltThenSource,
     UserChoice,
     PrebuiltOnly,
     SourceOnly,
@@ -72,7 +71,6 @@ pub enum BranchPolicy {
 pub enum AppPolicy {
     ArchiveOptional(&'static [&'static str]),
     SourceDefaultsSelectable(&'static [&'static str]),
-    ArchiveOptionalOrSourceDefaults(&'static [&'static str]),
     ArchiveOptionalOrSourceDefaultsSelectable(&'static [&'static str]),
     CoreOnly,
 }
@@ -157,11 +155,10 @@ impl InstallVariant {
                 "source-only install route {:?} must use a source app policy",
                 route_id
             ),
-            BranchPolicy::PreferPrebuiltThenSource | BranchPolicy::UserChoice => anyhow::ensure!(
+            BranchPolicy::UserChoice => anyhow::ensure!(
                 matches!(
                     self.apps,
-                    AppPolicy::ArchiveOptionalOrSourceDefaults(_)
-                        | AppPolicy::ArchiveOptionalOrSourceDefaultsSelectable(_)
+                    AppPolicy::ArchiveOptionalOrSourceDefaultsSelectable(_)
                 ),
                 "mixed-branch install route {:?} must use a mixed app policy",
                 route_id
@@ -258,13 +255,13 @@ const UNIX_FAST_ROUTE: InstallRoute = InstallRoute {
         platform: Platform::Unix,
         invocation: Invocation::PipedScript,
         interaction: Interaction::NonInteractive,
-        branch: BranchPolicy::PreferPrebuiltThenSource,
-        apps: AppPolicy::ArchiveOptionalOrSourceDefaults(ZEROCODE_APPS),
+        branch: BranchPolicy::PrebuiltOnly,
+        apps: AppPolicy::ArchiveOptional(ZEROCODE_APPS),
         features: FeaturePolicy::Fixed,
         path_effect: PathEffect::ProfileUpdateRequiresReload,
         handoff: QuickstartHandoff::PrintCommand,
         quickstart_command: QUICKSTART_COMMAND,
-        rust: RustPolicy::BootstrapIfMissing,
+        rust: RustPolicy::NotRequired,
     }],
 };
 
@@ -1295,31 +1292,18 @@ mod tests {
                 .contains("cannot require a user branch choice")
         );
 
-        for non_interactive_selection in [
-            mutated_variant(
-                route(&routes, RouteId::UnixFast),
-                Platform::Unix,
-                |variant| {
-                    variant.apps =
-                        AppPolicy::ArchiveOptionalOrSourceDefaultsSelectable(ZEROCODE_APPS);
-                },
-            ),
-            mutated_variant(
-                route(&routes, RouteId::UnixFast),
-                Platform::Unix,
-                |variant| {
-                    variant.features = FeaturePolicy::Selectable;
-                },
-            ),
-        ] {
-            assert!(
-                non_interactive_selection
-                    .validate()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("cannot expose app or feature selection")
-            );
-        }
+        let non_interactive_selection = mutated_variant(
+            route(&routes, RouteId::AdvancedSource),
+            Platform::Unix,
+            |variant| variant.interaction = Interaction::NonInteractive,
+        );
+        assert!(
+            non_interactive_selection
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("cannot expose app or feature selection")
+        );
 
         let prebuilt_with_feature_selection = mutated_variant(
             route(&routes, RouteId::WindowsPrebuilt),
@@ -1357,7 +1341,7 @@ mod tests {
         let routes = install_routes().unwrap();
 
         let incompatible_mixed_branch_policy = mutated_variant(
-            route(&routes, RouteId::UnixFast),
+            route(&routes, RouteId::UnixGuided),
             Platform::Unix,
             |variant| variant.apps = AppPolicy::ArchiveOptional(ZEROCODE_APPS),
         );
@@ -1366,7 +1350,7 @@ mod tests {
                 .validate()
                 .unwrap_err()
                 .to_string()
-                .contains("mixed-branch install route UnixFast must use a mixed app policy")
+                .contains("mixed-branch install route UnixGuided must use a mixed app policy")
         );
 
         let source_with_archive_policy = mutated_variant(
