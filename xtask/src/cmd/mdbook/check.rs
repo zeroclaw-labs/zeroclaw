@@ -1,5 +1,6 @@
 use super::protected::{contains_generated_toml_block, missing_protected_literal};
 use crate::util::*;
+use pulldown_cmark::{Event, Parser, Tag};
 use std::collections::HashMap;
 use std::process::Command;
 
@@ -11,10 +12,19 @@ struct PoEntry {
     msgstr: String,
 }
 
-pub fn run() -> anyhow::Result<()> {
+pub fn run(release_examples: bool) -> anyhow::Result<()> {
     let root = repo_root();
     let po_dir = po_dir(&root);
     require_tool("msgfmt", "apt install gettext / brew install gettext")?;
+
+    if release_examples {
+        for code in locales().into_iter().filter(|code| code != "en") {
+            anyhow::ensure!(
+                po_dir.join(format!("{code}.po")).is_file(),
+                "missing release catalogue {code}.po"
+            );
+        }
+    }
 
     let mut entries: Vec<_> = std::fs::read_dir(&po_dir)?
         .filter_map(|e| e.ok())
@@ -36,6 +46,21 @@ pub fn run() -> anyhow::Result<()> {
         }
         let raw = std::fs::read_to_string(&path)?;
         let po_entries = parse_po_entries(&raw);
+        if release_examples {
+            anyhow::ensure!(
+                !po_entries.is_empty(),
+                "empty release catalogue {locale}.po"
+            );
+            for entry in &po_entries {
+                if let Some(reason) = changed_example(entry) {
+                    eprintln!(
+                        "FAIL: {locale}.po:{}: release example ({reason}) at {}",
+                        entry.msgstr_line, entry.reference
+                    );
+                    failed = true;
+                }
+            }
+        }
         for (entry, reason) in audit_generated_responses(&po_entries) {
             eprintln!(
                 "FAIL: {locale}:{}: generated-response translation ({reason}) at {}",
@@ -60,12 +85,88 @@ pub fn run() -> anyhow::Result<()> {
     }
 
     if failed {
-        anyhow::bail!(
-            "one or more .po files have format, generated-response, protected-literal, or local-path-leak errors"
-        );
+        anyhow::bail!("one or more .po files failed catalogue checks");
     }
     println!("All .po files OK.");
     Ok(())
+}
+
+// gettext may split a code block into individual comments, values, and keys.
+// Protect the syntax of those fragments while allowing localized prose.
+fn changed_example(entry: &PoEntry) -> Option<&'static str> {
+    let source = entry.msgid.as_str();
+    let translated = entry.msgstr.as_str();
+    if translated.is_empty() || source == translated {
+        return None;
+    }
+    if source.contains("/config/") && config_links(source) != config_links(translated) {
+        return Some("dashboard link destination");
+    }
+    if ["# PROVIDE:", "# REQUIRE:", "# BEFORE:", "# KEYWORD:"]
+        .into_iter()
+        .any(|prefix| source.starts_with(prefix))
+    {
+        return Some("service directive");
+    }
+    if source.starts_with("# ")
+        && source.ends_with('\n')
+        && source.lines().all(|line| line.starts_with('#'))
+        && translated
+            .lines()
+            .any(|line| !line.trim_start().starts_with('#'))
+    {
+        return Some("missing command comment marker");
+    }
+    if duration(source)
+        || source
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix(" ago\""))
+            .is_some_and(duration)
+    {
+        return Some("duration or relative timestamp");
+    }
+    if let Some((code, comment)) = source.split_once(" #") {
+        let code = code.trim_end();
+        let translated_code = translated.split_once(" #").map(|(s, _)| s.trim_end());
+        if matches!(code, "\"\"" | "''") && translated_code != Some(code) {
+            return Some("empty argument before comment");
+        }
+        // A YAML scalar, its comment, and the next indented key can share a msgid.
+        if let Some((_, key)) = comment.split_once('\n')
+            && key.starts_with(' ')
+            && !key.trim().is_empty()
+            && key
+                .trim()
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+            && (translated_code != Some(code)
+                || translated.split_once('\n').map(|(_, tail)| tail) != Some(key))
+        {
+            return Some("YAML value or indented key");
+        }
+    }
+    None
+}
+
+fn duration(value: &str) -> bool {
+    ["ms", "s", "m", "h"].into_iter().any(|unit| {
+        value
+            .strip_suffix(unit)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    })
+}
+
+fn config_links(text: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    for event in Parser::new(text) {
+        if let Event::Start(Tag::Link { dest_url, .. }) = event
+            && dest_url.contains("/config/")
+        {
+            links.push(dest_url.to_string());
+        }
+    }
+    links.sort_unstable();
+    links
 }
 
 fn audit_generated_responses(entries: &[PoEntry]) -> Vec<(&PoEntry, &'static str)> {
@@ -504,6 +605,102 @@ mod tests {
             msgstr_line: 2,
             msgid: msgid.to_string(),
             msgstr: msgstr.to_string(),
+        }
+    }
+
+    #[test]
+    fn release_examples_keep_shell_arguments_and_comment_markers() {
+        for (source, translation, reason) in [
+            (
+                "\"\"    # empty value removes the entry\n",
+                "# valor vacío elimina la entrada\n",
+                "empty argument before comment",
+            ),
+            ("# stop it\n", "Detener\n", "missing command comment marker"),
+            ("# PROVIDE: zeroclaw\n", "zeroclaw\n", "service directive"),
+            (
+                "# KEYWORD: shutdown\n",
+                "# MOT-CLÉ : shutdown\n",
+                "service directive",
+            ),
+            (
+                "\"1h ago\"",
+                "\"hace 1 hora\"",
+                "duration or relative timestamp",
+            ),
+        ] {
+            assert_eq!(changed_example(&entry(source, translation)), Some(reason));
+        }
+    }
+
+    #[test]
+    fn release_examples_check_multiline_po_fragments_and_report_the_msgstr_line() {
+        let raw = r#"#: src/setup/container.md
+msgid ""
+"Recreate   # One instance per workspace\n"
+"  template"
+msgstr ""
+"重新创建   # 每个工作区一个实例\n"
+"  模板"
+"#;
+        let entries = parse_po_entries(raw);
+        assert_eq!(entries.len(), 1);
+        let item = &entries[0];
+        assert_eq!(item.msgstr_line, 5);
+        assert_eq!(item.reference, "src/setup/container.md");
+        for text in [
+            item.msgstr.as_str(),
+            "Recreate   # 翻译\n  模板",
+            "重新创建   # 翻译\n  template",
+            "Recreate   # 翻译\ntemplate",
+        ] {
+            assert_eq!(
+                changed_example(&entry(&item.msgid, text)),
+                Some("YAML value or indented key")
+            );
+        }
+        for source in ["10s", "60s", "500ms"] {
+            assert_eq!(
+                changed_example(&entry(source, "10秒")),
+                Some("duration or relative timestamp")
+            );
+        }
+    }
+
+    #[test]
+    fn release_examples_compare_dashboard_destinations_even_when_labels_match() {
+        let source = "Open [`/config/a/b`](http://127.0.0.1:42617/config/a/b)";
+        for text in [
+            "Ouvrir [`/config/a/b`](http://127.0.0.1:42617/config/a.b)",
+            "Ouvrir [`/config/a/b`](./index.md)",
+            "Ouvrir `/config/a/b`",
+        ] {
+            assert_eq!(
+                changed_example(&entry(source, text)),
+                Some("dashboard link destination")
+            );
+        }
+    }
+
+    #[test]
+    fn release_examples_allow_localized_prose_comments_and_empty_fallback() {
+        for (source, translation) in [
+            ("# stop it\n", "# detener el servicio\n"),
+            ("# KEYWORD: shutdown\n", ""),
+            ("# Section", "Titre"),
+            ("10s left", "残り10秒"),
+            ("Read #12", "Lire le ticket 12"),
+            ("\"\"   # remove\n", "\"\" # 削除\n"),
+            (
+                "Recreate   # one\n  template",
+                "Recreate # 一つ\n  template",
+            ),
+            (
+                "[A](/config/a) [B](/config/b)",
+                "[B](/config/b) puis [A](/config/a)",
+            ),
+        ] {
+            assert_eq!(changed_example(&entry(source, translation)), None);
         }
     }
 
