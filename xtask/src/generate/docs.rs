@@ -52,11 +52,8 @@ fn interaction_sentence(interaction: Interaction) -> &'static str {
 
 fn branch_sentence(policy: BranchPolicy) -> &'static str {
     match policy {
-        BranchPolicy::PreferPrebuiltThenSource => {
-            "It prefers a matching prebuilt binary and falls back to a source build when needed."
-        }
         BranchPolicy::UserChoice => {
-            "On supported targets, it offers prebuilt or source installation."
+            "The default choice downloads a prebuilt release. Choose source to compile locally."
         }
         BranchPolicy::PrebuiltOnly => "This route installs a prebuilt release archive.",
         BranchPolicy::SourceOnly => "This route always builds from source.",
@@ -75,10 +72,6 @@ fn app_sentence(policy: AppPolicy) -> String {
         ),
         AppPolicy::ArchiveOptionalOrSourceDefaultsSelectable(apps) => format!(
             "A prebuilt archive may contain {}; a source choice selects it by default and allows app selection.",
-            apps.join(", ")
-        ),
-        AppPolicy::ArchiveOptionalOrSourceDefaults(apps) => format!(
-            "A prebuilt archive may contain {}; a noninteractive source fallback installs the default app without opening a picker.",
             apps.join(", ")
         ),
         AppPolicy::CoreOnly => {
@@ -148,7 +141,11 @@ fn render_variant(variant: &InstallVariant) -> anyhow::Result<String> {
     let paragraphs = [
         route_command(variant)?,
         interaction_sentence(variant.interaction).to_owned(),
-        branch_sentence(variant.branch).to_owned(),
+        if variant.invocation == Invocation::PipedScript {
+            "The installer downloads and verifies the latest stable release. If it cannot install a matching archive, it stops. To compile locally, use the advanced source path below.".to_owned()
+        } else {
+            branch_sentence(variant.branch).to_owned()
+        },
         app_sentence(variant.apps),
         feature_sentence(variant.features).to_owned(),
         rust_sentence(variant.rust).to_owned(),
