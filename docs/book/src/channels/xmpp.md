@@ -54,6 +54,21 @@ The shared announcement dispatcher can reuse a registered live
 for a named alias. Defining `support` does not implicitly authorize or
 configure `default`; named accounts remain supported by the daemon listener.
 
+### Scheduled messages
+
+Use `cron_add` or `cron_update` with delivery mode `announce`, channel
+`xmpp.<alias>`, and the recipient's bare JID in `to`. For example:
+
+```json
+{"mode":"announce","channel":"xmpp.private","to":"alice@example.org"}
+```
+
+The schema accepts both `xmpp` and `xmpp.<alias>`. Prefer the explicit alias
+for named accounts. Delivery uses the shared announcement dispatcher and
+requires an enabled, configured account with the normal peer authorization.
+A named account must be running in the daemon; the dispatcher does not create
+a standalone named XMPP connection.
+
 ### Transport defaults
 
 The default is **disabled**, Direct TLS, port **5223**, and OMEMO **off**.

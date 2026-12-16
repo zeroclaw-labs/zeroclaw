@@ -9507,6 +9507,9 @@ fn install_daemon_sigbus_reset() -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "agent-runtime")]
+    zeroclaw::composition::install();
+
     let command = Cli::command();
 
     // Locale detection runs while clap builds localized help, so expose the CLI
@@ -10710,7 +10713,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
             Box::pin(agent::run_with_capability_source(
                 config,
                 agent::AgentCapabilitySource::FromConfig(
-                    zeroclaw_runtime::composition::RuntimeCapabilities::config_backed,
+                    zeroclaw::composition::DefaultCapabilities::from_config,
                 ),
                 None,
                 &agent_alias,

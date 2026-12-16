@@ -43,6 +43,7 @@ pub(crate) const CRON_DELIVERY_SCHEMA_CHANNELS: &[&str] = &[
     "slack",
     "mattermost",
     "matrix",
+    "xmpp",
     "qq",
     "whatsapp",
     "webhook",
