@@ -13272,6 +13272,12 @@ pub struct MemoryConfig {
     /// live turn it is prepended to.
     #[serde(default = "default_true")]
     pub recall_date_stamp: bool,
+    /// Remember how a failed tool call was fixed within a turn (a usage error
+    /// followed by a corrected success), and show the few most-confirmed
+    /// lessons in later turns. Lessons are small `lesson` memory entries kept
+    /// per agent, deduplicated per tool and error class, and capped.
+    #[serde(default = "default_true")]
+    pub tool_lessons: bool,
 
     // ── Namespace Isolation ─────────────────────────────────────
     /// Default namespace for memory entries.
@@ -13814,6 +13820,7 @@ impl Default for MemoryConfig {
             recency_weight: default_recency_weight(),
             fts_early_return_score: default_fts_early_return_score(),
             recall_date_stamp: true,
+            tool_lessons: true,
             default_namespace: default_namespace(),
             conflict_threshold: default_conflict_threshold(),
             conflict_supersede_enabled: default_conflict_supersede_enabled(),

@@ -22,6 +22,8 @@ pub struct OpsSettings {
     pub telegram_enabled: bool,
     /// `channels.telegram.<alias>.echo_voice_transcript` for the resolved alias.
     pub echo_voice_transcript: bool,
+    /// `channels.telegram.<alias>.message_format == rich` for the resolved alias.
+    pub rich_messages: bool,
     /// `[channels].debounce_ms` expressed as seconds (one of [`MESSAGE_BUFFER_PRESETS_SECS`]).
     pub message_buffer_secs: u64,
     /// `[channels].show_tool_calls` — stream tool invocations to the channel.
@@ -126,6 +128,7 @@ pub fn settings_snapshot_for_telegram(
         scheduler_enabled: config.scheduler.enabled,
         telegram_enabled: telegram.enabled,
         echo_voice_transcript: telegram.echo_voice_transcript,
+        rich_messages: telegram.message_format == neuro_config::schema::TelegramMessageFormat::Rich,
         message_buffer_secs: message_buffer_secs_from_ms(config.channels.debounce_ms),
         show_tool_calls: config.channels.show_tool_calls,
         verbose_errors: config.channels.verbose_errors,
@@ -347,7 +350,7 @@ pub fn settings_inline_keyboard(settings: &OpsSettings) -> serde_json::Value {
 }
 
 /// Apply a settings mutation. `key` is one of `image_gen`, `scheduler`,
-/// `telegram`, `voice_echo`, `msg_buffer`, `tool_calls`, `verbose_errors`,
+/// `telegram`, `voice_echo`, `rich_messages`, `msg_buffer`, `tool_calls`, `verbose_errors`,
 /// `bot_lang`; `value` is `toggle`, `on`, `off`, or for `msg_buffer` one of
 /// `0`, `3`, `30`, `300`.
 pub async fn apply_setting(config: &mut Config, key: &str, value: &str) -> Result<OpsSettings> {
@@ -402,6 +405,23 @@ pub async fn apply_setting_for_telegram(
             let next = enabled.unwrap_or(!entry.echo_voice_transcript);
             entry.echo_voice_transcript = next;
             config.mark_dirty(&format!("channels.telegram.{alias}.echo_voice_transcript"));
+        }
+        "rich_messages" => {
+            use neuro_config::schema::TelegramMessageFormat;
+            let alias = resolve_telegram_alias(config, telegram_alias)
+                .context("no channels.telegram.<alias> entry configured")?;
+            let entry = config
+                .channels
+                .telegram
+                .get_mut(&alias)
+                .with_context(|| format!("channels.telegram.{alias} is not configured"))?;
+            let next = enabled.unwrap_or(entry.message_format != TelegramMessageFormat::Rich);
+            entry.message_format = if next {
+                TelegramMessageFormat::Rich
+            } else {
+                TelegramMessageFormat::Classic
+            };
+            config.mark_dirty(&format!("channels.telegram.{alias}.message_format"));
         }
         "msg_buffer" => {
             let current = message_buffer_secs_from_ms(config.channels.debounce_ms);
@@ -4464,6 +4484,41 @@ mod tests {
         assert!(!settings.echo_voice_transcript);
         assert_eq!(settings.telegram_alias, "tg");
         assert!(!config.channels.telegram["tg"].echo_voice_transcript);
+    }
+
+    #[tokio::test]
+    async fn rich_messages_toggle_switches_message_format_and_defaults_to_classic() {
+        use neuro_config::schema::TelegramMessageFormat;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.config_path = dir.path().join("config.toml");
+        config.channels.telegram.insert(
+            "tg".into(),
+            neuro_config::schema::TelegramConfig {
+                enabled: true,
+                bot_token: "tok".into(),
+                ..Default::default()
+            },
+        );
+        assert!(!settings_snapshot_for_telegram(&config, "", Some("tg")).rich_messages);
+
+        let on = apply_setting_for_telegram(&mut config, "rich_messages", "toggle", Some("tg"))
+            .await
+            .unwrap();
+        assert!(on.rich_messages);
+        assert_eq!(
+            config.channels.telegram["tg"].message_format,
+            TelegramMessageFormat::Rich
+        );
+
+        let off = apply_setting_for_telegram(&mut config, "rich_messages", "off", Some("tg"))
+            .await
+            .unwrap();
+        assert!(!off.rich_messages);
+        assert_eq!(
+            config.channels.telegram["tg"].message_format,
+            TelegramMessageFormat::Classic
+        );
     }
 
     /// Build a config with a shared `telegram.tg` channel and two agents; the

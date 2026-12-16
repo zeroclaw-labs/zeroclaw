@@ -439,20 +439,75 @@ pub fn new_session_ack(lang: BotUiLanguage) -> String {
 }
 
 /// Prompt shown above the quick-reply keyboard after an interrupted turn.
-pub fn interruption_prompt(lang: BotUiLanguage) -> String {
+/// `reason` is a stable machine code (a turn-stop or error-kind slug) and is
+/// appended when known, so the user can tell what cut the work off.
+pub fn interruption_prompt(lang: BotUiLanguage, reason: Option<&str>) -> String {
+    let base = match lang {
+        BotUiLanguage::Ru => "Работа прервана. Выбери, как продолжить, или напиши своё.",
+        BotUiLanguage::En => "The work was interrupted. Pick how to continue, or type your own.",
+        BotUiLanguage::Uk => "Роботу перервано. Обери, як продовжити, або напиши своє.",
+    };
+    let Some(code) = reason.filter(|c| !c.is_empty()) else {
+        return base.to_string();
+    };
+    let label = match lang {
+        BotUiLanguage::Ru => "Код причины",
+        BotUiLanguage::En => "Reason code",
+        BotUiLanguage::Uk => "Код причини",
+    };
+    format!("{base}\n{label}: {code}")
+}
+
+/// Stable machine code for a provider error category (shown next to an
+/// interruption). Never derived from raw error text, so it cannot leak a secret.
+pub fn error_kind_code(kind: UserFacingErrorKind) -> &'static str {
+    use UserFacingErrorKind as K;
+    match kind {
+        K::BudgetExhausted => "budget_exhausted",
+        K::RateLimited => "rate_limited",
+        K::Auth => "auth",
+        K::ContextWindow => "context_window",
+        K::ModelNotFound => "model_not_found",
+        K::Timeout => "timeout",
+        K::Network => "network",
+        K::Other => "other",
+    }
+}
+
+const HIDE_KEYBOARD_LABELS: [(BotUiLanguage, &str); 3] = [
+    (BotUiLanguage::Ru, "⌨️ Убрать клавиатуру"),
+    (BotUiLanguage::En, "⌨️ Hide keyboard"),
+    (BotUiLanguage::Uk, "⌨️ Прибрати клавіатуру"),
+];
+
+/// Label of the quick-reply button that dismisses the reply keyboard.
+pub fn hide_keyboard_label(lang: BotUiLanguage) -> &'static str {
+    HIDE_KEYBOARD_LABELS
+        .iter()
+        .find(|(l, _)| *l == lang)
+        .map_or(HIDE_KEYBOARD_LABELS[1].1, |(_, label)| label)
+}
+
+/// True when an inbound message is a tap on the hide-keyboard button in any
+/// UI language (the language may have changed since the keyboard was shown).
+pub fn is_hide_keyboard_label(text: &str) -> bool {
+    let text = text.trim();
+    HIDE_KEYBOARD_LABELS.iter().any(|(_, label)| *label == text)
+}
+
+/// Acknowledgement sent with `remove_keyboard` after a hide-keyboard tap.
+pub fn keyboard_hidden_ack(lang: BotUiLanguage) -> &'static str {
     match lang {
-        BotUiLanguage::Ru => "Работа прервана. Выбери, как продолжить, или напиши своё.".into(),
-        BotUiLanguage::En => {
-            "The work was interrupted. Pick how to continue, or type your own.".into()
-        }
-        BotUiLanguage::Uk => "Роботу перервано. Обери, як продовжити, або напиши своє.".into(),
+        BotUiLanguage::Ru => "Клавиатура скрыта.",
+        BotUiLanguage::En => "Keyboard hidden.",
+        BotUiLanguage::Uk => "Клавіатуру приховано.",
     }
 }
 
 /// Quick replies for an interrupted turn: "continue" first, up to two
-/// model-proposed contextual replies, then the fixed fallbacks. Duplicates
-/// (case-insensitive) are dropped, so a model that already offered "continue"
-/// does not produce two buttons.
+/// model-proposed contextual replies, then the fixed fallbacks, and always a
+/// final "hide keyboard" button. Duplicates (case-insensitive) are dropped, so
+/// a model that already offered "continue" does not produce two buttons.
 pub fn interruption_replies(lang: BotUiLanguage, model_replies: &[String]) -> Vec<String> {
     let (resume, status, restart) = match lang {
         BotUiLanguage::Ru => ("Продолжай", "Что уже сделано?", "Начни заново"),
@@ -471,6 +526,7 @@ pub fn interruption_replies(lang: BotUiLanguage, model_replies: &[String]) -> Ve
         }
     }
     out.truncate(5);
+    out.push(hide_keyboard_label(lang).to_string());
     out
 }
 
@@ -566,6 +622,7 @@ pub fn format_settings_text(settings: &OpsSettings) -> String {
          ⏱ {sched}: <b>{}</b>\n\
          📱 {tg}: <b>{}</b>\n\
          🎙 {voice}: <b>{}</b>\n\
+         ✨ {rich}: <b>{}</b>\n\
          📥 {buf}: <b>{}</b>\n\
          🔧 {tools}: <b>{}</b>\n\
          🐞 {verrs}: <b>{}</b>\n\
@@ -582,6 +639,7 @@ pub fn format_settings_text(settings: &OpsSettings) -> String {
         on_off(settings.scheduler_enabled, lang),
         on_off(settings.telegram_enabled, lang),
         on_off(settings.echo_voice_transcript, lang),
+        on_off(settings.rich_messages, lang),
         message_buffer_label(settings.message_buffer_secs, lang),
         on_off(settings.show_tool_calls, lang),
         on_off(settings.verbose_errors, lang),
@@ -597,6 +655,7 @@ pub fn format_settings_text(settings: &OpsSettings) -> String {
         sched = labels.scheduler,
         tg = labels.telegram,
         voice = labels.voice_echo,
+        rich = labels.rich_messages,
         buf = labels.msg_buffer,
         tools = labels.tool_calls,
         verrs = labels.verbose_errors,
@@ -611,11 +670,100 @@ pub fn format_settings_text(settings: &OpsSettings) -> String {
     )
 }
 
+/// `/settings` card as a Telegram rich message (Bot API 10.1+): a heading and
+/// a table instead of the classic line list. The same facts as
+/// [`format_settings_text`], so the classic card stays the fallback.
+pub fn format_settings_rich(settings: &OpsSettings) -> String {
+    let lang = settings.bot_ui_language;
+    let (title, tap_hint, labels) = settings_labels(lang);
+    let esc = rich_escape;
+    let flag = |label: &str, on: bool| {
+        format!(
+            "<tr><td>{}</td><td align=\"right\"><b>{}</b></td></tr>",
+            esc(label),
+            on_off(on, lang)
+        )
+    };
+    let text = |label: &str, value: &str| {
+        format!(
+            "<tr><td>{}</td><td align=\"right\"><code>{}</code></td></tr>",
+            esc(label),
+            esc(value)
+        )
+    };
+    let switches = [
+        flag(labels.image_gen, settings.image_gen_enabled),
+        flag(labels.scheduler, settings.scheduler_enabled),
+        flag(labels.telegram, settings.telegram_enabled),
+        flag(labels.voice_echo, settings.echo_voice_transcript),
+        flag(labels.rich_messages, settings.rich_messages),
+        text(
+            labels.msg_buffer,
+            &message_buffer_label(settings.message_buffer_secs, lang),
+        ),
+        flag(labels.tool_calls, settings.show_tool_calls),
+        flag(labels.verbose_errors, settings.verbose_errors),
+        flag(labels.proactive, settings.proactive_enabled),
+    ]
+    .concat();
+    let models = [
+        text(labels.model_chat, &settings.chat_model),
+        text(labels.model_image, &settings.image_model),
+        text(labels.model_voice, &settings.voice_model),
+        text(labels.language, language_label(lang)),
+        text(labels.agent, &settings.agent_alias),
+        text(labels.risk, &settings.risk_profile),
+        text(labels.model, &settings.model_provider),
+    ]
+    .concat();
+    format!(
+        "<h3>⚙️ {}</h3><table bordered compact>{switches}</table>\
+         <table bordered compact>{models}</table><p>{}</p>",
+        esc(title),
+        esc(tap_hint),
+    )
+}
+
+fn rich_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Convert a classic Telegram-HTML card (`parse_mode = HTML`) into Rich HTML.
+///
+/// Classic cards separate lines with `\n`; Rich HTML ignores raw newlines
+/// outside `<pre>`, so they become `<br>`. Inline tags (`b`, `i`, `code`, `a`,
+/// `tg-spoiler`, `blockquote`) are valid Rich HTML as written. `<pre>` blocks
+/// keep their newlines.
+pub fn classic_html_to_rich_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut rest = text;
+    while let Some(start) = rest.find("<pre") {
+        let (before, from_pre) = rest.split_at(start);
+        out.push_str(&before.replace('\n', "<br>"));
+        match from_pre.find("</pre>") {
+            Some(end) => {
+                let end = end + "</pre>".len();
+                out.push_str(&from_pre[..end]);
+                rest = &from_pre[end..];
+            }
+            None => {
+                out.push_str(from_pre);
+                return out;
+            }
+        }
+    }
+    out.push_str(&rest.replace('\n', "<br>"));
+    out
+}
+
 struct SettingsLabels {
     image_gen: &'static str,
     scheduler: &'static str,
     telegram: &'static str,
     voice_echo: &'static str,
+    rich_messages: &'static str,
     msg_buffer: &'static str,
     tool_calls: &'static str,
     verbose_errors: &'static str,
@@ -639,6 +787,7 @@ fn settings_labels(lang: BotUiLanguage) -> (&'static str, &'static str, Settings
                 scheduler: "Планировщик",
                 telegram: "Telegram",
                 voice_echo: "Эхо голоса",
+                rich_messages: "Rich-сообщения",
                 msg_buffer: "Буфер сообщений",
                 tool_calls: "Вызовы инструментов",
                 verbose_errors: "Подробные ошибки",
@@ -660,6 +809,7 @@ fn settings_labels(lang: BotUiLanguage) -> (&'static str, &'static str, Settings
                 scheduler: "Планувальник",
                 telegram: "Telegram",
                 voice_echo: "Ехо голосу",
+                rich_messages: "Rich-повідомлення",
                 msg_buffer: "Буфер повідомлень",
                 tool_calls: "Виклики інструментів",
                 verbose_errors: "Детальні помилки",
@@ -681,6 +831,7 @@ fn settings_labels(lang: BotUiLanguage) -> (&'static str, &'static str, Settings
                 scheduler: "Scheduler",
                 telegram: "Telegram",
                 voice_echo: "Voice echo",
+                rich_messages: "Rich messages",
                 msg_buffer: "Msg buffer",
                 tool_calls: "Tool calls",
                 verbose_errors: "Verbose errors",
@@ -723,6 +874,10 @@ pub fn settings_inline_keyboard(settings: &OpsSettings) -> serde_json::Value {
             [{
                 "text": format!("🎙 {}: {}", labels.voice_echo, on_off(settings.echo_voice_transcript, lang)),
                 "callback_data": "settings:voice_echo:toggle"
+            }],
+            [{
+                "text": format!("✨ {}: {}", labels.rich_messages, on_off(settings.rich_messages, lang)),
+                "callback_data": "settings:rich_messages:toggle"
             }],
             [{
                 "text": format!(
@@ -883,7 +1038,8 @@ mod tests {
                 "Проверь тесты",
                 "Запусти деплой",
                 "Что уже сделано?",
-                "Начни заново"
+                "Начни заново",
+                "⌨️ Убрать клавиатуру"
             ]
         );
     }
@@ -893,9 +1049,40 @@ mod tests {
         let replies = interruption_replies(BotUiLanguage::En, &[]);
         assert_eq!(
             replies,
-            vec!["Continue", "What is done so far?", "Start over"]
+            vec![
+                "Continue",
+                "What is done so far?",
+                "Start over",
+                "⌨️ Hide keyboard"
+            ]
         );
     }
+    #[test]
+    fn hide_keyboard_label_round_trips_in_every_language() {
+        for lang in [BotUiLanguage::Ru, BotUiLanguage::En, BotUiLanguage::Uk] {
+            assert!(is_hide_keyboard_label(hide_keyboard_label(lang)));
+            assert!(
+                interruption_replies(lang, &[])
+                    .last()
+                    .is_some_and(|r| is_hide_keyboard_label(r))
+            );
+        }
+        assert!(!is_hide_keyboard_label("Continue"));
+    }
+
+    #[test]
+    fn interruption_prompt_appends_reason_code_when_known() {
+        let plain = interruption_prompt(BotUiLanguage::En, None);
+        assert!(!plain.contains("Reason code"));
+        let coded = interruption_prompt(BotUiLanguage::Ru, Some("rate_limited"));
+        assert!(coded.ends_with("\nКод причины: rate_limited"));
+        assert_eq!(
+            interruption_prompt(BotUiLanguage::Uk, Some("")),
+            interruption_prompt(BotUiLanguage::Uk, None)
+        );
+        assert_eq!(error_kind_code(UserFacingErrorKind::Other), "other");
+    }
+
     use crate::ops::UpdateProgressEvent;
 
     #[test]
@@ -1021,5 +1208,65 @@ mod tests {
         assert!(text.contains("Update failed"));
         assert!(!text.contains("Neuro updated"));
         assert!(text.contains("404"));
+    }
+
+    fn settings_for_test(rich: bool) -> OpsSettings {
+        OpsSettings {
+            image_gen_enabled: true,
+            scheduler_enabled: false,
+            telegram_enabled: true,
+            echo_voice_transcript: true,
+            rich_messages: rich,
+            message_buffer_secs: 3,
+            show_tool_calls: false,
+            verbose_errors: false,
+            telegram_alias: "tg".into(),
+            agent_alias: "a<b>".into(),
+            risk_profile: "low".into(),
+            model_provider: "p".into(),
+            bot_ui_language: BotUiLanguage::En,
+            proactive_enabled: false,
+            chat_model: "m & n".into(),
+            image_model: "i".into(),
+            voice_model: "v".into(),
+        }
+    }
+
+    #[test]
+    fn settings_keyboard_has_rich_messages_toggle_in_every_language() {
+        for lang in [BotUiLanguage::Ru, BotUiLanguage::Uk, BotUiLanguage::En] {
+            let mut settings = settings_for_test(true);
+            settings.bot_ui_language = lang;
+            let keyboard = settings_inline_keyboard(&settings).to_string();
+            assert!(keyboard.contains("settings:rich_messages:toggle"));
+            assert!(format_settings_text(&settings).contains("✨"));
+        }
+    }
+
+    #[test]
+    fn rich_settings_card_is_a_table_with_escaped_values() {
+        let html = format_settings_rich(&settings_for_test(true));
+        assert!(html.starts_with("<h3>"));
+        assert!(html.contains("<table bordered compact>"));
+        assert!(html.contains("Rich messages</td><td align=\"right\"><b>ON</b>"));
+        assert!(html.contains("<code>m &amp; n</code>"));
+        assert!(html.contains("<code>a&lt;b&gt;</code>"));
+        assert!(!html.contains('\n'));
+    }
+
+    #[test]
+    fn classic_html_to_rich_html_turns_newlines_into_breaks_outside_pre() {
+        assert_eq!(
+            classic_html_to_rich_html("<b>A</b>\nB\n\nC"),
+            "<b>A</b><br>B<br><br>C"
+        );
+        assert_eq!(
+            classic_html_to_rich_html("x\n<pre>l1\nl2</pre>\ny"),
+            "x<br><pre>l1\nl2</pre><br>y"
+        );
+        assert_eq!(
+            classic_html_to_rich_html("a\n<pre>unclosed\nb"),
+            "a<br><pre>unclosed\nb"
+        );
     }
 }

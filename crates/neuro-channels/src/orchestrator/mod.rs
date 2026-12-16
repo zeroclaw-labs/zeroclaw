@@ -4807,12 +4807,13 @@ async fn offer_interruption_replies(
     thread_ts: Option<String>,
     lang: neuro_config::schema::BotUiLanguage,
     model_replies: &[String],
+    reason: Option<&str>,
 ) {
     if !channel.supports_suggested_replies() {
         return;
     }
     let message = SendMessage::new(
-        neuro_runtime::telegram_ui::interruption_prompt(lang),
+        neuro_runtime::telegram_ui::interruption_prompt(lang, reason),
         recipient,
     )
     .in_thread(thread_ts)
@@ -5758,6 +5759,7 @@ async fn handle_runtime_command_for_delivery(
             if msg.channel == "telegram" {
                 let body = serde_json::json!({
                     "text": neuro_runtime::ops::format_settings_text(&settings),
+                    "rich_text": neuro_runtime::telegram_ui::format_settings_rich(&settings),
                     "reply_markup": neuro_runtime::ops::settings_inline_keyboard(&settings),
                 });
                 format!("__NEURO_TG_UI__{body}")
@@ -11656,6 +11658,7 @@ async fn process_channel_message_body(
                         msg.thread_ts.clone(),
                         lang,
                         &checkpoint.suggested_replies,
+                        Some(checkpoint.code.as_str()),
                     )
                     .await;
                 }
@@ -11866,6 +11869,18 @@ async fn process_channel_message_body(
                             msg.thread_ts.clone(),
                             lang,
                             &[],
+                            Some(
+                                neuro_api::turn_stop::turn_stop(&e).map_or_else(
+                                    || {
+                                        neuro_runtime::telegram_ui::error_kind_code(
+                                            neuro_providers::classify_user_facing_error(
+                                                &safe_error,
+                                            ),
+                                        )
+                                    },
+                                    |stop| stop.code.as_str(),
+                                ),
+                            ),
                         )
                         .await;
                     }
@@ -11942,6 +11957,7 @@ async fn process_channel_message_body(
                         msg.thread_ts.clone(),
                         lang,
                         &[],
+                        Some(neuro_api::turn_stop::TurnStopCode::TurnTimeout.as_str()),
                     )
                     .await;
                 }

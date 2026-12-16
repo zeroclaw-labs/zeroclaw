@@ -74,6 +74,8 @@ pub struct MemoryInjectConfig {
     pub rerank: rerank::RerankConfig,
     /// Prefix each entry with its storage date (`[from YYYY-MM-DD]`).
     pub date_stamp: bool,
+    /// Learn tool-usage lessons and render the strongest ones into the block.
+    pub tool_lessons: bool,
 }
 
 impl Default for MemoryInjectConfig {
@@ -88,6 +90,7 @@ impl Default for MemoryInjectConfig {
             candidate_multiplier: 1,
             rerank: rerank::RerankConfig::disabled(DEFAULT_RECALL_LIMIT, 0.0),
             date_stamp: true,
+            tool_lessons: true,
         }
     }
 }
@@ -110,6 +113,7 @@ impl MemoryInjectConfig {
             candidate_multiplier: memory.candidate_multiplier.max(1),
             rerank: build_rerank_config(memory, limit),
             date_stamp: memory.recall_date_stamp,
+            tool_lessons: memory.tool_lessons,
             ..Default::default()
         }
     }
@@ -396,6 +400,19 @@ pub async fn render_memory_context(
         context.push_str(&line);
         used_chars += line_chars;
         included += 1;
+    }
+
+    if cfg.tool_lessons {
+        // Lessons ride inside the same block (and its idempotence marker) but
+        // outside the recall budget: they are few, short and capped.
+        for line in super::lessons::recall_lines(mem).await {
+            if included == 0 {
+                context.push_str(MEMORY_CONTEXT_OPEN);
+                context.push('\n');
+            }
+            context.push_str(&line);
+            included += 1;
+        }
     }
 
     if included > 0 {
@@ -759,6 +776,56 @@ mod tests {
             "unparseable timestamp must fall back to the untagged line, got: {context}"
         );
         assert!(!context.contains("[from"), "got: {context}");
+    }
+
+    #[tokio::test]
+    async fn tool_lessons_render_inside_the_memory_block_and_respect_the_gate() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mem = neuro_memory::SqliteMemory::new("lessons-render", tmp.path()).unwrap();
+        let lesson = crate::agent::lessons::Lesson {
+            tool: "file_write".into(),
+            error: "invalid mode".into(),
+            wrong_args: "mode=\"w\"".into(),
+            right_args: "mode=\"write\"".into(),
+        };
+        crate::agent::lessons::save_lesson(&mem, &lesson).await;
+        let observer = RecordingObserver::default();
+        let render = |cfg: MemoryInjectConfig| {
+            let mem = &mem;
+            let observer = &observer;
+            async move {
+                render_memory_context(
+                    mem,
+                    observer,
+                    "unrelated question",
+                    &[],
+                    &cfg,
+                    false,
+                    TurnMeta {
+                        parent_agent_alias: None,
+                        agent_alias: None,
+                        turn_id: "t",
+                        channel_name: "test",
+                    },
+                )
+                .await
+            }
+        };
+
+        let on = render(MemoryInjectConfig::default()).await;
+        assert!(on.starts_with(MEMORY_CONTEXT_OPEN), "got: {on}");
+        assert!(
+            on.contains("- lesson: Tool `file_write` rejected a call"),
+            "got: {on}"
+        );
+        assert!(on.contains(MEMORY_CONTEXT_CLOSE));
+
+        let off = render(MemoryInjectConfig {
+            tool_lessons: false,
+            ..MemoryInjectConfig::default()
+        })
+        .await;
+        assert!(off.is_empty(), "got: {off}");
     }
 
     #[tokio::test]

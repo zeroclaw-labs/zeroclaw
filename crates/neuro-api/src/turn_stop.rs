@@ -52,6 +52,26 @@ pub enum TurnStopCode {
     PromptRequiredRepeat,
 }
 
+impl TurnStopCode {
+    /// Stable snake_case identifier, safe to show to a user or log.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LoopDetector => "loop_detector",
+            Self::IdenticalOutput => "identical_output",
+            Self::MaxIterations => "max_iterations",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::ContextOverflow => "context_overflow",
+            Self::ProviderAuth => "provider_auth",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::StepTimeout => "step_timeout",
+            Self::TurnTimeout => "turn_timeout",
+            Self::Cancelled => "cancelled",
+            Self::Panicked => "panicked",
+            Self::PromptRequiredRepeat => "prompt_required_repeat",
+        }
+    }
+}
+
 /// A typed control-flow abort on the turn path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnStop {

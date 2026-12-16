@@ -509,6 +509,36 @@ fn fits_in_rich_message(message: &str) -> bool {
     !message.is_empty() && message.chars().count() <= TELEGRAM_RICH_MAX_MESSAGE_LENGTH
 }
 
+/// `sendRichMessage` body for a UI page (settings, `/knopka`, `/agents`,
+/// tasks): Rich HTML for the text, the page's inline keyboard unchanged.
+fn rich_ui_send_body(
+    chat_id: &str,
+    thread_id: Option<&str>,
+    html: &str,
+    markup: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "chat_id": chat_id,
+        "rich_message": { "html": html },
+    });
+    if let Some(markup) = markup {
+        body["reply_markup"] = markup.clone();
+    }
+    if let Some(tid) = thread_id {
+        body["message_thread_id"] = serde_json::Value::String(tid.to_string());
+    }
+    body
+}
+
+/// Rich HTML of a UI page: its dedicated `rich_text` when the page has one,
+/// otherwise the classic HTML text converted.
+fn rich_ui_html(text: &str, rich_text: Option<&str>) -> String {
+    rich_text.map_or_else(
+        || neuro_runtime::telegram_ui::classic_html_to_rich_html(text),
+        str::to_string,
+    )
+}
+
 /// `sendRichMessage` request body. Agent replies are GitHub-flavoured Markdown,
 /// which the Rich Markdown style accepts as-is, so no HTML conversion happens.
 fn rich_message_body(chat_id: &str, thread_id: Option<&str>, message: &str) -> serde_json::Value {
@@ -7973,6 +8003,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     fn settings_ui_payload(settings: &neuro_runtime::ops::OpsSettings) -> String {
         let body = serde_json::json!({
             "text": neuro_runtime::ops::format_settings_text(settings),
+            "rich_text": neuro_runtime::telegram_ui::format_settings_rich(settings),
             "reply_markup": neuro_runtime::ops::settings_inline_keyboard(settings),
         });
         format!("{NEURO_TG_UI_PREFIX}{body}")
@@ -8523,6 +8554,37 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let _ = self.send(&SendMessage::new(&payload, chat_id)).await;
     }
 
+    /// One `editMessageText` attempt with `rich_message` content. `true` also
+    /// covers "message is not modified"; `false` sends the caller to the
+    /// classic edit.
+    async fn try_edit_rich(
+        &self,
+        chat_id: &str,
+        message_id: i64,
+        html: &str,
+        keyboard: &serde_json::Value,
+    ) -> bool {
+        let body = serde_json::json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "rich_message": { "html": html },
+            "reply_markup": keyboard,
+        });
+        let Ok(resp) = self
+            .http_client()
+            .post(self.api_url("editMessageText"))
+            .json(&body)
+            .send()
+            .await
+        else {
+            return false;
+        };
+        matches!(
+            Self::classify_edit_message_response(resp).await,
+            EditMessageResult::Success | EditMessageResult::NotModified
+        )
+    }
+
     /// One `editMessageText` attempt. `Ok` also covers "message is not
     /// modified" (the page is already what we wanted).
     async fn try_edit_ui_page(
@@ -8532,6 +8594,13 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         text: &str,
         keyboard: &serde_json::Value,
     ) -> Result<(), String> {
+        if self.resolve_message_format() == neuro_config::schema::TelegramMessageFormat::Rich
+            && self
+                .try_edit_rich(chat_id, message_id, &rich_ui_html(text, None), keyboard)
+                .await
+        {
+            return Ok(());
+        }
         let body = serde_json::json!({
             "chat_id": chat_id,
             "message_id": message_id,
@@ -8880,6 +8949,33 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             self.send_ops_text(&notice.chat_id, notice.thread_id.as_deref(), &text)
                 .await;
         }
+    }
+
+    /// A tap on the quick-reply "hide keyboard" button arrives as ordinary
+    /// text. Answer it with `remove_keyboard` and keep it away from the agent.
+    async fn handle_hide_keyboard_tap(&self, msg: &ChannelMessage) -> bool {
+        if !neuro_runtime::telegram_ui::is_hide_keyboard_label(&msg.content) {
+            return false;
+        }
+        let (chat_id, thread_id) = msg
+            .reply_target
+            .split_once(':')
+            .map_or((msg.reply_target.as_str(), None), |(c, t)| (c, Some(t)));
+        let mut body = serde_json::json!({
+            "chat_id": chat_id,
+            "text": neuro_runtime::telegram_ui::keyboard_hidden_ack(self.bot_ui_language()),
+            "reply_markup": { "remove_keyboard": true },
+        });
+        if let Some(tid) = thread_id {
+            body["message_thread_id"] = serde_json::Value::String(tid.to_string());
+        }
+        let _ = self
+            .http_client()
+            .post(self.api_url("sendMessage"))
+            .json(&body)
+            .send()
+            .await;
+        true
     }
 
     async fn handle_ops_slash_command(
@@ -9307,12 +9403,26 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 .unwrap_or_default();
             let message_id = msg.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0);
             if !chat_id.is_empty() && message_id != 0 {
+                let keyboard = neuro_runtime::ops::settings_inline_keyboard(&settings);
+                if self.resolve_message_format()
+                    == neuro_config::schema::TelegramMessageFormat::Rich
+                    && self
+                        .try_edit_rich(
+                            &chat_id,
+                            message_id,
+                            &neuro_runtime::telegram_ui::format_settings_rich(&settings),
+                            &keyboard,
+                        )
+                        .await
+                {
+                    return true;
+                }
                 let body = serde_json::json!({
                     "chat_id": chat_id,
                     "message_id": message_id,
                     "text": neuro_runtime::ops::format_settings_text(&settings),
                     "parse_mode": "HTML",
-                    "reply_markup": neuro_runtime::ops::settings_inline_keyboard(&settings),
+                    "reply_markup": keyboard,
                 });
                 let _ = self
                     .http_client()
@@ -13182,6 +13292,9 @@ impl TelegramChannel {
         if Box::pin(self.handle_agent_wizard_message(&msg, update)).await {
             return true;
         }
+        if self.handle_hide_keyboard_tap(&msg).await {
+            return true;
+        }
         let (ops_chat, ops_thread) = msg
             .reply_target
             .split_once(':')
@@ -14186,6 +14299,28 @@ impl Channel for TelegramChannel {
                 .get("text")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Settings");
+            if self.resolve_message_format() == neuro_config::schema::TelegramMessageFormat::Rich {
+                let html = rich_ui_html(text, ui.get("rich_text").and_then(|v| v.as_str()));
+                let rich_body =
+                    rich_ui_send_body(chat_id, thread_id, &html, ui.get("reply_markup"));
+                match self
+                    .http_client()
+                    .post(self.api_url("sendRichMessage"))
+                    .json(&rich_body)
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => return Ok(()),
+                    _ => {
+                        ::neuro_log::record!(
+                            WARN,
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown),
+                            "Telegram sendRichMessage for UI page failed; falling back to classic format"
+                        );
+                    }
+                }
+            }
             let mut body = serde_json::json!({
                 "chat_id": chat_id,
                 "text": text,
@@ -31977,5 +32112,201 @@ mod tests {
                 .iter()
                 .all(|r| r.url.path().ends_with("/sendMessage"))
         );
+    }
+
+    fn ui_page_message(text: &str, rich_text: Option<&str>) -> SendMessage {
+        let mut body = serde_json::json!({
+            "text": text,
+            "reply_markup": { "inline_keyboard": [[{ "text": "Go", "callback_data": "x:1" }]] },
+        });
+        if let Some(rich) = rich_text {
+            body["rich_text"] = serde_json::Value::String(rich.to_string());
+        }
+        SendMessage::new(&format!("{NEURO_TG_UI_PREFIX}{body}"), "123")
+    }
+
+    #[test]
+    fn rich_ui_html_prefers_dedicated_rich_text() {
+        assert_eq!(rich_ui_html("a\nb", None), "a<br>b");
+        assert_eq!(rich_ui_html("a\nb", Some("<h3>x</h3>")), "<h3>x</h3>");
+        let body = rich_ui_send_body(
+            "1",
+            Some("5"),
+            "<b>x</b>",
+            Some(&serde_json::json!({"k": 1})),
+        );
+        assert_eq!(body["rich_message"]["html"], "<b>x</b>");
+        assert_eq!(body["reply_markup"]["k"], 1);
+        assert_eq!(body["message_thread_id"], "5");
+    }
+
+    #[tokio::test]
+    async fn rich_format_sends_ui_page_as_rich_message_keeping_keyboard() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendRichMessage$"))
+            .respond_with(ok_message_response())
+            .mount(&mock_server)
+            .await;
+        let ch = rich_format_test_channel(
+            mock_server.uri(),
+            neuro_config::schema::TelegramMessageFormat::Rich,
+        );
+        ch.send(&ui_page_message("<b>Menu</b>\nline", None))
+            .await
+            .unwrap();
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["rich_message"]["html"], "<b>Menu</b><br>line");
+        assert_eq!(body["reply_markup"]["inline_keyboard"][0][0]["text"], "Go");
+    }
+
+    #[tokio::test]
+    async fn rich_format_ui_page_falls_back_to_classic_send_message() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendRichMessage$"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ok_message_response())
+            .mount(&mock_server)
+            .await;
+        let ch = rich_format_test_channel(
+            mock_server.uri(),
+            neuro_config::schema::TelegramMessageFormat::Rich,
+        );
+        ch.send(&ui_page_message("<b>Menu</b>", Some("<h3>Menu</h3>")))
+            .await
+            .unwrap();
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let classic: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(classic["parse_mode"], "HTML");
+        assert_eq!(classic["text"], "<b>Menu</b>");
+    }
+
+    #[tokio::test]
+    async fn classic_format_sends_ui_page_unchanged() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ok_message_response())
+            .mount(&mock_server)
+            .await;
+        let ch = rich_format_test_channel(
+            mock_server.uri(),
+            neuro_config::schema::TelegramMessageFormat::Classic,
+        );
+        ch.send(&ui_page_message("<b>Menu</b>", Some("<h3>Menu</h3>")))
+            .await
+            .unwrap();
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].url.path().ends_with("/sendMessage"));
+    }
+
+    #[tokio::test]
+    async fn rich_format_edits_ui_page_with_rich_message_then_classic_on_reject() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/editMessageText$"))
+            .respond_with(ok_message_response())
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/editMessageText$"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "ok": false, "error_code": 400, "description": "Bad Request: rich"
+            })))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/editMessageText$"))
+            .respond_with(ok_message_response())
+            .mount(&mock_server)
+            .await;
+        let ch = rich_format_test_channel(
+            mock_server.uri(),
+            neuro_config::schema::TelegramMessageFormat::Rich,
+        );
+        let keyboard = serde_json::json!({ "inline_keyboard": [] });
+        ch.try_edit_ui_page("123", 9, "a\nb", &keyboard)
+            .await
+            .unwrap();
+        ch.try_edit_ui_page("123", 9, "a\nb", &keyboard)
+            .await
+            .unwrap();
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        let first: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(first["rich_message"]["html"], "a<br>b");
+        let rejected: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert!(rejected.get("rich_message").is_some());
+        let classic: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+        assert_eq!(classic["parse_mode"], "HTML");
+        assert!(classic.get("rich_message").is_none());
+    }
+
+    #[tokio::test]
+    async fn hide_keyboard_tap_removes_keyboard_and_is_not_forwarded() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ok_message_response())
+            .mount(&mock_server)
+            .await;
+        let ch = rich_format_test_channel(
+            mock_server.uri(),
+            neuro_config::schema::TelegramMessageFormat::Classic,
+        );
+        let label = neuro_runtime::telegram_ui::hide_keyboard_label(
+            neuro_config::schema::BotUiLanguage::En,
+        );
+        let tap = ChannelMessage {
+            content: label.to_string(),
+            reply_target: "123:7".into(),
+            ..Default::default()
+        };
+        assert!(ch.handle_hide_keyboard_tap(&tap).await);
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["reply_markup"]["remove_keyboard"], true);
+        assert_eq!(body["chat_id"], "123");
+        assert_eq!(body["message_thread_id"], "7");
+
+        let other = ChannelMessage {
+            content: "Continue".into(),
+            reply_target: "123".into(),
+            ..Default::default()
+        };
+        assert!(!ch.handle_hide_keyboard_tap(&other).await);
+        assert_eq!(mock_server.received_requests().await.unwrap().len(), 1);
     }
 }

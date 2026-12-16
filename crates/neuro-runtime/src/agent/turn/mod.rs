@@ -1870,6 +1870,7 @@ async fn run_tool_call_loop_impl<'a>(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .recovery_call_hash()
         });
+    let mut lesson_tracker = crate::agent::lessons::LessonTracker::default();
     let mut loop_detector = crate::agent::loop_detector::LoopDetector::new(
         crate::agent::loop_detector::LoopDetectorConfig {
             enabled: pacing.loop_detection_enabled && repetition_guard.is_none(),
@@ -3626,6 +3627,34 @@ async fn run_tool_call_loop_impl<'a>(
             }
         }
 
+        // Tool lessons: a failed call later fixed by a different successful call
+        // to the same tool is distilled and stored. Observed from the raw
+        // outcomes before they are consumed by result collection.
+        let lesson_memory = memory
+            .as_ref()
+            .filter(|m| m.cfg.tool_lessons)
+            .map(|m| m.handle);
+        let mut learned_lessons: Vec<crate::agent::lessons::Lesson> = Vec::new();
+        if lesson_memory.is_some() {
+            for (index, slot) in ordered_results.iter().enumerate() {
+                let Some((tool_name, _, outcome)) = slot else {
+                    continue;
+                };
+                let args = tool_calls
+                    .get(index)
+                    .map(|c| &c.arguments)
+                    .unwrap_or(&serde_json::Value::Null);
+                if let Some(lesson) = lesson_tracker.observe(&crate::agent::lessons::ToolObservation {
+                    tool: tool_name,
+                    args,
+                    success: outcome.success,
+                    output: &outcome.output,
+                }) {
+                    learned_lessons.push(lesson);
+                }
+            }
+        }
+
         let CollectedResults {
             individual_results,
             tool_results,
@@ -3642,6 +3671,12 @@ async fn run_tool_call_loop_impl<'a>(
             iteration,
             turn_id,
         )?;
+
+        if let Some(mem) = lesson_memory {
+            for lesson in &learned_lessons {
+                crate::agent::lessons::save_lesson(mem, lesson).await;
+            }
+        }
 
         if !cancelled_mid_batch && repetition_guard.is_none() {
             check_identical_output_abort(
