@@ -168,6 +168,8 @@ attachments are not available to cron jobs, delegates, subagents, one-shot
 requests, or auxiliary calls. The channel reply-intent classifier receives the
 host prompt without the private attachment section, even when it uses a separate
 provider; the primary request retains the complete section.
+Turn-end [summary compaction](history-management.md#summary-compaction) also
+omits private prompt sections and prompt-tool payloads from its summary input.
 
 Independent transcripts started during a turn, including delegated agents,
 subagents, inline runs, and SOP steps assigned to another agent, use their own system
