@@ -20,6 +20,9 @@ use std::sync::Arc;
 use zeroclaw_api::ingress::IngressDecision;
 use zeroclaw_config::schema::Config;
 use zeroclaw_memory::{self, Memory, MemoryCategory};
+
+#[path = "live_registry.rs"]
+mod live_registry;
 #[cfg(test)]
 use zeroclaw_providers::ChatRequest;
 use zeroclaw_providers::{
@@ -555,6 +558,7 @@ pub struct Agent {
     /// so it can only be handed to the turn engine after passing through
     /// `assemble()` (the seal).
     tools: crate::tools::scoped::ScopedToolRegistry,
+    registry_recipe: Option<Box<live_registry::RegistryRecipe>>,
     memory: Arc<dyn Memory>,
     /// The security policy the memory-backed tools were assembled with. Kept so
     /// that [`Agent::route_memory_to_principal`] can rebuild those tools over a
@@ -1389,6 +1393,7 @@ impl AgentBuilder {
                 anyhow::Error::msg("model_provider is required")
             })?,
             tools,
+            registry_recipe: None,
             forwarded_environment: None,
             memory: memory.clone(),
             memory_security: self
@@ -2263,6 +2268,7 @@ impl Agent {
         // one-time binding. A used/foreign owner leaves the Agent unchanged.
         self.memory = routed;
         self.memory_principal = Some(scope);
+        self.registry_recipe = None;
         Ok(())
     }
 
@@ -2287,6 +2293,7 @@ impl Agent {
         let Some(allowed) = allowed else {
             return;
         };
+        self.registry_recipe = None;
         self.tools
             .retain(|tool| allowed.iter().any(|name| name == tool.name()));
         if let Some(search) = &self.tool_search {
@@ -2437,6 +2444,7 @@ impl Agent {
     /// Nested builders do not yet carry the RPC principal's two selectors.
     /// Refuse only those entry points, not the correctly narrowed parent turn.
     pub(crate) fn disable_principal_unaware_nested_tools(&mut self) {
+        self.registry_recipe = None;
         self.tools
             .retain(|tool| !tool.requires_unrestricted_principal());
         self.refresh_system_prompt();
@@ -2460,6 +2468,7 @@ impl Agent {
     /// makes every registry it builds withhold them as well. Like the
     /// selector narrowing, this never restores a tool.
     pub(crate) fn withhold_unrestricted_tools(&mut self) {
+        self.registry_recipe = None;
         let delegate_withholds = match &self.delegate_tool {
             Some(delegate) => {
                 delegate.withhold_unrestricted_tools();
@@ -3528,6 +3537,33 @@ impl Agent {
         let acp_sessions =
             acp_session_store.map(|store| tools::AcpSessionReadView::new(store, agent_alias));
         let tui_env = tui_env.map(Arc::new);
+        // Only the config-backed RPC constructor owns the native recipe
+        // and a live generation. Never replay caller-supplied capabilities,
+        // private memory planes or a restricted principal's narrowed registry.
+        let registry_recipe = if matches!(origin, CapabilityOrigin::Adapter)
+            && live_model_config.is_some()
+            && selected_recipe.is_some()
+            && principal_allowed_tools.is_none()
+            && !exclude_memory
+            && !acp_delivery
+            && canvas_store.is_none()
+            && sop_engine.is_none()
+            && sop_audit.is_none()
+            && config.tools.is_enabled("knowledge")
+            && security.is_tool_allowed("knowledge")
+        {
+            live_registry::RegistryRecipe::capture(
+                config,
+                agent_alias,
+                &runtime,
+                capabilities,
+                execution_capability.as_ref(),
+                acp_sessions.as_ref(),
+            )
+            .map(Box::new)
+        } else {
+            None
+        };
         let all_tools_result = match selected_recipe {
             Some(recipe) => recipe(crate::composition::NativeRecipeInputs {
                 request: &tool_request,
@@ -3809,6 +3845,9 @@ impl Agent {
 
         agent.forwarded_environment = tui_env;
         agent.tool_search = tool_search_handle;
+        if agent.activated_tools.is_none() && agent.tool_search.is_none() {
+            agent.registry_recipe = registry_recipe;
+        }
 
         // Wire per-tool channel-map handles into the agent so callers (e.g.
         // the ACP server) can register back-channels after construction.

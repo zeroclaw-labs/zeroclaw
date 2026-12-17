@@ -242,6 +242,12 @@ impl ResumeExistingError {
 }
 
 impl RpcSession {
+    /// Keep the synchronous steering view attached to the same registry
+    /// as future dispatches. The caller holds the session map and Agent.
+    pub(crate) fn refresh_reaction_channels(&mut self, agent: &Agent) {
+        self.reaction_channels = Arc::clone(&agent.channel_handles().reaction);
+    }
+
     pub(crate) fn retained_environment(&self) -> Option<&crate::tools::ForwardedEnvironment> {
         self.forwarded_environment.as_ref()
     }
