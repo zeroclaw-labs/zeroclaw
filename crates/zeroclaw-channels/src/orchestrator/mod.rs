@@ -57300,6 +57300,7 @@ This is an example JSON object for profile settings."#;
             zeroclaw_config::schema::PluginChannelConfig {
                 package: "irc".to_string(),
                 enabled: true,
+                accept_injected_webhooks: true,
             },
         );
         config.channels.plugin.insert(
@@ -57307,6 +57308,7 @@ This is an example JSON object for profile settings."#;
             zeroclaw_config::schema::PluginChannelConfig {
                 package: "twitch".to_string(),
                 enabled: true,
+                accept_injected_webhooks: true,
             },
         );
         config.channels.plugin.insert(
@@ -57314,6 +57316,7 @@ This is an example JSON object for profile settings."#;
             zeroclaw_config::schema::PluginChannelConfig {
                 package: "matrix".to_string(),
                 enabled: true,
+                accept_injected_webhooks: true,
             },
         );
 
@@ -57356,6 +57359,7 @@ This is an example JSON object for profile settings."#;
             zeroclaw_config::schema::PluginChannelConfig {
                 package: "matrix".to_string(),
                 enabled: true,
+                accept_injected_webhooks: true,
             },
         );
         assert_eq!(
@@ -57471,6 +57475,7 @@ This is an example JSON object for profile settings."#;
             zeroclaw_config::schema::PluginChannelConfig {
                 package: "irc".to_string(),
                 enabled: true,
+                accept_injected_webhooks: true,
             },
         );
         let channel_impl = Arc::new(PluginAliasRecordingChannel {
@@ -57548,6 +57553,7 @@ This is an example JSON object for profile settings."#;
             zeroclaw_config::schema::PluginChannelConfig {
                 package: "irc".to_string(),
                 enabled: true,
+                accept_injected_webhooks: true,
             },
         );
         deliver_announcement(
@@ -57607,6 +57613,7 @@ This is an example JSON object for profile settings."#;
             zeroclaw_config::schema::PluginChannelConfig {
                 package: package.to_string(),
                 enabled: true,
+                accept_injected_webhooks: true,
             },
         );
         config
