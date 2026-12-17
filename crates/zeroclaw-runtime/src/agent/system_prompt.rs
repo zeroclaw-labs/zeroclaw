@@ -6,8 +6,8 @@ use crate::agent::prompt::{
     PROJECT_CONTEXT_HEADER, TIMESTAMP_ORIENTATION, append_timestamp_orientation,
 };
 use crate::identity;
+use crate::ports::skills::Skill;
 use crate::security::AutonomyLevel;
-use crate::skills::Skill;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
@@ -273,7 +273,7 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
     let mut prompt = String::with_capacity(8192);
     let has_tools = !tools.is_empty() || native_tool_specs_present;
     let read_skill_available = is_tool_available("read_skill");
-    let skills_prompt_mode = crate::skills::skills_prompt_mode_with_loader_fallback(
+    let skills_prompt_mode = crate::ports::skills::skills_prompt_mode_with_loader_fallback(
         skills_prompt_mode,
         read_skill_available,
     );
@@ -488,11 +488,11 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
 
     // ── 3. Skills (full or compact, based on config) ─────────────
     if !skills.is_empty() {
-        prompt.push_str(&crate::skills::skills_to_prompt_with_mode_and_availability(
+        prompt.push_str(&crate::ports::skills::skill_port().render_skills_prompt(
             skills,
             workspace_dir,
             skills_prompt_mode,
-            is_tool_available,
+            &is_tool_available,
         ));
         prompt.push_str("\n\n");
     }
@@ -732,18 +732,18 @@ fn note_identity_zone_truncation(
 }
 
 /// Render only the skills section against an assembled effective tool surface.
-/// Context-free callers should continue using [`crate::skills::skills_to_prompt_with_mode`].
+/// Context-free callers can use [`crate::ports::skills::SkillRuntimePort::render_skills_prompt`].
 pub fn build_skills_prompt_with_effective_tools(
     skills: &[Skill],
     workspace_dir: &std::path::Path,
     mode: zeroclaw_config::schema::SkillsPromptInjectionMode,
     is_tool_available: impl Fn(&str) -> bool,
 ) -> String {
-    crate::skills::skills_to_prompt_with_mode_and_availability(
+    crate::ports::skills::skill_port().render_skills_prompt(
         skills,
         workspace_dir,
         mode,
-        is_tool_available,
+        &is_tool_available,
     )
 }
 
