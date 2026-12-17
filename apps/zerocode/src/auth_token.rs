@@ -39,6 +39,20 @@ pub(crate) const SLEEP_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 /// to catch lid-close or host suspend before stale credentials are reused.
 pub(crate) const SLEEP_GAP_THRESHOLD_MS: u64 = 15_000;
 
+/// Cooldown after a transient `auth/refresh` or re-`initialize` failure
+/// (`-32603`, timeout, etc.) so concurrent callers queued behind
+/// `refresh_gate` share the failed outcome instead of firing serial retries.
+pub(crate) const TRANSIENT_FAILURE_COOLDOWN_MS: u64 = 5_000;
+
+/// Minimum monotonic delay between consecutive proactive refreshes after a
+/// successful refresh (prevents tight loops on `expires_in = 1`).
+const MIN_POST_REFRESH_PAUSE_MS: u64 = 1_000;
+
+/// Minimum monotonic delay after a successful refresh when the refreshed token
+/// still appears immediately due without an explicit positive `expires_in`
+/// (for example, client wall clock ahead of an unverified JWT `exp`).
+const SKEWED_POST_REFRESH_PAUSE_MS: u64 = 5_000;
+
 /// Wall + monotonic clock abstraction so refresh scheduling and sleep
 /// detection can be tested deterministically without real sleeping.
 pub(crate) trait AuthClock: Send + Sync + fmt::Debug {
@@ -148,6 +162,13 @@ struct AuthTokenState {
     /// `-32601`) for the current login generation. Cleared on
     /// [`AuthTokenSource::replace_credentials`].
     refresh_refused: bool,
+    /// Monotonic deadline until which transient refresh failures are shared
+    /// instead of retried by queued callers.
+    transient_backoff_until_mono_ms: Option<u64>,
+    /// Monotonic floor enforcing a minimum pause before the next proactive
+    /// refresh after a successful refresh (guards against `expires_in = 1` or
+    /// client wall-clock skew ahead of JWT `exp`).
+    next_proactive_not_before_mono_ms: Option<u64>,
     sleep_anchor: SleepAnchor,
 }
 
@@ -292,6 +313,8 @@ impl AuthTokenSource {
                 external_override,
                 refresh_disabled,
                 refresh_refused: false,
+                transient_backoff_until_mono_ms: None,
+                next_proactive_not_before_mono_ms: None,
                 sleep_anchor,
             }),
             refresh_gate: tokio::sync::Mutex::new(()),
@@ -366,6 +389,31 @@ impl AuthTokenSource {
         self.changed.notify_waiters();
     }
 
+    /// Record a transient refresh or re-`initialize` failure (`-32603`,
+    /// timeout, etc.) so concurrent callers already queued behind
+    /// `refresh_gate` share this failed result instead of issuing serial
+    /// retries, while still allowing a later attempt after the short cooldown.
+    pub(crate) fn record_transient_refresh_failure(&self) {
+        let now_mono_ms = self.clock.now_mono_ms();
+        let until = now_mono_ms.saturating_add(TRANSIENT_FAILURE_COOLDOWN_MS);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.transient_backoff_until_mono_ms = Some(until);
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// True while a recent transient refresh failure is still within its
+    /// shared cooldown window.
+    pub(crate) fn in_transient_backoff(&self) -> bool {
+        let now_mono_ms = self.clock.now_mono_ms();
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .transient_backoff_until_mono_ms
+            .is_some_and(|until| now_mono_ms < until)
+    }
+
     /// True when no bearer is held or the known access-token expiry has passed.
     pub(crate) fn token_missing_or_expired(&self) -> bool {
         let now_unix = self.clock.now_wall_ms() / 1_000;
@@ -417,6 +465,26 @@ impl AuthTokenSource {
         {
             return ProactiveAction::RefreshNow;
         }
+        let floor_mono_ms = match (
+            state.transient_backoff_until_mono_ms,
+            state.next_proactive_not_before_mono_ms,
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(floor) = floor_mono_ms
+            && now_mono_ms < floor
+        {
+            state.sleep_anchor = SleepAnchor {
+                wall_ms: now_wall_ms,
+                mono_ms: now_mono_ms,
+            };
+            let wait = Duration::from_millis(floor.saturating_sub(now_mono_ms).max(1))
+                .min(SLEEP_CHECK_INTERVAL);
+            return ProactiveAction::Wait(wait);
+        }
         if state.token.is_none() || state.needs_proactive_refresh(now_unix) {
             return ProactiveAction::RefreshNow;
         }
@@ -444,10 +512,17 @@ impl AuthTokenSource {
         let now_wall_ms = self.clock.now_wall_ms();
         let now_mono_ms = self.clock.now_mono_ms();
         let now_unix = now_wall_ms / 1_000;
-        let explicit_expires_at =
-            expires_in.map(|secs| now_unix.saturating_add(i64::try_from(secs).unwrap_or(i64::MAX)));
-        let (computed_exp, computed_lifetime) =
-            combine_expiry(&access_token, explicit_expires_at, expires_in, now_unix);
+        // When the daemon reports an authoritative relative `expires_in`,
+        // anchor expiry to `now_unix + expires_in` rather than letting a fast
+        // client wall clock vs an unverified JWT `exp` drag a brand-new token
+        // into the past. Fall back to JWT `exp` only when `expires_in` is absent.
+        let (computed_exp, computed_lifetime) = match expires_in {
+            Some(secs) => (
+                Some(now_unix.saturating_add(i64::try_from(secs).unwrap_or(i64::MAX))),
+                Some(secs),
+            ),
+            None => combine_expiry(&access_token, None, None, now_unix),
+        };
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.token = Some(Zeroizing::new(access_token));
@@ -455,6 +530,20 @@ impl AuthTokenSource {
             state.expires_at_unix = computed_exp;
             state.lifetime_secs = computed_lifetime;
             state.refresh_refused = false;
+            state.transient_backoff_until_mono_ms = None;
+            let pause_ms = if state.needs_proactive_refresh(now_unix) {
+                // Token did not move the next refresh into the future (e.g.
+                // `expires_in = 1`, or client wall clock ahead of JWT `exp`).
+                match expires_in {
+                    Some(secs) if secs >= 1 => secs
+                        .saturating_mul(1_000)
+                        .clamp(MIN_POST_REFRESH_PAUSE_MS, SKEWED_POST_REFRESH_PAUSE_MS),
+                    _ => SKEWED_POST_REFRESH_PAUSE_MS,
+                }
+            } else {
+                MIN_POST_REFRESH_PAUSE_MS
+            };
+            state.next_proactive_not_before_mono_ms = Some(now_mono_ms.saturating_add(pause_ms));
             state.sleep_anchor = SleepAnchor {
                 wall_ms: now_wall_ms,
                 mono_ms: now_mono_ms,
@@ -490,6 +579,8 @@ impl AuthTokenSource {
             state.lifetime_secs = computed_lifetime;
             state.external_override = external_override;
             state.refresh_refused = false;
+            state.transient_backoff_until_mono_ms = None;
+            state.next_proactive_not_before_mono_ms = None;
             state.sleep_anchor = SleepAnchor {
                 wall_ms: now_wall_ms,
                 mono_ms: now_mono_ms,
@@ -864,6 +955,81 @@ mod tests {
             ProactiveAction::Wait(d) if d == Duration::from_secs(1)
         ));
         clock.advance_awake(Duration::from_secs(1));
+        assert_eq!(source.proactive_check(true), ProactiveAction::RefreshNow);
+    }
+
+    #[test]
+    fn post_refresh_pause_prevents_spin_on_one_second_or_clock_skewed_tokens() {
+        let clock = Arc::new(TestAuthClock::new(1_000));
+        let source = AuthTokenSource::with_clock(
+            Some("tok-0".into()),
+            Some("oidc.corp".into()),
+            Some(999),
+            Some(60),
+            false,
+            Arc::clone(&clock) as Arc<dyn AuthClock>,
+        );
+
+        // Case 1: daemon returns expires_in = 1 -> must wait 1s instead of spinning.
+        source.record_refreshed_token("tok-1s".into(), Some(1));
+        assert_eq!(
+            source.proactive_check(true),
+            ProactiveAction::Wait(Duration::from_secs(1))
+        );
+        clock.advance_awake(Duration::from_millis(999));
+        assert!(matches!(
+            source.proactive_check(true),
+            ProactiveAction::Wait(_)
+        ));
+        clock.advance_awake(Duration::from_millis(1));
+        assert_eq!(source.proactive_check(true), ProactiveAction::RefreshNow);
+
+        // Case 2: client wall clock ahead of JWT exp when expires_in is None ->
+        // must pause for the skewed post-refresh floor (5s), not spin.
+        let skewed_jwt = synthetic_jwt(Some(800), 940);
+        source.record_refreshed_token(skewed_jwt, None);
+        assert_eq!(
+            source.proactive_check(true),
+            ProactiveAction::Wait(Duration::from_millis(SKEWED_POST_REFRESH_PAUSE_MS))
+        );
+
+        // Case 3: client wall clock ahead of JWT exp when daemon supplies
+        // relative expires_in = 60 -> trust expires_in (lead = 12s -> wait until +48s).
+        let skewed_jwt_with_rel = synthetic_jwt(Some(800), 940);
+        source.record_refreshed_token(skewed_jwt_with_rel, Some(60));
+        clock.advance_awake(Duration::from_secs(47));
+        assert!(matches!(
+            source.proactive_check(true),
+            ProactiveAction::Wait(d) if d == Duration::from_secs(1)
+        ));
+        clock.advance_awake(Duration::from_secs(1));
+        assert_eq!(source.proactive_check(true), ProactiveAction::RefreshNow);
+    }
+
+    #[test]
+    fn transient_failure_cooldown_shares_failure_then_expires() {
+        let clock = Arc::new(TestAuthClock::new(1_000));
+        let source = AuthTokenSource::with_clock(
+            Some("tok-1".into()),
+            Some("oidc.corp".into()),
+            Some(990),
+            Some(60),
+            false,
+            Arc::clone(&clock) as Arc<dyn AuthClock>,
+        );
+        assert!(!source.in_transient_backoff());
+        source.record_transient_refresh_failure();
+        assert!(source.in_transient_backoff());
+        assert_eq!(
+            source.proactive_check(true),
+            ProactiveAction::Wait(Duration::from_millis(TRANSIENT_FAILURE_COOLDOWN_MS))
+        );
+
+        clock.advance_awake(Duration::from_millis(TRANSIENT_FAILURE_COOLDOWN_MS - 1));
+        assert!(source.in_transient_backoff());
+
+        clock.advance_awake(Duration::from_millis(1));
+        assert!(!source.in_transient_backoff());
         assert_eq!(source.proactive_check(true), ProactiveAction::RefreshNow);
     }
 }
