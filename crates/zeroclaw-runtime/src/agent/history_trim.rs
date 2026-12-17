@@ -646,7 +646,8 @@ tokio::task_local! {
     static BREADCRUMB_CONTEXT: Option<Arc<str>>;
 }
 
-/// Run `future` with `context` appended to every trim breadcrumb it writes.
+/// Run `future` with `context` appended to every breadcrumb row it writes,
+/// whether a trim or a summary compaction writes it.
 /// `None` or blank text writes the plain breadcrumb, also inside an outer
 /// scope.
 pub async fn scope_breadcrumb_context<F: std::future::Future>(
@@ -669,15 +670,101 @@ pub(crate) fn scoped_breadcrumb_context() -> Option<Arc<str>> {
     BREADCRUMB_CONTEXT.try_with(Clone::clone).ok().flatten()
 }
 
+/// Markers around the summary of a compaction row, the other kind of row the
+/// breadcrumb slot can hold (see `turn/summary_compaction.rs`).
+pub(crate) const SUMMARY_OPEN: &str = "\n\n<summary>\n";
+pub(crate) const SUMMARY_CLOSE: &str = "\n</summary>";
+
+const CLIENT_CONTEXT_SEPARATOR: &str = "\n\n";
+
+/// A row of the breadcrumb slot, split into what the runtime wrote and the
+/// client context after it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BreadcrumbRow<'a> {
+    /// The omission notice, or the whole summary block of a compaction row.
+    own: &'a str,
+    pub(crate) summary: Option<&'a str>,
+    pub(crate) client_context: Option<&'a str>,
+}
+
+impl<'a> BreadcrumbRow<'a> {
+    /// `None` when `message` has neither shape, so it is not the breadcrumb.
+    pub(crate) fn parse(message: &'a ChatMessage) -> Option<Self> {
+        if message.role != "user" {
+            return None;
+        }
+        let content = message.content.as_str();
+        let notice = crate::i18n::get_required_cli_string("history-trim-breadcrumb");
+        let notice_len = [
+            notice.as_str(),
+            crate::agent::history::HISTORY_TRIM_BREADCRUMB_CANONICAL,
+        ]
+        .into_iter()
+        .find(|notice| content.starts_with(notice))
+        .map(str::len);
+        let (own_len, summary) = match notice_len {
+            Some(len) => (len, None),
+            None => {
+                let (header, rest) = content.split_once(SUMMARY_OPEN)?;
+                if header.contains('\n') {
+                    return None;
+                }
+                // Summaries stored by earlier versions may contain the close
+                // marker themselves, so it has to sit where the block can end.
+                let (end, _) = rest.match_indices(SUMMARY_CLOSE).find(|(at, marker)| {
+                    let after = &rest[at + marker.len()..];
+                    after.is_empty() || after.starts_with(CLIENT_CONTEXT_SEPARATOR)
+                })?;
+                let summary = &rest[..end];
+                let len = header.len() + SUMMARY_OPEN.len() + summary.len() + SUMMARY_CLOSE.len();
+                (len, Some(summary))
+            }
+        };
+        let (own, tail) = content.split_at(own_len);
+        let client_context = match tail {
+            "" => None,
+            tail => Some(tail.strip_prefix(CLIENT_CONTEXT_SEPARATOR)?),
+        };
+        Some(Self {
+            own,
+            summary,
+            client_context,
+        })
+    }
+}
+
+/// A breadcrumb-slot row: the runtime's `own` text, then the client's context.
+pub(crate) fn breadcrumb_row(own: &str, client_context: Option<&str>) -> ChatMessage {
+    match client_context {
+        Some(context) => ChatMessage::user(format!("{own}{CLIENT_CONTEXT_SEPARATOR}{context}")),
+        None => ChatMessage::user(own),
+    }
+}
+
 /// Front breadcrumb injected after the system messages so the model SEES that
 /// earlier turns were cut and cannot confabulate dropped work as present.
 /// Inside [`scope_breadcrumb_context`] it also carries the client's context,
 /// which therefore outlives the turns the trim dropped.
 pub fn breadcrumb() -> ChatMessage {
     let notice = crate::i18n::get_required_cli_string("history-trim-breadcrumb");
-    match scoped_breadcrumb_context() {
-        Some(context) => ChatMessage::user(format!("{notice}\n\n{context}")),
-        None => ChatMessage::user(notice.as_str()),
+    breadcrumb_row(&notice, scoped_breadcrumb_context().as_deref())
+}
+
+/// Put `context` in the existing breadcrumb row and keep the rest of it: the
+/// notice, or the summary a compaction wrote there. The owner's record says
+/// `row` is the breadcrumb. It is checked before overwriting, so a stale
+/// record fails loudly instead of replacing a real message.
+fn replace_client_context(row: Option<&mut ChatMessage>, context: &str) {
+    if let Some(row) = row
+        && let Some(parsed) = BreadcrumbRow::parse(row)
+    {
+        let replacement = breadcrumb_row(parsed.own, Some(context));
+        *row = replacement;
+    } else {
+        debug_assert!(
+            false,
+            "crumb_present names a row that is not the breadcrumb"
+        );
     }
 }
 
@@ -695,33 +782,10 @@ pub fn insert_breadcrumb_deduped(history: &mut Vec<ChatMessage>, crumb_present: 
     let system_count = history.iter().take_while(|m| is_system(m)).count();
     if !crumb_present {
         history.insert(system_count, breadcrumb());
-    } else if scoped_breadcrumb_context().is_some()
-        && let Some(crumb) = history.get_mut(system_count)
-    {
-        // The owner's record says this row is the breadcrumb. Check it before
-        // overwriting, so a stale record fails loudly instead of replacing a
-        // real message.
-        if is_breadcrumb_row(crumb) {
-            *crumb = breadcrumb();
-        } else {
-            debug_assert!(
-                false,
-                "crumb_present names a row that is not the breadcrumb"
-            );
-        }
+    } else if let Some(context) = scoped_breadcrumb_context() {
+        replace_client_context(history.get_mut(system_count), &context);
     }
     true
-}
-
-/// Whether `message` has the shape of a trim breadcrumb: a user row that
-/// opens with the breadcrumb notice, with or without client context after it.
-fn is_breadcrumb_row(message: &ChatMessage) -> bool {
-    let notice = crate::i18n::get_required_cli_string("history-trim-breadcrumb");
-    message.role == "user"
-        && (message.content.starts_with(notice.as_str())
-            || message
-                .content
-                .starts_with(crate::agent::history::HISTORY_TRIM_BREADCRUMB_CANONICAL))
 }
 
 /// [`insert_breadcrumb_deduped`] for structured history: an existing breadcrumb
@@ -738,16 +802,12 @@ pub(crate) fn insert_conversation_breadcrumb(
         .count();
     if !crumb_present {
         history.insert(system_count, ConversationMessage::Chat(breadcrumb()));
-    } else if scoped_breadcrumb_context().is_some() {
-        match history.get_mut(system_count) {
-            Some(ConversationMessage::Chat(crumb)) if is_breadcrumb_row(crumb) => {
-                *crumb = breadcrumb();
-            }
-            _ => debug_assert!(
-                false,
-                "crumb_present names a row that is not the breadcrumb"
-            ),
-        }
+    } else if let Some(context) = scoped_breadcrumb_context() {
+        let row = match history.get_mut(system_count) {
+            Some(ConversationMessage::Chat(row)) => Some(row),
+            _ => None,
+        };
+        replace_client_context(row, &context);
     }
 }
 
@@ -1756,6 +1816,64 @@ mod tests {
         })
         .await;
         assert_eq!(crumb_row(&history), format!("{notice}\n\nnew ledger"));
+    }
+
+    /// A compaction leaves its summary in the breadcrumb slot. A later trim
+    /// must put the client's context beside that summary, not skip it and not
+    /// replace the summary.
+    #[tokio::test]
+    async fn a_trim_after_a_compaction_updates_the_context_and_keeps_the_summary() {
+        let summary_row = format!("[summarized]{SUMMARY_OPEN}goals and facts{SUMMARY_CLOSE}");
+        let mut flat = vec![sys("system"), user(&summary_row), user("turn1")];
+        let mut structured = vec![
+            conversation_system("system"),
+            conversation_user(&summary_row),
+            conversation_user("turn1"),
+        ];
+        for context in ["old ledger", "new ledger"] {
+            scope_breadcrumb_context(Some(Arc::from(context)), async {
+                insert_breadcrumb_deduped(&mut flat, true);
+                insert_conversation_breadcrumb(&mut structured, true);
+            })
+            .await;
+            let expected = format!("{summary_row}\n\n{context}");
+            assert_eq!(flat[1].content, expected);
+            let ConversationMessage::Chat(row) = &structured[1] else {
+                panic!("expected the breadcrumb, got {:?}", structured[1]);
+            };
+            assert_eq!(row.content, expected);
+        }
+        assert_eq!((flat.len(), structured.len()), (3, 3));
+
+        // A turn without a context leaves the row as it is.
+        insert_breadcrumb_deduped(&mut flat, true);
+        assert_eq!(flat[1].content, format!("{summary_row}\n\nnew ledger"));
+    }
+
+    #[test]
+    fn client_text_shaped_like_a_summary_is_not_read_as_one() {
+        let notice = breadcrumb().content;
+        let context = format!("mine{SUMMARY_OPEN}not a summary{SUMMARY_CLOSE}");
+        let row = breadcrumb_row(&notice, Some(&context));
+        let parsed = BreadcrumbRow::parse(&row).expect("a breadcrumb row");
+        assert_eq!(parsed.summary, None);
+        assert_eq!(parsed.client_context, Some(context.as_str()));
+
+        let own = format!("[summarized]{SUMMARY_OPEN}real{SUMMARY_CLOSE}");
+        let row = breadcrumb_row(&own, Some(&context));
+        let parsed = BreadcrumbRow::parse(&row).expect("a summary row");
+        assert_eq!(parsed.summary, Some("real"));
+        assert_eq!(parsed.client_context, Some(context.as_str()));
+
+        let stored = user(&format!(
+            "[summarized]{SUMMARY_OPEN}a{SUMMARY_CLOSE}\nb{SUMMARY_CLOSE}"
+        ));
+        let parsed = BreadcrumbRow::parse(&stored).expect("a stored summary row");
+        assert_eq!(parsed.summary, Some("a\n</summary>\nb"));
+        assert_eq!(parsed.client_context, None);
+
+        assert_eq!(BreadcrumbRow::parse(&user("a real question")), None);
+        assert_eq!(BreadcrumbRow::parse(&asst(&own)), None);
     }
 
     #[tokio::test]

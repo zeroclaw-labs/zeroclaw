@@ -136,6 +136,11 @@ trim in a turn that sends `trim_context` replaces the text in the existing
 breadcrumb. A turn without it leaves the breadcrumb as it is. The text is
 stored with the breadcrumb in the session history.
 
+A [summary compaction](#summary-compaction) counts as a trim here. Its summary
+takes the breadcrumb's place and the text follows it: the text this turn sent,
+or else the text the breadcrumb already carried. The text is not part of what
+the summarizer reads.
+
 Nothing is added to requests until a trim happens. The trim has already changed
 the start of the request at that point, so the text costs no extra prompt-cache
 miss. The client owns the text, and it is treated like the user's own message
