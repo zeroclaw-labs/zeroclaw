@@ -1,10 +1,5 @@
 //! Channel implementations and orchestration for messaging platform integrations.
 
-#![allow(
-    clippy::to_string_in_format_args,
-    clippy::useless_format,
-    clippy::explicit_auto_deref
-)]
 #![cfg_attr(feature = "channel-matrix", recursion_limit = "256")]
 
 pub mod allowlist;
@@ -27,8 +22,6 @@ pub mod util;
 pub mod acp_channel;
 pub mod cli;
 pub mod link_enricher;
-pub mod transcription;
-pub mod tts;
 pub mod voice;
 
 // Feature-gated channels

@@ -16,8 +16,10 @@ use axum::{
 use serde::Deserialize;
 use zeroclaw_api::grants::{Resource, Verb};
 use zeroclaw_api::principal::{ActorKind, AuthMethod};
-use zeroclaw_runtime::security::{
+use zeroclaw_security::security::{
+    SecretStore,
     audit::AuditLogger,
+    auth_provider::{GrantBinding, SealedRefreshGrant},
     cert_ledger::{CertLedger, CertStatus, LedgerEntry, effective_revoked_list_path},
 };
 
@@ -26,12 +28,14 @@ use crate::api_oidc::{
     OidcEnrollmentState, auth_gate, budget_gate, client_key, error_json, outbound_permit,
     relay_busy,
 };
+use crate::oidc_refresh_handoff::RefreshHandoff;
 use crate::principal_gate::GatewayInboundAuth;
 
 #[derive(Clone)]
 struct BootstrapAuthority {
     inbound: Arc<GatewayInboundAuth>,
     audit: Option<Arc<AuditLogger>>,
+    handoff: Option<Arc<RefreshHandoff>>,
 }
 
 // No Debug: a CSR is public but has no reason to enter diagnostics.
@@ -47,6 +51,7 @@ struct CertificateRequest {
 pub(crate) fn routes(
     inbound: Arc<GatewayInboundAuth>,
     audit: Option<Arc<AuditLogger>>,
+    handoff: Option<Arc<RefreshHandoff>>,
 ) -> Router<AppState> {
     Router::new()
         .route("/api/oidc/{alias}/certificate", post(handle_certificate))
@@ -55,7 +60,11 @@ pub(crate) fn routes(
         ))
         .layer(axum::middleware::from_fn(crate::api_oidc::no_store))
         .layer(Extension(Arc::new(OidcEnrollmentState::default())))
-        .layer(Extension(BootstrapAuthority { inbound, audit }))
+        .layer(Extension(BootstrapAuthority {
+            inbound,
+            audit,
+            handoff,
+        }))
 }
 
 async fn handle_certificate(
@@ -210,19 +219,34 @@ async fn handle_certificate(
                 config.wss.client_auth.as_ref().map(|a| a.crl_path.as_str()),
             ),
         )?;
-        ledger.record_issued(
-            &LedgerEntry {
-                device_id: device_id.clone(),
-                fingerprint: issued.fingerprint.clone(),
-                not_before: issued.not_before,
-                not_after: issued.not_after,
-                status: CertStatus::Active,
-                token_hash: String::new(),
-                actor: auth.principal.id.as_str().to_owned(),
-                issued_at: chrono::Utc::now().timestamp(),
-            },
-            false,
-        )?;
+        let entry = LedgerEntry {
+            device_id: device_id.clone(),
+            fingerprint: issued.fingerprint.clone(),
+            not_before: issued.not_before,
+            not_after: issued.not_after,
+            status: CertStatus::Active,
+            token_hash: String::new(),
+            actor: auth.principal.id.as_str().to_owned(),
+            issued_at: chrono::Utc::now().timestamp(),
+        };
+        // Claimed here, after the CSR is signed and the ledger is open, so a
+        // failure before this point leaves the grant for a retry rather than
+        // spending it. The claim is bound to the same verifier provider,
+        // client, and canonical principal as this bearer; a mismatch drops the
+        // single-use grant and the device is certificate-only. A sealed grant
+        // lands in the same transaction as the certificate, so the two appear
+        // together or not at all.
+        match claim_sealed_grant(
+            &authority,
+            &config,
+            &alias,
+            &binding,
+            &auth.principal.id,
+            token,
+        ) {
+            Some(sealed) => ledger.record_issued_with_refresh_grant(&entry, &sealed)?,
+            None => ledger.record_issued(&entry, false)?,
+        }
         // Like RPC certificate renewal, delivery here means a response payload
         // has been constructed, not receipt by the client. No credential or
         // private key is logged; the device's key never left that device.
@@ -250,6 +274,49 @@ async fn handle_certificate(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "device certificate issuance failed; check daemon certificate configuration",
             )
+        }
+    }
+}
+
+/// Claim this bearer's pending grant, if any, and seal it for storage.
+///
+/// Returns `None` when no grant is held, when the held grant does not match the
+/// provider, client, and principal this bearer verified as (the claim already
+/// dropped it), when secrets encryption is off, or when sealing fails. In every
+/// `None` case a certificate is still issued, just without a refresh grant.
+fn claim_sealed_grant(
+    authority: &BootstrapAuthority,
+    config: &zeroclaw_config::schema::Config,
+    alias: &str,
+    binding: &zeroclaw_runtime::rpc::auth::OidcBinding,
+    principal: &zeroclaw_api::principal::PrincipalId,
+    access_token: &str,
+) -> Option<SealedRefreshGrant> {
+    let handoff = authority.handoff.as_ref()?;
+    let grant = handoff.pending.claim(
+        access_token,
+        &GrantBinding {
+            alias: alias.to_owned(),
+            issuer: binding.issuer.clone(),
+            client_id: binding.client_id.clone(),
+            principal: principal.clone(),
+        },
+    )?;
+    // A refresh token is never stored in plaintext. With encryption off the
+    // store returns the input unchanged, so retain nothing.
+    if !handoff.eligible(config, alias, binding) {
+        return None;
+    }
+    match grant.seal(&SecretStore::new(&config.install_root_dir(), true)) {
+        Ok(sealed) => Some(sealed),
+        Err(_) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                "could not seal pending refresh grant; issuing a certificate without it"
+            );
+            None
         }
     }
 }

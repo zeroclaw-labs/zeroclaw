@@ -152,7 +152,7 @@ pub struct GmailPushChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     pub alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     pub peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     http: Client,
     last_history_id: Arc<Mutex<u64>>,

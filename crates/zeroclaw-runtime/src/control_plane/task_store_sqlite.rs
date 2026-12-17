@@ -1,4 +1,4 @@
-//! The single SQLite-backed [`TaskRegistry`] — EPIC A's durable index.
+//! The single SQLite-backed [`TaskRegistry`] — the control plane's durable index.
 
 use std::path::Path;
 
