@@ -1207,6 +1207,7 @@ impl RpcDispatcher {
         access_policy: RpcAccessPolicy,
         local_session_channel_factory: Option<LocalRpcSessionChannelFactory>,
     ) -> Self {
+        crate::install_default_ports();
         Self {
             ctx,
             rpc: Arc::new(RpcOutbound::new(writer_tx)),

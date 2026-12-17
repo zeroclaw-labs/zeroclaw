@@ -3723,6 +3723,7 @@ fn refreshed_skills_system_prompt(
     callable_protocol_exposed: bool,
     excluded_tools: &[String],
 ) -> String {
+    zeroclaw_runtime::install_default_ports();
     let is_tool_available = |name: &str| {
         channel_tool_available_for_turn(
             callable_protocol_exposed,
@@ -17090,6 +17091,8 @@ async fn assemble_channel_agent_tools(
 ) -> ChannelAssembledTools {
     use zeroclaw_log::Instrument as _;
 
+    zeroclaw_runtime::install_default_ports();
+
     let agent_attribution = zeroclaw_runtime::agent::AgentAttribution(agent_alias);
     let assembled = async {
         zeroclaw_log::scope!(
@@ -22020,6 +22023,7 @@ pub(crate) mod tests {
             .collect();
         expected_absent_required_tools.sort_unstable();
 
+        zeroclaw_runtime::install_default_ports();
         let config = Arc::new(config);
         let security = Arc::new(SecurityPolicy::default());
         let registry = tools::all_tools(
@@ -22835,6 +22839,7 @@ temperature = 0.3
     use zeroclaw_runtime::tools::{Tool, ToolOutput, ToolResult};
 
     fn make_workspace() -> TempDir {
+        zeroclaw_runtime::install_default_ports();
         let tmp = TempDir::new().unwrap();
         // Create minimal workspace files
         std::fs::write(tmp.path().join("SOUL.md"), "# Soul\nBe helpful.").unwrap();

@@ -723,6 +723,8 @@ pub async fn run_with_authority(
     DaemonExit,
     Option<crate::live_config_authority::ConfigOwnershipGuard>,
 )> {
+    crate::install_default_ports();
+
     let config = live_config_authority.snapshot_config();
     let initial_backoff = config.reliability.channel_initial_backoff_secs.max(1);
     let max_backoff = config
