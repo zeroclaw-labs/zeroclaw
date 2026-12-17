@@ -12029,7 +12029,7 @@ impl ProxyConfig {
                     builder = builder.proxy(apply_no_proxy(proxy, no_proxy.clone()));
                 }
                 Err(error) => {
-                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": url, "service_key": service_key, "error": format!("{}", error)})), "Ignoring invalid all_proxy URL: ");
+                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": proxy_url_for_log(&url), "service_key": service_key, "error": proxy_error_for_log(error)})), "Ignoring invalid all_proxy URL: ");
                 }
             }
         }
@@ -12040,7 +12040,7 @@ impl ProxyConfig {
                     builder = builder.proxy(apply_no_proxy(proxy, no_proxy.clone()));
                 }
                 Err(error) => {
-                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": url, "service_key": service_key, "error": format!("{}", error)})), "Ignoring invalid http_proxy URL: ");
+                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": proxy_url_for_log(&url), "service_key": service_key, "error": proxy_error_for_log(error)})), "Ignoring invalid http_proxy URL: ");
                 }
             }
         }
@@ -12051,7 +12051,7 @@ impl ProxyConfig {
                     builder = builder.proxy(apply_no_proxy(proxy, no_proxy));
                 }
                 Err(error) => {
-                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": url, "service_key": service_key, "error": format!("{}", error)})), "Ignoring invalid https_proxy URL: ");
+                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": proxy_url_for_log(&url), "service_key": service_key, "error": proxy_error_for_log(error)})), "Ignoring invalid https_proxy URL: ");
                 }
             }
         }
@@ -12110,6 +12110,31 @@ fn apply_no_proxy(proxy: reqwest::Proxy, no_proxy: Option<reqwest::NoProxy>) -> 
 fn normalize_proxy_url_option(raw: Option<&str>) -> Option<String> {
     let value = raw?.trim();
     (!value.is_empty()).then(|| value.to_string())
+}
+
+/// What [`proxy_url_for_log`] gives for a proxy URL it cannot parse.
+const PROXY_URL_NOT_SHOWN: &str = "<proxy URL not shown: it does not parse>";
+
+/// How a log line, error or `Debug` output names a proxy URL. A proxy URL
+/// can carry a username and password, so only its scheme, host and port are
+/// shown, or [`PROXY_URL_NOT_SHOWN`] when it does not parse; never its
+/// userinfo, path or query. The log lines and errors in this file that name
+/// a proxy URL go through here, as does `GitConfig`'s `Debug`.
+fn proxy_url_for_log(raw: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return PROXY_URL_NOT_SHOWN.to_string();
+    };
+    match (url.host_str(), url.port_or_known_default()) {
+        (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
+        (Some(host), None) => format!("{}://{host}", url.scheme()),
+        (None, _) => PROXY_URL_NOT_SHOWN.to_string(),
+    }
+}
+
+/// A proxy or client construction error for a log line, without the URL a
+/// `reqwest` error can carry.
+fn proxy_error_for_log(error: reqwest::Error) -> String {
+    error.without_url().to_string()
 }
 
 fn normalize_no_proxy_list(values: Vec<String>) -> Vec<String> {
@@ -12909,7 +12934,7 @@ fn build_explicit_proxy_client(
     }
     builder = apply_explicit_proxy_to_builder(builder, service_key, proxy_url);
     let client = builder.build().unwrap_or_else(|error| {
-        ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"service_key": service_key, "proxy_url": proxy_url, "error": format!("{}", error)})), "Failed to build channel proxy client: ");
+        ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"service_key": service_key, "proxy_url": proxy_url_for_log(proxy_url), "error": proxy_error_for_log(error)})), "Failed to build channel proxy client: ");
         reqwest::Client::new()
     });
     set_runtime_proxy_cached_client(cache_key, generation, client.clone());
@@ -12927,7 +12952,7 @@ fn apply_explicit_proxy_to_builder(
             builder = builder.proxy(proxy);
         }
         Err(error) => {
-            ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": proxy_url, "service_key": service_key, "error": format!("{}", error)})), "Ignoring invalid channel proxy_url: ");
+            ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": proxy_url_for_log(proxy_url), "service_key": service_key, "error": proxy_error_for_log(error)})), "Ignoring invalid channel proxy_url: ");
         }
     }
     builder
@@ -13208,7 +13233,7 @@ async fn ws_connect_via_proxy(
         .unwrap_or(if target.scheme() == "wss" { 443 } else { 80 });
 
     let proxy = reqwest::Url::parse(proxy_url)
-        .with_context(|| format!("Invalid proxy URL: {proxy_url}"))?;
+        .with_context(|| format!("Invalid proxy URL: {}", proxy_url_for_log(proxy_url)))?;
 
     let stream: BoxedIo = match proxy.scheme() {
         "socks5" | "socks5h" | "socks" => {
@@ -22091,7 +22116,10 @@ impl std::fmt::Debug for GitConfig {
             .field("poll_interval_secs", &self.poll_interval_secs)
             .field("mention_only", &self.mention_only)
             .field("listen_to_bots", &self.listen_to_bots)
-            .field("proxy_url", &self.proxy_url)
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_deref().map(proxy_url_for_log),
+            )
             .field("events", &self.events)
             .field("events_backbone", &self.events_backbone)
             .field("excluded_tools", &self.excluded_tools)
@@ -44423,6 +44451,128 @@ api_token = "tok"
         let _ = proxy
             .try_apply_to_reqwest_builder(reqwest::Client::builder(), "model_provider.ollama")
             .expect("unselected proxy must not affect another provider");
+    }
+
+    /// A proxy URL that cannot be parsed, with credentials in its userinfo.
+    const UNPARSABLE_PROXY_URL_WITH_PASSWORD: &str = "http://review:proxy-password@[";
+
+    /// Every captured log event so far, serialized.
+    fn drain_captured_log_events(
+        rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
+    ) -> Vec<String> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(serde_json::to_string(&event).unwrap_or_default());
+        }
+        events
+    }
+
+    /// A proxy URL can carry a password, so the warning for a proxy URL the
+    /// client builders reject names the proxy without its userinfo, path or
+    /// query: the per-channel `proxy_url` and each global `[proxy]` URL.
+    #[test]
+    async fn rejected_proxy_urls_are_logged_without_their_credentials() {
+        let mut rx = crate::capture_log_events();
+        let channel_service = "channel.rejected-proxy-log-test";
+        let _client =
+            build_channel_proxy_client(channel_service, Some(UNPARSABLE_PROXY_URL_WITH_PASSWORD));
+        let global_service = "channel.rejected-global-proxy-log-test";
+        let proxy = ProxyConfig {
+            enabled: true,
+            http_proxy: Some(UNPARSABLE_PROXY_URL_WITH_PASSWORD.into()),
+            https_proxy: Some(UNPARSABLE_PROXY_URL_WITH_PASSWORD.into()),
+            all_proxy: Some(UNPARSABLE_PROXY_URL_WITH_PASSWORD.into()),
+            ..Default::default()
+        };
+        let _builder = proxy.apply_to_reqwest_builder(reqwest::Client::builder(), global_service);
+
+        let captured = drain_captured_log_events(&mut rx);
+        for (service_key, expected) in [(channel_service, 1), (global_service, 3)] {
+            let events: Vec<&String> = captured
+                .iter()
+                .filter(|event| event.contains(&format!("\"{service_key}\"")))
+                .collect();
+            assert_eq!(
+                events.len(),
+                expected,
+                "each rejected proxy URL for {service_key} must still be logged"
+            );
+            for event in &events {
+                assert!(
+                    !event.contains("proxy-password") && !event.contains("review:"),
+                    "the warning for {service_key} carries the proxy URL's userinfo"
+                );
+                assert!(
+                    event.contains(PROXY_URL_NOT_SHOWN),
+                    "the warning for {service_key} must say the proxy URL is not shown"
+                );
+            }
+        }
+    }
+
+    /// The one rendering of a proxy URL for logs, errors and `Debug`.
+    #[test]
+    async fn proxy_url_for_log_shows_only_scheme_host_and_port() {
+        for (raw, shown) in [
+            (
+                "http://user:pass@proxy.example:3128/path?token=t#f",
+                "http://proxy.example:3128",
+            ),
+            ("https://user@proxy.example", "https://proxy.example:443"),
+            (
+                "socks5h://user:pass@10.0.0.1:1080",
+                "socks5h://10.0.0.1:1080",
+            ),
+            ("socks5://user:pass@[::1]", "socks5://[::1]"),
+            (UNPARSABLE_PROXY_URL_WITH_PASSWORD, PROXY_URL_NOT_SHOWN),
+            ("user:pass@proxy.example:3128", PROXY_URL_NOT_SHOWN),
+            ("", PROXY_URL_NOT_SHOWN),
+        ] {
+            assert!(
+                proxy_url_for_log(raw) == shown,
+                "a {}-byte proxy URL must render as {shown}",
+                raw.len()
+            );
+        }
+    }
+
+    /// The error for a per-channel WebSocket proxy that does not parse names
+    /// the proxy without its userinfo. No connection is attempted.
+    #[cfg(feature = "ws-transport")]
+    #[test]
+    async fn websocket_proxy_parse_error_does_not_show_proxy_credentials() {
+        let error = ws_connect_with_proxy(
+            "wss://ws.example.invalid/socket",
+            "channel.websocket-proxy-error-test",
+            Some(UNPARSABLE_PROXY_URL_WITH_PASSWORD),
+        )
+        .await
+        .err()
+        .map(|error| format!("{error:#}"))
+        .unwrap_or_default();
+        assert!(error.contains("Invalid proxy URL"));
+        assert!(
+            !error.contains("proxy-password") && !error.contains("review:"),
+            "the WebSocket proxy error carries the proxy URL's userinfo"
+        );
+    }
+
+    /// `Debug` for a channel config with a proxy shows the proxy's scheme,
+    /// host and port, never its userinfo.
+    #[test]
+    async fn git_config_debug_does_not_show_proxy_credentials() {
+        let config = GitConfig {
+            proxy_url: Some("http://debug-user:debug-pass@proxy.example:3128/path?token=t".into()),
+            ..GitConfig::default()
+        };
+        let rendered = format!("{config:?}");
+        assert!(
+            !rendered.contains("debug-user")
+                && !rendered.contains("debug-pass")
+                && !rendered.contains("token=t"),
+            "GitConfig Debug shows the proxy URL's userinfo or query"
+        );
+        assert!(rendered.contains("http://proxy.example:3128"));
     }
 
     #[test]
