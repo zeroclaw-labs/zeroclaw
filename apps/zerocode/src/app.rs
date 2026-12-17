@@ -2356,9 +2356,10 @@ pub async fn run(
 
             if !auth_reconnect_halted {
                 let now = std::time::Instant::now();
-                let due = reconnect_last_attempt
-                    .map(|t| now.duration_since(t) >= Duration::from_secs(1))
-                    .unwrap_or(true);
+                let due = target.transient_refresh_backoff().is_none()
+                    && reconnect_last_attempt
+                        .map(|t| now.duration_since(t) >= Duration::from_secs(1))
+                        .unwrap_or(true);
                 if reconnect_attempt.is_none() && due {
                     reconnect_last_attempt = Some(now);
                     // Reclaim the same TUI identity so the daemon restores

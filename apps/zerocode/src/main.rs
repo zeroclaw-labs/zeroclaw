@@ -310,7 +310,11 @@ impl WssRoute {
                 .await
                 {
                     Ok(client) => return Ok((client, ActiveLeg::WssDirect)),
-                    Err(e) if e.downcast_ref::<client::AuthenticationRequired>().is_some() => {
+                    Err(e)
+                        if e.downcast_ref::<client::AuthenticationRequired>().is_some()
+                            || e.downcast_ref::<client::RefreshTemporarilyUnavailable>()
+                                .is_some() =>
+                    {
                         return Err(e);
                     }
                     Err(e) => last_err = Some(e),
@@ -398,6 +402,16 @@ impl ConnectTarget {
 
     pub(crate) fn insecure_tls(&self) -> bool {
         matches!(self, Self::Wss(route) if route.tls.skip_verify)
+    }
+
+    /// Remaining cooldown after a recent retryable OIDC refresh failure, if
+    /// any. Used by the reconnect loop to honor bounded backoff before dialing
+    /// the daemon again.
+    pub(crate) fn transient_refresh_backoff(&self) -> Option<Duration> {
+        match self {
+            Self::LocalSocket(_) => None,
+            Self::Wss(route) => route.auth.transient_backoff_remaining(),
+        }
     }
 
     /// Connect to this target, reclaiming a prior TUI identity when

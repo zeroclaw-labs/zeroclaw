@@ -401,12 +401,19 @@ impl AuthTokenSource {
     /// True while a recent transient refresh failure is still within its
     /// shared cooldown window.
     pub(crate) fn in_transient_backoff(&self) -> bool {
+        self.transient_backoff_remaining().is_some()
+    }
+
+    /// Remaining monotonic cooldown after a recent transient refresh failure,
+    /// or `None` when retries are allowed immediately.
+    pub(crate) fn transient_backoff_remaining(&self) -> Option<Duration> {
         let now_mono_ms = self.clock.now_mono_ms();
-        self.state
+        let until = self
+            .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .transient_backoff_until_mono_ms
-            .is_some_and(|until| now_mono_ms < until)
+            .transient_backoff_until_mono_ms?;
+        (now_mono_ms < until).then(|| Duration::from_millis(until.saturating_sub(now_mono_ms)))
     }
 
     /// True when no bearer is held or the known access-token expiry has passed.
@@ -1006,8 +1013,13 @@ mod tests {
             Arc::clone(&clock) as Arc<dyn AuthClock>,
         );
         assert!(!source.in_transient_backoff());
+        assert_eq!(source.transient_backoff_remaining(), None);
         source.record_transient_refresh_failure();
         assert!(source.in_transient_backoff());
+        assert_eq!(
+            source.transient_backoff_remaining(),
+            Some(Duration::from_millis(TRANSIENT_FAILURE_COOLDOWN_MS))
+        );
         assert_eq!(
             source.proactive_check(true),
             ProactiveAction::Wait(Duration::from_millis(TRANSIENT_FAILURE_COOLDOWN_MS))
@@ -1015,9 +1027,14 @@ mod tests {
 
         clock.advance_awake(Duration::from_millis(TRANSIENT_FAILURE_COOLDOWN_MS - 1));
         assert!(source.in_transient_backoff());
+        assert_eq!(
+            source.transient_backoff_remaining(),
+            Some(Duration::from_millis(1))
+        );
 
         clock.advance_awake(Duration::from_millis(1));
         assert!(!source.in_transient_backoff());
+        assert_eq!(source.transient_backoff_remaining(), None);
         assert_eq!(source.proactive_check(true), ProactiveAction::RefreshNow);
     }
 

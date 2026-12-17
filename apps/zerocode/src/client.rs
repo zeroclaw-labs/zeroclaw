@@ -750,6 +750,31 @@ impl fmt::Display for AuthenticationRequired {
 }
 impl std::error::Error for AuthenticationRequired {}
 
+/// Structured retryable verdict when `auth/refresh` failed temporarily (for
+/// example, `-32603` "temporarily unavailable" or timeout) and the existing
+/// bearer could not authorize the connection. Kept distinct from
+/// [`AuthenticationRequired`] so reconnect loops retry after bounded backoff
+/// instead of halting until manual intervention.
+#[derive(Debug)]
+pub(crate) struct RefreshTemporarilyUnavailable(String);
+
+impl RefreshTemporarilyUnavailable {
+    fn new(err: impl fmt::Display) -> Self {
+        Self(err.to_string())
+    }
+
+    fn backoff() -> Self {
+        Self("auth/refresh temporarily unavailable; waiting for retry backoff".to_string())
+    }
+}
+
+impl fmt::Display for RefreshTemporarilyUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for RefreshTemporarilyUnavailable {}
+
 async fn request_initialize(
     rpc: &RpcOutbound,
     init_params: Value,
@@ -803,8 +828,12 @@ enum RefreshRpcError {
     Refused,
     /// Older daemon does not implement `auth/refresh` (`-32601`).
     MethodNotFound,
-    /// Transient failure (timeout, closed transport, `-32603`, malformed body).
-    Transient(anyhow::Error),
+    /// Peer closed the WebSocket transport before answering (for example, an
+    /// older daemon that drops the socket right after rejecting `initialize`).
+    TransportClosed,
+    /// Explicit retryable failure from the daemon or refresh exchange (`-32603`,
+    /// timeout, or invalid payload while the transport stayed connected).
+    Retryable(anyhow::Error),
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -816,6 +845,7 @@ struct OidcRefreshResponse {
 
 async fn request_oidc_refresh(
     rpc: &RpcOutbound,
+    conn_state: &Mutex<ConnectionState>,
     auth: &AuthTokenSource,
     timeout: Duration,
 ) -> std::result::Result<(), RefreshRpcError> {
@@ -826,12 +856,12 @@ async fn request_oidc_refresh(
     match tokio::time::timeout(timeout, rpc.request(method::AUTH_REFRESH, params)).await {
         Ok(Ok(value)) => {
             let parsed: OidcRefreshResponse = serde_json::from_value(value).map_err(|e| {
-                RefreshRpcError::Transient(anyhow::Error::msg(format!(
+                RefreshRpcError::Retryable(anyhow::Error::msg(format!(
                     "auth/refresh: invalid response: {e}"
                 )))
             })?;
             if parsed.access_token.is_empty() {
-                return Err(RefreshRpcError::Transient(anyhow::Error::msg(
+                return Err(RefreshRpcError::Retryable(anyhow::Error::msg(
                     "auth/refresh: empty access_token",
                 )));
             }
@@ -844,11 +874,20 @@ async fn request_oidc_refresh(
         Ok(Err(e)) if e.code == jsonrpc::error_codes::METHOD_NOT_FOUND => {
             Err(RefreshRpcError::MethodNotFound)
         }
-        Ok(Err(e)) => Err(RefreshRpcError::Transient(anyhow::Error::msg(format!(
-            "auth/refresh: {} ({})",
-            e.message, e.code
-        )))),
-        Err(_) => Err(RefreshRpcError::Transient(
+        Ok(Err(e)) => {
+            if !matches!(
+                clone_connection_state(conn_state),
+                ConnectionState::Connected
+            ) {
+                Err(RefreshRpcError::TransportClosed)
+            } else {
+                Err(RefreshRpcError::Retryable(anyhow::Error::msg(format!(
+                    "auth/refresh: {} ({})",
+                    e.message, e.code
+                ))))
+            }
+        }
+        Err(_) => Err(RefreshRpcError::Retryable(
             DaemonRpcTimeout {
                 method: method::AUTH_REFRESH.to_string(),
                 timeout,
@@ -923,7 +962,15 @@ impl WssAuthController {
             Err(e) if e.downcast_ref::<AuthenticationRequired>().is_some() => {
                 Err(RefreshRpcError::Refused)
             }
-            Err(e) => Err(RefreshRpcError::Transient(e)),
+            Err(_)
+                if !matches!(
+                    clone_connection_state(&self.conn_state),
+                    ConnectionState::Connected
+                ) =>
+            {
+                Err(RefreshRpcError::TransportClosed)
+            }
+            Err(e) => Err(RefreshRpcError::Retryable(e)),
         }
     }
 
@@ -938,16 +985,22 @@ impl WssAuthController {
         match self.auth.proactive_check(self.has_mtls) {
             ProactiveAction::Disabled => return Err(RefreshRpcError::Refused),
             ProactiveAction::RefreshNow => {
-                if let Err(err) =
-                    request_oidc_refresh(&self.rpc, &self.auth, OIDC_REFRESH_TIMEOUT).await
+                if let Err(err) = request_oidc_refresh(
+                    &self.rpc,
+                    &self.conn_state,
+                    &self.auth,
+                    OIDC_REFRESH_TIMEOUT,
+                )
+                .await
                 {
                     match err {
                         RefreshRpcError::Refused | RefreshRpcError::MethodNotFound => {
                             self.auth.mark_refresh_refused();
                         }
-                        RefreshRpcError::Transient(_) => {
+                        RefreshRpcError::Retryable(_) => {
                             self.auth.record_transient_refresh_failure();
                         }
+                        RefreshRpcError::TransportClosed => {}
                     }
                     return Err(err);
                 }
@@ -962,9 +1015,10 @@ impl WssAuthController {
                 RefreshRpcError::Refused | RefreshRpcError::MethodNotFound => {
                     self.auth.mark_refresh_refused();
                 }
-                RefreshRpcError::Transient(_) => {
+                RefreshRpcError::Retryable(_) => {
                     self.auth.record_transient_refresh_failure();
                 }
+                RefreshRpcError::TransportClosed => {}
             }
             return Err(err);
         }
@@ -996,16 +1050,24 @@ impl WssAuthController {
             return false;
         }
         if self.auth.generation() <= seen_bound_gen {
-            match request_oidc_refresh(&self.rpc, &self.auth, OIDC_REFRESH_TIMEOUT).await {
+            match request_oidc_refresh(
+                &self.rpc,
+                &self.conn_state,
+                &self.auth,
+                OIDC_REFRESH_TIMEOUT,
+            )
+            .await
+            {
                 Ok(()) => {}
                 Err(RefreshRpcError::Refused | RefreshRpcError::MethodNotFound) => {
                     self.auth.mark_refresh_refused();
                     return false;
                 }
-                Err(RefreshRpcError::Transient(_)) => {
+                Err(RefreshRpcError::Retryable(_)) => {
                     self.auth.record_transient_refresh_failure();
                     return false;
                 }
+                Err(RefreshRpcError::TransportClosed) => return false,
             }
         }
         let current_gen = self.auth.generation();
@@ -1018,10 +1080,11 @@ impl WssAuthController {
                 self.auth.mark_refresh_refused();
                 false
             }
-            Err(RefreshRpcError::Transient(_)) => {
+            Err(RefreshRpcError::Retryable(_)) => {
                 self.auth.record_transient_refresh_failure();
                 false
             }
+            Err(RefreshRpcError::TransportClosed) => false,
         }
     }
 }
@@ -1044,19 +1107,27 @@ fn spawn_proactive_refresh_task(controller: Arc<WssAuthController>) -> tokio::ta
             match controller.auth.proactive_check(controller.has_mtls) {
                 ProactiveAction::Disabled => break,
                 ProactiveAction::RefreshNow => match controller.proactive_refresh_step().await {
-                    Ok(()) | Err(RefreshRpcError::Transient(_)) => {
-                        // Transient failures record `transient_backoff_until_mono_ms`,
+                    Ok(()) | Err(RefreshRpcError::Retryable(_)) => {
+                        // Retryable failures record `transient_backoff_until_mono_ms`,
                         // so the next iteration enters `ProactiveAction::Wait(delay)`
                         // and honors the shared cooldown before retrying.
                         continue;
                     }
-                    Err(RefreshRpcError::Refused | RefreshRpcError::MethodNotFound) => break,
+                    Err(
+                        RefreshRpcError::Refused
+                        | RefreshRpcError::MethodNotFound
+                        | RefreshRpcError::TransportClosed,
+                    ) => break,
                 },
                 ProactiveAction::Wait(delay) => {
                     if needs_rebind && !controller.auth.in_transient_backoff() {
                         match controller.proactive_refresh_step().await {
-                            Ok(()) | Err(RefreshRpcError::Transient(_)) => continue,
-                            Err(RefreshRpcError::Refused | RefreshRpcError::MethodNotFound) => {
+                            Ok(()) | Err(RefreshRpcError::Retryable(_)) => continue,
+                            Err(
+                                RefreshRpcError::Refused
+                                | RefreshRpcError::MethodNotFound
+                                | RefreshRpcError::TransportClosed,
+                            ) => {
                                 break;
                             }
                         }
@@ -2487,26 +2558,46 @@ impl RpcClient {
         // Pre-`initialize` refresh over mTLS WSS when the token is missing,
         // expired / within its proactive lead window, or after host sleep.
         let mut refreshed_before_init = false;
+        let mut pre_init_retryable: Option<RefreshTemporarilyUnavailable> = None;
         if auth.should_refresh_before_initialize(has_mtls) {
             let _gate = auth.lock_refresh_gate().await;
             if auth.should_refresh_before_initialize(has_mtls) {
                 refreshed_before_init = true;
-                match request_oidc_refresh(&rpc, &auth, OIDC_REFRESH_TIMEOUT).await {
-                    Ok(()) => {}
-                    Err(RefreshRpcError::Refused) => {
-                        auth.mark_refresh_refused();
-                        if auth.token_missing_or_expired() {
-                            abandon(&relay_pump);
-                            return Err(AuthenticationRequired.into());
+                if auth.in_transient_backoff() {
+                    let retryable = RefreshTemporarilyUnavailable::backoff();
+                    if auth.token_missing_or_expired() {
+                        abandon(&relay_pump);
+                        return Err(retryable.into());
+                    }
+                    pre_init_retryable = Some(retryable);
+                } else {
+                    match request_oidc_refresh(&rpc, &conn_state, &auth, OIDC_REFRESH_TIMEOUT).await
+                    {
+                        Ok(()) => {}
+                        Err(RefreshRpcError::Refused) => {
+                            auth.mark_refresh_refused();
+                            if auth.token_missing_or_expired() {
+                                abandon(&relay_pump);
+                                return Err(AuthenticationRequired.into());
+                            }
                         }
-                    }
-                    Err(RefreshRpcError::MethodNotFound) => {
-                        auth.mark_refresh_refused();
-                    }
-                    Err(RefreshRpcError::Transient(err)) => {
-                        if auth.token_missing_or_expired() {
+                        Err(RefreshRpcError::MethodNotFound) => {
+                            auth.mark_refresh_refused();
+                        }
+                        Err(RefreshRpcError::TransportClosed) => {
                             abandon(&relay_pump);
-                            return Err(err);
+                            return Err(anyhow::Error::msg(
+                                "WSS connection closed during auth/refresh",
+                            ));
+                        }
+                        Err(RefreshRpcError::Retryable(err)) => {
+                            auth.record_transient_refresh_failure();
+                            let retryable = RefreshTemporarilyUnavailable::new(err);
+                            if auth.token_missing_or_expired() {
+                                abandon(&relay_pump);
+                                return Err(retryable.into());
+                            }
+                            pre_init_retryable = Some(retryable);
                         }
                     }
                 }
@@ -2532,26 +2623,53 @@ impl RpcClient {
                 Ok(resp) => (resp, initial_snap.generation),
                 Err(e)
                     if e.downcast_ref::<AuthenticationRequired>().is_some()
+                        && pre_init_retryable.is_some() =>
+                {
+                    // Pre-`initialize` refresh already returned a retryable
+                    // error (such as `-32603`), so rejecting the stale bearer
+                    // must stay retryable rather than halting reconnect as a
+                    // terminal authentication refusal.
+                    abandon(&relay_pump);
+                    return Err(pre_init_retryable
+                        .expect("checked pre_init_retryable.is_some()")
+                        .into());
+                }
+                Err(e)
+                    if e.downcast_ref::<AuthenticationRequired>().is_some()
                         && !refreshed_before_init
                         && auth.can_refresh(has_mtls)
                         && !auth.is_refresh_refused() =>
                 {
                     let _gate = auth.lock_refresh_gate().await;
                     if auth.generation() == initial_snap.generation {
-                        match request_oidc_refresh(&rpc, &auth, OIDC_REFRESH_TIMEOUT).await {
+                        if auth.in_transient_backoff() {
+                            abandon(&relay_pump);
+                            return Err(RefreshTemporarilyUnavailable::backoff().into());
+                        }
+                        match request_oidc_refresh(&rpc, &conn_state, &auth, OIDC_REFRESH_TIMEOUT)
+                            .await
+                        {
                             Ok(()) => {}
                             Err(RefreshRpcError::Refused | RefreshRpcError::MethodNotFound) => {
                                 auth.mark_refresh_refused();
                                 abandon(&relay_pump);
                                 return Err(AuthenticationRequired.into());
                             }
-                            Err(RefreshRpcError::Transient(_)) => {
+                            Err(RefreshRpcError::TransportClosed) => {
                                 // `initialize` already returned `-32010`; preserve that
-                                // verdict if the peer closed before answering the fallback
-                                // refresh (for example, an older daemon that drops the
-                                // socket on auth refusal).
+                                // verdict when the peer drops the socket right after
+                                // refusing `initialize` (for example, an older daemon).
                                 abandon(&relay_pump);
                                 return Err(AuthenticationRequired.into());
+                            }
+                            Err(RefreshRpcError::Retryable(err)) => {
+                                // The daemon explicitly reported a retryable refresh
+                                // failure (`-32603` / timeout) over a live transport.
+                                // Preserve retryability so reconnect retries after backoff
+                                // instead of halting until manual intervention.
+                                auth.record_transient_refresh_failure();
+                                abandon(&relay_pump);
+                                return Err(RefreshTemporarilyUnavailable::new(err).into());
                             }
                         }
                     }
@@ -9410,5 +9528,308 @@ mod oidc_refresh_tests {
 
         client.shutdown();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_sleep_retryable_refresh_and_rejected_bearer_recovers_tui_identity_after_backoff()
+    {
+        let clock = Arc::new(TestAuthClock::new(1_000));
+        // Opaque bearer (no local `exp`): looks locally current after wake, so
+        // pre-`initialize` refresh runs only because of host sleep.
+        let auth = Arc::new(AuthTokenSource::with_clock(
+            Some("tok-before-sleep".into()),
+            Some("oidc.corp".into()),
+            None,
+            None,
+            false,
+            Arc::clone(&clock) as Arc<dyn AuthClock>,
+        ));
+
+        // Initial session establishes tui_55 / sig_55, then drops.
+        let (c1_io, s1_io) = tokio::io::duplex(64 * 1024);
+        let s1 = tokio::spawn(async move {
+            let mut ws = WebSocketStream::from_raw_socket(s1_io, Role::Server, None).await;
+            let init = read_rpc_frame(&mut ws).await.unwrap();
+            assert_eq!(init["method"], method::INITIALIZE);
+            send_rpc_result(
+                &mut ws,
+                init["id"].clone(),
+                init_ok_payload("tui_55", "sig_55"),
+            )
+            .await;
+            let _ = ws.close(None).await;
+        });
+        let c1_ws =
+            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(c1_io), Role::Client, None)
+                .await;
+        let client1 = RpcClient::spawn_ws_session(c1_ws, None, None, true, Arc::clone(&auth), None)
+            .await
+            .unwrap();
+        let prev_id = client1.tui_id().map(String::from);
+        let prev_sig = client1.tui_sig();
+        s1.await.unwrap();
+        client1.shutdown();
+
+        // Simulate host suspend while disconnected.
+        clock.simulate_sleep(Duration::from_secs(120));
+
+        // Reconnect attempt 1: daemon reports temporary unavailability (-32603)
+        // on auth/refresh, then rejects the stale bearer in initialize (-32010).
+        let (c2_io, s2_io) = tokio::io::duplex(64 * 1024);
+        let s2 = tokio::spawn(async move {
+            let mut ws = WebSocketStream::from_raw_socket(s2_io, Role::Server, None).await;
+            let refresh = read_rpc_frame(&mut ws).await.unwrap();
+            assert_eq!(refresh["method"], method::AUTH_REFRESH);
+            send_rpc_error(
+                &mut ws,
+                refresh["id"].clone(),
+                jsonrpc::error_codes::INTERNAL_ERROR,
+                "device authentication refresh temporarily unavailable",
+            )
+            .await;
+
+            let init = read_rpc_frame(&mut ws).await.unwrap();
+            assert_eq!(init["method"], method::INITIALIZE);
+            assert_eq!(init["params"]["auth_token"], "tok-before-sleep");
+            send_rpc_error(
+                &mut ws,
+                init["id"].clone(),
+                zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED,
+                "access token expired",
+            )
+            .await;
+        });
+        let c2_ws =
+            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(c2_io), Role::Client, None)
+                .await;
+        let err = RpcClient::spawn_ws_session(
+            c2_ws,
+            prev_id.as_deref(),
+            prev_sig.as_deref(),
+            true,
+            Arc::clone(&auth),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.downcast_ref::<RefreshTemporarilyUnavailable>()
+                .is_some(),
+            "retryable refresh + rejected stale bearer must stay retryable, got: {err:#}"
+        );
+        assert!(
+            err.downcast_ref::<AuthenticationRequired>().is_none(),
+            "must not misclassify retryable refresh failure as terminal AuthenticationRequired"
+        );
+        assert!(!auth.is_refresh_refused());
+        assert!(auth.transient_backoff_remaining().is_some());
+        s2.await.unwrap();
+
+        // Advance past the bounded backoff window; sleep gap is preserved.
+        clock.advance_awake(Duration::from_millis(
+            crate::auth_token::TRANSIENT_FAILURE_COOLDOWN_MS,
+        ));
+        assert!(auth.transient_backoff_remaining().is_none());
+        assert!(auth.should_refresh_before_initialize(true));
+
+        // Reconnect attempt 2 after backoff: refresh succeeds and resumes tui_55 / sig_55.
+        let (c3_io, s3_io) = tokio::io::duplex(64 * 1024);
+        let s3 = tokio::spawn(async move {
+            let mut ws = WebSocketStream::from_raw_socket(s3_io, Role::Server, None).await;
+            let refresh = read_rpc_frame(&mut ws).await.unwrap();
+            assert_eq!(refresh["method"], method::AUTH_REFRESH);
+            send_rpc_result(
+                &mut ws,
+                refresh["id"].clone(),
+                serde_json::json!({ "access_token": "tok-recovered", "expires_in": 300 }),
+            )
+            .await;
+
+            let init = read_rpc_frame(&mut ws).await.unwrap();
+            assert_eq!(init["method"], method::INITIALIZE);
+            assert_eq!(init["params"]["auth_token"], "tok-recovered");
+            assert_eq!(init["params"]["tui_id"], "tui_55");
+            assert_eq!(init["params"]["tui_sig"], "sig_55");
+            send_rpc_result(
+                &mut ws,
+                init["id"].clone(),
+                init_ok_payload("tui_55", "sig_55"),
+            )
+            .await;
+        });
+        let c3_ws =
+            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(c3_io), Role::Client, None)
+                .await;
+        let client3 = RpcClient::spawn_ws_session(
+            c3_ws,
+            prev_id.as_deref(),
+            prev_sig.as_deref(),
+            true,
+            Arc::clone(&auth),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(client3.tui_id(), Some("tui_55"));
+        assert_eq!(client3.tui_sig().as_deref(), Some("sig_55"));
+        assert_eq!(
+            auth.snapshot().token.as_deref().map(String::as_str),
+            Some("tok-recovered")
+        );
+        client3.shutdown();
+        s3.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_initialize_fallback_preserves_retryable_refresh_and_older_peer_close() {
+        // Subcase A: daemon replies `-32603` (retryable) to the post-initialize
+        // fallback refresh over a live transport -> RefreshTemporarilyUnavailable.
+        {
+            let clock = Arc::new(TestAuthClock::new(1_000));
+            let auth = Arc::new(AuthTokenSource::with_clock(
+                Some("revoked-tok".into()),
+                Some("oidc.corp".into()),
+                Some(1_300),
+                Some(300),
+                false,
+                Arc::clone(&clock) as Arc<dyn AuthClock>,
+            ));
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+                let init = read_rpc_frame(&mut ws).await.unwrap();
+                assert_eq!(init["method"], method::INITIALIZE);
+                send_rpc_error(
+                    &mut ws,
+                    init["id"].clone(),
+                    zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED,
+                    "token rejected",
+                )
+                .await;
+                let refresh = read_rpc_frame(&mut ws).await.unwrap();
+                assert_eq!(refresh["method"], method::AUTH_REFRESH);
+                send_rpc_error(
+                    &mut ws,
+                    refresh["id"].clone(),
+                    jsonrpc::error_codes::INTERNAL_ERROR,
+                    "device authentication refresh temporarily unavailable",
+                )
+                .await;
+                // Keep socket open until the client abandons so conn_state stays Connected.
+                let _ = read_rpc_frame(&mut ws).await;
+            });
+            let client_ws = WebSocketStream::from_raw_socket(
+                MaybeTlsStream::Plain(client_io),
+                Role::Client,
+                None,
+            )
+            .await;
+            let err =
+                RpcClient::spawn_ws_session(client_ws, None, None, true, Arc::clone(&auth), None)
+                    .await
+                    .unwrap_err();
+            assert!(
+                err.downcast_ref::<RefreshTemporarilyUnavailable>()
+                    .is_some(),
+                "expected RefreshTemporarilyUnavailable, got: {err:#}"
+            );
+            assert!(err.downcast_ref::<AuthenticationRequired>().is_none());
+            assert!(auth.in_transient_backoff());
+            assert!(!auth.is_refresh_refused());
+            server.await.unwrap();
+        }
+
+        // Subcase B: older peer drops the socket immediately after rejecting
+        // initialize with `-32010` -> preserves AuthenticationRequired.
+        {
+            let clock = Arc::new(TestAuthClock::new(1_000));
+            let auth = Arc::new(AuthTokenSource::with_clock(
+                Some("revoked-tok".into()),
+                Some("oidc.corp".into()),
+                Some(1_300),
+                Some(300),
+                false,
+                Arc::clone(&clock) as Arc<dyn AuthClock>,
+            ));
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+                let init = read_rpc_frame(&mut ws).await.unwrap();
+                assert_eq!(init["method"], method::INITIALIZE);
+                send_rpc_error(
+                    &mut ws,
+                    init["id"].clone(),
+                    zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED,
+                    "token rejected",
+                )
+                .await;
+                // Peer immediately closes after rejecting initialize.
+                let _ = ws.close(None).await;
+            });
+            let client_ws = WebSocketStream::from_raw_socket(
+                MaybeTlsStream::Plain(client_io),
+                Role::Client,
+                None,
+            )
+            .await;
+            let err =
+                RpcClient::spawn_ws_session(client_ws, None, None, true, Arc::clone(&auth), None)
+                    .await
+                    .unwrap_err();
+            assert!(
+                err.downcast_ref::<AuthenticationRequired>().is_some(),
+                "peer close after rejected initialize must preserve AuthenticationRequired, got: {err:#}"
+            );
+            assert!(!auth.in_transient_backoff());
+            server.await.unwrap();
+        }
+
+        // Subcase C: explicit `-32010` refusal on fallback refresh -> AuthenticationRequired
+        // and sticky `refresh_refused`.
+        {
+            let clock = Arc::new(TestAuthClock::new(1_000));
+            let auth = Arc::new(AuthTokenSource::with_clock(
+                Some("revoked-tok".into()),
+                Some("oidc.corp".into()),
+                Some(1_300),
+                Some(300),
+                false,
+                Arc::clone(&clock) as Arc<dyn AuthClock>,
+            ));
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(async move {
+                let mut ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+                let init = read_rpc_frame(&mut ws).await.unwrap();
+                send_rpc_error(
+                    &mut ws,
+                    init["id"].clone(),
+                    zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED,
+                    "token rejected",
+                )
+                .await;
+                let refresh = read_rpc_frame(&mut ws).await.unwrap();
+                assert_eq!(refresh["method"], method::AUTH_REFRESH);
+                send_rpc_error(
+                    &mut ws,
+                    refresh["id"].clone(),
+                    zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED,
+                    "device authentication refresh refused",
+                )
+                .await;
+            });
+            let client_ws = WebSocketStream::from_raw_socket(
+                MaybeTlsStream::Plain(client_io),
+                Role::Client,
+                None,
+            )
+            .await;
+            let err =
+                RpcClient::spawn_ws_session(client_ws, None, None, true, Arc::clone(&auth), None)
+                    .await
+                    .unwrap_err();
+            assert!(err.downcast_ref::<AuthenticationRequired>().is_some());
+            assert!(auth.is_refresh_refused());
+            server.await.unwrap();
+        }
     }
 }
