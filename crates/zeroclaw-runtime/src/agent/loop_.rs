@@ -966,6 +966,29 @@ fn tools_to_openai_format(tools_registry: &[Box<dyn Tool>]) -> Vec<serde_json::V
         .collect()
 }
 
+async fn clear_interactive_memory(mem: &dyn Memory) -> usize {
+    use zeroclaw_api::attribution::{MemoryKind, Role};
+
+    let scoped = matches!(
+        mem.role(),
+        Role::Memory(MemoryKind::AgentScoped | MemoryKind::AgentScopedMarkdown)
+    );
+    let mut cleared = 0;
+    for category in [MemoryCategory::Conversation, MemoryCategory::Daily] {
+        let entries = mem.list(Some(&category), None).await.unwrap_or_default();
+        for entry in entries {
+            // Read grants widen list(), but forget() always uses the bound agent.
+            if scoped && entry.agent_id.as_deref() != Some(mem.alias()) {
+                continue;
+            }
+            if mem.forget(&entry.key).await.unwrap_or(false) {
+                cleared += 1;
+            }
+        }
+    }
+    cleared
+}
+
 fn autosave_memory_key(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4())
 }
@@ -2775,15 +2798,7 @@ pub async fn run_with_capability_source(
                         provider_image_state = crate::agent::turn::ProviderImageState::default();
                         history_has_trim_breadcrumb = false;
                         // Clear conversation and daily memory
-                        let mut cleared = 0;
-                        for category in [MemoryCategory::Conversation, MemoryCategory::Daily] {
-                            let entries = mem.list(Some(&category), None).await.unwrap_or_default();
-                            for entry in entries {
-                                if mem.forget(&entry.key).await.unwrap_or(false) {
-                                    cleared += 1;
-                                }
-                            }
-                        }
+                        let cleared = clear_interactive_memory(mem.as_ref()).await;
                         if cleared > 0 {
                             println!("Conversation cleared ({cleared} memory entries removed).\n");
                         } else {
@@ -16563,6 +16578,58 @@ This is an example, not an invocation."#;
         ];
         trim_history(&mut history, DEFAULT_MAX_HISTORY_MESSAGES, &mut false);
         assert_eq!(history.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn interactive_clear_skips_shared_rows_with_a_local_core_key() -> anyhow::Result<()> {
+        use zeroclaw_memory::{AgentMemoryGrant, AgentScopedMemory};
+
+        let tmp = TempDir::new()?;
+        let db = Arc::new(SqliteMemory::new("sqlite", tmp.path())?);
+        let owner_id = db.ensure_agent_uuid("owner").await?;
+        let peer_id = db.ensure_agent_uuid("peer").await?;
+        let owner = AgentScopedMemory::new_with_grants(
+            db.clone(),
+            &owner_id,
+            [AgentMemoryGrant {
+                agent_id: peer_id.clone(),
+                categories: Some(["daily".to_owned()].into()),
+            }],
+        );
+        let peer = AgentScopedMemory::new(db.clone(), &peer_id, []);
+        owner
+            .store("plan", "preference", MemoryCategory::Core, None)
+            .await?;
+        peer.store("plan", "journal", MemoryCategory::Daily, None)
+            .await?;
+        owner
+            .store("local", "note", MemoryCategory::Daily, None)
+            .await?;
+        owner
+            .store("turn", "question", MemoryCategory::Conversation, None)
+            .await?;
+        assert_eq!(
+            owner.list(Some(&MemoryCategory::Daily), None).await?.len(),
+            2
+        );
+
+        let removed = clear_interactive_memory(&owner).await;
+
+        assert_eq!(
+            db.get_for_agent("plan", &owner_id)
+                .await?
+                .as_ref()
+                .map(|e| e.content.as_str()),
+            Some("preference")
+        );
+        assert_eq!(
+            db.get_for_agent("plan", &peer_id).await?.unwrap().content,
+            "journal"
+        );
+        assert_eq!(removed, 2);
+        assert!(owner.get("turn").await?.is_none());
+        assert!(owner.get("local").await?.is_none());
+        Ok(())
     }
 
     #[test]
