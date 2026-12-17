@@ -157,7 +157,7 @@ fn child_run_overrides(
         mcp_registry: None,
         execution_capability: None,
         execution_admission: None,
-        sop_step_scope: crate::sop::active_scope::active_headless_step_scope(),
+        sop_step_scope: crate::ports::sop::active_step_scope(),
         // Not yet propagated: a sub-turn spawned by an internally
         // initiated parent (e.g. a cron turn delegating) loses the
         // parent's initiating principal here. Inheritance semantics for
@@ -972,8 +972,12 @@ mod tests {
             .await
             .expect("a child started inside a headless step must carry that step's scope");
 
-        assert_eq!(inherited.run_id, "run-1");
-        assert_eq!(inherited.step.number, 2);
+        let concrete = inherited
+            .as_any()
+            .downcast_ref::<crate::sop::active_scope::HeadlessStepScope>()
+            .expect("inherited scope should be a HeadlessStepScope");
+        assert_eq!(concrete.run_id, "run-1");
+        assert_eq!(concrete.step.number, 2);
         let excluded = inherited.excluded(&registry);
         assert!(
             excluded.iter().any(|t| t == "shell"),

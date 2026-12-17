@@ -149,10 +149,11 @@ only the newest turn is left, a large `trim_context` can push that request over
 the model's context window, and the turn then fails as an oversized newest turn
 does today. Keep the text well below the window.
 
-The text stays in the client's own conversation. Delegated agents, subagents
-and other separate agent runs started during the turn write their own plain
-breadcrumb. A signed-in dashboard chat runs through the core, which has no
-breadcrumb context, so it refuses a non-blank value with
+The text stays in the client's own conversation. Delegated agents, subagents,
+SOP steps run by another agent and other separate agent runs started during the
+turn write their own plain breadcrumb. An SOP step the same agent runs on the
+conversation itself keeps the text. A signed-in dashboard chat runs through the
+core, which has no breadcrumb context, so it refuses a non-blank value with
 `TRIM_CONTEXT_UNSUPPORTED`. On both sockets an absent, null or blank value means
 no context.
 
@@ -160,6 +161,46 @@ The legacy `agent::run` path in `loop_.rs` reports count-based trimming through
 logs only, without the breadcrumb or `HistoryTrimmed` event. This path serves
 interactive use as well as one-shot and non-interactive daemon, cron, subagent,
 and SOP callers.
+
+## Summary compaction
+
+With `context_compression.enabled = true` in the runtime profile, the oldest
+turns are summarized instead of dropped. After a turn's final answer, if the
+provider-reported input tokens (or the estimate, whichever is larger; the
+estimate alone when the response carries no usage) reach `threshold_ratio` of
+the token budget, the runtime:
+
+1. Keeps the newest turns that fit within 80% of that threshold, after reserving
+   room for the system prompt, tool schemas and the summary. The newest turn is
+   always kept. When the provider reports more tokens than the estimate, the
+   kept tail shrinks in proportion.
+2. Sends the older whole turns to the turn's own model as a plain-text
+   transcript, with no tool definitions, so every provider accepts it. Tool
+   results are cut to `tool_result_retrim_chars`, and the transcript is limited
+   to its newest `source_max_chars`. The summarizer is told to treat the
+   transcript as data, not instructions.
+3. Replaces those turns with one summary row in the breadcrumb slot. A later
+   compaction passes the existing summary back as `<previous-summary>` so the
+   model updates it rather than starting over; there is never more than one
+   summary row. The summary is capped at `summary_max_chars`.
+4. Emits `HistoryTrimmed` with the summarized reason.
+
+The summary call is metered and budget-gated like any other model call, honors
+turn cancellation, and gives up after `timeout_secs` (`0` disables the
+deadline). If it fails, times out, is cancelled or returns nothing, history is
+left unchanged and the regular token-budget trim runs as before. That trim
+always runs after compaction and remains the hard bound.
+
+When the token budget is `0`, the threshold applies to the model's configured
+context window; with an unknown window compaction does not run.
+
+Compaction applies to structured agent sessions and the interactive CLI, which
+both keep the rewritten history for the next turn. Channel conversations,
+one-shot runs and other callers rebuild history from their own stores, so they
+keep whole-turn trimming only. `protect_first_n`, `protect_last_n`,
+`max_passes`, `summary_provider`, `identifier_policy` and
+`tool_result_trim_exempt` are not read; setting them produces a
+`context_compression_unsupported` warning.
 
 ## Tool context retention
 

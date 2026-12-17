@@ -13,6 +13,31 @@ use zeroclaw_providers::ChatMessage;
 /// attach them to, and they belong to the turn they interrupt.
 pub(crate) const RUNTIME_FEEDBACK_PREFIXES: &[&str] = &["[Tool call parse error]"];
 
+/// Fixed tail of the synthetic user-role prompt the max-iteration exit
+/// appends to the loop history to ask for a tools-free final summary (see
+/// `turn/max_iter.rs`). It is runtime scaffolding, not something the user
+/// said, so transcript owners that persist the loop history use
+/// [`is_max_iteration_summary_prompt`] to keep it out of the stored
+/// conversation.
+pub const MAX_ITERATION_SUMMARY_PROMPT_SUFFIX: &str = ". Please provide your best answer based on \
+     the work completed so far. Summarize what you accomplished and what remains to be done.";
+
+/// Openings of the exhaustion explanations the max-iteration exit puts in
+/// front of [`MAX_ITERATION_SUMMARY_PROMPT_SUFFIX`].
+const MAX_ITERATION_SUMMARY_PROMPT_OPENINGS: &[&str] = &[
+    "Agent exceeded maximum tool iterations (",
+    "Agent exhausted the execution-tree iteration budget",
+];
+
+/// Whether `content` is the synthetic summary prompt the max-iteration exit
+/// appends to the loop history.
+pub fn is_max_iteration_summary_prompt(content: &str) -> bool {
+    content.ends_with(MAX_ITERATION_SUMMARY_PROMPT_SUFFIX)
+        && MAX_ITERATION_SUMMARY_PROMPT_OPENINGS
+            .iter()
+            .any(|opening| content.starts_with(opening))
+}
+
 /// Prefix of the prompt a live SOP step appends to the caller's history
 /// (`format_step_context` in the SOP engine). A step runs inside the caller's
 /// turn, so its prompt row belongs to that turn for retention: otherwise each
@@ -99,7 +124,8 @@ fn is_conversation_turn_boundary(msg: &ConversationMessage, is_breadcrumb: bool)
 }
 
 /// Keep at most `max_turns` recent structured conversation turns, while always
-/// retaining the newest complete turn. The legacy config key is named
+/// retaining the newest complete turn and, when the owner records one, the
+/// leading trim breadcrumb. The legacy config key is named
 /// `max_history_messages`, but tool-call and tool-result rows do not consume
 /// independent slots.
 pub(crate) fn trim_conversation_to_recent_turns(
@@ -129,11 +155,11 @@ pub(crate) fn trim_conversation_to_recent_turns(
         };
     }
 
-    let mut system = Vec::new();
+    let mut kept = Vec::new();
     let mut body = Vec::new();
     for message in history {
         if is_conversation_system(&message) {
-            system.push(message);
+            kept.push(message);
         } else {
             body.push(message);
         }
@@ -153,9 +179,13 @@ pub(crate) fn trim_conversation_to_recent_turns(
     let first_kept = boundaries[dropped_turns];
 
     let dropped_messages = first_kept - synthetic_messages;
-    system.extend(body.into_iter().skip(first_kept));
+    // The breadcrumb is the first body row and stays in front of the kept
+    // turns. It may hold client context that exists nowhere else.
+    let mut body = body.into_iter();
+    kept.extend(body.by_ref().take(synthetic_messages));
+    kept.extend(body.skip(dropped_messages));
     TurnCountTrimResult {
-        history: system,
+        history: kept,
         dropped_messages,
         dropped_turns,
         kept_turns,
@@ -163,7 +193,7 @@ pub(crate) fn trim_conversation_to_recent_turns(
     }
 }
 
-fn is_turn_boundary(msg: &ChatMessage) -> bool {
+pub(crate) fn is_turn_boundary(msg: &ChatMessage) -> bool {
     msg.role == "user"
         && !msg
             .content
@@ -611,7 +641,8 @@ tokio::task_local! {
     ///
     /// Clearing is opt-out: any model loop that runs on the same task with a
     /// transcript of its own must run inside [`without_breadcrumb_context`],
-    /// as `agent::run` and the delegate tool do, or it inherits this text.
+    /// as `agent::run`, the delegate tool and a live SOP step of another agent
+    /// do, or it inherits this text.
     static BREADCRUMB_CONTEXT: Option<Arc<str>>;
 }
 
@@ -634,7 +665,7 @@ pub async fn without_breadcrumb_context<F: std::future::Future>(future: F) -> F:
     BREADCRUMB_CONTEXT.scope(None, future).await
 }
 
-fn scoped_breadcrumb_context() -> Option<Arc<str>> {
+pub(crate) fn scoped_breadcrumb_context() -> Option<Arc<str>> {
     BREADCRUMB_CONTEXT.try_with(Clone::clone).ok().flatten()
 }
 
@@ -693,14 +724,31 @@ fn is_breadcrumb_row(message: &ChatMessage) -> bool {
                 .starts_with(crate::agent::history::HISTORY_TRIM_BREADCRUMB_CANONICAL))
 }
 
-/// Insert the trim breadcrumb into structured history after leading system
-/// messages. The owning Agent tracks whether a synthetic breadcrumb exists.
-pub(crate) fn insert_conversation_breadcrumb(history: &mut Vec<ConversationMessage>) {
+/// [`insert_breadcrumb_deduped`] for structured history: an existing breadcrumb
+/// is rewritten only inside [`scope_breadcrumb_context`] and otherwise keeps
+/// the client context it already carries. The owning Agent tracks whether a
+/// synthetic breadcrumb exists.
+pub(crate) fn insert_conversation_breadcrumb(
+    history: &mut Vec<ConversationMessage>,
+    crumb_present: bool,
+) {
     let system_count = history
         .iter()
         .take_while(|message| is_conversation_system(message))
         .count();
-    history.insert(system_count, ConversationMessage::Chat(breadcrumb()));
+    if !crumb_present {
+        history.insert(system_count, ConversationMessage::Chat(breadcrumb()));
+    } else if scoped_breadcrumb_context().is_some() {
+        match history.get_mut(system_count) {
+            Some(ConversationMessage::Chat(crumb)) if is_breadcrumb_row(crumb) => {
+                *crumb = breadcrumb();
+            }
+            _ => debug_assert!(
+                false,
+                "crumb_present names a row that is not the breadcrumb"
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -719,6 +767,24 @@ mod tests {
     }
     fn tool(c: &str) -> ChatMessage {
         ChatMessage::tool(c)
+    }
+
+    #[test]
+    fn max_iteration_summary_prompt_is_recognised_and_nothing_else() {
+        for exhaustion in [
+            "Agent exceeded maximum tool iterations (10)",
+            "Agent exhausted the execution-tree iteration budget",
+        ] {
+            assert!(is_max_iteration_summary_prompt(&format!(
+                "{exhaustion}{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}"
+            )));
+        }
+        assert!(!is_max_iteration_summary_prompt(
+            "Please provide your best answer based on the work completed so far."
+        ));
+        assert!(!is_max_iteration_summary_prompt(&format!(
+            "my own words{MAX_ITERATION_SUMMARY_PROMPT_SUFFIX}"
+        )));
     }
 
     /// A declared native tool-result carrier for one image: the envelope the
@@ -1119,8 +1185,8 @@ mod tests {
         assert_eq!(second.dropped_messages, 2);
         assert_eq!(second.dropped_turns, 1);
         assert_eq!(second.kept_turns, 2);
-        assert_eq!(second.history.len(), 5);
-        insert_conversation_breadcrumb(&mut second.history);
+        assert_eq!(second.history.len(), 6, "the breadcrumb is kept");
+        insert_conversation_breadcrumb(&mut second.history, true);
         let breadcrumb_content = breadcrumb().content;
         assert_eq!(
             second
@@ -1640,6 +1706,56 @@ mod tests {
         assert_eq!(h[1].content, format!("{notice}\n\nnew ledger"));
         assert_eq!(h.len(), 4, "the rewrite must not add a second breadcrumb");
         assert_eq!(h[2].content, "turn1");
+    }
+
+    /// The structured counterpart: a turn-count trim drops whole turns, and
+    /// must not drop the client's context with them.
+    #[tokio::test]
+    async fn a_structured_trim_keeps_the_client_context_until_it_is_replaced() {
+        fn crumb_row(history: &[ConversationMessage]) -> &str {
+            match &history[1] {
+                ConversationMessage::Chat(message) => &message.content,
+                other => panic!("expected the breadcrumb, got {other:?}"),
+            }
+        }
+        fn trim_after_a_new_turn(history: &mut Vec<ConversationMessage>, crumb_present: bool) {
+            history.push(conversation_user("next request"));
+            history.push(conversation_assistant("next answer"));
+            let trim = trim_conversation_to_recent_turns(std::mem::take(history), 1, crumb_present);
+            assert!(trim.trimmed);
+            assert_eq!(trim.dropped_messages, 2);
+            assert_eq!(trim.kept_turns, 1);
+            *history = trim.history;
+            insert_conversation_breadcrumb(history, crumb_present);
+            assert_eq!(history.len(), 4, "one breadcrumb and the newest turn");
+        }
+
+        let notice = breadcrumb().content;
+        let mut history = vec![
+            conversation_system("system"),
+            conversation_user("first request"),
+            conversation_assistant("first answer"),
+        ];
+        scope_breadcrumb_context(Some(Arc::from("old ledger")), async {
+            trim_after_a_new_turn(&mut history, false);
+        })
+        .await;
+        assert_eq!(crumb_row(&history), format!("{notice}\n\nold ledger"));
+
+        // Turns that send no context, or a blank one, leave it in place.
+        trim_after_a_new_turn(&mut history, true);
+        assert_eq!(crumb_row(&history), format!("{notice}\n\nold ledger"));
+        scope_breadcrumb_context(Some(Arc::from("  ")), async {
+            trim_after_a_new_turn(&mut history, true);
+        })
+        .await;
+        assert_eq!(crumb_row(&history), format!("{notice}\n\nold ledger"));
+
+        scope_breadcrumb_context(Some(Arc::from("new ledger")), async {
+            trim_after_a_new_turn(&mut history, true);
+        })
+        .await;
+        assert_eq!(crumb_row(&history), format!("{notice}\n\nnew ledger"));
     }
 
     #[tokio::test]
