@@ -1649,6 +1649,7 @@ mod tests {
                 ]),
                 activated_tools: None,
                 excluded_tools: &excluded,
+                approval: None,
                 model_switch_callback: None,
             },
             &meta,
