@@ -16,6 +16,24 @@ An exception requires a concrete supported use case. Code with no receiving call
 
 An exception permits continued work on a subsystem already held here. It never permits introducing a new subsystem, and it does not generalise from one subsystem to another.
 
+### Proposed extensions for #13258
+
+These rows do not authorize a merge. Each covers an existing owner only.
+Move a row to the active table with the approving Core member and review
+link after an explicit placement decision. The separate model-selection
+proposal in #13282 and the security and channel gates in ADR-012 still apply.
+
+| Scope | Destination | Approved by | Expires or reviewed |
+| --- | --- | --- | --- |
+| Existing supervised provider refresh in `src/rpc/{dispatch,session}.rs` for a single profile edit. Include dependent fallback profiles, keep one next-turn binding and complete only the matching per-path receipts. | RPC session owner at the kernel extraction. Provider construction remains in `zeroclaw-providers`. | Pending Core review | Review at session extraction or before admitting bulk changes through this handoff. |
+| Existing structured turn admission in `src/agent/{agent,memory_inject}.rs` for the installed profile's prompt, iteration, result, retained context and recall limits. In `src/tools/mod.rs`, pass the live handle to the already selected knowledge graph for its insertion quota. | Agent loop and tool assembly at extraction. The graph remains in `zeroclaw-memory`. | Pending Core review | Review before changing tool registration, storage identity, permissions or at agent-loop extraction. |
+| Existing scheduler and heartbeat worker timers in `src/cron/scheduler.rs` and `src/daemon/mod.rs`. Adopt poll cadence and heartbeat timing, task timeout and run history for an existing worker. | Scheduler and heartbeat owners at daemon extraction. | Pending Core review | Review before adding worker creation, replacing a job source or delivery settings, or at daemon extraction. |
+| Existing config lifecycle in `src/daemon/{mod,disk_updates}.rs`. On supervised Unix installations, validate bounded timing, concurrency and retention edits and limits on existing runtime profiles through the existing writer. Exclude credentials, policy, channel and profile selection. | Config authority and daemon bootstrap at extraction. | Pending Core review | Review before expanding the observed paths or platforms, or at daemon extraction. |
+| Existing RPC channel generation decision in `src/rpc/dispatch.rs` for delivery settings already read at use time. Preserve generation retirement for structural and access changes. | RPC config writer and channel orchestrator at extraction. | Pending Core review | Review before adding a delivery field, listener handover or per-channel acknowledgement, or at RPC extraction. |
+| Publication hooks in `src/live_config_authority.rs` and `src/rpc/dispatch.rs` for a fixed loopback gateway port or a verified replacement for the same listening Telegram bot. The gateway owns the socket. The channel owns verification, token and offset. Structural and access changes retain channel retirement. | RPC writer at extraction. Adapter implementations stay with the gateway and channels crates. | Pending Core review | Review before adding another adapter, identity, network scope or trigger, or at RPC extraction. |
+| Admission for existing unowned native sessions in `src/agent/{agent,live_registry}.rs` and `src/rpc/{dispatch,session}.rs`. Rebuild the knowledge tool and prompt together or pause and resume the same authorized SQLite handle. Record each session outcome in the existing `src/{live_config_authority,config_application}.rs` ledger. No data migration or expansion of grants. | Agent assembly and RPC session owners at kernel extraction. | Pending Core review | Review before changing store identity, ownership, registries or grants, or at agent extraction. |
+| Existing native tool assembly and dispatch in `src/tools/{mod,shell,delegate}.rs` recheck the installed policy at operation boundaries. Preserve each admitted worker's authority in `src/tools/plugin_wake.rs`. Bind scheduled workspace and stricter tool exclusions to the admitted job in `src/{agent/loop_,live_config_authority}.rs`. Configuration owns policy projection. Preserve the original action budget and refuse unsupported changes. | Native tool and delegation owners at kernel extraction. | Pending Core review | Review before permitting broader authority, a new dispatch surface or another policy field, or at native tool extraction. |
+
 ### Active exceptions
 
 | Scope | Destination | Approved by | Expires or reviewed |
