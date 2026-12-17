@@ -4348,6 +4348,11 @@ pub struct SopStep {
     /// Editor-local raw JSON text for `calls`; never on the wire.
     #[serde(skip)]
     pub calls_buf: Option<String>,
+    /// Every other field the daemon sent for this step (an approval policy,
+    /// a capability, a field newer than this client), kept as sent so that
+    /// saving an edited step does not drop what the editor does not show.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for SopStep {
@@ -4368,6 +4373,7 @@ impl Default for SopStep {
             agent: serde_json::Value::Null,
             pos: None,
             calls_buf: None,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -4386,6 +4392,11 @@ pub struct SopDraft {
     pub deterministic: bool,
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub agent: serde_json::Value,
+    /// Every other SOP-level field the daemon sent (admission policy, pending
+    /// approval cap, decision model, a field newer than this client), kept as
+    /// sent so that saving does not drop what the editor does not show.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -4458,6 +4469,7 @@ impl Default for SopDraft {
             max_concurrent: 1,
             deterministic: false,
             agent: serde_json::Value::Null,
+            extra: serde_json::Map::new(),
         }
     }
 }

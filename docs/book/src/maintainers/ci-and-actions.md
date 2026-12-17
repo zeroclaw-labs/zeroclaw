@@ -191,6 +191,8 @@ Triggered on tag push (and `workflow_dispatch`); builds and publishes versioned 
 
 Runs on pull requests that move the `docs/book/po` submodule gitlink, change `.gitmodules`, or change this workflow. It checks out the catalogues at the pinned submodule commit and fails if that commit holds no `.po` files, if any catalogue fails `msgfmt --check-format`, or if any catalogue's set of source strings (`msgid` entries) differs from the others. `scripts/release/bump-version.sh` leaves the pin alone. After the version bump, `scripts/release/refresh-translations.sh` tags the catalogues and pins the gitlink to that tag (see [Release Runbook → Refresh and pin translations](./release-runbook.md#refresh-and-pin-translations)), and this check validates that pin before it merges.
 
+When the PR changes the gitlink relative to the merge commit's first parent, the workflow also runs the strict `mdbook check --release-examples` checks. A workflow-only change keeps validating the existing pin with the original format and parity checks.
+
 ### Docker Image PR Check (`docker-image-pr.yml`)
 
 Runs only when Docker image, Compose, or release-Docker context files change. It validates the merged default-plus-Alpine Compose configuration and, for changes beyond Compose-only edits, builds the default and Debian prebuilt smoke images plus the source Dockerfiles without pushing them. When the only Docker-path change is `release-stable-manual.yml`, it builds just the prebuilt smoke images: the release workflow's Docker job packages prebuilt binaries through `scripts/ci/prepare_docker_context.sh`, which those images exercise, and it never consumes the source Dockerfiles. A diff that also touches any source-image input (a Dockerfile, the Containerfile, Compose files, `.dockerignore`, the config template, the Docker context scripts, or this workflow) still builds the full source matrix. The default and Alpine source images build for `linux/amd64` and `linux/arm64`; the Debian source image builds for `linux/amd64`. Separate Alpine and Debian `linux/amd64` lanes enable `plugins-wasm-runtime-only` so their builder contexts continuously prove that the repository WIT contract is available to plugin-enabled source builds.
@@ -210,6 +212,22 @@ Fires after a successful stable release. Posts the release notes to the communit
 ### Tweet Release (`tweet-release.yml`)
 
 Fires after a successful stable release. Posts an announcement tweet.
+
+### Reddit Release (`reddit-release.yml`)
+
+Stable can publish a different link for each project community. Both are off by default.
+
+| Community | Link | Enable variable | Optional link flair template |
+| --- | --- | --- | --- |
+| r/zeroclaw | Release notes and downloads | `REDDIT_ZEROCLAW_ENABLED` | `REDDIT_ZEROCLAW_FLAIR_ID` |
+| r/zeroclawlabs | Source comparison from the tagged changelog | `REDDIT_ZEROCLAWLABS_ENABLED` | `REDDIT_ZEROCLAWLABS_FLAIR_ID` |
+
+1. Confirm the community permits release links and obtain [Reddit approval](https://support.reddithelp.com/hc/en-us/articles/42728983564564-Responsible-Builder-Policy) for the integration. Use a dedicated app account and its approved OAuth client with the `submit` scope.
+2. Set the repository variable `REDDIT_APP_USERNAME` without `u/`. Set the corresponding flair variable if a community requires a link flair template.
+3. Store the three app credentials listed below as Actions secrets. Keep them out of workflow inputs. Preview the link using the [release runbook](release-runbook.md).
+4. Set the enable variable to `true` for each approved community. Clear it to disable posting. The next published stable release is eligible. Older releases are never backfilled automatically.
+
+Submissions are serialized per community and tag and request duplicate-link rejection. Check the post receipt in the job summary. If the network drops or the result is uncertain, check the community before a manual retry. The workflow makes no automatic retry. A manual live run requires `master`, the community's enable switch and the current public GitHub Latest tag. The contributor job requires a canonical comparison URL under the final `## Full Changelog` heading in the tagged `CHANGELOG-next.md`. Without that URL, it stops before posting.
 
 ### Weekly AUR Freshness Check (`aur-freshness-check.yml`)
 
@@ -369,6 +387,7 @@ authoritative automation.
 | `AUR_SSH_KEY` | `pub-aur.yml` |
 | `CARGO_REGISTRY_TOKEN` | Repository secret explicitly passed to `pub-crates.yml` and referenced only by its protected publish job; v0.8.5 needs `publish-new` for `zerorelay`, `zeroclaw-relay-proto`, and `zeroclaw-tls`, while later coordinated updates need `publish-update` |
 | `DISCORD_WEBHOOK_URL` | `discord-release.yml` |
+| `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`, `REDDIT_REFRESH_TOKEN` | `reddit-release.yml`, only for opt-in link submissions |
 | `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`, `TWITTER_CONSUMER_API_KEY`, `TWITTER_CONSUMER_API_SECRET_KEY` | `tweet-release.yml` |
 | `SCOOP_BUCKET_TOKEN` | `pub-scoop.yml`, `release-stable-manual.yml`, `scoop-bucket-canary.yml`; fine-grained PAT limited to `zeroclaw-labs/scoop-zeroclaw` with Contents read/write |
 | `WEBSITE_REPO_PAT` | `release-stable-manual.yml` (triggers the website repo redeploy) |
@@ -476,6 +495,7 @@ All third-party refs are pinned to a full commit SHA with a trailing version com
 | Action | Used in | Purpose |
 |---|---|---|
 | `actions/checkout` (`v6.0.2`) | Most workflows | Repository checkout |
+| `dtolnay/rust-toolchain` (`stable`) | `validate-translations-pin.yml` | Build the release example checker only for a changed translation pin |
 | `actions/cache` (`v4.2.3`, `v5.0.5`) | `docker-image-pr.yml`, `tweet-release.yml` | Generic dependency and Trivy database caching |
 | `actions/setup-node` (`v7.0.0`) | `ci-sbom.yml`, `ci.yml`, `cross-platform-build-manual.yml`, `daily-npm-audit.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml` | Node toolchain for npm SBOM generation, web tests/audit, and web/desktop builds |
 | `actions/upload-artifact` (`v7.0.1`) | `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | Upload build artifacts and Trivy SARIF handoff artifacts |

@@ -489,9 +489,9 @@ pub struct NativeRecipeInputs<'a> {
     /// Environment the caller forwards to native shell tools.
     pub forwarded_environment: Option<crate::tools::ForwardedEnvironment>,
     /// The SOP engine the entry point built or was given, if SOPs are on.
-    pub sop_engine: Option<Arc<std::sync::Mutex<crate::sop::SopEngine>>>,
+    pub sop_engine: Option<crate::ports::sop::SopEngineHandle>,
     /// The SOP audit log that goes with `sop_engine`.
-    pub sop_audit: Option<Arc<crate::sop::SopAuditLogger>>,
+    pub sop_audit: Option<crate::ports::sop::SopAuditHandle>,
     /// The live config handle, for tools that read the current generation.
     pub live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     /// The caller's execution capability, for tools that start nested work.
