@@ -439,8 +439,8 @@ fn late_inputs() -> (Vec<u8>, Vec<u8>, LateValue) {
             include_bytes!("scoped.rs").as_slice(),
         ),
         (
-            "crates/zeroclaw-runtime/src/tools/skill_tool.rs",
-            include_bytes!("skill_tool.rs").as_slice(),
+            "crates/zeroclaw-runtime/src/skills/tools/skill_tool.rs",
+            include_bytes!("../skills/tools/skill_tool.rs").as_slice(),
         ),
         (
             "crates/zeroclaw-runtime/src/skills/mod.rs",

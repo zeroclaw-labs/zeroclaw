@@ -19,20 +19,17 @@ pub mod model_switch;
 pub mod param_options;
 #[cfg(feature = "plugins-wasm")]
 pub(crate) mod plugin_wake;
-pub mod read_skill;
-mod runtime_command_error;
+pub use crate::skills::tools::{read_skill, skill_http, skill_manage, skill_tool};
+pub(crate) mod runtime_command_error;
 pub mod scoped;
 pub mod security_ops;
 pub mod send_message_to_peer;
 pub mod shell;
 pub(crate) mod shell_env;
-pub(crate) use zeroclaw_infra::shell_output;
-pub mod skill_http;
-pub mod skill_manage;
-pub mod skill_tool;
 pub use crate::sop::tools::{
     sop_advance, sop_approve, sop_execute, sop_list, sop_status, sop_workshop,
 };
+pub(crate) use zeroclaw_infra::shell_output;
 pub mod spawn_subagent;
 mod subprocess_memory;
 pub mod todo_write;
@@ -528,7 +525,7 @@ pub(crate) const SESSION_DATA_TOOL_NAMES: &[&str] =
 #[cfg(test)]
 pub(crate) fn register_skill_tools(
     tools_registry: &mut Vec<Box<dyn Tool>>,
-    skills: &[crate::skills::Skill],
+    skills: &[crate::ports::skills::Skill],
     security: Arc<SecurityPolicy>,
 ) {
     register_skill_tools_with_context(tools_registry, skills, security, &[]);
@@ -540,7 +537,7 @@ pub(crate) fn register_skill_tools(
 #[cfg(test)]
 pub(crate) fn register_skill_tools_with_context(
     tools_registry: &mut Vec<Box<dyn Tool>>,
-    skills: &[crate::skills::Skill],
+    skills: &[crate::ports::skills::Skill],
     security: Arc<SecurityPolicy>,
     unfiltered_registry: &[Arc<dyn Tool>],
 ) {
@@ -556,7 +553,7 @@ pub(crate) fn register_skill_tools_with_context(
 
 pub fn register_skill_tools_with_context_and_runtime(
     tools_registry: &mut Vec<Box<dyn Tool>>,
-    skills: &[crate::skills::Skill],
+    skills: &[crate::ports::skills::Skill],
     security: Arc<SecurityPolicy>,
     unfiltered_registry: &[Arc<dyn Tool>],
     runtime: Arc<dyn RuntimeAdapter>,
@@ -576,7 +573,7 @@ pub fn register_skill_tools_with_context_and_runtime(
 /// NAT64 configuration; other skill kinds continue through their normal path.
 pub(crate) fn register_skill_tools_with_context_and_runtime_optional_nat64(
     tools_registry: &mut Vec<Box<dyn Tool>>,
-    skills: &[crate::skills::Skill],
+    skills: &[crate::ports::skills::Skill],
     security: Arc<SecurityPolicy>,
     unfiltered_registry: &[Arc<dyn Tool>],
     runtime: Arc<dyn RuntimeAdapter>,
@@ -587,7 +584,7 @@ pub(crate) fn register_skill_tools_with_context_and_runtime_optional_nat64(
     }
 
     let policy = Arc::clone(&security);
-    let skill_tools = crate::skills::skills_to_tools_with_context_and_runtime_optional_nat64(
+    let skill_tools = crate::ports::skills::skill_port().skills_to_tools(
         skills,
         security,
         unfiltered_registry,
@@ -613,7 +610,7 @@ pub(crate) fn register_skill_tools_with_context_and_runtime_optional_nat64(
 pub(crate) fn register_prepared_skill_tools<T>(
     skill_tools: Vec<T>,
     existing_names: &std::collections::HashSet<String>,
-    skills: &[crate::skills::Skill],
+    skills: &[crate::ports::skills::Skill],
     policy: &SecurityPolicy,
     name: impl Fn(&T) -> &str,
     mut register: impl FnMut(T),
@@ -2418,20 +2415,18 @@ fn all_tools_with_runtime_on_thread(
         );
     }
 
-    let effective_skills =
-        crate::skills::load_skills_for_agent_from_config(root_config, agent_alias);
-    if crate::skills::skills_require_read_tool(
+    let skill_port = crate::ports::skills::skill_port();
+    let effective_skills = skill_port.load_skills_for_agent(root_config, agent_alias);
+    if skill_port.skills_require_read_tool(
         &effective_skills,
         root_config.effective_skills_prompt_mode(agent_alias),
     ) && select_tool!("read_skill")
+        && let Some(read_skill_tool) = skill_port.build_read_skill_tool(config.clone(), agent_alias)
     {
         // ReadSkillTool holds full config to resolve the effective set again at
         // call time: workspace skills, open-skills, agent-bound bundles,
         // plugin skills, and embedded built-ins.
-        register_tool!(
-            "read_skill",
-            Arc::new(ReadSkillTool::new(config.clone(), agent_alias.to_string(),))
-        );
+        register_tool!("read_skill", read_skill_tool);
     }
 
     #[cfg(feature = "tools-external")]

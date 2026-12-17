@@ -18,10 +18,11 @@ use regex::Regex;
 use zeroclaw_tools::inventory::is_builtin_tool_name;
 
 /// Source trees scanned, relative to the repository root.
-const SOURCE_TREES: [&str; 4] = [
+const SOURCE_TREES: [&str; 5] = [
     "crates/zeroclaw-tools/src",
     "crates/zeroclaw-runtime/src/tools",
     "crates/zeroclaw-runtime/src/cron/tools",
+    "crates/zeroclaw-runtime/src/skills/tools",
     "crates/zeroclaw-runtime/src/sop/tools",
 ];
 
@@ -220,6 +221,7 @@ fn scan_reads_both_source_trees_and_patterns() {
         ("delegate", "crates/zeroclaw-runtime/src/tools/"),
         ("cron_add", "crates/zeroclaw-runtime/src/cron/tools/"),
         ("schedule", "crates/zeroclaw-runtime/src/cron/tools/"),
+        ("read_skill", "crates/zeroclaw-runtime/src/skills/tools/"),
         ("sop_list", "crates/zeroclaw-runtime/src/sop/tools/"),
     ] {
         assert!(

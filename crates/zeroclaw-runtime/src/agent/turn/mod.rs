@@ -4431,7 +4431,7 @@ pub(crate) struct OwnedAgentExecution {
     /// because system-prompt construction renders autonomy guidance from it.
     risk_profile: zeroclaw_config::schema::RiskProfileConfig,
     /// The step agent's own skills, for its system prompt.
-    skills: Vec<crate::skills::Skill>,
+    skills: Vec<crate::ports::skills::Skill>,
     /// MCP-origin ground truth for the per-turn `tool_filter_groups` gate.
     mcp_tool_names: std::collections::HashSet<String>,
     /// The step agent's deferred+pinned MCP prompt section (single-block
@@ -4636,7 +4636,7 @@ pub(crate) async fn assemble_owned_execution_with_capabilities(
         supplied_tail,
     } = capabilities.prepare_registry(built, construction, &tool_request, principal)?;
     let skills = if construction == crate::composition::RegistryConstruction::NativeCompat {
-        crate::skills::load_skills_for_agent_from_config(config, alias)
+        crate::ports::skills::skill_port().load_skills_for_agent(config, alias)
     } else {
         Vec::new()
     };
