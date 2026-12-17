@@ -612,15 +612,10 @@ Rule 3: Protect the user.
         assert_eq!(hydrate_from_snapshot(workspace).unwrap(), 2);
     }
 
-    #[tokio::test]
-    async fn reindex_respects_explicit_clear_without_destroying_the_backup() -> Result<()> {
-        use crate::{
-            Memory, MemoryCategory, create_memory_for_migration, create_memory_from_config,
-        };
+    fn snapshot_config(tmp: &TempDir) -> zeroclaw_config::schema::Config {
         use zeroclaw_config::schema::{Config, MemoryConfig};
 
-        let tmp = TempDir::new()?;
-        let config = Config {
+        Config {
             data_dir: tmp.path().join("data"),
             memory: MemoryConfig {
                 backend: "sqlite".into(),
@@ -631,7 +626,17 @@ Rule 3: Protect the user.
                 ..MemoryConfig::default()
             },
             ..Config::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn reindex_respects_explicit_clear_without_destroying_the_backup() -> Result<()> {
+        use crate::{
+            Memory, MemoryCategory, create_memory_for_migration, create_memory_from_config,
         };
+
+        let tmp = TempDir::new()?;
+        let config = snapshot_config(&tmp);
         let workspace = &config.data_dir;
 
         let memory = SqliteMemory::new("sqlite", workspace)?;
@@ -658,6 +663,62 @@ Rule 3: Protect the user.
         fs::rename(workspace.join("memory"), workspace.join("lost-memory"))?;
         assert!(should_hydrate(workspace));
         assert_eq!(hydrate_from_snapshot(workspace)?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reindex_respects_agent_scoped_forget_of_the_last_row() -> Result<()> {
+        use crate::{AgentScopedMemory, Memory, MemoryCategory, create_memory_from_config};
+        use std::sync::Arc;
+
+        let tmp = TempDir::new()?;
+        let config = snapshot_config(&tmp);
+        let memory = SqliteMemory::new("sqlite", &config.data_dir)?;
+        let agent_id = memory.ensure_agent_uuid("alpha").await?;
+        let agent = AgentScopedMemory::new(Arc::new(memory), agent_id, []);
+        agent
+            .store("plan", "backup", MemoryCategory::Core, None)
+            .await?;
+        assert_eq!(export_snapshot(&config.data_dir)?, 1);
+        assert!(agent.forget("plan").await?);
+        drop(agent);
+
+        let runtime = create_memory_from_config(&config, None)?;
+        runtime.reindex().await?;
+        assert_eq!(runtime.count().await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn purge_records_the_clear_only_when_the_whole_store_is_empty() -> Result<()> {
+        use crate::{Memory, MemoryCategory};
+        use zeroclaw_api::memory_traits::PrincipalScope;
+
+        let tmp = TempDir::new()?;
+        let workspace = tmp.path();
+        let memory = SqliteMemory::new("sqlite", workspace)?;
+        let owner = PrincipalScope::new("user:alice");
+        memory
+            .store("plan", "shared", MemoryCategory::Core, Some("s1"))
+            .await?;
+        memory
+            .store_for_principal(&owner, "note", "private", MemoryCategory::Core, Some("s1"))
+            .await?;
+        assert_eq!(export_snapshot(workspace)?, 1);
+
+        assert_eq!(memory.purge_session("s1").await?, 1);
+        assert_eq!(memory.count_for_principal(&owner).await?, 1);
+        let conn = Connection::open(workspace.join("memory/brain.db"))?;
+        let marked: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_meta WHERE key = ?1)",
+            [CLEARED_SNAPSHOT],
+            |row| row.get(0),
+        )?;
+        assert!(!marked);
+
+        assert_eq!(memory.purge_session_for_principal(&owner, "s1").await?, 1);
+        assert!(!should_hydrate(workspace));
+        assert_eq!(hydrate_from_snapshot(workspace)?, 0);
         Ok(())
     }
 

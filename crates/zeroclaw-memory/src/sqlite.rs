@@ -511,6 +511,29 @@ impl SqliteMemory {
         .await?
     }
 
+    // Each caller limits the DELETE to its own scope. Recovery depends on
+    // whether the entire store is empty, regardless of who removed the last row.
+    async fn delete_memories(
+        &self,
+        delete: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<usize> + Send + 'static,
+    ) -> anyhow::Result<usize> {
+        let conn = self.conn.clone();
+        let snapshot_path = self.snapshot_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock();
+            let tx = conn.transaction()?;
+            let affected = delete(&tx)?;
+            if affected > 0
+                && let Some(path) = snapshot_path
+            {
+                super::snapshot::record_clear_if_empty(&tx, &path)?;
+            }
+            tx.commit()?;
+            Ok(affected)
+        })
+        .await?
+    }
+
     fn category_to_str(cat: &MemoryCategory) -> String {
         match cat {
             MemoryCategory::Core => "core".into(),
@@ -1857,42 +1880,28 @@ impl Memory for SqliteMemory {
     }
 
     async fn forget(&self, key: &str) -> anyhow::Result<bool> {
-        let conn = self.conn.clone();
-        let snapshot_path = self.snapshot_path.clone();
         let key = key.to_string();
-
-        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-            let mut conn = conn.lock();
-            let tx = conn.transaction()?;
-            let affected = tx.execute(
+        self.delete_memories(move |tx| {
+            tx.execute(
                 "DELETE FROM memories WHERE key = ?1 AND principal_id IS NULL",
                 params![key],
-            )?;
-            if affected > 0
-                && let Some(path) = snapshot_path
-            {
-                super::snapshot::record_clear_if_empty(&tx, &path)?;
-            }
-            tx.commit()?;
-            Ok(affected > 0)
+            )
         })
-        .await?
+        .await
+        .map(|affected| affected > 0)
     }
 
     async fn forget_for_agent(&self, key: &str, agent_id: &str) -> anyhow::Result<bool> {
-        let conn = self.conn.clone();
         let key = key.to_string();
         let agent_id = agent_id.to_string();
-
-        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-            let conn = conn.lock();
-            let affected = conn.execute(
+        self.delete_memories(move |tx| {
+            tx.execute(
                 "DELETE FROM memories WHERE key = ?1 AND agent_id = ?2 AND principal_id IS NULL",
                 params![key, agent_id],
-            )?;
-            Ok(affected > 0)
+            )
         })
-        .await?
+        .await
+        .map(|affected| affected > 0)
     }
 
     async fn store_for_principal(
@@ -2139,12 +2148,10 @@ impl Memory for SqliteMemory {
         scope: &PrincipalScope,
         key: &str,
     ) -> anyhow::Result<bool> {
-        let conn = self.conn.clone();
         let scope = scope.clone();
         let physical_key = Self::principal_physical_key(&scope, key);
 
-        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
-            let conn = conn.lock();
+        self.delete_memories(move |tx| {
             // Ownership predicate and delete are one statement.
             let (scope_sql, mut param_values) = Self::scope_predicate(&scope, "", 2);
             let sql = format!("DELETE FROM memories WHERE key = ?1{scope_sql}");
@@ -2153,10 +2160,10 @@ impl Memory for SqliteMemory {
                 .iter()
                 .map(std::convert::AsRef::as_ref)
                 .collect();
-            let affected = conn.execute(&sql, params_ref.as_slice())?;
-            Ok(affected > 0)
+            tx.execute(&sql, params_ref.as_slice())
         })
-        .await?
+        .await
+        .map(|affected| affected > 0)
     }
 
     async fn count_for_principal(&self, scope: &PrincipalScope) -> anyhow::Result<usize> {
@@ -2242,21 +2249,19 @@ impl Memory for SqliteMemory {
         scope: &PrincipalScope,
         namespace: &str,
     ) -> anyhow::Result<usize> {
-        let conn = self.conn.clone();
         // The purged namespace is the one named, within the scope's owner,
         // agent and tenant.
         let scope = scope.clone().with_namespace(Some(namespace.to_string()));
-        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-            let conn = conn.lock();
+        self.delete_memories(move |tx| {
             let (scope_sql, param_values) = Self::scope_predicate(&scope, "", 1);
             let sql = format!("DELETE FROM memories WHERE 1=1{scope_sql}");
             let params_ref: Vec<&dyn rusqlite::types::ToSql> = param_values
                 .iter()
                 .map(std::convert::AsRef::as_ref)
                 .collect();
-            Ok(conn.execute(&sql, params_ref.as_slice())?)
+            tx.execute(&sql, params_ref.as_slice())
         })
-        .await?
+        .await
     }
 
     async fn purge_session_for_principal(
@@ -2264,11 +2269,9 @@ impl Memory for SqliteMemory {
         scope: &PrincipalScope,
         session_id: &str,
     ) -> anyhow::Result<usize> {
-        let conn = self.conn.clone();
         let scope = scope.clone();
         let session_id = session_id.to_string();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-            let conn = conn.lock();
+        self.delete_memories(move |tx| {
             let (scope_sql, mut param_values) = Self::scope_predicate(&scope, "", 2);
             let sql = format!("DELETE FROM memories WHERE session_id = ?1{scope_sql}");
             param_values.insert(0, Box::new(session_id));
@@ -2276,9 +2279,9 @@ impl Memory for SqliteMemory {
                 .iter()
                 .map(std::convert::AsRef::as_ref)
                 .collect();
-            Ok(conn.execute(&sql, params_ref.as_slice())?)
+            tx.execute(&sql, params_ref.as_slice())
         })
-        .await?
+        .await
     }
 
     // The legacy bulk deletes act on the SHARED plane only (`principal_id
@@ -2288,33 +2291,25 @@ impl Memory for SqliteMemory {
     // carries the owner.
 
     async fn purge_namespace(&self, namespace: &str) -> anyhow::Result<usize> {
-        let conn = self.conn.clone();
         let namespace = namespace.to_string();
-
-        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-            let conn = conn.lock();
-            let affected = conn.execute(
+        self.delete_memories(move |tx| {
+            tx.execute(
                 "DELETE FROM memories WHERE namespace = ?1 AND principal_id IS NULL",
                 params![namespace],
-            )?;
-            Ok(affected)
+            )
         })
-        .await?
+        .await
     }
 
     async fn purge_session(&self, session_id: &str) -> anyhow::Result<usize> {
-        let conn = self.conn.clone();
         let session_id = session_id.to_string();
-
-        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-            let conn = conn.lock();
-            let affected = conn.execute(
+        self.delete_memories(move |tx| {
+            tx.execute(
                 "DELETE FROM memories WHERE session_id = ?1 AND principal_id IS NULL",
                 params![session_id],
-            )?;
-            Ok(affected)
+            )
         })
-        .await?
+        .await
     }
 
     async fn purge_session_for_agent(
@@ -2322,36 +2317,28 @@ impl Memory for SqliteMemory {
         session_id: &str,
         agent_id: &str,
     ) -> anyhow::Result<usize> {
-        let conn = self.conn.clone();
         let session_id = session_id.to_string();
         let agent_id = agent_id.to_string();
-
-        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-            let conn = conn.lock();
-            let affected = conn.execute(
+        self.delete_memories(move |tx| {
+            tx.execute(
                 "DELETE FROM memories WHERE session_id = ?1 AND agent_id = ?2 \
                  AND principal_id IS NULL",
                 params![session_id, agent_id],
-            )?;
-            Ok(affected)
+            )
         })
-        .await?
+        .await
     }
 
     async fn purge_agent(&self, agent_alias: &str) -> anyhow::Result<usize> {
-        let conn = self.conn.clone();
         let agent_alias = agent_alias.to_string();
-
-        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
-            let conn = conn.lock();
-            let affected = conn.execute(
+        self.delete_memories(move |tx| {
+            tx.execute(
                 "DELETE FROM memories WHERE agent_id = (SELECT id FROM agents WHERE alias = ?1 LIMIT 1) \
                  AND principal_id IS NULL",
                 params![agent_alias],
-            )?;
-            Ok(affected)
+            )
         })
-        .await?
+        .await
     }
 
     async fn rename_agent(&self, from: &str, to: &str) -> anyhow::Result<usize> {
