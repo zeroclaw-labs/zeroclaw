@@ -1,9 +1,10 @@
-//! Shared certificate / CSR generation fixtures for downstream test code.
+//! Shared certificate / CSR generation fixtures and an accept-any server
+//! verifier for downstream test code.
 //!
 //! Enabled by the `testing` feature. The daemon enrollment tests, the relay
 //! integration tests, and this crate's own tests all reuse these helpers instead
-//! of duplicating rcgen boilerplate. These are test fixtures, not production
-//! issuance: production issuance lives in [`crate::certgen`].
+//! of duplicating rcgen and rustls boilerplate. These are test fixtures, not
+//! production issuance: production issuance lives in [`crate::certgen`].
 
 /// Generate a self-signed CA with the production CA profile
 /// (`CA:TRUE, pathlen:0`, `keyCertSign + cRLSign`). Returns `(cert_pem, key_pem)`.
@@ -66,4 +67,47 @@ pub fn gen_client_csr_injecting(requested_cn: &str, requested_sans: &[String]) -
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
     let csr = params.serialize_request(&key).expect("serialize CSR");
     (csr.pem().expect("CSR pem"), key.serialize_pem())
+}
+
+/// Server-certificate verifier that accepts every certificate, for tests that
+/// exercise something other than server PKI (listener admission limits, which
+/// leaf a relay presents, the inner mTLS layer). Never use it outside tests.
+#[derive(Debug)]
+pub struct AcceptAnyServerCert;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
