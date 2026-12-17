@@ -3003,6 +3003,118 @@ mod tests {
     }
 
     #[test]
+    fn chronology_baseline_historical_job_timestamps_round_trip() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_shell_job(
+            &config,
+            "test-agent",
+            None,
+            Schedule::Every { every_ms: 300_000 },
+            "echo ok",
+            None,
+        )
+        .unwrap();
+        with_initialized_connection(&config, |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET schedule = ?1, created_at = ?2, next_run = ?3,
+                 last_run = NULL WHERE id = ?4",
+                params![
+                    r#"{"kind":"at","at":"2025-01-02T09:15:00.123456+05:45"}"#,
+                    "2025-01-01T09:15:00-03:30",
+                    "2025-01-02T09:15:00.123456+05:45",
+                    job.id,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO cron_runs (job_id, started_at, finished_at, status)
+                 VALUES (?1, ?2, ?3, 'ok')",
+                params![
+                    job.id,
+                    "2025-01-01T09:00:00.001-03:30",
+                    "2025-01-01T12:30:01.002Z",
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let reopened = test_config(&tmp);
+        let job = get_job(&reopened, &job.id).unwrap();
+        assert_eq!(job.created_at.to_rfc3339(), "2025-01-01T12:45:00+00:00");
+        assert_eq!(
+            job.next_run.to_rfc3339(),
+            "2025-01-02T03:30:00.123456+00:00"
+        );
+        assert_eq!(job.last_run, None);
+        assert_eq!(
+            serde_json::to_value(&job.schedule).unwrap(),
+            serde_json::json!({"kind": "at", "at": "2025-01-02T03:30:00.123456Z"})
+        );
+        let round_trip: CronJob =
+            serde_json::from_value(serde_json::to_value(&job).unwrap()).unwrap();
+        assert_eq!(round_trip.schedule, job.schedule);
+        assert_eq!(round_trip.created_at, job.created_at);
+        assert_eq!(round_trip.next_run, job.next_run);
+        assert_eq!(round_trip.last_run, job.last_run);
+        let runs = list_runs(&reopened, &job.id, 1).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].started_at.to_rfc3339(),
+            "2025-01-01T12:30:00.001+00:00"
+        );
+        assert_eq!(
+            runs[0].finished_at.to_rfc3339(),
+            "2025-01-01T12:30:01.002+00:00"
+        );
+    }
+
+    #[test]
+    fn chronology_baseline_next_run_survives_reopening_store() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_shell_job(
+            &config,
+            "test-agent",
+            None,
+            Schedule::Every { every_ms: 300_000 },
+            "echo ok",
+            None,
+        )
+        .unwrap();
+        with_initialized_connection(&config, |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET expression = ?1, schedule = ?2, next_run = ?3 WHERE id = ?4",
+                params![
+                    "30 2 * * *",
+                    r#"{"kind":"cron","expr":"30 2 * * *","tz":"America/New_York"}"#,
+                    "2025-03-08T07:30:00+00:00",
+                    job.id,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let job = get_job(&config, &job.id).unwrap();
+        let restart = "2025-03-09T06:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        // The startup catch-up path writes the next real wall-clock occurrence.
+        skip_missed_run(&config, &job, restart).unwrap();
+        drop(config);
+
+        let reopened = test_config(&tmp);
+        let persisted = get_job(&reopened, &job.id).unwrap();
+        assert_eq!(persisted.next_run.to_rfc3339(), "2025-03-10T06:30:00+00:00");
+        assert!(
+            due_jobs(&reopened, persisted.next_run - ChronoDuration::seconds(1))
+                .unwrap()
+                .is_empty()
+        );
+        let due = due_jobs(&reopened, persisted.next_run).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, job.id);
+    }
+
+    #[test]
     fn scoped_remove_refuses_a_job_owned_by_another_agent() {
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp);

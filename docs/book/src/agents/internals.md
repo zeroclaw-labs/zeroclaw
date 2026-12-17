@@ -56,6 +56,8 @@ Each agent has its own `Arc<dyn Memory>` instance. The factory (`zeroclaw_memory
 - **Qdrant**: shared collection, payload-keyed. The `agent_id` payload field is the per-agent attribution; `recall_for_agents` over-fetches and post-filters by payload.
 - **None**: no-op stub. The wrapper still exists so the runtime path is uniform.
 
+SQLite applies category and session filters before returning the full list of matching entries. `zeroclaw memory list` paginates that list by last update, newest first. An export or a batch clear can include matches beyond the first page.
+
 Cross-backend cross-agent memory is not supported: the schema validator at config load rejects `read_memory_from` entries that point at a sibling on a different backend. Category grants are exact-match and non-transitive; an unknown category matches no rows.
 
 ## Rename and delete lifecycle
