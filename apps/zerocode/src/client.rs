@@ -858,6 +858,14 @@ async fn request_oidc_refresh(
     }
 }
 
+/// Whether a mid-session `-32010` (`AUTH_REQUIRED`) on `method` may trigger
+/// one refresh-and-reinitialize retry.
+///
+/// The daemon returns `-32010` from its pre-dispatch authorization gate before
+/// running the method handler, so retrying mutating methods such as
+/// `session/prompt` or `config/set` once after re-`initialize` cannot
+/// double-execute them. Handshake and credential-lifecycle methods are excluded
+/// to prevent recursive recovery.
 fn method_allows_auth_recovery(method: &str) -> bool {
     !matches!(
         method,
