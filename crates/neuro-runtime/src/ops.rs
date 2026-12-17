@@ -3126,25 +3126,34 @@ pub async fn remove_mcp_server_token(config: &mut Config, server: &str) -> Resul
     Ok(outcome)
 }
 
-/// Plaintext `api_key` of the first configured provider in `family`
-/// (`providers.models.<family>.<alias>.api_key`), decrypted at rest.
+/// Plaintext `api_key` of the first provider in `family`
+/// (`providers.models.<family>.<alias>.api_key`) that actually stores one,
+/// decrypted at rest.
 ///
-/// Resolved on demand — the provider entry is the source of truth, so this is
-/// never cached into a second field.
+/// Entries iterate in alias order, and the alphabetically first entry may
+/// legitimately carry no key (e.g. an alias authenticating through the MCP
+/// plugin instead), so keyless entries are skipped rather than failing the
+/// lookup. Resolved on demand — the provider entry is the source of truth, so
+/// this is never cached into a second field.
 fn provider_family_api_key(config: &Config, family: &str) -> Result<String> {
-    let entry = config
+    let mut any_entry = false;
+    let raw = config
         .providers
         .models
         .iter_entries()
-        .find(|(fam, _, _)| *fam == family)
-        .map(|(_, _, base)| base)
-        .with_context(|| format!("no {family} provider configured"))?;
-    let raw = entry
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .with_context(|| format!("{family} api_key is empty"))?;
+        .filter(|(fam, _, _)| *fam == family)
+        .find_map(|(_, _, base)| {
+            any_entry = true;
+            base.api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let raw = match raw {
+        Some(raw) => raw,
+        None if any_entry => bail!("{} api_key is empty", family),
+        None => bail!("no {} provider configured", family),
+    };
     resolve_provider_api_key(config, raw)
 }
 
@@ -4177,6 +4186,50 @@ mod tests {
         let out = format_stat_balance(Some(&key), &labels);
         assert!(out.contains("$7.50"));
         assert!(out.contains("75%"));
+    }
+
+    fn parse_config(toml: &str) -> Config {
+        toml::from_str(toml).expect("config should parse")
+    }
+
+    #[test]
+    fn family_api_key_skips_keyless_first_entry() {
+        // `adam` sorts first and carries no key (MCP-plugin alias); the
+        // lookup must fall through to the next entry instead of failing.
+        let cfg = parse_config(
+            "[providers.models.aiworkers.adam]\n\
+             model = \"auto\"\n\
+             \n\
+             [providers.models.aiworkers.ops]\n\
+             model = \"deepseek-chat\"\n\
+             api_key = \"sk-ops\"\n",
+        );
+        assert_eq!(
+            provider_family_api_key(&cfg, "aiworkers").expect("key should resolve"),
+            "sk-ops"
+        );
+    }
+
+    #[test]
+    fn family_api_key_reports_empty_when_no_entry_has_key() {
+        let cfg = parse_config(
+            "[providers.models.aiworkers.adam]\n\
+             model = \"auto\"\n\
+             api_key = \"   \"\n\
+             \n\
+             [providers.models.aiworkers.zeta]\n\
+             model = \"deepseek-chat\"\n\
+             api_key = \"\"\n",
+        );
+        let err = provider_family_api_key(&cfg, "aiworkers").unwrap_err();
+        assert!(err.to_string().contains("aiworkers api_key is empty"));
+    }
+
+    #[test]
+    fn family_api_key_reports_missing_family() {
+        let cfg = parse_config("");
+        let err = provider_family_api_key(&cfg, "aiworkers").unwrap_err();
+        assert!(err.to_string().contains("no aiworkers provider configured"));
     }
 
     use std::net::{Ipv4Addr, Ipv6Addr};
