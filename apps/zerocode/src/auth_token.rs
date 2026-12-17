@@ -202,11 +202,6 @@ impl AuthTokenState {
     fn is_expired(&self, now_unix: i64) -> bool {
         self.expires_at_unix.is_some_and(|exp| now_unix >= exp)
     }
-
-    fn remaining_until_expiry_secs(&self, now_unix: i64) -> Option<u64> {
-        let exp = self.expires_at_unix?;
-        Some(u64::try_from(exp.saturating_sub(now_unix).max(0)).unwrap_or(u64::MAX))
-    }
 }
 
 /// Shared, refreshable bearer token source for a WSS route and its sessions.
@@ -393,14 +388,14 @@ impl AuthTokenSource {
     /// timeout, etc.) so concurrent callers already queued behind
     /// `refresh_gate` share this failed result instead of issuing serial
     /// retries, while still allowing a later attempt after the short cooldown.
+    ///
+    /// Intentionally does not wake `self.changed`: a failure backoff must not
+    /// prematurely end the proactive loop's retry sleep.
     pub(crate) fn record_transient_refresh_failure(&self) {
         let now_mono_ms = self.clock.now_mono_ms();
         let until = now_mono_ms.saturating_add(TRANSIENT_FAILURE_COOLDOWN_MS);
-        {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.transient_backoff_until_mono_ms = Some(until);
-        }
-        self.changed.notify_waiters();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.transient_backoff_until_mono_ms = Some(until);
     }
 
     /// True while a recent transient refresh failure is still within its
@@ -419,15 +414,6 @@ impl AuthTokenSource {
         let now_unix = self.clock.now_wall_ms() / 1_000;
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.token.is_none() || state.is_expired(now_unix)
-    }
-
-    /// Remaining seconds until `exp`, if an expiry is known.
-    pub(crate) fn remaining_until_expiry_secs(&self) -> Option<u64> {
-        let now_unix = self.clock.now_wall_ms() / 1_000;
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remaining_until_expiry_secs(now_unix)
     }
 
     /// True when a new WSS connection should run `auth/refresh` **before**
@@ -459,22 +445,24 @@ impl AuthTokenSource {
         if !state.can_refresh(has_mtls) || state.refresh_refused {
             return ProactiveAction::Disabled;
         }
+        // Honor a recent transient-failure cooldown before checking the sleep
+        // gap so repeated `-32603` replies after suspend cannot spin. Preserve
+        // `sleep_anchor` untouched so the sleep refresh still runs once the
+        // cooldown expires.
+        if let Some(until) = state.transient_backoff_until_mono_ms
+            && now_mono_ms < until
+        {
+            let wait = Duration::from_millis(until.saturating_sub(now_mono_ms).max(1))
+                .min(SLEEP_CHECK_INTERVAL);
+            return ProactiveAction::Wait(wait);
+        }
         if state
             .sleep_anchor
             .sleep_gap_detected(now_wall_ms, now_mono_ms)
         {
             return ProactiveAction::RefreshNow;
         }
-        let floor_mono_ms = match (
-            state.transient_backoff_until_mono_ms,
-            state.next_proactive_not_before_mono_ms,
-        ) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        if let Some(floor) = floor_mono_ms
+        if let Some(floor) = state.next_proactive_not_before_mono_ms
             && now_mono_ms < floor
         {
             state.sleep_anchor = SleepAnchor {
@@ -1030,6 +1018,33 @@ mod tests {
 
         clock.advance_awake(Duration::from_millis(1));
         assert!(!source.in_transient_backoff());
+        assert_eq!(source.proactive_check(true), ProactiveAction::RefreshNow);
+    }
+
+    #[test]
+    fn transient_failure_cooldown_wins_over_sleep_gap_and_preserves_it() {
+        let clock = Arc::new(TestAuthClock::new(1_000));
+        let source = AuthTokenSource::with_clock(
+            Some("opaque-tok".into()),
+            Some("oidc.corp".into()),
+            None,
+            None,
+            false,
+            Arc::clone(&clock) as Arc<dyn AuthClock>,
+        );
+        clock.simulate_sleep(Duration::from_secs(120));
+        assert_eq!(source.proactive_check(true), ProactiveAction::RefreshNow);
+
+        // Simulate a transient `-32603` on the post-sleep refresh.
+        source.record_transient_refresh_failure();
+        assert_eq!(
+            source.proactive_check(true),
+            ProactiveAction::Wait(Duration::from_millis(TRANSIENT_FAILURE_COOLDOWN_MS)),
+            "cooldown must apply even when a sleep gap is pending"
+        );
+
+        // Once the cooldown elapses, the unconsumed sleep gap still triggers refresh.
+        clock.advance_awake(Duration::from_millis(TRANSIENT_FAILURE_COOLDOWN_MS));
         assert_eq!(source.proactive_check(true), ProactiveAction::RefreshNow);
     }
 }
