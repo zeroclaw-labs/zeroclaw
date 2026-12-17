@@ -354,12 +354,10 @@ pub(crate) fn split_base64_image_data_uri(
     let rest = candidate
         .strip_prefix("data:")
         .ok_or(ImageDataUriRejection::NotADataUri)?;
-    let Some(comma) = rest.find(',') else {
+    let Some((header, payload)) = rest.split_once(',') else {
         return Err(ImageDataUriRejection::NotADataUri);
     };
-
-    let header = &rest[..comma];
-    let payload = rest[comma + 1..].trim();
+    let payload = payload.trim();
 
     // Matched case-sensitively, exactly as `normalize_data_uri` does, but on a
     // whole parameter rather than a substring. `contains(";base64")` also
@@ -704,22 +702,25 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
     let mut text_bytes = 0usize;
     let mut retained_ends_with_whitespace = None;
     let mut loadable_spans: Vec<(usize, usize)> = Vec::new();
-    let mut cursor = 0usize;
+    // The part of `content` not yet parsed. A literal marker is retained in
+    // its pieces (prefix, body, `]`), which leaves the same text, byte count
+    // and trailing-whitespace state as retaining it whole.
+    let mut rest = content;
 
-    while let Some(rel_start) = content[cursor..].find(IMAGE_MARKER_PREFIX) {
-        let start = cursor + rel_start;
+    while let Some((before, after_prefix)) = rest.split_once(IMAGE_MARKER_PREFIX) {
         retain_marker_text(
             &mut cleaned,
             materialize,
             &mut text_bytes,
             &mut retained_ends_with_whitespace,
-            &content[cursor..start],
+            before,
         );
 
-        let marker_start = start + IMAGE_MARKER_PREFIX.len();
-        let Some(rel_end) = content[marker_start..].find(']') else {
-            let marker_len = content.len() - marker_start;
-            if marker_len > MAX_IMAGE_MARKER_BYTES {
+        // `after_prefix` runs to the end of `content`, so this is the byte
+        // offset of the marker body in `content`.
+        let marker_start = content.len() - after_prefix.len();
+        let Some((body, after_marker)) = after_prefix.split_once(']') else {
+            if after_prefix.len() > MAX_IMAGE_MARKER_BYTES {
                 rejected_count += 1;
                 push_rejected_image_marker(
                     &mut cleaned,
@@ -728,19 +729,21 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
                     &mut retained_ends_with_whitespace,
                 );
             } else {
-                retain_marker_text(
-                    &mut cleaned,
-                    materialize,
-                    &mut text_bytes,
-                    &mut retained_ends_with_whitespace,
-                    &content[start..],
-                );
+                for piece in [IMAGE_MARKER_PREFIX, after_prefix] {
+                    retain_marker_text(
+                        &mut cleaned,
+                        materialize,
+                        &mut text_bytes,
+                        &mut retained_ends_with_whitespace,
+                        piece,
+                    );
+                }
             }
-            cursor = content.len();
+            rest = "";
             break;
         };
 
-        let end = marker_start + rel_end;
+        let end = marker_start + body.len();
 
         // Bound the candidate span before it is copied.
         //
@@ -757,16 +760,18 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
         // — preserving either verbatim would forward an attacker-sized body
         // as provider-visible prose. Placeholder/prose markers retain their
         // historical literal treatment.
-        if end - marker_start > MAX_IMAGE_MARKER_BYTES {
-            match marker_span_class(&content[marker_start..end]) {
+        if body.len() > MAX_IMAGE_MARKER_BYTES {
+            match marker_span_class(body) {
                 MarkerSpanClass::Prose => {
-                    retain_marker_text(
-                        &mut cleaned,
-                        materialize,
-                        &mut text_bytes,
-                        &mut retained_ends_with_whitespace,
-                        &content[start..=end],
-                    );
+                    for piece in [IMAGE_MARKER_PREFIX, body, "]"] {
+                        retain_marker_text(
+                            &mut cleaned,
+                            materialize,
+                            &mut text_bytes,
+                            &mut retained_ends_with_whitespace,
+                            piece,
+                        );
+                    }
                 }
                 MarkerSpanClass::Loadable | MarkerSpanClass::Undecidable => {
                     rejected_count += 1;
@@ -778,7 +783,7 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
                     );
                 }
             }
-            cursor = end + 1;
+            rest = after_marker;
             continue;
         }
 
@@ -791,18 +796,20 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
         // undecidable image-shaped span is refused with the same fixed note
         // rather than preserved verbatim: its body is attacker-controlled
         // text wearing an image marker's shape.
-        match marker_span_class(&content[marker_start..end]) {
+        match marker_span_class(body) {
             MarkerSpanClass::Prose => {
                 // Preserve the original marker text (placeholders like
                 // `[IMAGE:...]` or `[IMAGE:<path>]` should survive as prose
                 // rather than triggering a loader error).
-                retain_marker_text(
-                    &mut cleaned,
-                    materialize,
-                    &mut text_bytes,
-                    &mut retained_ends_with_whitespace,
-                    &content[start..=end],
-                );
+                for piece in [IMAGE_MARKER_PREFIX, body, "]"] {
+                    retain_marker_text(
+                        &mut cleaned,
+                        materialize,
+                        &mut text_bytes,
+                        &mut retained_ends_with_whitespace,
+                        piece,
+                    );
+                }
             }
             MarkerSpanClass::Undecidable => {
                 rejected_count += 1;
@@ -817,7 +824,7 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
                 loadable_count += 1;
                 loadable_spans.push((marker_start, end));
                 if collect_refs {
-                    let candidate = collapse_wrapped_marker(&content[marker_start..end]);
+                    let candidate = collapse_wrapped_marker(body);
                     #[cfg(test)]
                     record_candidate_ownership(candidate.len());
                     refs.push(candidate.into_owned());
@@ -825,18 +832,17 @@ fn parse_image_markers_inner(content: &str, mode: ParseMode) -> ParsedImageMarke
             }
         }
 
-        cursor = end + 1;
+        rest = after_marker;
     }
 
-    if cursor < content.len() {
-        retain_marker_text(
-            &mut cleaned,
-            materialize,
-            &mut text_bytes,
-            &mut retained_ends_with_whitespace,
-            &content[cursor..],
-        );
-    }
+    // Empty when the loop consumed everything; `retain_marker_text` ignores that.
+    retain_marker_text(
+        &mut cleaned,
+        materialize,
+        &mut text_bytes,
+        &mut retained_ends_with_whitespace,
+        rest,
+    );
 
     ParsedImageMarkers {
         cleaned: if materialize {
@@ -2441,13 +2447,16 @@ fn trim_image_markers(text: &str, drop_here: usize) -> String {
             parsed.cleaned
         }
     } else {
+        // The spans were recorded while parsing this same `text`, so `get`
+        // always finds them. A span it did not find would drop that image,
+        // as eviction does, rather than keep something unparsed.
         let retained: Vec<String> = retained_spans
             .iter()
-            .map(|&(start, end)| {
-                let candidate = collapse_wrapped_marker(&text[start..end]);
+            .filter_map(|&(start, end)| {
+                let candidate = collapse_wrapped_marker(text.get(start..end)?);
                 #[cfg(test)]
                 record_candidate_ownership(candidate.len());
-                candidate.into_owned()
+                Some(candidate.into_owned())
             })
             .collect();
         compose_multimodal_message(&parsed.cleaned, &retained)
@@ -2842,16 +2851,14 @@ async fn normalize_data_uri(
         .into());
     }
 
-    let Some(comma_idx) = source.find(',') else {
+    let Some((header, payload)) = source.split_once(',') else {
         return Err(MultimodalError::InvalidMarker {
             input: "[data URI]".to_string(),
             reason: "expected data URI payload".to_string(),
         }
         .into());
     };
-
-    let header = &source[..comma_idx];
-    let payload = source[comma_idx + 1..].trim();
+    let payload = payload.trim();
 
     if !header.contains(";base64") {
         return Err(MultimodalError::InvalidMarker {

@@ -2323,7 +2323,11 @@ pub async fn handle_api_session_delete(
         }
         let gateway_raw = format!("gw_{admission_id}");
         let gateway_normalized = gateway_session_key(&admission_id);
-        let candidates = [&admission_id[..], &gateway_raw[..], &gateway_normalized[..]];
+        let candidates = [
+            admission_id.as_str(),
+            gateway_raw.as_str(),
+            gateway_normalized.as_str(),
+        ];
         backend.admit_session_deletion(&candidates, &authorize)
     })
     .await

@@ -59,7 +59,11 @@ pub fn sanitize_tool_replacement(replacement: &str) -> String {
     while end > 0 && !cleaned.is_char_boundary(end) {
         end -= 1;
     }
-    cleaned[..end].to_string()
+    // The loop leaves `end` on a char boundary, so the split always succeeds;
+    // were it ever to fail, returning nothing keeps the bound.
+    cleaned
+        .split_at_checked(end)
+        .map_or_else(String::new, |(head, _)| head.to_string())
 }
 
 /// A single audit log entry for an approval decision.
