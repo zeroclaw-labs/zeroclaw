@@ -190,6 +190,24 @@ impl<M: Memory> Memory for AuditedMemory<M> {
             .refresh_embedder(model_provider, api_key, model, dimensions);
     }
 
+    async fn saved_context(
+        &self,
+        scope: Option<&PrincipalScope>,
+    ) -> anyhow::Result<Option<String>> {
+        let context = self.inner.saved_context(scope).await?;
+        if context.is_some() {
+            let detail = scope.map(Self::scope_detail);
+            self.log_audit(
+                AuditOp::Recall,
+                None,
+                None,
+                None,
+                Some(detail.as_deref().unwrap_or("saved_context")),
+            );
+        }
+        Ok(context)
+    }
+
     async fn recall_context(
         &self,
         query: &str,

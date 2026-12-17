@@ -103,7 +103,7 @@ impl Default for Runtime {
 }
 
 /// An explicitly configured durable knowledge page; unrelated to rolling summaries.
-#[derive(Clone, Debug, Serialize, Deserialize, Configurable)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "memory.hindsight.mental_models"]
 #[serde(default)]
@@ -237,6 +237,8 @@ pub struct HindsightConfig {
     pub llm_overrides: HashMap<String, LlmConfig>,
     #[nested]
     pub mental_models: HashMap<String, MentalModel>,
+    /// Total characters of saved bank-wide context per turn. Zero disables it.
+    pub mental_model_context_max_chars: usize,
 }
 impl Default for HindsightConfig {
     fn default() -> Self {
@@ -266,6 +268,7 @@ impl Default for HindsightConfig {
             llm: LlmConfig::default(),
             llm_overrides: HashMap::new(),
             mental_models: HashMap::new(),
+            mental_model_context_max_chars: 0,
         }
     }
 }
@@ -294,6 +297,11 @@ pub fn validate_url(value: &str) -> anyhow::Result<url::Url> {
 impl HindsightConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         self.retention.validate()?;
+        anyhow::ensure!(
+            self.mental_model_context_max_chars == 0
+                || (512..=20_000).contains(&self.mental_model_context_max_chars),
+            "hindsight_invalid_mental_model_context_budget"
+        );
         let url = validate_url(&self.api_url)?;
         anyhow::ensure!(
             url.path() == "/" || url.path().is_empty(),
@@ -488,6 +496,20 @@ fn admitted_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hindsight_saved_context_is_opt_in_and_bounded() {
+        let mut config = HindsightConfig::default();
+        assert_eq!(config.mental_model_context_max_chars, 0);
+        for size in [0, 512, 8000, 20_000] {
+            config.mental_model_context_max_chars = size;
+            config.validate().unwrap();
+        }
+        for size in [511, 20_001] {
+            config.mental_model_context_max_chars = size;
+            assert!(config.validate().is_err());
+        }
+    }
+
     #[test]
     fn hindsight_authenticated_owner_is_not_rekeyed_by_transport() {
         let mut owner = zeroclaw_api::memory_traits::PrincipalScope::new("user:example")

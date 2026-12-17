@@ -78,6 +78,13 @@ impl Memory for PrincipalPlaneMemory {
         Some(self.scope.clone())
     }
 
+    async fn saved_context(
+        &self,
+        _scope: Option<&PrincipalScope>,
+    ) -> anyhow::Result<Option<String>> {
+        self.inner.saved_context(Some(&self.scope)).await
+    }
+
     async fn recall_context(
         &self,
         query: &str,

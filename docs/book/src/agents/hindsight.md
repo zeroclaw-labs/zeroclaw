@@ -42,6 +42,42 @@ Use the normal secret configuration mechanism for service credentials. Never com
 
 Hindsight reflection is an optional built-in. Full tool selection includes it. Minimal selection can add `hindsight_reflect` to `[tools].optional`. Permission policy still controls its availability. Turning off automatic recall leaves the standard memory tools available.
 
+## Optional mental model context
+
+A mental model is a saved answer to a standing question. To give an agent
+background knowledge without requesting a fresh reflection every turn, add
+a character budget to the existing Hindsight section and define a model.
+
+```toml
+[memory.hindsight]
+mental_model_context_max_chars = 8000
+
+[memory.hindsight.mental_models.preferences]
+name = "Working preferences"
+source_query = "What stable working preferences has the user explicitly stated?"
+max_tokens = 1024
+min_refresh_interval_seconds = 3600
+```
+
+ZeroClaw configures Hindsight to refresh these pages after consolidation.
+The interval sets a minimum gap between refreshes. A new page may be empty
+until Hindsight has processed memories. Ordinary recall and reflection keep
+their own settings.
+
+The default budget of `0` disables prompt inclusion. With `auto_recall` enabled,
+set a total budget of 512 to 20,000 characters to include saved pages from
+the current agent and authenticated owner's bank. This is bank-wide knowledge
+across sessions. Only configure pages appropriate for that audience.
+
+On turns that allow memory, ZeroClaw reads the configured pages once in ID
+order. Reads share one `request_timeout_secs` deadline. Missing pages are
+skipped. If the service fails or the context cannot fit the system prompt
+or model budget, the turn continues without the extra section.
+
+The model receives quoted, untrusted background data in its system prompt.
+ZeroClaw keeps the section out of chat history and the retention queue.
+Setting the budget back to zero stops inclusion and leaves saved pages intact.
+
 ## Overnight processing
 
 By default the daemon continuously drains the SQLite outbox. For a local model

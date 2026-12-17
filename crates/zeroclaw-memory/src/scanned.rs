@@ -343,6 +343,20 @@ impl<M: Memory> Memory for ScannedMemory<M> {
             .refresh_embedder(model_provider, api_key, model, dimensions);
     }
 
+    async fn saved_context(
+        &self,
+        scope: Option<&PrincipalScope>,
+    ) -> anyhow::Result<Option<String>> {
+        let context = self.inner.saved_context(scope).await?;
+        if let Some(text) = &context
+            && let Some(policy) = self.read_scope()?
+            && !threat::scan(text, policy).is_empty()
+        {
+            return Ok(None);
+        }
+        Ok(context)
+    }
+
     async fn recall_context(
         &self,
         query: &str,

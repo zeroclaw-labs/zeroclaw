@@ -1066,6 +1066,28 @@ enum PreDispatchOutcome {
     Floor,
 }
 
+/// Optional context must never displace a conversation turn or split a JSON
+/// excerpt. Roll back the request-only change if the routed model cannot fit it.
+fn append_saved_context(
+    messages: &mut [ChatMessage],
+    context: &str,
+    max_chars: usize,
+    estimate_if_fits: impl FnOnce(&[ChatMessage]) -> Option<usize>,
+) -> Option<usize> {
+    let index = messages.iter().position(|m| m.role == "system")?;
+    let system = &mut messages[index].content;
+    if max_chars > 0 && system.chars().count() + context.chars().count() > max_chars {
+        return None;
+    }
+    let original = system.len();
+    system.push_str(context);
+    let result = estimate_if_fits(messages);
+    if result.is_none() {
+        messages[index].content.truncate(original);
+    }
+    result
+}
+
 fn dispatch_trim_budget(limits: zeroclaw_config::schema::ResolvedContextLimits) -> usize {
     if limits.context_token_budget == 0 {
         limits.model_context_window
@@ -1942,6 +1964,9 @@ async fn run_tool_call_loop_impl<'a>(
         hinted_tool = Some(tool_name);
     }
 
+    // Fetch once per turn. Only the physical request receives this background
+    // data, so it cannot be saved in history or fed back into retention.
+    let mut saved_context = None;
     if let Some(turn_memory) = &memory {
         let has_session = turn_memory.sessions.iter().any(Option::is_some);
         if let crate::agent::memory_inject::InjectPolicy::Inject {
@@ -1951,36 +1976,56 @@ async fn run_tool_call_loop_impl<'a>(
             has_session,
             turn_memory.suppress,
         ) && let Some(last_user_idx) = turn_state.history.iter().rposition(|m| m.role == "user")
-            // Idempotence: a model-switch retry re-enters the engine with the
-            // same history; the preamble must not stack.
-            && !turn_state.history[last_user_idx]
+        {
+            if turn_memory.cfg.limit > 0 {
+                saved_context = match turn_memory.handle.saved_context(None).await {
+                    Ok(context) => context,
+                    Err(_) => {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Fail
+                            )
+                            .with_attrs(
+                                serde_json::json!({"error_key":"saved_memory_context_unavailable"})
+                            ),
+                            "Saved memory context unavailable"
+                        );
+                        None
+                    }
+                };
+            }
+            // A model-switch retry can already have the ordinary recall preamble.
+            if !turn_state.history[last_user_idx]
                 .content
                 .starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN)
-        {
-            let scopes: Vec<Option<&str>> =
-                turn_memory.sessions.iter().map(|s| s.as_deref()).collect();
-            let context = crate::agent::memory_inject::render_memory_context(
-                turn_memory.handle,
-                observer,
-                &turn_memory.query,
-                &scopes,
-                &turn_memory.cfg,
-                exclude_conversation,
-                TurnMeta {
-                    agent_alias,
-                    parent_agent_alias,
-                    turn_id,
-                    channel_name,
-                },
-            )
-            .await;
-            if !context.is_empty() {
-                let existing = &turn_state.history[last_user_idx].content;
-                turn_state.history[last_user_idx].content = format!("{context}{existing}");
-                *injected_memory_preamble = Some(MemoryPreamble {
-                    preamble: context,
-                    index: last_user_idx,
-                });
+            {
+                let scopes: Vec<Option<&str>> =
+                    turn_memory.sessions.iter().map(|s| s.as_deref()).collect();
+                let context = crate::agent::memory_inject::render_memory_context(
+                    turn_memory.handle,
+                    observer,
+                    &turn_memory.query,
+                    &scopes,
+                    &turn_memory.cfg,
+                    exclude_conversation,
+                    TurnMeta {
+                        agent_alias,
+                        parent_agent_alias,
+                        turn_id,
+                        channel_name,
+                    },
+                )
+                .await;
+                if !context.is_empty() {
+                    let existing = &turn_state.history[last_user_idx].content;
+                    turn_state.history[last_user_idx].content = format!("{context}{existing}");
+                    *injected_memory_preamble = Some(MemoryPreamble {
+                        preamble: context,
+                        index: last_user_idx,
+                    });
+                }
             }
         }
     }
@@ -2568,10 +2613,6 @@ async fn run_tool_call_loop_impl<'a>(
         } else {
             0
         };
-        let mut reported_population_estimated =
-            crate::agent::history::estimate_history_tokens(&provider_request_messages)
-                + tool_schema_tokens;
-
         // Reuse a report only for the route that produced it. A model switch
         // must not inherit another model's token calibration. Keep the existing
         // raw-estimate dispatch guard as a lower bound even if usage was lower.
@@ -2582,6 +2623,24 @@ async fn run_tool_call_loop_impl<'a>(
         );
         let dispatch_tokens = |estimated| token_counter.count(estimated);
         let dispatch_token_source = token_counter.source();
+
+        let estimate = |messages: &[ChatMessage]| {
+            crate::agent::history::estimate_history_tokens(messages) + tool_schema_tokens
+        };
+        let mut reported_population_estimated = saved_context
+            .as_deref()
+            .and_then(|context| {
+                append_saved_context(
+                    &mut provider_request_messages,
+                    context,
+                    max_system_prompt_chars,
+                    |messages| {
+                        let estimated = estimate(messages);
+                        (dispatch_tokens(estimated) <= trim_budget as u64).then_some(estimated)
+                    },
+                )
+            })
+            .unwrap_or_else(|| estimate(&provider_request_messages));
 
         // Budget and dispatch share these post-hook messages, schemas and
         // prompt framing. Rebuild after each whole-turn drop without invoking
@@ -5598,6 +5657,26 @@ mod surface3_tests {
             }
         })
         .await;
+    }
+
+    #[test]
+    fn saved_context_is_request_only_and_yields_to_both_budgets() {
+        let history = vec![ChatMessage::system("base"), ChatMessage::user("question")];
+        let mut request = history.clone();
+        assert_eq!(
+            append_saved_context(&mut request, " 🌱", 5, |_| Some(10)),
+            None
+        );
+        assert_eq!(append_saved_context(&mut request, " 🌱", 6, |_| None), None);
+        assert_eq!(request[0].content, "base");
+        assert_eq!(
+            append_saved_context(&mut request, " 🌱", 6, |_| Some(10)),
+            Some(10)
+        );
+        assert_eq!(request[0].content, "base 🌱");
+        assert_eq!(request[1].content, "question");
+        assert_eq!(history[0].content, "base");
+        assert!(append_saved_context(&mut request[1..], "extra", 0, |_| Some(1)).is_none());
     }
 
     #[test]

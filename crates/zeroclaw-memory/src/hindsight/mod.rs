@@ -1,5 +1,6 @@
 //! Exclusive remote memory backend. The local queue holds pending text until delivery completes.
 pub mod client;
+mod context;
 pub mod delivery;
 pub mod ledger;
 pub mod queue;
@@ -601,6 +602,33 @@ impl Memory for HindsightMemory {
     fn name(&self) -> &str {
         "hindsight"
     }
+    async fn saved_context(
+        &self,
+        scope: Option<&PrincipalScope>,
+    ) -> anyhow::Result<Option<String>> {
+        let config = self.policy()?;
+        if !config.auto_recall
+            || config.mental_model_context_max_chars == 0
+            || config.mental_models.is_empty()
+        {
+            return Ok(None);
+        }
+        let admitted;
+        let scope = match scope {
+            Some(scope) => scope,
+            None => {
+                admitted = self.admitted_scope()?;
+                &admitted
+            }
+        };
+        // One deadline for the whole set, even if the service stalls mid-read.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(config.request_timeout_secs),
+            self.mental_model_context(scope, &config),
+        )
+        .await?
+    }
+
     async fn recall_context(
         &self,
         query: &str,

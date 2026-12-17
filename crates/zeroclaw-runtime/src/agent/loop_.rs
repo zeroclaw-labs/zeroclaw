@@ -8387,6 +8387,12 @@ mod tests {
         fn name(&self) -> &str {
             "static-recall"
         }
+        async fn saved_context(
+            &self,
+            _scope: Option<&zeroclaw_api::memory_traits::PrincipalScope>,
+        ) -> anyhow::Result<Option<String>> {
+            Ok(Some("\n\nsaved fixture context".into()))
+        }
         async fn store(
             &self,
             _key: &str,
@@ -8486,9 +8492,13 @@ mod tests {
         async fn run_case(
             mem: &dyn zeroclaw_memory::Memory,
             origin: zeroclaw_api::ingress::TurnOrigin,
+            expect_saved: bool,
         ) -> (String, Vec<(Option<String>, bool)>) {
-            let model_provider = ScriptedModelProvider::from_text_responses(vec!["done"]);
-            let mut history = vec![ChatMessage::user("what server?".to_string())];
+            let model_provider = RecordingModelProvider::new();
+            let mut history = vec![
+                ChatMessage::system("base"),
+                ChatMessage::user("what server?"),
+            ];
             let tools_registry =
                 crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new());
             let observer = RecallCountingObserver::default();
@@ -8559,6 +8569,19 @@ mod tests {
             .await
             .expect("turn should complete");
 
+            let requests = model_provider.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                requests[0]
+                    .iter()
+                    .any(|m| m.role == "system" && m.content.contains("saved fixture context")),
+                expect_saved
+            );
+            assert!(
+                history
+                    .iter()
+                    .all(|m| !m.content.contains("saved fixture context"))
+            );
             let user_msg = history
                 .iter()
                 .find(|m| m.role == "user")
@@ -8577,6 +8600,7 @@ mod tests {
         let (msg, recalls) = run_case(
             &StaticRecallMemory,
             zeroclaw_api::ingress::TurnOrigin::Interactive,
+            true,
         )
         .await;
         assert!(msg.starts_with(zeroclaw_memory::MEMORY_CONTEXT_OPEN));
@@ -8589,6 +8613,7 @@ mod tests {
         let (msg, recalls) = run_case(
             &StaticRecallMemory,
             zeroclaw_api::ingress::TurnOrigin::SubTurn,
+            false,
         )
         .await;
         assert_eq!(msg, "what server?");
@@ -8598,6 +8623,7 @@ mod tests {
         let (msg, recalls) = run_case(
             &FailingRecallMemory,
             zeroclaw_api::ingress::TurnOrigin::Interactive,
+            false,
         )
         .await;
         assert_eq!(msg, "what server?");
@@ -16999,6 +17025,12 @@ This is an example, not an invocation."#;
     impl zeroclaw_memory::Memory for FailingRecallMemory {
         fn name(&self) -> &str {
             "failing-recall"
+        }
+        async fn saved_context(
+            &self,
+            _scope: Option<&zeroclaw_api::memory_traits::PrincipalScope>,
+        ) -> anyhow::Result<Option<String>> {
+            anyhow::bail!("fixture service unavailable")
         }
         async fn store(
             &self,

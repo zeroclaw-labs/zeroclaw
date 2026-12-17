@@ -309,6 +309,13 @@ impl Memory for RetrievalPipeline {
         self.memory.name()
     }
 
+    async fn saved_context(
+        &self,
+        scope: Option<&PrincipalScope>,
+    ) -> anyhow::Result<Option<String>> {
+        self.memory.saved_context(scope).await
+    }
+
     // Private recalls bypass the shared-plane hot cache. Its key has no
     // principal dimension, so caching them there would cross owner boundaries.
     async fn store_for_principal(

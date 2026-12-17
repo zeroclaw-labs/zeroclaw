@@ -22,6 +22,8 @@ pub(crate) struct ServerState {
     operation: Option<String>,
     pub(crate) status: String,
     has_model: bool,
+    pub(crate) model_reads: Vec<String>,
+    pub(crate) page: Option<String>,
     refresh_posts: usize,
     refresh_status: String,
 }
@@ -132,6 +134,12 @@ impl FaultApi {
                 } else if method == "DELETE" && path.contains("/documents/") {
                     s.deletes += 1;
                     (200, serde_json::json!({"document_deleted":1}))
+                } else if method == "GET" && path.contains("/mental-models/") {
+                    s.model_reads.push(path.to_string());
+                    match &s.page {
+                        Some(text) => (200, serde_json::json!({"content":text})),
+                        None => (404, serde_json::json!({})),
+                    }
                 } else if path.ends_with("/mental-models") {
                     let items = if s.has_model {
                         vec![serde_json::json!({"id":"fixture-model"})]

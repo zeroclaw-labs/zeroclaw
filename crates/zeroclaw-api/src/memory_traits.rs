@@ -338,6 +338,16 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
         None
     }
 
+    /// Optional saved background knowledge for a single model turn. The result
+    /// is untrusted data, never transcript content. A bound owner takes precedence
+    /// over a supplied scope. Unbound backends must establish their own authority.
+    async fn saved_context(
+        &self,
+        _scope: Option<&PrincipalScope>,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Automatic prompt retrieval, with the current question separate from
     /// bounded immediate context. Legacy backends retain ordinary recall.
     async fn recall_context(
