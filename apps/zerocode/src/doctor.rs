@@ -343,7 +343,8 @@ impl Doctor {
                 self.cycle_filter_next();
             }
             MouseEventKind::Down(MouseButton::Left) if in_list => {
-                if let Some(idx) = mouse::list_click_index(
+                if let Some(idx) = mouse::panel_list_click_index(
+                    col,
                     row,
                     self.last_list_area,
                     self.list_state.offset(),

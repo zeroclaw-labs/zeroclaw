@@ -1853,7 +1853,17 @@ impl SopPane {
             })
             .unwrap_or_default();
 
+        struct WireMarker {
+            from: u32,
+            to: u32,
+            role: FlowRole,
+            port: Option<usize>,
+            mx: u16,
+            my: u16,
+        }
+
         let slots = layout_slots(&graph.layout, inner, self.pan_x, self.pan_y);
+        let mut pending_wire_markers: Vec<WireMarker> = Vec::new();
 
         for wire in graph.wires.iter().filter(|w| w.class == PinClass::Flow) {
             let (Some(from), Some(to)) = (slots.get(&wire.from_step), slots.get(&wire.to_step))
@@ -1909,10 +1919,14 @@ impl SopPane {
                 _ => None,
             };
             if in_rect(mx, my, inner) {
-                let rect = Rect::new(mx, my, 1, 1);
-                f.render_widget(Paragraph::new(Span::styled("✕", theme::dim_style())), rect);
-                self.wire_rects
-                    .push((wire.from_step, wire.to_step, role, port, rect));
+                pending_wire_markers.push(WireMarker {
+                    from: wire.from_step,
+                    to: wire.to_step,
+                    role,
+                    port,
+                    mx,
+                    my,
+                });
             }
         }
 
@@ -1996,6 +2010,29 @@ impl SopPane {
                     )),
                     hint,
                 );
+            }
+        }
+
+        // Only render and register wire disconnect markers on visible cells
+        // that are not covered by a node card or its wiring controls.
+        for marker in pending_wire_markers {
+            let covered = self
+                .node_rects
+                .iter()
+                .any(|(_, r)| in_rect(marker.mx, marker.my, *r))
+                || self
+                    .handle_rects
+                    .iter()
+                    .any(|(_, _, _, r)| in_rect(marker.mx, marker.my, *r))
+                || self
+                    .add_rects
+                    .iter()
+                    .any(|(_, _, _, r)| in_rect(marker.mx, marker.my, *r));
+            if in_rect(marker.mx, marker.my, inner) && !covered {
+                let rect = Rect::new(marker.mx, marker.my, 1, 1);
+                f.render_widget(Paragraph::new(Span::styled("✕", theme::dim_style())), rect);
+                self.wire_rects
+                    .push((marker.from, marker.to, marker.role, marker.port, rect));
             }
         }
     }
@@ -2663,6 +2700,115 @@ mod tests {
         assert_eq!(
             Some(cells[(second.x, second.y)].bg),
             crate::theme::panel_surface_style().bg
+        );
+    }
+
+    #[tokio::test]
+    async fn editor_excludes_wire_disconnect_target_covered_by_middle_card() {
+        use super::{SopDraft, SopEditorState, in_rect, wire_midpoint};
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(8);
+        let rpc = Arc::new(crate::jsonrpc::RpcOutbound::new(tx));
+        let mut pane = SopPane::new(Arc::new(RpcClient::with_rpc(rpc)));
+        pane.replace_names(vec!["Example".into()]);
+        let draft: SopDraft = serde_json::from_value(serde_json::json!({
+            "name": "Example",
+            "description": "Three-step SOP",
+            "version": "1.0.0",
+            "priority": "normal",
+            "execution_mode": "supervised",
+            "triggers": [],
+            "cooldown_secs": 0,
+            "max_concurrent": 1,
+            "deterministic": false,
+            "steps": [
+                {"number": 1, "title": "First", "body": ""},
+                {"number": 2, "title": "Middle", "body": ""},
+                {"number": 3, "title": "Third", "body": ""}
+            ]
+        }))
+        .unwrap();
+        pane.editor = Some(SopEditorState::from_draft(false, draft));
+        pane.editor_graph = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"step": 1, "title": "First", "inputs": [], "outputs": []},
+                {"step": 2, "title": "Middle", "inputs": [], "outputs": []},
+                {"step": 3, "title": "Third", "inputs": [], "outputs": []}
+            ],
+            "wires": [
+                {"from_step": 1, "to_step": 2, "class": "flow", "flow_role": "sequence"},
+                {"from_step": 1, "to_step": 3, "class": "flow", "flow_role": "failure"}
+            ],
+            "layout": {
+                "positions": [
+                    {"step": 1, "col": 0, "row": 0},
+                    {"step": 2, "col": 1, "row": 0},
+                    {"step": 3, "col": 2, "row": 0}
+                ]
+            }
+        }))
+        .unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        terminal
+            .draw(|frame| pane.render(frame, frame.area()))
+            .unwrap();
+
+        let card1 = pane
+            .node_rects
+            .iter()
+            .find(|(s, _)| *s == 1)
+            .expect("card 1")
+            .1;
+        let card2 = pane
+            .node_rects
+            .iter()
+            .find(|(s, _)| *s == 2)
+            .expect("card 2")
+            .1;
+        let card3 = pane
+            .node_rects
+            .iter()
+            .find(|(s, _)| *s == 3)
+            .expect("card 3")
+            .1;
+        let (mx, my) = wire_midpoint(card1, card3);
+        assert!(
+            in_rect(mx, my, card2),
+            "failure wire midpoint ({mx}, {my}) should fall inside middle card {card2:?}"
+        );
+        assert!(
+            !pane
+                .wire_rects
+                .iter()
+                .any(|(from, to, ..)| *from == 1 && *to == 3),
+            "covered failure wire midpoint must not register a hidden disconnect target"
+        );
+        assert!(
+            pane.wire_rects
+                .iter()
+                .any(|(from, to, ..)| *from == 1 && *to == 2),
+            "uncovered sequence wire midpoint should remain registered"
+        );
+
+        pane.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: mx,
+            row: my,
+            modifiers: KeyModifiers::NONE,
+        })
+        .await;
+
+        assert_eq!(
+            pane.editor.as_ref().map(|e| e.step_cursor),
+            Some(1),
+            "clicking the middle card at the old wire midpoint must select step 2"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "clicking the middle card must not send a wire disconnect RPC"
         );
     }
 

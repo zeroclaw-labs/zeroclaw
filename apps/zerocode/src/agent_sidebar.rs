@@ -722,9 +722,13 @@ impl AgentSidebar {
                 if !picker.selectable() {
                     return None;
                 }
-                if let Some(idx) =
-                    mouse::list_click_index(row, picker.modal_rect, 0, picker.aliases.len())
-                {
+                if let Some(idx) = mouse::panel_list_click_index(
+                    col,
+                    row,
+                    picker.modal_rect,
+                    0,
+                    picker.aliases.len(),
+                ) {
                     picker.state.cursor = idx;
                     if picker.double_click.click(col, row) {
                         let event = Self::picker_confirm(picker);

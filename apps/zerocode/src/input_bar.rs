@@ -1171,16 +1171,17 @@ impl InputBarState {
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                // Row 0 and the last row are the borders.
-                let inner_top = area.y + 1;
-                let inner_bottom = area.y + area.height.saturating_sub(1);
-                if mouse.row >= inner_top && mouse.row < inner_bottom {
-                    let index = self.autocomplete_scroll + usize::from(mouse.row - inner_top);
-                    if let Some(choice) = self.autocomplete_matches.get(index).cloned() {
-                        self.autocomplete_index = Some(index);
-                        self.apply_autocomplete_choice(&choice);
-                        self.dismiss_autocomplete();
-                    }
+                if let Some(index) = mouse::panel_list_click_index(
+                    mouse.column,
+                    mouse.row,
+                    area,
+                    self.autocomplete_scroll,
+                    self.autocomplete_matches.len(),
+                ) && let Some(choice) = self.autocomplete_matches.get(index).cloned()
+                {
+                    self.autocomplete_index = Some(index);
+                    self.apply_autocomplete_choice(&choice);
+                    self.dismiss_autocomplete();
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -4887,6 +4888,14 @@ mod tests {
                 .any(|y| matches!(popup_buf[(popup_area.right() - 1, y)].symbol(), "░" | "█")),
             "overflowing autocomplete popup should render a hatched scroll track"
         );
+        // Clicking the right scrollbar track or left inset must be consumed
+        // by the popup without applying a completion or dismissing it.
+        assert!(bar.handle_mouse(left_click(popup_area.right() - 1, popup_area.y + 1)));
+        assert!(bar.autocomplete_active);
+        assert_eq!(bar.input(), "/");
+        assert!(bar.handle_mouse(left_click(popup_area.x, popup_area.y + 1)));
+        assert!(bar.autocomplete_active);
+        assert_eq!(bar.input(), "/");
 
         let mut manager_bar = input_bar_with_shared_commands();
         for index in 0..10 {

@@ -1884,7 +1884,8 @@ impl Logs {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if in_list
-                    && let Some(idx) = mouse::list_click_index(
+                    && let Some(idx) = mouse::panel_list_click_index(
+                        col,
                         row,
                         self.last_list_area,
                         self.list_state.offset(),

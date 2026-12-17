@@ -1709,7 +1709,8 @@ impl App {
                 // rows resolve through the draw-time `last_section_rows` map so
                 // group headers are dead zones rather than off-by-N selections.
                 if mouse::in_rect(mouse.column, mouse.row, self.last_section_pane_area) {
-                    if let Some(pos) = mouse::list_click_index(
+                    if let Some(pos) = mouse::panel_list_click_index(
+                        mouse.column,
                         mouse.row,
                         self.last_section_list_area,
                         self.last_section_list_offset,
@@ -1757,12 +1758,10 @@ impl App {
                 }
 
                 // List area click.
-                if mouse::in_rect(mouse.column, mouse.row, self.last_main_area)
-                    && mouse.column > self.last_main_area.x
-                    && mouse.column < self.last_main_area.right().saturating_sub(1)
-                {
+                if mouse::in_rect(mouse.column, mouse.row, self.last_main_area) {
                     let count = self.visible_count();
-                    if let Some(pos) = mouse::list_click_index(
+                    if let Some(pos) = mouse::panel_list_click_index(
+                        mouse.column,
                         mouse.row,
                         self.last_main_area,
                         self.last_list_offset,
@@ -1863,7 +1862,8 @@ impl App {
                     return idx < current;
                 }
                 if in_rect(mouse.column, mouse.row, self.last_section_pane_area) {
-                    return crate::mouse::list_click_index(
+                    return crate::mouse::panel_list_click_index(
+                        mouse.column,
                         mouse.row,
                         self.last_section_list_area,
                         self.last_section_list_offset,

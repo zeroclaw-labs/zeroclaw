@@ -5504,7 +5504,9 @@ impl Chat {
                 }
 
                 let item_count = state.model_picker.item_count();
-                if let Some(idx) = mouse::list_click_index(row, modal_rect, 0, item_count) {
+                if let Some(idx) =
+                    mouse::panel_list_click_index(col, row, modal_rect, 0, item_count)
+                {
                     if let Some(picker) = state.model_picker.picker_mut() {
                         picker.cursor = idx;
                     }
@@ -6078,7 +6080,8 @@ impl Chat {
                     MouseEventKind::Down(MouseButton::Left)
                         if mouse::in_rect(mouse.column, mouse.row, overlay_area) =>
                     {
-                        if let Some(idx) = mouse::list_click_index(
+                        if let Some(idx) = mouse::panel_list_click_index(
+                            mouse.column,
                             mouse.row,
                             click_area,
                             list_state.offset(),
@@ -6210,7 +6213,8 @@ impl Chat {
                             state.session_overlay = SessionOverlay::None;
                         } else {
                             let count = sessions.len();
-                            if let Some(idx) = mouse::list_click_index(
+                            if let Some(idx) = mouse::panel_list_click_index(
+                                col,
                                 row,
                                 overlay_area,
                                 list_state.offset(),

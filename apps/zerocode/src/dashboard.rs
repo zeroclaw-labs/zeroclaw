@@ -2705,8 +2705,8 @@ impl Dashboard {
                 }
 
                 if self.tab == Tab::Overview
-                    && mouse::in_rect(col, row, self.overview_agents_area)
-                    && let Some(idx) = mouse::list_click_index(
+                    && let Some(idx) = mouse::panel_list_click_index(
+                        col,
                         row,
                         self.overview_agents_area,
                         0,
@@ -2742,7 +2742,7 @@ impl Dashboard {
                     let list_area = self.list_area;
                     let state = self.active_list_state_mut();
                     if let Some(idx) =
-                        mouse::list_click_index(row, list_area, state.offset(), count)
+                        mouse::panel_list_click_index(col, row, list_area, state.offset(), count)
                     {
                         state.select(Some(idx));
                         if self.detail_open {

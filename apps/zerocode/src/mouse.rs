@@ -69,6 +69,25 @@ pub(crate) fn visible_list_index(
     (index < count).then_some(index)
 }
 
+/// Resolve a click inside a framed or inset panel list (`panel_area`),
+/// excluding its top heading, bottom inset, left inset, and right scroll-track
+/// column.
+pub(crate) fn panel_list_click_index(
+    col: u16,
+    row: u16,
+    panel_area: Rect,
+    offset: usize,
+    count: usize,
+) -> Option<usize> {
+    visible_list_index(
+        col,
+        row,
+        panel_area.inner(ratatui::layout::Margin::new(1, 1)),
+        offset,
+        count,
+    )
+}
+
 /// Compute a new selection index after a scroll event, clamped to
 /// `[0, item_count - 1]`.
 pub(crate) fn list_scroll(
@@ -297,5 +316,17 @@ mod tests {
         assert!(help_hint_click(area.x + 5, bottom, area), "within hint");
         assert!(!help_hint_click(area.x + 20, bottom, area), "past hint");
         assert!(!help_hint_click(area.x, bottom - 1, area), "wrong row");
+    }
+
+    #[test]
+    fn panel_list_click_index_excludes_insets_and_scroll_track() {
+        use super::panel_list_click_index;
+        let area = Rect::new(4, 2, 20, 6);
+        assert_eq!(panel_list_click_index(4, 3, area, 0, 10), None);
+        assert_eq!(panel_list_click_index(23, 3, area, 0, 10), None);
+        assert_eq!(panel_list_click_index(5, 2, area, 0, 10), None);
+        assert_eq!(panel_list_click_index(5, 7, area, 0, 10), None);
+        assert_eq!(panel_list_click_index(5, 3, area, 2, 10), Some(2));
+        assert_eq!(panel_list_click_index(22, 6, area, 2, 10), Some(5));
     }
 }
