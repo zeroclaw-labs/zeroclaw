@@ -4027,6 +4027,7 @@ impl App {
             ConfigMutation::Delete { path, key, costs } => {
                 match self.rpc.config_map_key_delete(&path, &key).await {
                     Ok(result) => {
+                        let warnings = result.cleanup_warnings();
                         if result.deleted {
                             self.application_feedback.record_saved(
                                 format!("{}.{}", result.path, result.key),
@@ -4082,9 +4083,7 @@ impl App {
                                 }
                             }
                         };
-                        if let Some(warnings) =
-                            result.warnings.filter(|warnings| !warnings.is_empty())
-                        {
+                        if !warnings.is_empty() {
                             status.push('\n');
                             status.push_str(&crate::i18n::t_args(
                                 "zc-config-confirm-warnings",
@@ -12519,6 +12518,61 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "serialize process-wide keymap overrides during asynchronous handler tests"
+    )]
+    async fn config_confirmation_reports_owned_state_cleanup_warnings_from_agent_delete() {
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::keymap::overrides::reset();
+        // An agent delete reports cleanup it could not finish inside the
+        // owned-state report, which is the shape the daemon sends.
+        let (mut manager, _requests) =
+            confirmation_manager(|request| match request["method"].as_str().unwrap() {
+                "config/map-key-delete" => Ok(serde_json::json!({
+                    "path": request["params"]["path"],
+                    "key": request["params"]["key"],
+                    "deleted": true,
+                    "owned_state": {
+                        "memory_purged": 0,
+                        "knowledge_purged": 0,
+                        "cron_removed": 0,
+                        "acp_removed": 0,
+                        "sessions_cleared": 0,
+                        "control_plane_tasks_removed": 0,
+                        "archived_to": null,
+                        "warnings": ["memory backend unavailable: locked"]
+                    }
+                })),
+                _ => confirmation_response(request),
+            });
+        prepare_alias_confirmation(&mut manager);
+        let mut term = confirmation_term();
+        manager
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                &mut term,
+            )
+            .await
+            .unwrap();
+        draw_and_arm_mutation_dialog(&mut manager);
+        manager
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut term)
+            .await
+            .unwrap();
+        let Some(ConfigMutationDialog::Outcome {
+            message: status, ..
+        }) = manager.mutation_dialog.as_ref()
+        else {
+            panic!("expected readable outcome");
+        };
+        assert!(status.contains("Deleted"));
+        assert!(status.contains("memory backend unavailable: locked"));
     }
 
     #[tokio::test]
