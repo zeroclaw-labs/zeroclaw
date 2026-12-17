@@ -58,7 +58,7 @@ Each agent has its own `Arc<dyn Memory>` instance. The factory (`zeroclaw_memory
 
 Cross-backend cross-agent memory is not supported: the schema validator at config load rejects `read_memory_from` entries that point at a sibling on a different backend. Category grants are exact-match and non-transitive; an unknown category matches no rows.
 
-On SQLite, `memory.policy.max_entries_per_namespace` and `memory.policy.max_entries_per_category` limit new entries. Updating an active key for the same owner keeps its slot in each unchanged scope. Moving a note into another category or namespace requires space in the destination. Read-only namespaces still reject updates.
+SQLite, Postgres, and Lucid's local SQLite store update an existing key for the same owner in place. Lucid's remote service has no agent IDs. An active entry keeps its slot in each unchanged scope. SQLite enforces `memory.policy.max_entries_per_namespace` and `memory.policy.max_entries_per_category` when adding an entry or moving it into a new namespace or category. Postgres and Lucid currently report zero entries per scope, so these limits do not restrict writes there. Read-only namespaces still reject updates.
 
 ## Rename and delete lifecycle
 

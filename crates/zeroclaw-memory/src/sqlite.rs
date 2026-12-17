@@ -1644,6 +1644,10 @@ impl Memory for SqliteMemory {
         "sqlite"
     }
 
+    fn upserts_by_owner_and_key(&self) -> bool {
+        true
+    }
+
     fn refresh_embedder(
         &self,
         model_provider: &str,

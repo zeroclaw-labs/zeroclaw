@@ -375,6 +375,10 @@ impl Memory for LucidMemory {
         "lucid"
     }
 
+    fn upserts_by_owner_and_key(&self) -> bool {
+        self.local.upserts_by_owner_and_key()
+    }
+
     fn refresh_embedder(
         &self,
         model_provider: &str,
@@ -839,6 +843,33 @@ exit 1
         let tmp = TempDir::new().unwrap();
         let memory = test_memory(tmp.path(), "nonexistent-lucid-binary".to_string());
         assert_eq!(memory.name(), "lucid");
+    }
+
+    #[tokio::test]
+    async fn quota_update_lucid_uses_local_upserts_without_scope_counts() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let memory = crate::ScannedMemory::new(
+            test_memory(tmp.path(), "nonexistent-lucid-binary".into()),
+            &zeroclaw_config::schema::MemoryPolicyConfig {
+                max_entries_per_category: 1,
+                max_entries_per_namespace: 1,
+                ..Default::default()
+            },
+        );
+        assert!(memory.upserts_by_owner_and_key());
+        for value in ["first", "second"] {
+            memory
+                .store("plan", value, MemoryCategory::Core, None)
+                .await?;
+        }
+        assert_eq!(memory.count().await?, 1);
+        assert_eq!(memory.get("plan").await?.unwrap().content, "second");
+        assert_eq!(memory.count_in_scope(Some("default"), None).await?, 0);
+        memory
+            .store("new", "other", MemoryCategory::Core, None)
+            .await?;
+        assert_eq!(memory.count().await?, 2);
+        Ok(())
     }
 
     #[tokio::test]

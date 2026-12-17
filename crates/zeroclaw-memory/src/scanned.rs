@@ -232,16 +232,15 @@ impl<M: Memory> ScannedMemory<M> {
         category: &MemoryCategory,
         owner: WriteOwner<'_>,
     ) -> anyhow::Result<()> {
-        use zeroclaw_api::attribution::{MemoryKind, Role};
-
         let namespace = namespace.unwrap_or("default");
         let enforcer = PolicyEnforcer::new(&self.policy);
-        // SQLite upserts by owner and key. An unscoped get may find another
-        // agent's row, and append-only backends cannot reuse a slot.
+        // SQLite, Postgres and Lucid's local SQLite store upsert by owner and key.
+        // An unscoped lookup could credit another agent's row. Only SQLite
+        // currently implements scope counts for enforcing the limits.
         let existing = if (self.policy.max_entries_per_namespace > 0
             || self.policy.max_entries_per_category > 0)
             && !enforcer.is_read_only(namespace)
-            && self.inner.role() == Role::Memory(MemoryKind::Sqlite)
+            && self.inner.upserts_by_owner_and_key()
         {
             match owner {
                 WriteOwner::Agent(Some(id)) => self.inner.get_for_agent(key, id).await?,
@@ -594,6 +593,10 @@ impl<M: Memory> Memory for ScannedMemory<M> {
             });
         }
         self.inner.store_procedural(&processed, session_id).await
+    }
+
+    fn upserts_by_owner_and_key(&self) -> bool {
+        self.inner.upserts_by_owner_and_key()
     }
 
     async fn count_in_scope(
@@ -1223,9 +1226,12 @@ mod tests {
         assert_eq!(exported[0].key, "held");
     }
 
+    #[derive(Default)]
     struct OrderedMemory {
         entries: Vec<MemoryEntry>,
         limits: Arc<Mutex<Vec<usize>>>,
+        upserts: bool,
+        lookups: Mutex<Vec<String>>,
     }
 
     impl ::zeroclaw_api::attribution::Attributable for OrderedMemory {
@@ -1244,6 +1250,23 @@ mod tests {
     impl Memory for OrderedMemory {
         fn name(&self) -> &str {
             "ordered"
+        }
+
+        fn upserts_by_owner_and_key(&self) -> bool {
+            self.upserts
+        }
+
+        async fn count_in_scope(
+            &self,
+            namespace: Option<&str>,
+            category: Option<&MemoryCategory>,
+        ) -> anyhow::Result<u64> {
+            Ok(self
+                .entries
+                .iter()
+                .filter(|e| namespace.is_none_or(|ns| e.namespace == ns))
+                .filter(|e| category.is_none_or(|cat| &e.category == cat))
+                .count() as u64)
         }
 
         async fn store(
@@ -1268,8 +1291,9 @@ mod tests {
             Ok(self.entries.iter().take(limit).cloned().collect())
         }
 
-        async fn get(&self, _key: &str) -> anyhow::Result<Option<MemoryEntry>> {
-            Ok(None)
+        async fn get(&self, key: &str) -> anyhow::Result<Option<MemoryEntry>> {
+            self.lookups.lock().unwrap().push(key.to_owned());
+            Ok(self.entries.iter().find(|entry| entry.key == key).cloned())
         }
 
         async fn list(
@@ -1344,6 +1368,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quota_update_requires_opt_in_and_a_limit() -> anyhow::Result<()> {
+        async fn check(mem: &ScannedMemory<OrderedMemory>) -> anyhow::Result<()> {
+            mem.enforce_policy("plan", None, &MemoryCategory::Core, WriteOwner::Agent(None))
+                .await
+        }
+
+        assert!(!crate::NoneMemory::default().upserts_by_owner_and_key());
+        let mut entry = test_entry("plan", "first");
+        entry.agent_id = Some("default".into());
+        let mut mem = ScannedMemory::new(
+            OrderedMemory {
+                entries: vec![entry],
+                ..Default::default()
+            },
+            &MemoryPolicyConfig {
+                max_entries_per_category: 1,
+                ..Default::default()
+            },
+        );
+        let err = check(&mem).await.unwrap_err();
+        assert!(err.to_string().contains("category quota exceeded"));
+        assert!(mem.inner.lookups.lock().unwrap().is_empty());
+
+        mem.inner.upserts = true;
+        mem.policy.max_entries_per_category = 0;
+        check(&mem).await?;
+        assert!(mem.inner.lookups.lock().unwrap().is_empty());
+
+        mem.policy.max_entries_per_category = 1;
+        check(&mem).await?;
+        assert_eq!(*mem.inner.lookups.lock().unwrap(), ["plan"]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn recall_refills_after_filtering_flagged_rows() {
         let limits = Arc::new(Mutex::new(Vec::new()));
         let inner = OrderedMemory {
@@ -1352,6 +1411,7 @@ mod tests {
                 test_entry("safe", "safe gadget note"),
             ],
             limits: limits.clone(),
+            ..Default::default()
         };
         let mem = ScannedMemory::new(inner, &policy("on", "block-on-read"));
 
