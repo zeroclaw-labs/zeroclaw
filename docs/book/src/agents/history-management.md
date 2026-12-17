@@ -139,7 +139,8 @@ stored with the breadcrumb in the session history.
 A [summary compaction](#summary-compaction) counts as a trim here. Its summary
 takes the breadcrumb's place and the text follows it: the text this turn sent,
 or else the text the breadcrumb already carried. The text is not part of what
-the summarizer reads.
+the summarizer reads. Beside a summary, a `</summary>` in the text is written as
+`&lt;/summary>`, because that marker ends the summary.
 
 Nothing is added to requests until a trim happens. The trim has already changed
 the start of the request at that point, so the text costs no extra prompt-cache

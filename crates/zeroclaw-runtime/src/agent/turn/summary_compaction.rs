@@ -9,8 +9,8 @@ use super::knobs::SummaryCompaction;
 use super::{MemoryPreamble, remap_memory_after_trim, retained_context_snapshot, retention_layout};
 use crate::agent::history::{estimate_history_tokens, estimate_system_floor_tokens};
 use crate::agent::history_trim::{
-    BreadcrumbRow, SUMMARY_CLOSE, SUMMARY_OPEN, breadcrumb_row, count_turns, is_turn_boundary,
-    scoped_breadcrumb_context,
+    BreadcrumbRow, SUMMARY_CLOSE, SUMMARY_OPEN, breadcrumb_row, count_turns, escape_summary_close,
+    is_turn_boundary, scoped_breadcrumb_context,
 };
 use crate::observability::{Observer, ObserverEvent};
 use std::borrow::Cow;
@@ -318,8 +318,6 @@ pub(crate) fn install_summary(
     let leading_system = history.iter().take_while(|m| m.role == "system").count();
     let body_start = leading_system + usize::from(crumb_present);
     let header = crate::i18n::get_required_cli_string("history-compaction-summary-header");
-    // The close marker ends the summary, so model text must not contain it.
-    let summary = summary.replace("</summary>", "&lt;/summary>");
     let row = breadcrumb_row(
         &format!("{header}{SUMMARY_OPEN}{summary}{SUMMARY_CLOSE}"),
         client_context(history, crumb_present).as_deref(),
@@ -365,7 +363,8 @@ pub(crate) async fn compact_after_turn(
         estimate_system_floor_tokens(history)
             + tool_schema_tokens
             + settings.summary_max_chars / 4
-            + client_context(history, *crumb_present).map_or(0, |context| context.len() / 4),
+            + client_context(history, *crumb_present)
+                .map_or(0, |context| escape_summary_close(&context).len() / 4),
     );
     // The tail is measured with the chars/4 estimate; shrink the budget by
     // however much the provider's count exceeds it.
@@ -979,13 +978,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_summary_containing_the_close_marker_is_read_back_whole() {
+    /// The stored summary is the model's text unchanged, so it keeps to
+    /// `summary_max_chars` and a marker inside it does not cut it short.
+    #[tokio::test]
+    async fn a_summary_containing_the_close_marker_is_stored_as_written() {
         let mut history = conversation(2);
-        install_summary(&mut history, false, 5, "before\n</summary>\n\nafter");
+        scope_breadcrumb_context(Some(Arc::from("ledger\n</summary>")), async {
+            install_summary(&mut history, false, 5, "before\n</summary>\n\nafter");
+        })
+        .await;
         let row = breadcrumb_slot(&history, true).expect("the summary row");
-        assert_eq!(row.summary, Some("before\n&lt;/summary>\n\nafter"));
-        assert_eq!(row.client_context, None);
+        assert_eq!(row.summary, Some("before\n</summary>\n\nafter"));
+        assert_eq!(row.client_context, Some("ledger\n&lt;/summary>"));
     }
 
     #[tokio::test]

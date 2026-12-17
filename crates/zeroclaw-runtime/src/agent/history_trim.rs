@@ -709,13 +709,9 @@ impl<'a> BreadcrumbRow<'a> {
                 if header.contains('\n') {
                     return None;
                 }
-                // Summaries stored by earlier versions may contain the close
-                // marker themselves, so it has to sit where the block can end.
-                let (end, _) = rest.match_indices(SUMMARY_CLOSE).find(|(at, marker)| {
-                    let after = &rest[at + marker.len()..];
-                    after.is_empty() || after.starts_with(CLIENT_CONTEXT_SEPARATOR)
-                })?;
-                let summary = &rest[..end];
+                // The model's summary may contain the marker, the client
+                // context never does (see `breadcrumb_row`): the last one is real.
+                let summary = &rest[..rest.rfind(SUMMARY_CLOSE)?];
                 let len = header.len() + SUMMARY_OPEN.len() + summary.len() + SUMMARY_CLOSE.len();
                 (len, Some(summary))
             }
@@ -733,9 +729,19 @@ impl<'a> BreadcrumbRow<'a> {
     }
 }
 
+/// The client context as a summary row carries it: without the marker that
+/// ends the summary.
+pub(crate) fn escape_summary_close(context: &str) -> String {
+    context.replace("</summary>", "&lt;/summary>")
+}
+
 /// A breadcrumb-slot row: the runtime's `own` text, then the client's context.
 pub(crate) fn breadcrumb_row(own: &str, client_context: Option<&str>) -> ChatMessage {
     match client_context {
+        Some(context) if own.ends_with(SUMMARY_CLOSE) => ChatMessage::user(format!(
+            "{own}{CLIENT_CONTEXT_SEPARATOR}{}",
+            escape_summary_close(context)
+        )),
         Some(context) => ChatMessage::user(format!("{own}{CLIENT_CONTEXT_SEPARATOR}{context}")),
         None => ChatMessage::user(own),
     }
@@ -1863,17 +1869,28 @@ mod tests {
         let row = breadcrumb_row(&own, Some(&context));
         let parsed = BreadcrumbRow::parse(&row).expect("a summary row");
         assert_eq!(parsed.summary, Some("real"));
-        assert_eq!(parsed.client_context, Some(context.as_str()));
-
-        let stored = user(&format!(
-            "[summarized]{SUMMARY_OPEN}a{SUMMARY_CLOSE}\nb{SUMMARY_CLOSE}"
-        ));
-        let parsed = BreadcrumbRow::parse(&stored).expect("a stored summary row");
-        assert_eq!(parsed.summary, Some("a\n</summary>\nb"));
-        assert_eq!(parsed.client_context, None);
+        assert_eq!(
+            parsed.client_context,
+            Some(escape_summary_close(&context).as_str())
+        );
 
         assert_eq!(BreadcrumbRow::parse(&user("a real question")), None);
         assert_eq!(BreadcrumbRow::parse(&asst(&own)), None);
+    }
+
+    /// A summary may contain the close marker, in any position.
+    #[test]
+    fn a_summary_containing_the_close_marker_is_read_whole() {
+        for summary in ["a\n</summary>\nb", "a\n</summary>\n\nb", "a\n</summary>"] {
+            let own = format!("[summarized]{SUMMARY_OPEN}{summary}{SUMMARY_CLOSE}");
+            for context in [None, Some("client ledger")] {
+                let row = breadcrumb_row(&own, context);
+                let parsed = BreadcrumbRow::parse(&row).expect("a summary row");
+                assert_eq!(parsed.summary, Some(summary));
+                assert_eq!(parsed.client_context, context);
+                assert_eq!(parsed.own, own);
+            }
+        }
     }
 
     #[tokio::test]
