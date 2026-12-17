@@ -1636,6 +1636,9 @@ impl GeminiModelProvider {
                 let mut payload = serde_json::to_value(internal_request)?;
                 if let Some(inner_request) = payload.get_mut("request") {
                     self.merge_provider_extra(inner_request);
+                    if !include_generation_config && let Some(obj) = inner_request.as_object_mut() {
+                        obj.remove("generationConfig");
+                    }
                 }
                 client.post(url).json(&payload).bearer_auth(token)
             }
@@ -1897,12 +1900,12 @@ impl GeminiModelProvider {
             {
                 for marker in attachments {
                     if let Some(rest) = marker.target.strip_prefix("data:")
-                        && let Some(semi_pos) = rest.find(';')
-                        && let Some(b64) = rest[semi_pos + 1..].strip_prefix("base64,")
+                        && let Some((mime_type, after_semi)) = rest.split_once(';')
+                        && let Some(b64) = after_semi.strip_prefix("base64,")
                     {
                         parts.push(Part::Inline {
                             inline_data: InlineData {
-                                mime_type: rest[..semi_pos].to_string(),
+                                mime_type: mime_type.to_string(),
                                 data: b64.to_string(),
                             },
                         });
@@ -4451,7 +4454,7 @@ pub(crate) mod tests {
                 "gemini-2.5-flash",
                 true,
                 Some("my-project"),
-                Some("ya29.test"),
+                Some("test-oauth-bearer-token"),
             )
             .expect("build oauth request")
             .build()
@@ -4469,6 +4472,42 @@ pub(crate) mod tests {
             oauth_body["request"]["safetySettings"][0]["threshold"],
             "BLOCK_NONE"
         );
+
+        // OAuth retry with include_generation_config = false must strip
+        // generationConfig even if provider_extra configured it.
+        let provider_with_gen_extra = GeminiModelProvider::builder("default")
+            .api_key(Some("test-key"))
+            .provider_extra(Some(json!({
+                "generationConfig": {"topP": 0.9},
+                "labels": {"env": "retry-test"}
+            })))
+            .build();
+        let oauth_retry_req = provider_with_gen_extra
+            .build_generate_content_request(
+                &GeminiAuth::ManagedOAuth,
+                "https://example.invalid/v1internal:generateContent",
+                &request,
+                "gemini-2.5-flash",
+                false,
+                Some("my-project"),
+                Some("test-oauth-bearer-token"),
+            )
+            .expect("build oauth retry request")
+            .build()
+            .expect("finalize oauth retry request");
+        let oauth_retry_body: Value = serde_json::from_slice(
+            oauth_retry_req
+                .body()
+                .and_then(|b| b.as_bytes())
+                .expect("oauth retry request body"),
+        )
+        .expect("parse oauth retry body");
+        assert!(
+            oauth_retry_body["request"]
+                .get("generationConfig")
+                .is_none()
+        );
+        assert_eq!(oauth_retry_body["request"]["labels"]["env"], "retry-test");
     }
 
     #[test]
