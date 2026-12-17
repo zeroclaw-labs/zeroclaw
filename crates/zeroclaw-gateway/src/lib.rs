@@ -38,6 +38,7 @@ mod oidc_refresh_handoff;
 pub mod openapi;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_webhook;
+mod port_handoff;
 pub mod principal_gate;
 mod relay_ingress;
 pub mod security_headers;
@@ -868,6 +869,7 @@ impl AppState {
 
 /// Daemon-owned services whose lifecycle matches one supervised gateway run.
 pub struct GatewaySupervision {
+    port_pinned: bool,
     readiness: Option<zeroclaw_runtime::daemon::GatewayReadinessReporter>,
     plugin_webhooks: Arc<zeroclaw_api::webhook::PluginWebhookRegistry>,
     authority: zeroclaw_runtime::LiveConfigAuthority,
@@ -890,12 +892,20 @@ impl GatewaySupervision {
         sop_driver_handles: Option<zeroclaw_runtime::sop::SopDriverHandles>,
     ) -> Self {
         Self {
+            port_pinned: true,
             readiness,
             plugin_webhooks,
             authority,
             sop_driver_handles,
             dashboard_ingress: None,
         }
+    }
+
+    /// An explicit daemon CLI port is authoritative until restart.
+    #[must_use]
+    pub fn with_pinned_port(mut self, pinned: bool) -> Self {
+        self.port_pinned = pinned;
+        self
     }
 
     /// Serve the dashboard connections the relay bridge delivers to
@@ -1042,7 +1052,7 @@ tokio::task_local! {
     static LISTENER_RELEASED: std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>>;
 }
 
-fn release_listener(listener: tokio::net::TcpListener) {
+fn release_listener(listener: port_handoff::ServingPort) {
     drop(listener);
     #[cfg(test)]
     let _ = LISTENER_RELEASED.try_with(|released| {
@@ -1454,6 +1464,7 @@ pub async fn run_gateway_with_plugin_webhooks(
     supervision: GatewaySupervision,
 ) -> Result<()> {
     let GatewaySupervision {
+        port_pinned,
         readiness,
         plugin_webhooks,
         authority,
@@ -2481,6 +2492,7 @@ pub async fn run_gateway_with_plugin_webhooks(
     );
 
     let (owned_shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let supervised = reload_controls.is_some();
     let (shutdown_tx, reload_tx) = reload_controls
         .map(|controls| (controls.shutdown_tx.clone(), Some(controls)))
         .unwrap_or((owned_shutdown_tx, None));
@@ -3054,9 +3066,18 @@ pub async fn run_gateway_with_plugin_webhooks(
     // Hand the listener from the startup health responder to the accept
     // loop below, with the connections it held for the real router.
     let (listener, deferred) = startup_health.into_listener()?;
+    let listener = port_handoff::GatewayListener::new(
+        listener,
+        actual_addr,
+        &config,
+        port_pinned || !supervised || port == 0,
+        shutdown_rx.clone(),
+    );
+    authority.register_gateway_port(&listener)?;
+    let listener = port_handoff::ServingPort(listener);
     let mut deferred = Some(deferred);
 
-    if let Some(readiness) = readiness {
+    if let Some(readiness) = &readiness {
         readiness.report_ready(actual_addr);
     }
 
@@ -3085,7 +3106,7 @@ pub async fn run_gateway_with_plugin_webhooks(
     };
     loop {
         tokio::select! {
-            conn = startup_health::accept_next(&listener, &mut deferred) => {
+            conn = startup_health::accept_next(listener.0.accept(readiness.as_ref()), &mut deferred) => {
                 let (tcp_stream, remote_addr) = match conn {
                     Ok(pair) => pair,
                     Err(e) => match accept_error_action(&e, tls_acceptor.is_some()) {
@@ -17429,6 +17450,267 @@ mod accept_error_tests {
         assert!(!is_recoverable_accept_error(&Error::from(
             ErrorKind::InvalidInput
         )));
+    }
+
+    #[tokio::test]
+    async fn gateway_port_handoff_keeps_the_live_gateway_on_bind_failure() {
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use zeroclaw_runtime::daemon::{GatewayReadinessReporter, GatewayReloadControls};
+
+        let _pricing_binding = crate::PRICING_BINDING_TEST_LOCK.lock().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let original = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old = original.local_addr().unwrap();
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = occupied.local_addr().unwrap();
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("workspace"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        config.gateway.host = old.ip().to_string();
+        config.gateway.port = old.port();
+        config.gateway.require_pairing = false;
+        #[cfg(feature = "a2a")]
+        {
+            config.a2a.server.enabled = true;
+        }
+        let authority = zeroclaw_runtime::LiveConfigAuthority::new_owned(config.clone()).unwrap();
+        let live = authority.live_handle();
+        let before = live.revision();
+        let queue_only = authority.clone();
+        let (shutdown, _) = tokio::sync::watch::channel(false);
+        let (reload, reloaded) = tokio::sync::watch::channel(false);
+        let controls = GatewayReloadControls::standalone(shutdown.clone(), reload);
+        let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel();
+        let readiness = GatewayReadinessReporter::new(move |addr| {
+            let _ = ready_tx.send(addr);
+        });
+        drop(original);
+        let server = zeroclaw_spawn::spawn!(async move {
+            let supervision = crate::GatewaySupervision::new(
+                Some(readiness),
+                std::sync::Arc::new(zeroclaw_api::webhook::PluginWebhookRegistry::new()),
+                authority,
+                None,
+            );
+            assert!(supervision.port_pinned);
+            crate::run_gateway_with_plugin_webhooks(
+                "127.0.0.1",
+                old.port(),
+                config,
+                None,
+                Some(controls),
+                None,
+                None,
+                None,
+                None,
+                None,
+                supervision.with_pinned_port(false),
+            )
+            .await
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(15), ready_rx.recv())
+                .await
+                .unwrap(),
+            Some(old)
+        );
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let edit = || {
+            client
+                .put(format!("http://{old}/api/config/prop"))
+                .json(&serde_json::json!({"path": "gateway.port", "value": destination.port()}))
+                .send()
+        };
+        assert!(
+            client
+                .get(format!("http://{old}/health"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let blocked = edit().await.unwrap();
+        assert!(
+            !blocked.status().is_success(),
+            "occupied port must fail before persistence"
+        );
+        assert_eq!(before, live.revision());
+        assert!(!tmp.path().join("config.toml").exists());
+        assert!(
+            client
+                .get(format!("http://{old}/health"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        // A live keep-alive connection can finish after the handover.
+        // The first response proves it left the listen backlog.
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let mut held =
+            tokio::io::BufReader::new(tokio::net::TcpStream::connect(old).await.unwrap());
+        held.get_mut()
+            .write_all(b"HEAD /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut header = String::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !header.ends_with("\r\n\r\n") {
+                assert!(held.read_line(&mut header).await.unwrap() > 0);
+            }
+        })
+        .await
+        .unwrap();
+        assert!(header.starts_with("HTTP/1.1 200"));
+        held.get_mut()
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .unwrap();
+        drop(occupied);
+        let moved = edit().await.unwrap();
+        assert!(
+            moved.status().is_success(),
+            "{}",
+            moved.text().await.unwrap()
+        );
+        assert_eq!(live.read().gateway.port, destination.port());
+        assert!(before.same_epoch(&live.revision()));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), ready_rx.recv())
+                .await
+                .unwrap(),
+            Some(destination)
+        );
+        let status: serde_json::Value = client
+            .get(format!("http://{destination}/api/config/reload-status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["pending_reload"], false);
+        assert!(
+            status["application"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(
+                    |record| record["path"] == serde_json::json!(["gateway", "port"])
+                        && record["revision"] == status["application"]["published_revision"]
+                        && record["target"]["kind"] == "daemon"
+                        && record["outcome"] == "applied_live"
+                )
+        );
+        assert!(tokio::net::TcpStream::connect(old).await.is_err());
+        held.get_mut()
+            .write_all(b"Connection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response_text = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            held.read_to_string(&mut response_text),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(response_text.starts_with("HTTP/1.1 200"));
+        let current: serde_json::Value = client
+            .get(format!("http://{destination}/api/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(current["gateway_port"], destination.port());
+        #[cfg(feature = "a2a")]
+        {
+            let url = format!("http://{destination}/.well-known/agents-card.json");
+            let card = client.get(&url).send().await.unwrap().text().await.unwrap();
+            assert!(card.contains(&url), "{card}");
+        }
+        let response = client
+            .get(format!("http://{destination}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let back = client
+            .put(format!("http://{destination}/api/config/prop"))
+            .json(&serde_json::json!({"path": "gateway.port", "value": old.port()}))
+            .send()
+            .await
+            .unwrap();
+        assert!(back.status().is_success(), "{}", back.text().await.unwrap());
+        assert!(tokio::net::TcpStream::connect(old).await.is_ok());
+        assert!(tokio::net::TcpStream::connect(destination).await.is_err());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), ready_rx.recv())
+                .await
+                .unwrap(),
+            Some(old)
+        );
+        assert!(!*reloaded.borrow());
+        // Simulate a prior publication with no socket activation. Reverting
+        // it over HTTP must reuse the socket, not bind over its own address.
+        {
+            let commit = queue_only.begin_config_commit().await.unwrap();
+            let mut queued = commit.current_config();
+            queued.gateway.port = 0;
+            commit
+                .publish(commit.next_revision().unwrap(), queued)
+                .unwrap();
+        }
+        assert_eq!(live.read().gateway.port, 0);
+        assert_eq!(queue_only.bound_gateway_port(), Some(old.port()));
+        let revert = client
+            .put(format!("http://{old}/api/config/prop"))
+            .json(&serde_json::json!({"path": "gateway.port", "value": old.port()}))
+            .send()
+            .await
+            .unwrap();
+        assert!(revert.status().is_success());
+        assert_eq!(live.read().gateway.port, old.port());
+        let check: serde_json::Value = client
+            .get(format!("http://{old}/api/config/reload-status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            check["application"]["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(
+                    |record| record["path"] == serde_json::json!(["gateway", "port"])
+                        && record["outcome"] == "applied_live"
+                        && record["revision"] == check["application"]["published_revision"]
+                )
+        );
+        assert!(!*reloaded.borrow());
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(TcpListener::bind(destination).await.is_ok());
+        assert!(TcpListener::bind(old).await.is_ok());
     }
 
     /// The gateway points the pricing refresher at the live config handle its

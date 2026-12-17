@@ -467,7 +467,10 @@ pub async fn handle_api_status(
         temperature,
         uptime_seconds: health.uptime_seconds,
         daemon_started_at: zeroclaw_runtime::health::daemon_started_at(),
-        gateway_port: config.gateway.port,
+        gateway_port: state
+            .config_authority
+            .bound_gateway_port()
+            .unwrap_or(config.gateway.port),
         locale,
         memory_backend,
         paired: state.pairing.is_paired(),

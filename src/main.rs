@@ -11046,7 +11046,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     );
                 }
             }
-            let port = port.unwrap_or(config.gateway.port);
+            let port_override = port;
+            let port = port_override.unwrap_or(config.gateway.port);
             let host = host.unwrap_or_else(|| config.gateway.host.clone());
             if port == 0 {
                 ::zeroclaw_log::record!(
@@ -11180,6 +11181,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 }));
 
                 let mut iteration_config = current_config.clone();
+                let port = port_override.unwrap_or(iteration_config.gateway.port);
                 iteration_config.gateway.host = host.clone();
                 if port != 0 {
                     iteration_config.gateway.port = port;
@@ -11324,13 +11326,21 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     let plugin_webhooks = Arc::clone(&plugin_webhooks);
                     move |host,
                           port,
-                          config,
+                          mut config,
                           authority,
                           tx,
                           reload_controls,
                           tui_registry,
                           daemon_authority,
                           ready_tx| {
+                        // A restarted gateway must resume the latest saved
+                        // port, unless the operator pinned it on the CLI.
+                        let port = if port_override.is_some() {
+                            port
+                        } else {
+                            authority.live_handle().read().gateway.port
+                        };
+                        config.gateway.port = port;
                         let canvas_store = canvas_store_for_gateway.clone();
                         let sop_engine = sop_e.clone();
                         let sop_audit = sop_a.clone();
@@ -11349,7 +11359,8 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                 plugin_webhooks,
                                 authority,
                                 sop_driver_handles,
-                            );
+                            )
+                            .with_pinned_port(port_override.is_some());
                             let supervision = match dashboard_ingress {
                                 Some(ingress) => supervision.with_dashboard_ingress(ingress),
                                 None => supervision,

@@ -815,6 +815,12 @@ async fn save_and_publish_config_detached(
     revision: zeroclaw_config::live::ConfigRevision,
     mut snapshot: zeroclaw_config::schema::Config,
 ) -> Result<Option<crate::rpc::auth::DeviceRefreshFence>, JsonRpcError> {
+    let port = commit.prepare_gateway_port(&snapshot).map_err(|e| {
+        rpc_err(
+            INVALID_PARAMS,
+            format!("Gateway port unavailable; nothing saved: {e}"),
+        )
+    })?;
     let fence = auth.prepare_device_refresh_fence(&snapshot).map_err(|error| {
         rpc_err(
             INVALID_PARAMS,
@@ -841,7 +847,7 @@ async fn save_and_publish_config_detached(
         ));
     }
     commit
-        .publish(revision, snapshot)
+        .publish_with_gateway_port(revision, snapshot, port)
         .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config publication failed: {e}")))?;
     Ok(fence)
 }
