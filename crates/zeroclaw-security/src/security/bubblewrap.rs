@@ -137,16 +137,22 @@ impl BubblewrapSandbox {
         launcher: &Path,
     ) -> std::io::Result<()> {
         let invocation = super::shell_identity::invocation(cmd, None)?;
-        self.wrap_invocation(cmd, support, launcher, &invocation)
+        Self::wrap_invocation(cmd, support, launcher, &invocation);
+        Ok(())
     }
 
     fn wrap_invocation(
-        &self,
         cmd: &mut Command,
         support: BubblewrapHardeningSupport,
         launcher: &Path,
         invocation: &[OsString],
-    ) -> std::io::Result<()> {
+    ) {
+        let mut bwrap_cmd = Self::isolated_command(launcher, support);
+        bwrap_cmd.args(invocation);
+        *cmd = bwrap_cmd;
+    }
+
+    fn isolated_command(launcher: &Path, support: BubblewrapHardeningSupport) -> Command {
         let mut bwrap_cmd = Command::new(launcher);
         bwrap_cmd.args([
             "--ro-bind",
@@ -177,14 +183,34 @@ impl BubblewrapSandbox {
                 bwrap_cmd.args(["--ro-bind", lib_dir, lib_dir]);
             }
         }
-        bwrap_cmd.args(invocation);
-
-        *cmd = bwrap_cmd;
-        Ok(())
+        bwrap_cmd
     }
 }
 
 impl Sandbox for BubblewrapSandbox {
+    fn wrap_literal_command(&self, cmd: &mut Command) -> std::io::Result<()> {
+        let program = Path::new(cmd.get_program());
+        let workspace = cmd
+            .get_current_dir()
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        if !program.is_absolute() || !workspace.is_absolute() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let launcher = Self::resolve_launcher()?;
+        let mut wrapped =
+            Self::isolated_command(&launcher, Self::detect_hardening_support(&launcher));
+        // Select the cwd *inside* the existing namespace. If it isn't visible,
+        // bwrap refuses rather than mounting new host paths or substituting `/`.
+        wrapped
+            .arg("--chdir")
+            .arg(workspace)
+            .arg("--")
+            .arg(program)
+            .args(cmd.get_args());
+        *cmd = wrapped;
+        Ok(())
+    }
+
     fn wrap_shell_command(
         &self,
         cmd: &mut Command,
@@ -193,7 +219,8 @@ impl Sandbox for BubblewrapSandbox {
         let invocation = super::shell_identity::invocation(cmd, shell_program)?;
         let launcher = Self::resolve_launcher()?;
         let support = Self::detect_hardening_support(&launcher);
-        self.wrap_invocation(cmd, support, &launcher, &invocation)
+        Self::wrap_invocation(cmd, support, &launcher, &invocation);
+        Ok(())
     }
 
     fn wrap_command(&self, cmd: &mut Command) -> std::io::Result<()> {
@@ -234,14 +261,12 @@ mod tests {
                 Ok(PathBuf::from("/usr/bin/env"))
             })
             .unwrap();
-        BubblewrapSandbox
-            .wrap_invocation(
-                &mut cmd,
-                BubblewrapHardeningSupport::default(),
-                Path::new("/usr/bin/bwrap"),
-                &invocation,
-            )
-            .unwrap();
+        BubblewrapSandbox::wrap_invocation(
+            &mut cmd,
+            BubblewrapHardeningSupport::default(),
+            Path::new("/usr/bin/bwrap"),
+            &invocation,
+        );
         assert_eq!(cmd.get_program(), "/usr/bin/bwrap");
         assert!(
             cmd.get_args().collect::<Vec<_>>().ends_with(
@@ -257,6 +282,27 @@ mod tests {
         cmd.get_args()
             .map(|s| s.to_string_lossy().to_string())
             .collect()
+    }
+
+    #[test]
+    fn literal_command_requires_resolved_program_and_explicit_workspace() {
+        for (program, cwd) in [
+            ("echo", Some("/tmp")),
+            ("/bin/echo", None),
+            ("/bin/echo", Some(".")),
+        ] {
+            let mut cmd = Command::new(program);
+            if let Some(cwd) = cwd {
+                cmd.current_dir(cwd);
+            }
+            assert_eq!(
+                BubblewrapSandbox
+                    .wrap_literal_command(&mut cmd)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
     }
 
     #[test]

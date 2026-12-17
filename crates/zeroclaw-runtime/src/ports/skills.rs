@@ -218,32 +218,8 @@ pub struct SkillSlashChoice {
     pub value: String,
 }
 
-/// A tool defined by a skill (shell command, HTTP call, etc.).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SkillTool {
-    pub name: String,
-    pub description: String,
-    /// "shell", "http", "script", "builtin", "mcp"
-    pub kind: String,
-    /// The command/URL/script to execute (unused for builtin/mcp kinds)
-    #[serde(default)]
-    pub command: String,
-    #[serde(default)]
-    pub args: HashMap<String, String>,
-    /// For `kind = "builtin"`: the name of the built-in tool to delegate to.
-    /// For `kind = "mcp"`: the prefixed MCP tool name `{server}__{tool}`
-    /// (e.g. `images__generate`).
-    #[serde(default)]
-    pub target: Option<String>,
-    #[serde(default, alias = "default_args")]
-    pub locked_args: HashMap<String, String>,
-    /// For `kind = "shell"` / `kind = "script"`: maximum execution time in
-    /// seconds before the command is killed. Unset falls back to the built-in
-    /// `SKILL_SHELL_TIMEOUT_SECS` (60s) default; long-running skills (e.g. a
-    /// build pipeline) raise it via `timeout_secs` in SKILL.toml.
-    #[serde(default)]
-    pub timeout_secs: Option<u64>,
-}
+// Share one manifest representation with the literal argument binder.
+pub use zeroclaw_tools::skill_tool::{SkillCommand, SkillTool};
 
 // ── Pure naming and prompt-mode helpers ────────────────────────────────
 
@@ -427,6 +403,7 @@ pub trait SkillRuntimePort: Send + Sync {
         skills: &[Skill],
         security: Arc<SecurityPolicy>,
         runtime: Arc<dyn RuntimeAdapter>,
+        sandbox: Option<Arc<dyn crate::security::Sandbox>>,
         nat64_prefixes: Option<&[Nat64Prefix]>,
         resolve_elevation: &mut dyn FnMut(&str, &SkillTool, &str) -> Option<PreparedSkillEntry>,
     ) -> Vec<PreparedSkillEntry>;
@@ -528,6 +505,7 @@ impl SkillRuntimePort for NoopSkillRuntimePort {
         _skills: &[Skill],
         _security: Arc<SecurityPolicy>,
         _runtime: Arc<dyn RuntimeAdapter>,
+        _sandbox: Option<Arc<dyn crate::security::Sandbox>>,
         _nat64_prefixes: Option<&[Nat64Prefix]>,
         _resolve_elevation: &mut dyn FnMut(&str, &SkillTool, &str) -> Option<PreparedSkillEntry>,
     ) -> Vec<PreparedSkillEntry> {

@@ -509,6 +509,26 @@ impl RuntimeAdapter for NativeRuntime {
         Some(OsStr::new(&self.shell))
     }
 
+    fn supports_literal_argv(&self) -> bool {
+        cfg!(unix)
+    }
+
+    #[cfg(unix)]
+    fn build_literal_command(
+        &self,
+        program: &Path,
+        args: &[String],
+        workspace: &Path,
+    ) -> anyhow::Result<tokio::process::Command> {
+        anyhow::ensure!(
+            program.is_absolute(),
+            "direct execution requires an absolute launcher"
+        );
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args).current_dir(workspace);
+        Ok(cmd)
+    }
+
     fn build_shell_command(
         &self,
         command: &str,
