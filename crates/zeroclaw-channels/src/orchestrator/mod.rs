@@ -10706,7 +10706,8 @@ async fn process_channel_message_body(
             .effective_max_execution_tree_iterations(&ctx.agent_alias),
     );
     let scoped_turn = scope_provider_fallback(Box::pin(async {
-        let llm_result = loop {
+        let llm_result = zeroclaw_providers::multimodal::scope_ephemeral_images(async {
+        loop {
             let thread_scope_id = msg
                 .interruption_scope_id
                 .clone()
@@ -10972,7 +10973,8 @@ async fn process_channel_message_body(
             }
 
             break loop_result;
-        };
+        }
+        }).await;
         let fb = take_last_provider_fallback();
         let safeguard = take_last_safeguard_fallback();
         (llm_result, fb, safeguard)

@@ -42,9 +42,9 @@ impl ReadImageTool {
 
     /// How this file enters visual context.
     ///
-    /// Provider-loadable formats are attached at their own path. TIFF and AVIF
-    /// are not in that set, so they are transcoded to PNG first; attaching the
-    /// original path would be declared and then dropped.
+    /// Provider-loadable formats are attached at their own path. TIFF is not
+    /// in that set, so it is transcoded to PNG first; attaching the original
+    /// path would be declared and then dropped.
     fn classify(file_name: &str, path: &str, bytes: &[u8]) -> Result<EnteredFormat, String> {
         let declared = provider_loadable_image_mime_for(file_name, bytes);
         let magic = image_mime_from_magic(bytes).filter(|mime| is_provider_image_mime(mime));
@@ -181,23 +181,6 @@ fn transcode_to_png(source_format: &str, bytes: &[u8]) -> Result<Vec<u8>, String
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
         .map_err(|error| error.to_string())?;
     Ok(png)
-}
-
-/// Leave the PNG in a workspace-owned scratch directory for the provider loader
-/// to read later in this turn. The file is kept, not deleted on drop: the tool
-/// result outlives this function. Workspace-owned rather than a system temp
-/// file, so copies of user images do not pile up outside the workspace.
-fn persist_transcoded_png(
-    workspace_dir: &std::path::Path,
-    png: &[u8],
-) -> Result<std::path::PathBuf, String> {
-    let scratch = workspace_dir.join(".zeroclaw").join("read-image");
-    std::fs::create_dir_all(&scratch).map_err(|error| error.to_string())?;
-    let mut file = tempfile::NamedTempFile::new_in(&scratch).map_err(|error| error.to_string())?;
-    std::io::Write::write_all(&mut file, png).map_err(|error| error.to_string())?;
-    std::io::Write::flush(&mut file).map_err(|error| error.to_string())?;
-    let (_kept, path) = file.keep().map_err(|error| error.error.to_string())?;
-    Ok(path)
 }
 
 #[async_trait]
@@ -428,8 +411,9 @@ impl Tool for ReadImageTool {
                         )),
                     });
                 }
-                let persisted = match persist_transcoded_png(&self.security.workspace_dir, &png) {
-                    Ok(path) => path,
+                let size = png.len() as u64;
+                let marker = match zeroclaw_providers::multimodal::register_ephemeral_png(png) {
+                    Ok(marker) => marker,
                     Err(error) => {
                         return Ok(ToolResult {
                             success: false,
@@ -439,18 +423,13 @@ impl Tool for ReadImageTool {
                                 &[
                                     ("path", path_str),
                                     ("format", source_format),
-                                    ("error", &error),
+                                    ("error", &error.to_string()),
                                 ],
                             )),
                         });
                     }
                 };
-                let canonical = tokio::fs::canonicalize(&persisted)
-                    .await
-                    .unwrap_or(persisted);
-                let display = canonical.display().to_string();
-                let marker = Self::strip_windows_verbatim_prefix(&display).into_owned();
-                (marker, "image/png", png.len() as u64, Some(source_format))
+                (marker, "image/png", size, Some(source_format))
             }
         };
         // Declared attachment, never marker syntax in the body. A marker in
@@ -858,24 +837,55 @@ mod tests {
         let attached = &result.output.attachments()[0];
         assert_eq!(attached.kind, MarkerKind::Image);
         assert_ne!(attached.target, marker_path);
-        let scratch = tokio::fs::canonicalize(dir.path().join(".zeroclaw").join("read-image"))
-            .await
-            .unwrap();
-        assert_eq!(
-            std::path::Path::new(&attached.target).parent().unwrap(),
-            scratch.as_path(),
-            "the transcoded PNG must land in the workspace scratch dir"
-        );
-        let png = tokio::fs::read(&attached.target).await.unwrap();
-        assert!(
-            png.starts_with(b"\x89PNG"),
-            "{name} attachment is not a png"
-        );
+        assert!(attached.target.starts_with("zeroclaw-ephemeral-png:"));
+        assert!(!dir.path().join(".zeroclaw").exists());
     }
 
     #[tokio::test]
     async fn execute_transcodes_tiff_to_png_attachment() {
-        assert_transcoded("scan.tiff", &encode(image::ImageFormat::Tiff), "image/tiff").await;
+        zeroclaw_providers::multimodal::scope_ephemeral_images(async {
+            assert_transcoded("scan.tiff", &encode(image::ImageFormat::Tiff), "image/tiff").await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn tiff_without_scope_fails_closed_without_writing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("scan.tiff");
+        tokio::fs::write(&path, encode(image::ImageFormat::Tiff))
+            .await
+            .unwrap();
+        let tool = ReadImageTool::new(workspace_security(dir.path().to_path_buf()));
+        let result = tool
+            .execute(json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.output.attachments().is_empty());
+        assert!(!dir.path().join(".zeroclaw").exists());
+    }
+
+    #[tokio::test]
+    async fn tiff_succeeds_in_read_only_mode_without_scratch() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("scan.tiff");
+        tokio::fs::write(&path, encode(image::ImageFormat::Tiff))
+            .await
+            .unwrap();
+        let tool = ReadImageTool::new(Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::ReadOnly,
+            workspace_dir: dir.path().to_path_buf(),
+            workspace_only: true,
+            ..SecurityPolicy::default()
+        }));
+        let result = zeroclaw_providers::multimodal::scope_ephemeral_images(
+            tool.execute(json!({"path": path.to_string_lossy()})),
+        )
+        .await
+        .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert!(!dir.path().join(".zeroclaw").exists());
     }
 
     #[tokio::test]

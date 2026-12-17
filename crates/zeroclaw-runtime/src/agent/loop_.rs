@@ -2445,6 +2445,7 @@ pub async fn run_with_capability_source(
 
             #[allow(unused_assignments)]
             let mut response = String::new();
+            zeroclaw_providers::multimodal::scope_ephemeral_images(async {
             loop {
                 if let Some(sys_msg) = history.first_mut()
                     && sys_msg.role == "system"
@@ -2619,6 +2620,9 @@ pub async fn run_with_capability_source(
                     }
                 }
             }
+
+            Ok::<(), anyhow::Error>(())
+            }).await?;
 
             // After successful multi-step execution, attempt autonomous skill creation.
             // Skills are native work: a supplied-only registry never writes them.
@@ -3110,6 +3114,7 @@ pub async fn run_with_capability_source(
                     }
                 });
 
+                let response = zeroclaw_providers::multimodal::scope_ephemeral_images(async {
                 let response = loop {
                     if let Some(sys_msg) = history.first_mut()
                         && sys_msg.role == "system"
@@ -3410,6 +3415,9 @@ pub async fn run_with_capability_source(
                         }
                     }
                 };
+
+                Ok::<String, anyhow::Error>(response)
+                }).await?;
 
                 // Clean up: stop the Ctrl+C listener and flush streaming events.
                 ctrlc_handle.abort();
