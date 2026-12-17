@@ -221,6 +221,13 @@ pub mod bindings {
             exports: { default: async },
         });
     }
+    pub mod observer {
+        wasmtime::component::bindgen!({
+            world: "observer-plugin",
+            path: "wit/v0",
+            exports: { default: async },
+        });
+    }
 }
 
 pub struct PluginState {

@@ -28,12 +28,12 @@ pub mod principal;
 pub mod runtime_status;
 pub mod runtime_traits;
 pub mod schema;
+pub mod session_events;
 pub mod session_keys;
 pub mod tool;
 pub mod tool_carrier;
 pub mod tts;
 pub mod turn_stop;
-pub mod vad;
 pub mod webhook;
 
 tokio::task_local! {

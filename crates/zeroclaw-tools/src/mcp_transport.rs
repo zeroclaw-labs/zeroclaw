@@ -641,9 +641,17 @@ impl StdioTransport {
         active_generation: Arc<AtomicU64>,
         child_exited: Arc<AtomicBool>,
     ) -> Result<StdioConn> {
-        let mut child = Command::new(&config.command)
-            .args(&config.args)
-            .envs(&config.env)
+        let mut cmd = Command::new(&config.command);
+        cmd.args(&config.args).envs(&config.env);
+        if let Some(dir) = config
+            .working_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cmd.current_dir(dir);
+        }
+        let mut child = cmd
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())

@@ -389,7 +389,7 @@ fn scoped_validate(
 /// Map a config-commit admission/allocate failure (generation closing,
 /// exhausted revision space) to the HTTP error surface. Refused before
 /// any disk state changed, so the message says exactly that.
-fn config_commit_admission_error(
+pub(crate) fn config_commit_admission_error(
     error: zeroclaw_runtime::live_config_authority::ConfigCommitError,
 ) -> ConfigApiError {
     ConfigApiError::new(
@@ -450,7 +450,13 @@ pub(crate) struct RetainedConfigWrite {
 ///
 /// The retained job owns the admitted commit through save, publication,
 /// channel retirement and annotation writes even if the request is dropped.
-#[allow(clippy::result_large_err)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::result_large_err,
+        reason = "the error carries an axum Response so callers can forward its status and body"
+    )
+)]
 pub(crate) async fn persist_and_swap(
     state: &AppState,
     authorization: ConfigWriteAuthorization,
@@ -468,7 +474,13 @@ pub(crate) async fn persist_and_swap(
     .await
 }
 
-#[allow(clippy::result_large_err)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::result_large_err,
+        reason = "the error carries an axum Response so callers can forward its status and body"
+    )
+)]
 async fn persist_and_swap_retaining(
     state: &AppState,
     authorization: ConfigWriteAuthorization,
@@ -608,7 +620,13 @@ mod test_pre_save_pause_gate {
 ///
 /// On a pre-commit save error the disk state is rolled back and the live
 /// snapshot is left untouched. The caller must hold the config write lock.
-#[allow(clippy::result_large_err)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::result_large_err,
+        reason = "the error carries an axum Response so callers can forward its status and body"
+    )
+)]
 async fn persist_and_swap_prepared(
     commit: &ConfigWriteGuard,
     pending_reload: Arc<std::sync::atomic::AtomicBool>,
@@ -660,16 +678,38 @@ async fn persist_and_swap_prepared(
 
     // Snapshot pre-write disk state (used for revert on save failure). Only
     // NotFound means the file was absent. Any other read failure must stop
-    // before the save because treating an unreadable file as absent would
-    // let the rollback path delete an existing canonical config.
+    // before fencing or saving because treating an unreadable file as absent
+    // would let the rollback path delete an existing canonical config.
     let snapshot = read_config_snapshot(&config_path)
         .await
         .map_err(error_response)?;
+
+    let refresh_fence = authorization
+        .prepare_device_refresh_fence(&new_config)
+        .map_err(|e| {
+            error_response(ConfigApiError::new(
+                ConfigApiCode::ValidationFailed,
+                format!(
+                    "provider binding change refused; device refresh grants could not be fenced: {e:#}"
+                ),
+            ))
+        })?;
 
     #[cfg(test)]
     test_pre_save_pause_gate::pause(&config_path).await;
 
     if let Err(e) = new_config.save_dirty().await {
+        if let Some(fence) = refresh_fence
+            && let Err(abort_error) = authorization.abort_device_refresh_fence(fence)
+        {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({ "error": format!("{abort_error:#}") })),
+                "device refresh fence could not be cleared after a failed config save; affected refresh stays unavailable"
+            );
+        }
         if let Some(prev) = snapshot {
             let _ = tokio::fs::write(&config_path, prev).await;
         }
@@ -682,7 +722,19 @@ async fn persist_and_swap_prepared(
         )));
     }
 
-    authorization.publish_persisted(&new_config);
+    let published = authorization.publish_persisted_result(&new_config);
+    if published.is_ok()
+        && let Some(fence) = refresh_fence
+        && let Err(error) = authorization.finalize_device_refresh_fence(fence, &new_config)
+    {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({ "error": format!("{error:#}") })),
+            "device refresh fence could not be finalized; affected refresh stays unavailable"
+        );
+    }
     commit
         .publish(revision, new_config)
         .map_err(|e| error_response(config_commit_publish_error(e)))?;
@@ -1000,6 +1052,348 @@ pub(crate) async fn try_compute_drift(
 }
 
 // ── Handlers ────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct PluginTlsCredential {
+    instance: String,
+    property: String,
+    configured: bool,
+    profiles: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+type PluginTlsSlots = std::collections::HashMap<(String, String), serde_json::Value>;
+
+async fn admitted_plugin_tls_slots(
+    config: &zeroclaw_config::schema::Config,
+    only_instance: Option<&str>,
+) -> Option<PluginTlsSlots> {
+    #[cfg(not(feature = "plugins-wasm"))]
+    {
+        let _ = (config, only_instance);
+        Some(PluginTlsSlots::new())
+    }
+    #[cfg(feature = "plugins-wasm")]
+    {
+        use zeroclaw_plugins::{host::PluginHost, instance::PluginInstanceId};
+
+        static DISCOVERY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(2), DISCOVERY.acquire())
+            .await
+            .ok()?
+            .ok()?;
+        let directory = config.plugins.resolved_plugins_dir();
+        let mode = PluginHost::resolve_signature_mode(&config.plugins.security.signature_mode);
+        let keys = config.plugins.security.trusted_publisher_keys.clone();
+        let instances: Vec<_> = config
+            .plugins
+            .entries
+            .iter()
+            .filter(|entry| {
+                !entry.tls_profiles.is_empty() && only_instance.is_none_or(|key| key == entry.name)
+            })
+            .filter_map(|entry| {
+                Some((
+                    entry.name.clone(),
+                    PluginInstanceId::from_config_entry_key(&entry.name)?,
+                ))
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if instances.is_empty() || !directory.try_exists().ok()? {
+                return Some(PluginTlsSlots::new());
+            }
+            let packages = instances.iter().map(|(_, id)| id.package()).collect();
+            let host = PluginHost::from_selected_plugins(&directory, mode, keys, &packages).ok()?;
+            let mut slots = PluginTlsSlots::new();
+            for (key, id) in instances {
+                let Some(manifest) = host.manifest(id.package()) else {
+                    continue;
+                };
+                if !matches!(
+                    id.capability(),
+                    zeroclaw_plugins::PluginCapability::Tool
+                        | zeroclaw_plugins::PluginCapability::Channel
+                ) || !manifest.capabilities.contains(&id.capability())
+                {
+                    continue;
+                }
+                if let Some(properties) = manifest
+                    .config_schema
+                    .as_ref()
+                    .and_then(|schema| schema.get("properties"))
+                    .and_then(serde_json::Value::as_object)
+                {
+                    for (name, schema) in properties {
+                        if schema.get("x-secret").and_then(serde_json::Value::as_bool) == Some(true)
+                        {
+                            slots.insert(
+                                (key.clone(), name.clone()),
+                                manifest.config_schema.clone()?,
+                            );
+                        }
+                    }
+                }
+            }
+            Some(slots)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+fn plugin_tls_credentials(
+    config: &zeroclaw_config::schema::Config,
+    slots: &PluginTlsSlots,
+) -> Vec<PluginTlsCredential> {
+    let mut credentials = std::collections::BTreeMap::new();
+    for entry in &config.plugins.entries {
+        for profile in &entry.tls_profiles {
+            for property in [
+                &profile.custom_ca_secret,
+                &profile.client_certificate_secret,
+                &profile.client_private_key_secret,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !slots.contains_key(&(entry.name.clone(), property.clone())) {
+                    continue;
+                }
+                let credential = credentials
+                    .entry((&entry.name, property))
+                    .or_insert_with(|| PluginTlsCredential {
+                        instance: entry.name.clone(),
+                        property: property.clone(),
+                        configured: entry
+                            .config
+                            .get(property)
+                            .is_some_and(|value| !value.is_empty()),
+                        profiles: Default::default(),
+                    });
+                credential
+                    .profiles
+                    .insert(profile.name.clone(), profile.hosts.clone());
+            }
+        }
+    }
+    credentials.into_values().collect()
+}
+
+fn credential_no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+pub async fn list_plugin_tls_credentials(
+    State(state): State<AppState>,
+    principal: RequestPrincipal,
+) -> Response {
+    let response = async {
+        let Ok(guard) = state.begin_config_commit().await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        if let Err(denied) = crate::principal_gate::require_config_operator(&principal, &guard) {
+            return denied.into_response();
+        }
+        let config = guard.current_config();
+        let revision = guard.published_revision();
+        drop(guard);
+        let Some(slots) = admitted_plugin_tls_slots(&config, None).await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Ok(guard) = state.begin_config_commit().await else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        if guard.published_revision() != revision {
+            return StatusCode::CONFLICT.into_response();
+        }
+        if let Err(denied) = crate::principal_gate::require_config_operator(&principal, &guard) {
+            return denied.into_response();
+        }
+        Json(serde_json::json!({
+            "encryption_enabled": config.secrets.encrypt,
+            "credentials": plugin_tls_credentials(&config, &slots)
+        }))
+        .into_response()
+    }
+    .await;
+    credential_no_store(response)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginTlsCredentialMutation {
+    instance: String,
+    property: String,
+    operation: PluginTlsCredentialOperation,
+    value: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PluginTlsCredentialOperation {
+    Create,
+    Replace,
+    Delete,
+}
+
+pub async fn mutate_plugin_tls_credential(
+    State(state): State<AppState>,
+    principal: RequestPrincipal,
+    body: axum::body::Bytes,
+) -> Response {
+    let response = mutate_plugin_tls_credential_inner(&state, &principal, &body).await;
+    credential_no_store(response)
+}
+
+async fn mutate_plugin_tls_credential_inner(
+    state: &AppState,
+    principal: &RequestPrincipal,
+    body: &[u8],
+) -> Response {
+    let Ok(guard) = state.begin_config_commit().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    if let Err(denied) = crate::principal_gate::require_config_operator(principal, &guard) {
+        return denied.into_response();
+    }
+    let Ok(mutation) = serde_json::from_slice::<PluginTlsCredentialMutation>(body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let mut config = guard.current_config();
+    if !config.secrets.encrypt {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
+    let revision = guard.published_revision();
+    drop(guard);
+    let Some(slots) = admitted_plugin_tls_slots(&config, Some(&mutation.instance)).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(guard) = state.begin_config_commit().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    if let Err(denied) = crate::principal_gate::require_config_operator(principal, &guard) {
+        return denied.into_response();
+    }
+    if guard.published_revision() != revision {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let Some(_schema) = slots.get(&(mutation.instance.clone(), mutation.property.clone())) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(entry) = config
+        .plugins
+        .entries
+        .iter_mut()
+        .find(|entry| entry.name == mutation.instance)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let bound = entry.tls_profiles.iter().any(|profile| {
+        [
+            profile.custom_ca_secret.as_deref(),
+            profile.client_certificate_secret.as_deref(),
+            profile.client_private_key_secret.as_deref(),
+        ]
+        .contains(&Some(mutation.property.as_str()))
+    });
+    if !bound {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let present = entry
+        .config
+        .get(&mutation.property)
+        .is_some_and(|value| !value.is_empty());
+    let (operation, value, configured, verb) = match (mutation.operation, mutation.value) {
+        (PluginTlsCredentialOperation::Create, Some(value)) if !present => {
+            ("create", Some(value), true, Verb::Create)
+        }
+        (PluginTlsCredentialOperation::Replace, Some(value)) if present => {
+            ("replace", Some(value), true, Verb::Update)
+        }
+        (PluginTlsCredentialOperation::Delete, None) if present => {
+            ("delete", None, false, Verb::Delete)
+        }
+        (PluginTlsCredentialOperation::Delete, Some(_))
+        | (PluginTlsCredentialOperation::Create | PluginTlsCredentialOperation::Replace, None) => {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        _ => return StatusCode::CONFLICT.into_response(),
+    };
+    // A single dirty leaf preserves neighboring values and their references.
+    if mutation.instance.contains('.') {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let path = format!(
+        "plugins.entries.{}.config.{}",
+        mutation.instance, mutation.property
+    );
+    if let Some(value) = value {
+        if value.trim().is_empty()
+            || value.len() > 32 * 1024
+            || reject_masked_secret_value("", true, &value).is_err()
+            || zeroclaw_config::secrets::SecretStore::is_encrypted(&value)
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        #[cfg(feature = "plugins-wasm")]
+        if !zeroclaw_plugins::config::validate_secret_property(_schema, &mutation.property, &value)
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        entry.config.insert(mutation.property.clone(), value);
+    } else {
+        entry.config.remove(&mutation.property);
+    }
+    // Keep key provisioning out of the credential editor. Recreating a missing
+    // key here would orphan ciphertext already stored under the old key.
+    let Some(config_dir) = config.config_path.parent() else {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    };
+    if !tokio::fs::metadata(config_dir.join(".secret_key"))
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return StatusCode::PRECONDITION_FAILED.into_response();
+    }
+    if config.validate().is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    config.mark_dirty(&path);
+    let authorization = match authorize_config_write(
+        principal,
+        ConfigWriteSet::default().with(path, verb),
+        &guard,
+    ) {
+        Ok(authorization) => authorization,
+        Err(denied) => return denied.into_response(),
+    };
+    let saved = persist_and_swap(state, authorization, config, guard)
+        .await
+        .is_ok();
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+            serde_json::json!({
+                "actor": crate::principal_gate::request_principal_id(principal),
+                "consumer": mutation.instance,
+                "credential": mutation.property,
+                "operation": operation,
+                "saved": saved
+            })
+        ),
+        "Plugin TLS credential mutation"
+    );
+    if saved {
+        Json(serde_json::json!({ "configured": configured })).into_response()
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    }
+}
 
 pub async fn handle_prop_get(
     State(state): State<AppState>,
@@ -1821,7 +2215,7 @@ pub async fn handle_map_key(
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
                     &format!(
                         "skill-bundle '{key}' directory creation failed at {}: {e}",
-                        dir.display().to_string()
+                        dir.display()
                     )
                 );
             }
@@ -3034,10 +3428,7 @@ pub async fn handle_migrate(
                 None => {
                     return error_response(ConfigApiError::new(
                         ConfigApiCode::InternalError,
-                        format!(
-                            "config path has no parent: {}",
-                            config_path.display().to_string()
-                        ),
+                        format!("config path has no parent: {}", config_path.display()),
                     ));
                 }
             };
@@ -3046,10 +3437,7 @@ pub async fn handle_migrate(
                 None => {
                     return error_response(ConfigApiError::new(
                         ConfigApiCode::InternalError,
-                        format!(
-                            "config path has no file name: {}",
-                            config_path.display().to_string()
-                        ),
+                        format!("config path has no file name: {}", config_path.display()),
                     ));
                 }
             };
@@ -3091,6 +3479,18 @@ pub async fn handle_migrate(
                 Err(e) => return error_response(config_commit_admission_error(e)),
             };
 
+            let refresh_fence = match authorization.prepare_device_refresh_fence(&prepared) {
+                Ok(fence) => fence,
+                Err(e) => {
+                    return error_response(ConfigApiError::new(
+                        ConfigApiCode::ValidationFailed,
+                        format!(
+                            "provider binding change refused; device refresh grants could not be fenced: {e:#}"
+                        ),
+                    ));
+                }
+            };
+
             // The replacement dance (temp write, backup, atomic rename)
             // plus the publication run retained on the admitted commit: a
             // dropped request cannot leave a replaced file without its
@@ -3101,6 +3501,27 @@ pub async fn handle_migrate(
             let pending_reload = Arc::clone(&state.pending_reload);
             let task = zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(
                 Box::pin(async move {
+                    let abort_fence = |fence: Option<
+                        zeroclaw_runtime::rpc::auth::DeviceRefreshFence,
+                    >| {
+                        if let Some(fence) = fence
+                            && let Err(abort_error) =
+                                authorization.abort_device_refresh_fence(fence)
+                        {
+                            ::zeroclaw_log::record!(
+                                WARN,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Note
+                                )
+                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                .with_attrs(
+                                    ::serde_json::json!({ "error": format!("{abort_error:#}") })
+                                ),
+                                "device refresh fence could not be cleared after a failed config migration; affected refresh stays unavailable"
+                            );
+                        }
+                    };
                     // 1. Write migrated content to temp + fsync.
                     match tokio::fs::OpenOptions::new()
                         .create_new(true)
@@ -3112,6 +3533,7 @@ pub async fn handle_migrate(
                             use tokio::io::AsyncWriteExt;
                             if let Err(e) = temp.write_all(new_content.as_bytes()).await {
                                 let _ = tokio::fs::remove_file(&temp_path).await;
+                                abort_fence(refresh_fence);
                                 return Err(ConfigApiError::new(
                                     ConfigApiCode::InternalError,
                                     format!("failed to write migrated config to temp: {e}"),
@@ -3119,6 +3541,7 @@ pub async fn handle_migrate(
                             }
                             if let Err(e) = temp.sync_all().await {
                                 let _ = tokio::fs::remove_file(&temp_path).await;
+                                abort_fence(refresh_fence);
                                 return Err(ConfigApiError::new(
                                     ConfigApiCode::InternalError,
                                     format!("failed to fsync migrated config temp: {e}"),
@@ -3126,6 +3549,7 @@ pub async fn handle_migrate(
                             }
                         }
                         Err(e) => {
+                            abort_fence(refresh_fence);
                             return Err(ConfigApiError::new(
                                 ConfigApiCode::InternalError,
                                 format!("failed to create temp config file: {e}"),
@@ -3142,6 +3566,7 @@ pub async fn handle_migrate(
                         .await
                     {
                         let _ = tokio::fs::remove_file(&temp_path).await;
+                        abort_fence(refresh_fence);
                         return Err(ConfigApiError::new(
                             ConfigApiCode::InternalError,
                             format!("{e:#}"),
@@ -3149,6 +3574,7 @@ pub async fn handle_migrate(
                     }
                     if let Err(e) = tokio::fs::copy(&replace_config_path, &backup_path).await {
                         let _ = tokio::fs::remove_file(&temp_path).await;
+                        abort_fence(refresh_fence);
                         return Err(ConfigApiError::new(
                             ConfigApiCode::InternalError,
                             format!("failed to write backup: {e}"),
@@ -3161,6 +3587,7 @@ pub async fn handle_migrate(
                         if backup_path.exists() {
                             let _ = tokio::fs::copy(&backup_path, &replace_config_path).await;
                         }
+                        abort_fence(refresh_fence);
                         return Err(ConfigApiError::new(
                             ConfigApiCode::InternalError,
                             format!("failed to atomically replace config: {e}"),
@@ -3181,7 +3608,23 @@ pub async fn handle_migrate(
                     // The prepared value now represents the file successfully replaced
                     // above, so later full saves retain that target's load provenance.
                     prepared.loaded_from = Some(replace_config_path.clone());
-                    authorization.publish_persisted(&prepared);
+                    let published = authorization.publish_persisted_result(&prepared);
+                    if published.is_ok()
+                        && let Some(fence) = refresh_fence
+                        && let Err(error) =
+                            authorization.finalize_device_refresh_fence(fence, &prepared)
+                    {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Note
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({ "error": format!("{error:#}") })),
+                            "device refresh fence could not be finalized; affected refresh stays unavailable"
+                        );
+                    }
                     commit
                         .publish(revision, prepared)
                         .map_err(config_commit_publish_error)?;
@@ -4693,6 +5136,10 @@ mod tests {
                 .as_str()
                 .is_some_and(|message| message.contains("strict validation")),
             "the refusal must come from strict validation, not parse or hydration: {body}"
+        );
+        assert!(
+            body["message"].as_str().unwrap().contains("input_per_mtok"),
+            "{body}"
         );
         // The original file is untouched — no replacement happened.
         assert_eq!(
@@ -7135,6 +7582,301 @@ mod tests {
                 .to_str()
                 .unwrap(),
             "Bearer test-api-key-123"
+        );
+    }
+
+    fn oidc_test_entry(issuer: &str, client_id: &str) -> zeroclaw_config::schema::OidcConfig {
+        zeroclaw_config::schema::OidcConfig {
+            issuer: issuer.to_string(),
+            audience: "zeroclaw".to_string(),
+            client_id: client_id.to_string(),
+            client_secret: Some("s3cret".to_string()),
+            validation: zeroclaw_config::schema::OidcValidation::Introspection,
+            claim_path: "groups".to_string(),
+            profile_map: std::collections::HashMap::from([(
+                "ops".to_string(),
+                "operator".to_string(),
+            )]),
+            interactive_clients: vec![client_id.to_string()],
+            ..zeroclaw_config::schema::OidcConfig::default()
+        }
+    }
+
+    fn seed_oidc_ledger_grant(
+        config: &zeroclaw_config::schema::Config,
+        alias: &str,
+        issuer: &str,
+        client_id: &str,
+    ) -> String {
+        use zeroclaw_security::security::auth_provider::{
+            GrantBinding, PendingGrant, enrollment::ClientAuthentication,
+        };
+        use zeroclaw_security::security::cert_ledger::{
+            CertLedger, CertStatus, LedgerEntry, RefreshProviderBinding,
+        };
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let ledger = CertLedger::open(&config.data_dir, None).unwrap();
+        let binding = RefreshProviderBinding {
+            alias: alias.to_string(),
+            issuer: issuer.to_string(),
+            client_id: client_id.to_string(),
+        };
+        ledger
+            .reconcile_refresh_provider_bindings(std::slice::from_ref(&binding))
+            .unwrap();
+        let incarnation = ledger
+            .lookup_refresh_provider_binding(&binding)
+            .unwrap()
+            .expect("initial incarnation");
+        let store = zeroclaw_config::secrets::SecretStore::new(&config.install_root_dir(), true);
+        let sealed = PendingGrant::new(
+            GrantBinding {
+                alias: alias.to_string(),
+                issuer: issuer.to_string(),
+                client_id: client_id.to_string(),
+                principal: zeroclaw_api::principal::PrincipalId::for_oidc(issuer, "alice"),
+            },
+            ClientAuthentication::ClientSecretBasic,
+            "rt-initial".to_string(),
+            incarnation.clone(),
+        )
+        .seal(&store)
+        .unwrap();
+        ledger
+            .record_issued_with_refresh_grant(
+                &LedgerEntry {
+                    device_id: "dev_gw".to_string(),
+                    fingerprint: "fp_gw".to_string(),
+                    not_before: now - 60,
+                    not_after: now + 3600,
+                    status: CertStatus::Active,
+                    token_hash: String::new(),
+                    actor: format!("oidc:{issuer}:alice"),
+                    issued_at: now,
+                },
+                &sealed,
+            )
+            .unwrap();
+        ledger.mark_delivered("fp_gw").unwrap();
+        incarnation
+    }
+
+    #[tokio::test]
+    async fn oidc_binding_edit_fences_before_save_and_finalizes_after_publish() {
+        use zeroclaw_security::security::cert_ledger::{CertLedger, RefreshProviderBinding};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.secrets.encrypt = true;
+        config.permission_profiles.insert(
+            "operator".to_string(),
+            zeroclaw_config::schema::PermissionProfileConfig::default(),
+        );
+        config.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-a.example", "client-a"),
+        );
+        config.save().await.unwrap();
+        let original_incarnation =
+            seed_oidc_ledger_grant(&config, "corp", "https://idp-a.example", "client-a");
+
+        let rpc_auth = zeroclaw_runtime::rpc::auth::RpcInboundAuth::for_tests(&config);
+        rpc_auth.attach_device_refresh(&config, false).unwrap();
+        let inbound = Arc::new(crate::principal_gate::GatewayInboundAuth::from_shared(
+            Arc::clone(&rpc_auth),
+        ));
+        let request: crate::principal_gate::RequestPrincipal = Some(axum::Extension(
+            crate::principal_gate::RequestAuth::for_test_open(Arc::clone(&inbound)),
+        ));
+        let state = test_state(config.clone());
+
+        let mut working = config.clone();
+        working.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-b.example", "client-b"),
+        );
+        working.mark_dirty("oidc.corp");
+
+        let gate = test_pre_save_pause_gate::arm(config.config_path.clone());
+        let state_for_save = state.clone();
+        let save_task = zeroclaw_spawn::spawn!(async move {
+            let guard = state_for_save.begin_config_commit().await.unwrap();
+            let authorization =
+                authorize_config_write(&request, ConfigWriteSet::default(), &guard).unwrap();
+            persist_and_swap(&state_for_save, authorization, working, guard).await
+        });
+
+        // Pause right before `save_dirty` replaces config.toml: the fence must
+        // ALREADY be durable in the ledger and the outgoing grant unredeemable.
+        gate.wait_paused().await;
+        let old_binding = RefreshProviderBinding {
+            alias: "corp".to_string(),
+            issuer: "https://idp-a.example".to_string(),
+            client_id: "client-a".to_string(),
+        };
+        let probe = CertLedger::open_existing_for_refresh(&config.data_dir)
+            .unwrap()
+            .expect("ledger exists");
+        assert!(
+            probe
+                .lookup_refresh_provider_binding(&old_binding)
+                .unwrap()
+                .is_none(),
+            "provider binding must be fenced BEFORE config.toml is replaced"
+        );
+        assert!(
+            probe.refresh_grant("corp", "dev_gw").unwrap().is_none(),
+            "fenced grant must be unredeemable before config save completes"
+        );
+        let on_disk_before = std::fs::read_to_string(&config.config_path).unwrap();
+        assert!(
+            on_disk_before.contains("idp-a.example"),
+            "config.toml has not been replaced yet"
+        );
+
+        gate.release();
+        save_task
+            .await
+            .unwrap()
+            .expect("repointing save must succeed");
+
+        let new_binding = RefreshProviderBinding {
+            alias: "corp".to_string(),
+            issuer: "https://idp-b.example".to_string(),
+            client_id: "client-b".to_string(),
+        };
+        let new_incarnation = probe
+            .lookup_refresh_provider_binding(&new_binding)
+            .unwrap()
+            .expect("finalized binding must be current and unfenced");
+        assert_ne!(new_incarnation, original_incarnation);
+        assert!(probe.refresh_grant("corp", "dev_gw").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn oidc_binding_edit_aborts_fence_when_pre_replacement_save_fails() {
+        use zeroclaw_security::security::cert_ledger::{CertLedger, RefreshProviderBinding};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.secrets.encrypt = true;
+        config.permission_profiles.insert(
+            "operator".to_string(),
+            zeroclaw_config::schema::PermissionProfileConfig::default(),
+        );
+        config.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-a.example", "client-a"),
+        );
+        let original_incarnation =
+            seed_oidc_ledger_grant(&config, "corp", "https://idp-a.example", "client-a");
+
+        // Make `config_path` a directory so `save_dirty` fails before replacement.
+        let bad_config_path = tmp.path().join("config-dir");
+        std::fs::create_dir_all(&bad_config_path).unwrap();
+        config.config_path = bad_config_path;
+
+        let rpc_auth = zeroclaw_runtime::rpc::auth::RpcInboundAuth::for_tests(&config);
+        rpc_auth.attach_device_refresh(&config, false).unwrap();
+        let inbound = Arc::new(crate::principal_gate::GatewayInboundAuth::from_shared(
+            Arc::clone(&rpc_auth),
+        ));
+        let request: crate::principal_gate::RequestPrincipal = Some(axum::Extension(
+            crate::principal_gate::RequestAuth::for_test_open(Arc::clone(&inbound)),
+        ));
+        let state = test_state(config.clone());
+
+        let mut working = config.clone();
+        working.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-b.example", "client-b"),
+        );
+        working.mark_dirty("oidc.corp");
+        let guard = state.begin_config_commit().await.unwrap();
+        let authorization =
+            authorize_config_write(&request, ConfigWriteSet::default(), &guard).unwrap();
+        assert!(
+            persist_and_swap(&state, authorization, working, guard)
+                .await
+                .is_err(),
+            "save over a directory must fail"
+        );
+
+        let probe = CertLedger::open_existing_for_refresh(&config.data_dir)
+            .unwrap()
+            .expect("ledger exists");
+        let old_binding = RefreshProviderBinding {
+            alias: "corp".to_string(),
+            issuer: "https://idp-a.example".to_string(),
+            client_id: "client-a".to_string(),
+        };
+        assert_eq!(
+            probe
+                .lookup_refresh_provider_binding(&old_binding)
+                .unwrap()
+                .as_deref(),
+            Some(original_incarnation.as_str()),
+            "pre-replacement save failure must clear the fence and preserve the original incarnation"
+        );
+        assert!(
+            probe.refresh_grant("corp", "dev_gw").unwrap().is_some(),
+            "existing grant must remain intact after an aborted save"
+        );
+    }
+
+    #[tokio::test]
+    async fn oidc_binding_edit_is_refused_before_save_when_fence_cannot_be_persisted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.secrets.encrypt = true;
+        config.permission_profiles.insert(
+            "operator".to_string(),
+            zeroclaw_config::schema::PermissionProfileConfig::default(),
+        );
+        config.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-a.example", "client-a"),
+        );
+        config.save().await.unwrap();
+        let original_on_disk = std::fs::read_to_string(&config.config_path).unwrap();
+
+        // Attach with no ledger yet, then place a corrupt ledger file so
+        // `prepare_device_refresh_fence` fails when opening it.
+        let rpc_auth = zeroclaw_runtime::rpc::auth::RpcInboundAuth::for_tests(&config);
+        rpc_auth.attach_device_refresh(&config, false).unwrap();
+        std::fs::create_dir_all(config.data_dir.join("tls")).unwrap();
+        std::fs::write(config.data_dir.join("tls").join("ledger.db"), b"not sqlite").unwrap();
+
+        let inbound = Arc::new(crate::principal_gate::GatewayInboundAuth::from_shared(
+            Arc::clone(&rpc_auth),
+        ));
+        let request: crate::principal_gate::RequestPrincipal = Some(axum::Extension(
+            crate::principal_gate::RequestAuth::for_test_open(Arc::clone(&inbound)),
+        ));
+        let state = test_state(config.clone());
+
+        let mut working = config.clone();
+        working.oidc.insert(
+            "corp".to_string(),
+            oidc_test_entry("https://idp-b.example", "client-b"),
+        );
+        working.mark_dirty("oidc.corp");
+        let guard = state.begin_config_commit().await.unwrap();
+        let authorization =
+            authorize_config_write(&request, ConfigWriteSet::default(), &guard).unwrap();
+        let Err(err_response) = persist_and_swap(&state, authorization, working, guard).await
+        else {
+            panic!("fence write failure must refuse the binding edit");
+        };
+        assert_eq!(err_response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            std::fs::read_to_string(&config.config_path).unwrap(),
+            original_on_disk,
+            "config.toml must remain untouched when fencing fails"
         );
     }
 }

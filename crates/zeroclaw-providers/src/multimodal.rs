@@ -4324,7 +4324,8 @@ fn webp_vp8_chunks(bytes: &[u8]) -> (bool, u64) {
 }
 
 /// Header-only per-image gate for callers that decode untrusted image bytes
-/// outside [`prepare_messages_for_provider`], such as channel ingestion.
+/// outside [`prepare_messages_for_provider`], such as channel ingestion and the
+/// outgoing WhatsApp image preview.
 ///
 /// Runs the same `projected_allocation` and `per_image_cap_refusal` pair the
 /// validator applies to the encoded bytes before it constructs a decoder, so
@@ -11393,10 +11394,7 @@ mod tests {
                 role: "assistant".to_string(),
                 content: "I generated the screenshot.".to_string(),
             },
-            ChatMessage::user(format!(
-                "Now inspect this [IMAGE:{}]",
-                fresh_path.display().to_string()
-            )),
+            ChatMessage::user(format!("Now inspect this [IMAGE:{}]", fresh_path.display())),
         ];
 
         let prepared = prepare_messages_for_provider(&messages, &MultimodalConfig::default())
@@ -12491,9 +12489,9 @@ mod tests {
         }
 
         let messages = vec![
-            ChatMessage::user(format!("[IMAGE:{}]\nOld", paths[0].display().to_string())),
-            ChatMessage::user(format!("[IMAGE:{}]\nMid", paths[1].display().to_string())),
-            ChatMessage::user(format!("[IMAGE:{}]\nNew", paths[2].display().to_string())),
+            ChatMessage::user(format!("[IMAGE:{}]\nOld", paths[0].display())),
+            ChatMessage::user(format!("[IMAGE:{}]\nMid", paths[1].display())),
+            ChatMessage::user(format!("[IMAGE:{}]\nNew", paths[2].display())),
         ];
 
         let config = MultimodalConfig {
