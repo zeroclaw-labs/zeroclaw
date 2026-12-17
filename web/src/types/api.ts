@@ -188,7 +188,11 @@ export interface Session {
   created_at: string;
   last_activity: string;
   message_count: number;
+  /** Name set by renaming. Always shown in preference to `title`. */
   name?: string;
+  /** Topic title the gateway generated for an unnamed conversation. Absent
+   * until one is stored, and while `[gateway] session_titles` is off. */
+  title?: string;
   /** Alias of the agent that owned this session. `null` for legacy rows
    * with no attribution at all (channel_id null too). */
   agent_alias: string | null;
@@ -219,10 +223,16 @@ export interface ChannelDetail {
    * when the block is orphaned. */
   owning_agent: string | null;
   enabled: boolean;
-  status: "active" | "inactive" | "error";
+  /** `false` when this build was compiled without the channel type. */
+  compiled: boolean;
+  /** For a compiled, enabled, bound channel, `unknown` when authentication or
+   * listening readiness is unknown and neither is missing; `not_compiled` when
+   * `compiled` is false. */
+  status: "active" | "inactive" | "error" | "unknown" | "not_compiled";
   message_count: number;
   last_message_at: string | null;
-  health: "healthy" | "degraded" | "down";
+  /** `unavailable` when `compiled` is false. */
+  health: "healthy" | "degraded" | "down" | "unavailable";
   /** Per-alias readiness breakdown (present when the gateway computes it). */
   readiness?: ChannelReadiness;
 }
@@ -249,6 +259,7 @@ export interface WsMessage {
     | "approval_request"
     | "history_trimmed"
     | "safeguard_fallback"
+    | "session_title"
     | "aborted";
   content?: string;
   full_response?: string;

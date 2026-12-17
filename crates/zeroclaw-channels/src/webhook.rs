@@ -47,7 +47,6 @@ struct OutgoingWebhook {
 }
 
 impl WebhookChannel {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         alias: String,
         listen_port: u16,
@@ -237,9 +236,7 @@ fn apply_jitter(delay_ms: u64) -> u64 {
     }
     let jitter_factor = 0.75 + (rand::random::<f64>() * 0.5);
     // Safe: jitter_factor > 0 keeps the product non-negative; f64→u64 cast saturates on overflow.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let jittered = ((delay_ms as f64) * jitter_factor) as u64;
-    jittered
+    ((delay_ms as f64) * jitter_factor) as u64
 }
 
 /// Parse a `Retry-After` header value. Supports integer seconds, decimal
@@ -372,7 +369,6 @@ async fn handle_webhook(
 
     let seq = state.counter.fetch_add(1, Ordering::Relaxed);
 
-    #[allow(clippy::cast_possible_truncation)]
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

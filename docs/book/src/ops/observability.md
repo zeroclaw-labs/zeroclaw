@@ -14,9 +14,9 @@ The Desktop supervisor captures daemon stdout and stderr into one bounded file: 
 Defaults: `log_persistence = "rolling"`, `log_persistence_max_entries = 200`,
 `log_tool_io = "redacted"`, `log_tool_io_truncate_bytes = 40960`,
 `log_llm_request_payload = "off"`. A fresh
-install produces a 200-event rolling JSONL at
-`~/.zeroclaw/data/state/runtime-trace.jsonl`, and the dashboard's Logs page
-works without further configuration.
+install keeps the newest 200 events in a rolling JSONL at
+`~/.zeroclaw/data/state/runtime-trace.jsonl`, which holds up to 250 between
+trims, and the dashboard's Logs page works without further configuration.
 
 `log_persistence = "none"` disables persistence entirely but does not gate the broadcast stream used by dashboard SSE or native OTLP export. The optional typed `Observer` bridge is also independent of persistence, but it receives canonical log events only when explicitly bound; the current production bootstrap does not install that binding.
 
@@ -446,11 +446,13 @@ Span fields are visible inline.
 
 ## Schema migration
 
-On startup, if `log_persistence` is enabled and the file exists, the
-writer streams any schema-1 rows through an in-place migration to
-schema-2 before the first append. Pure streaming, bounded by a
-single line's allocation regardless of file size. The migrated file is
-atomically renamed into place. Files already at v2 are left untouched.
+On startup, if `log_persistence` is enabled and the active file exists,
+the writer scans the file for schema-1 rows, including rows after v2 or
+malformed entries. If it finds legacy rows, it streams the file one line
+at a time, converts those rows to schema-2, and atomically replaces the
+active file. Malformed rows remain in the file and trigger a warning
+during the rewrite. With no legacy rows, the file stays untouched.
+See [Logging architecture](../architecture/logging.md#schema-migration-is-an-active-file-rewrite) for the detection and rewrite details.
 
 If migration fails, the daemon logs a `warn` and continues writing v2
 appends; the old v1 rows remain readable by tools that still
@@ -484,7 +486,7 @@ volume governor for genuine errors.
   projection for Prometheus / OTel consumers.
 - `crates/zeroclaw-log/src/export_bridge.rs`: nonblocking canonical-event
   bridge used by the native OTLP log exporter.
-- `crates/zeroclaw-runtime/src/observability/otel_logs.rs`: OTel Logs Data
+- `crates/zeroclaw-observability/src/observability/otel_logs.rs`: OTel Logs Data
   Model mapping and OTLP/HTTP protobuf exporter.
 - `crates/zeroclaw-gateway/src/api_logs.rs`: the HTTP adapter.
 
