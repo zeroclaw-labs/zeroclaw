@@ -25,6 +25,7 @@ interface SectionPickerProps {
   help: string;
   /** Called when the user picks an item. */
   onPick: (item: PickerItem) => void;
+  onActiveKey?: (key: string | undefined) => void;
   /** Esc key handler — typically the parent's "advance / next section"
    *  action, so keyboard-only users can skip the picker without picking. */
   onSkip?: () => void;
@@ -36,6 +37,7 @@ export default function SectionPicker({
   sectionKey,
   help,
   onPick,
+  onActiveKey,
   onSkip,
   onBack,
 }: SectionPickerProps) {
@@ -56,6 +58,9 @@ export default function SectionPicker({
       .then((resp) => {
         if (cancelled) return;
         setItems(resp.items);
+        const active = resp.items.findIndex((item) => item.badge === "active");
+        onActiveKey?.(resp.items[active]?.key);
+        if (active >= 0) setHighlightIdx(active);
       })
       .catch((e) => {
         if (cancelled) return;
@@ -71,7 +76,7 @@ export default function SectionPicker({
     return () => {
       cancelled = true;
     };
-  }, [sectionKey]);
+  }, [sectionKey, onActiveKey]);
 
   // Refocus the filter input on section change so keyboard-only users can
   // start typing immediately (matches the TUI's auto-focus behavior).

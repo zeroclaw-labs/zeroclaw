@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf};
 use zeroclaw_macros::Configurable;
 
-pub const TESTED_VERSION: &str = "1.2.0";
+pub const TESTED_VERSION: &str = "1.3.2";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -496,6 +496,17 @@ fn admitted_owner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hindsight_managed_runtime_checks_the_release_pin() {
+        let mut cfg = HindsightConfig::default();
+        assert_eq!(cfg.runtime.package_version, TESTED_VERSION);
+        cfg.validate().unwrap();
+        cfg.runtime.package_version = "1.2.0".into();
+        assert!(cfg.validate().is_err());
+        cfg.mode = RuntimeMode::External;
+        cfg.validate().unwrap();
+    }
+
     #[test]
     fn hindsight_saved_context_is_opt_in_and_bounded() {
         let mut config = HindsightConfig::default();

@@ -2,6 +2,26 @@
 
 Hindsight extracts and consolidates long-term memories. Agents can use automatic recall, the standard memory tools and optional `hindsight_reflect` for deeper synthesis. Sessions retain ownership of conversation history.
 
+## Choosing Hindsight
+
+Select **Hindsight** in CLI or dashboard Quickstart to set both the installation
+backend and the new agent's memory backend. Quickstart keeps the existing
+Hindsight settings. A fresh configuration uses managed mode and requires the
+runtime setup below before the first conversation.
+
+For an existing installation, **Config → Memory** shows the active backend
+and displays Hindsight settings when selected. Switching backends does not
+migrate stored memories or change other agents. If existing agents or local
+memory processing conflict with Hindsight, update the configuration together
+as shown below. Back up your configuration before switching. Restore it to
+switch back and keep the Hindsight data directory until queued writes finish.
+
+Managed mode pins both `hindsight-embed` and `hindsight-api` to `1.3.2`.
+When upgrading, stop the daemon, back up the service database and profile,
+upgrade both packages in the managed environment, update any explicit
+`memory.hindsight.runtime.package_version` pin, and rerun `zeroclaw memory setup`.
+External mode leaves service upgrades to the operator.
+
 ## Configuration
 
 Start with a provisioned Hindsight service and an existing agent. This example

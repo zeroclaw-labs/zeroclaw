@@ -2427,24 +2427,7 @@ async fn run_quickstart_cli(
                 }
             }
             QuickstartChecklistAction::Memory => {
-                let kinds: [MemoryChoice; 6] = [
-                    MemoryChoice::Sqlite,
-                    MemoryChoice::Markdown,
-                    MemoryChoice::Postgres,
-                    MemoryChoice::Qdrant,
-                    MemoryChoice::Lucid,
-                    MemoryChoice::None,
-                ];
-                #[allow(clippy::no_effect_underscore_binding)]
-                let _exhaustive = |k: MemoryChoice| match k {
-                    MemoryChoice::Sqlite
-                    | MemoryChoice::Markdown
-                    | MemoryChoice::Postgres
-                    | MemoryChoice::Qdrant
-                    | MemoryChoice::Lucid
-                    | MemoryChoice::None
-                    | MemoryChoice::Hindsight => (),
-                };
+                let kinds = zeroclaw_runtime::quickstart::MEMORY_CHOICES;
                 let labels: Vec<String> = kinds
                     .iter()
                     .map(|k| {
