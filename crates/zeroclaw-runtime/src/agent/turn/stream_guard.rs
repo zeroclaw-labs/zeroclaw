@@ -1,14 +1,16 @@
 //! Runtime adapter for the shared incremental response parser.
 
 use crate::tools::ToolSpec;
+use std::collections::HashSet;
 
 pub(crate) use zeroclaw_tool_call_parser::{
     ProtocolSuppressionDiagnostic, StreamTerminalMarkerStripper, StreamThinkTagStripper,
 };
 
 /// Runtime owns tool admission and event delivery; the parser crate owns the
-/// incremental protocol state machine. This adapter translates admitted tool
-/// specs into the parser's dependency-free name list. Diagnostics are read
+/// incremental protocol state machine. This adapter translates the admitted tool
+/// specs and the turn's known tool names into the parser's dependency-free
+/// name list. Diagnostics are read
 /// directly from the parser so there is only one source for guard state.
 #[derive(Debug)]
 pub(crate) struct StreamTextGuard {
@@ -16,15 +18,23 @@ pub(crate) struct StreamTextGuard {
 }
 
 impl StreamTextGuard {
-    pub(crate) fn new(available_tools: Option<&[ToolSpec]>) -> Self {
-        let names = available_tools.map(|tools| {
-            tools
+    /// `available_tools` are the specs sent with the request (absent in
+    /// text-tool mode); `known_tool_names` are the tools active for the turn
+    /// regardless of how the request serializes them. The parser is armed
+    /// with both.
+    pub(crate) fn new(
+        available_tools: Option<&[ToolSpec]>,
+        known_tool_names: &HashSet<String>,
+    ) -> Self {
+        let mut names: Vec<String> = known_tool_names.iter().cloned().collect();
+        names.extend(
+            available_tools
+                .unwrap_or(&[])
                 .iter()
-                .map(|tool| tool.name.to_owned())
-                .collect::<Vec<_>>()
-        });
+                .map(|tool| tool.name.to_owned()),
+        );
         Self {
-            inner: zeroclaw_tool_call_parser::StreamTextGuard::new(names.as_deref()),
+            inner: zeroclaw_tool_call_parser::StreamTextGuard::new(Some(&names)),
         }
     }
 
@@ -42,6 +52,45 @@ impl StreamTextGuard {
 
     pub(crate) fn suppression(&self) -> Option<ProtocolSuppressionDiagnostic> {
         self.inner.suppression
+    }
+}
+
+#[cfg(test)]
+mod text_tool_mode_tests {
+    use super::StreamTextGuard;
+
+    fn shell_names() -> std::collections::HashSet<String> {
+        std::collections::HashSet::from(["shell".to_string()])
+    }
+
+    /// Text-tool mode: the request carries no native tool specs, but the
+    /// turn's known tool names are still supplied.
+    fn text_mode_shell_guard() -> StreamTextGuard {
+        StreamTextGuard::new(None, &shell_names())
+    }
+
+    const STUB: &str =
+        r#"{"content":"One moment.","tool_code":"print(shell(\"ls\"))","tool_name":"shell"}"#;
+
+    fn drive(guard: &mut StreamTextGuard, chunks: &[&str]) -> String {
+        let mut forwarded = String::new();
+        for chunk in chunks {
+            if let Some(out) = guard.push(chunk) {
+                forwarded.push_str(&out);
+            }
+        }
+        if let Some(out) = guard.finish() {
+            forwarded.push_str(&out);
+        }
+        forwarded
+    }
+
+    #[test]
+    fn text_tool_mode_still_suppresses_a_stub_leak() {
+        let mut guard = text_mode_shell_guard();
+        let forwarded = drive(&mut guard, &["Creating now. ", STUB]);
+        assert!(!forwarded.contains("tool_code"), "{forwarded:?}");
+        assert!(guard.suppressed_protocol());
     }
 }
 
@@ -254,11 +303,14 @@ mod stream_text_guard_tests {
     use super::{ProtocolSuppressionDiagnostic, StreamTextGuard};
 
     fn guard_with_tool() -> StreamTextGuard {
-        StreamTextGuard::new(Some(&[crate::tools::ToolSpec::new(
-            "shell",
-            "run a command",
-            serde_json::json!({"type": "object"}),
-        )]))
+        StreamTextGuard::new(
+            Some(&[crate::tools::ToolSpec::new(
+                "shell",
+                "run a command",
+                serde_json::json!({"type": "object"}),
+            )]),
+            &std::collections::HashSet::new(),
+        )
     }
 
     fn push_all(guard: &mut StreamTextGuard, chunks: &[&str]) -> String {
@@ -297,7 +349,9 @@ mod stream_text_guard_tests {
     fn guard_outcome_without_tools(
         chunks: &[&str],
     ) -> (String, bool, Option<ProtocolSuppressionDiagnostic>) {
-        guard_outcome_with(chunks, || StreamTextGuard::new(None))
+        guard_outcome_with(chunks, || {
+            StreamTextGuard::new(None, &std::collections::HashSet::new())
+        })
     }
 
     fn guard_with_specs(names: &[&str]) -> StreamTextGuard {
@@ -311,7 +365,7 @@ mod stream_text_guard_tests {
                 )
             })
             .collect();
-        StreamTextGuard::new(Some(&specs))
+        StreamTextGuard::new(Some(&specs), &std::collections::HashSet::new())
     }
 
     /// Tagged tool-call markup is never legitimate prose: it suppresses

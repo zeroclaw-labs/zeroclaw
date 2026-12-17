@@ -10,7 +10,14 @@ use zeroclaw_providers::ChatMessage;
 /// the model feedback on its own output (see the malformed-protocol retry in
 /// `turn/mod.rs`). They are user-role only because no `tool_call_id` exists to
 /// attach them to, and they belong to the turn they interrupt.
-pub(crate) const RUNTIME_FEEDBACK_PREFIXES: &[&str] = &["[Tool call parse error]"];
+pub(crate) const RUNTIME_FEEDBACK_PREFIXES: &[&str] =
+    &[TOOL_CALL_PARSE_ERROR_PREFIX, TOOL_CALL_NOT_EXECUTED_PREFIX];
+
+/// Header of the retry feedback when the withheld reply named no known tool.
+pub(crate) const TOOL_CALL_PARSE_ERROR_PREFIX: &str = "[Tool call parse error]";
+
+/// Header of the retry feedback that names the withheld calls.
+pub(crate) const TOOL_CALL_NOT_EXECUTED_PREFIX: &str = "[Tool call not executed]";
 
 /// Fixed tail of the synthetic user-role prompt the max-iteration exit
 /// appends to the loop history to ask for a tools-free final summary (see
@@ -2054,7 +2061,7 @@ mod collapse_tests {
             "[Tool call parse error]\nYour previous response looked like...",
         ));
         h.push(user(
-            "[Tool call parse error]\nYour previous response looked like...",
+            "[Tool call not executed]\nYour previous response was withheld...",
         ));
         let c = collapse_tool_context_older_than(&h, 0, false, &known());
         assert_eq!(c.collapsed_turns, 1, "only the prior turn collapses");
