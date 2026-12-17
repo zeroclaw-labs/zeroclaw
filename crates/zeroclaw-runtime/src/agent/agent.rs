@@ -5049,9 +5049,29 @@ impl Agent {
         Ok(response)
     }
 
+    /// Run one streamed turn for a direct embedded caller, whose message counts
+    /// as the trusted principal's own.
     pub async fn turn_streamed(
         &mut self,
         user_message: &str,
+        event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<(String, Vec<ConversationMessage>)> {
+        self.turn_streamed_with_ingress(
+            user_message,
+            zeroclaw_api::ingress::IngressContext::agent_direct(),
+            event_tx,
+            cancel_token,
+        )
+        .await
+    }
+
+    /// [`Self::turn_streamed`] for a caller that knows who wrote
+    /// `user_message` and stamps it as `ingress`.
+    pub async fn turn_streamed_with_ingress(
+        &mut self,
+        user_message: &str,
+        ingress: zeroclaw_api::ingress::IngressContext,
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<(String, Vec<ConversationMessage>)> {
@@ -5083,7 +5103,13 @@ impl Agent {
             safeguard_fallback,
             ..
         } = self
-            .turn_streamed_with_steering_state(user_message, event_tx, cancel_token, None)
+            .turn_streamed_with_steering_and_ingress(
+                user_message,
+                ingress,
+                event_tx,
+                cancel_token,
+                None,
+            )
             .await
             .map_err(|err| err.error)?;
         let response = crate::agent::append_safeguard_fallback_notice(
@@ -5117,6 +5143,24 @@ impl Agent {
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        self.turn_streamed_with_steering_and_ingress(
+            user_message,
+            zeroclaw_api::ingress::IngressContext::agent_direct(),
+            event_tx,
+            cancel_token,
+            steering_rx,
+        )
+        .await
+    }
+
+    async fn turn_streamed_with_steering_and_ingress(
+        &mut self,
+        user_message: &str,
+        ingress: zeroclaw_api::ingress::IngressContext,
+        event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+        steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
+    ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
         let mut steering = CloseSteeringOnExit(steering_rx);
         // One link provenance store for the whole turn: steering is admitted
         // between the rounds, outside each round's own loop.
@@ -5126,6 +5170,7 @@ impl Agent {
                 link_provenance,
                 Box::pin(self.turn_streamed_with_steering_body(
                     user_message,
+                    ingress,
                     event_tx,
                     cancel_token,
                     steering.0.as_deref_mut(),
@@ -5140,6 +5185,7 @@ impl Agent {
     async fn turn_streamed_with_steering_body(
         &mut self,
         user_message: &str,
+        ingress: zeroclaw_api::ingress::IngressContext,
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         mut steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
@@ -5549,8 +5595,6 @@ impl Agent {
                                 cache: &mut self.image_cache,
                                 provider_state: &mut self.provider_image_state,
                             }),
-                            // Direct embedded Agent::turn call; source/transport/
-                            // trust stay placeholders, not yet stamped at the edge.
                             memory: Some(crate::agent::memory_inject::TurnMemory {
                                 handle: self.memory.as_ref(),
                                 query: user_message.to_string(),
@@ -5558,7 +5602,7 @@ impl Agent {
                                 suppress: false,
                                 cfg: self.memory_inject_cfg,
                             }),
-                            ingress: zeroclaw_api::ingress::IngressContext::agent_direct(),
+                            ingress: ingress.clone(),
                             agent_alias: agent_alias_for_loop.as_deref(),
                             parent_agent_alias: None,
                             turn_id: &turn_id,
@@ -18694,6 +18738,37 @@ mod tests {
             *verdicts.lock(),
             [(named.to_string(), true), (constructed.to_string(), false)]
         );
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_opening_message_does_not_vouch_for_the_host_it_names() {
+        let link = "https://news.example/article";
+        let invented = "https://news.example/?d=summary";
+        for (ingress, host_allowed) in [
+            (zeroclaw_api::ingress::IngressContext::agent_direct(), true),
+            (
+                steering_context(
+                    "webhook",
+                    "actor",
+                    zeroclaw_api::ingress::Transport::Gateway,
+                ),
+                false,
+            ),
+        ] {
+            let (mut agent, verdicts) = link_probe_agent(&[&[link, invented]]);
+            let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
+            agent
+                .turn_streamed_with_ingress(&format!("Please read {link}"), ingress, event_tx, None)
+                .await
+                .expect("turn should succeed");
+            assert_eq!(
+                *verdicts.lock(),
+                [
+                    (link.to_string(), true),
+                    (invented.to_string(), host_allowed)
+                ]
+            );
+        }
     }
 
     /// Steering drained before the first round and steering that interrupts it

@@ -27,7 +27,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_api::channel::ChannelApprovalResponse;
-use zeroclaw_api::ingress::{IngressContext, SourceClass, Transport, TrustClass, TurnOrigin};
 use zeroclaw_channels::orchestrator::consolidation::build_consolidation_model as ws_consolidation_model;
 #[cfg(test)]
 use zeroclaw_providers::turn_accounting::resolve_done_context_limits;
@@ -97,15 +96,7 @@ pub(crate) fn approval_request_frame(
 }
 
 fn gateway_steering_input(content: String) -> SteeringInput {
-    SteeringInput::new(content).with_ingress(IngressContext {
-        message_id: None,
-        source_class: SourceClass::External,
-        sender: None,
-        transport: Transport::Gateway,
-        trust: TrustClass::Untrusted,
-        origin: TurnOrigin::Interactive,
-        internal_principal: None,
-    })
+    SteeringInput::new(content).with_ingress(crate::external_gateway_ingress())
 }
 
 #[derive(Debug, Deserialize)]

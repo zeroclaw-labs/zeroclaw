@@ -1111,8 +1111,7 @@ pub async fn agent_turn(
         keep_tool_context_turns,
         context_token_budget,
         channel,
-        origin,
-        None,
+        IngressContext::from_origin(origin),
         memory,
         agent_alias,
         turn_id,
@@ -1154,8 +1153,7 @@ async fn agent_turn_with_sop_reassembly(
     keep_tool_context_turns: usize,
     context_token_budget: usize,
     channel: Option<&dyn Channel>,
-    origin: TurnOrigin,
-    internal_principal: Option<zeroclaw_api::ingress::InternalPrincipal>,
+    ingress: IngressContext,
     memory: Option<crate::agent::memory_inject::TurnMemory<'_>>,
     agent_alias: Option<&str>,
     turn_id: Option<&str>,
@@ -1274,11 +1272,10 @@ async fn agent_turn_with_sop_reassembly(
         steering: None,
         new_messages_out: None,
         image_cache: None,
-        // Origin and the per-turn memory half are threaded from the entry
-        // point; source/transport/trust stay phase-1 placeholders until
-        // per-transport stamping lands.
+        // Both are threaded from the entry point. An entry that passes only an
+        // origin leaves source, transport and trust at their placeholders.
         memory,
-        ingress: IngressContext::from_parts(origin, internal_principal),
+        ingress,
         agent_alias,
         parent_agent_alias: None,
         served_route_sink: None,
@@ -3504,9 +3501,8 @@ pub(crate) fn process_message_shared<'a>(
         agent_alias,
         message,
         session_id,
-        origin,
+        IngressContext::from_parts(origin, internal_principal),
         None,
-        internal_principal,
         Vec::new(),
     )
 }
@@ -3535,9 +3531,8 @@ pub fn process_message_with_capabilities<'a>(
         agent_alias,
         message,
         session_id,
-        origin,
+        IngressContext::from_parts(origin, internal_principal),
         None,
-        internal_principal,
         Vec::new(),
     )
 }
@@ -3565,9 +3560,8 @@ pub(crate) fn process_message_shared_with_capabilities<'a>(
         agent_alias,
         message,
         session_id,
-        origin,
+        IngressContext::from_parts(origin, internal_principal),
         execution_admission,
-        internal_principal,
         Vec::new(),
     )
 }
@@ -3682,9 +3676,8 @@ pub(crate) async fn process_message_shared_with_live_config_and_admission_and_pr
         agent_alias,
         message,
         session_id,
-        origin,
+        IngressContext::from_parts(origin, internal_principal),
         execution_admission,
-        internal_principal,
         Vec::new(),
     )
     .await
@@ -3729,9 +3722,8 @@ pub async fn process_message_with_live_config_and_admission(
         agent_alias,
         message,
         session_id,
-        origin,
+        IngressContext::from_origin(origin),
         execution_admission,
-        None,
         Vec::new(),
     )
     .await
@@ -3739,14 +3731,15 @@ pub async fn process_message_with_live_config_and_admission(
 
 /// [`process_message_with_live_config_and_admission`] that seeds the turn with a
 /// caller-supplied prior transcript (gateway webhook / dashboard resume) so the
-/// provider sees earlier turns instead of a one-shot prompt.
+/// provider sees earlier turns instead of a one-shot prompt. The caller stamps
+/// `ingress`, because only it knows who wrote `message`.
 pub async fn process_message_with_live_config_and_admission_and_history(
     config: Config,
     live_config: zeroclaw_config::live::LiveConfigHandle,
     agent_alias: &str,
     message: &str,
     session_id: Option<&str>,
-    origin: TurnOrigin,
+    ingress: IngressContext,
     execution_admission: Option<AgentExecutionAdmission>,
     prior_history: Vec<ChatMessage>,
 ) -> Result<String> {
@@ -3758,9 +3751,8 @@ pub async fn process_message_with_live_config_and_admission_and_history(
         agent_alias,
         message,
         session_id,
-        origin,
+        ingress,
         execution_admission,
-        None,
         prior_history,
     )
     .await
@@ -3776,9 +3768,8 @@ async fn process_message_inner(
     agent_alias: &str,
     message: &str,
     session_id: Option<&str>,
-    origin: TurnOrigin,
+    ingress: IngressContext,
     execution_admission: Option<AgentExecutionAdmission>,
-    internal_principal: Option<zeroclaw_api::ingress::InternalPrincipal>,
     prior_history: Vec<ChatMessage>,
 ) -> Result<String> {
     use ::zeroclaw_log::Instrument;
@@ -4417,8 +4408,7 @@ async fn process_message_inner(
                     // profile sets `approval_route` and channels are live, else
                     // `None` (today's channel-less auto-deny). See above.
                     routed_approval_channel_ref,
-                    origin,
-                    internal_principal,
+                    ingress,
                     Some(crate::agent::memory_inject::TurnMemory {
                         handle: mem.as_ref(),
                         query: effective_message.clone(),
@@ -21151,6 +21141,74 @@ This is an example, not an invocation."#;
                 .any(|(has_reassembly, has_live_config)| *has_reassembly && *has_live_config),
             "process_message_with_live_config must pass a live-config-backed SopStepReassembly \
              handle into agent_turn; observed {seen:?}; process_message result: {live_result:?}"
+        );
+    }
+
+    /// The turn sees the caller's ingress whole, its trust value included.
+    #[tokio::test]
+    async fn message_entry_with_history_keeps_the_callers_ingress() {
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, ModelProviderConfig, OllamaModelProviderConfig, RiskProfileConfig,
+        };
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.providers.models.ollama.insert(
+            "default".to_string(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("ingress-test".to_string()),
+                    timeout_secs: Some(1),
+                    uri: Some("http://127.0.0.1:9".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "ingress-agent".to_string(),
+            AliasedAgentConfig {
+                model_provider: "ollama.default".into(),
+                risk_profile: "default".into(),
+                ..Default::default()
+            },
+        );
+        config
+            .risk_profiles
+            .insert("default".to_string(), RiskProfileConfig::default());
+        let live_config = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let ingress = IngressContext {
+            source_class: zeroclaw_api::ingress::SourceClass::External,
+            transport: zeroclaw_api::ingress::Transport::Gateway,
+            trust: zeroclaw_api::ingress::TrustClass::Untrusted,
+            ..IngressContext::interactive()
+        };
+
+        // No provider answers on that port: admission runs before the call.
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let result = crate::security::ingress::with_test_policy_probe(
+            Arc::clone(&seen),
+            None,
+            Box::pin(
+                super::process_message_with_live_config_and_admission_and_history(
+                    config,
+                    live_config.handle(),
+                    "ingress-agent",
+                    "hello",
+                    Some("session"),
+                    ingress.clone(),
+                    None,
+                    Vec::new(),
+                ),
+            ),
+        )
+        .await;
+
+        let seen = seen.lock();
+        assert_eq!(
+            seen.first()
+                .and_then(|observation| observation.ingress.clone()),
+            Some(ingress),
+            "turn result: {result:?}"
         );
     }
 
