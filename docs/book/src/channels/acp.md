@@ -448,7 +448,7 @@ This separation ensures that ephemeral coding-assist conversations do not pollut
 - Session store (SQLite): `crates/zeroclaw-infra/src/acp_session_store.rs`
 - Gateway ACP-over-WebSocket endpoint: `crates/zeroclaw-gateway/src/acp.rs`
 - Per-session path enforcement: `crates/zeroclaw-config/src/policy.rs` (`SecurityPolicy::from_config`), `crates/zeroclaw-runtime/src/agent/agent.rs` (`from_config_with_session_cwd_and_mcp`)
-- OS-level sandbox detection/backends: `crates/zeroclaw-runtime/src/security/detect.rs`, `landlock.rs`, `bubblewrap.rs`, `seatbelt.rs`
+- OS-level sandbox detection/backends: `crates/zeroclaw-security/src/security/detect.rs`, `landlock.rs`, `bubblewrap.rs`, `seatbelt.rs`
 
 ## See also
 

@@ -102,38 +102,40 @@ pub(crate) fn tab_click_index(
 
 const DOUBLE_CLICK_MS: u128 = 400;
 
-pub(crate) struct DoubleClickTracker {
-    last_col: u16,
-    last_row: u16,
-    last_time: Instant,
+pub(crate) struct DoubleClickTracker<T = ()> {
+    last_click: Option<(u16, u16, T, Instant)>,
+}
+
+impl<T: PartialEq> DoubleClickTracker<T> {
+    pub(crate) fn new() -> Self {
+        Self { last_click: None }
+    }
+
+    /// Two clicks must hit the same cell and the same item. The item can
+    /// change after scrolling even when the pointer has stayed still.
+    pub(crate) fn click_target(&mut self, col: u16, row: u16, target: T) -> bool {
+        let now = Instant::now();
+        let is_double =
+            self.last_click
+                .as_ref()
+                .is_some_and(|(last_col, last_row, last_target, last_time)| {
+                    col == *last_col
+                        && row == *last_row
+                        && target == *last_target
+                        && now.duration_since(*last_time).as_millis() < DOUBLE_CLICK_MS
+                });
+        self.last_click = if is_double {
+            None
+        } else {
+            Some((col, row, target, now))
+        };
+        is_double
+    }
 }
 
 impl DoubleClickTracker {
-    pub(crate) fn new() -> Self {
-        Self {
-            last_col: u16::MAX,
-            last_row: u16::MAX,
-            last_time: Instant::now(),
-        }
-    }
-
-    /// Record a click. Returns `true` if it forms a double-click
-    /// (same cell, within 400ms of the previous click).
     pub(crate) fn click(&mut self, col: u16, row: u16) -> bool {
-        let now = Instant::now();
-        let is_double = col == self.last_col
-            && row == self.last_row
-            && now.duration_since(self.last_time).as_millis() < DOUBLE_CLICK_MS;
-        self.last_col = col;
-        self.last_row = row;
-        self.last_time = now;
-        if is_double {
-            // Reset so a third click doesn't count as another double.
-            self.last_col = u16::MAX;
-            true
-        } else {
-            false
-        }
+        self.click_target(col, row, ())
     }
 }
 

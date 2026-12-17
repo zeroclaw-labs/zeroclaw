@@ -1,5 +1,7 @@
 //! ZeroClaw API layer — trait definitions and shared types.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 pub mod a2a_wire;
 pub mod agent;
 pub mod asr;
@@ -34,7 +36,6 @@ pub mod tool;
 pub mod tool_carrier;
 pub mod tts;
 pub mod turn_stop;
-pub mod vad;
 pub mod webhook;
 
 tokio::task_local! {

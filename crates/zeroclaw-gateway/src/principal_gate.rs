@@ -195,6 +195,28 @@ impl GatewayInboundAuth {
         self.inner.publish_accepted(persisted, revision)
     }
 
+    pub(crate) fn prepare_device_refresh_fence(
+        &self,
+        candidate: &Config,
+    ) -> anyhow::Result<Option<zeroclaw_runtime::rpc::auth::DeviceRefreshFence>> {
+        self.inner.prepare_device_refresh_fence(candidate)
+    }
+
+    pub(crate) fn finalize_device_refresh_fence(
+        &self,
+        fence: zeroclaw_runtime::rpc::auth::DeviceRefreshFence,
+        accepted: &Config,
+    ) -> anyhow::Result<()> {
+        self.inner.finalize_device_refresh_fence(fence, accepted)
+    }
+
+    pub(crate) fn abort_device_refresh_fence(
+        &self,
+        fence: zeroclaw_runtime::rpc::auth::DeviceRefreshFence,
+    ) -> anyhow::Result<()> {
+        self.inner.abort_device_refresh_fence(fence)
+    }
+
     /// The grants `auth` holds under the accepted policy in force now; see
     /// [`RpcInboundAuth::current_grants`].
     pub(crate) fn current_grants(
@@ -445,6 +467,17 @@ pub struct RequestAuth {
     session: Option<Arc<SessionAuth>>,
 }
 
+#[cfg(test)]
+impl RequestAuth {
+    pub(crate) fn for_test_open(authority: Arc<GatewayInboundAuth>) -> Self {
+        Self {
+            principal: None,
+            authority,
+            session: None,
+        }
+    }
+}
+
 /// The extractor a mutating handler declares to receive its
 /// [`RequestAuth`]. Absent only when the handler is invoked outside the
 /// route group (unit tests call handlers directly); nothing is enforced
@@ -576,22 +609,68 @@ impl ConfigWriteAuthorization {
         Ok(())
     }
 
+    /// Fence provider bindings this candidate would change. No shared device
+    /// refresh owner means the save is not a supervised daemon edit.
+    pub fn prepare_device_refresh_fence(
+        &self,
+        candidate: &Config,
+    ) -> anyhow::Result<Option<zeroclaw_runtime::rpc::auth::DeviceRefreshFence>> {
+        match &self.authority {
+            Some(authority) => authority.prepare_device_refresh_fence(candidate),
+            None => Ok(None),
+        }
+    }
+
+    /// Finalize a fence after the candidate became the accepted policy.
+    pub fn finalize_device_refresh_fence(
+        &self,
+        fence: zeroclaw_runtime::rpc::auth::DeviceRefreshFence,
+        accepted: &Config,
+    ) -> anyhow::Result<()> {
+        match &self.authority {
+            Some(authority) => authority.finalize_device_refresh_fence(fence, accepted),
+            None => Ok(()),
+        }
+    }
+
+    /// Clear a fence after a save that did not replace the config file.
+    pub fn abort_device_refresh_fence(
+        &self,
+        fence: zeroclaw_runtime::rpc::auth::DeviceRefreshFence,
+    ) -> anyhow::Result<()> {
+        match &self.authority {
+            Some(authority) => authority.abort_device_refresh_fence(fence),
+            None => Ok(()),
+        }
+    }
+
     /// Publish the policy compiled from the configuration just persisted.
     /// The persist boundary proves the staged policy compiles before it
     /// writes, so a failure here is an invariant violation: it is logged,
     /// and the previously accepted policy stays in force.
     pub fn publish_persisted(&self, persisted: &Config) {
+        let _ = self.publish_persisted_result(persisted);
+    }
+
+    /// Publish and report whether the accepted policy moved to `persisted`.
+    /// A failure leaves the previous policy in force; the caller must not
+    /// treat the new bindings as authoritative.
+    pub fn publish_persisted_result(&self, persisted: &Config) -> anyhow::Result<()> {
         let Some(authority) = &self.authority else {
-            return;
+            return Ok(());
         };
-        if let Err(error) = authority.publish_persisted(persisted) {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({ "error": format!("{error}") })),
-                "persisted configuration did not compile into an accepted policy; the previous policy stays in force"
-            );
+        match authority.publish_persisted(persisted) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({ "error": format!("{error}") })),
+                    "persisted configuration did not compile into an accepted policy; the previous policy stays in force"
+                );
+                Err(error)
+            }
         }
     }
 }
@@ -1027,6 +1106,206 @@ mod tests {
             assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
             assert_eq!(body["error"], LEGACY_DENIAL, "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn draft_model_catalog_queries_the_typed_endpoint_without_writing_config() {
+        let server = MockServer::start().await;
+        let router = router_for(paired_config());
+
+        for family in [
+            "custom", "lmstudio", "llamacpp", "sglang", "vllm", "osaurus", "litellm",
+        ] {
+            let model = format!("typed-{family}");
+            Mock::given(http_method("GET"))
+                .and(http_path(format!("/{family}/v1/models")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "data": [{ "id": model }]
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let (status, fields) = send(
+                &router,
+                "POST",
+                "/api/quickstart/fields",
+                Some("zc_paired"),
+                None,
+                Some(serde_json::json!({ "section": "model_provider", "type_key": family })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{family}: {fields}");
+            assert_eq!(fields["supports_catalog_uri"], true, "{family}: {fields}");
+            let (status, catalog) = send(
+                &router,
+                "POST",
+                "/api/config/catalog/models",
+                Some("zc_paired"),
+                None,
+                Some(serde_json::json!({
+                    "model_provider": family,
+                    "alias": "draft",
+                    "uri": format!("  {}/{family}/v1/  ", server.uri()),
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{family}: {catalog}");
+            assert_eq!(catalog["live"], true, "{family}: {catalog}");
+            assert_eq!(
+                catalog["models"],
+                serde_json::json!([model]),
+                "{family}: {catalog}"
+            );
+        }
+
+        let requests = server
+            .received_requests()
+            .await
+            .expect("request recording enabled");
+        let custom = requests
+            .iter()
+            .find(|request| request.url.path() == "/custom/v1/models")
+            .expect("custom endpoint received the catalog request");
+        assert!(!custom.headers.contains_key("authorization"));
+
+        let (status, _) = send(
+            &router,
+            "GET",
+            "/api/config/catalog/models?provider=custom&alias=draft",
+            Some("zc_paired"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "preview must not create a profile"
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_model_catalog_preserves_the_saved_profile() {
+        let server = MockServer::start().await;
+        Mock::given(http_method("GET"))
+            .and(http_path("/saved/v1/models"))
+            .and(wiremock::matchers::header("x-catalog-profile", "saved"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "id": "served-by-saved-profile" }]
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(http_path("/draft/v1/models"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let mut config = paired_config();
+        let provider = config
+            .providers
+            .models
+            .ensure("custom", "saved")
+            .expect("custom slot");
+        provider.uri = Some(format!("{}/saved/v1", server.uri()));
+        provider
+            .extra_headers
+            .insert("x-catalog-profile".into(), "saved".into());
+        let router = router_for(config);
+
+        let (read_status, saved) = send(
+            &router,
+            "GET",
+            "/api/config/catalog/models?provider=custom&alias=saved",
+            Some("zc_paired"),
+            None,
+            None,
+        )
+        .await;
+        let (preview_status, preview) = send(
+            &router,
+            "POST",
+            "/api/config/catalog/models",
+            Some("zc_paired"),
+            None,
+            Some(serde_json::json!({
+                "model_provider": "custom",
+                "alias": "saved",
+                "uri": format!("{}/draft/v1", server.uri()),
+            })),
+        )
+        .await;
+        assert_eq!(read_status, StatusCode::OK, "{saved}");
+        assert_eq!(preview_status, StatusCode::OK, "{preview}");
+        assert_eq!(
+            saved["models"],
+            serde_json::json!(["served-by-saved-profile"])
+        );
+        assert_eq!(preview, saved);
+    }
+
+    #[tokio::test]
+    async fn draft_model_catalog_rejects_unauthorized_or_invalid_overrides_without_dialing() {
+        let server = MockServer::start().await;
+        let uri = format!("{}/v1", server.uri());
+        let idp = introspection_idp(&["ops"]).await;
+        let mut config = oidc_config_with_reader_profile(&idp.uri());
+        config.gateway.paired_tokens = vec!["zc_paired".into()];
+        // The method floor accepts this authoring grant. The handler must
+        // still require the full config scope used by Quickstart apply.
+        config
+            .permission_profiles
+            .get_mut("config-reader")
+            .unwrap()
+            .grants
+            .insert(
+                Resource::Config,
+                vec![Verb::Read, Verb::Create, Verb::Update],
+            );
+        let router = router_for(config);
+        let draft = serde_json::json!({ "model_provider": "custom", "uri": uri });
+        let (status, _) = send(
+            &router,
+            "POST",
+            "/api/config/catalog/models",
+            None,
+            None,
+            Some(draft.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send(
+            &router,
+            "POST",
+            "/api/config/catalog/models",
+            Some("opaque-token"),
+            Some("oidc.test"),
+            Some(draft),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        for input in [
+            serde_json::json!({ "model_provider": "openai", "uri": uri }),
+            serde_json::json!({
+                "model_provider": "custom", "uri": format!("{uri}?fixture=ignored")
+            }),
+        ] {
+            let (status, body) = send(
+                &router,
+                "POST",
+                "/api/config/catalog/models",
+                Some("zc_paired"),
+                None,
+                Some(input),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(!body.to_string().contains("fixture=ignored"));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

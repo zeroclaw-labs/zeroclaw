@@ -25,7 +25,8 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           submodules: recursive
-          fetch-depth: 1
+          fetch-depth: 2
+          persist-credentials: false
 
       - name: Install gettext tools
         run: |
@@ -33,8 +34,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends gettext
 
       - name: Verify catalogues resolved at pinned commit
+        id: pin
         run: |
           pinned="$(git -C docs/book/po rev-parse HEAD)"
+          current="$(git rev-parse HEAD:docs/book/po)"
+          previous="$(git rev-parse HEAD^1:docs/book/po)"
+          test "$pinned" = "$current"
+          if [ "$previous" != "$current" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
           echo "docs/book/po pinned at ${pinned}"
           count="$(find docs/book/po -maxdepth 1 -name '*.po' | wc -l)"
           if [ "$count" -eq 0 ]; then
@@ -51,6 +59,18 @@ jobs:
             msgfmt --check-format "$po" -o /dev/null || ok=1
           done
           exit $ok
+
+      # Only advancing the gitlink opts a release into stricter example validation.
+      - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # stable
+        if: steps.pin.outputs.changed == 'true'
+        with:
+          toolchain: 1.98.0
+
+      - name: Check copyable examples in the proposed release pin
+        if: steps.pin.outputs.changed == 'true'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+        run: cargo run --locked -p xtask --bin mdbook -- check --release-examples
 
       - name: Validate msgid parity across catalogues
         run: |
