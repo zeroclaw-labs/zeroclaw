@@ -11,7 +11,7 @@ use parking_lot::RwLock;
 
 use crate::LogEvent;
 
-/// Nonblocking exporter invoked for every canonical event before persistence.
+/// Nonblocking exporter invoked for each canonical event outside the writer lock.
 /// Implementations own their queueing and must keep [`Self::emit`] off network
 /// and file I/O. [`Self::force_flush`] is called when the binding is replaced
 /// or cleared so buffered telemetry is not abandoned on configuration reload.

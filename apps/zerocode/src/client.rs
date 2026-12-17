@@ -7,7 +7,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
@@ -17,6 +17,11 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::jsonrpc::{self, JsonRpcError, RpcOutbound, field};
 use crate::wire::{ConfigFieldEntry, DoctorRunResult, FsListDirResponse, SectionShape};
+
+pub(crate) const LOCAL_FILE_DIFF_TTL: Duration = Duration::from_secs(5 * 60);
+const LOCAL_FILE_DIFF_SESSION_BYTES: usize = 64 * 1024;
+const LOCAL_FILE_DIFF_SESSION_COUNT: usize = 16;
+const LOCAL_FILE_DIFF_SESSIONS: usize = 16;
 
 const CONFIG_RENAME_TIMEOUT: Duration = Duration::from_secs(120);
 const CRON_TRIGGER_TIMEOUT: Duration = Duration::from_secs(600);
@@ -115,10 +120,12 @@ pub mod method {
     // Session
     pub const SESSION_NEW: &str = "session/new";
     pub const SESSION_PROMPT: &str = "session/prompt";
+    pub const SESSION_STEER: &str = "session/steer";
     pub const SESSION_CONFIGURE: &str = "session/configure";
     pub const SESSION_CANCEL: &str = "session/cancel";
     pub const SESSION_STATE: &str = "session/state";
     pub const SESSION_GIT_BRANCH: &str = "session/git_branch";
+    pub const SESSION_RELOAD_CONTEXT: &str = "session/reload_context";
     pub const SESSION_APPROVE: &str = "session/approve";
     pub const SESSION_CLOSE: &str = "session/close";
     pub const SESSION_KILL: &str = "session/kill";
@@ -275,6 +282,13 @@ pub enum SessionUpdate {
         tool_call_id: String,
         raw_output: String,
     },
+    /// Live local evidence only; never reconstructed from saved history.
+    LocalFileDiff {
+        session_id: String,
+        tool_call_id: String,
+        diff: zeroclaw_api::local_file_diff::LocalFileDiff,
+        expires: Instant,
+    },
     ApprovalRequest {
         session_id: String,
         request_id: String,
@@ -345,6 +359,12 @@ pub enum SessionUpdate {
         session_id: String,
         entries: Vec<crate::wire::PlanEntry>,
     },
+    /// A tool call by a foreground delegate, attributed to the parent's
+    /// `delegate` call. Live only; restored history has none.
+    DelegateActivity {
+        session_id: String,
+        activity: zeroclaw_api::agent::DelegateActivity,
+    },
 }
 
 impl SessionUpdate {
@@ -356,11 +376,13 @@ impl SessionUpdate {
             | SessionUpdate::AgentThoughtChunk { session_id, .. }
             | SessionUpdate::ToolCall { session_id, .. }
             | SessionUpdate::ToolResult { session_id, .. }
+            | SessionUpdate::LocalFileDiff { session_id, .. }
             | SessionUpdate::ApprovalRequest { session_id, .. }
             | SessionUpdate::ContextUsage { session_id, .. }
             | SessionUpdate::HistoryTrimmed { session_id, .. }
             | SessionUpdate::TurnComplete { session_id, .. }
             | SessionUpdate::Plan { session_id, .. }
+            | SessionUpdate::DelegateActivity { session_id, .. }
             | SessionUpdate::BudgetWarning { session_id, .. } => session_id,
         }
     }
@@ -407,6 +429,15 @@ pub fn parse_session_update(params: &serde_json::Value) -> Option<SessionUpdate>
             session_id: sid,
             tool_call_id: params.get("tool_call_id")?.as_str()?.to_string(),
             raw_output: params.get("raw_output")?.as_str()?.to_string(),
+        }),
+        "local_file_diff" => Some(SessionUpdate::LocalFileDiff {
+            session_id: sid,
+            tool_call_id: params.get("tool_call_id")?.as_str()?.to_string(),
+            diff: zeroclaw_api::local_file_diff::LocalFileDiff::new(
+                params.get("previous")?.as_str()?.to_string(),
+                params.get("written")?.as_str()?.to_string(),
+            )?,
+            expires: Instant::now() + LOCAL_FILE_DIFF_TTL,
         }),
         "approval_request" => Some(SessionUpdate::ApprovalRequest {
             session_id: sid,
@@ -474,6 +505,10 @@ pub fn parse_session_update(params: &serde_json::Value) -> Option<SessionUpdate>
                 entries,
             })
         }
+        "delegate_activity" => Some(SessionUpdate::DelegateActivity {
+            session_id: sid,
+            activity: serde_json::from_value(params.clone()).ok()?,
+        }),
         _ => None,
     }
 }
@@ -500,6 +535,104 @@ pub fn spawn_notification_router(
             }
         }
     })
+}
+
+/// Private payloads never enter the generic notification broadcast ring.
+/// That ring has subscribers which may remain idle for an entire session.
+#[derive(Debug, Default)]
+struct LocalFileDiffInbox {
+    retired: bool,
+    next_token: u64,
+    pending: std::collections::VecDeque<(u64, SessionUpdate)>,
+}
+
+impl LocalFileDiffInbox {
+    fn close(&mut self) {
+        self.retired = true;
+        self.pending.clear();
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.pending.retain(|(_, update)| {
+            matches!(update,
+            SessionUpdate::LocalFileDiff { expires, .. } if *expires > now)
+        });
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.pending
+            .iter()
+            .filter_map(|(_, update)| match update {
+                SessionUpdate::LocalFileDiff { expires, .. } => Some(*expires),
+                _ => None,
+            })
+            .min()
+    }
+
+    fn route(&mut self, mut frame: Value) -> Option<Value> {
+        if frame.get("method").and_then(Value::as_str) != Some("session/update")
+            || frame.pointer("/params/type").and_then(Value::as_str) != Some("local_file_diff")
+        {
+            return Some(frame);
+        }
+        if self.retired {
+            return None;
+        }
+        let update = parse_session_update(frame.get("params")?)?;
+        let sid = update.session_id().to_owned();
+        self.expire(Instant::now());
+        self.next_token = self.next_token.checked_add(1)?;
+        let token = self.next_token;
+        self.pending.push_back((token, update));
+        while self
+            .pending
+            .iter()
+            .filter(|(_, update)| update.session_id() == sid)
+            .count()
+            > LOCAL_FILE_DIFF_SESSION_COUNT
+            || self
+                .pending
+                .iter()
+                .filter_map(|(_, update)| match update {
+                    SessionUpdate::LocalFileDiff {
+                        session_id, diff, ..
+                    } if session_id == &sid => Some(diff.previous().len() + diff.written().len()),
+                    _ => None,
+                })
+                .sum::<usize>()
+                > LOCAL_FILE_DIFF_SESSION_BYTES
+        {
+            let index = self
+                .pending
+                .iter()
+                .position(|(_, update)| update.session_id() == sid)?;
+            self.pending.remove(index);
+        }
+        while self
+            .pending
+            .iter()
+            .map(|(_, update)| update.session_id())
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            > LOCAL_FILE_DIFF_SESSIONS
+        {
+            let oldest = self.pending.front()?.1.session_id().to_owned();
+            self.pending
+                .retain(|(_, update)| update.session_id() != oldest);
+        }
+        frame["params"] =
+            serde_json::json!({"type":"local_file_diff_ready", "session_id":sid, "token":token});
+        Some(frame)
+    }
+
+    fn take(&mut self, token: u64, session_id: &str) -> Option<SessionUpdate> {
+        self.expire(Instant::now());
+        let index = self
+            .pending
+            .iter()
+            .position(|(id, update)| *id == token && update.session_id() == session_id)?;
+        self.pending.remove(index).map(|(_, update)| update)
+    }
 }
 
 // ── Transport ────────────────────────────────────────────────────
@@ -804,6 +937,11 @@ fn route_inbound_frame(
         // Notification: method present, no id (or null id).
         (None, Some(method)) => {
             let params = frame.get("params").cloned().unwrap_or(Value::Null);
+            if method == "session/update"
+                && params.get("type").and_then(Value::as_str) == Some("local_file_diff")
+            {
+                return None;
+            }
             let _ = notif_tx.send(RpcNotification { method, params });
         }
         _ => {}
@@ -912,6 +1050,7 @@ pub struct RpcClient {
     /// OS process ID reported by the daemon during initialize.
     pub server_pid: Option<u32>,
     notifications_bcast: broadcast::Sender<RpcNotification>,
+    local_file_diff_inbox: Arc<Mutex<LocalFileDiffInbox>>,
     /// Single-consumer queue for server-initiated requests that expect a
     /// response (today: `elicitation/create`). Keeping the receiver here until
     /// the app claims it preserves requests that arrive during pane startup.
@@ -1752,6 +1891,8 @@ impl RpcClient {
         let conn_state_for_reader = conn_state.clone();
         let rpc_for_writer = Arc::downgrade(&rpc);
         let conn_state_for_writer = conn_state.clone();
+        let local_file_diff_inbox = Arc::new(Mutex::new(LocalFileDiffInbox::default()));
+        let inbox_for_writer = Arc::clone(&local_file_diff_inbox);
         let writer_task = tokio::spawn(async move {
             let mut writer = write_half;
             while let Some(message) = writer_rx.recv().await {
@@ -1764,6 +1905,9 @@ impl RpcClient {
                             if let Some(rpc) = rpc_for_writer.upgrade() {
                                 disconnect_rpc(&rpc, &conn_state_for_writer, error.to_string());
                             }
+                            if let Ok(mut inbox) = inbox_for_writer.lock() {
+                                inbox.close();
+                            }
                             break;
                         }
                     }
@@ -1775,10 +1919,23 @@ impl RpcClient {
         });
 
         let rpc_for_reader = rpc.clone();
+        let inbox_for_reader = Arc::clone(&local_file_diff_inbox);
         let (reader_control_tx, mut reader_control_rx) = mpsc::unbounded_channel::<ReaderControl>();
         let read_task = tokio::spawn(async move {
             let mut lines = BufReader::new(read_half).lines();
             loop {
+                let deadline = inbox_for_reader
+                    .lock()
+                    .ok()
+                    .and_then(|inbox| inbox.deadline());
+                let expiry = async {
+                    match deadline {
+                        Some(deadline) => {
+                            tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 let line = tokio::select! {
                     biased;
                     control = reader_control_rx.recv() => {
@@ -1786,7 +1943,12 @@ impl RpcClient {
                             break;
                         };
                         inbound_tx_for_reader.take();
+                        if let Ok(mut inbox) = inbox_for_reader.lock() { inbox.close(); }
                         let _ = ack.send(());
+                        continue;
+                    }
+                    () = expiry => {
+                        if let Ok(mut inbox) = inbox_for_reader.lock() { inbox.expire(Instant::now()); }
                         continue;
                     }
                     line = lines.next_line() => line,
@@ -1810,6 +1972,13 @@ impl RpcClient {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
+                let Some(frame) = inbox_for_reader
+                    .lock()
+                    .ok()
+                    .and_then(|mut inbox| inbox.route(frame))
+                else {
+                    continue;
+                };
                 if let Some(request) = route_inbound_frame(
                     &rpc_for_reader,
                     &notif_tx_for_reader,
@@ -1822,6 +1991,9 @@ impl RpcClient {
                         request,
                     );
                 }
+            }
+            if let Ok(mut inbox) = inbox_for_reader.lock() {
+                inbox.close();
             }
         });
 
@@ -1881,6 +2053,7 @@ impl RpcClient {
             server_version: init.server_version,
             server_pid: init.server_pid,
             notifications_bcast: notif_tx,
+            local_file_diff_inbox,
             inbound_requests_rx: Mutex::new(Some(inbound_rx)),
             inbound_responses,
             connection_state: conn_state,
@@ -2175,6 +2348,7 @@ impl RpcClient {
             server_version: init.server_version,
             server_pid: init.server_pid,
             notifications_bcast: notif_tx,
+            local_file_diff_inbox: Arc::new(Mutex::new(LocalFileDiffInbox::default())),
             inbound_requests_rx: Mutex::new(Some(inbound_rx)),
             inbound_responses,
             connection_state: conn_state,
@@ -2301,7 +2475,6 @@ impl RpcClient {
     }
 
     #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn disconnect_for_test(&self, reason: &str) {
         disconnect_rpc(&self.rpc, &self.connection_state, reason.to_string());
     }
@@ -2311,6 +2484,26 @@ impl RpcClient {
     /// Get a receiver for server-initiated notifications.
     pub fn subscribe_notifications(&self) -> broadcast::Receiver<RpcNotification> {
         self.notifications_bcast.subscribe()
+    }
+
+    pub(crate) fn take_local_file_diff(
+        &self,
+        token: u64,
+        session_id: &str,
+    ) -> Option<SessionUpdate> {
+        let mut inbox = self.local_file_diff_inbox.lock().ok()?;
+        if !matches!(self.connection_state(), ConnectionState::Connected) {
+            inbox.close();
+        }
+        inbox.take(token, session_id)
+    }
+
+    pub(crate) fn clear_local_file_diffs(&self, session_id: &str) {
+        if let Ok(mut inbox) = self.local_file_diff_inbox.lock() {
+            inbox
+                .pending
+                .retain(|(_, update)| update.session_id() != session_id);
+        }
     }
 
     /// Claim the sole receiver for server-initiated JSON-RPC requests that
@@ -2411,14 +2604,9 @@ impl RpcClient {
         Ok(result.revision)
     }
 
-    pub async fn config_delete(
-        &self,
-        prop: &str,
-    ) -> Result<Option<crate::wire::PublishedConfigRevision>> {
-        let result: ConfigDeleteResult = self
-            .call(method::CONFIG_DELETE, serde_json::json!({ "prop": prop }))
-            .await?;
-        Ok(result.revision)
+    pub async fn config_delete(&self, prop: &str) -> Result<ConfigDeleteResult> {
+        self.call(method::CONFIG_DELETE, serde_json::json!({ "prop": prop }))
+            .await
     }
 
     pub async fn config_status(&self) -> Result<crate::wire::ConfigStatusResult> {
@@ -2504,14 +2692,40 @@ impl RpcClient {
         &self,
         path: &str,
         key: &str,
-    ) -> Result<ConfigMapKeyMutationResult> {
-        let result: ConfigMapKeyMutationResult = self
-            .call(
-                method::CONFIG_MAP_KEY_DELETE,
+    ) -> Result<ConfigMapKeyDeleteResult> {
+        self.call(
+            method::CONFIG_MAP_KEY_DELETE,
+            serde_json::json!({ "path": path, "key": key }),
+        )
+        .await
+    }
+
+    /// Older daemons do not expose the canonical cascade preview over RPC.
+    /// Only METHOD_NOT_FOUND means unavailable; permission and transport errors
+    /// must not silently turn into an allowed delete.
+    pub async fn config_delete_plan(
+        &self,
+        path: &str,
+        key: &str,
+    ) -> Result<Option<ConfigDeletePlan>> {
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.rpc.request(
+                "config/delete-plan",
                 serde_json::json!({ "path": path, "key": key }),
-            )
-            .await?;
-        Ok(result)
+            ),
+        )
+        .await
+        .context("config/delete-plan timed out")?;
+        match result {
+            Err(error) if error.code == jsonrpc::error_codes::METHOD_NOT_FOUND => Ok(None),
+            Err(error) => {
+                anyhow::bail!("RPC config/delete-plan: {} ({})", error.message, error.code)
+            }
+            Ok(value) => Ok(Some(
+                serde_json::from_value(value).context("deserializing config/delete-plan result")?,
+            )),
+        }
     }
 
     pub async fn config_map_key_rename(
@@ -2890,6 +3104,21 @@ impl RpcClient {
         .await
     }
 
+    /// Offer `content` to the session's running turn (`session/steer`).
+    /// `accepted` confirms enqueueing, not consumption. Explicit refusals
+    /// leave the caller owning the text; a timeout leaves delivery unknown.
+    pub async fn session_steer(
+        &self,
+        session_id: &str,
+        content: &str,
+    ) -> Result<SessionSteerResult> {
+        self.call(
+            method::SESSION_STEER,
+            serde_json::json!({ "session_id": session_id, "content": content }),
+        )
+        .await
+    }
+
     pub async fn session_cancel(&self, session_id: &str) -> Result<SessionCancelResult> {
         self.call(
             method::SESSION_CANCEL,
@@ -2918,6 +3147,17 @@ impl RpcClient {
         self.call(
             method::SESSION_CONFIGURE,
             serde_json::json!({ "session_id": session_id, "overrides": overrides }),
+        )
+        .await
+    }
+
+    pub async fn session_reload_context(
+        &self,
+        session_id: &str,
+    ) -> Result<SessionReloadContextResult> {
+        self.call(
+            method::SESSION_RELOAD_CONTEXT,
+            serde_json::json!({ "session_id": session_id }),
         )
         .await
     }
@@ -3204,6 +3444,7 @@ impl RpcClient {
             server_version: "test".to_string(),
             server_pid: None,
             notifications_bcast: notif_tx,
+            local_file_diff_inbox: Arc::new(Mutex::new(LocalFileDiffInbox::default())),
             inbound_requests_rx: Mutex::new(Some(inbound_rx)),
             inbound_responses: Arc::new(InboundResponseTracker::default()),
             connection_state: Arc::new(Mutex::new(ConnectionState::Connected)),
@@ -3225,6 +3466,20 @@ impl RpcClient {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn push_local_file_diff_for_test(&self, params: Value) -> Option<(u64, Instant)> {
+        let mut inbox = self.local_file_diff_inbox.lock().ok()?;
+        let frame = inbox.route(serde_json::json!({"method":"session/update", "params":params}))?;
+        let token = frame.pointer("/params/token")?.as_u64()?;
+        let expires = inbox.pending.iter().find_map(|(id, update)| match update {
+            SessionUpdate::LocalFileDiff { expires, .. } if *id == token => Some(*expires),
+            _ => None,
+        })?;
+        drop(inbox);
+        self.push_notification_for_test("session/update", frame["params"].clone());
+        Some((token, expires))
+    }
+
     /// Stop this client's transport and release everything it holds open.
     ///
     /// A replaced client is not idle: its reader still owns the socket, its
@@ -3238,6 +3493,9 @@ impl RpcClient {
     /// adopted, and on a new client whose adoption failed. It is idempotent:
     /// aborting a finished task is a no-op.
     pub fn shutdown(&self) {
+        if let Ok(mut inbox) = self.local_file_diff_inbox.lock() {
+            inbox.close();
+        }
         self.read_task.abort();
         self.router_task.abort();
         if let Some(writer) = &self.writer_task {
@@ -3400,8 +3658,38 @@ mod initialize_timeout_tests {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ConfigDeleteResult {
+    pub prop: String,
+    pub deleted: bool,
     #[serde(default)]
     pub revision: Option<crate::wire::PublishedConfigRevision>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ConfigMapKeyDeleteResult {
+    pub path: String,
+    pub key: String,
+    pub deleted: bool,
+    #[serde(default)]
+    pub warnings: Option<Vec<String>>,
+    #[serde(default)]
+    pub revision: Option<crate::wire::PublishedConfigRevision>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ConfigDeleteRefSite {
+    pub path: String,
+}
+
+/// Wire projection of the daemon-owned delete planner, without secret values.
+#[derive(Debug, serde::Deserialize)]
+pub struct ConfigDeletePlan {
+    pub path: String,
+    pub key: String,
+    pub allowed: bool,
+    pub blockers: Vec<ConfigDeleteRefSite>,
+    pub scrubs: Vec<ConfigDeleteRefSite>,
+    pub live_acp_sessions: Option<usize>,
+    pub cascades_owned_state: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -4259,6 +4547,11 @@ pub struct SopStep {
     /// Editor-local raw JSON text for `calls`; never on the wire.
     #[serde(skip)]
     pub calls_buf: Option<String>,
+    /// Every other field the daemon sent for this step (an approval policy,
+    /// a capability, a field newer than this client), kept as sent so that
+    /// saving an edited step does not drop what the editor does not show.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for SopStep {
@@ -4279,6 +4572,7 @@ impl Default for SopStep {
             agent: serde_json::Value::Null,
             pos: None,
             calls_buf: None,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -4297,6 +4591,11 @@ pub struct SopDraft {
     pub deterministic: bool,
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub agent: serde_json::Value,
+    /// Every other SOP-level field the daemon sent (admission policy, pending
+    /// approval cap, decision model, a field newer than this client), kept as
+    /// sent so that saving does not drop what the editor does not show.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -4369,6 +4668,7 @@ impl Default for SopDraft {
             max_concurrent: 1,
             deterministic: false,
             agent: serde_json::Value::Null,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -4499,6 +4799,12 @@ pub struct SessionCancelResult {}
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub struct SessionSteerResult {
+    pub accepted: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub struct SessionStateResult {
     pub state: String,
     #[serde(default)]
@@ -4528,6 +4834,15 @@ pub struct SessionOverrides {
 pub struct SessionConfigureResult {
     #[serde(default)]
     pub overrides: SessionOverrides,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct SessionReloadContextResult {
+    #[serde(default)]
+    pub live: bool,
+    #[serde(default)]
+    pub changed: bool,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -4900,6 +5215,10 @@ pub struct MessageEntry {
     pub tool_input: Option<serde_json::Value>,
     #[serde(default)]
     pub tool_output: Option<String>,
+    /// RFC 3339 time the daemon's store recorded for this entry. Absent from
+    /// older daemons; the transcript then shows no time for the entry.
+    #[serde(default)]
+    pub created_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
@@ -5424,6 +5743,32 @@ mod session_method_tests {
             .expect("client.session_new_acp must resolve")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_steer_sends_content_and_reads_accepted() {
+        let (rpc, mut write_rx) = make_rpc();
+        let client = RpcClient::with_rpc(rpc.clone());
+
+        let task = tokio::spawn(async move { client.session_steer("s1", "also X").await });
+
+        let line = tokio::time::timeout(std::time::Duration::from_secs(2), write_rx.recv())
+            .await
+            .expect("client.session_steer must send a wire request")
+            .unwrap();
+        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["method"], "session/steer");
+        assert_eq!(req["params"]["session_id"], "s1");
+        assert_eq!(req["params"]["content"], "also X");
+
+        let id = req["id"].as_str().unwrap().to_string();
+        rpc.dispatch_response(&id, Some(json!({"session_id":"s1","accepted":true})), None);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("client.session_steer must resolve")
+            .unwrap()
+            .unwrap();
+        assert!(result.accepted);
     }
 
     #[tokio::test]
@@ -6440,6 +6785,71 @@ mod notification_tests {
         assert!(matches!(update, SessionUpdate::ApprovalRequest { .. }));
     }
 
+    #[tokio::test]
+    async fn local_file_diff_inbox_keeps_idle_generic_subscribers_payload_free() {
+        let (writer_tx, _) = mpsc::channel(2);
+        let rpc = Arc::new(RpcOutbound::new(writer_tx));
+        let (notifications, mut idle_logs) = broadcast::channel(4);
+        let frame = serde_json::json!({"jsonrpc":"2.0", "method":"session/update", "params":{"type":"local_file_diff", "session_id":"s", "tool_call_id":"id", "previous":"private-old-sentinel", "written":"new"}});
+        let mut inbox = LocalFileDiffInbox::default();
+        let safe = inbox.route(frame.clone()).unwrap();
+        assert!(!safe.to_string().contains("private-old-sentinel"));
+        let token = safe["params"]["token"].as_u64().unwrap();
+        route_inbound_frame(&rpc, &notifications, None, safe);
+        assert!(!format!("{:?}", idle_logs.recv().await.unwrap()).contains("private-old-sentinel"));
+        assert!(inbox.take(token, "foreign").is_none());
+        let update = inbox.take(token, "s").unwrap();
+        assert!(
+            matches!(update, SessionUpdate::LocalFileDiff { diff, .. } if diff.previous() == "private-old-sentinel")
+        );
+        assert!(inbox.take(token, "s").is_none());
+        // A remote/raw frame bypassing the local inbox must be discarded.
+        route_inbound_frame(&rpc, &notifications, None, frame);
+        assert!(idle_logs.try_recv().is_err());
+        inbox.close();
+        assert!(inbox.route(serde_json::json!({"method":"session/update", "params":{"type":"local_file_diff", "session_id":"s", "tool_call_id":"id", "previous":"private", "written":"new"}})).is_none());
+        assert!(inbox.pending.is_empty());
+    }
+
+    #[test]
+    fn local_file_diff_inbox_bounds_pending_payload_and_preserves_deadline() {
+        let frame = |sid: &str, content: &str| serde_json::json!({"method":"session/update", "params":{"type":"local_file_diff", "session_id":sid, "tool_call_id":"id", "previous":content, "written":content}});
+        let mut inbox = LocalFileDiffInbox::default();
+        for _ in 0..17 {
+            inbox.route(frame("s", "")).unwrap();
+        }
+        assert_eq!(inbox.pending.len(), 16);
+        let mut inbox = LocalFileDiffInbox::default();
+        let text = "x".repeat(zeroclaw_api::local_file_diff::MAX_FILE_DIFF_BYTES);
+        for _ in 0..3 {
+            inbox.route(frame("s", &text)).unwrap();
+        }
+        assert_eq!(inbox.pending.len(), 2);
+        let mut inbox = LocalFileDiffInbox::default();
+        for i in 0..17 {
+            inbox.route(frame(&i.to_string(), "")).unwrap();
+        }
+        assert_eq!(inbox.pending.len(), 16);
+        let deadline = inbox.deadline().unwrap();
+        inbox.expire(deadline + LOCAL_FILE_DIFF_TTL);
+        assert!(inbox.pending.is_empty());
+    }
+
+    #[test]
+    fn local_file_diff_notification_is_bounded_and_debug_redacted() {
+        let mut params = serde_json::json!({"type":"local_file_diff", "session_id":"s", "tool_call_id":"id", "previous":"private-old", "written":"new"});
+        let update = parse_session_update(&params).unwrap();
+        assert_eq!(update.session_id(), "s");
+        assert!(!format!("{update:?}").contains("private-old"));
+        params["previous"] =
+            serde_json::json!("x".repeat(zeroclaw_api::local_file_diff::MAX_FILE_DIFF_BYTES + 1));
+        assert!(parse_session_update(&params).is_none());
+        params["previous"] = serde_json::json!("bad\0");
+        assert!(parse_session_update(&params).is_none());
+        params.as_object_mut().unwrap().remove("previous");
+        assert!(parse_session_update(&params).is_none());
+    }
+
     #[test]
     fn parse_context_usage_keeps_budget_and_model_window_distinct() {
         let params = serde_json::json!({
@@ -6701,6 +7111,34 @@ mod plan_parse_tests {
             }
             _ => panic!("expected SessionUpdate::Plan"),
         }
+    }
+
+    #[test]
+    fn parses_delegate_activity_update() {
+        let params = serde_json::json!({
+            "type": "delegate_activity",
+            "session_id": "sess-1",
+            "parent_tool_call_id": "parent",
+            "agent": "researcher",
+            "depth": 0,
+            "tool_call_id": "c1",
+            "tool_name": "shell",
+            "phase": "started",
+            "arguments_summary": "command: ls"
+        });
+        let Some(SessionUpdate::DelegateActivity {
+            session_id,
+            activity,
+        }) = parse_session_update(&params)
+        else {
+            panic!("delegate activity parses");
+        };
+        assert_eq!(session_id, "sess-1");
+        assert_eq!(activity.parent_tool_call_id, "parent");
+        assert!(matches!(
+            activity.phase,
+            zeroclaw_api::agent::DelegateActivityPhase::Started { .. }
+        ));
     }
 
     #[test]
@@ -7034,11 +7472,13 @@ mod relay_transport_tests {
     }
 
     /// Echo the relay subprotocol back so the client's handshake completes.
-    ///
-    /// The error type is tungstenite's `ErrorResponse`, which carries a whole
-    /// HTTP response and so trips the large-error lint; the signature is the
-    /// library's, not ours, and this handshake never takes the error path.
-    #[allow(clippy::result_large_err)]
+    #[cfg_attr(
+        target_pointer_width = "64",
+        expect(
+            clippy::result_large_err,
+            reason = "tungstenite's Callback fixes Err to ErrorResponse, a whole HTTP response"
+        )
+    )]
     fn echo_subprotocol(
         req: &tokio_tungstenite::tungstenite::handshake::server::Request,
         mut resp: tokio_tungstenite::tungstenite::handshake::server::Response,
