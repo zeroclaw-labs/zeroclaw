@@ -437,7 +437,7 @@ async fn exercise(entry: &str, native: bool) -> (Evidence, NativeTraps, tempfile
                 &capabilities,
                 None,
                 AGENT,
-                engine,
+                engine.into(),
                 None,
                 None,
                 None,

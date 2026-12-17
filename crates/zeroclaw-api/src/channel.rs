@@ -150,6 +150,15 @@ pub enum ChannelApprovalResponse {
     DenyWithEdit { replacement: String },
 }
 
+/// How a person closed a question shown by [`Channel::request_answer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskOutcome {
+    /// The reply text, or the chosen option.
+    Answered(String),
+    /// The question was closed without an answer.
+    Dismissed,
+}
+
 /// An approval response together with the back-channel that produced it.
 ///
 /// When a channel fans one approval request out to several back-channels,
@@ -476,6 +485,26 @@ pub struct SendMessage {
     pub force_voice: bool,
 }
 
+/// What happens when someone votes on a poll this channel posted.
+///
+/// A poll that gathers opinions and one that opens a sale need opposite
+/// behaviour in the same chat, so this travels per poll rather than as a
+/// channel setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PollVoteReply {
+    /// Votes are recorded as ordinary context and start no turn. The default,
+    /// because a poll in a busy group would otherwise have the agent
+    /// answering every voter.
+    #[default]
+    Ignore,
+    /// Each vote starts a turn in the chat the poll was posted in.
+    InChat,
+    /// Each vote starts a turn addressed to the voter privately, leaving the
+    /// rest of the chat out of whatever follows.
+    Direct,
+}
+
 /// A native poll to post in a chat.
 ///
 /// Channels that cannot post one report [`Channel::supports_native_polls`] as
@@ -489,6 +518,8 @@ pub struct PollRequest {
     pub options: Vec<String>,
     /// How many options one voter may pick. `1` is a single-choice poll.
     pub selectable_count: u32,
+    /// What a vote on this poll should do. See [`PollVoteReply`].
+    pub vote_reply: PollVoteReply,
 }
 
 impl PollRequest {
@@ -504,7 +535,14 @@ impl PollRequest {
             question: question.into(),
             options,
             selectable_count: 1,
+            vote_reply: PollVoteReply::Ignore,
         }
+    }
+
+    #[must_use]
+    pub fn with_vote_reply(mut self, vote_reply: PollVoteReply) -> Self {
+        self.vote_reply = vote_reply;
+        self
     }
 
     #[must_use]
@@ -1491,10 +1529,38 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
 
     /// Whether this channel can answer free-form (no-choices) `ask_user`
     /// questions via the standard `send` + `listen` flow. Channels that only
-    /// handle structured choices return `false` so callers fail fast with a
-    /// useful error instead of timing out on `listen`.
+    /// handle structured choices return `false`: callers then fail fast with a
+    /// useful error on a free-form question instead of timing out on `listen`,
+    /// and treat `Ok(None)` from [`Self::request_choice`] as the prompt being
+    /// closed without a choice rather than as a cue to fall back. Such a
+    /// channel must therefore return `Err` from `request_choice` when it cannot
+    /// show a choice prompt at all.
     fn supports_free_form_ask(&self) -> bool {
         true
+    }
+
+    /// Whether this channel handles questions through
+    /// [`Self::request_answer`]. Callers then use it instead of
+    /// [`Self::request_choice`] and the `send` + `listen` flow.
+    fn supports_request_answer(&self) -> bool {
+        false
+    }
+
+    /// Show a question and wait for the reply. Empty `choices` means
+    /// free-form. Only called when [`Self::supports_request_answer`] is true.
+    ///
+    /// Unlike `send` + `listen`, the implementation ties each reply to its own
+    /// question, so concurrent questions cannot swap answers.
+    ///
+    /// When `timeout` elapses without a reply, return an error that downcasts
+    /// to `tokio::time::error::Elapsed`, so callers can report a timeout.
+    async fn request_answer(
+        &self,
+        _question: &str,
+        _choices: &[String],
+        _timeout: std::time::Duration,
+    ) -> anyhow::Result<AskOutcome> {
+        anyhow::bail!("channel does not support request_answer")
     }
 }
 

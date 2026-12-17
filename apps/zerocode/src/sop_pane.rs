@@ -2674,6 +2674,88 @@ mod tests {
         assert!(pane.claims_pane_navigation(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT,)));
     }
 
+    /// The editor's draft types held only the fields it edits, so
+    /// saving a loaded procedure sent a payload without the step's approval
+    /// policy, its capability, or the SOP's decision settings. Load a
+    /// definition shaped like `sops/get`'s answer that sets every field
+    /// (and one this client has never heard of, at each level), edit one
+    /// title through the editor, and only that title may differ.
+    #[tokio::test]
+    async fn editing_a_title_sends_every_other_field_back_unchanged() {
+        let loaded = serde_json::json!({
+            "name": "release",
+            "description": "Ship a release",
+            "version": "1.2.0",
+            "priority": "high",
+            "execution_mode": "supervised",
+            "triggers": [
+                {"type": "mqtt", "topic": "ci/done", "condition": "$.ok == true"},
+                {"type": "manual"}
+            ],
+            "steps": [
+                {
+                    "number": 1,
+                    "title": "Gate",
+                    "body": "Confirm the release.",
+                    "suggested_tools": ["read_file"],
+                    "requires_confirmation": true,
+                    "kind": "checkpoint",
+                    "schema": {"input": {"type": "object"}, "output": {"type": "object"}},
+                    "scope": {"allow": ["fs"], "deny": ["shell"]},
+                    "routing": {
+                        "when": "$.event.ok == true",
+                        "switch": [{"name": "ship", "when": "$.event.ship", "goto": 2}]
+                    },
+                    "on_failure": {"retry": {"max": 2}},
+                    "mode": "step_by_step",
+                    "calls": [{
+                        "tool": "http_request",
+                        "args": {"url": "https://example.com"},
+                        "pinned": {"status": 200}
+                    }],
+                    "pos": {"x": 120.5, "y": -8.0},
+                    "agent": "release_bot",
+                    "policy": "prod",
+                    "gate_prompt": "Ship {{version}} to production?",
+                    "edit": "body",
+                    "decide": "Is this a hotfix?",
+                    "a_future_step_field": [1, 2]
+                },
+                {
+                    "number": 2,
+                    "title": "Status",
+                    "body": "Check the repository.",
+                    "suggested_tools": ["git"],
+                    "requires_confirmation": true,
+                    "kind": "capability",
+                    "routing": {"next": 1, "terminal": true, "depends_on": [1]},
+                    "on_failure": {"goto": {"step": 1}},
+                    "capability": "git.status",
+                    "with": {"require_clean": true},
+                    "unless_decided": 1
+                }
+            ],
+            "cooldown_secs": 60,
+            "max_concurrent": 2,
+            "deterministic": false,
+            "admission_policy": "hold",
+            "max_pending_approvals": 3,
+            "agent": "release_bot",
+            "decision": {"model": "triage", "gate_threshold": 0.7},
+            "a_future_sop_field": {"kept": true}
+        });
+        let draft: crate::client::SopDraft = serde_json::from_value(loaded.clone()).unwrap();
+        let mut pane = test_pane();
+        pane.editor = Some(super::SopEditorState::from_draft(false, draft));
+
+        pane.editor_push_char('!');
+        let payload = pane.editor.as_ref().unwrap().to_sop_json();
+
+        let mut expected = loaded;
+        expected["steps"][0]["title"] = serde_json::json!("Gate!");
+        assert_eq!(payload, expected);
+    }
+
     #[test]
     fn read_only_empty_state_comes_from_fluent_catalogue() {
         assert_eq!(crate::i18n::t("zc-sop-empty-read-only"), "(no nodes)");

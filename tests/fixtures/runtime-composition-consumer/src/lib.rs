@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -460,29 +461,42 @@ mod tests {
         c
     }
 
-    /// The configured native factory must refuse this config. A generic turn
-    /// succeeds only if it keeps using the supplied provider source.
+    /// Provider and memory construction no longer lives in the runtime
+    /// composition module. A generic turn cannot fall back to it.
     #[test]
-    fn native_provider_construction_trap_is_armed() {
-        let root = tempfile::TempDir::new().unwrap();
-        let c = config(root.path());
-        let request = ProviderRequest {
-            config: &c,
-            agent_alias: AGENT,
-            provider_ref: None,
-            model: Some("consumer-model"),
-            principal: None,
-        };
-        let error = match zeroclaw_runtime::composition::defaults::ConfigProviders
-            .model_provider(&request)
+    fn runtime_composition_does_not_construct_concrete_capabilities() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .unwrap()
+            .to_path_buf();
+        let composition = root.join("crates/zeroclaw-runtime/src/composition.rs");
+        let source = std::fs::read_to_string(&composition).unwrap();
+        for constructor in ["zeroclaw_providers::create_", "zeroclaw_memory::create_"] {
+            assert!(
+                !source.contains(constructor),
+                "composition.rs still constructs concrete capabilities via {constructor}"
+            );
+        }
+        for entry in
+            std::fs::read_dir(root.join("crates/zeroclaw-runtime/src/composition")).unwrap()
         {
-            Ok(_) => panic!("native provider construction trap did not refuse"),
-            Err(error) => error,
-        };
-        assert!(
-            error.to_string().contains("requires `uri`"),
-            "unexpected native trap error: {error:#}"
-        );
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs")
+                || name == "config_backed_test.rs"
+                || name == "supplied_only_traps.rs"
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for constructor in ["zeroclaw_providers::create_", "zeroclaw_memory::create_"] {
+                assert!(
+                    !text.contains(constructor),
+                    "{name} still constructs concrete capabilities via {constructor}"
+                );
+            }
+        }
     }
 
     /// The canonical native tool factory opens the session backend while
