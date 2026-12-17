@@ -315,12 +315,13 @@ impl HttpRequestTool {
                 config_path.display()
             ))
         })?;
-        let config: zeroclaw_config::schema::Config = toml::from_str(&contents).map_err(|e| {
-            anyhow::Error::msg(format!(
-                "Failed to parse config file {} for auth_secret '{secret_name}': {e}",
-                config_path.display()
-            ))
-        })?;
+        let config =
+            crate::config_file::parse_for_section(&contents, "http_request").map_err(|e| {
+                anyhow::Error::msg(format!(
+                    "Failed to parse config file {} for auth_secret '{secret_name}': {e:#}",
+                    config_path.display()
+                ))
+            })?;
 
         let raw_secret = config
             .http_request
@@ -1153,6 +1154,94 @@ api_token = "Bearer from-disk"
             tool.resolve_auth_secret("api_token").unwrap(),
             "Bearer from-disk"
         );
+    }
+
+    /// A pre-V3 file: the daemon migrates it in memory and leaves the file on
+    /// disk as it is, so the reload must read it through the same chain.
+    #[test]
+    fn auth_secret_reloads_a_schema_2_file_the_daemon_runs_from() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let raw = r#"
+schema_version = 2
+
+[channels.discord]
+enabled = true
+bot_token = "tok"
+guild_id = "123"
+
+[http_request.secrets]
+api_token = "Bearer from-disk"
+"#;
+        std::fs::write(&config_path, raw).unwrap();
+        let live = zeroclaw_config::migration::migrate_to_current(raw).unwrap();
+        assert_eq!(
+            live.http_request
+                .secrets
+                .get("api_token")
+                .map(String::as_str),
+            Some("Bearer from-disk"),
+            "premise: the running daemon holds the secret"
+        );
+
+        let tool = test_tool_with_auth_config(config_path, false);
+        assert_eq!(
+            tool.resolve_auth_secret("api_token")
+                .map_err(|e| format!("{e:#}")),
+            Ok("Bearer from-disk".to_string())
+        );
+    }
+
+    /// One bad value in an unrelated section: the daemon skips that section
+    /// and serves, so the secret reload must not fail on it either.
+    #[test]
+    fn auth_secret_reload_ignores_a_broken_unrelated_section() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let raw = format!(
+            "schema_version = {}\n\n[gateway]\nport = \"8O80\"\n\n\
+             [http_request.secrets]\napi_token = \"Bearer from-disk\"\n",
+            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+        );
+        std::fs::write(&config_path, &raw).unwrap();
+        let live = zeroclaw_config::migration::migrate_to_current_salvaged(&raw).config;
+        assert_eq!(
+            live.http_request
+                .secrets
+                .get("api_token")
+                .map(String::as_str),
+            Some("Bearer from-disk"),
+            "premise: the running daemon holds the secret"
+        );
+
+        let tool = test_tool_with_auth_config(config_path, false);
+        assert_eq!(
+            tool.resolve_auth_secret("api_token")
+                .map_err(|e| format!("{e:#}")),
+            Ok("Bearer from-disk".to_string())
+        );
+    }
+
+    /// A broken `[http_request]` is reported as a broken config, not as a
+    /// secret that is "not found" in the defaults the section fell back to.
+    #[test]
+    fn auth_secret_reload_reports_a_broken_http_request_section() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "schema_version = {}\n\n[http_request]\nmax_response_size = \"big\"\n\n\
+                 [http_request.secrets]\napi_token = \"Bearer from-disk\"\n",
+                zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+            ),
+        )
+        .unwrap();
+
+        let tool = test_tool_with_auth_config(config_path, false);
+        let err = format!("{:#}", tool.resolve_auth_secret("api_token").unwrap_err());
+        assert!(err.contains("Failed to parse config file"), "{err}");
+        assert!(!err.contains("not found"), "{err}");
     }
 
     #[test]
