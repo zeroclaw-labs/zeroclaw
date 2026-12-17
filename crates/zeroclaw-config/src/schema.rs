@@ -17470,6 +17470,11 @@ pub struct ChannelsConfig {
     /// as a single concatenated message. `0` disables debouncing. Default: `0`.
     #[serde(default)]
     pub debounce_ms: u64,
+    /// Inbound windows in milliseconds keyed by the quoted channel and alias
+    /// (e.g. `"signal.inbox" = 3500`). Positive values take precedence over
+    /// the Telegram alias setting and the global window. Zero means unset.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub debounce_ms_by_alias: HashMap<String, u64>,
 }
 
 impl ChannelsConfig {
@@ -17915,6 +17920,7 @@ impl Default for ChannelsConfig {
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
             debounce_ms: 0,
+            debounce_ms_by_alias: HashMap::new(),
         }
     }
 }
@@ -37530,6 +37536,26 @@ auto_save = true
     }
 
     #[test]
+    async fn channels_debounce_overrides_round_trip_qualified_aliases() {
+        let defaults = toml::to_string(&ChannelsConfig::default()).unwrap();
+        assert!(!defaults.contains("debounce_ms_by_alias"));
+        let channels: ChannelsConfig = toml::from_str(
+            r#"
+            debounce_ms = 100
+            [debounce_ms_by_alias]
+            "signal.inbox" = 3500
+            "discord.inbox" = 250
+            "#,
+        )
+        .unwrap();
+        let saved = toml::to_string(&channels).unwrap();
+        let restored: ChannelsConfig = toml::from_str(&saved).unwrap();
+        assert_eq!(restored.debounce_ms, 100);
+        assert_eq!(restored.debounce_ms_by_alias["signal.inbox"], 3500);
+        assert_eq!(restored.debounce_ms_by_alias["discord.inbox"], 250);
+    }
+
+    #[test]
     async fn channels_in_flight_bounds_defaults_and_round_trips() {
         let parsed: ChannelsConfig = toml::from_str("cli = true").unwrap();
         assert_eq!(
@@ -37852,6 +37878,7 @@ auto_save = true
                 session_backend: default_session_backend(),
                 session_ttl_hours: 0,
                 debounce_ms: 0,
+                debounce_ms_by_alias: HashMap::new(),
             },
             memory: MemoryConfig::default(),
             storage: StorageConfig::default(),
@@ -40480,6 +40507,7 @@ access_token = "tok"
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
             debounce_ms: 0,
+            debounce_ms_by_alias: HashMap::new(),
         };
         let toml_str = toml::to_string_pretty(&c).unwrap();
         let parsed: ChannelsConfig = toml::from_str(&toml_str).unwrap();
@@ -41148,6 +41176,7 @@ allowed_numbers = ["+1", "+2"]
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
             debounce_ms: 0,
+            debounce_ms_by_alias: HashMap::new(),
         };
         let toml_str = toml::to_string_pretty(&c).unwrap();
         let parsed: ChannelsConfig = toml::from_str(&toml_str).unwrap();
