@@ -138,7 +138,7 @@ The following built-in capabilities are available when compiled and selected, wh
 |---|---|
 | `shell` | Execute a shell command in the workspace directory. Subject to command allow/deny lists |
 | `file_read` | Read a file with line numbers; supports partial reads and base64 encoding for binary files (path must be inside the workspace unless autonomy permits otherwise). Image files are rejected; use `read_image` to view them |
-| `read_image` | Load a png, jpeg, webp, gif, or tiff into visual context. png, jpeg, webp, and gif are attached directly. tiff is transcoded to png first, because the vision path does not accept it. The image is declared as an attachment on the tool result and sent to vision-capable models on the next call of this turn. TIFF conversion stays in bounded turn-local memory and creates no scratch file. Use `image_info` for metadata only |
+| `read_image` | Load a png, jpeg, webp, gif, or tiff into visual context. png, jpeg, webp, and gif are attached directly. tiff is transcoded to png first, because the vision path does not accept it. The image is declared as an attachment on the tool result and sent to vision-capable models on the next call of this turn. Direct images and transcoded PNGs must fit the shared provider payload ceiling (7.5 MiB raw); TIFF input remains capped at 10 MiB. TIFF conversion stays in bounded turn-local memory and creates no scratch file. Use `image_info` for metadata only |
 | `file_write` | Write a file (same path constraint) |
 | `file_edit` | Replace an exact string match in a file with new content |
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |

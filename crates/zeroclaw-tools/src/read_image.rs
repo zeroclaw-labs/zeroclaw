@@ -10,9 +10,12 @@ use zeroclaw_config::policy::SecurityPolicy;
 
 use crate::i18n::{get_required_tool_string, get_required_tool_string_with_args};
 
-/// Same byte cap as a user `/attach` upload. A larger file would be declared
-/// and then dropped by provider preparation, which is not "entered into context".
+/// Cap source reads independently of the provider's encoded attachment limit;
+/// a TIFF of this size can still transcode to a smaller, deliverable PNG.
 const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
+/// Raw bytes that fit the provider adapters' padded-base64 payload ceiling.
+const MAX_ATTACHMENT_BYTES: u64 =
+    zeroclaw_providers::multimodal::MAX_PROVIDER_IMAGE_RAW_BYTES as u64;
 
 /// Prompt and native-spec description. The English Fluent key `tool-read-image`
 /// must stay identical so text-protocol and native-tool prompts agree.
@@ -296,7 +299,17 @@ impl Tool for ReadImageTool {
             });
         }
 
-        let bytes = tokio::fs::read(&resolved_path).await.map_err(|e| {
+        use tokio::io::AsyncReadExt;
+        let read_result = async {
+            let file = tokio::fs::File::open(&resolved_path).await?;
+            let mut bytes = Vec::new();
+            file.take(MAX_IMAGE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .await?;
+            Ok::<_, std::io::Error>(bytes)
+        }
+        .await;
+        let bytes = read_result.map_err(|e| {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -312,6 +325,23 @@ impl Tool for ReadImageTool {
                 &[("error", &e.to_string())],
             ))
         })?;
+
+        // Metadata can become stale between the stat and the read. Never
+        // declare an attachment based on an earlier, smaller byte count.
+        let file_size = bytes.len() as u64;
+        if file_size > MAX_IMAGE_BYTES {
+            return Ok(ToolResult {
+                success: false,
+                output: ToolOutput::default(),
+                error: Some(get_required_tool_string_with_args(
+                    "tool-read-image-error-too-large",
+                    &[
+                        ("size", &file_size.to_string()),
+                        ("max", &MAX_IMAGE_BYTES.to_string()),
+                    ],
+                )),
+            });
+        }
 
         let file_name = resolved_path
             .file_name()
@@ -331,6 +361,19 @@ impl Tool for ReadImageTool {
         // A direct attachment must decode, or the provider loader would drop
         // it later in the turn while the confirmation still claimed it entered.
         if let EnteredFormat::Direct(mime) = &entered {
+            if file_size > MAX_ATTACHMENT_BYTES {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(get_required_tool_string_with_args(
+                        "tool-read-image-error-too-large",
+                        &[
+                            ("size", &file_size.to_string()),
+                            ("max", &MAX_ATTACHMENT_BYTES.to_string()),
+                        ],
+                    )),
+                });
+            }
             let owned = bytes.clone();
             let mime = *mime;
             let source = path_str.to_string();
@@ -397,7 +440,7 @@ impl Tool for ReadImageTool {
                         });
                     }
                 };
-                if png.len() as u64 > MAX_IMAGE_BYTES {
+                if png.len() as u64 > MAX_ATTACHMENT_BYTES {
                     return Ok(ToolResult {
                         success: false,
                         output: ToolOutput::default(),
@@ -406,7 +449,7 @@ impl Tool for ReadImageTool {
                             &[
                                 ("path", path_str),
                                 ("size", &png.len().to_string()),
-                                ("max", &MAX_IMAGE_BYTES.to_string()),
+                                ("max", &MAX_ATTACHMENT_BYTES.to_string()),
                             ],
                         )),
                     });
@@ -613,6 +656,73 @@ mod tests {
             }]
         );
         assert!(result.output.contains(&marker_path));
+    }
+
+    #[tokio::test]
+    async fn direct_png_attachment_byte_limit_is_inclusive() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("padded.png");
+        let mut bytes = encode(image::ImageFormat::Png);
+        assert!(bytes.len() < MAX_ATTACHMENT_BYTES as usize);
+        // Trailing bytes preserve a complete, decodable PNG at both sizes.
+        bytes.resize(MAX_ATTACHMENT_BYTES as usize, 0);
+        image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).unwrap();
+        tokio::fs::write(&path, &bytes).await.unwrap();
+
+        let tool = ReadImageTool::new(test_security());
+        let result = tool
+            .execute(json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.error, None);
+        let history = vec![
+            zeroclaw_providers::ChatMessage::user("inspect this image"),
+            zeroclaw_providers::ChatMessage::tool(serde_json::json!({
+                "content": result.output.as_str(),
+                "attachments": zeroclaw_api::tool_carrier::render_native_attachments(result.output.attachments()),
+            }).to_string()),
+        ];
+        let prepared = zeroclaw_providers::multimodal::prepare_messages_for_provider(
+            &history,
+            &zeroclaw_config::schema::MultimodalConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            prepared.contains_images,
+            "the boundary-sized attachment reaches the provider preparation"
+        );
+        assert_eq!(
+            result.output.attachments(),
+            &[RenderedMarker {
+                target: expected_marker_path(&path).await,
+                kind: MarkerKind::Image,
+            }]
+        );
+
+        bytes.push(0);
+        image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).unwrap();
+        tokio::fs::write(&path, &bytes).await.unwrap();
+        let result = tool
+            .execute(json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert!(result.output.attachments().is_empty());
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                get_required_tool_string_with_args(
+                    "tool-read-image-error-too-large",
+                    &[
+                        ("size", &(MAX_ATTACHMENT_BYTES + 1).to_string()),
+                        ("max", &MAX_ATTACHMENT_BYTES.to_string()),
+                    ],
+                )
+                .as_str()
+            )
+        );
     }
 
     #[tokio::test]
@@ -845,6 +955,23 @@ mod tests {
     async fn execute_transcodes_tiff_to_png_attachment() {
         zeroclaw_providers::multimodal::scope_ephemeral_images(async {
             assert_transcoded("scan.tiff", &encode(image::ImageFormat::Tiff), "image/tiff").await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn tiff_source_above_attachment_limit_transcodes_to_small_png() {
+        let mut bytes = encode(image::ImageFormat::Tiff);
+        assert!(bytes.len() < MAX_ATTACHMENT_BYTES as usize);
+        // Pad a complete TIFF, not just its magic bytes, past the direct cap.
+        bytes.resize(MAX_ATTACHMENT_BYTES as usize + 1, 0);
+        image::load_from_memory_with_format(&bytes, image::ImageFormat::Tiff).unwrap();
+        let png = transcode_to_png("image/tiff", &bytes).unwrap();
+        assert!((png.len() as u64) < MAX_ATTACHMENT_BYTES);
+        image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+
+        zeroclaw_providers::multimodal::scope_ephemeral_images(async {
+            assert_transcoded("large-source.tiff", &bytes, "image/tiff").await;
         })
         .await;
     }

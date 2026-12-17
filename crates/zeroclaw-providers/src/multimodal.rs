@@ -74,9 +74,9 @@ const DATA_URI_HEADER_SLACK_BYTES: usize = 256;
 /// Turn-local attachments are deliberately smaller and shorter-lived than the
 /// local-image cache: they exist only while an explicit turn scope is alive.
 const EPHEMERAL_PNG_REFERENCE_PREFIX: &str = "zeroclaw-ephemeral-png:";
-// The adapters' encoded payload limit is stricter than the raw image limit.
-// A multiple of three avoids base64 padding exceeding the encoded ceiling.
-const EPHEMERAL_PNG_MAX_IMAGE_BYTES: usize = (MAX_ENCODED_IMAGE_PAYLOAD_BYTES / 4) * 3;
+/// Maximum raw bytes whose padded base64 payload fits the shared provider
+/// adapter ceiling. Applies to both local files and ephemeral PNGs.
+pub const MAX_PROVIDER_IMAGE_RAW_BYTES: usize = (MAX_ENCODED_IMAGE_PAYLOAD_BYTES / 4) * 3;
 const EPHEMERAL_PNG_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const EPHEMERAL_PNG_MAX_COUNT: usize = 32;
 const EPHEMERAL_PNG_INPUT: &str = "[ephemeral PNG]";
@@ -92,7 +92,7 @@ impl EphemeralPngRegistry {
         validate_size(
             EPHEMERAL_PNG_INPUT,
             bytes.len(),
-            EPHEMERAL_PNG_MAX_IMAGE_BYTES,
+            MAX_PROVIDER_IMAGE_RAW_BYTES,
         )?;
         let mime = detect_mime(None, &bytes, None).unwrap_or_else(|| "unknown".to_string());
         if mime != "image/png" {
@@ -5144,6 +5144,17 @@ mod tests {
         .write_to(&mut buf, image::ImageFormat::Png)
         .expect("test PNG encodes");
         buf.into_inner()
+    }
+
+    #[test]
+    fn raw_image_ceiling_matches_provider_base64_payload_boundary() {
+        assert_eq!(
+            MAX_PROVIDER_IMAGE_RAW_BYTES.div_ceil(3) * 4,
+            MAX_ENCODED_IMAGE_PAYLOAD_BYTES
+        );
+        assert!(
+            (MAX_PROVIDER_IMAGE_RAW_BYTES + 1).div_ceil(3) * 4 > MAX_ENCODED_IMAGE_PAYLOAD_BYTES
+        );
     }
 
     #[tokio::test]
