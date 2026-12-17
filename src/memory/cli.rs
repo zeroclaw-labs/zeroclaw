@@ -4,6 +4,7 @@ use super::{
     create_memory_for_migration, create_memory_from_config,
 };
 use crate::config::Config;
+use crate::terminal_text::{multi_line, single_line};
 use anyhow::{Result, bail};
 use console::style;
 #[cfg(feature = "agent-runtime")]
@@ -138,11 +139,7 @@ async fn handle_list(
     );
 
     for entry in &page {
-        println!(
-            "- {} [{}]",
-            style(sanitize_terminal_text(&entry.key, false)).white().bold(),
-            sanitize_terminal_text(&entry.category.to_string(), false),
-        );
+        println!("{}", format_list_row(entry));
         println!("    {}", truncate_content(&entry.content, 80));
     }
 
@@ -193,11 +190,7 @@ async fn handle_get(config: &Config, key: &str) -> Result<()> {
                 )
             );
             for entry in matches {
-                println!(
-                    "- {} [{}]",
-                    style(sanitize_terminal_text(&entry.key, false)).white().bold(),
-                    sanitize_terminal_text(&entry.category.to_string(), false)
-                );
+                println!("{}", format_list_row(entry));
             }
             println!(
                 "\n{}",
@@ -213,42 +206,50 @@ async fn handle_get(config: &Config, key: &str) -> Result<()> {
 }
 
 fn print_entry(entry: &super::traits::MemoryEntry) {
-    let safe_key = sanitize_terminal_text(&entry.key, false);
-    let safe_cat = sanitize_terminal_text(&entry.category.to_string(), false);
-    let safe_content = sanitize_terminal_text(&entry.content, true);
+    print!("{}", format_entry(entry));
+}
 
-    println!(
-        "{}",
-        mt_args(
-            "cli-memory-key",
-            &[("value", &style(&safe_key).white().bold().to_string())],
-            "Key"
-        )
-    );
-    println!(
-        "{}",
-        mt_args(
-            "cli-memory-category",
-            &[("value", &safe_cat)],
-            "Category"
-        )
-    );
-    println!(
-        "{}",
-        mt_args(
-            "cli-memory-timestamp",
-            &[("value", &entry.timestamp.to_string())],
-            "Timestamp"
-        )
-    );
+/// One `- key [category]` row, with every stored field made terminal-safe.
+fn format_list_row(entry: &super::traits::MemoryEntry) -> String {
+    format!(
+        "- {} [{}]",
+        style(single_line(&entry.key)).white().bold(),
+        single_line(&entry.category.to_string()),
+    )
+}
+
+/// The full display of one entry. Every stored field can come from an
+/// untrusted source (a Markdown backend takes the timestamp from the file
+/// name), so each one is cleaned before it reaches the terminal.
+fn format_entry(entry: &super::traits::MemoryEntry) -> String {
+    let mut out = String::new();
+    let key = style(single_line(&entry.key)).white().bold().to_string();
+    out.push_str(&mt_args("cli-memory-key", &[("value", &key)], "Key"));
+    out.push('\n');
+    out.push_str(&mt_args(
+        "cli-memory-category",
+        &[("value", &single_line(&entry.category.to_string()))],
+        "Category",
+    ));
+    out.push('\n');
+    out.push_str(&mt_args(
+        "cli-memory-timestamp",
+        &[("value", &single_line(&entry.timestamp))],
+        "Timestamp",
+    ));
+    out.push('\n');
     if let Some(sid) = &entry.session_id {
-        let safe_sid = sanitize_terminal_text(sid, false);
-        println!(
-            "{}",
-            mt_args("cli-memory-session", &[("value", &safe_sid)], "Session")
-        );
+        out.push_str(&mt_args(
+            "cli-memory-session",
+            &[("value", &single_line(sid))],
+            "Session",
+        ));
+        out.push('\n');
     }
-    println!("\n{safe_content}");
+    out.push('\n');
+    out.push_str(&multi_line(&entry.content));
+    out.push('\n');
+    out
 }
 
 async fn handle_stats(config: &Config) -> Result<()> {
@@ -293,7 +294,7 @@ async fn handle_stats(config: &Config) -> Result<()> {
         let mut sorted: Vec<_> = counts.into_iter().collect();
         sorted.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         for (cat, count) in sorted {
-            let safe_cat = sanitize_terminal_text(&cat, false);
+            let safe_cat = single_line(&cat);
             println!("    {safe_cat:<20} {count}");
         }
     }
@@ -348,12 +349,15 @@ async fn handle_clear(
     }
 
     let scope = category.as_deref().unwrap_or("all categories");
-    let safe_scope = sanitize_terminal_text(scope, false);
+    let safe_scope = single_line(scope);
     println!(
         "{}",
         mt_args(
             "cli-memory-found-in-scope",
-            &[("count", &entries.len().to_string()), ("scope", &safe_scope)],
+            &[
+                ("count", &entries.len().to_string()),
+                ("scope", &safe_scope)
+            ],
             "Found entries"
         )
     );
@@ -416,11 +420,7 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
                     )
                 );
                 for entry in matches {
-                    println!(
-                        "- {} [{}]",
-                        style(sanitize_terminal_text(&entry.key, false)).white().bold(),
-                        sanitize_terminal_text(&entry.category.to_string(), false)
-                    );
+                    println!("{}", format_list_row(entry));
                 }
                 println!(
                     "\n{}",
@@ -435,9 +435,16 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
     };
 
     if !yes {
-        let safe_target = sanitize_terminal_text(&target, false);
+        let safe_target = single_line(&target);
         let confirmed = dialoguer::Confirm::new()
-            .with_prompt(format!("  Delete '{safe_target}'?"))
+            .with_prompt(format!(
+                "  {}",
+                mt_args(
+                    "cli-memory-confirm-delete-key",
+                    &[("key", &safe_target)],
+                    "Delete key?"
+                )
+            ))
             .default(false)
             .interact()?;
         if !confirmed {
@@ -447,87 +454,19 @@ async fn handle_clear_key(mem: &dyn Memory, key: &str, yes: bool) -> Result<()> 
     }
 
     if mem.forget(&target).await? {
-        let safe_target = sanitize_terminal_text(&target, false);
+        let safe_target = single_line(&target);
         println!(
             "{} {}",
             style("✓").green().bold(),
-            mt_args("cli-memory-deleted-key", &[("key", &safe_target)], "Deleted key")
+            mt_args(
+                "cli-memory-deleted-key",
+                &[("key", &safe_target)],
+                "Deleted key"
+            )
         );
     }
 
     Ok(())
-}
-
-/// Strip ANSI escape sequences and dangerous control characters from text destined
-/// for the terminal.
-///
-/// If `allow_newlines` is false (for keys, categories, session IDs, and single-line summaries),
-/// control characters including newlines are replaced with spaces or stripped.
-/// If `allow_newlines` is true (for full entry content body), `\n` and `\t` are preserved,
-/// while `\r` and all other control characters and ANSI sequences are removed or replaced.
-pub fn sanitize_terminal_text(s: &str, allow_newlines: bool) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if c == '\u{001b}' {
-            match chars.peek() {
-                Some(&'[') => {
-                    chars.next();
-                    for nc in chars.by_ref() {
-                        if ('\u{0040}'..='\u{007e}').contains(&nc) {
-                            break;
-                        }
-                    }
-                }
-                Some(&']') => {
-                    chars.next();
-                    while let Some(nc) = chars.next() {
-                        if nc == '\x07' {
-                            break;
-                        }
-                        if nc == '\u{001b}' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(&'P') | Some(&'_') | Some(&'^') | Some(&'X') => {
-                    chars.next();
-                    while let Some(nc) = chars.next() {
-                        if nc == '\x07' {
-                            break;
-                        }
-                        if nc == '\u{001b}' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(&c2) if c2.is_ascii() => {
-                    chars.next();
-                }
-                _ => {}
-            }
-            continue;
-        }
-
-        if ('\u{0080}'..='\u{009f}').contains(&c) {
-            continue;
-        }
-
-        if allow_newlines && (c == '\n' || c == '\t') {
-            out.push(c);
-        } else if c == '\r' {
-            continue;
-        } else if c.is_control() {
-            out.push(' ');
-        } else {
-            out.push(c);
-        }
-    }
-
-    out
 }
 
 fn parse_category(s: &str) -> MemoryCategory {
@@ -541,7 +480,7 @@ fn parse_category(s: &str) -> MemoryCategory {
 
 fn truncate_content(s: &str, max_len: usize) -> String {
     let line = s.lines().next().unwrap_or(s);
-    let clean = sanitize_terminal_text(line, false);
+    let clean = single_line(line);
     if clean.len() <= max_len {
         return clean;
     }
@@ -709,30 +648,55 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_terminal_text_strips_ansi_csi_and_osc() {
-        let csi = "normal\x1b[31;1mred bold\x1b[0m normal";
-        assert_eq!(sanitize_terminal_text(csi, false), "normalred bold normal");
-
-        let osc = "text\x1b]0;Title Change\x07after";
-        assert_eq!(sanitize_terminal_text(osc, false), "textafter");
-
-        let osc_st = "text\x1b]52;c;Y2F0Cg==\x1b\\after";
-        assert_eq!(sanitize_terminal_text(osc_st, false), "textafter");
-    }
-
-    #[test]
-    fn sanitize_terminal_text_handles_control_chars_and_newlines() {
-        let cr = "hello\rworld";
-        assert_eq!(sanitize_terminal_text(cr, false), "helloworld");
-
-        let multiline = "line1\nline2\ttab\x07bell";
-        assert_eq!(sanitize_terminal_text(multiline, true), "line1\nline2\ttab bell");
-        assert_eq!(sanitize_terminal_text(multiline, false), "line1 line2 tab bell");
-    }
-
-    #[test]
     fn truncate_content_sanitizes_escape_sequences() {
         let evil = "\x1b[2J\x1b[HSystem Hacked!";
         assert_eq!(truncate_content(evil, 80), "System Hacked!");
+    }
+
+    fn hostile_entry() -> super::super::traits::MemoryEntry {
+        let evil = "\x1b]0;owned\x07\x1b[31m\u{9b}2J\r\u{202e}";
+        super::super::traits::MemoryEntry {
+            id: format!("id{evil}"),
+            key: format!("key{evil}"),
+            content: format!("line1{evil}\nline2"),
+            category: MemoryCategory::Custom(format!("cat{evil}")),
+            timestamp: format!("2026-11-11{evil}"),
+            session_id: Some(format!("sid{evil}")),
+            score: None,
+            namespace: String::new(),
+            importance: None,
+            superseded_by: None,
+            kind: None,
+            pinned: false,
+            tenant_id: None,
+            principal_id: None,
+            agent_alias: None,
+            agent_id: None,
+        }
+    }
+
+    fn assert_terminal_safe(out: &str) {
+        for c in out.chars() {
+            assert!(
+                c == '\n' || !(c.is_control() || ('\u{202a}'..='\u{202e}').contains(&c)),
+                "unsafe char {c:?} in {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn formatted_entry_has_no_terminal_controls_in_any_field() {
+        console::set_colors_enabled(false);
+        let out = format_entry(&hostile_entry());
+        assert_terminal_safe(&out);
+        assert!(out.contains("2026-11-11"));
+        assert!(out.contains("line1"));
+        assert!(out.contains("line2"));
+    }
+
+    #[test]
+    fn formatted_list_row_has_no_terminal_controls() {
+        console::set_colors_enabled(false);
+        assert_terminal_safe(&format_list_row(&hostile_entry()));
     }
 }
