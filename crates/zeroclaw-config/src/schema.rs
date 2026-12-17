@@ -28610,6 +28610,23 @@ impl Config {
         Ok(config_path)
     }
 
+    fn finish_dirty_save(&mut self) {
+        // The writer intentionally skips restoring references at explicitly
+        // edited paths. Retire those old references only after the write
+        // succeeds, before this config is published or used for another save.
+        self.onepassword_reference_snapshots.retain(|path, _| {
+            if self.dirty_paths.contains(path) {
+                return false;
+            }
+            // Removing a route marks the whole entry dirty. Match the
+            // full hint so deleting "fast" preserves "fast.code".
+            path.strip_prefix("model_routes.")
+                .and_then(|field| field.strip_suffix(".api_key"))
+                .is_none_or(|hint| self.model_routes.iter().any(|r| r.hint == hint))
+        });
+        self.clear_dirty();
+    }
+
     /// Incremental save: only the paths in `self.dirty_paths` are written
     /// against the existing on-disk file. Non-dirty entries (including
     /// secret ciphertext) are left untouched; dirty paths whose value
@@ -28647,7 +28664,7 @@ impl Config {
                     // This value just created the file; `written` is the
                     // path the full save actually wrote.
                     self.loaded_from = Some(written);
-                    self.clear_dirty();
+                    self.finish_dirty_save();
                     Ok(())
                 }
                 Err(e) => Err(e),
@@ -28776,7 +28793,7 @@ impl Config {
         write_config_atomically(&config_path, &toml_str).await?;
         log_migration_saved(&migrated);
         log_retirements_saved(&retired);
-        self.clear_dirty();
+        self.finish_dirty_save();
         Ok(())
     }
 }
@@ -53796,6 +53813,117 @@ api_key = "op://zeroclaw/provider/openai-api-key"
 
     #[cfg(unix)]
     #[test]
+    async fn model_edit_guard_keeps_loaded_route_references_and_encrypted_oauth() {
+        let _env_guard = env_override_lock().await;
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let op = write_fake_op(
+            &bin,
+            r#"#!/bin/sh
+test "$1" = read && test "$2" = op://test/route/key || exit 65
+echo read >> "$0.log"
+echo resolved-route-fixture
+"#,
+        );
+        let existing = std::env::var_os("PATH").unwrap_or_default();
+        let search_path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&existing)))
+                .unwrap();
+        let _path_guard = EnvValueGuard::set("PATH", search_path);
+        let _config_guard = EnvValueGuard::set("ZEROCLAW_CONFIG_DIR", dir.path());
+        let _workspace_guard = EnvValueGuard::remove("ZEROCLAW_WORKSPACE");
+        let path = dir.path().join("config.toml");
+        let store = crate::secrets::SecretStore::new(dir.path(), true);
+        let token = store.encrypt("oauth-fixture").unwrap();
+        let input = format!(
+            r#"
+schema_version = 4
+[secrets]
+encrypt = true
+[providers.models.custom.old]
+model = "old"
+uri = "http://127.0.0.1:9001"
+[providers.models.qwen.selected]
+model = "new"
+oauth_refresh_token = "{token}"
+[agents.research]
+model_provider = "custom.old"
+[[model_routes]]
+hint = "fast"
+model_provider = "custom.old"
+model = "old"
+api_key = "op://test/route/key"
+[[model_routes]]
+hint = "fast.code"
+model_provider = "qwen.selected"
+model = "new"
+api_key = "op://test/route/key"
+"#
+        );
+        std::fs::write(&path, &input).unwrap();
+        let mut config = Config::load_or_init().await.unwrap();
+        assert_eq!(
+            config.model_routes[1].api_key.as_deref(),
+            Some("resolved-route-fixture")
+        );
+        assert_eq!(
+            config.providers.models.qwen["selected"]
+                .oauth_refresh_token
+                .as_deref(),
+            Some("oauth-fixture")
+        );
+        config
+            .check_model_edit_base("research", "qwen.selected")
+            .await
+            .unwrap();
+
+        for (changed, expected) in [
+            (
+                input.replace("op://test/route/key", "op://test/route/other"),
+                "model routes changed on disk, reload before editing",
+            ),
+            (
+                input.replace(&token, &store.encrypt("rotated-fixture").unwrap()),
+                "provider settings changed on disk, reload before editing",
+            ),
+        ] {
+            std::fs::write(&path, &changed).unwrap();
+            let error = config
+                .check_model_edit_base("research", "qwen.selected")
+                .await
+                .unwrap_err();
+            assert_eq!(format!("{error:#}"), expected);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+        }
+        std::fs::write(&path, input).unwrap();
+        config
+            .set_prop_persistent("agents.research.model_provider", "qwen.selected")
+            .unwrap();
+        config.save_dirty().await.unwrap();
+        config
+            .check_model_edit_base("research", "custom.old")
+            .await
+            .unwrap();
+        assert!(config.delete_map_key("model_routes", "fast").unwrap());
+        config.mark_dirty("model_routes.fast");
+        config.save_dirty().await.unwrap();
+        config
+            .check_model_edit_base("research", "custom.old")
+            .await
+            .unwrap();
+        config.save().await.unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved.matches("op://test/route/key").count(), 1);
+        assert!(!saved.contains("resolved-route-fixture"));
+        assert_eq!(
+            std::fs::read_to_string(op.with_extension("log")).unwrap(),
+            "read\nread\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     async fn dirty_onepassword_secret_edit_replaces_reference() {
         let _env_guard = env_override_lock().await;
         let dir = TempDir::new().unwrap();
@@ -53859,6 +53987,14 @@ api_key = "op://zeroclaw/provider/openai-api-key"
             .unwrap();
         let store = crate::secrets::SecretStore::new(dir.path(), true);
         assert_eq!(store.decrypt(encrypted).unwrap(), "sk-proj-new-direct-key");
+        config
+            .check_model_edit_base("research", "openai.default")
+            .await
+            .unwrap();
+        config.save().await.unwrap();
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!saved.contains("op://zeroclaw/provider/openai-api-key"));
+        assert!(!saved.contains("sk-proj-new-direct-key"));
     }
 
     #[test]
