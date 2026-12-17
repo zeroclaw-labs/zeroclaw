@@ -356,6 +356,39 @@ fn interactive_context_recovery_budget(
     context_limits.model_context_window.saturating_mul(9) / 10
 }
 
+/// An install prompt replaces the entire turn. Only offer it to a caller
+/// who can act on it, never on the strength of the prompt text or CLI output mode.
+fn install_suggestion_for_turn<'a>(
+    config: &Config,
+    origin: TurnOrigin,
+    prompt: &str,
+    skills: &[crate::ports::skills::Skill],
+    effective_tools: impl Iterator<Item = &'a str>,
+    channels: &tools::PerToolChannelHandle,
+) -> Option<String> {
+    if !config.skills.install_suggestions.enabled
+        || !matches!(origin, TurnOrigin::Interactive | TurnOrigin::Channel)
+    {
+        return None;
+    }
+
+    // seed_channel_handles always populates the reaction handle, even without
+    // the tool. Multi-instance maps may have no bare key; never match aliases.
+    crate::ports::skills::skill_port().render_install_suggestion_with_channels(
+        prompt,
+        skills,
+        &effective_tools.collect::<Vec<_>>(),
+        &config.data_dir,
+        &config.skills.extra_registries,
+        &|name| {
+            channels
+                .read()
+                .values()
+                .any(|channel| channel.name().eq_ignore_ascii_case(name))
+        },
+    )
+}
+
 /// The single autosave decision for a turn's user-side text, shared by both
 /// store sites in this file so the gates cannot drift apart.
 ///
@@ -2510,21 +2543,17 @@ async fn run_inner(
 
             let excluded_tool_names: HashSet<&str> =
                 excluded_tools.iter().map(String::as_str).collect();
-            let runtime_capability_names = tools_registry
-                .iter()
-                .map(|tool| tool.name())
-                .filter(|name| !excluded_tool_names.contains(*name))
-                .collect::<Vec<_>>();
-            if let Some(suggestion) = crate::ports::skills::skill_port()
-                .render_missing_skill_install_suggestion(
-                    &effective_msg,
-                    &skills,
-                    &runtime_capability_names,
-                    &config.data_dir,
-                    &config.skills.extra_registries,
-                    config.skills.install_suggestions.enabled,
-                )
-            {
+            if let Some(suggestion) = install_suggestion_for_turn(
+                &config,
+                origin,
+                &effective_msg,
+                &skills,
+                tools_registry
+                    .iter()
+                    .map(|tool| tool.name())
+                    .filter(|name| !excluded_tool_names.contains(*name)),
+                &reaction_handle,
+            ) {
                 final_output = suggestion;
                 if interactive {
                     println!("{final_output}");
@@ -3068,21 +3097,17 @@ async fn run_inner(
 
                 let excluded_tool_names: HashSet<&str> =
                     excluded_tools.iter().map(String::as_str).collect();
-                let runtime_capability_names = tools_registry
-                    .iter()
-                    .map(|tool| tool.name())
-                    .filter(|name| !excluded_tool_names.contains(*name))
-                    .collect::<Vec<_>>();
-                if let Some(suggestion) = crate::ports::skills::skill_port()
-                    .render_missing_skill_install_suggestion(
-                        &effective_input,
-                        &skills,
-                        &runtime_capability_names,
-                        &config.data_dir,
-                        &config.skills.extra_registries,
-                        config.skills.install_suggestions.enabled,
-                    )
-                {
+                if let Some(suggestion) = install_suggestion_for_turn(
+                    &config,
+                    origin,
+                    &effective_input,
+                    &skills,
+                    tools_registry
+                        .iter()
+                        .map(|tool| tool.name())
+                        .filter(|name| !excluded_tool_names.contains(*name)),
+                    &reaction_handle,
+                ) {
                     final_output = suggestion;
                     if let Err(e) = zeroclaw_api::channel::Channel::send(
                         &*cli,
@@ -4482,17 +4507,14 @@ async fn process_message_inner(
         );
 
         let effective_msg_ref = effective_message.as_str();
-        let runtime_capability_names: Vec<&str> = effective_tool_names.iter().copied().collect();
-        if let Some(suggestion) = crate::ports::skills::skill_port()
-            .render_missing_skill_install_suggestion(
-                effective_msg_ref,
-                &skills,
-                &runtime_capability_names,
-                &config.data_dir,
-                &config.skills.extra_registries,
-                config.skills.install_suggestions.enabled,
-            )
-        {
+        if let Some(suggestion) = install_suggestion_for_turn(
+            &config,
+            ingress.origin,
+            effective_msg_ref,
+            &skills,
+            effective_tool_names.iter().copied(),
+            &reaction_handle,
+        ) {
             return Ok(suggestion);
         }
 
