@@ -72,7 +72,13 @@ pub async fn migrate_openclaw_memory(
         println!("  Source: {}", source_workspace.display());
         println!("  Target: {}", config.data_dir.display());
         if let Some(alias) = &target_agent {
-            println!("  Agent:  {alias}");
+            println!(
+                "  {}",
+                zeroclaw_i18n::get_required_cli_string_with_args(
+                    "cli-migrate-openclaw-target-agent",
+                    &[("alias", alias.as_str())],
+                )
+            );
         }
         println!("  Candidates: {}", entries.len());
         println!("    - from sqlite:   {}", stats.from_sqlite);
@@ -133,7 +139,13 @@ pub async fn migrate_openclaw_memory(
     println!("  Source: {}", source_workspace.display());
     println!("  Target: {}", config.data_dir.display());
     if let Some(alias) = &target_agent {
-        println!("  Agent:  {alias}");
+        println!(
+            "  {}",
+            zeroclaw_i18n::get_required_cli_string_with_args(
+                "cli-migrate-openclaw-target-agent",
+                &[("alias", alias.as_str())],
+            )
+        );
     }
     println!("  Imported:         {}", stats.imported);
     println!("  Skipped unchanged:{}", stats.skipped_unchanged);
