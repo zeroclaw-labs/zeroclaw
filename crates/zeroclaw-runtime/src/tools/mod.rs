@@ -7,13 +7,9 @@ pub mod attribution;
     feature = "tool-opencode-cli"
 ))]
 pub(crate) mod coding_cli_executor;
-pub mod cron_add;
-pub(crate) mod cron_common;
-pub mod cron_list;
-pub mod cron_remove;
-pub mod cron_run;
-pub mod cron_runs;
-pub mod cron_update;
+pub use crate::cron::tools::{
+    cron_add, cron_list, cron_remove, cron_run, cron_runs, cron_update, schedule,
+};
 pub mod delegate;
 mod delegate_activity;
 mod delegate_progress;
@@ -23,24 +19,17 @@ pub mod model_switch;
 pub mod param_options;
 #[cfg(feature = "plugins-wasm")]
 pub(crate) mod plugin_wake;
-pub mod read_skill;
-mod runtime_command_error;
-pub mod schedule;
+pub use crate::skills::tools::{read_skill, skill_http, skill_manage, skill_tool};
+pub(crate) mod runtime_command_error;
 pub mod scoped;
 pub mod security_ops;
 pub mod send_message_to_peer;
 pub mod shell;
 pub(crate) mod shell_env;
+pub use crate::sop::tools::{
+    sop_advance, sop_approve, sop_execute, sop_list, sop_status, sop_workshop,
+};
 pub(crate) use zeroclaw_infra::shell_output;
-pub mod skill_http;
-pub mod skill_manage;
-pub mod skill_tool;
-pub mod sop_advance;
-pub mod sop_approve;
-pub mod sop_execute;
-pub mod sop_list;
-pub mod sop_status;
-pub mod sop_workshop;
 pub mod spawn_subagent;
 mod subprocess_memory;
 pub mod todo_write;
@@ -200,14 +189,15 @@ pub use verifiable_intent::VerifiableIntentTool;
 pub const REENTRANT_AGENT_TOOLS: &[&str] = &[SpawnSubagentTool::NAME, DelegateTool::NAME];
 
 use crate::platform::{NativeRuntime, RuntimeAdapter};
+use crate::ports::sop::{SopAuditHandle, SopEngineHandle};
 use crate::security::{Sandbox, SecurityPolicy, create_sandbox};
-use crate::sop::audit::SopAuditLogger;
-use crate::sop::engine::SopEngine;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use zeroclaw_api::memory_traits::{
     ExportFilter, MemoryCategory, MemoryEntry, MemoryStats, PrincipalScope, ProceduralMessage,
     StoreOptions,
@@ -533,7 +523,7 @@ pub(crate) const SESSION_DATA_TOOL_NAMES: &[&str] =
 #[cfg(test)]
 pub(crate) fn register_skill_tools(
     tools_registry: &mut Vec<Box<dyn Tool>>,
-    skills: &[crate::skills::Skill],
+    skills: &[crate::ports::skills::Skill],
     security: Arc<SecurityPolicy>,
 ) {
     register_skill_tools_with_context(tools_registry, skills, security, &[]);
@@ -545,7 +535,7 @@ pub(crate) fn register_skill_tools(
 #[cfg(test)]
 pub(crate) fn register_skill_tools_with_context(
     tools_registry: &mut Vec<Box<dyn Tool>>,
-    skills: &[crate::skills::Skill],
+    skills: &[crate::ports::skills::Skill],
     security: Arc<SecurityPolicy>,
     unfiltered_registry: &[Arc<dyn Tool>],
 ) {
@@ -561,7 +551,7 @@ pub(crate) fn register_skill_tools_with_context(
 
 pub fn register_skill_tools_with_context_and_runtime(
     tools_registry: &mut Vec<Box<dyn Tool>>,
-    skills: &[crate::skills::Skill],
+    skills: &[crate::ports::skills::Skill],
     security: Arc<SecurityPolicy>,
     unfiltered_registry: &[Arc<dyn Tool>],
     runtime: Arc<dyn RuntimeAdapter>,
@@ -581,7 +571,7 @@ pub fn register_skill_tools_with_context_and_runtime(
 /// NAT64 configuration; other skill kinds continue through their normal path.
 pub(crate) fn register_skill_tools_with_context_and_runtime_optional_nat64(
     tools_registry: &mut Vec<Box<dyn Tool>>,
-    skills: &[crate::skills::Skill],
+    skills: &[crate::ports::skills::Skill],
     security: Arc<SecurityPolicy>,
     unfiltered_registry: &[Arc<dyn Tool>],
     runtime: Arc<dyn RuntimeAdapter>,
@@ -592,7 +582,7 @@ pub(crate) fn register_skill_tools_with_context_and_runtime_optional_nat64(
     }
 
     let policy = Arc::clone(&security);
-    let skill_tools = crate::skills::skills_to_tools_with_context_and_runtime_optional_nat64(
+    let skill_tools = crate::ports::skills::skill_port().skills_to_tools(
         skills,
         security,
         unfiltered_registry,
@@ -618,7 +608,7 @@ pub(crate) fn register_skill_tools_with_context_and_runtime_optional_nat64(
 pub(crate) fn register_prepared_skill_tools<T>(
     skill_tools: Vec<T>,
     existing_names: &std::collections::HashSet<String>,
-    skills: &[crate::skills::Skill],
+    skills: &[crate::ports::skills::Skill],
     policy: &SecurityPolicy,
     name: impl Fn(&T) -> &str,
     mut register: impl FnMut(T),
@@ -1807,8 +1797,8 @@ pub fn all_tools_with_runtime(
     canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<HashMap<String, String>>,
-    sop_engine: Option<Arc<Mutex<SopEngine>>>,
-    sop_audit: Option<Arc<SopAuditLogger>>,
+    sop_engine: Option<SopEngineHandle>,
+    sop_audit: Option<SopAuditHandle>,
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
 ) -> anyhow::Result<AllToolsResult> {
     all_tools_with_runtime_and_acp_sessions(
@@ -1862,8 +1852,8 @@ pub(crate) fn all_tools_with_runtime_context(
     canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<ForwardedEnvironment>,
-    sop_engine: Option<Arc<Mutex<SopEngine>>>,
-    sop_audit: Option<Arc<SopAuditLogger>>,
+    sop_engine: Option<SopEngineHandle>,
+    sop_audit: Option<SopAuditHandle>,
     // Live config handle for `send_via` peer-group authority. `Some` from the
     // channel daemon (so reloads take effect); `None` for one-shot / non-channel
     // callers, which fall back to a snapshot of `root_config`.
@@ -1963,8 +1953,8 @@ pub fn all_tools_with_runtime_and_acp_sessions(
     canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<ForwardedEnvironment>,
-    sop_engine: Option<Arc<Mutex<SopEngine>>>,
-    sop_audit: Option<Arc<SopAuditLogger>>,
+    sop_engine: Option<SopEngineHandle>,
+    sop_audit: Option<SopAuditHandle>,
     // Live config handle for `send_via` peer-group authority. `Some` from the
     // channel daemon (so reloads take effect); `None` for one-shot / non-channel
     // callers, which fall back to a snapshot of `root_config`.
@@ -2024,8 +2014,8 @@ pub fn all_tools_with_runtime_and_execution_capability(
     canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<HashMap<String, String>>,
-    sop_engine: Option<Arc<Mutex<SopEngine>>>,
-    sop_audit: Option<Arc<SopAuditLogger>>,
+    sop_engine: Option<SopEngineHandle>,
+    sop_audit: Option<SopAuditHandle>,
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
 ) -> anyhow::Result<AllToolsResult> {
@@ -2081,8 +2071,8 @@ fn all_tools_with_runtime_on_thread(
     canvas_store: Option<CanvasStore>,
     is_subagent_caller: bool,
     tui_env: Option<ForwardedEnvironment>,
-    sop_engine: Option<Arc<Mutex<SopEngine>>>,
-    sop_audit: Option<Arc<SopAuditLogger>>,
+    sop_engine: Option<SopEngineHandle>,
+    sop_audit: Option<SopAuditHandle>,
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
     acp_sessions: Option<AcpSessionReadView>,
@@ -2234,70 +2224,30 @@ fn all_tools_with_runtime_on_thread(
             security.clone(),
         ))
     );
-    register_tool!(
-        "cron_add",
-        Arc::new(CronAddTool::new_with_runtime(
-            config.clone(),
-            security.clone(),
-            agent_alias,
-            runtime.clone(),
-        ))
-    );
-    register_tool!(
-        "cron_list",
-        Arc::new(CronListTool::new(config.clone(), agent_alias))
-    );
-    register_tool!(
-        "cron_remove",
-        Arc::new(CronRemoveTool::new(
-            config.clone(),
-            security.clone(),
-            agent_alias,
-        ))
-    );
-    register_tool!(
-        "cron_update",
-        Arc::new(CronUpdateTool::new_with_runtime(
-            config.clone(),
-            security.clone(),
-            agent_alias,
-            runtime.clone(),
-        ))
-    );
-    register_tool!("cron_run", {
-        let tool = CronRunTool::new_with_runtime_and_capability(
-            config.clone(),
-            security.clone(),
-            agent_alias,
-            runtime.clone(),
-            execution_capability.clone(),
-        );
-        capability_slots.push(tool.capabilities_slot());
-        Arc::new(tool)
-    });
-    register_tool!(
-        "cron_runs",
-        Arc::new(CronRunsTool::new(config.clone(), agent_alias))
+    let cron_request = crate::ports::cron::CronToolBuildRequest {
+        config: &config,
+        root_config_shared: &root_config_shared,
+        security,
+        agent_alias,
+        runtime: &runtime,
+        execution_capability: execution_capability.clone(),
+        has_shell_access,
+    };
+    let cron_port = crate::ports::cron::cron_port();
+    cron_port.register_cron_tools(
+        &cron_request,
+        &mut |name| select_tool!(name),
+        &mut |tool| tool_arcs.push(tool),
+        &mut |slot| capability_slots.push(slot),
     );
     register_tool!("memory_store", construct_memory(NativeMemoryKind::Store));
     register_tool!("memory_recall", construct_memory(NativeMemoryKind::Recall));
     register_tool!("memory_forget", construct_memory(NativeMemoryKind::Forget));
     register_tool!("memory_export", construct_memory(NativeMemoryKind::Export));
     register_tool!("memory_purge", construct_memory(NativeMemoryKind::Purge));
-    // `schedule` creates shell-only jobs, so it needs a shell like `shell` does.
-    if has_shell_access {
-        register_tool!(
-            "schedule",
-            Arc::new(ScheduleTool::new_with_runtime(
-                security.clone(),
-                Arc::clone(&root_config_shared),
-                agent_alias,
-                runtime.clone(),
-            ))
-        );
-    } else {
-        let _ = select_tool!("schedule");
-    }
+    cron_port.register_schedule_tool(&cron_request, &mut |name| select_tool!(name), &mut |tool| {
+        tool_arcs.push(tool)
+    });
     register_tool!("spawn_subagent", {
         let tool = SpawnSubagentTool::new(
             Arc::clone(&root_config_shared),
@@ -2459,20 +2409,18 @@ fn all_tools_with_runtime_on_thread(
         );
     }
 
-    let effective_skills =
-        crate::skills::load_skills_for_agent_from_config(root_config, agent_alias);
-    if crate::skills::skills_require_read_tool(
+    let skill_port = crate::ports::skills::skill_port();
+    let effective_skills = skill_port.load_skills_for_agent(root_config, agent_alias);
+    if skill_port.skills_require_read_tool(
         &effective_skills,
         root_config.effective_skills_prompt_mode(agent_alias),
     ) && select_tool!("read_skill")
+        && let Some(read_skill_tool) = skill_port.build_read_skill_tool(config.clone(), agent_alias)
     {
         // ReadSkillTool holds full config to resolve the effective set again at
         // call time: workspace skills, open-skills, agent-bound bundles,
         // plugin skills, and embedded built-ins.
-        register_tool!(
-            "read_skill",
-            Arc::new(ReadSkillTool::new(config.clone(), agent_alias.to_string(),))
-        );
+        register_tool!("read_skill", read_skill_tool);
     }
 
     #[cfg(feature = "tools-external")]
@@ -3254,82 +3202,17 @@ fn all_tools_with_runtime_on_thread(
 
     // SOP tools (registered when engine handle is provided)
     if let Some(ref sop_engine) = sop_engine {
-        register_tool!(
-            "sop_list",
-            Arc::new(SopListTool::new(Arc::clone(sop_engine)))
+        crate::ports::sop::sop_port().register_sop_tools(
+            crate::ports::sop::SopToolBuildRequest {
+                sop_engine,
+                sop_audit: sop_audit.as_ref(),
+                session_memory: &session_memory,
+                agent_alias,
+                root_config,
+            },
+            &mut |name| select_tool!(name),
+            &mut |tool| tool_arcs.push(tool),
         );
-        if let Some(ref sop_audit) = sop_audit {
-            // The audit logger follows the session too: once it is pinned to an
-            // owner, run payloads and step outputs are audited on that owner's
-            // plane rather than through the shared logger captured here.
-            register_tool!(
-                "sop_execute",
-                Arc::new(
-                    SopExecuteTool::new(Arc::clone(sop_engine))
-                        .with_audit(Arc::clone(sop_audit))
-                        .with_session_memory(Arc::clone(&session_memory))
-                        .with_initiator(agent_alias),
-                )
-            );
-            register_tool!(
-                "sop_advance",
-                Arc::new(
-                    SopAdvanceTool::new(Arc::clone(sop_engine))
-                        .with_audit(Arc::clone(sop_audit))
-                        .with_session_memory(Arc::clone(&session_memory)),
-                )
-            );
-            register_tool!(
-                "sop_approve",
-                Arc::new(
-                    SopApproveTool::new(Arc::clone(sop_engine))
-                        .with_agent_alias(agent_alias)
-                        .with_audit(Arc::clone(sop_audit))
-                        .with_session_memory(Arc::clone(&session_memory)),
-                )
-            );
-        } else {
-            register_tool!(
-                "sop_execute",
-                Arc::new(
-                    SopExecuteTool::new(Arc::clone(sop_engine))
-                        .with_session_memory(Arc::clone(&session_memory))
-                        .with_initiator(agent_alias),
-                )
-            );
-            register_tool!(
-                "sop_advance",
-                Arc::new(
-                    SopAdvanceTool::new(Arc::clone(sop_engine))
-                        .with_session_memory(Arc::clone(&session_memory)),
-                )
-            );
-            register_tool!(
-                "sop_approve",
-                Arc::new(
-                    SopApproveTool::new(Arc::clone(sop_engine))
-                        .with_session_memory(Arc::clone(&session_memory))
-                        .with_agent_alias(agent_alias),
-                )
-            );
-        }
-        register_tool!(
-            "sop_status",
-            Arc::new(
-                SopStatusTool::new(Arc::clone(sop_engine))
-                    .with_session_memory(Arc::clone(&session_memory))
-                    .with_collector(crate::sop::SopMetricsCollector::shared()),
-            )
-        );
-        if root_config.sop.procedural_memory_enabled {
-            register_tool!(
-                "sop_workshop",
-                Arc::new(SopWorkshopTool::new(
-                    Arc::clone(sop_engine),
-                    root_config.install_root_dir(),
-                ))
-            );
-        }
     }
 
     #[cfg(not(feature = "tool-composio"))]
@@ -3938,6 +3821,7 @@ fn register_plugin_tools(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sop::SopEngine;
     use tempfile::TempDir;
     use zeroclaw_config::schema::{
         ApprovalGroupConfig, ApprovalPolicyConfig, BrowserConfig, Config, FileDownloadConfig,
@@ -6127,7 +6011,7 @@ permissions = ["http_client"]
             None,
             false,
             None,
-            Some(engine),
+            Some(engine.into()),
             None,
             None,
         )
@@ -6613,7 +6497,7 @@ permissions = ["http_client"]
             None,
             false,
             None,
-            Some(engine),
+            Some(engine.into()),
             None,
             None,
         )
@@ -6671,8 +6555,8 @@ permissions = ["http_client"]
             None,
             false,
             None,
-            Some(shared_engine.clone()),
-            Some(shared_audit.clone()),
+            Some(shared_engine.clone().into()),
+            Some(shared_audit.clone().into()),
             None,
         )
         .expect("first tool registry builds");
@@ -6695,8 +6579,8 @@ permissions = ["http_client"]
             None,
             false,
             None,
-            Some(shared_engine.clone()),
-            Some(shared_audit.clone()),
+            Some(shared_engine.clone().into()),
+            Some(shared_audit.clone().into()),
             None,
         )
         .expect("second tool registry builds");
@@ -6823,7 +6707,7 @@ permissions = ["http_client"]
                 None,
                 false,
                 None,
-                Some(shared_engine.clone()),
+                Some(shared_engine.clone().into()),
                 None,
                 None,
             )
@@ -7596,8 +7480,8 @@ permissions = ["http_client"]
                 None,
                 false,
                 None,
-                Some(sop_engine),
-                Some(sop_audit),
+                Some(sop_engine.into()),
+                Some(sop_audit.into()),
                 None,
             )
             .expect("tool registry builds")
@@ -8658,8 +8542,8 @@ permissions = ["http_client"]
             None,
             false,
             None,
-            Some(sop_engine),
-            Some(sop_audit),
+            Some(sop_engine.into()),
+            Some(sop_audit.into()),
             None,
         )
         .expect("tool registry builds");

@@ -405,7 +405,7 @@ impl Tool for ShellTool {
 
 /// Shared command boundary for built-in and skill shell tools. Output remains
 /// bounded independently of the child's resident-memory threshold.
-pub(super) async fn run_shell_command(
+pub(crate) async fn run_shell_command(
     mut cmd: tokio::process::Command,
     timeout_secs: u64,
     memory_mb: u64,

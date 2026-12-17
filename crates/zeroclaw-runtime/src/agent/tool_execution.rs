@@ -218,13 +218,13 @@ fn may_capture_local_file_diff(
 /// `None` outside a step. Sequential execution re-derives these per call, as a
 /// `tool_search` earlier in the batch may have activated a tool the step denies.
 fn step_scoped_exclusions(dispatch: ToolDispatchContext<'_>) -> Option<Vec<String>> {
-    crate::sop::active_scope::active_headless_step_scope().map(|scope| {
+    crate::ports::sop::active_step_scope().map(|scope| {
         let mut merged = dispatch.excluded_tools.to_vec();
         crate::agent::loop_::merge_sop_step_exclusions(
             &mut merged,
             dispatch.tools_registry,
             dispatch.activated_tools,
-            Some(&scope),
+            Some(scope.as_ref()),
         );
         merged
     })

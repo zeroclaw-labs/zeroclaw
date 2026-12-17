@@ -107,7 +107,7 @@ struct PendingWake {
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     /// The headless SOP step this wake's caller ran under, restored around the
     /// turn it queues so the target cannot escape that step's tool scope.
-    step_scope: Option<crate::sop::active_scope::HeadlessStepScope>,
+    step_scope: Option<crate::ports::sop::ActiveStepScopeHandle>,
 }
 
 /// Whether an `(instance, agent)` pair is currently held by a plugin wake.
@@ -476,7 +476,7 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
         // Captured here, on the caller's task: a detached spawn does not
         // inherit task-locals, so the woken turn would otherwise rebuild its
         // full tool surface and escape a headless SOP step's boundary.
-        let step_scope = crate::sop::active_scope::active_headless_step_scope();
+        let step_scope = crate::ports::sop::active_step_scope();
         let mut pending = Some(Box::new(PendingWake {
             prompt: prompt.to_string(),
             depth,
@@ -747,7 +747,7 @@ impl AgentWakeBackend for RuntimeAgentWakeBackend {
                             ),
                         ),
                     };
-                let result = crate::sop::active_scope::with_inherited_headless_step_scope(
+                let result = crate::ports::sop::with_inherited_step_scope(
                     plan.step_scope.clone(),
                     zeroclaw_spawn::scope_plugin_wake_depth(
                         plan.depth,
@@ -942,7 +942,7 @@ struct WakeTurnPlan {
     capabilities: Option<crate::composition::BoundCapabilities>,
     /// This turn's caller's live config; see [`PendingWake::live_config`].
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
-    step_scope: Option<crate::sop::active_scope::HeadlessStepScope>,
+    step_scope: Option<crate::ports::sop::ActiveStepScopeHandle>,
     task: WakeTask,
 }
 
@@ -2031,7 +2031,7 @@ mod tests {
             &capabilities,
             None,
             "stepper",
-            Arc::new(std::sync::Mutex::new(engine)),
+            Arc::new(std::sync::Mutex::new(engine)).into(),
             None,
             None,
             None,
