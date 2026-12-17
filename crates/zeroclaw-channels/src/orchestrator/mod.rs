@@ -3723,7 +3723,6 @@ fn refreshed_skills_system_prompt(
     callable_protocol_exposed: bool,
     excluded_tools: &[String],
 ) -> String {
-    zeroclaw_runtime::install_default_ports();
     let is_tool_available = |name: &str| {
         channel_tool_available_for_turn(
             callable_protocol_exposed,
@@ -17091,8 +17090,6 @@ async fn assemble_channel_agent_tools(
 ) -> ChannelAssembledTools {
     use zeroclaw_log::Instrument as _;
 
-    zeroclaw_runtime::install_default_ports();
-
     let agent_attribution = zeroclaw_runtime::agent::AgentAttribution(agent_alias);
     let assembled = async {
         zeroclaw_log::scope!(
@@ -17488,6 +17485,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
 ) -> Result<()> {
+    zeroclaw_runtime::install_default_ports();
     let plugin_webhook_registry_lease = plugin_webhooks
         .as_ref()
         .map(|registry| registry.start_generation());
@@ -31417,6 +31415,7 @@ BTC is currently around $65,000 based on latest tool output."#
     /// runtime (not a default) drove construction.
     #[tokio::test]
     async fn assemble_channel_agent_tools_threads_the_given_runtime_to_skill_tools() {
+        zeroclaw_runtime::install_default_ports();
         let config = Config::default();
         let built = channel_all_tools_result(Vec::new());
         let security = Arc::new(SecurityPolicy::default());
