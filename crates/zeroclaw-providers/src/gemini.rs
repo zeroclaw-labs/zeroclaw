@@ -308,6 +308,56 @@ fn build_parts(content: &str) -> Vec<Part> {
     parts
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GeminiThinkingProfile {
+    /// Gemini 2.5 models use `thinkingBudget`. Flash / Flash-Lite accept `0`
+    /// to disable thinking; Pro requires a positive minimum budget (`128`).
+    Budget { min_budget: u32 },
+    /// Gemini 3/4+ models use `thinkingLevel`. Only allowlisted Flash /
+    /// Flash-Lite variants accept `"minimal"`; models that reject `"minimal"`
+    /// (including Gemini 4, `gemini-3.8-flash`, and Gemini 3 Pro) fall back to
+    /// `"low"`.
+    Level { supports_minimal: bool },
+}
+
+impl GeminiThinkingProfile {
+    fn for_model(model: &str) -> Self {
+        let trimmed = model.trim();
+        let bare = trimmed
+            .strip_prefix("models/")
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
+        if bare.contains("2.5") {
+            let min_budget = if bare.contains("pro") { 128 } else { 0 };
+            return Self::Budget { min_budget };
+        }
+        let supports_minimal = bare.starts_with("gemini-3-flash")
+            || bare.starts_with("gemini-3.1-flash")
+            || bare.starts_with("gemini-3.5-flash")
+            || bare.starts_with("gemini-3.6-flash")
+            || bare.starts_with("gemini-3.7-flash");
+        Self::Level { supports_minimal }
+    }
+
+    fn clamp_level(self, level: &'static str) -> &'static str {
+        match self {
+            Self::Level {
+                supports_minimal: false,
+            } if level == "minimal" => "low",
+            _ => level,
+        }
+    }
+
+    fn lowest_level(self) -> &'static str {
+        match self {
+            Self::Level {
+                supports_minimal: true,
+            } => "minimal",
+            _ => "low",
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Clone)]
 struct ThinkingConfig {
     #[serde(rename = "includeThoughts", skip_serializing_if = "Option::is_none")]
@@ -1341,21 +1391,20 @@ impl GeminiModelProvider {
         model: &str,
         thinking: Option<NativeThinkingParams>,
     ) -> Option<ThinkingConfig> {
-        let is_budget_model = model.contains("2.5");
+        let profile = GeminiThinkingProfile::for_model(model);
 
         if self.think == Some(false) {
-            return Some(if is_budget_model {
-                ThinkingConfig {
+            return Some(match profile {
+                GeminiThinkingProfile::Budget { min_budget } => ThinkingConfig {
                     include_thoughts: Some(false),
                     thinking_level: None,
-                    thinking_budget: Some(0),
-                }
-            } else {
-                ThinkingConfig {
+                    thinking_budget: Some(min_budget),
+                },
+                GeminiThinkingProfile::Level { .. } => ThinkingConfig {
                     include_thoughts: Some(false),
-                    thinking_level: Some("minimal".to_string()),
+                    thinking_level: Some(profile.lowest_level().to_string()),
                     thinking_budget: None,
-                }
+                },
             });
         }
 
@@ -1369,43 +1418,56 @@ impl GeminiModelProvider {
                 Some(ThinkingDisplay::Omitted) => Some(false),
                 _ => Some(true),
             };
-            if is_budget_model {
-                return Some(ThinkingConfig {
+            return Some(match profile {
+                GeminiThinkingProfile::Budget { min_budget } => ThinkingConfig {
                     include_thoughts,
                     thinking_level: None,
-                    thinking_budget: Some(params.budget_tokens),
-                });
-            }
-            let level =
-                effort.unwrap_or_else(|| Self::budget_to_thinking_level(params.budget_tokens));
-            return Some(ThinkingConfig {
-                include_thoughts,
-                thinking_level: Some(level.to_string()),
-                thinking_budget: None,
+                    thinking_budget: Some(params.budget_tokens.max(min_budget)),
+                },
+                GeminiThinkingProfile::Level { .. } => {
+                    let level =
+                        profile.clamp_level(effort.unwrap_or_else(|| {
+                            Self::budget_to_thinking_level(params.budget_tokens)
+                        }));
+                    ThinkingConfig {
+                        include_thoughts,
+                        thinking_level: Some(level.to_string()),
+                        thinking_budget: None,
+                    }
+                }
             });
         }
 
         if let Some(level) = effort {
-            return Some(if is_budget_model {
-                ThinkingConfig {
-                    include_thoughts: Some(level != "minimal"),
-                    thinking_level: None,
-                    thinking_budget: Some(Self::thinking_level_to_budget(level)),
+            return Some(match profile {
+                GeminiThinkingProfile::Budget { min_budget } => {
+                    let budget = Self::thinking_level_to_budget(level).max(min_budget);
+                    ThinkingConfig {
+                        include_thoughts: Some(budget > 0),
+                        thinking_level: None,
+                        thinking_budget: Some(budget),
+                    }
                 }
-            } else {
-                ThinkingConfig {
+                GeminiThinkingProfile::Level { .. } => ThinkingConfig {
                     include_thoughts: Some(true),
-                    thinking_level: Some(level.to_string()),
+                    thinking_level: Some(profile.clamp_level(level).to_string()),
                     thinking_budget: None,
-                }
+                },
             });
         }
 
         if self.think == Some(true) {
-            return Some(ThinkingConfig {
-                include_thoughts: Some(true),
-                thinking_level: (!is_budget_model).then(|| "medium".to_string()),
-                thinking_budget: None,
+            return Some(match profile {
+                GeminiThinkingProfile::Budget { .. } => ThinkingConfig {
+                    include_thoughts: Some(true),
+                    thinking_level: None,
+                    thinking_budget: None,
+                },
+                GeminiThinkingProfile::Level { .. } => ThinkingConfig {
+                    include_thoughts: Some(true),
+                    thinking_level: Some("medium".to_string()),
+                    thinking_budget: None,
+                },
             });
         }
 
@@ -4068,6 +4130,77 @@ pub(crate) mod tests {
         assert_eq!(usage.input_tokens, Some(200));
         assert_eq!(usage.output_tokens, Some(50));
         assert_eq!(usage.cached_input_tokens, Some(150));
+
+        // Verify the Gemini 4 off path (`think = false`) and `reasoning_effort = "minimal"`
+        // both fall back to the lowest supported level (`low`), never `minimal`.
+        let off_server = MockServer::start().await;
+
+        struct OffPathResponder;
+        impl Respond for OffPathResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let thinking = &body["generationConfig"]["thinkingConfig"];
+                assert_eq!(
+                    thinking["thinkingLevel"], "low",
+                    "Gemini 4 must fall back to low instead of unsupported minimal: {thinking}"
+                );
+                assert!(
+                    thinking.get("thinkingBudget").is_none(),
+                    "Gemini 4 must not emit thinkingBudget: {thinking}"
+                );
+                let user_text = body["contents"][0]["parts"][0]["text"].as_str().unwrap();
+                if user_text == "think-off" {
+                    assert_eq!(thinking["includeThoughts"], false);
+                } else {
+                    assert_eq!(thinking["includeThoughts"], true);
+                }
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "candidates": [{
+                        "content": { "role": "model", "parts": [{ "text": user_text }] }
+                    }]
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/v1beta/models/gemini-4-hydrogen:generateContent"))
+            .and(header("x-goog-api-key", "test-key"))
+            .respond_with(OffPathResponder)
+            .mount(&off_server)
+            .await;
+
+        let off_base_url = format!("{}/v1beta", off_server.uri());
+        let off_provider = GeminiModelProvider::builder("default")
+            .base_url(Some(&off_base_url))
+            .api_key(Some("test-key"))
+            .think(Some(false))
+            .build();
+        let off_messages = vec![ChatMessage::user("think-off")];
+        let off_resp = off_provider
+            .chat(
+                ProviderChatRequest::new(&off_messages),
+                "gemini-4-hydrogen",
+                None,
+            )
+            .await
+            .expect("Gemini 4 think=false request should succeed");
+        assert_eq!(off_resp.text.as_deref(), Some("think-off"));
+
+        let minimal_provider = GeminiModelProvider::builder("default")
+            .base_url(Some(&off_base_url))
+            .api_key(Some("test-key"))
+            .reasoning_effort(Some("minimal".into()))
+            .build();
+        let min_messages = vec![ChatMessage::user("effort-minimal")];
+        let min_resp = minimal_provider
+            .chat(
+                ProviderChatRequest::new(&min_messages),
+                "gemini-4-hydrogen",
+                None,
+            )
+            .await
+            .expect("Gemini 4 reasoning_effort=minimal request should succeed");
+        assert_eq!(min_resp.text.as_deref(), Some("effort-minimal"));
     }
 
     #[tokio::test]
@@ -4160,26 +4293,101 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn think_false_uses_budget_zero_for_gemini_25_and_minimal_level_for_3_4() {
-        let provider = GeminiModelProvider::builder("default")
+    fn think_false_and_minimal_effort_respect_model_thinking_profiles() {
+        let off_provider = GeminiModelProvider::builder("default")
             .api_key(Some("test-key"))
             .think(Some(false))
             .build();
 
-        let cfg_25 = provider
-            .resolve_thinking_for_generate_content("gemini-2.5-flash", None)
-            .expect("thinking config for 2.5");
-        let json_25 = serde_json::to_value(&cfg_25).unwrap();
-        assert_eq!(json_25["thinkingBudget"], 0);
-        assert!(json_25.get("thinkingLevel").is_none());
-        assert_eq!(json_25["includeThoughts"], false);
+        // Gemini 2.5 Flash allows budget 0 to disable thinking.
+        let json_25_flash = serde_json::to_value(
+            off_provider
+                .resolve_thinking_for_generate_content("gemini-2.5-flash", None)
+                .expect("thinking config for 2.5 flash"),
+        )
+        .unwrap();
+        assert_eq!(json_25_flash["thinkingBudget"], 0);
+        assert!(json_25_flash.get("thinkingLevel").is_none());
+        assert_eq!(json_25_flash["includeThoughts"], false);
 
-        let cfg_3 = provider
-            .resolve_thinking_for_generate_content("gemini-3-pro-preview", None)
-            .expect("thinking config for 3");
-        let json_3 = serde_json::to_value(&cfg_3).unwrap();
-        assert_eq!(json_3["thinkingLevel"], "minimal");
-        assert!(json_3.get("thinkingBudget").is_none());
-        assert_eq!(json_3["includeThoughts"], false);
+        // Gemini 2.5 Pro cannot disable thinking; clamp to its positive minimum budget (128).
+        let json_25_pro = serde_json::to_value(
+            off_provider
+                .resolve_thinking_for_generate_content("gemini-2.5-pro", None)
+                .expect("thinking config for 2.5 pro"),
+        )
+        .unwrap();
+        assert_eq!(json_25_pro["thinkingBudget"], 128);
+        assert!(json_25_pro.get("thinkingLevel").is_none());
+        assert_eq!(json_25_pro["includeThoughts"], false);
+
+        // Gemini 3 Flash variants allowlisted for `minimal` emit `minimal`.
+        for model in ["gemini-3-flash", "gemini-3.5-flash-lite"] {
+            let json_flash = serde_json::to_value(
+                off_provider
+                    .resolve_thinking_for_generate_content(model, None)
+                    .expect("thinking config for 3.x flash"),
+            )
+            .unwrap();
+            assert_eq!(json_flash["thinkingLevel"], "minimal", "model={model}");
+            assert!(json_flash.get("thinkingBudget").is_none());
+            assert_eq!(json_flash["includeThoughts"], false);
+        }
+
+        // Gemini 4, gemini-3.8-flash, and Gemini 3 Pro exclude `minimal` and fall back to `low`.
+        for model in [
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3-pro-preview",
+        ] {
+            let json_low = serde_json::to_value(
+                off_provider
+                    .resolve_thinking_for_generate_content(model, None)
+                    .expect("thinking config for low-floor model"),
+            )
+            .unwrap();
+            assert_eq!(json_low["thinkingLevel"], "low", "model={model}");
+            assert!(json_low.get("thinkingBudget").is_none());
+            assert_eq!(json_low["includeThoughts"], false);
+        }
+
+        // Explicit `reasoning_effort = "minimal"` follows the same model-capability rules.
+        let minimal_provider = GeminiModelProvider::builder("default")
+            .api_key(Some("test-key"))
+            .reasoning_effort(Some("minimal".into()))
+            .build();
+
+        let min_4 = serde_json::to_value(
+            minimal_provider
+                .resolve_thinking_for_generate_content("gemini-4-hydrogen", None)
+                .expect("minimal effort on gemini-4"),
+        )
+        .unwrap();
+        assert_eq!(min_4["thinkingLevel"], "low");
+        assert!(min_4.get("thinkingBudget").is_none());
+
+        let min_38 = serde_json::to_value(
+            minimal_provider
+                .resolve_thinking_for_generate_content("gemini-3.8-flash", None)
+                .expect("minimal effort on gemini-3.8-flash"),
+        )
+        .unwrap();
+        assert_eq!(min_38["thinkingLevel"], "low");
+
+        let min_3_flash = serde_json::to_value(
+            minimal_provider
+                .resolve_thinking_for_generate_content("gemini-3-flash", None)
+                .expect("minimal effort on gemini-3-flash"),
+        )
+        .unwrap();
+        assert_eq!(min_3_flash["thinkingLevel"], "minimal");
+
+        let min_25_pro = serde_json::to_value(
+            minimal_provider
+                .resolve_thinking_for_generate_content("gemini-2.5-pro", None)
+                .expect("minimal effort on gemini-2.5-pro"),
+        )
+        .unwrap();
+        assert_eq!(min_25_pro["thinkingBudget"], 128);
     }
 }
