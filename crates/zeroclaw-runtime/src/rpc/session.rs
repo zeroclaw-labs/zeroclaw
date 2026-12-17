@@ -35,13 +35,12 @@ pub(crate) struct ModelProviderUpdate {
     pub multimodal_config: zeroclaw_config::schema::MultimodalConfig,
 }
 
-/// A committed direct agent edit waiting for one specific session. The
-/// existing authority still owns its receipt, including retention and epoch.
+/// One prepared binding per session, even when several settings change
+/// during a turn. Each path keeps the revision that actually changed it.
 struct PendingProvider {
     update: ModelProviderUpdate,
     authority: LiveConfigAuthority,
-    revision: zeroclaw_config::live::ConfigRevision,
-    paths: Vec<Vec<String>>,
+    receipts: std::collections::BTreeMap<Vec<String>, zeroclaw_config::live::ConfigRevision>,
     /// Only a write racing a turn can lose to its explicit model switch.
     /// An idle Agent reader can delay installation without changing priority.
     during_turn: bool,
@@ -310,21 +309,37 @@ impl RpcSession {
     /// made inside the old turn can first become visible at this boundary.
     fn install_next_provider(&mut self, id: &str, agent: &mut Agent, explicit: bool) {
         let switched = agent.take_turn_model_switch();
-        let Some(next) = self.next_provider.take() else {
+        let Some(mut next) = self.next_provider.take() else {
             return;
         };
         let target = ConfigApplicationTarget::Session {
             id: id.to_owned(),
             generation: self.generation,
         };
-        if explicit || self.overrides.model_provider.is_some() || (next.during_turn && switched) {
-            next.authority
-                .withdraw_pending_application(next.revision, &target, &next.paths);
+        // An explicit profile still follows edits to that same profile.
+        // A newer session selection or an in-turn switch wins over the
+        // prepared binding when it would replace that choice.
+        let different_profile = self
+            .overrides
+            .model_provider
+            .as_deref()
+            .is_some_and(|choice| choice.trim() != next.update.model_provider_name.trim());
+        if explicit || different_profile || (next.during_turn && switched) {
+            for (path, revision) in next.receipts {
+                next.authority
+                    .withdraw_pending_application(revision, &target, &[path]);
+            }
             return;
         }
+        // A profile setting cannot take precedence over a session setting.
+        if let Some(temperature) = self.overrides.temperature {
+            next.update.temperature = Some(Some(temperature));
+        }
         next.update.apply_to(agent);
-        next.authority
-            .complete_application(next.revision, &target, &next.paths, true);
+        for (path, revision) in next.receipts {
+            next.authority
+                .complete_application(revision, &target, &[path], true);
+        }
         if let Some(notify) = self.pending_generation.take() {
             notify.notify_waiters();
         }
@@ -1205,9 +1220,7 @@ impl SessionStore {
             .get(id)
             .map(|session| Arc::clone(&session.provider_admission))
             .ok_or(WaitForProviderUpdateError::SessionNotFound)?;
-        tokio::time::timeout(timeout, gate.lock_owned())
-            .await
-            .map_err(|_| WaitForProviderUpdateError::Timeout)
+        self.acquire_provider_guard(gate, timeout).await
     }
 
     /// The direct writer holds this session's admission gate and the config
@@ -1222,6 +1235,8 @@ impl SessionStore {
         revision: zeroclaw_config::live::ConfigRevision,
         paths: Vec<Vec<String>>,
     ) {
+        #[cfg(test)]
+        let done = self.wait_test_gate().await;
         self.with_session_effect(id, |session| {
             let Some(session) = session.filter(|s| s.generation == generation) else {
                 authority.complete_application(
@@ -1236,27 +1251,75 @@ impl SessionStore {
                 return;
             };
             let idle = Arc::clone(&session.model_provider_update).try_lock_owned();
-            // Publishing an identical value has no new application attempt.
-            // Keep the original revision even when its binding is still queued.
-            if let Some(previous) = session.next_provider.as_mut()
-                && paths.is_empty()
-                && previous.update.model_provider_name == update.model_provider_name
-            {
-                previous.update = update;
-            } else {
-                session.next_provider = Some(Box::new(PendingProvider {
-                    update,
-                    authority: authority.clone(),
-                    revision,
-                    paths,
-                    during_turn: session.admitted_provider_turn.upgrade().is_some(),
-                }));
+            let mut receipts = std::collections::BTreeMap::new();
+            let mut during_turn = session.admitted_provider_turn.upgrade().is_some();
+            if let Some(previous) = session.next_provider.take() {
+                if previous.update.model_provider_name == update.model_provider_name {
+                    // The replacement was built from the current published
+                    // inputs, including all earlier edits to this profile.
+                    receipts = previous.receipts;
+                    during_turn |= previous.during_turn;
+                } else {
+                    let target = ConfigApplicationTarget::Session {
+                        id: id.to_owned(),
+                        generation,
+                    };
+                    for (path, revision) in previous.receipts {
+                        if let [root, category, family, alias, ..] = path.as_slice()
+                            && root == "providers"
+                            && category == "models"
+                            && super::dispatch::binding_uses_profile(
+                                &update.config_generation,
+                                &update.model_provider_name,
+                                &format!("{family}.{alias}"),
+                            )
+                        {
+                            receipts.insert(path, revision);
+                            continue;
+                        }
+                        previous
+                            .authority
+                            .withdraw_pending_application(revision, &target, &[path]);
+                    }
+                }
             }
+            // A former fallback can now be the primary. Carry only the
+            // fields the final binding will actually use. A session choice
+            // can shadow a scalar without superseding other profile edits.
+            receipts.retain(|path, revision| {
+                let keep = !super::dispatch::overrides_shadow_path(
+                    &session.overrides,
+                    &update.model_provider_name,
+                    path,
+                );
+                if !keep {
+                    authority.withdraw_pending_application(
+                        *revision,
+                        &ConfigApplicationTarget::Session {
+                            id: id.to_owned(),
+                            generation,
+                        },
+                        std::slice::from_ref(path),
+                    );
+                }
+                keep
+            });
+            // The authority already replaced the record for each changed
+            // path. An unchanged write leaves its original receipt intact.
+            receipts.extend(paths.into_iter().map(|path| (path, revision)));
+            session.next_provider = Some(Box::new(PendingProvider {
+                update,
+                authority: authority.clone(),
+                receipts,
+                during_turn,
+            }));
             if idle.is_ok() {
                 session.try_install_next_provider(id);
             }
         })
         .await;
+        #[cfg(test)]
+        self.signal_test_gate_done(done);
     }
 
     /// Retire the turn guard and consume any waiting binding under the same
@@ -1309,6 +1372,14 @@ impl SessionStore {
             .map(|session| Arc::clone(&session.model_provider_update))
             .ok_or(WaitForProviderUpdateError::SessionNotFound)?;
 
+        self.acquire_provider_guard(lock, timeout).await
+    }
+
+    async fn acquire_provider_guard(
+        &self,
+        lock: Arc<Mutex<()>>,
+        timeout: std::time::Duration,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, WaitForProviderUpdateError> {
         #[cfg(test)]
         let acquire = {
             let waiting = Arc::clone(&self.model_provider_update_waiting);
