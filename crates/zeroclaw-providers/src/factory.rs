@@ -561,12 +561,12 @@ pub(crate) fn fallback_auth_ready_for_alias(
 }
 
 use zeroclaw_config::schema::{
-    Ai21ModelProviderConfig, AihubmixModelProviderConfig, AnthropicModelProviderConfig,
-    AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
-    AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtomicChatModelProviderConfig,
-    AuthMode, AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
-    BasetenModelProviderConfig, BedrockModelProviderConfig, Bf16ModelProviderConfig,
-    CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
+    Ai21ModelProviderConfig, AihubmixModelProviderConfig, AimlapiModelProviderConfig,
+    AnthropicModelProviderConfig, AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig,
+    ArceeModelProviderConfig, AstraiModelProviderConfig, AtlasCloudModelProviderConfig,
+    AtomicChatModelProviderConfig, AuthMode, AvianModelProviderConfig, AzureModelProviderConfig,
+    BaichuanModelProviderConfig, BasetenModelProviderConfig, BedrockModelProviderConfig,
+    Bf16ModelProviderConfig, CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
     CloudflareModelProviderConfig, CohereModelProviderConfig, CopilotModelProviderConfig,
     CrusoeModelProviderConfig, CustomModelProviderConfig, DeepinfraModelProviderConfig,
     DeepmystModelProviderConfig, DeepseekModelProviderConfig, DoubaoModelProviderConfig,
@@ -690,6 +690,23 @@ impl CompatFamilySpec for ObscurifyModelProviderConfig {
     const AUTH: AuthStyle = AuthStyle::Bearer;
     // `GET /v1/models` is served without a key.
     const PUBLIC_MODEL_LISTING: bool = true;
+}
+impl CompatFamilySpec for AimlapiModelProviderConfig {
+    const DISPLAY: &'static str = "AI/ML API";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::AimlapiEndpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+
+    // `/v1/models` also lists image, audio and embedding models; a configured
+    // alias must offer chat-completions models only.
+    fn build_compat(
+        &self,
+        alias: &str,
+        key: Option<&str>,
+        api_url: Option<&str>,
+    ) -> crate::compatible::OpenAiCompatibleBuilder {
+        self.build_compat_base(alias, key, api_url)
+            .model_type_filter(crate::catalog::AIMLAPI_CHAT_MODEL_TYPE)
+    }
 }
 impl CompatFamilySpec for ZerorouterModelProviderConfig {
     const DISPLAY: &'static str = "ZeroRouter";
@@ -2735,6 +2752,20 @@ mod tests {
         assert_eq!(
             get_default_url("atlascloud"),
             Some("https://api.atlascloud.ai/v1")
+        );
+    }
+
+    #[test]
+    fn aimlapi_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{AimlapiEndpoint, ModelEndpoint};
+        assert_eq!(
+            <AimlapiModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            AimlapiEndpoint::default().uri(),
+            "schema AimlapiEndpoint and factory DEFAULT_URL disagree"
+        );
+        assert_eq!(
+            AimlapiEndpoint::default().uri(),
+            "https://api.aimlapi.com/v1"
         );
     }
 
