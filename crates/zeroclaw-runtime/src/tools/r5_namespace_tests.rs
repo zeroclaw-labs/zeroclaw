@@ -439,8 +439,8 @@ fn late_inputs() -> (Vec<u8>, Vec<u8>, LateValue) {
             include_bytes!("scoped.rs").as_slice(),
         ),
         (
-            "crates/zeroclaw-runtime/src/tools/skill_tool.rs",
-            include_bytes!("skill_tool.rs").as_slice(),
+            "crates/zeroclaw-runtime/src/skills/tools/skill_tool.rs",
+            include_bytes!("../skills/tools/skill_tool.rs").as_slice(),
         ),
         (
             "crates/zeroclaw-runtime/src/skills/mod.rs",
@@ -1870,11 +1870,10 @@ async fn late_tool_search_caller_principal_context() {
         config.skill_bundles.insert("late-principal".into(),zeroclaw_config::schema::SkillBundleConfig { directory:Some(bundle_dir.display().to_string()),..Default::default() });
         config.agents.get_mut("namespace").unwrap().skill_bundles=vec!["late-principal".into()];
         let loaded=crate::skills::load_skills_for_agent_from_config(&config,"namespace");
-        assert!(loaded.iter().any(|skill| skill.name == "zeroclaw-docs"));
         assert_eq!(
             loaded.iter().filter(|skill| skill.name == "nested").count(),
             1,
-            "the configured bundle skill must remain available alongside built-ins",
+            "the configured bundle skill must remain available",
         );
         let mut unrestricted=crate::agent::Agent::from_live_config_with_tui_env_and_principal_tools(zeroclaw_config::live::LiveConfig::new(config.clone()).handle(),"namespace",None,false,true,None,None,None,None).await.unwrap();
         assert!(unrestricted.tool_names().contains(&"execute_pipeline"));

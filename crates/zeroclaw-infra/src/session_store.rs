@@ -608,6 +608,7 @@ impl SessionBackend for SessionStore {
                     .unwrap_or_else(Utc::now);
                 crate::session_backend::SessionMetadata {
                     name: None,
+                    title: None,
                     created_at: last_activity,
                     last_activity,
                     message_count: 0,

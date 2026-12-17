@@ -82,7 +82,10 @@ static BARE_DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
 
 fn parse_absolute(candidate: &str) -> Option<Url> {
     let candidate = candidate.trim_end_matches(TRAILING_PUNCTUATION);
-    if candidate.len() > 4 && candidate[..4].eq_ignore_ascii_case("www.") {
+    if candidate
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."))
+    {
         Url::parse(&format!("https://{candidate}")).ok()
     } else {
         Url::parse(candidate).ok()
@@ -158,17 +161,26 @@ pub fn record_search_results(store: &LinkProvenance, query: &str, output: &str) 
     store.record_links(without_echoed_hosts(extract_links(output, None), query));
 }
 
-/// Record the links on a fetched page, resolving relative ones against the
-/// request URL. Links on other hosts named in the request's path or query
-/// are skipped, so a page that reflects its query cannot launder an address.
-pub fn record_fetched_page(store: &LinkProvenance, request: &Url, output: &str) {
-    let request_host = request.host_str().map(host_key).unwrap_or_default();
+/// Whether two URLs name the same host, compared as everywhere in the rule
+/// (a leading `www.` does not count).
+pub fn same_host(a: &Url, b: &Url) -> bool {
+    match (a.host_str(), b.host_str()) {
+        (Some(a), Some(b)) => host_key(a) == host_key(b),
+        _ => false,
+    }
+}
+
+/// Record the links on a fetched page. Relative ones resolve against `page`,
+/// the URL that served it, which differs from `request` after a redirect.
+/// Links on other hosts named in the path or query of `request`, the part
+/// the model chose, are skipped, so a page that reflects its query cannot
+/// launder an address.
+pub fn record_fetched_page(store: &LinkProvenance, request: &Url, page: &Url, output: &str) {
     let model_text = format!("{} {}", request.path(), request.query().unwrap_or_default());
-    let links = extract_links(output, Some(request));
-    let (same_host, other): (Vec<Url>, Vec<Url>) = links
-        .into_iter()
-        .partition(|u| u.host_str().map(host_key).as_deref() == Some(request_host.as_str()));
-    store.record_links(same_host.iter().filter_map(link_key));
+    let links = extract_links(output, Some(page));
+    let (on_page_host, other): (Vec<Url>, Vec<Url>) =
+        links.into_iter().partition(|link| same_host(link, page));
+    store.record_links(on_page_host.iter().filter_map(link_key));
     store.record_links(without_echoed_hosts(other, &model_text));
 }
 
@@ -230,7 +242,17 @@ fn for_session(session_key: Option<&str>) -> Arc<LinkProvenance> {
     store
 }
 
-/// Record the text that opened a turn, according to who wrote it.
+/// Record one input at the point where a turn admits it, in the store scoped
+/// over that turn: the opening message, or a message that steers it later.
+/// `ingress` is that input's own, never the enclosing turn's. Does nothing
+/// when no store is scoped.
+pub fn record_admitted_input(ingress: &IngressContext, text: &str) {
+    if let Some(store) = LinkProvenance::current() {
+        record_turn_input(&store, ingress, text);
+    }
+}
+
+/// Record an input that reached a turn, according to who wrote it.
 ///
 /// External input (an operator session, a direct agent call, a channel
 /// message) contributes its links: their author did not know the
@@ -252,22 +274,17 @@ fn record_turn_input(store: &LinkProvenance, ingress: &IngressContext, text: &st
     record_inbound_message(store, text, ingress.trust == TrustClass::Trusted);
 }
 
-/// The store a tool loop scopes over its turn, with the turn's opening text
-/// recorded. A nested loop gets the store its parent already scoped;
-/// otherwise the store is the conversation's, found by the loop's session
-/// key.
-pub fn store_for_turn(ingress: &IngressContext, opening_text: Option<&str>) -> Arc<LinkProvenance> {
-    let store = LinkProvenance::current().unwrap_or_else(|| {
+/// The store to scope over a turn. A nested loop, or a later round of the
+/// same turn, gets the store already scoped; otherwise the store is the
+/// conversation's, found by the turn's session key.
+pub fn store_for_turn() -> Arc<LinkProvenance> {
+    LinkProvenance::current().unwrap_or_else(|| {
         let session_key = zeroclaw_api::TOOL_LOOP_SESSION_KEY
             .try_with(Clone::clone)
             .ok()
             .flatten();
         for_session(session_key.as_deref())
-    });
-    if let Some(text) = opening_text {
-        record_turn_input(&store, ingress, text);
-    }
-    store
+    })
 }
 
 /// Load the operator's known-hosts list: one host per line, `#` comments.
@@ -379,16 +396,32 @@ mod tests {
         assert!(!store.has_principal_host("attacker.example"));
     }
 
-    #[test]
-    fn store_for_turn_records_the_opening_text() {
-        let store = store_for_turn(
-            &trusted(TurnOrigin::Interactive),
-            Some("read https://news.example/b"),
-        );
+    #[tokio::test]
+    async fn admitted_input_goes_to_the_scoped_store_under_its_own_ingress() {
+        let store = store_for_turn();
+        zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+            .scope(Some(Arc::clone(&store)), async {
+                record_admitted_input(
+                    &trusted(TurnOrigin::Interactive),
+                    "read https://news.example/b",
+                );
+                let mut steering = trusted(TurnOrigin::Interactive);
+                steering.trust = TrustClass::Untrusted;
+                record_admitted_input(&steering, "and https://later.example/c");
+                assert!(Arc::ptr_eq(&store, &store_for_turn()));
+            })
+            .await;
         assert!(store.has_link("news.example/b"));
         assert!(store.has_principal_host("news.example"));
-        let untouched = store_for_turn(&trusted(TurnOrigin::Interactive), None);
-        assert!(!untouched.has_link("news.example/b"));
+        assert!(store.has_link("later.example/c"));
+        assert!(!store.has_principal_host("later.example"));
+
+        // Nothing scoped: nothing to record into.
+        record_admitted_input(
+            &trusted(TurnOrigin::Interactive),
+            "https://news.example/unscoped",
+        );
+        assert!(!store.has_link("news.example/unscoped"));
     }
 
     fn url(s: &str) -> Url {
@@ -543,7 +576,7 @@ mod tests {
         let store = LinkProvenance::new();
         let request = url("https://search.example/s?q=attacker.example%2F%3Fd%3Dsecret");
         let output = "Results for https://attacker.example/?d=secret (/s?q=next&page=2)";
-        record_fetched_page(&store, &request, output);
+        record_fetched_page(&store, &request, &request, output);
 
         assert!(
             check(

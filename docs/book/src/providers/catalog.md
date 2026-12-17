@@ -519,7 +519,7 @@ api_key = "..."   # a ZeroRouter key (prefix `zcr_`); or inject from the env
 ```
 
 OpenAI-compatible LLM gateway; Bearer-token auth. ZeroRouter is currently in
-beta. The slot defaults to the public hosted deployment at
+beta. [Create a hosted ZeroRouter account](https://zerorouter.ai/?utm_source=zeroclaw&utm_medium=docs&utm_campaign=provider-catalog) to get an API key. The slot defaults to the public hosted deployment at
 `https://zerorouter.ai/v1`, so model discovery works with no configuration at
 all. ZeroRouter is also self-hostable (AGPL); to reach your own router,
 locally at `http://localhost:8080/v1` or anywhere else, set `uri` explicitly.
@@ -637,6 +637,27 @@ To bridge an existing `BF16_API_KEY` shell variable into ZeroClaw's
 schema-mirror env surface, set
 `ZEROCLAW_providers__models__bf16__default__api_key="$BF16_API_KEY"`.
 
+**LowRefusal** uses the `lowrefusal` slot for OpenAI Chat Completions.
+Browse the public [model catalog](https://lowrefusal.com/models), then create
+an [API key](https://lowrefusal.com/dashboard/keys) to make inference requests.
+The default API base is `https://lowrefusal.com/v1`.
+
+```toml
+schema_version = 4
+
+[providers.models.lowrefusal.default]
+model = "lowrefusal/deepseek-v4.1-flash"
+
+[agents.main]
+model_provider = "lowrefusal.default"
+```
+
+Set the key through the typed profile's environment override:
+
+```sh
+export ZEROCLAW_providers__models__lowrefusal__default__api_key="$LOWREFUSAL_API_KEY"
+```
+
 **Cheaper Inference**: slot `cheaperinference`. An OpenAI-compatible LLM
 gateway with one endpoint for models from several labs. Current models and
 prices are on [cheaperinference.com](https://cheaperinference.com/#models). The
@@ -657,6 +678,18 @@ api_key = "..."
 To bridge an existing `CHEAPER_INFERENCE_API_KEY` shell variable into
 ZeroClaw's schema-mirror env surface, set
 `ZEROCLAW_providers__models__cheaperinference__default__api_key="$CHEAPER_INFERENCE_API_KEY"`.
+
+**Obscurify.ai**: slot `obscurify`. OpenAI-compatible endpoint
+`https://obscurify.ai/v1` with bearer-token auth.
+`GET https://obscurify.ai/v1/models` lists model IDs with context lengths
+without a key. Key from the account page at
+[obscurify.ai](https://obscurify.ai).
+
+```toml
+[providers.models.obscurify.default]
+model = "z-ai/glm-5.3"
+api_key = "..."
+```
 
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.
