@@ -272,6 +272,28 @@ fn resolve_path(tail: &str, config: &mut Config) -> Result<String> {
 }
 
 pub(crate) fn raw_value_for_path(source: &Config, path: &str) -> Option<String> {
+    // Model routes serialize as an array, but their property paths use the
+    // route hint. Match the same (possibly dotted) hint as the config setter.
+    if path.starts_with("model_routes.") {
+        let crate::helpers::VecRoute::Hit { index, inner_name } = crate::helpers::route_vec_path(
+            path,
+            "",
+            "model_routes",
+            "",
+            source
+                .model_routes
+                .iter()
+                .enumerate()
+                .map(|(i, route)| (i, route.hint.as_str())),
+        ) else {
+            return None;
+        };
+        return raw_table_value(source.model_routes.get(index)?, &inner_name);
+    }
+    raw_table_value(source, path)
+}
+
+fn raw_table_value(source: &impl serde::Serialize, path: &str) -> Option<String> {
     let table = toml::Value::try_from(source).ok()?;
     let mut current: &toml::Value = &table;
     for segment in path.split('.') {
