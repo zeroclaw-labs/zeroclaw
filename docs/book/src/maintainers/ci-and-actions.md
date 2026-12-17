@@ -260,9 +260,29 @@ MUSL build legs also install `cross` through `scripts/ci/install_release_tool.sh
 The default `qualification_profile: normal` retains the full matrix, the
 `dist-broad` raw-binary smoke route, the standard `dist` archive route, the
 normal cache policies, and the existing ARM64 memory lifecycle and macOS
-180-minute ceiling. Its five jobs keep `CARGO_INCREMENTAL=0` at job scope.
-The release-tool smoke validates the dispatch inputs before installing tools;
-normal product jobs retain their independent scheduling.
+180-minute ceiling. The normal jobs keep `CARGO_INCREMENTAL=0`. Once the
+dashboard and fixture uploads finish, each of the ten targets calls the
+read-only `cross-platform-target.yml` workflow. Each of the seven plugin
+hosts runs its own native smoke immediately after its build. Android and the
+two ARM32 targets have no native plugin smoke. An unexpected caller,
+unsupported distribution or skipped required job fails qualification.
+The normal completion check also requires successful release tools,
+dashboard, plugin packages and the whole target matrix.
+
+For a runner failure, retry just that target's **Build** job and its
+dependents. For a transient smoke failure, retry that **Plugin Smoke** job
+while its inputs remain available. The normal `dist` smoke downloads a single
+artifact by the successful build's ID and checks its uploaded ZIP digest.
+Normal-profile uploads keep their existing names on the first attempt and
+append `-attempt-N` on retries. Earlier uploads remain available until expiry.
+It verifies the archive against the producing attempt, current source, run
+and target. The smoke's `archive-producer-<target>.json` records both attempt
+numbers alongside the original archive validation and plugin report. A
+missing output, missing artifact or identity mismatch fails the job. Start
+a fresh qualification if evidence cannot be restored, including after
+the one-day dashboard or seven-day archive retention period. Never edit
+an attempt number or substitute an archive by name. The finite GNU profile
+below still requires all receipts in one attempt.
 
 Select `qualification_profile: stable-gnu-ubuntu22` with `distribution: dist`
 and `release_tools_only: false` for a finite, nonpublishing qualification.
