@@ -341,17 +341,25 @@ adapters retain their existing behavior and raw-body override precedence.
 
 Capabilities use exact verified model IDs and documented snapshots. Public API
 sets come from the [OpenAI model documentation](https://developers.openai.com/api/docs/models);
-subscription sets come separately from the
+the native Codex subscription endpoint discovers supported efforts from its
+account-scoped model catalog. If catalog discovery is unavailable or the model
+is absent, it uses the verified subscription sets from the
 [official Codex catalog](https://github.com/openai/codex/blob/6aaf2a86b198bb0ee8f9d995e79155ad5c7f6357/codex-rs/models-manager/models.json).
-They can differ for the same model ID. The client mode `ultra` is never sent as
-native effort. Chat Completions with tools maps only verified combinations.
+Custom Codex endpoints use only the verified subscription sets. The public
+and subscription sets can differ for the same model ID. Catalog entries with
+no recognized fixed effort preserve the configured or default effort. Client
+modes such as `ultra` and `persistent` are excluded from profile-level mapping. Chat Completions with tools maps only verified combinations.
 For models such as GPT-5.4, GPT-5.5, and GPT-5.6 that limit Chat Completions
 tools to `reasoning_effort = "none"`, this is the only mapped effort when
 tools are present. Use `wire_api = "responses"` to combine tools and reasoning.
 See the [OpenAI migration guide](https://developers.openai.com/api/docs/guides/migrate-to-responses#additional-differences).
-On the public API, GPT-6.2 Astra and GPT-6.2 Sol map `off` to `low` and
-require Responses for tool calling. See the
+On the public API, GPT-6.3 Astra, GPT-6.2 Astra, and GPT-6.2 Sol map `off`
+to `low`. Use Responses for tool calling. See the
 [OpenAI deployment checklist](https://developers.openai.com/api/docs/guides/deployment-checklist).
+The GPT-6.3 Astra mapping uses fixed reasoning levels from the
+[OpenAI model specification](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+and the
+[Codex model catalog](https://github.com/openai/codex/blob/1009efd55b938f3e7c7e04d2ca19e4e54b2d389d/codex-rs/models-manager/models.json).
 Account access is still required independently of the capability mapping.
 
 Unknown/non-reasoning models, undocumented suffixes and unsupported API/tool

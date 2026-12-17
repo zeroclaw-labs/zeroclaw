@@ -40,6 +40,19 @@ pub(crate) enum NativeEffort {
 }
 
 impl NativeEffort {
+    pub(super) fn from_catalog(effort: &str) -> Option<Self> {
+        match effort {
+            "none" => Some(Self::None),
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::XHigh),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -320,7 +333,12 @@ const PUBLIC_MODELS: &[ModelEfforts] = &[
     // https://developers.openai.com/api/docs/models/gpt-6-astra
     // https://developers.openai.com/api/docs/guides/deployment-checklist
     ModelEfforts {
-        models: &["gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol"],
+        models: &[
+            "gpt-6-astra",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+        ],
         efforts: &[
             NativeEffort::Low,
             NativeEffort::Medium,
@@ -390,7 +408,12 @@ const PUBLIC_MODELS: &[ModelEfforts] = &[
 
 const SUBSCRIPTION_MODELS: &[ModelEfforts] = &[
     ModelEfforts {
-        models: &["gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol"],
+        models: &[
+            "gpt-6-astra",
+            "gpt-6.2-astra",
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+        ],
         efforts: &[
             NativeEffort::Low,
             NativeEffort::Medium,
@@ -600,9 +623,26 @@ impl ReasoningContext<'_> {
         configured_effort: Option<&str>,
         fallback_effort: Option<&str>,
     ) -> Option<NativeEffort> {
+        self.resolve_with_catalog(level, configured_effort, fallback_effort, None)
+    }
+
+    pub(super) fn resolve_with_catalog(
+        self,
+        level: Option<ThinkingLevel>,
+        configured_effort: Option<&str>,
+        fallback_effort: Option<&str>,
+        catalog_efforts: Option<&[NativeEffort]>,
+    ) -> Option<NativeEffort> {
         let level = level?;
         let surface = self.surface?;
-        let resolution = resolve(surface, self.api, self.model, level, self.has_tools);
+        let resolution = if surface == ReasoningSurface::Subscription
+            && self.api == ReasoningApi::Responses
+            && let Some(efforts) = catalog_efforts
+        {
+            map_level(level, efforts).ok_or(UnmappedReason::EmptyCapabilitySet)
+        } else {
+            resolve(surface, self.api, self.model, level, self.has_tools)
+        };
         let mapped = resolution.as_ref().ok().map(|mapped| mapped.effort);
         let debug = ::zeroclaw_log::debug_enabled();
         if resolution.is_err() || debug {

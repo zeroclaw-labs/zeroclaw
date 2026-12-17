@@ -608,6 +608,7 @@ mod native_effort {
                 ("gpt-5.4", ThinkingLevel::High),
                 ("gpt-6.2-sol", ThinkingLevel::High),
                 ("gpt-6.2-astra", ThinkingLevel::Off),
+                ("gpt-6.3-astra", ThinkingLevel::Low),
             ] {
                 let request = ChatRequest {
                     messages: &messages,
@@ -627,11 +628,12 @@ mod native_effort {
             }
         }
         let bodies = server.bodies();
-        assert_eq!(bodies.len(), 6);
-        for [legacy, sol, astra] in bodies.as_chunks::<3>().0 {
+        assert_eq!(bodies.len(), 8);
+        for [legacy, sol, astra_62, astra_63] in bodies.as_chunks::<4>().0 {
             assert_eq!(legacy["reasoning"]["effort"], "high");
             assert_eq!(legacy["instructions"], "system prompt");
-            for (body, effort) in [(sol, "high"), (astra, "low")] {
+            assert_eq!(astra_63["model"], "gpt-6.3-astra");
+            for (body, effort) in [(sol, "high"), (astra_62, "low"), (astra_63, "low")] {
                 assert_eq!(body["reasoning"]["effort"], effort);
                 assert!(body.get("instructions").is_none());
                 assert_eq!(body["input"][0]["role"], "developer");
@@ -891,6 +893,8 @@ mod native_effort {
             ("unverified-model", Some(ThinkingLevel::Max)),
             ("gpt-5.5", Some(ThinkingLevel::Max)),
             ("gpt-6.2-astra", Some(ThinkingLevel::Max)),
+            ("gpt-6.3-astra", Some(ThinkingLevel::Low)),
+            ("gpt-6.3-astra", Some(ThinkingLevel::Medium)),
         ] {
             provider
                 .chat(
@@ -946,17 +950,19 @@ mod native_effort {
             })
             .await;
         let bodies = server.bodies();
-        assert_eq!(bodies.len(), 14);
+        assert_eq!(bodies.len(), 16);
         for (body, expected) in bodies.iter().zip([
             "low", "low", "low", "medium", "high", "max", "high", "high", "xhigh", "max", "low",
-            "high", "low", "high",
+            "medium", "low", "high", "low", "high",
         ]) {
             assert_eq!(body["reasoning"]["effort"], expected);
             assert_ne!(body["reasoning"]["effort"], "ultra");
         }
         assert_eq!(bodies[9]["model"], "gpt-6.2-astra");
-        assert_eq!(bodies[10]["model"], "gpt-6.2-sol");
-        assert!(!bodies[10]["tools"].as_array().unwrap().is_empty());
+        assert_eq!(bodies[10]["model"], "gpt-6.3-astra");
+        assert_eq!(bodies[11]["model"], "gpt-6.3-astra");
+        assert_eq!(bodies[12]["model"], "gpt-6.2-sol");
+        assert!(!bodies[12]["tools"].as_array().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1340,6 +1346,53 @@ mod native_effort {
                 assert_eq!(pair[0], pair[1]);
             }
         }
+    }
+
+    #[test]
+    fn subscription_catalog_maps_unlisted_models_without_affecting_public_api() {
+        let context = ReasoningContext {
+            surface: Some(ReasoningSurface::Subscription),
+            api: ReasoningApi::Responses,
+            alias: "catalog-test",
+            model: "future-codex-model",
+            has_tools: true,
+            custom_endpoint: false,
+            call: ReasoningCall::Turn,
+        };
+        let catalog = [NativeEffort::Low, NativeEffort::High, NativeEffort::XHigh];
+        for (level, expected) in [
+            (ThinkingLevel::Off, NativeEffort::Low),
+            (ThinkingLevel::Medium, NativeEffort::High),
+            (ThinkingLevel::Max, NativeEffort::XHigh),
+        ] {
+            assert_eq!(
+                context.resolve_with_catalog(
+                    Some(level),
+                    Some("medium"),
+                    Some("medium"),
+                    Some(&catalog)
+                ),
+                Some(expected)
+            );
+        }
+        for available in [None, Some([].as_slice())] {
+            assert_eq!(
+                context.resolve_with_catalog(Some(ThinkingLevel::High), None, None, available),
+                None
+            );
+        }
+        assert_eq!(
+            context.resolve_with_catalog(None, None, None, Some(&catalog)),
+            None
+        );
+        let public = ReasoningContext {
+            surface: Some(ReasoningSurface::PublicApi),
+            ..context
+        };
+        assert_eq!(
+            public.resolve_with_catalog(Some(ThinkingLevel::High), None, None, Some(&catalog)),
+            None
+        );
     }
 
     #[test]
