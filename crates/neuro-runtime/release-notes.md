@@ -6,10 +6,12 @@
 ## 1.2.10 ru
 - Сообщение о перезапуске стало компактнее: версия, офлайн, прошлая сессия и кнопки «Статистика», «Настройки», «Новости»
 - В карточке обновления появился блок «Что нового»
+- Под сообщением «Новая сессия» есть кнопка «Случайный совет»
 
 ## 1.2.10 en
 - Restart message is more compact: version, downtime, last session, plus Stats, Settings and News buttons
 - The update card now shows a "What's new" block
+- A "Random tip" button appears under the new-session message
 
 ## 1.2.9 ru
 - Богатые меню и переключатель «Rich-сообщения» в /settings

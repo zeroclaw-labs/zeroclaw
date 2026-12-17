@@ -54,6 +54,16 @@ static ORPHAN_THINK_TAG_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyL
 /// Body is JSON: `{"text":"...","reply_markup":{...}}` with HTML `text`.
 const NEURO_TG_UI_PREFIX: &str = "__NEURO_TG_UI__";
 
+/// UI payload for the "new session" acknowledgement: the ack text plus a
+/// one-shot "random tip" button (see `handle_tip_callback`).
+pub(crate) fn new_session_ui_payload(lang: neuro_config::schema::BotUiLanguage) -> String {
+    let body = serde_json::json!({
+        "text": neuro_runtime::telegram_ui::new_session_ack(lang),
+        "reply_markup": neuro_runtime::telegram_ui::new_session_keyboard(lang),
+    });
+    format!("{NEURO_TG_UI_PREFIX}{body}")
+}
+
 /// Telegram's maximum message length for text messages
 const TELEGRAM_MAX_MESSAGE_LENGTH: usize = 4096;
 /// Rich message text ceiling (Bot API 10.1 "Rich Message Limits"): UTF-8
@@ -9031,6 +9041,64 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         true
     }
 
+    /// `tip:random` — send a random tip as a new message and remove the button
+    /// from the tapped message, so it works once per new-session message.
+    async fn handle_tip_callback(
+        &self,
+        cb: &serde_json::Value,
+        cb_id: &str,
+        cb_data: &str,
+    ) -> bool {
+        if cb_data != neuro_runtime::telegram_ui::TIP_CALLBACK {
+            return false;
+        }
+        let _ = self
+            .http_client()
+            .post(self.api_url("answerCallbackQuery"))
+            .json(&serde_json::json!({ "callback_query_id": cb_id }))
+            .send()
+            .await;
+        let Some(msg) = cb.get("message") else {
+            return true;
+        };
+        let chat_id = msg
+            .get("chat")
+            .and_then(|c| c.get("id"))
+            .and_then(serde_json::Value::as_i64);
+        let message_id = msg.get("message_id").and_then(serde_json::Value::as_i64);
+        let (Some(chat_id), Some(message_id)) = (chat_id, message_id) else {
+            return true;
+        };
+
+        // Drop the button first: a second tap on a stale keyboard finds none.
+        let removed = self
+            .http_client()
+            .post(self.api_url("editMessageReplyMarkup"))
+            .json(&serde_json::json!({
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "reply_markup": { "inline_keyboard": [] },
+            }))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        if !removed {
+            return true;
+        }
+
+        let lang = self.bot_ui_language();
+        let count = neuro_runtime::telegram_ui::tip_count(lang);
+        let index = rand::random_range(0..count);
+        let text = neuro_runtime::telegram_ui::format_tip(lang, index);
+        let thread_id = msg
+            .get("message_thread_id")
+            .and_then(serde_json::Value::as_i64)
+            .map(|t| t.to_string());
+        self.send_ops_text(&chat_id.to_string(), thread_id.as_deref(), &text)
+            .await;
+        true
+    }
+
     /// A tap on the quick-reply "hide keyboard" button arrives as ordinary
     /// text. Answer it with `remove_keyboard` and keep it away from the agent.
     async fn handle_hide_keyboard_tap(&self, msg: &ChannelMessage) -> bool {
@@ -13236,6 +13304,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 || Box::pin(self.handle_settings_callback(cb, cb_id, cb_data)).await
                 || Box::pin(self.handle_stat_callback(cb, cb_id, cb_data)).await
                 || Box::pin(self.handle_startup_callback(cb, cb_id, cb_data)).await
+                || Box::pin(self.handle_tip_callback(cb, cb_id, cb_data)).await
                 || Box::pin(self.handle_vpn_callback(cb, cb_id, cb_data)).await
                 || Box::pin(self.handle_agents_callback(cb, cb_id, cb_data)).await
             {

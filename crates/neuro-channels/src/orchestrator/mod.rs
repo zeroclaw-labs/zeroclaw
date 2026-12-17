@@ -5882,7 +5882,7 @@ async fn handle_runtime_command_for_delivery(
                     defaults_snapshot.config.as_ref(),
                     msg.channel_alias.as_deref(),
                 );
-                neuro_runtime::telegram_ui::new_session_ack(lang)
+                crate::telegram::new_session_ui_payload(lang)
             } else {
                 channel_runtime_cli_string("channel-runtime-new-session")
             }

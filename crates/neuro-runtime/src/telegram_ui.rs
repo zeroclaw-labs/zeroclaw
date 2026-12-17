@@ -553,6 +553,68 @@ pub fn new_session_ack(lang: BotUiLanguage) -> String {
     }
 }
 
+/// Callback data of the "random tip" button under the new-session message.
+pub const TIP_CALLBACK: &str = "tip:random";
+
+/// Inline keyboard under the new-session message: one-shot random tip.
+pub fn new_session_keyboard(lang: BotUiLanguage) -> serde_json::Value {
+    let label = match lang {
+        BotUiLanguage::Ru => "💡 Случайный совет",
+        BotUiLanguage::En => "💡 Random tip",
+        BotUiLanguage::Uk => "💡 Випадкова порада",
+    };
+    serde_json::json!({ "inline_keyboard": [[{ "text": label, "callback_data": TIP_CALLBACK }]] })
+}
+
+const TIPS_RU: &[&str] = &[
+    "Ставь задачу вместе с критерием готовности: «Сделай X и покажи, как проверить результат». Агент реже останавливается на полпути.",
+    "Большую задачу начни со слов «Сначала составь план». Поправишь план за минуту, а не переделывать готовую работу.",
+    "Агент пошёл не туда? Отправь <code>/stop</code>, затем уточни задачу. Это дешевле, чем ждать конца неверного пути.",
+    "Попроси «запомни: …», и агент сохранит факт в долгую память. Он вспомнит его в следующих сессиях.",
+    "Меняешь тему? Начни новую сессию через <code>/start</code>: чистая история быстрее отвечает и расходует меньше токенов.",
+    "Нужно регулярное дело, например утренняя сводка? Скажи агенту «каждый день в 9:00 присылай …». Список задач смотри в <code>/task</code>.",
+    "<code>/stat</code> показывает баланс ключа, расход за сегодня и за месяц, а также состояние памяти бота.",
+    "<code>/thinking</code> задаёт глубину рассуждений на сессию. Для сложных задач повышай, для простых понижай, это экономит время и токены.",
+    "<code>/agents</code> позволяет выбрать другого агента или создать нового под отдельную роль, например «аналитик» и «кодер».",
+    "В <code>/settings</code> можно переключить язык бота и формат сообщений (rich), а в <code>/knopka</code> собрать кнопки частых навыков.",
+];
+
+const TIPS_EN: &[&str] = &[
+    "Give the task together with a definition of done: \"Do X and show how to verify it\". The agent stops halfway less often.",
+    "Start a big task with \"First write a plan\". Fixing a plan takes a minute; redoing finished work does not.",
+    "Agent heading the wrong way? Send <code>/stop</code>, then clarify the task. Cheaper than waiting for the wrong path to end.",
+    "Say \"remember: …\" and the agent saves the fact to long-term memory, so later sessions can recall it.",
+    "Switching topics? Start a new session with <code>/start</code>: a clean history answers faster and uses fewer tokens.",
+    "Need something recurring, like a morning summary? Tell the agent \"every day at 9:00 send …\". See the list in <code>/task</code>.",
+    "<code>/stat</code> shows your key balance, spend today and this month, and the bot's memory state.",
+    "<code>/thinking</code> sets reasoning depth for the session. Raise it for hard tasks, lower it for easy ones to save time and tokens.",
+    "<code>/agents</code> lets you pick another agent or create one for a separate role, e.g. \"analyst\" and \"coder\".",
+    "<code>/settings</code> switches the bot language and message format (rich); <code>/knopka</code> builds buttons for your frequent skills.",
+];
+
+/// Number of tips for `lang` (the Ukrainian UI shows the English set).
+pub fn tip_count(lang: BotUiLanguage) -> usize {
+    tips_for(lang).len()
+}
+
+fn tips_for(lang: BotUiLanguage) -> &'static [&'static str] {
+    match lang {
+        BotUiLanguage::Ru => TIPS_RU,
+        BotUiLanguage::En | BotUiLanguage::Uk => TIPS_EN,
+    }
+}
+
+/// Telegram HTML for tip number `index` (wraps around the list).
+pub fn format_tip(lang: BotUiLanguage, index: usize) -> String {
+    let tips = tips_for(lang);
+    let title = match lang {
+        BotUiLanguage::Ru => "Совет",
+        BotUiLanguage::En => "Tip",
+        BotUiLanguage::Uk => "Порада",
+    };
+    format!("💡 <b>{title}</b>\n\n{}", tips[index % tips.len()])
+}
+
 /// Prompt shown above the quick-reply keyboard after an interrupted turn.
 /// `reason` is a stable machine code (a turn-stop or error-kind slug) and is
 /// appended when known, so the user can tell what cut the work off.
@@ -1319,6 +1381,21 @@ mod tests {
         state.to = Some("0.0.1".into());
         let unknown = format_update_card(BotUiLanguage::En, &state);
         assert!(!unknown.contains("What's new"));
+    }
+
+    #[test]
+    fn tips_are_complete_for_every_language() {
+        for lang in [BotUiLanguage::Ru, BotUiLanguage::En, BotUiLanguage::Uk] {
+            assert_eq!(tip_count(lang), 10);
+            for i in 0..tip_count(lang) {
+                assert!(format_tip(lang, i).starts_with("💡 <b>"));
+            }
+            assert_eq!(format_tip(lang, 0), format_tip(lang, tip_count(lang)));
+            assert_eq!(
+                new_session_keyboard(lang)["inline_keyboard"][0][0]["callback_data"],
+                TIP_CALLBACK
+            );
+        }
     }
 
     #[test]
