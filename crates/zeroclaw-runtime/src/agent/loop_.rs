@@ -696,6 +696,18 @@ where
     }
 }
 
+/// The `web_fetch` link record of `conversation`, to scope over a turn
+/// through [`zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE`] so it can open links
+/// that reached earlier turns. For an entry point that keeps a conversation
+/// going but scopes no session key; a scoped key wins. `None` when
+/// `web_fetch.provenance` is off.
+pub fn conversation_links(
+    config: &Config,
+    conversation: Option<&str>,
+) -> Option<Arc<zeroclaw_api::link_provenance::LinkProvenance>> {
+    crate::agent::turn::link_provenance_for_turn(Some(config), conversation)
+}
+
 pub(crate) fn compute_excluded_mcp_tools(
     tools_registry: &[Box<dyn Tool>],
     groups: &[zeroclaw_config::schema::ToolFilterGroup],
@@ -1709,6 +1721,9 @@ pub async fn run_with_capability_source(
         runtime_profile = %agent.runtime_profile,
         memory_namespace = %memory_composite,
     );
+    // One record for the whole run: every message of an interactive session
+    // belongs to the same conversation.
+    let links = conversation_links(&config, None);
     let __zc_body = async move {
         let _execution_admission = execution_admission;
         let agent_alias: &str = __zc_alias.as_str();
@@ -2771,6 +2786,11 @@ pub async fn run_with_capability_source(
                         image_cache = zeroclaw_providers::multimodal::LocalImageCache::new();
                         provider_image_state = crate::agent::turn::ProviderImageState::default();
                         history_has_trim_breadcrumb = false;
+                        if let Some(links) =
+                            zeroclaw_api::link_provenance::LinkProvenance::current()
+                        {
+                            links.clear();
+                        }
                         // Clear conversation and daily memory
                         let mut cleared = 0;
                         for category in [MemoryCategory::Conversation, MemoryCategory::Daily] {
@@ -3451,7 +3471,8 @@ pub async fn run_with_capability_source(
     let __zc_body: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<String>> + Send + '_>,
     > = Box::pin(__zc_body);
-    __zc_body
+    zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+        .scope(links, __zc_body)
         .instrument(__zc_scope_span)
         .instrument(__zc_attribution_span)
         .await
@@ -21142,6 +21163,75 @@ This is an example, not an invocation."#;
             "process_message_with_live_config must pass a live-config-backed SopStepReassembly \
              handle into agent_turn; observed {seen:?}; process_message result: {live_result:?}"
         );
+    }
+
+    /// An entry point without a session key names its conversation. What one
+    /// message turn admits is then there for the conversation's next turn, and
+    /// for no other conversation.
+    #[tokio::test]
+    async fn links_of_a_named_conversation_outlive_the_message_turn() {
+        use zeroclaw_config::schema::{
+            AliasedAgentConfig, ModelProviderConfig, OllamaModelProviderConfig, RiskProfileConfig,
+            WebFetchProvenanceMode,
+        };
+
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.web_fetch.provenance = WebFetchProvenanceMode::Enforce;
+        config.providers.models.ollama.insert(
+            "default".to_string(),
+            OllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("links-test".to_string()),
+                    timeout_secs: Some(1),
+                    uri: Some("http://127.0.0.1:9".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "links-agent".to_string(),
+            AliasedAgentConfig {
+                model_provider: "ollama.default".into(),
+                risk_profile: "default".into(),
+                ..Default::default()
+            },
+        );
+        config
+            .risk_profiles
+            .insert("default".to_string(), RiskProfileConfig::default());
+        let live_config = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let seen_in = |conversation| {
+            super::conversation_links(&config, Some(conversation))
+                .expect("the rule is on")
+                .has_link("court.example/case/1")
+        };
+
+        // No provider answers on that port: admission runs before the call.
+        let result = zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+            .scope(
+                super::conversation_links(&config, Some("links-test-room")),
+                Box::pin(
+                    super::process_message_with_live_config_and_admission_and_history(
+                        config.clone(),
+                        live_config.handle(),
+                        "links-agent",
+                        "read https://court.example/case/1",
+                        Some("sender"),
+                        IngressContext::interactive(),
+                        None,
+                        Vec::new(),
+                    ),
+                ),
+            )
+            .await;
+
+        assert!(seen_in("links-test-room"), "turn result: {result:?}");
+        assert!(!seen_in("links-test-other-room"));
+
+        let mut off = config.clone();
+        off.web_fetch.provenance = WebFetchProvenanceMode::Off;
+        assert!(super::conversation_links(&off, Some("links-test-room")).is_none());
     }
 
     /// The turn sees the caller's ingress whole, its trust value included.

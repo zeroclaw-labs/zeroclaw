@@ -94,6 +94,11 @@ impl LinkProvenance {
         }
     }
 
+    /// Forget everything, for a conversation its owner clears.
+    pub fn clear(&self) {
+        *self.lock() = Inner::default();
+    }
+
     pub fn has_link(&self, key: &str) -> bool {
         self.lock().links.contains(key)
     }
@@ -127,6 +132,10 @@ mod tests {
         assert!(store.has_principal_host("bailii.org"));
         // A seen link never makes its host principal-named.
         assert!(!store.has_principal_host("example.com"));
+
+        store.clear();
+        assert!(!store.has_link("example.com/a"));
+        assert!(!store.has_principal_host("bailii.org"));
     }
 
     #[test]

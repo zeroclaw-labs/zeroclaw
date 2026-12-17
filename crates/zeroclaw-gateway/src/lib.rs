@@ -3699,6 +3699,7 @@ struct GatewayChatDispatchCapture {
     message: String,
     session_id: Option<String>,
     agent_override: Option<String>,
+    link_conversation: Option<String>,
     ingress: zeroclaw_api::ingress::IngressContext,
 }
 
@@ -3769,6 +3770,7 @@ fn record_gateway_chat_dispatch_for_test(
     message: &str,
     session_id: Option<&str>,
     agent_override: Option<&str>,
+    link_conversation: Option<&str>,
     ingress: &zeroclaw_api::ingress::IngressContext,
 ) {
     GATEWAY_CHAT_DISPATCH_CAPTURES
@@ -3778,6 +3780,7 @@ fn record_gateway_chat_dispatch_for_test(
             message: message.to_string(),
             session_id: session_id.map(ToString::to_string),
             agent_override: agent_override.map(ToString::to_string),
+            link_conversation: link_conversation.map(ToString::to_string),
             ingress: ingress.clone(),
         });
 }
@@ -3797,12 +3800,15 @@ pub(crate) fn external_gateway_ingress() -> zeroclaw_api::ingress::IngressContex
 }
 
 /// Run one chat turn for an external gateway caller. `message` counts as
-/// untrusted input, whichever route it came in on.
+/// untrusted input, whichever route it came in on. `link_conversation` keys
+/// the links `web_fetch` may follow from earlier turns of the same
+/// conversation; `None` for a turn that has no earlier ones.
 pub(crate) async fn run_gateway_chat_with_tools(
     state: &AppState,
     message: &str,
     session_id: Option<&str>,
     agent_override: Option<&str>,
+    link_conversation: Option<&str>,
     prior_history: Vec<zeroclaw_providers::ChatMessage>,
 ) -> anyhow::Result<GatewayChatOutcome> {
     if let Some(err) = needs_quickstart_for(&state.model) {
@@ -3820,7 +3826,13 @@ pub(crate) async fn run_gateway_chat_with_tools(
         // is only consumed by the production runtime path. The transcript
         // round-trip itself is covered by the webhook-ingress unit tests.
         let _ = &prior_history;
-        record_gateway_chat_dispatch_for_test(message, session_id, agent_override, &ingress);
+        record_gateway_chat_dispatch_for_test(
+            message,
+            session_id,
+            agent_override,
+            link_conversation,
+            &ingress,
+        );
         let response = state
             .model_provider
             .chat_with_system(None, message, &state.model, state.temperature)
@@ -3871,19 +3883,23 @@ pub(crate) async fn run_gateway_chat_with_tools(
                 zeroclaw_runtime::agent::cost::TurnUsage::default(),
             ))
         });
+        let links = zeroclaw_runtime::agent::loop_::conversation_links(&config, link_conversation);
         let response = Box::pin(zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
             turn_usage.clone(),
             zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                 cost_tracking_context,
-                zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission_and_history(
-                    config,
-                    state.config.clone(),
-                    &agent_alias,
-                    message,
-                    session_id,
-                    ingress,
-                    Some(execution_admission),
-                    prior_history,
+                zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE.scope(
+                    links,
+                    zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission_and_history(
+                        config,
+                        state.config.clone(),
+                        &agent_alias,
+                        message,
+                        session_id,
+                        ingress,
+                        Some(execution_admission),
+                        prior_history,
+                    ),
                 ),
             ),
         ))
@@ -4417,6 +4433,7 @@ async fn handle_webhook(
         message,
         session_id.as_deref(),
         agent_override,
+        session_id.as_deref().map(gateway_session_key).as_deref(),
         Vec::new(),
     )
     .await
@@ -4947,7 +4964,13 @@ async fn dispatch_gateway_turn_streaming(
             .await;
         }
 
-        record_gateway_chat_dispatch_for_test(message, session_id, agent_override, &ingress);
+        record_gateway_chat_dispatch_for_test(
+            message,
+            session_id,
+            agent_override,
+            Some(session_key),
+            &ingress,
+        );
         let call =
             state
                 .model_provider
@@ -11994,15 +12017,25 @@ data: [DONE]\n\n";
         );
     }
 
+    fn dispatched_link_conversation(message: &str) -> Option<String> {
+        gateway_chat_dispatch_captures_for_test()
+            .into_iter()
+            .find(|capture| capture.message == message)
+            .unwrap_or_else(|| panic!("no dispatch of {message:?}"))
+            .link_conversation
+    }
+
     #[tokio::test]
     async fn webhook_json_message_is_dispatched_as_untrusted() {
         let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
         let message = "json webhook provenance";
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Session-Id", HeaderValue::from_static("links-1"));
         let response = handle_webhook(
             State(sse_test_state(Arc::new(MockModelProvider::default()))),
             test_connect_info(),
             Query(WebhookQuery::default()),
-            HeaderMap::new(),
+            headers,
             Ok(Json(WebhookBody {
                 message: message.into(),
                 stream: false,
@@ -12012,6 +12045,11 @@ data: [DONE]\n\n";
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_dispatched_as_untrusted(message);
+        // The key the streamed variant of the same session runs under.
+        assert_eq!(
+            dispatched_link_conversation(message),
+            Some(gateway_session_key("links-1"))
+        );
     }
 
     #[cfg(feature = "a2a")]
@@ -12061,6 +12099,7 @@ data: [DONE]\n\n";
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_dispatched_as_untrusted(message);
+        assert_eq!(dispatched_link_conversation(message), None);
     }
 
     #[tokio::test]
@@ -16971,6 +17010,14 @@ backend = "markdown"
             .expect("Linq dispatch should pass a session id");
         assert_eq!(session_id, "linq_work__15551234567");
         assert_dispatched_as_untrusted(message);
+        // The room the transcript is kept for, not the sender's memory session.
+        let link_conversation = dispatched_link_conversation(message);
+        assert!(
+            link_conversation
+                .as_deref()
+                .is_some_and(|key| key != session_id),
+            "{link_conversation:?}"
+        );
     }
 
     #[cfg(feature = "channel-linq")]

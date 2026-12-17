@@ -5164,7 +5164,8 @@ impl Agent {
         let mut steering = CloseSteeringOnExit(steering_rx);
         // One link provenance store for the whole turn: steering is admitted
         // between the rounds, outside each round's own loop.
-        let link_provenance = crate::agent::turn::link_provenance_for_turn(self.full_config());
+        let link_provenance =
+            crate::agent::turn::link_provenance_for_turn(self.full_config(), None);
         zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
             .scope(
                 link_provenance,

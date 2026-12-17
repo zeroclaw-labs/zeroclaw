@@ -1730,13 +1730,16 @@ pub fn run_tool_call_loop(
 /// The link provenance store to scope over a turn, or `None` when its config
 /// has `web_fetch.provenance` off, so that nothing is recorded. A turn without
 /// a config gets a store: its fetch tool may still enforce the rule.
+/// `conversation` names the conversation for an entry point that scopes no
+/// session key.
 pub(crate) fn link_provenance_for_turn(
     config: Option<&zeroclaw_config::schema::Config>,
+    conversation: Option<&str>,
 ) -> Option<Arc<zeroclaw_api::link_provenance::LinkProvenance>> {
     let off = config.is_some_and(|config| {
         config.web_fetch.provenance == zeroclaw_config::schema::WebFetchProvenanceMode::Off
     });
-    (!off).then(zeroclaw_tools::helpers::link_provenance::store_for_turn)
+    (!off).then(|| zeroclaw_tools::helpers::link_provenance::store_for_turn(conversation))
 }
 
 /// Scope the conversation's link provenance store over the loop. A nested
@@ -1751,7 +1754,7 @@ async fn run_tool_call_loop_impl<'a>(
     seed_reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
 ) -> Result<String> {
-    let store = link_provenance_for_turn(p.exec.config);
+    let store = link_provenance_for_turn(p.exec.config, None);
     zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
         .scope(
             store,

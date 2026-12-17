@@ -69,10 +69,21 @@ static ABSOLUTE_LINK: LazyLock<Regex> = LazyLock::new(|| {
         .expect("absolute link regex must compile")
 });
 
-/// A parenthesised relative reference, as `nanohtml2text` renders an anchor
-/// (`text (/path)`) and Markdown renders a link (`[text](../path)`).
+/// A relative reference. After `]` any target counts, as in a Markdown link
+/// (`[text](chapter "title")`). In bare parentheses, where `nanohtml2text`
+/// puts an anchor's target (`text (/path)`), it has to look like one: it
+/// contains a slash, is a query (`?page=2`) or names a file (`next.html`).
 static RELATIVE_LINK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\((/[^\s()]*|\.\.?/[^\s()]*)\)").expect("relative link regex must compile")
+    Regex::new(
+        r#"(?x)
+        \]\( ([^\s()]+) (?:\s+"[^"]*")? \)
+        | \( (
+            [^\s()]*/[^\s()]*
+            | \?[^\s()]+
+            | [^\s()?\#]+\.[A-Za-z][A-Za-z0-9]{1,4}(?:[?\#][^\s()]*)?
+        ) \)"#,
+    )
+    .expect("relative link regex must compile")
 });
 
 static BARE_DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
@@ -92,9 +103,9 @@ fn parse_absolute(candidate: &str) -> Option<Url> {
     }
 }
 
-/// Every http(s) link in `text`. With a `base`, parenthesised relative
-/// references are resolved against it too; resolution never leaves the base
-/// host except for a protocol-relative reference, which the page wrote whole.
+/// Every http(s) link in `text`. With a `base`, relative references are
+/// resolved against it too; resolution never leaves the base host except for
+/// a protocol-relative reference, which the page wrote whole.
 pub fn extract_links(text: &str, base: Option<&Url>) -> Vec<Url> {
     let mut links: Vec<Url> = ABSOLUTE_LINK
         .find_iter(text)
@@ -104,7 +115,11 @@ pub fn extract_links(text: &str, base: Option<&Url>) -> Vec<Url> {
         links.extend(
             RELATIVE_LINK
                 .captures_iter(text)
-                .filter_map(|c| base.join(c.get(1)?.as_str()).ok()),
+                .filter_map(|c| c.get(1).or_else(|| c.get(2)))
+                .map(|reference| reference.as_str())
+                // An absolute link is already found above.
+                .filter(|reference| Url::parse(reference).is_err())
+                .filter_map(|reference| base.join(reference).ok()),
         );
     }
     links.retain(|url| link_key(url).is_some());
@@ -136,19 +151,88 @@ fn host_matches(host: &str, entry: &str) -> bool {
             .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
+/// Markup a page may decode or strip when it shows the text.
+static HTML_MARKUP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<|&#|&[A-Za-z0-9]+;").expect("HTML markup regex must compile"));
+
+/// Undo percent-encoding, nested encoding included. `None` when it is nested
+/// deeper than any real query.
+fn fully_decoded(text: &str) -> Option<String> {
+    let mut text = text.replace('+', " ");
+    for _ in 0..8 {
+        let decoded =
+            String::from_utf8_lossy(&urlencoding::decode_binary(text.as_bytes())).into_owned();
+        if decoded == text {
+            return Some(text);
+        }
+        text = decoded;
+    }
+    None
+}
+
+/// Replace the characters a host name turns into ASCII (full-width letters
+/// and the like) as [`Url`] does. Other non-ASCII characters stay.
+fn with_ascii_lookalikes_mapped(text: &str) -> String {
+    let mut mapped = String::with_capacity(text.len());
+    for c in text.chars() {
+        let host = (!c.is_ascii())
+            .then(|| Url::parse(&format!("http://{c}a/")).ok())
+            .flatten()
+            .and_then(|url| url.host_str().map(str::to_string));
+        match host.as_deref().and_then(|host| host.strip_suffix('a')) {
+            Some(ascii) if !ascii.starts_with("xn--") => mapped.push_str(ascii),
+            _ => mapped.push(c),
+        }
+    }
+    mapped
+}
+
+/// ASCII letters and digits only, lowercased, so that neither punctuation nor
+/// invisible characters hide a host.
+fn letters_and_digits(text: &str) -> String {
+    text.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_ip_host(host: &str) -> bool {
+    host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
 /// Drop links whose host the model itself wrote into `model_text` (a search
 /// query, a fetch URL's path and query). A page or a result list can echo
 /// that text back, and an echoed link must not count as one from outside.
+///
+/// The test starts from the link, not from a list of ways to write a host.
+/// [`Url`] gives every link one ASCII host; the model's text is brought to
+/// ASCII the same way, and the host must not occur in it, whatever stands
+/// between the letters. What cannot be compared like that never counts: an IP
+/// address, an internationalised host when the model's text has non-ASCII
+/// characters left, and any link when that text holds HTML markup.
 fn without_echoed_hosts(links: Vec<Url>, model_text: &str) -> Vec<String> {
-    let decoded = urlencoding::decode(&model_text.replace('+', " "))
-        .map(|d| d.into_owned())
-        .unwrap_or_else(|_| model_text.to_string());
-    let echoed = named_hosts(&decoded);
+    let Some(decoded) = fully_decoded(model_text).filter(|text| !HTML_MARKUP.is_match(text)) else {
+        return Vec::new();
+    };
+    let plain = with_ascii_lookalikes_mapped(&decoded);
+    // As `web_fetch` converts a page that repeats the text.
+    let as_page_text = nanohtml2text::html2text(&plain);
+    let mut echoed = named_hosts(&plain);
+    echoed.extend(named_hosts(&as_page_text));
+    let model_letters = [
+        letters_and_digits(&plain),
+        letters_and_digits(&as_page_text),
+    ];
     links
         .iter()
         .filter(|url| {
             let host = url.host_str().map(host_key).unwrap_or_default();
-            !echoed.iter().any(|e| host_matches(&host, e))
+            let letters = letters_and_digits(&host);
+            let internationalised = host.split('.').any(|label| label.starts_with("xn--"));
+            !(is_ip_host(&host)
+                || (internationalised && !plain.is_ascii())
+                || model_letters.iter().any(|text| text.contains(&letters))
+                || echoed.iter().any(|e| host_matches(&host, e)))
         })
         .filter_map(link_key)
         .collect()
@@ -177,9 +261,9 @@ pub fn same_host(a: &Url, b: &Url) -> bool {
 /// launder an address.
 pub fn record_fetched_page(store: &LinkProvenance, request: &Url, page: &Url, output: &str) {
     let model_text = format!("{} {}", request.path(), request.query().unwrap_or_default());
-    let links = extract_links(output, Some(page));
-    let (on_page_host, other): (Vec<Url>, Vec<Url>) =
-        links.into_iter().partition(|link| same_host(link, page));
+    let (on_page_host, other): (Vec<Url>, Vec<Url>) = extract_links(output, Some(page))
+        .into_iter()
+        .partition(|link| same_host(link, page));
     store.record_links(on_page_host.iter().filter_map(link_key));
     store.record_links(without_echoed_hosts(other, &model_text));
 }
@@ -276,14 +360,15 @@ fn record_turn_input(store: &LinkProvenance, ingress: &IngressContext, text: &st
 
 /// The store to scope over a turn. A nested loop, or a later round of the
 /// same turn, gets the store already scoped; otherwise the store is the
-/// conversation's, found by the turn's session key.
-pub fn store_for_turn() -> Arc<LinkProvenance> {
+/// conversation's, found by the turn's session key or, for an entry point
+/// that scopes no session key, by the `conversation` it names.
+pub fn store_for_turn(conversation: Option<&str>) -> Arc<LinkProvenance> {
     LinkProvenance::current().unwrap_or_else(|| {
         let session_key = zeroclaw_api::TOOL_LOOP_SESSION_KEY
             .try_with(Clone::clone)
             .ok()
             .flatten();
-        for_session(session_key.as_deref())
+        for_session(session_key.as_deref().or(conversation))
     })
 }
 
@@ -398,7 +483,7 @@ mod tests {
 
     #[tokio::test]
     async fn admitted_input_goes_to_the_scoped_store_under_its_own_ingress() {
-        let store = store_for_turn();
+        let store = store_for_turn(None);
         zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
             .scope(Some(Arc::clone(&store)), async {
                 record_admitted_input(
@@ -408,7 +493,7 @@ mod tests {
                 let mut steering = trusted(TurnOrigin::Interactive);
                 steering.trust = TrustClass::Untrusted;
                 record_admitted_input(&steering, "and https://later.example/c");
-                assert!(Arc::ptr_eq(&store, &store_for_turn()));
+                assert!(Arc::ptr_eq(&store, &store_for_turn(Some("another"))));
             })
             .await;
         assert!(store.has_link("news.example/b"));
@@ -467,6 +552,52 @@ mod tests {
         assert!(keys.contains(&"court.example/cases/2025".to_string()));
         assert!(keys.contains(&"court.example/cases/index.html".to_string()));
         assert_eq!(keys.len(), 4);
+    }
+
+    #[test]
+    fn extracts_relative_links_without_a_leading_slash() {
+        let base = url("https://court.example/cases/list?page=1");
+        let text = "[next](chapter) [titled](two.html \"Two\") [query](?page=2) \
+                    Older (archive/2023) More (?page=3) Part (three.html#top) \
+                    [mail](mailto:a@b.example) [whole](https://a.example/x)";
+        let mut keys: Vec<String> = extract_links(text, Some(&base))
+            .iter()
+            .filter_map(link_key)
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "a.example/x",
+                "court.example/cases/archive/2023",
+                "court.example/cases/chapter",
+                "court.example/cases/list?page=2",
+                "court.example/cases/list?page=3",
+                "court.example/cases/three.html",
+                "court.example/cases/two.html",
+            ]
+        );
+        assert!(extract_links("plain (words) and (2024)", Some(&base)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_named_conversation_is_used_only_without_a_session_key() {
+        let named = store_for_turn(Some("link-prov-test-named"));
+        assert!(Arc::ptr_eq(
+            &named,
+            &store_for_turn(Some("link-prov-test-named"))
+        ));
+        assert!(!Arc::ptr_eq(&named, &store_for_turn(None)));
+        zeroclaw_api::TOOL_LOOP_SESSION_KEY
+            .scope(Some("link-prov-test-keyed".to_string()), async {
+                let keyed = store_for_turn(Some("link-prov-test-named"));
+                assert!(!Arc::ptr_eq(&named, &keyed));
+                assert!(Arc::ptr_eq(
+                    &keyed,
+                    &for_session(Some("link-prov-test-keyed"))
+                ));
+            })
+            .await;
     }
 
     #[test]
@@ -595,6 +726,78 @@ mod tests {
             ),
             Some(ProvenanceMatch::SeenLink)
         );
+    }
+
+    /// However the model spells a host in its query, a page repeating the
+    /// query does not make that host's links count as seen.
+    #[test]
+    fn an_echoed_host_is_recognised_in_any_spelling() {
+        let page = url("https://search.example/s");
+        for (query, echoed) in [
+            ("(//evil.example/?d=x)", "(//evil.example/?d=x)"),
+            ("(//203.0.113.5/?d=x)", "(//203.0.113.5/?d=x)"),
+            ("203.0.113.5/?d=x", "https://203.0.113.5/?d=x"),
+            ("//3405803781/x", "[a](//3405803781/x)"),
+            ("//[2001:db8::1]/x", "[a](//[2001:db8::1]/x)"),
+            ("//b\u{fc}cher.example/x", "[a](//b\u{fc}cher.example/x)"),
+            ("//xn--bcher-kva.example/x", "[a](//b\u{fc}cher.example/x)"),
+            ("//\u{ff45}vil.example/x", "[a](//\u{ff45}vil.example/x)"),
+            ("\\\\evil.example/x", "[a](\\\\evil.example/x)"),
+            ("evil.xn--p1ai/x", "[a](//evil.xn--p1ai/x)"),
+            ("%252F%252F%2565vil.example/x", "[a](//evil.example/x)"),
+            ("ev&#105;l.example/x", "[a](//evil.example/x)"),
+            ("evil&period;example/x", "[a](//evil.example/x)"),
+            ("evil&period example/x", "[a](//evil.example/x)"),
+            ("ev&#105 l.example/x", "[a](//evil.example/x)"),
+            ("ev<b></b>il.example/x", "[a](//evil.example/x)"),
+            ("ev\u{ad}il.example/x", "[a](//evil.example/x)"),
+            (
+                "//:@b\u{fc}cher.example/?d=x",
+                "[a](//:@b\u{fc}cher.example/?d=x)",
+            ),
+            (
+                "//b\u{fc}cher.example/a:/",
+                "[a](//b\u{fc}cher.example/a:/)",
+            ),
+            ("//\u{33c4}.\u{33c4}/?d=x", "[a](//\u{33c4}.\u{33c4}/?d=x)"),
+            ("//\u{33c4}.\u{33c4}/?d=x", "https://cc.cc/?d=x"),
+            ("//b\u{fc}cher.example/x", "[a](//b%C3%BCcher.example/x)"),
+            ("b\u{fc}cher.example/x", "https://xn--bcher-kva.example/x"),
+            ("//\u{ff45}vil.example/x", "[a](//%EF%BD%85vil.example/x)"),
+            (
+                "%2525252525252525252525252Fevil.example",
+                "[a](//evil.example/x)",
+            ),
+        ] {
+            let store = LinkProvenance::new();
+            let mut request = page.clone();
+            request.query_pairs_mut().append_pair("q", query);
+            let links = extract_links(echoed, Some(&page));
+            record_fetched_page(&store, &request, &page, echoed);
+            for link in &links {
+                assert!(check(link, Some(&store), &[]).is_none(), "{query}: {link}");
+            }
+            assert!(!links.is_empty(), "{query}: the page must hold a link");
+        }
+
+        // An ordinary query does not cost the page its outside links.
+        let store = LinkProvenance::new();
+        let request = url("https://search.example/s?q=supreme+court+rulings");
+        record_fetched_page(
+            &store,
+            &request,
+            &page,
+            "Result (https://www.supremecourt.example/rulings/1)",
+        );
+        assert!(store.has_link("supremecourt.example/rulings/1"));
+        // Accents and a bare ampersand are ordinary too.
+        let store = LinkProvenance::new();
+        record_search_results(
+            &store,
+            "R&D arr\u{ea}t Cour d'appel",
+            "https://www.courdecassation.example/a",
+        );
+        assert!(store.has_link("courdecassation.example/a"));
     }
 
     #[test]

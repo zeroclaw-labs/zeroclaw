@@ -147,8 +147,9 @@ impl WebFetchTool {
             return None;
         }
         let Ok(target) = reqwest::Url::parse(url) else {
-            return (self.provenance == WebFetchProvenanceMode::Enforce)
-                .then(|| "web_fetch refused: the URL could not be parsed".to_string());
+            return (self.provenance == WebFetchProvenanceMode::Enforce).then(|| {
+                crate::i18n::get_required_tool_string("tool-web-fetch-error-provenance-url")
+            });
         };
         let host = target.host_str().unwrap_or_default().to_string();
         let store = LinkProvenance::current();
@@ -190,11 +191,9 @@ impl WebFetchTool {
                     }
                 );
                 enforce.then(|| {
-                    format!(
-                        "web_fetch refused: {host} was not named by the user, this exact link \
-                         did not appear earlier in the conversation (a message, a search result \
-                         or a fetched page), and the host is not on the known-sites list. \
-                         Search for the page and open a result link."
+                    crate::i18n::get_required_tool_string_with_args(
+                        "tool-web-fetch-error-provenance",
+                        &[("host", &host)],
                     )
                 })
             }
