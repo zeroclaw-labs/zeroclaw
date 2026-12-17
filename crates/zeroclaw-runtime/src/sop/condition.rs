@@ -349,8 +349,8 @@ mod tests {
     use super::*;
 
     // ── ConditionParts round-trip (cross-surface fixture) ───────────────
-    // These fixtures are mirrored verbatim in the web builder test
-    // (web/src/lib/sops.condition.test.ts). The two surfaces must parse and
+    // The web builder mirrors this parse/build contract in `parseCondition`
+    // and `buildCondition` (web/src/lib/sops.ts). The two surfaces must parse and
     // build identically or a condition authored in one drifts in the other.
 
     #[test]
