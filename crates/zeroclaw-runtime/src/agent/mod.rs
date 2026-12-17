@@ -78,6 +78,9 @@ pub use loop_::{
 mod tests;
 
 #[cfg(test)]
+mod qwen_video_tests;
+
+#[cfg(test)]
 mod turn_characterization;
 
 #[cfg(any(test, feature = "test-util"))]
