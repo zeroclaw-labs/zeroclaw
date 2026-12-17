@@ -2383,12 +2383,6 @@ pub async fn handle_delete_plan(
         })
         .into_response();
     };
-    if let Some(message) = unsupported_delete_cascade_message(&kind) {
-        return error_response(
-            ConfigApiError::new(ConfigApiCode::OpNotSupported, message)
-                .with_path(format!("{}.{}", q.path, q.key)),
-        );
-    }
     let plan = zeroclaw_config::alias_refs::plan_delete(&config, &kind, &q.key);
     let is_agent = matches!(kind, zeroclaw_config::alias_refs::AliasKind::Agent);
     // For agents the live-ACP gate also blocks; it fails closed (an error
@@ -2419,19 +2413,6 @@ pub async fn handle_delete_plan(
         cascades_owned_state: is_agent,
     })
     .into_response()
-}
-
-fn unsupported_delete_cascade_message(
-    kind: &zeroclaw_config::alias_refs::AliasKind,
-) -> Option<&'static str> {
-    use zeroclaw_config::alias_refs::{AliasKind, ProviderCategory};
-    match kind {
-        AliasKind::Provider {
-            category: ProviderCategory::Tts | ProviderCategory::Transcription,
-            ..
-        } => Some("TTS/transcription provider delete-with-cascade is not yet implemented"),
-        _ => None,
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -5820,73 +5801,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_plan_rejects_unsupported_tts_provider_delete() {
+    async fn delete_unused_tts_provider_preserves_selected_alias() {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = temp_config(&tmp);
-        config
-            .create_map_key("providers.tts.elevenlabs", "default")
-            .unwrap();
+        let path = "providers.tts.openai";
+        config.create_map_key(path, "default").unwrap();
+        config.create_map_key(path, "selected").unwrap();
         config.agents.insert(
             "voice".to_string(),
             zeroclaw_config::schema::AliasedAgentConfig {
-                tts_provider: "elevenlabs.default".into(),
+                tts_provider: "openai.selected".into(),
                 ..Default::default()
             },
         );
-
+        config.save().await.unwrap();
         let state = test_state(config);
-        let (status, json) = response_json(
-            handle_delete_plan(
-                axum::extract::State(state),
-                axum::extract::Query(MapKeyQuery {
-                    path: "providers.tts.elevenlabs".to_string(),
-                    key: "default".to_string(),
-                }),
-            )
-            .await,
-        )
-        .await;
-
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(json["code"], "op_not_supported");
-        assert_eq!(json["path"], "providers.tts.elevenlabs.default");
+        let query = || {
+            Query(MapKeyQuery {
+                path: path.into(),
+                key: "default".into(),
+            })
+        };
+        let (status, plan) =
+            response_json(handle_delete_plan(State(state.clone()), query()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(plan["allowed"], true);
+        assert_eq!(plan["scrubs"], serde_json::json!([]));
+        let (status, _) =
+            response_json(handle_delete_map_key(State(state.clone()), None, query()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        let cfg = state.config.read();
+        assert_eq!(cfg.get_map_keys(path).unwrap(), ["selected"]);
+        assert_eq!(cfg.agents["voice"].tts_provider.as_str(), "openai.selected");
     }
 
     #[tokio::test]
-    async fn delete_map_key_handler_rejects_unsupported_tts_without_raw_delete() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut config = temp_config(&tmp);
-        config
-            .create_map_key("providers.tts.elevenlabs", "default")
-            .unwrap();
-        config.save().await.unwrap();
-
-        let state = test_state(config);
-        let (status, json) = response_json(
-            handle_delete_map_key(
-                axum::extract::State(state.clone()),
-                None,
-                axum::extract::Query(MapKeyQuery {
-                    path: "providers.tts.elevenlabs".to_string(),
-                    key: "default".to_string(),
-                }),
-            )
-            .await,
-        )
-        .await;
-
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(json["code"], "op_not_supported");
-        assert!(
-            state
-                .config
-                .read()
-                .get_map_keys("providers.tts.elevenlabs")
-                .unwrap_or_default()
-                .iter()
-                .any(|k| k == "default"),
-            "unsupported provider delete must not fall back to raw deletion"
-        );
+    async fn delete_speech_provider_preview_matches_persisted_cascade() {
+        for (category, field, other) in [
+            ("tts", "tts_provider", "transcription_provider"),
+            ("transcription", "transcription_provider", "tts_provider"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = temp_config(&tmp);
+            for path in ["providers.tts.openai", "providers.transcription.openai"] {
+                config.create_map_key(path, "default").unwrap();
+            }
+            config.agents.insert(
+                "voice".to_string(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    tts_provider: "openai.default".into(),
+                    transcription_provider: "openai.default".into(),
+                    ..Default::default()
+                },
+            );
+            config.save().await.unwrap();
+            let state = test_state(config);
+            let path = format!("providers.{category}.openai");
+            let query = || {
+                Query(MapKeyQuery {
+                    path: path.clone(),
+                    key: "default".into(),
+                })
+            };
+            let (status, plan) =
+                response_json(handle_delete_plan(State(state.clone()), query()).await).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(plan["allowed"], true);
+            assert_eq!(plan["scrubs"].as_array().unwrap().len(), 1);
+            assert_eq!(plan["scrubs"][0]["path"], format!("agents.voice.{field}"));
+            let (status, _) =
+                response_json(handle_delete_map_key(State(state.clone()), None, query()).await)
+                    .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(state.config.read().get_map_keys(&path).unwrap().is_empty());
+            let written = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+            let saved: zeroclaw_config::schema::Config = toml::from_str(&written).unwrap();
+            assert!(saved.get_map_keys(&path).unwrap().is_empty());
+            let agent = serde_json::to_value(&saved.agents["voice"]).unwrap();
+            assert_eq!(agent[other], "openai.default");
+            assert!(agent[field].as_str().unwrap_or_default().is_empty());
+        }
     }
 
     #[test]
