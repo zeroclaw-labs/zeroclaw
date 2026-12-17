@@ -1,6 +1,6 @@
 use zeroclaw_config::platform::docker::DockerWorkspaceMountError;
 
-pub(super) fn memory_watchdog_support_error(
+pub(crate) fn memory_watchdog_support_error(
     memory_mb: u64,
     runtime: &str,
     sandbox: &str,
@@ -51,7 +51,7 @@ pub(super) fn format_memory_wait_error(
     }
 }
 
-pub(super) fn format_runtime_command_error(error: &anyhow::Error) -> String {
+pub(crate) fn format_runtime_command_error(error: &anyhow::Error) -> String {
     if let Some(error) = error.downcast_ref::<DockerWorkspaceMountError>() {
         let (key, path, cause) = match error {
             DockerWorkspaceMountError::WorkspacePath { path, source } => (

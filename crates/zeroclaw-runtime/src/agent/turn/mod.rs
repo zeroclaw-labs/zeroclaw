@@ -25,6 +25,7 @@ pub(crate) mod results_collect;
 pub(crate) mod steering;
 pub(crate) mod stream_consume;
 pub(crate) mod stream_guard;
+pub(crate) mod summary_compaction;
 pub(crate) mod tool_specs;
 pub(crate) mod vision_route;
 
@@ -44,7 +45,7 @@ pub use execution::{
     ResolvedAgentExecution, ResolvedIo, ResolvedModelAccess, ResolvedRuntimeKnobs,
 };
 pub(crate) use history_window::preflight_history_maintenance;
-pub use knobs::{LoopKnobs, MaxIterationBehavior};
+pub use knobs::{LoopKnobs, MaxIterationBehavior, SummaryCompaction};
 pub(crate) use max_iter::finish_after_max_iterations;
 #[cfg(test)]
 pub(crate) use outcome::MalformedToolProtocolExhausted;
@@ -2074,13 +2075,13 @@ async fn run_tool_call_loop_impl<'a>(
         // `None` for every ordinary turn, which keeps its own slice and pays
         // nothing.
         let step_scoped_excluded: Option<Vec<String>> =
-            crate::sop::active_scope::active_headless_step_scope().map(|scope| {
+            crate::ports::sop::active_step_scope().map(|scope| {
                 let mut merged = excluded_tools.to_vec();
                 crate::agent::loop_::merge_sop_step_exclusions(
                     &mut merged,
                     tools_registry,
                     activated_tools,
-                    Some(&scope),
+                    Some(scope.as_ref()),
                 );
                 merged
             });
@@ -3389,6 +3390,33 @@ async fn run_tool_call_loop_impl<'a>(
 
             let msg = ChatMessage::assistant(response_text.clone());
             turn_state.push_dual(msg);
+            // Compaction runs whether or not the provider reported usage: its
+            // own estimate decides the trigger when the measurement is absent.
+            if let Some(settings) = knobs.summary_compaction {
+                Box::pin(summary_compaction::compact_after_turn(
+                    settings,
+                    &ResolvedModelAccess {
+                        model_provider,
+                        provider_name,
+                        model,
+                        dispatch_model,
+                        temperature,
+                    },
+                    turn_state.history,
+                    &mut turn_state.crumb_present,
+                    injected_memory_preamble,
+                    reported_input_tokens.map(|reported| reported as usize),
+                    tool_schema_tokens,
+                    ctx.context_limits,
+                    cancellation_token.as_ref(),
+                    on_delta.as_ref(),
+                    event_tx.as_ref(),
+                    observer,
+                    agent_alias,
+                    turn_id,
+                ))
+                .await;
+            }
             if let Some(reported) = reported_input_tokens {
                 // Terminal response: no next request will be dispatched, so no
                 // hook reserve is carried — enforcement never executes a
@@ -3591,47 +3619,46 @@ async fn run_tool_call_loop_impl<'a>(
         let allow_parallel_execution =
             parallel_tools && should_execute_tools_in_parallel(&executable_calls, approval);
 
-        let live_sop_queue = crate::sop::executor::new_live_action_queue();
-        let execution =
-            crate::sop::executor::scope_live_action_queue(live_sop_queue.clone(), async {
-                if allow_parallel_execution && executable_calls.len() > 1 {
-                    let meta = ctx.meta();
-                    let dispatch = ToolDispatchContext {
-                        tools_registry,
-                        activated_tools,
-                        excluded_tools,
-                        model_switch_callback: model_switch_callback.as_ref(),
-                    };
-                    execute_tools_parallel(
-                        &executable_calls,
-                        dispatch,
-                        &meta,
-                        observer,
-                        cancellation_token.as_ref(),
-                        receipt_generator,
-                        ctx.event_tx,
-                    )
-                    .await
-                } else {
-                    let meta = ctx.meta();
-                    let dispatch = ToolDispatchContext {
-                        tools_registry,
-                        activated_tools,
-                        excluded_tools,
-                        model_switch_callback: model_switch_callback.as_ref(),
-                    };
-                    execute_tools_sequential(
-                        &executable_calls,
-                        dispatch,
-                        &meta,
-                        observer,
-                        cancellation_token.as_ref(),
-                        receipt_generator,
-                        ctx.event_tx,
-                    )
-                    .await
-                }
-            });
+        let live_sop_queue = crate::ports::sop::new_live_action_queue();
+        let execution = crate::ports::sop::scope_live_action_queue(live_sop_queue.clone(), async {
+            if allow_parallel_execution && executable_calls.len() > 1 {
+                let meta = ctx.meta();
+                let dispatch = ToolDispatchContext {
+                    tools_registry,
+                    activated_tools,
+                    excluded_tools,
+                    model_switch_callback: model_switch_callback.as_ref(),
+                };
+                execute_tools_parallel(
+                    &executable_calls,
+                    dispatch,
+                    &meta,
+                    observer,
+                    cancellation_token.as_ref(),
+                    receipt_generator,
+                    ctx.event_tx,
+                )
+                .await
+            } else {
+                let meta = ctx.meta();
+                let dispatch = ToolDispatchContext {
+                    tools_registry,
+                    activated_tools,
+                    excluded_tools,
+                    model_switch_callback: model_switch_callback.as_ref(),
+                };
+                execute_tools_sequential(
+                    &executable_calls,
+                    dispatch,
+                    &meta,
+                    observer,
+                    cancellation_token.as_ref(),
+                    receipt_generator,
+                    ctx.event_tx,
+                )
+                .await
+            }
+        });
         let execution = scope_model_switch_provider_allowlist(
             knobs.provider_attempt_allowlist.clone(),
             execution,
@@ -3865,7 +3892,7 @@ async fn run_tool_call_loop_impl<'a>(
             turn_state.push_dual(ChatMessage::system(reason));
         }
 
-        let queued_sop_actions = crate::sop::executor::drain_live_actions(&live_sop_queue);
+        let queued_sop_actions = crate::ports::sop::drain_live_actions(&live_sop_queue);
         if !queued_sop_actions.is_empty() {
             // Box the drive future: it inlines the full per-agent re-assembly
             // (a large async fn), which would otherwise inflate this loop's
@@ -4026,46 +4053,15 @@ fn push_excluded_tool(excluded_tools: &mut Vec<String>, tool: impl Into<String>)
 }
 
 fn sop_step_excluded_tools(
-    queued: &crate::sop::executor::QueuedSopAction,
-    run_id: &str,
-    step: &crate::sop::SopStep,
+    step_scope: &dyn crate::ports::sop::StepScopeFilter,
     tools_registry: &[Box<dyn crate::tools::Tool>],
     activated_tools: Option<&Arc<std::sync::Mutex<crate::tools::ActivatedToolSet>>>,
     excluded_tools: &[String],
 ) -> Vec<String> {
     let mut scoped = excluded_tools.to_vec();
-    for tool in crate::sop::active_scope::SOP_CONTROL_TOOLS {
-        push_excluded_tool(&mut scoped, tool);
-    }
-
     let registry_names = collect_callable_tool_names(tools_registry, activated_tools);
-    let active_scope = {
-        let engine = match queued.engine.lock() {
-            Ok(engine) => engine,
-            Err(poisoned) => {
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_category(::zeroclaw_log::EventCategory::Tool)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"run_id": run_id, "step": step.number})),
-                    "SOP engine lock poisoned while resolving step tool scope; recovering guard for read"
-                );
-                poisoned.into_inner()
-            }
-        };
-        crate::sop::active_scope::resolve_active_step_scope(
-            run_id,
-            step,
-            engine.config(),
-            &registry_names,
-        )
-    };
-
-    if let Some(active_scope) = active_scope {
-        for tool in active_scope.excluded {
-            push_excluded_tool(&mut scoped, tool);
-        }
+    for tool in step_scope.excluded(&registry_names) {
+        push_excluded_tool(&mut scoped, tool);
     }
     scoped.sort();
     scoped
@@ -4151,7 +4147,7 @@ pub(crate) struct OwnedAgentExecution {
     /// because system-prompt construction renders autonomy guidance from it.
     risk_profile: zeroclaw_config::schema::RiskProfileConfig,
     /// The step agent's own skills, for its system prompt.
-    skills: Vec<crate::skills::Skill>,
+    skills: Vec<crate::ports::skills::Skill>,
     /// MCP-origin ground truth for the per-turn `tool_filter_groups` gate.
     mcp_tool_names: std::collections::HashSet<String>,
     /// The step agent's deferred+pinned MCP prompt section (single-block
@@ -4236,8 +4232,8 @@ pub(crate) async fn assemble_owned_execution(
     config: &zeroclaw_config::schema::Config,
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     alias: &str,
-    sop_engine: Arc<std::sync::Mutex<crate::sop::SopEngine>>,
-    sop_audit: Option<Arc<crate::sop::SopAuditLogger>>,
+    sop_engine: impl Into<crate::ports::sop::SopEngineHandle>,
+    sop_audit: Option<crate::ports::sop::SopAuditHandle>,
     parent_approval: Option<&crate::approval::ApprovalManager>,
     memory_owner: Option<&zeroclaw_api::memory_traits::PrincipalScope>,
 ) -> Result<OwnedAgentExecution> {
@@ -4247,7 +4243,7 @@ pub(crate) async fn assemble_owned_execution(
         &crate::composition::RuntimeCapabilities::config_backed_unobserved(),
         None,
         alias,
-        sop_engine,
+        sop_engine.into(),
         sop_audit,
         parent_approval,
         memory_owner,
@@ -4265,8 +4261,8 @@ pub(crate) async fn assemble_owned_execution_with_capabilities(
     capabilities: &crate::composition::RuntimeCapabilities,
     principal: Option<&zeroclaw_api::principal::PrincipalId>,
     alias: &str,
-    sop_engine: Arc<std::sync::Mutex<crate::sop::SopEngine>>,
-    sop_audit: Option<Arc<crate::sop::SopAuditLogger>>,
+    sop_engine: crate::ports::sop::SopEngineHandle,
+    sop_audit: Option<crate::ports::sop::SopAuditHandle>,
     parent_approval: Option<&crate::approval::ApprovalManager>,
     memory_owner: Option<&zeroclaw_api::memory_traits::PrincipalScope>,
     execution_admission: Option<AgentExecutionAdmission>,
@@ -4356,7 +4352,7 @@ pub(crate) async fn assemble_owned_execution_with_capabilities(
         supplied_tail,
     } = capabilities.prepare_registry(built, construction, &tool_request, principal)?;
     let skills = if construction == crate::composition::RegistryConstruction::NativeCompat {
-        crate::skills::load_skills_for_agent_from_config(config, alias)
+        crate::ports::skills::skill_port().load_skills_for_agent(config, alias)
     } else {
         Vec::new()
     };
@@ -4520,7 +4516,7 @@ fn build_owned_step_system_prompt(
 
 #[allow(clippy::too_many_arguments)]
 async fn drive_live_sop_actions(
-    queued_actions: Vec<crate::sop::executor::QueuedSopAction>,
+    queued_actions: Vec<crate::ports::sop::BoxedLiveSopAction>,
     history: &mut Vec<ChatMessage>,
     // Owner-tracked breadcrumb provenance for `history`; same-agent step
     // loops write back any crumb their trim paths insert.
@@ -4592,59 +4588,34 @@ async fn drive_live_sop_actions(
     exec_cache: &mut std::collections::HashMap<String, OwnedAgentExecution>,
 ) -> Result<()> {
     let mut pending = std::collections::VecDeque::from(queued_actions);
-    while let Some(queued) = pending.pop_front() {
-        let mut action = queued.action.clone();
+    while let Some(mut action) = pending.pop_front() {
         // Per-run budget for deterministic capabilities driven inside this
         // turn, matching `MAX_HEADLESS_DRIVE_STEPS` in the two headless
         // drivers. Reset per queued action so one run's routing cycle cannot
         // consume a later run's allowance.
         let mut deterministic_steps_driven = 0usize;
         loop {
-            match action {
-                crate::sop::SopRunAction::ExecuteStep {
-                    run_id,
-                    step,
-                    context,
-                    execution_witness,
-                } => {
-                    let managed = match queued.engine.lock() {
-                        Ok(engine) => engine.has_execution_capability(),
-                        Err(poisoned) => poisoned.into_inner().has_execution_capability(),
-                    };
-                    if managed && execution_witness.is_none() {
-                        return Err(anyhow::Error::msg(
-                            "managed SOP ExecuteStep is missing its authority witness",
-                        ));
-                    }
-                    let execution_admission = execution_witness
-                        .as_ref()
-                        .map(|witness| {
-                            let alias = step.agent.as_deref().or(agent_alias).ok_or_else(|| {
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(
-                                        module_path!(),
-                                        ::zeroclaw_log::Action::Reject
-                                    )
-                                    .with_category(::zeroclaw_log::EventCategory::Agent)
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                                    .with_attrs(
-                                        ::serde_json::json!({
-                                            "run_id": run_id,
-                                            "step": step.number,
-                                        })
-                                    ),
-                                    "managed SOP step has no executing agent"
-                                );
-                                anyhow::Error::msg("managed SOP step has no executing agent")
-                            })?;
-                            witness.admit(alias).map_err(anyhow::Error::from)
-                        })
-                        .transpose()?;
+            match crate::ports::sop::sop_port().poll_live_action(
+                action,
+                agent_alias,
+                &mut deterministic_steps_driven,
+            )? {
+                crate::ports::sop::LiveSopDirective::ExecuteStep(step_directive) => {
+                    let crate::ports::sop::LiveSopExecuteStep {
+                        run_id,
+                        step_number,
+                        step_agent,
+                        context,
+                        execution_admission,
+                        run_owner,
+                        engine,
+                        run_audit,
+                        step_scope,
+                        continuation,
+                    } = *step_directive;
                     let execution_config = execution_admission
                         .as_ref()
                         .map(AgentExecutionAdmission::config);
-                    let started_at = crate::sop::engine::now_iso8601();
                     let user_message = ChatMessage::user(context.clone());
                     history.push(user_message.clone());
                     if let Some(out) = new_messages_out.as_deref_mut() {
@@ -4658,23 +4629,7 @@ async fn drive_live_sop_actions(
                     // reassembly handle is available, re-assemble (and memoize)
                     // that agent's execution context; same-agent steps keep the
                     // parent context unchanged.
-                    let step_alias = step.agent.as_deref();
-                    // The run's owner, stored on the run, decides where its audit
-                    // rows and its steps' memory go, whichever session resumes
-                    // it. A run owned by someone other than this session's owner
-                    // runs under that owner: its step agent is re-assembled over
-                    // the owner's plane even when it is this loop's own agent.
-                    let run_owner = {
-                        let guard = match queued.engine.lock() {
-                            Ok(guard) => guard,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        guard
-                            .get_run(&run_id)
-                            .and_then(|run| run.memory_owner.clone())
-                    };
-                    let run_audit =
-                        crate::sop::audit::audit_for_run(queued.audit.clone(), run_owner.as_ref());
+                    let step_alias = step_agent.as_deref();
                     let session_owner = sop_reassembly
                         .as_ref()
                         .and_then(|reassembly| reassembly.memory_owner.clone());
@@ -4735,7 +4690,7 @@ async fn drive_live_sop_actions(
                                             &bound.capabilities,
                                             bound.principal.as_ref(),
                                             alias,
-                                            Arc::clone(&queued.engine),
+                                            engine.clone(),
                                             run_audit.clone(),
                                             approval,
                                             step_owner,
@@ -4750,7 +4705,7 @@ async fn drive_live_sop_actions(
                                             &crate::composition::RuntimeCapabilities::config_backed_unobserved(),
                                             None,
                                             alias,
-                                            Arc::clone(&queued.engine),
+                                            engine.clone(),
                                             run_audit.clone(),
                                             approval,
                                             step_owner,
@@ -4795,8 +4750,8 @@ async fn drive_live_sop_actions(
                         }
                     }
 
-                    let nested_turn_id = format!("sop:{run_id}:step:{}", step.number);
-                    let step_call_sink = crate::sop::executor::new_step_call_sink();
+                    let nested_turn_id = format!("sop:{run_id}:step:{step_number}");
+                    let step_call_sink = crate::ports::sop::new_step_call_sink();
                     // Empty buffer for same-agent child loops: populated by
                     // the child's dual-write, then replayed to the parent's
                     // new_messages_out after the child returns (§3.2.4).
@@ -4915,9 +4870,7 @@ async fn drive_live_sop_actions(
                             excluded_tools
                         };
                         let sop_excluded_tools = sop_step_excluded_tools(
-                            &queued,
-                            &run_id,
-                            &step,
+                            step_scope.as_ref(),
                             eff_registry,
                             eff_activated,
                             base_excluded,
@@ -4995,7 +4948,7 @@ async fn drive_live_sop_actions(
                             let step_result = ::zeroclaw_log::scope!(
                                 sop_run_id: run_id.as_str(),
                                 =>
-                                crate::sop::executor::scope_step_call_sink(
+                                crate::ports::sop::scope_step_call_sink(
                                     step_call_sink.clone(),
                                     Box::pin(run_tool_call_loop(ToolLoop {
                                     exec: ResolvedAgentExecution::resolve(
@@ -5157,8 +5110,7 @@ async fn drive_live_sop_actions(
                         }
                     }
 
-                    let step_calls = crate::sop::executor::drain_step_calls(&step_call_sink);
-                    let completed_at = crate::sop::engine::now_iso8601();
+                    let step_calls = crate::ports::sop::drain_step_calls(&step_call_sink);
                     // The acting authority for the audit record: the step
                     // agent when the step delegated (including a failed
                     // assembly — the record names who SHOULD have run it),
@@ -5168,153 +5120,32 @@ async fn drive_live_sop_actions(
                     } else {
                         agent_alias.map(str::to_string)
                     };
-                    let step_result = match step_output {
-                        Ok(output) => crate::sop::SopStepResult {
-                            step_number: step.number,
-                            status: crate::sop::SopStepStatus::Completed,
+                    let outcome = match step_output {
+                        Ok(output) => crate::ports::sop::LiveStepOutcome {
+                            success: true,
                             output,
-                            started_at,
-                            completed_at: Some(completed_at),
                             effective_agent,
                             tool_calls: step_calls,
                         },
-                        Err(e) => crate::sop::SopStepResult {
-                            step_number: step.number,
-                            status: crate::sop::SopStepStatus::Failed,
+                        Err(e) => crate::ports::sop::LiveStepOutcome {
+                            success: false,
                             output: e.to_string(),
-                            started_at,
-                            completed_at: Some(completed_at),
                             effective_agent,
                             tool_calls: step_calls,
                         },
                     };
 
-                    let (next_action, finished_run) = crate::sop::executor::advance_sop_step(
-                        &queued.engine,
-                        &run_id,
-                        step_result.clone(),
-                    )?;
-                    crate::sop::executor::audit_sop_step(
-                        run_audit.as_deref(),
-                        &run_id,
-                        &step_result,
-                        finished_run.as_ref(),
-                    )
-                    .await;
+                    action = crate::ports::sop::sop_port()
+                        .complete_live_step(continuation, outcome)
+                        .await?;
+                }
+                crate::ports::sop::LiveSopDirective::YieldAndContinue { next_action } => {
                     action = next_action;
-                }
-                crate::sop::SopRunAction::WaitApproval { run_id, step, .. } => {
-                    ::zeroclaw_log::record!(
-                        INFO,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_attrs(::serde_json::json!({
-                                "run_id": run_id,
-                                "step": step.number,
-                            })),
-                        "SOP live executor paused for approval"
-                    );
-                    break;
-                }
-                crate::sop::SopRunAction::DeterministicStep { ref run_id, .. } => {
-                    let run_id = run_id.clone();
-                    // Bound this action type exactly as both headless drivers
-                    // do. `StepFailure::Goto` takes an arbitrary step number
-                    // and nothing validates that routes are acyclic, so a
-                    // capability that keeps failing and routes backwards would
-                    // otherwise spin the enclosing loop at full speed, taking
-                    // and releasing the engine mutex on every iteration and
-                    // starving every other SOP surface. `yield_now` keeps the
-                    // async runtime responsive but does not end the loop.
-                    if deterministic_steps_driven >= crate::sop::executor::MAX_HEADLESS_DRIVE_STEPS
-                    {
-                        crate::sop::executor::fail_exhausted_step_budget(&queued.engine, &run_id);
-                        break;
-                    }
-                    deterministic_steps_driven += 1;
-                    let next = {
-                        let mut engine = match queued.engine.lock() {
-                            Ok(engine) => engine,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        engine.advance_headless_deterministic_step(&run_id, action)?
-                    };
-                    action = next;
                     // Let an operator request acquire the engine before the next
                     // deterministic capability is dispatched.
                     tokio::task::yield_now().await;
                 }
-                crate::sop::SopRunAction::CheckpointWait { run_id, step, .. } => {
-                    ::zeroclaw_log::record!(
-                        INFO,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_attrs(::serde_json::json!({
-                                "run_id": run_id,
-                                "step": step.number,
-                            })),
-                        "SOP live executor paused at checkpoint"
-                    );
-                    break;
-                }
-                crate::sop::SopRunAction::Pending {
-                    run_id,
-                    step,
-                    reason,
-                    ..
-                } => {
-                    ::zeroclaw_log::record!(
-                        INFO,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_attrs(::serde_json::json!({
-                                "run_id": run_id,
-                                "step": step,
-                                "reason": reason,
-                            })),
-                        "SOP live executor pending on step dependencies"
-                    );
-                    break;
-                }
-                crate::sop::SopRunAction::Completed { run_id, sop_name } => {
-                    ::zeroclaw_log::record!(
-                        INFO,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_attrs(::serde_json::json!({
-                                "run_id": run_id,
-                                "sop_name": sop_name,
-                            })),
-                        "SOP live executor completed run"
-                    );
-                    break;
-                }
-                crate::sop::SopRunAction::Cancelled { run_id, sop_name } => {
-                    ::zeroclaw_log::record!(
-                        INFO,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Cancel)
-                            .with_attrs(::serde_json::json!({
-                                "run_id": run_id,
-                                "sop_name": sop_name,
-                            })),
-                        "SOP live executor observed cancelled run"
-                    );
-                    break;
-                }
-                crate::sop::SopRunAction::Failed {
-                    run_id,
-                    sop_name,
-                    reason,
-                } => {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "run_id": run_id,
-                                "sop_name": sop_name,
-                                "reason": reason,
-                            })),
-                        "SOP live executor failed run"
-                    );
-                    break;
-                }
+                crate::ports::sop::LiveSopDirective::Done => break,
             }
         }
     }
@@ -9704,7 +9535,7 @@ mod sop_step_reassembly_tests {
         let history_has_trim_breadcrumb =
             history_has_trim_breadcrumb.unwrap_or(&mut local_history_has_trim_breadcrumb);
         drive_live_sop_actions(
-            vec![queued],
+            vec![Box::new(queued)],
             history,
             history_has_trim_breadcrumb,
             parent_provider,
