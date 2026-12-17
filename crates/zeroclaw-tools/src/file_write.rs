@@ -340,6 +340,7 @@ impl Tool for FileWriteTool {
                 let workspace = canonical_workspace.as_ref()?;
                 if !prospective_target.starts_with(workspace)
                     || !security.is_resolved_path_readable(&prospective_target)
+                    || !security.is_file_read_pattern_allowed(&prospective_target)
                     || excluded_diff_path(&prospective_target)
                 {
                     return None;
@@ -560,6 +561,35 @@ mod tests {
                 .output
                 .contains("Previous contents are omitted from this result.")
         );
+    }
+
+    #[tokio::test]
+    async fn file_write_local_diff_respects_read_patterns() {
+        let root = tempfile::tempdir().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: root.path().to_path_buf(),
+            file_read_allowed_patterns: vec!["**/*.md".into()],
+            ..SecurityPolicy::default()
+        });
+        let tool = FileWriteTool::new(security);
+        let previous = "private-removed-sentinel";
+        let written = "replacement";
+
+        for (path, preview_allowed) in [("notes.txt", false), ("notes.md", true)] {
+            let target = root.path().join(path);
+            std::fs::write(&target, previous).unwrap();
+            let (result, diff) =
+                execute_with_diff_capture(&tool, json!({"path": path, "content": written})).await;
+            let result = result.unwrap();
+            assert!(result.success, "{path}: {:?}", result.error);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), written);
+            assert_eq!(
+                diff.as_ref().map(LocalFileDiff::previous),
+                preview_allowed.then_some(previous),
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]
