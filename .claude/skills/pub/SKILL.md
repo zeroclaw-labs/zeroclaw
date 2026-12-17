@@ -47,11 +47,29 @@ a dirty-tree guard, and post-upload verification.
    `--allow-dirty`. Never reach for `--allow-dirty` on your own initiative —
    it is the user's call, because it means shipping unreviewed code.
 
-3. **Dry-run first when anything is ambiguous.** `./scripts/pub.sh --dry-run`
+3. **Agree the changelog with the user before publishing.** The Telegram
+   "✅ Neuro обновлён" card shows a "Что нового" block read from
+   `crates/neuro-runtime/release-notes.md` (embedded in the binary at build
+   time), so what users see is fixed the moment you build. A version with no
+   section shows no block at all.
+   - Work out the target version first (the current `Cargo.toml` version, or
+     the result of `--bump`).
+   - Draft the `## <version> ru` and `## <version> en` sections from the
+     commits since the last release (`git log <last-tag>..HEAD --oneline`):
+     2–5 short, user-facing bullets, no commit-speak or internal details.
+   - **Show the exact text to the user and wait for explicit approval.** Do
+     not build or publish on an unapproved draft, and do not treat approval of
+     the release itself as approval of the notes.
+   - Write the approved sections into `release-notes.md` and commit them
+     *before* running `pub.sh`: the notes ship inside the binary, and the
+     wrapper refuses a dirty tree. If `--bump` is used, the notes section must
+     already carry the new version number.
+
+4. **Dry-run first when anything is ambiguous.** `./scripts/pub.sh --dry-run`
    prints the resolved version, platforms, and the exact underlying commands.
    Cheap, and it catches a wrong flag before a multi-minute cross-compile.
 
-4. **Run it.** Cross-compiling Linux takes several minutes; run it in the
+5. **Run it.** Cross-compiling Linux takes several minutes; run it in the
    background with output redirected to a temp file and poll, rather than
    letting a foreground call time out.
 
@@ -59,7 +77,7 @@ a dirty-tree guard, and post-upload verification.
    ./scripts/pub.sh --all >/tmp/pub.log 2>&1 &
    ```
 
-5. **Report the verification table.** The wrapper checks that `latest.txt`,
+6. **Report the verification table.** The wrapper checks that `latest.txt`,
    `SHA256SUMS`, `install.sh`, and each tarball return HTTP 200, that
    `latest.txt` advertises the version just built, and that every tarball has a
    checksum entry. Relay the result verbatim. If any check failed, say so
@@ -107,7 +125,7 @@ the whole publish a failure.
 
 ## Reporting
 
-End with the version, the platforms built, the public URLs, and the
+End with the version, the approved changelog bullets, the platforms built, the public URLs, and the
 verification outcome. Keep it short:
 
 ```

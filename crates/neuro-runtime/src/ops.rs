@@ -1998,52 +1998,50 @@ fn format_usd(v: f64) -> String {
     }
 }
 
-/// Startup / post-restart report: previous session + offline gap.
-pub fn format_startup_report(config: &Config) -> String {
+/// Startup / post-restart report: version, previous session, offline gap.
+/// Telegram HTML; the channel sends it with [`crate::telegram_ui::startup_inline_keyboard`].
+pub fn format_startup_report(config: &Config, lang: BotUiLanguage) -> String {
+    let copy = crate::telegram_ui::startup_copy(lang);
     let lifecycle = crate::cron::read_lifecycle_state(config);
     let prev = crate::cron::read_last_session_stats(config);
 
-    let offline = match (&lifecycle, &prev) {
-        (Some(life), Some(prev)) => {
-            let gap = life.last_start_epoch - prev.stopped_at_epoch;
-            if gap > 0 {
-                human_duration(u64::try_from(gap).unwrap_or(0))
-            } else {
-                "—".into()
-            }
+    let gap_label = |gap: i64| {
+        if gap > 0 {
+            human_duration(u64::try_from(gap).unwrap_or(0))
+        } else {
+            "—".into()
         }
+    };
+    let offline = match (&lifecycle, &prev) {
+        (Some(life), Some(prev)) => gap_label(life.last_start_epoch - prev.stopped_at_epoch),
         (Some(life), None) => life
             .last_stop_epoch
-            .map(|stop| {
-                let gap = life.last_start_epoch - stop;
-                if gap > 0 {
-                    human_duration(u64::try_from(gap).unwrap_or(0))
-                } else {
-                    "—".into()
-                }
-            })
-            .unwrap_or_else(|| "unknown".into()),
-        _ => "unknown".into(),
+            .map(|stop| gap_label(life.last_start_epoch - stop))
+            .unwrap_or_else(|| copy.unknown.into()),
+        _ => copy.unknown.into(),
     };
 
-    // Plain text — delivered via channel announce (markdown/HTML pipelines vary).
-    let mut out = String::from("🟢 Neuro is online\n");
+    let mut out = format!(
+        "🟢 <b>{}</b> <code>v{}</code>\n\n⏱ {}: <code>{offline}</code>",
+        copy.title,
+        env!("CARGO_PKG_VERSION"),
+        copy.offline,
+    );
     if let Some(prev) = prev {
         out.push_str(&format!(
-            "\nLast session\n\
-             • uptime: {}\n\
-             • LLM requests: {}\n\
-             • tokens: {}\n\
-             • cost: {}\n",
+            "\n🕐 {}: <code>{}</code>\n\
+             💬 {}: <code>{}</code>\n\
+             🔢 {}: <code>{}</code>",
+            copy.last_session,
             human_duration(prev.uptime_secs),
+            copy.requests,
             prev.llm_requests,
-            prev.total_tokens,
-            format_usd(prev.cost_usd),
+            copy.tokens,
+            compact_count(prev.total_tokens),
         ));
     } else {
-        out.push_str("\nNo previous session stats yet.\n");
+        out.push_str(&format!("\n{}", copy.no_previous));
     }
-    out.push_str(&format!("\n⏱ Offline: {offline}"));
     out
 }
 

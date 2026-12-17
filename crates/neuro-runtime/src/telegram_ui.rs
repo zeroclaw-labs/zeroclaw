@@ -174,10 +174,21 @@ pub fn format_update_card(lang: BotUiLanguage, state: &UpdateCardState) -> Strin
         }
         UpdateCardPhase::Applied => {
             let versions = version_line(state);
-            format!(
+            let mut out = format!(
                 "✅ <b>{}</b>\n\n{}\n\n{}",
                 copy.title_applied, versions, copy.restart_reason
-            )
+            );
+            if let Some(notes) = state
+                .to
+                .as_deref()
+                .and_then(|version| release_notes(version, lang))
+            {
+                out.push_str(&format!("\n\n📰 <b>{}</b>", copy.whats_new));
+                for note in notes {
+                    out.push_str(&format!("\n• {}", html_esc(note)));
+                }
+            }
+            out
         }
         UpdateCardPhase::NotApplied => {
             let expected = state.to.as_deref().unwrap_or("?");
@@ -297,6 +308,106 @@ fn html_esc(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Per-version release notes, embedded at build time from `release-notes.md`.
+const RELEASE_NOTES: &str = include_str!("../release-notes.md");
+
+/// Bullets for `version` in `lang` (Ukrainian falls back to English). `None`
+/// when the version has no section, so the card simply omits the block.
+fn release_notes(version: &str, lang: BotUiLanguage) -> Option<Vec<&'static str>> {
+    let version = version.trim().trim_start_matches('v');
+    let section = |code: &str| {
+        let header = format!("## {version} {code}");
+        let mut lines = RELEASE_NOTES.lines();
+        lines.find(|line| line.trim() == header)?;
+        let bullets: Vec<&'static str> = lines
+            .take_while(|line| !line.starts_with("## "))
+            .filter_map(|line| line.trim().strip_prefix("- "))
+            .collect();
+        (!bullets.is_empty()).then_some(bullets)
+    };
+    match lang {
+        BotUiLanguage::Ru => section("ru").or_else(|| section("en")),
+        BotUiLanguage::Uk | BotUiLanguage::En => section("en"),
+    }
+}
+
+/// Telegram folder (addlist) with the project's channels and resources.
+pub const NEWS_FOLDER_URL: &str = "https://t.me/addlist/fRqZ7sxNKMQ1MzU1";
+
+/// Callback data of the startup-card buttons; handled by the Telegram channel.
+pub const STARTUP_STAT_CALLBACK: &str = "startup:stat";
+pub const STARTUP_SETTINGS_CALLBACK: &str = "startup:settings";
+
+/// Localized text of the "Neuro is online" card.
+pub struct StartupCopy {
+    pub title: &'static str,
+    pub last_session: &'static str,
+    pub requests: &'static str,
+    pub tokens: &'static str,
+    pub no_previous: &'static str,
+    pub offline: &'static str,
+    pub unknown: &'static str,
+    btn_stat: &'static str,
+    btn_settings: &'static str,
+    btn_news: &'static str,
+}
+
+pub fn startup_copy(lang: BotUiLanguage) -> StartupCopy {
+    match lang {
+        BotUiLanguage::Ru => StartupCopy {
+            title: "Neuro перезапущен",
+            last_session: "Прошлая сессия",
+            requests: "Запросов",
+            tokens: "Токенов",
+            no_previous: "Статистики прошлой сессии пока нет.",
+            offline: "Офлайн",
+            unknown: "неизвестно",
+            btn_stat: "📊 Статистика",
+            btn_settings: "⚙️ Настройки",
+            btn_news: "📰 Новости",
+        },
+        BotUiLanguage::Uk => StartupCopy {
+            title: "Neuro перезапущено",
+            last_session: "Минула сесія",
+            requests: "Запитів",
+            tokens: "Токенів",
+            no_previous: "Статистики минулої сесії поки немає.",
+            offline: "Офлайн",
+            unknown: "невідомо",
+            btn_stat: "📊 Статистика",
+            btn_settings: "⚙️ Налаштування",
+            btn_news: "📰 Новини",
+        },
+        BotUiLanguage::En => StartupCopy {
+            title: "Neuro restarted",
+            last_session: "Last session",
+            requests: "Requests",
+            tokens: "Tokens",
+            no_previous: "No previous session stats yet.",
+            offline: "Offline",
+            unknown: "unknown",
+            btn_stat: "📊 Stats",
+            btn_settings: "⚙️ Settings",
+            btn_news: "📰 News",
+        },
+    }
+}
+
+/// Inline keyboard under the startup card: stats and settings open in new
+/// messages, news links to the project's Telegram folder.
+pub fn startup_inline_keyboard(lang: BotUiLanguage) -> serde_json::Value {
+    let copy = startup_copy(lang);
+    serde_json::json!({
+        "inline_keyboard": [
+            [
+                { "text": copy.btn_stat, "callback_data": STARTUP_STAT_CALLBACK },
+                { "text": copy.btn_settings, "callback_data": STARTUP_SETTINGS_CALLBACK },
+            ],
+            [{ "text": copy.btn_news, "url": NEWS_FOLDER_URL }],
+        ]
+    })
+}
+
 struct UpdateCopy {
     title_updating: &'static str,
     title_applied: &'static str,
@@ -306,6 +417,7 @@ struct UpdateCopy {
     already_current: &'static str,
     check_hint: &'static str,
     restart_reason: &'static str,
+    whats_new: &'static str,
     not_applied: &'static str,
     step_check: &'static str,
     step_download: &'static str,
@@ -324,6 +436,7 @@ fn update_copy(lang: BotUiLanguage) -> UpdateCopy {
             already_current: "Сейчас стоит v{version}. Обновлять нечего.",
             check_hint: "Нажмите /update, чтобы скачать и установить.",
             restart_reason: "Причина перезапуска: обновление.",
+            whats_new: "Что нового",
             not_applied: "Ожидалась v{to}, сейчас v{running}.",
             step_check: "Проверяю обновления",
             step_download: "Скачиваю обновление",
@@ -339,6 +452,7 @@ fn update_copy(lang: BotUiLanguage) -> UpdateCopy {
             already_current: "Зараз стоїть v{version}. Оновлювати нічого.",
             check_hint: "Натисніть /update, щоб завантажити й установити.",
             restart_reason: "Причина перезапуску: оновлення.",
+            whats_new: "Що нового",
             not_applied: "Очікувалась v{to}, зараз v{running}.",
             step_check: "Перевіряю оновлення",
             step_download: "Завантажую оновлення",
@@ -354,6 +468,7 @@ fn update_copy(lang: BotUiLanguage) -> UpdateCopy {
             already_current: "Running v{version}. Nothing to install.",
             check_hint: "Send /update to download and install.",
             restart_reason: "Restart reason: update.",
+            whats_new: "What's new",
             not_applied: "Expected v{to}, still running v{running}.",
             step_check: "Checking for updates",
             step_download: "Downloading update",
@@ -1186,6 +1301,33 @@ mod tests {
         let applied = format_update_card(BotUiLanguage::En, &state);
         assert!(applied.contains("Neuro updated"));
         assert!(applied.to_lowercase().contains("restart"));
+    }
+
+    #[test]
+    fn applied_update_card_lists_release_notes_for_new_version() {
+        let mut state = UpdateCardState::checking();
+        state.from = Some("1.2.8".into());
+        state.to = Some("1.2.9".into());
+        state.mark_applied();
+        let ru = format_update_card(BotUiLanguage::Ru, &state);
+        assert!(ru.contains("Что нового"));
+        assert!(ru.contains("Rich-сообщения"));
+        let en = format_update_card(BotUiLanguage::En, &state);
+        assert!(en.contains("What's new"));
+        assert!(en.contains("Rich messages"));
+
+        state.to = Some("0.0.1".into());
+        let unknown = format_update_card(BotUiLanguage::En, &state);
+        assert!(!unknown.contains("What's new"));
+    }
+
+    #[test]
+    fn startup_keyboard_has_stat_settings_and_news_link() {
+        let kb = startup_inline_keyboard(BotUiLanguage::En);
+        let rows = kb["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows[0][0]["callback_data"], STARTUP_STAT_CALLBACK);
+        assert_eq!(rows[0][1]["callback_data"], STARTUP_SETTINGS_CALLBACK);
+        assert_eq!(rows[1][0]["url"], NEWS_FOLDER_URL);
     }
 
     #[test]

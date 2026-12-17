@@ -8951,6 +8951,86 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
     }
 
+    /// Post the "Neuro is online" card (version, previous session, offline gap,
+    /// stats / settings / news buttons) once per daemon process, to the first
+    /// Telegram announce target when it belongs to this channel.
+    async fn announce_startup(&self) {
+        static ANNOUNCED: AtomicBool = AtomicBool::new(false);
+
+        let Some(persist) = &self.persist else {
+            return;
+        };
+        let config = persist.read().clone();
+        let Some((channel, target)) = neuro_runtime::ops::telegram_announce_target(&config) else {
+            return;
+        };
+        if channel != format!("telegram.{}", self.alias) {
+            return;
+        }
+        if ANNOUNCED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        // The daemon records the new lifecycle start shortly after channels
+        // come up; wait so the offline gap is measured against it.
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        let config = persist.read().clone();
+        let lang = neuro_runtime::telegram_ui::resolve_language(&config, Some(self.alias.as_str()));
+        let text = neuro_runtime::ops::format_startup_report(&config, lang);
+        let body = serde_json::json!({
+            "text": text,
+            "reply_markup": neuro_runtime::telegram_ui::startup_inline_keyboard(lang),
+        });
+        let payload = format!("{NEURO_TG_UI_PREFIX}{body}");
+        if let Err(e) = self.send(&SendMessage::new(&payload, &target)).await {
+            ::neuro_log::record!(
+                WARN,
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                    .with_outcome(::neuro_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"error": neuro_runtime::security::scrub(&format!("{e}"))})),
+                "startup report delivery failed"
+            );
+        }
+    }
+
+    /// `startup:stat` / `startup:settings` — open the `/stat` or `/settings`
+    /// card as a new message, leaving the startup card and its buttons intact.
+    async fn handle_startup_callback(
+        &self,
+        cb: &serde_json::Value,
+        cb_id: &str,
+        cb_data: &str,
+    ) -> bool {
+        let command = match cb_data {
+            neuro_runtime::telegram_ui::STARTUP_STAT_CALLBACK => "/stat",
+            neuro_runtime::telegram_ui::STARTUP_SETTINGS_CALLBACK => "/settings",
+            _ => return false,
+        };
+        let _ = self
+            .http_client()
+            .post(self.api_url("answerCallbackQuery"))
+            .json(&serde_json::json!({ "callback_query_id": cb_id }))
+            .send()
+            .await;
+        let Some(msg) = cb.get("message") else {
+            return true;
+        };
+        let Some(chat_id) = msg
+            .get("chat")
+            .and_then(|c| c.get("id"))
+            .and_then(serde_json::Value::as_i64)
+        else {
+            return true;
+        };
+        let thread_id = msg
+            .get("message_thread_id")
+            .and_then(serde_json::Value::as_i64)
+            .map(|t| t.to_string());
+        self.handle_ops_slash_command(command, &chat_id.to_string(), thread_id.as_deref())
+            .await;
+        true
+    }
+
     /// A tap on the quick-reply "hide keyboard" button arrives as ordinary
     /// text. Answer it with `remove_keyboard` and keep it away from the agent.
     async fn handle_hide_keyboard_tap(&self, msg: &ChannelMessage) -> bool {
@@ -13155,6 +13235,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 || Box::pin(self.handle_task_callback(cb, cb_id, cb_data)).await
                 || Box::pin(self.handle_settings_callback(cb, cb_id, cb_data)).await
                 || Box::pin(self.handle_stat_callback(cb, cb_id, cb_data)).await
+                || Box::pin(self.handle_startup_callback(cb, cb_id, cb_data)).await
                 || Box::pin(self.handle_vpn_callback(cb, cb_id, cb_data)).await
                 || Box::pin(self.handle_agents_callback(cb, cb_id, cb_data)).await
             {
@@ -14568,6 +14649,7 @@ impl Channel for TelegramChannel {
 
         Box::pin(self.register_bot_commands()).await;
         Box::pin(self.announce_pending_update()).await;
+        Box::pin(self.announce_startup()).await;
 
         loop {
             if self.mention_only {

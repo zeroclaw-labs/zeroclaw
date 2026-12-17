@@ -1390,46 +1390,6 @@ pub async fn run_with_authority(
     let exit = wait_for_exit_signal(reload_rx, ephemeral, socket_client_count);
     tokio::pin!(exit);
 
-    // Delayed startup report to Telegram (previous session + offline gap).
-    {
-        let announce_config = config.clone();
-        neuro_spawn::spawn!(async move {
-            tokio::time::sleep(Duration::from_secs(6)).await;
-            let Some((channel, target)) = crate::ops::telegram_announce_target(&announce_config)
-            else {
-                return;
-            };
-            let report = crate::ops::format_startup_report(&announce_config);
-            let delivery_fut = crate::cron::scheduler::deliver_announcement(
-                &announce_config,
-                &channel,
-                &target,
-                None,
-                &report,
-            );
-            match tokio::time::timeout(Duration::from_secs(30), delivery_fut).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    ::neuro_log::record!(
-                        WARN,
-                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{e}")})),
-                        "startup report delivery failed"
-                    );
-                }
-                Err(_) => {
-                    ::neuro_log::record!(
-                        WARN,
-                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                            .with_outcome(::neuro_log::EventOutcome::Unknown),
-                        "startup report delivery timed out"
-                    );
-                }
-            }
-        });
-    }
-
     let startup_result = if socket_required {
         let socket_startup = await_socket_startup(socket_startup_rx);
         tokio::pin!(socket_startup);
