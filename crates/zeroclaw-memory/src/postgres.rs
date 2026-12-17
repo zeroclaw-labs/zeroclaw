@@ -358,16 +358,17 @@ pub(super) fn quote_identifier(value: &str) -> String {
 }
 
 fn recall_time_filter(since: bool, until: bool, first_placeholder: usize) -> String {
+    // Bind the string bounds as text and let PostgreSQL parse the timestamps.
     match (since, until) {
         (true, true) => format!(
-            " AND m.created_at >= ${first_placeholder}::TIMESTAMPTZ AND m.created_at <= ${}::TIMESTAMPTZ",
+            " AND m.created_at >= ${first_placeholder}::TEXT::TIMESTAMPTZ AND m.created_at <= ${}::TEXT::TIMESTAMPTZ",
             first_placeholder + 1
         ),
         (true, false) => {
-            format!(" AND m.created_at >= ${first_placeholder}::TIMESTAMPTZ")
+            format!(" AND m.created_at >= ${first_placeholder}::TEXT::TIMESTAMPTZ")
         }
         (false, true) => {
-            format!(" AND m.created_at <= ${first_placeholder}::TIMESTAMPTZ")
+            format!(" AND m.created_at <= ${first_placeholder}::TEXT::TIMESTAMPTZ")
         }
         (false, false) => String::new(),
     }
@@ -434,7 +435,6 @@ impl Memory for PostgresMemory {
                 ",
             );
 
-            #[allow(clippy::cast_possible_wrap)]
             let limit_i64 = limit as i64;
 
             let rows = match (since_ref, until_ref) {
@@ -798,7 +798,6 @@ impl Memory for PostgresMemory {
                 ",
             );
 
-            #[allow(clippy::cast_possible_wrap)]
             let limit_i64 = limit as i64;
 
             let rows = match (since_ref, until_ref) {
@@ -855,6 +854,7 @@ impl ::zeroclaw_api::attribution::Attributable for PostgresMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
 
     fn postgres_test_url() -> String {
         std::env::var("ZEROCLAW_TEST_POSTGRES_URL")
@@ -865,22 +865,22 @@ mod tests {
     fn recall_time_filter_qualifies_alias_and_preserves_placeholder_order() {
         let cases = [
             (false, false, 4, ""),
-            (true, false, 4, " AND m.created_at >= $4::TIMESTAMPTZ"),
-            (false, true, 4, " AND m.created_at <= $4::TIMESTAMPTZ"),
+            (true, false, 4, " AND m.created_at >= $4::TEXT::TIMESTAMPTZ"),
+            (false, true, 4, " AND m.created_at <= $4::TEXT::TIMESTAMPTZ"),
             (
                 true,
                 true,
                 4,
-                " AND m.created_at >= $4::TIMESTAMPTZ AND m.created_at <= $5::TIMESTAMPTZ",
+                " AND m.created_at >= $4::TEXT::TIMESTAMPTZ AND m.created_at <= $5::TEXT::TIMESTAMPTZ",
             ),
             (false, false, 5, ""),
-            (true, false, 5, " AND m.created_at >= $5::TIMESTAMPTZ"),
-            (false, true, 5, " AND m.created_at <= $5::TIMESTAMPTZ"),
+            (true, false, 5, " AND m.created_at >= $5::TEXT::TIMESTAMPTZ"),
+            (false, true, 5, " AND m.created_at <= $5::TEXT::TIMESTAMPTZ"),
             (
                 true,
                 true,
                 5,
-                " AND m.created_at >= $5::TIMESTAMPTZ AND m.created_at <= $6::TIMESTAMPTZ",
+                " AND m.created_at >= $5::TEXT::TIMESTAMPTZ AND m.created_at <= $6::TEXT::TIMESTAMPTZ",
             ),
         ];
 
@@ -1070,16 +1070,19 @@ mod tests {
             .unwrap();
 
         runtime.block_on(async {
-            let memory = PostgresMemory::new(
-                "ci",
-                &database_url,
-                &schema.name,
-                "memories",
-                Some(5),
-                Some(false),
-                None,
-            )
-            .unwrap();
+            let reopen = || {
+                PostgresMemory::new(
+                    "ci",
+                    &database_url,
+                    &schema.name,
+                    "memories",
+                    Some(5),
+                    Some(false),
+                    None,
+                )
+                .expect("open PostgreSQL memory backend")
+            };
+            let memory = reopen();
 
             memory
                 .store(
@@ -1090,10 +1093,45 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            drop(memory);
+            let memory = reopen();
             let stored = memory.get("ci_key").await.unwrap().unwrap();
             assert_eq!(stored.content, "PostgreSQL CI value");
+            assert_eq!(stored.category, MemoryCategory::Core);
+            assert_eq!(stored.session_id.as_deref(), Some("ci_session"));
             assert_eq!(memory.count().await.unwrap(), 1);
             assert!(memory.health_check().await);
+
+            memory
+                .store(
+                    "ci_key",
+                    "PostgreSQL CI updated value",
+                    MemoryCategory::Core,
+                    Some("ci_session"),
+                )
+                .await
+                .unwrap();
+            drop(memory);
+            let memory = reopen();
+            let stored = memory.get("ci_key").await.unwrap().unwrap();
+            assert_eq!(stored.content, "PostgreSQL CI updated value");
+            assert_eq!(stored.category, MemoryCategory::Core);
+            assert_eq!(stored.session_id.as_deref(), Some("ci_session"));
+            assert_eq!(memory.count().await.unwrap(), 1);
+
+            let entries = memory
+                .list(Some(&MemoryCategory::Core), Some("ci_session"))
+                .await
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].content, "PostgreSQL CI updated value");
+            assert!(
+                memory
+                    .list(Some(&MemoryCategory::Core), Some("ci_other_session"))
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
 
             let sibling_id = memory.ensure_agent_uuid("sibling").await.unwrap();
             memory
@@ -1128,9 +1166,108 @@ mod tests {
                 .await
                 .unwrap();
             assert!(memory.forget("ci_key").await.unwrap());
+            drop(memory);
+            let memory = reopen();
+            assert!(memory.get("ci_key").await.unwrap().is_none());
             assert_eq!(memory.count().await.unwrap(), 0);
             assert!(!memory.forget("ci_key").await.unwrap());
         });
+    }
+
+    #[test]
+    #[ignore = "requires ZEROCLAW_TEST_POSTGRES_URL"]
+    fn postgres_recall_accepts_text_date_bounds() {
+        let database_url = postgres_test_url();
+        let mut schema = TestSchema::create(&database_url, "recall_dates");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let memory = PostgresMemory::new(
+            "ci",
+            &database_url,
+            &schema.name,
+            "memories",
+            Some(5),
+            Some(false),
+            None,
+        )
+        .unwrap();
+        let default_id = runtime
+            .block_on(memory.ensure_agent_uuid("default"))
+            .unwrap();
+        let sibling_id = runtime
+            .block_on(memory.ensure_agent_uuid("sibling"))
+            .unwrap();
+
+        for (key, day, agent_id) in [
+            ("before", 1, &default_id),
+            ("inside", 2, &default_id),
+            ("after", 3, &default_id),
+            ("sibling", 2, &sibling_id),
+        ] {
+            let stamp = Utc.with_ymd_and_hms(2026, 1, day, 12, 0, 0).unwrap();
+            schema
+                .admin
+                .execute(
+                    &format!(
+                        "INSERT INTO {} (id, key, content, category, created_at, updated_at, agent_id)
+                         VALUES ($1, $1, 'fixture', 'core', $2, $2, $3)",
+                        memory.qualified_table
+                    ),
+                    &[&key, &stamp, agent_id],
+                )
+                .unwrap();
+        }
+
+        let boundary = Some("2026-01-02T07:00:00-05:00");
+        let keys = |entries: Vec<MemoryEntry>| {
+            let mut keys: Vec<_> = entries.into_iter().map(|entry| entry.key).collect();
+            keys.sort_unstable();
+            keys
+        };
+        for (since, until, unscoped, scoped) in [
+            (
+                None,
+                None,
+                &["after", "before", "inside", "sibling"][..],
+                &["after", "before", "inside"][..],
+            ),
+            (
+                boundary,
+                None,
+                &["after", "inside", "sibling"][..],
+                &["after", "inside"][..],
+            ),
+            (
+                None,
+                boundary,
+                &["before", "inside", "sibling"][..],
+                &["before", "inside"][..],
+            ),
+            (
+                boundary,
+                boundary,
+                &["inside", "sibling"][..],
+                &["inside"][..],
+            ),
+        ] {
+            let entries = runtime
+                .block_on(memory.recall("fixture", 10, None, since, until))
+                .unwrap();
+            assert_eq!(keys(entries), unscoped);
+            let entries = runtime
+                .block_on(memory.recall_for_agents(
+                    &[&default_id],
+                    "fixture",
+                    10,
+                    None,
+                    since,
+                    until,
+                ))
+                .unwrap();
+            assert_eq!(keys(entries), scoped);
+        }
     }
 
     #[test]

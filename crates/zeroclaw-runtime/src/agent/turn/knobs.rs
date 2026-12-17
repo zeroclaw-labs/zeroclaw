@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use zeroclaw_config::scattered_types::ContextCompressionConfig;
 use zeroclaw_config::schema::StreamReasoningMode;
 
 /// How to handle max-tool-iteration exhaustion.
@@ -35,6 +36,10 @@ pub struct LoopKnobs {
     /// `SteeringPending` instead of draining, so the message reaches
     /// the model at the next step rather than after the final answer.
     pub yield_to_steering: bool,
+    /// Turn-end summary compaction. Only callers that keep the loop's
+    /// rewritten history for their next turn may set it: a caller that
+    /// rebuilds history from its own store would pay for a summary every turn.
+    pub summary_compaction: Option<SummaryCompaction>,
 }
 
 impl Default for LoopKnobs {
@@ -46,6 +51,31 @@ impl Default for LoopKnobs {
             draft_reasoning: StreamReasoningMode::Status,
             provider_attempt_allowlist: None,
             yield_to_steering: false,
+            summary_compaction: None,
         }
+    }
+}
+
+/// The `context_compression` settings turn-end summary compaction reads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SummaryCompaction {
+    pub threshold_ratio: f64,
+    pub summary_max_chars: usize,
+    pub source_max_chars: usize,
+    pub timeout_secs: u64,
+    pub tool_result_chars: usize,
+}
+
+impl SummaryCompaction {
+    /// `None` unless `context_compression.enabled` is set.
+    #[must_use]
+    pub fn from_config(config: &ContextCompressionConfig) -> Option<Self> {
+        config.enabled.then_some(Self {
+            threshold_ratio: config.threshold_ratio,
+            summary_max_chars: config.summary_max_chars,
+            source_max_chars: config.source_max_chars,
+            timeout_secs: config.timeout_secs,
+            tool_result_chars: config.tool_result_retrim_chars,
+        })
     }
 }

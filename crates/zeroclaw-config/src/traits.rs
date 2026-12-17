@@ -929,8 +929,7 @@ impl ConfigFieldEntry {
 
 #[derive(Debug, Clone, Copy)]
 pub struct NestedOptionEntry {
-    /// snake_case field name on the parent struct (e.g. `"telegram"`,
-    /// `"voice_duplex"`).
+    /// snake_case field name on the parent struct (e.g. `"telegram"`).
     pub field: &'static str,
     /// `true` when the parent struct's field is `Some(_)`.
     pub present: bool,
@@ -945,8 +944,9 @@ pub struct NestedOptionEntry {
 
 /// One row emitted by the `Configurable` derive's `integration_descriptor()`
 /// method on structs annotated with `#[integration(...)]`. Used for nested
-/// toggleable configs (e.g. `BrowserConfig`, `CronConfig`) where the
-/// integration is "active" iff a named bool field on the struct is `true`.
+/// toggleable configs (e.g. `GoogleWorkspaceConfig`, `BrowserConfig`) where the
+/// integration is "active" iff a named bool field (`status_field`) or a named
+/// method (`status_method`) on the struct returns `true`.
 #[derive(Debug, Clone, Copy)]
 pub struct IntegrationDescriptor {
     pub display_name: &'static str,

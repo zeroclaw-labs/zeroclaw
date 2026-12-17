@@ -231,12 +231,13 @@ use crate::tools::scoped;
 use crate::tools::{self, Tool};
 use crate::util::truncate_with_ellipsis;
 use anyhow::{Context, Result};
-use regex::Regex;
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
+#[cfg(test)]
+use std::sync::LazyLock;
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroclaw_api::channel::Channel;
@@ -420,32 +421,36 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     }
 }
 
-/// The approval manager an `agent::run` turn enforces, if any.
+/// The approval manager an `agent::run` turn enforces.
 ///
-/// An interactive run prompts the operator through the CLI. A headless SOP step
-/// turn has nobody to prompt, and it is the non-interactive run this entry point
-/// executes on an unattended trigger: cron, channel ingress, an approval
-/// resume. With no manager at all the approval gate reads every tool as not
-/// requiring approval, so a tool the owning agent's risk profile lists in
-/// `always_ask` ran unattended on exactly that surface. A headless step
-/// therefore gets the fail-closed non-interactive manager built from the owning
-/// agent's own profile: that policy still applies in full, and anything it would
-/// put in front of a person is denied because no person can answer. This is
-/// the same manager channel-driven turns already run under.
+/// An interactive run prompts the operator through the CLI. Every other run of
+/// this entry point is unattended: cron agent jobs, daemon heartbeat phases,
+/// headless SOP steps and `spawn_subagent` children. Nobody can answer a
+/// prompt there, so they get a fail-closed non-interactive manager built from
+/// the owning agent's own profile. That policy still applies in full, and
+/// anything it would put in front of a person (an `always_ask` tool, or a tool
+/// a supervised profile does not auto-approve) is denied.
 ///
-/// Other non-interactive callers keep their existing behavior; this only closes
-/// the unattended SOP step surface.
+/// A headless SOP step keeps the manager it has always had, which passes a
+/// tool's approval on to the command inside it. Every other unattended run gets
+/// the bounded manager: the profile still decides which tools may run, but
+/// auto-approving `shell`, `schedule` or a cron tool does not approve the
+/// command it carries, so that command is checked as if nobody approved it.
+///
+/// A run never goes without a manager: the approval gate reads a missing
+/// manager as "no approval required", which would make the owning agent's
+/// `always_ask` list inert on exactly the runs no one watches.
 fn run_approval_manager(
     interactive: bool,
     headless_sop_step: bool,
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
-) -> Option<ApprovalManager> {
+) -> ApprovalManager {
     if interactive {
-        Some(ApprovalManager::from_risk_profile(risk_profile))
+        ApprovalManager::from_risk_profile(risk_profile)
     } else if headless_sop_step {
-        Some(ApprovalManager::for_non_interactive(risk_profile))
+        ApprovalManager::for_non_interactive(risk_profile)
     } else {
-        None
+        ApprovalManager::for_bounded_non_interactive(risk_profile)
     }
 }
 
@@ -723,7 +728,7 @@ pub(crate) fn merge_sop_step_exclusions(
     excluded: &mut Vec<String>,
     tools_registry: &[Box<dyn Tool>],
     activated_tools: Option<&Arc<std::sync::Mutex<crate::tools::ActivatedToolSet>>>,
-    sop_step_scope: Option<&crate::sop::active_scope::HeadlessStepScope>,
+    sop_step_scope: Option<&dyn crate::ports::sop::StepScopeFilter>,
 ) {
     let Some(scope) = sop_step_scope else {
         return;
@@ -770,21 +775,7 @@ pub fn native_tool_specs_present_for_turn(
     Ok(activated.tool_names().iter().any(|name| !is_excluded(name)))
 }
 
-pub(crate) static IMAGE_DATA_URI_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\[IMAGE:data:[^\]]*\]").expect("static image data URI regex must compile")
-});
-
-fn elide_image_data(content: &str) -> String {
-    IMAGE_DATA_URI_REGEX
-        .replace_all(content, "[IMAGE:<image data elided>]")
-        .into_owned()
-}
-
-pub(crate) fn scrub_for_export(content: &str) -> String {
-    scrub_credentials(&zeroclaw_providers::scrub_secret_patterns(
-        &elide_image_data(content),
-    ))
-}
+pub(crate) use zeroclaw_infra::redact::{IMAGE_DATA_URI_REGEX, scrub_for_export};
 
 pub(crate) fn capture_llm_messages(
     messages: &[ChatMessage],
@@ -838,7 +829,7 @@ pub(crate) fn build_system_prompt_for_turn(
     model_name: &str,
     tool_descs: &[(&str, &str)],
     deferred_section: &str,
-    skills: &[crate::skills::Skill],
+    skills: &[crate::ports::skills::Skill],
     identity_config: Option<&zeroclaw_config::schema::IdentityConfig>,
     bootstrap_max_chars: Option<usize>,
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
@@ -1330,9 +1321,10 @@ pub use super::turn::{
     MemoryPreamble, ModelSwitchCallback, ModelSwitchRequested, PROGRESS_MIN_INTERVAL_MS,
     ProgressEvent, REASONING_FULL_PREFIX, ResolvedAgentExecution, ResolvedIo, ResolvedModelAccess,
     ResolvedRuntimeKnobs, ServedRoute, ServedRouteSink, SopStepReassembly, StreamDelta,
-    THINKING_STATUS_PREFIX, ToolLoop, ToolLoopCancelled, drain_steering_messages,
-    is_model_switch_requested, is_thinking_status_text, is_tool_loop_cancelled, run_tool_call_loop,
-    scrub_credentials, thinking_status_label_round, thinking_status_round, thinking_status_text,
+    SummaryCompaction, THINKING_STATUS_PREFIX, ToolLoop, ToolLoopCancelled,
+    drain_steering_messages, is_model_switch_requested, is_thinking_status_text,
+    is_tool_loop_cancelled, run_tool_call_loop, scrub_credentials, thinking_status_label_round,
+    thinking_status_round, thinking_status_text,
 };
 #[cfg(test)]
 pub(crate) use super::turn::{
@@ -1467,7 +1459,7 @@ pub struct AgentRunOverrides {
     /// turn. Also `Some` on a child run started from inside such a step, which
     /// inherits the step's boundary rather than rebuilding the agent's full
     /// surface. `None` for every ordinary agent run.
-    pub sop_step_scope: Option<crate::sop::active_scope::HeadlessStepScope>,
+    pub sop_step_scope: Option<crate::ports::sop::ActiveStepScopeHandle>,
 }
 
 fn agent_provider_composite(
@@ -1562,9 +1554,9 @@ pub fn run(
     origin: TurnOrigin,
     overrides: AgentRunOverrides,
 ) -> impl std::future::Future<Output = Result<String>> + '_ {
-    run_inner(
+    run_with_capability_source(
         config,
-        None,
+        AgentCapabilitySource::FromConfig(RuntimeCapabilities::config_backed),
         None,
         agent_alias,
         message,
@@ -1604,9 +1596,9 @@ pub async fn run_with_capabilities(
     origin: TurnOrigin,
     overrides: AgentRunOverrides,
 ) -> Result<String> {
-    run_inner(
+    run_with_capability_source(
         config,
-        Some(capabilities),
+        AgentCapabilitySource::Supplied(capabilities),
         principal,
         agent_alias,
         message,
@@ -1623,10 +1615,21 @@ pub async fn run_with_capabilities(
     .await
 }
 
+/// How to obtain capabilities for one agent run.
+pub enum AgentCapabilitySource {
+    /// Reuse a set already assembled by the caller.
+    Supplied(RuntimeCapabilities),
+    /// Build once from the effective configuration after execution admission.
+    FromConfig(fn(&Config) -> RuntimeCapabilities),
+}
+
+/// Run with an application-selected capability source. Admission can replace the
+/// caller's configuration. Resolve the source only after revalidation, alias
+/// checks and per-run restrictions, so it sees the same settings as the turn.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-async fn run_inner(
+pub async fn run_with_capability_source(
     mut config: Config,
-    capabilities: Option<RuntimeCapabilities>,
+    source: AgentCapabilitySource,
     principal: Option<PrincipalId>,
     agent_alias: &str,
     message: Option<String>,
@@ -1663,7 +1666,10 @@ async fn run_inner(
     if overrides.suppress_memory_auto_save {
         config.memory.auto_save = false;
     }
-    let capabilities = capabilities.unwrap_or_else(|| RuntimeCapabilities::config_backed(&config));
+    let capabilities = match source {
+        AgentCapabilitySource::Supplied(capabilities) => capabilities,
+        AgentCapabilitySource::FromConfig(build) => build(&config),
+    };
     let agent = resolved_agent_for_turn(&config, agent_alias)?;
     crate::agent::thinking::validate_thinking_config(&agent.resolved.thinking);
     let risk_profile = config
@@ -1808,16 +1814,14 @@ async fn run_inner(
             == crate::composition::RegistryConstruction::NativeCompat
             && config.sop.runtime_enabled()
         {
-            let (engine, audit) = crate::sop::build_sop_engine_with_capability(
-                config.sop.clone(),
-                &config.decision_models,
-                &config.data_dir,
-                &config.install_root_dir(),
+            match crate::ports::sop::sop_port().build_sop_engine(
+                &config,
                 Arc::clone(&mem),
-                Default::default(),
                 execution_capability.clone(),
-            );
-            (Some(engine), Some(audit))
+            ) {
+                Some((engine, audit)) => (Some(engine), Some(audit)),
+                None => (None, None),
+            }
         } else {
             (None, None)
         };
@@ -1849,7 +1853,7 @@ async fn run_inner(
             principal.as_ref(),
         )?;
         let skills = if construction == crate::composition::RegistryConstruction::NativeCompat {
-            crate::skills::load_skills_for_agent_from_config(&config, agent_alias)
+            crate::ports::skills::skill_port().load_skills_for_agent(&config, agent_alias)
         } else {
             Vec::new()
         };
@@ -2077,7 +2081,9 @@ async fn run_inner(
                 "Delete a memory entry. Use when: memory is incorrect/stale or explicitly requested for removal. Don't use when: impact is uncertain.",
             ),
         ];
-        if crate::skills::skills_require_read_tool(&skills, eff_prompt_injection_mode) {
+        if crate::ports::skills::skill_port()
+            .skills_require_read_tool(&skills, eff_prompt_injection_mode)
+        {
             tool_descs.push((
                 "read_skill",
                 crate::i18n::get_tool_description("read_skill").unwrap_or(
@@ -2193,7 +2199,7 @@ async fn run_inner(
                 &mut excluded,
                 &tools_registry,
                 activated_handle.as_ref(),
-                sop_step_scope.as_ref(),
+                sop_step_scope.as_deref(),
             );
             excluded
         };
@@ -2222,8 +2228,11 @@ async fn run_inner(
         )?;
 
         // ── Approval manager (supervised mode) ───────────────────────
-        let approval_manager =
-            run_approval_manager(interactive, sop_step_scope.is_some(), &risk_profile);
+        let approval_manager = Some(run_approval_manager(
+            interactive,
+            sop_step_scope.is_some(),
+            &risk_profile,
+        ));
         let memory_session_id = session_state_file.as_deref().and_then(|path| {
             let raw = path.to_string_lossy().trim().to_string();
             if raw.is_empty() {
@@ -2295,7 +2304,7 @@ async fn run_inner(
                     &mut excluded,
                     &tools_registry,
                     activated_handle.as_ref(),
-                    sop_step_scope.as_ref(),
+                    sop_step_scope.as_deref(),
                 );
                 excluded
             };
@@ -2329,14 +2338,16 @@ async fn run_inner(
                 .map(|tool| tool.name())
                 .filter(|name| !excluded_tool_names.contains(*name))
                 .collect::<Vec<_>>();
-            if let Some(suggestion) = crate::skills::render_missing_skill_install_suggestion(
-                &effective_msg,
-                &skills,
-                &runtime_capability_names,
-                &config.data_dir,
-                &config.skills.extra_registries,
-                config.skills.install_suggestions.enabled,
-            ) {
+            if let Some(suggestion) = crate::ports::skills::skill_port()
+                .render_missing_skill_install_suggestion(
+                    &effective_msg,
+                    &skills,
+                    &runtime_capability_names,
+                    &config.data_dir,
+                    &config.skills.extra_registries,
+                    config.skills.install_suggestions.enabled,
+                )
+            {
                 final_output = suggestion;
                 if interactive {
                     println!("{final_output}");
@@ -2424,7 +2435,7 @@ async fn run_inner(
                     &mut excluded,
                     &tools_registry,
                     activated_handle.as_ref(),
-                    sop_step_scope.as_ref(),
+                    sop_step_scope.as_deref(),
                 );
                 excluded
             };
@@ -2527,7 +2538,7 @@ async fn run_inner(
                                     suppress: suppress_memory_inject,
                                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                         &config.memory,
-                                        crate::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                                        config.effective_memory_recall_limit(agent_alias),
                                     ),
                                 }),
                                 ingress: IngressContext::from_parts(
@@ -2611,71 +2622,32 @@ async fn run_inner(
             if construction == crate::composition::RegistryConstruction::NativeCompat
                 && config.skills.skill_creation.enabled
             {
-                let tool_calls = crate::skills::creator::extract_tool_calls_from_history(&history);
-                if tool_calls.len() >= 2 {
-                    let creator = crate::skills::creator::SkillCreator::new(
-                        config.data_dir.clone(),
-                        config.skills.skill_creation.clone(),
-                    );
-                    // Opt-in reflection synthesizes a `SKILL.md` from a bounded
-                    // slice of the execution; it falls back to `SKILL.toml`
-                    // internally when the provider call or its output is
-                    // unusable. Default path stays the deterministic generator.
-                    let creation_result = if config.skills.skill_creation.reflection_enabled {
-                        TOOL_LOOP_COST_TRACKING_CONTEXT
-                            .scope(
-                                cost_tracking_context.clone(),
-                                creator.create_from_execution_reflected(
-                                    &msg,
-                                    &tool_calls,
-                                    &response,
-                                    None,
-                                    &provider_name,
-                                    model_provider.as_ref(),
-                                    &model_name,
-                                ),
-                            )
-                            .await
-                    } else {
-                        creator.create_from_execution(&msg, &tool_calls, None).await
-                    };
-                    match creation_result {
-                        Ok(Some(slug)) => {
-                            ::zeroclaw_log::record!(
-                                INFO,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Register
-                                )
-                                .with_category(::zeroclaw_log::EventCategory::Agent)
-                                .with_attrs(::serde_json::json!({"slug": slug})),
-                                "Auto-created skill from execution"
-                            );
-                        }
-                        Ok(None) => {
-                            ::zeroclaw_log::record!(
-                                DEBUG,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Skip
-                                )
-                                .with_category(::zeroclaw_log::EventCategory::Agent),
-                                "Skill creation skipped (duplicate or disabled)"
-                            );
-                        }
-                        Err(e) => ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Fail
-                            )
-                            .with_category(::zeroclaw_log::EventCategory::Agent)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                            "Skill creation failed"
+                let known_tool_names: HashSet<String> =
+                    crate::agent::turn::collect_callable_tool_names(
+                        &tools_registry,
+                        activated_handle.as_ref(),
+                    )
+                    .into_iter()
+                    .map(|name| name.to_ascii_lowercase())
+                    .collect();
+                TOOL_LOOP_COST_TRACKING_CONTEXT
+                    .scope(
+                        cost_tracking_context.clone(),
+                        crate::ports::skills::skill_port().maybe_create_skill_from_turn(
+                            crate::ports::skills::SkillCreationRequest {
+                                config: &config,
+                                agent_alias,
+                                message: &msg,
+                                response: &response,
+                                history: &history,
+                                known_tool_names: &known_tool_names,
+                                provider_name: &provider_name,
+                                model_provider: model_provider.as_ref(),
+                                model_name: &model_name,
+                            },
                         ),
-                    }
-                }
+                    )
+                    .await;
             }
             // Emit the user-visible response before any background work so the
             // skill-review fork can never delay the user's answer.
@@ -2689,35 +2661,24 @@ async fn run_inner(
             if construction == crate::composition::RegistryConstruction::NativeCompat
                 && config.skills.skill_improvement.enabled
             {
-                let review_workspace = config.agent_workspace_dir(agent_alias);
-                let review_config = config.skills.skill_improvement.clone();
-                let failed_slugs: Vec<String> =
-                    crate::skills::improver::extract_skill_executions_from_history(&history)
-                        .into_iter()
-                        .filter_map(|(slug, ok)| if ok { None } else { Some(slug) })
-                        .collect();
                 TOOL_LOOP_COST_TRACKING_CONTEXT
                     .scope(
                         cost_tracking_context.clone(),
-                        crate::skills::review::maybe_run_skill_review(
-                            Some(&config),
-                            review_workspace,
-                            review_config,
-                            config.skills.allow_scripts,
-                            history.clone(),
-                            failed_slugs,
-                            model_provider.as_ref(),
-                            &provider_name,
-                            &model_name,
-                            effective_temperature,
-                            observer.as_ref(),
-                            &config.multimodal,
-                            &config.pacing,
-                            agent.resolved.max_tool_result_chars,
-                            agent.resolved.effective_context_budget(),
-                            None, // cancellation_token — no parent token in single-shot run
-                            Some(agent_alias),
-                            Some(&bound_capabilities),
+                        crate::ports::skills::skill_port().maybe_review_skills_after_turn(
+                            crate::ports::skills::SkillReviewRequest {
+                                config: &config,
+                                agent_alias,
+                                history: history.clone(),
+                                model_provider: model_provider.as_ref(),
+                                provider_name: &provider_name,
+                                model_name: &model_name,
+                                effective_temperature,
+                                observer: observer.as_ref(),
+                                max_tool_result_chars: agent.resolved.max_tool_result_chars,
+                                effective_context_budget: agent.resolved.effective_context_budget(),
+                                cancellation_token: None, // no parent token in single-shot run
+                                bound_capabilities: Some(&bound_capabilities),
+                            },
                         ),
                     )
                     .await;
@@ -2923,7 +2884,7 @@ async fn run_inner(
                         &mut excluded,
                         &tools_registry,
                         activated_handle.as_ref(),
-                        sop_step_scope.as_ref(),
+                        sop_step_scope.as_deref(),
                     );
                     excluded
                 };
@@ -2935,14 +2896,16 @@ async fn run_inner(
                     .map(|tool| tool.name())
                     .filter(|name| !excluded_tool_names.contains(*name))
                     .collect::<Vec<_>>();
-                if let Some(suggestion) = crate::skills::render_missing_skill_install_suggestion(
-                    &effective_input,
-                    &skills,
-                    &runtime_capability_names,
-                    &config.data_dir,
-                    &config.skills.extra_registries,
-                    config.skills.install_suggestions.enabled,
-                ) {
+                if let Some(suggestion) = crate::ports::skills::skill_port()
+                    .render_missing_skill_install_suggestion(
+                        &effective_input,
+                        &skills,
+                        &runtime_capability_names,
+                        &config.data_dir,
+                        &config.skills.extra_registries,
+                        config.skills.install_suggestions.enabled,
+                    )
+                {
                     final_output = suggestion;
                     if let Err(e) = zeroclaw_api::channel::Channel::send(
                         &*cli,
@@ -3159,6 +3122,10 @@ async fn run_inner(
                                             knobs: &LoopKnobs {
                                                 provider_attempt_allowlist:
                                                     active_effort_provider_refs.clone(),
+                                                summary_compaction:
+                                                    SummaryCompaction::from_config(
+                                                        &agent.resolved.context_compression,
+                                                    ),
                                                 ..LoopKnobs::default()
                                             },
                                         },
@@ -3191,7 +3158,7 @@ async fn run_inner(
                                         suppress: suppress_memory_inject,
                                         cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                             &config.memory,
-                                            crate::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                                            config.effective_memory_recall_limit(agent_alias),
                                         ),
                                     }),
                                     ingress: IngressContext::from_parts(
@@ -3540,6 +3507,7 @@ pub(crate) fn process_message_shared<'a>(
         origin,
         None,
         internal_principal,
+        Vec::new(),
     )
 }
 
@@ -3570,6 +3538,7 @@ pub fn process_message_with_capabilities<'a>(
         origin,
         None,
         internal_principal,
+        Vec::new(),
     )
 }
 
@@ -3599,6 +3568,7 @@ pub(crate) fn process_message_shared_with_capabilities<'a>(
         origin,
         execution_admission,
         internal_principal,
+        Vec::new(),
     )
 }
 
@@ -3715,6 +3685,7 @@ pub(crate) async fn process_message_shared_with_live_config_and_admission_and_pr
         origin,
         execution_admission,
         internal_principal,
+        Vec::new(),
     )
     .await
 }
@@ -3761,6 +3732,36 @@ pub async fn process_message_with_live_config_and_admission(
         origin,
         execution_admission,
         None,
+        Vec::new(),
+    )
+    .await
+}
+
+/// [`process_message_with_live_config_and_admission`] that seeds the turn with a
+/// caller-supplied prior transcript (gateway webhook / dashboard resume) so the
+/// provider sees earlier turns instead of a one-shot prompt.
+pub async fn process_message_with_live_config_and_admission_and_history(
+    config: Config,
+    live_config: zeroclaw_config::live::LiveConfigHandle,
+    agent_alias: &str,
+    message: &str,
+    session_id: Option<&str>,
+    origin: TurnOrigin,
+    execution_admission: Option<AgentExecutionAdmission>,
+    prior_history: Vec<ChatMessage>,
+) -> Result<String> {
+    process_message_inner(
+        Arc::new(config),
+        Some(live_config),
+        None,
+        None,
+        agent_alias,
+        message,
+        session_id,
+        origin,
+        execution_admission,
+        None,
+        prior_history,
     )
     .await
 }
@@ -3778,6 +3779,7 @@ async fn process_message_inner(
     origin: TurnOrigin,
     execution_admission: Option<AgentExecutionAdmission>,
     internal_principal: Option<zeroclaw_api::ingress::InternalPrincipal>,
+    prior_history: Vec<ChatMessage>,
 ) -> Result<String> {
     use ::zeroclaw_log::Instrument;
     if let Some(admission) = execution_admission.as_ref() {
@@ -3903,16 +3905,14 @@ async fn process_message_inner(
             == crate::composition::RegistryConstruction::NativeCompat
             && config.sop.runtime_enabled()
         {
-            let (engine, audit) = crate::sop::build_sop_engine_with_capability(
-                config.sop.clone(),
-                &config.decision_models,
-                &config.data_dir,
-                &config.install_root_dir(),
+            match crate::ports::sop::sop_port().build_sop_engine(
+                &config,
                 Arc::clone(&mem),
-                Default::default(),
                 execution_capability.clone(),
-            );
-            (Some(engine), Some(audit))
+            ) {
+                Some((engine, audit)) => (Some(engine), Some(audit)),
+                None => (None, None),
+            }
         } else {
             (None, None)
         };
@@ -3942,7 +3942,7 @@ async fn process_message_inner(
             principal.as_ref(),
         )?;
         let skills = if construction == crate::composition::RegistryConstruction::NativeCompat {
-            crate::skills::load_skills_for_agent_from_config(&config, agent_alias)
+            crate::ports::skills::skill_port().load_skills_for_agent(&config, agent_alias)
         } else {
             Vec::new()
         };
@@ -4096,7 +4096,9 @@ async fn process_message_inner(
             ("screenshot", "Capture a screenshot."),
             ("image_info", "Read image metadata."),
         ];
-        if crate::skills::skills_require_read_tool(&skills, eff_prompt_injection_mode) {
+        if crate::ports::skills::skill_port()
+            .skills_require_read_tool(&skills, eff_prompt_injection_mode)
+        {
             tool_descs.push((
                 "read_skill",
                 "Load the full source for an available skill by name.",
@@ -4287,14 +4289,16 @@ async fn process_message_inner(
 
         let effective_msg_ref = effective_message.as_str();
         let runtime_capability_names: Vec<&str> = effective_tool_names.iter().copied().collect();
-        if let Some(suggestion) = crate::skills::render_missing_skill_install_suggestion(
-            effective_msg_ref,
-            &skills,
-            &runtime_capability_names,
-            &config.data_dir,
-            &config.skills.extra_registries,
-            config.skills.install_suggestions.enabled,
-        ) {
+        if let Some(suggestion) = crate::ports::skills::skill_port()
+            .render_missing_skill_install_suggestion(
+                effective_msg_ref,
+                &skills,
+                &runtime_capability_names,
+                &config.data_dir,
+                &config.skills.extra_registries,
+                config.skills.install_suggestions.enabled,
+            )
+        {
             return Ok(suggestion);
         }
 
@@ -4334,12 +4338,19 @@ async fn process_message_inner(
             format!("{context}[{now}] {effective_message}")
         };
 
-        let mut history = vec![
-            ChatMessage::system(&system_prompt),
-            ChatMessage::user(&enriched),
-        ];
-        // One-shot transcript: no prior trim ran, so no crumb exists.
-        let mut history_has_trim_breadcrumb = false;
+        let mut history = Vec::with_capacity(prior_history.len() + 2);
+        // A restored webhook/gateway transcript may already carry the synthetic
+        // trim breadcrumb as its leading message (the durable transcript has no
+        // system rows), so derive provenance from it exactly like the
+        // orchestrator's hydration does. A fresh (no-prior) turn stays one-shot
+        // with no crumb.
+        let mut history_has_trim_breadcrumb = prior_history.first().is_some_and(|first| {
+            first.role == "user"
+                && crate::agent::history::is_history_trim_breadcrumb_text(&first.content)
+        });
+        history.push(ChatMessage::system(&system_prompt));
+        history.extend(prior_history);
+        history.push(ChatMessage::user(&enriched));
         let mut excluded_tools = compute_excluded_mcp_tools(
             &tools_registry,
             &agent.resolved.tool_filter_groups,
@@ -4415,7 +4426,7 @@ async fn process_message_inner(
                         suppress: false,
                         cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                             &config.memory,
-                            crate::agent::memory_inject::DEFAULT_RECALL_LIMIT,
+                            config.effective_memory_recall_limit(agent_alias),
                         ),
                     }),
                     Some(agent_alias),
@@ -4640,7 +4651,6 @@ mod tests {
         Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
     };
     use zeroclaw_providers::{ChatMessage, ToolCall};
-    use zeroclaw_tool_call_parser::parse_tool_calls;
 
     fn test_context_limits(
         context_token_budget: usize,
@@ -6279,28 +6289,28 @@ mod tests {
         }
     }
 
-    /// A headless SOP step runs non-interactively on an unattended trigger. It
-    /// must still enforce the owning agent's approval policy: a tool that policy
-    /// lists in `always_ask` is denied before its implementation runs, because
-    /// no operator can answer the prompt. Full autonomy isolates the rule under
-    /// test, so the only thing that can stop the guarded tool is `always_ask`,
-    /// and an unguarded tool in the same turn still runs.
+    /// An unattended run (cron agent job, heartbeat phase, headless SOP step,
+    /// `spawn_subagent` child) must still enforce the owning agent's approval
+    /// policy: a tool that policy lists in `always_ask` is denied before its
+    /// implementation runs, because no operator can answer the prompt. Full
+    /// autonomy isolates the rule under test, so the only thing that can stop
+    /// the guarded tool is `always_ask`, and an unguarded tool in the same turn
+    /// still runs.
     #[tokio::test]
-    async fn a_headless_sop_step_denies_an_always_ask_tool_before_it_runs() {
+    async fn an_unattended_run_denies_an_always_ask_tool_before_it_runs() {
         let profile = zeroclaw_config::schema::RiskProfileConfig {
             level: zeroclaw_config::policy::AutonomyLevel::Full,
             always_ask: vec!["guarded_write".to_string()],
             ..zeroclaw_config::schema::RiskProfileConfig::default()
         };
         assert!(
-            run_approval_manager(false, false, &profile).is_none(),
-            "ordinary non-interactive runs keep their existing behavior"
+            !run_approval_manager(true, false, &profile).is_non_interactive(),
+            "an interactive run keeps the operator prompt"
         );
-        let manager = run_approval_manager(false, true, &profile)
-            .expect("a headless SOP step turn must carry an approval manager");
+        let manager = run_approval_manager(false, false, &profile);
         assert!(
             manager.is_non_interactive(),
-            "a headless step has nobody to prompt, so its manager must fail closed"
+            "an unattended run has nobody to prompt, so its manager must fail closed"
         );
 
         let turn_id = uuid::Uuid::new_v4().to_string();
@@ -6393,6 +6403,55 @@ mod tests {
             1,
             "a tool the policy does not guard still runs under the fail-closed manager"
         );
+    }
+
+    /// On a supervised profile an unattended run follows the same rule as a
+    /// channel turn: auto-approved tools run, and a tool the profile would
+    /// prompt for is a prompt nobody can answer.
+    #[test]
+    fn an_unattended_supervised_run_prompts_for_tools_outside_auto_approve() {
+        let profile = zeroclaw_config::schema::RiskProfileConfig {
+            level: zeroclaw_config::policy::AutonomyLevel::Supervised,
+            auto_approve: vec!["plain_read".to_string()],
+            always_ask: vec!["guarded_write".to_string()],
+            ..zeroclaw_config::schema::RiskProfileConfig::default()
+        };
+        let manager = run_approval_manager(false, false, &profile);
+        assert!(manager.is_non_interactive());
+        assert_eq!(
+            manager.approval_requirement("plain_read"),
+            crate::approval::ApprovalRequirement::Approved
+        );
+        assert_eq!(
+            manager.approval_requirement("unlisted_write"),
+            crate::approval::ApprovalRequirement::Prompt
+        );
+        assert_eq!(
+            manager.approval_requirement("guarded_write"),
+            crate::approval::ApprovalRequirement::Prompt
+        );
+    }
+
+    /// A tool's approval covers the command inside it (`shell`, `schedule`,
+    /// the cron tools) only where it did before: on interactive runs and
+    /// headless SOP steps. Any other unattended run still lets the profile
+    /// decide which tools may run, but auto-approving a tool does not approve
+    /// the command it carries.
+    #[test]
+    fn only_interactive_runs_and_sop_steps_pass_tool_approval_to_commands() {
+        let profile = zeroclaw_config::schema::RiskProfileConfig::default();
+
+        let interactive = run_approval_manager(true, false, &profile);
+        assert!(!interactive.is_non_interactive());
+        assert!(interactive.propagates_runtime_command_approval());
+
+        let sop_step = run_approval_manager(false, true, &profile);
+        assert!(sop_step.is_non_interactive());
+        assert!(sop_step.propagates_runtime_command_approval());
+
+        let unattended = run_approval_manager(false, false, &profile);
+        assert!(unattended.is_non_interactive());
+        assert!(!unattended.propagates_runtime_command_approval());
     }
 
     struct CountingTool {
@@ -11924,7 +11983,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_tool_call_loop_falls_back_after_repeated_malformed_tool_protocol() {
+    async fn run_tool_call_loop_fails_after_repeated_malformed_tool_protocol() {
         let turn_id = uuid::Uuid::new_v4().to_string();
         let provider = ScriptedModelProvider::from_text_responses(vec![
             r#"{"toolcalls":[{"call_id":"call_1","arguments":{"value":"X"}}]}"#,
@@ -12004,13 +12063,9 @@ mod tests {
             turn_id: &turn_id,
         })
         .await
-        .expect("malformed tool protocol should return a safe fallback");
+        .expect_err("malformed tool protocol exhaustion must fail the turn");
 
-        assert_eq!(
-            result,
-            crate::i18n::get_required_cli_string("channel-runtime-malformed-tool-output")
-        );
-        assert!(!result.contains("toolcalls"));
+        assert!(result.is::<crate::agent::turn::MalformedToolProtocolExhausted>());
         assert_eq!(
             invocations.load(Ordering::SeqCst),
             0,
@@ -12024,6 +12079,12 @@ mod tests {
 
         let fallback =
             crate::i18n::get_required_cli_string("channel-runtime-malformed-tool-output");
+        assert!(!fallback.contains("toolcalls"));
+        assert_eq!(
+            history.last().map(|message| message.content.as_str()),
+            Some(fallback.as_str()),
+            "the safe diagnostic must remain in conversation history"
+        );
         let mut event_chunks = Vec::new();
         while let Some(event) = event_rx.recv().await {
             if let zeroclaw_api::agent::TurnEvent::Chunk { delta } = event {
@@ -16718,89 +16779,6 @@ This is an example, not an invocation."#;
         assert_eq!(strip_think_tags("plain text"), "plain text");
     }
 
-    #[test]
-    fn parse_tool_calls_strips_think_before_tool_call() {
-        // Qwen regression: <think> tags before <tool_call> tags should be
-        // stripped, allowing the tool call to be parsed correctly.
-        let response = "<think>I need to list files to understand the project</think>\n<tool_call>\n{\"name\":\"shell\",\"arguments\":{\"command\":\"ls\"}}\n</tool_call>";
-        let (text, calls) = parse_tool_calls(response);
-        assert_eq!(
-            calls.len(),
-            1,
-            "should parse tool call after stripping think tags"
-        );
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(
-            calls[0].arguments.get("command").unwrap().as_str().unwrap(),
-            "ls"
-        );
-        assert!(text.is_empty(), "think content should not appear as text");
-    }
-
-    #[test]
-    fn parse_tool_calls_strips_think_only_returns_empty() {
-        // When response is only <think> tags with no tool calls, should
-        // return empty text and no calls.
-        let response = "<think>Just thinking, no action needed</think>";
-        let (text, calls) = parse_tool_calls(response);
-        assert!(calls.is_empty());
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_handles_qwen_think_with_multiple_tool_calls() {
-        let response = "<think>I need to check two things</think>\n<tool_call>\n{\"name\":\"shell\",\"arguments\":{\"command\":\"date\"}}\n</tool_call>\n<tool_call>\n{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}}\n</tool_call>";
-        let (_, calls) = parse_tool_calls(response);
-        assert_eq!(calls.len(), 2);
-        assert_eq!(
-            calls[0].arguments.get("command").unwrap().as_str().unwrap(),
-            "date"
-        );
-        assert_eq!(
-            calls[1].arguments.get("command").unwrap().as_str().unwrap(),
-            "pwd"
-        );
-    }
-
-    #[test]
-    fn strip_tool_result_blocks_preserves_clean_text() {
-        let input = "Hello, this is a normal response.";
-        assert_eq!(strip_tool_result_blocks(input), input);
-    }
-
-    #[test]
-    fn strip_tool_result_blocks_returns_empty_for_only_tags() {
-        let input = "<tool_result name=\"memory_recall\" status=\"ok\">\n{}\n</tool_result>";
-        assert_eq!(strip_tool_result_blocks(input), "");
-    }
-
-    #[test]
-    fn parse_tool_calls_handles_empty_tool_calls_array() {
-        // Recovery: Empty tool_calls array returns original response (no tool parsing)
-        let response = r#"{"content": "Hello", "tool_calls": []}"#;
-        let (text, calls) = parse_tool_calls(response);
-        // When tool_calls is empty, the entire JSON is returned as text
-        assert!(text.contains("Hello"));
-        assert!(calls.is_empty());
-    }
-
-    #[test]
-    fn detect_tool_call_parse_issue_flags_malformed_payloads() {
-        let response =
-            "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}</tool_call>";
-        let issue = detect_tool_call_parse_issue(response, &[]);
-        assert!(
-            issue.is_some(),
-            "malformed tool payload should be flagged for diagnostics"
-        );
-    }
-
-    #[test]
-    fn detect_tool_call_parse_issue_ignores_normal_text() {
-        let issue = detect_tool_call_parse_issue("Thanks, done.", &[]);
-        assert!(issue.is_none());
-    }
-
     // ═══════════════════════════════════════════════════════════════════════
     // Recovery Tests - History Management
     // ═══════════════════════════════════════════════════════════════════════
@@ -16859,137 +16837,6 @@ This is an example, not an invocation."#;
     #[test]
     fn constants_bounds_are_compile_time_checked() {
         // Bounds are enforced by the const assertions above.
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // Recovery Tests - Tool Call Value Parsing
-
-    #[test]
-    fn parse_tool_calls_handles_unclosed_tool_call_tag() {
-        let response = "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}}\nDone";
-        let (text, calls) = parse_tool_calls(response);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "pwd");
-        assert_eq!(text, "Done");
-    }
-
-    // ─────────────────────────────────────────────────────────────────────
-    // TG4 (inline): parse_tool_calls robustness — malformed/edge-case inputs
-    // Prevents: Pattern 4 issues
-    // ─────────────────────────────────────────────────────────────────────
-
-    #[test]
-    fn parse_tool_calls_empty_input_returns_empty() {
-        let (text, calls) = parse_tool_calls("");
-        assert!(calls.is_empty(), "empty input should produce no tool calls");
-        assert!(text.is_empty(), "empty input should produce no text");
-    }
-
-    #[test]
-    fn parse_tool_calls_whitespace_only_returns_empty_calls() {
-        let (text, calls) = parse_tool_calls("   \n\t  ");
-        assert!(calls.is_empty());
-        assert!(text.is_empty() || text.trim().is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_nested_xml_tags_handled() {
-        // Double-wrapped tool call should still parse the inner call
-        let response = r#"<tool_call><tool_call>{"name":"echo","arguments":{"msg":"hi"}}</tool_call></tool_call>"#;
-        let (_text, calls) = parse_tool_calls(response);
-        // Should find at least one tool call
-        assert!(
-            !calls.is_empty(),
-            "nested XML tags should still yield at least one tool call"
-        );
-    }
-
-    #[test]
-    fn parse_tool_calls_truncated_json_no_panic() {
-        // Incomplete JSON inside tool_call tags
-        let response = r#"<tool_call>{"name":"shell","arguments":{"command":"ls"</tool_call>"#;
-        let (_text, _calls) = parse_tool_calls(response);
-        // Should not panic — graceful handling of truncated JSON
-    }
-
-    #[test]
-    fn parse_tool_calls_empty_json_object_in_tag() {
-        let response = "<tool_call>{}</tool_call>";
-        let (_text, calls) = parse_tool_calls(response);
-        // Empty JSON object has no name field — should not produce valid tool call
-        assert!(
-            calls.is_empty(),
-            "empty JSON object should not produce a tool call"
-        );
-    }
-
-    #[test]
-    fn parse_tool_calls_closing_tag_only_returns_text() {
-        let response = "Some text </tool_call> more text";
-        let (text, calls) = parse_tool_calls(response);
-        assert!(
-            calls.is_empty(),
-            "closing tag only should not produce calls"
-        );
-        assert!(
-            !text.is_empty(),
-            "text around orphaned closing tag should be preserved"
-        );
-    }
-
-    #[test]
-    fn parse_tool_calls_very_large_arguments_no_panic() {
-        let large_arg = "x".repeat(100_000);
-        let response = format!(
-            r#"<tool_call>{{"name":"echo","arguments":{{"message":"{}"}}}}</tool_call>"#,
-            large_arg
-        );
-        let (_text, calls) = parse_tool_calls(&response);
-        assert_eq!(calls.len(), 1, "large arguments should still parse");
-        assert_eq!(calls[0].name, "echo");
-    }
-
-    #[test]
-    fn parse_tool_calls_special_characters_in_arguments() {
-        let response = r#"<tool_call>{"name":"echo","arguments":{"message":"hello \"world\" <>&'\n\t"}}</tool_call>"#;
-        let (_text, calls) = parse_tool_calls(response);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "echo");
-    }
-
-    #[test]
-    fn parse_tool_calls_text_with_embedded_json_not_extracted() {
-        // Raw JSON without any tags should NOT be extracted as a tool call
-        let response = r#"Here is some data: {"name":"echo","arguments":{"message":"hi"}} end."#;
-        let (_text, calls) = parse_tool_calls(response);
-        assert!(
-            calls.is_empty(),
-            "raw JSON in text without tags should not be extracted"
-        );
-    }
-
-    #[test]
-    fn parse_tool_calls_multiple_formats_mixed() {
-        // Mix of text and properly tagged tool call
-        let response = r#"I'll help you with that.
-
-<tool_call>
-{"name":"shell","arguments":{"command":"echo hello"}}
-</tool_call>
-
-Let me check the result."#;
-        let (text, calls) = parse_tool_calls(response);
-        assert_eq!(
-            calls.len(),
-            1,
-            "should extract one tool call from mixed content"
-        );
-        assert_eq!(calls[0].name, "shell");
-        assert!(
-            text.contains("help you"),
-            "text before tool call should be preserved"
-        );
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -17893,98 +17740,6 @@ Let me check the result."#;
         );
     }
 
-    // ── Cross-Alias & GLM Shortened Body Tests ──────────────────────────
-
-    #[test]
-    fn parse_tool_calls_cross_alias_close_tag_with_json() {
-        // <tool_call> opened but closed with </invoke> — JSON body
-        let input = r#"<tool_call>{"name": "shell", "arguments": {"command": "ls"}}</invoke>"#;
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "ls");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_cross_alias_close_tag_with_glm_shortened() {
-        // <tool_call>shell>uname -a</invoke> — GLM shortened inside cross-alias tags
-        let input = "<tool_call>shell>uname -a</invoke>";
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "uname -a");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_glm_shortened_body_in_matched_tags() {
-        // <tool_call>shell>pwd</tool_call> — GLM shortened in matched tags
-        let input = "<tool_call>shell>pwd</tool_call>";
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "pwd");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_glm_yaml_style_in_tags() {
-        // <tool_call>shell>\ncommand: date\napproved: true</invoke>
-        let input = "<tool_call>shell>\ncommand: date\napproved: true</invoke>";
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "date");
-        assert_eq!(calls[0].arguments["approved"], true);
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_attribute_style_in_tags() {
-        // <tool_call>shell command="date" /></tool_call>
-        let input = r#"<tool_call>shell command="date" /></tool_call>"#;
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "date");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_file_read_shortened_in_cross_alias() {
-        // <tool_call>file_read path=".env" /></invoke>
-        let input = r#"<tool_call>file_read path=".env" /></invoke>"#;
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "file_read");
-        assert_eq!(calls[0].arguments["path"], ".env");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_unclosed_glm_shortened_no_close_tag() {
-        // <tool_call>shell>ls -la (no close tag at all)
-        let input = "<tool_call>shell>ls -la";
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "ls -la");
-        assert!(text.is_empty());
-    }
-
-    #[test]
-    fn parse_tool_calls_text_before_cross_alias() {
-        // Text before and after cross-alias tool call
-        let input = "Let me check that.\n<tool_call>shell>uname -a</invoke>\nDone.";
-        let (text, calls) = parse_tool_calls(input);
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "shell");
-        assert_eq!(calls[0].arguments["command"], "uname -a");
-        assert!(text.contains("Let me check that."));
-        assert!(text.contains("Done."));
-    }
-
     // ═══════════════════════════════════════════════════════════════════════
     // reasoning_content pass-through tests for history builders
     // ═══════════════════════════════════════════════════════════════════════
@@ -18014,39 +17769,6 @@ Let me check the result."#;
         }];
         let result = build_native_assistant_history("answer", &calls, None);
         let parsed: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert_eq!(parsed["content"].as_str(), Some("answer"));
-        assert!(parsed.get("reasoning_content").is_none());
-    }
-
-    #[test]
-    fn build_native_assistant_history_from_parsed_calls_includes_reasoning_content() {
-        let calls = vec![ParsedToolCall {
-            name: "shell".into(),
-            arguments: serde_json::json!({"command": "pwd"}),
-            tool_call_id: Some("call_2".into()),
-        }];
-        let result = build_native_assistant_history_from_parsed_calls(
-            "answer",
-            &calls,
-            Some("deep thought"),
-        );
-        assert!(result.is_some());
-        let parsed: serde_json::Value = serde_json::from_str(result.as_deref().unwrap()).unwrap();
-        assert_eq!(parsed["content"].as_str(), Some("answer"));
-        assert_eq!(parsed["reasoning_content"].as_str(), Some("deep thought"));
-        assert!(parsed["tool_calls"].is_array());
-    }
-
-    #[test]
-    fn build_native_assistant_history_from_parsed_calls_omits_reasoning_content_when_none() {
-        let calls = vec![ParsedToolCall {
-            name: "shell".into(),
-            arguments: serde_json::json!({"command": "pwd"}),
-            tool_call_id: Some("call_2".into()),
-        }];
-        let result = build_native_assistant_history_from_parsed_calls("answer", &calls, None);
-        assert!(result.is_some());
-        let parsed: serde_json::Value = serde_json::from_str(result.as_deref().unwrap()).unwrap();
         assert_eq!(parsed["content"].as_str(), Some("answer"));
         assert!(parsed.get("reasoning_content").is_none());
     }
@@ -19370,6 +19092,138 @@ Let me check the result."#;
         assert_eq!(
             usage_events,
             vec![(Some(60), Some(4), false), (Some(80), Some(7), true),]
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_compaction_runs_on_estimate_when_final_response_has_no_usage() {
+        // Both the final answer and the summary reply carry `usage: None`.
+        let provider = ScriptedModelProvider::from_text_responses(vec![
+            "final answer",
+            "## Goal\nearlier work",
+        ]);
+        let remaining = Arc::clone(&provider.responses);
+        let observer = NoopObserver;
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+        let mut history = vec![ChatMessage::system("system")];
+        for n in 0..6 {
+            history.push(ChatMessage::user(format!(
+                "question {n} {}",
+                "q".repeat(600)
+            )));
+            history.push(ChatMessage::assistant(format!(
+                "answer {n} {}",
+                "a".repeat(600)
+            )));
+        }
+        history.push(ChatMessage::user("current question"));
+        let budget = 3_000;
+        let estimated = crate::agent::history::estimate_history_tokens(&history);
+        assert!(
+            estimated > budget / 2 && estimated < budget,
+            "history must pass the trigger without needing a budget trim: {estimated}"
+        );
+        let knobs = LoopKnobs {
+            summary_compaction: Some(SummaryCompaction {
+                threshold_ratio: 0.5,
+                summary_max_chars: 400,
+                source_max_chars: 50_000,
+                timeout_secs: 0,
+                tool_result_chars: 2_000,
+            }),
+            ..LoopKnobs::default()
+        };
+        let mut crumb = false;
+
+        let result = run_tool_call_loop(ToolLoop {
+            parent_agent_alias: None,
+            served_route_sink: None,
+            sop_reassembly: None,
+            capability_binding: None,
+            exec: ResolvedAgentExecution {
+                model_access: ResolvedModelAccess {
+                    model_provider: &provider,
+                    provider_name: "scripted",
+                    model: "test-model",
+                    dispatch_model: "test-model",
+                    temperature: Some(0.0),
+                },
+                tools_registry: &crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                    vec![],
+                ),
+                observer: &observer,
+                silent: true,
+                approval: None,
+                multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                config: None,
+                max_tool_iterations: 2,
+                hooks: None,
+                excluded_tools: &[],
+                dedup_exempt_tools: &[],
+                activated_tools: None,
+                model_switch_callback: None,
+                pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                strict_tool_parsing: false,
+                parallel_tools: false,
+                max_tool_result_chars: 0,
+                keep_tool_context_turns: 2,
+                context_limits: zeroclaw_config::schema::ResolvedContextLimits {
+                    model_context_window: 128_000,
+                    context_token_budget: budget,
+                    model_context_window_source:
+                        zeroclaw_config::schema::ModelContextWindowSource::Configured,
+                },
+                context_limits_resolver: None,
+                receipt_generator: None,
+                knobs: &knobs,
+                security: None,
+            },
+            history: &mut history,
+            history_has_trim_breadcrumb: &mut crumb,
+            injected_memory_preamble: &mut None,
+            channel_name: "test",
+            channel_reply_target: None,
+            cancellation_token: None,
+            on_delta: None,
+            shared_budget: None,
+            channel: None,
+            collected_receipts: None,
+            event_tx: Some(event_tx),
+            steering: None,
+            new_messages_out: None,
+            image_cache: None,
+            memory: None,
+            ingress: IngressContext::sub_turn(),
+            agent_alias: None,
+            turn_id: "summary-without-usage-test",
+        })
+        .await
+        .expect("tool loop should complete");
+
+        assert_eq!(result, "final answer");
+        assert!(
+            remaining.lock().unwrap().is_empty(),
+            "the summary call must be made"
+        );
+        assert!(crumb, "the summary occupies the breadcrumb slot");
+        assert_eq!(history[0].role, "system");
+        assert!(
+            history[1]
+                .content
+                .ends_with("<summary>\n## Goal\nearlier work\n</summary>"),
+            "summary row not installed: {:?}",
+            history[1].content
+        );
+        assert!(!history.iter().any(|m| m.content.starts_with("question 0 ")));
+        assert_eq!(history.last().unwrap().content, "final answer");
+        let summarized = crate::i18n::get_required_cli_string("history-trim-reason-summarized");
+        assert!(
+            std::iter::from_fn(|| event_rx.try_recv().ok()).any(|event| matches!(
+                event,
+                zeroclaw_api::agent::TurnEvent::HistoryTrimmed { ref reason, .. }
+                    if *reason == summarized
+            )),
+            "expected a summarized HistoryTrimmed event"
         );
     }
 
@@ -24504,9 +24358,15 @@ Let me check the result."#;
                 ..Default::default()
             },
         );
-        config
-            .risk_profiles
-            .insert("default".to_string(), RiskProfileConfig::default());
+        // This run is unattended (no operator), so a tool the profile does not
+        // auto-approve is denied; the switch under test must be auto-approved.
+        config.risk_profiles.insert(
+            "default".to_string(),
+            RiskProfileConfig {
+                auto_approve: vec!["model_switch".into()],
+                ..RiskProfileConfig::default()
+            },
+        );
         config.multimodal.vision_model_provider = Some("ollama.vision".to_string());
 
         let capturing = Arc::new(CapturingObserver::default());
@@ -25537,7 +25397,7 @@ mod capability_entry_point_tests {
             &self,
             _tx: tokio::sync::mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
         ) -> anyhow::Result<()> {
-            panic!("run_inner must read the child's actual stdin")
+            panic!("the agent loop must read the child's actual stdin")
         }
     }
 
@@ -26241,7 +26101,7 @@ mod capability_entry_point_tests {
     /// Runs one CLI turn that makes two supplied tool calls with skill creation
     /// and skill review both enabled; `native` selects the native recipe and
     /// `native_calls` native tool calls instead of XML ones. Returns (provider
-    /// chats, tool executions, skill files under the creator's directory).
+    /// chats, tool executions, generated skills visible to the selected agent).
     async fn run_skill_hook_turn(native: bool, native_calls: bool) -> (usize, usize, usize) {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut config = Config {
@@ -26283,10 +26143,13 @@ mod capability_entry_point_tests {
             AliasedAgentConfig {
                 model_provider: "openai.fast".into(),
                 risk_profile: "skill-hooks".into(),
+                workspace: zeroclaw_config::multi_agent::AgentWorkspaceConfig {
+                    path: Some(tmp.path().join("custom-workspace")),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         );
-        let skills_dir = config.data_dir.join("skills");
         let chats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut capabilities = recording_capabilities(
@@ -26302,7 +26165,7 @@ mod capability_entry_point_tests {
         let reply = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             super::run_with_capabilities(
-                config,
+                config.clone(),
                 capabilities,
                 None,
                 "skill-agent",
@@ -26322,10 +26185,14 @@ mod capability_entry_point_tests {
         .expect("bounded skill hook turn")
         .expect("the supplied provider serves the turn");
         assert_eq!(reply, SKILL_HOOK_REPLY);
+        assert_eq!(skill_files(&config.data_dir.join("skills")), 0);
         (
             chats.load(std::sync::atomic::Ordering::SeqCst),
             executions.load(std::sync::atomic::Ordering::SeqCst),
-            skill_files(&skills_dir),
+            crate::skills::load_skills_for_agent_from_config(&config, "skill-agent")
+                .iter()
+                .filter(|skill| skill.name == "probe-the-supplied-tool-twice")
+                .count(),
         )
     }
 
@@ -26345,16 +26212,15 @@ mod capability_entry_point_tests {
         }
     }
 
-    /// The same turns with the native recipe still run both hooks, so the
-    /// supplied-only control above is not passing vacuously. Skill creation
-    /// reads XML calls from the history; skill review counts native tool
-    /// messages, so each hook is shown with the call style it reads.
+    /// Both call formats create a workspace skill with the native recipe.
+    /// The native tool messages also trigger the post-turn review.
     #[tokio::test]
     async fn run_native_compat_turn_keeps_post_turn_skill_creation_and_review() {
         let (_, executions, skills) = run_skill_hook_turn(true, false).await;
         assert_eq!(executions, 2, "the XML turn made both supplied tool calls");
         assert_eq!(skills, 1, "skill creation wrote one skill");
-        let (chats, executions, _) = run_skill_hook_turn(true, true).await;
+        let (chats, executions, skills) = run_skill_hook_turn(true, true).await;
+        assert_eq!(skills, 1, "the native turn wrote one workspace skill");
         assert_eq!(
             executions, 2,
             "the native turn made both supplied tool calls"

@@ -297,7 +297,7 @@ impl FileReadTool {
                 })
             }
             Err(_) => {
-                // PDF text extraction was removed with the `rag-pdf` feature
+                // PDF text extraction was removed with the `rag-pdf` feature.
                 // Bytes still flow to the binary detection below.
 
                 // Reject confident binary instead of returning lossy garbage.

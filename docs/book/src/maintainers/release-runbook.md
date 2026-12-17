@@ -18,7 +18,7 @@ Last verified against the `v0.8.2` release cycle.
 2. [Open and merge a version bump PR](#step-2-bump-and-merge-the-version-pr)
 3. [Dry-run the release workflows locally with `act`](#step-3-dry-run-the-release-workflows-locally-with-act)
 4. [Trigger the `Release Stable` workflow via manual dispatch](#step-4-trigger-the-release)
-5. [Approve the two environment gates when prompted](#step-5-approve-the-environment-gates)
+5. [Approve the three environment gates when prompted](#step-5-approve-the-environment-gates)
 6. [Verify the release exists and assets are downloadable](#step-6-verify-the-release)
 7. [Versioned documentation deployment](#step-7-versioned-documentation-deployment)
 
@@ -206,8 +206,22 @@ separately, inspect coverage and validate them before cutting the tag:
 
 ```sh
 cargo mdbook stats
-cargo mdbook check
+cargo mdbook check --release-examples
 ```
+
+The release check requires a catalogue for each translated locale and protects
+copyable examples in addition to the ordinary `cargo mdbook check` audits.
+For example, a translated shell comment must keep its `#` marker, an explicit
+`""` argument before a comment must survive, and a YAML duration such as
+`10s` must keep its unit. FreeBSD service directives, quoted relative
+timestamps, split YAML values and indented keys, and Markdown dashboard link
+targets also have checks. Localize explanatory text around these tokens.
+
+The check reports the catalogue, translation line and source reference.
+Inspect flagged entries, correct them in the translation worktree, and repeat
+the check. Review changed passages and the rendered pages as well. Empty
+translations still fall back to English. The checks cover common extracted
+fragments and cannot validate every shell command or the meaning of prose.
 
 Then run the release wrapper:
 
@@ -231,7 +245,10 @@ release version. The configured provider alias is required explicitly so the
 release does not depend on a hardcoded backend; pass `--config-dir` when needed.
 The alias selected by `--model-provider` resolves from
 `providers.models.<kind>.<alias>`. Use `--no-translate` when the catalogues are
-already current, or pass an explicit version before `--model-provider` to
+already current. Both paths check examples before any commit, tag or push.
+On failure, retain the prepared edits for correction and retry with
+`--no-translate`. Leave existing release tags intact. Pass an explicit
+version before `--model-provider` to
 override the `Cargo.toml` default, for example:
 
 ```sh
@@ -524,7 +541,7 @@ later `crates-io` job uploads what that preflight verified without repeating it:
 |---|---|---|
 | `github-releases` | `publish` | Creates the GitHub Release and uploads assets |
 | `docker` | `docker` | Pushes images to GHCR |
-| `crates-io` | `crates / Publish to crates.io` | Publishes the verified 23-crate workspace in dependency order |
+| `crates-io` | `crates / Publish to crates.io` | Publishes the verified workspace crates in dependency order |
 
 If you miss the approval window and a job times out, re-run only the failed
 job from the workflow run page; you do not need to restart from scratch.
