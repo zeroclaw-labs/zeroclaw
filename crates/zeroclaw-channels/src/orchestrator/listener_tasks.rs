@@ -1,6 +1,6 @@
 //! One supervised listener owns one task and cancellation lifetime.
 //! The parent is still the only owner of whole-generation shutdown.
-#[cfg(any(test, feature = "channel-telegram", feature = "channel-slack"))]
+#[cfg(any(feature = "channel-telegram", feature = "channel-slack"))]
 use super::Channel;
 use super::{ConfiguredChannel, prepare_supervised_channel, spawn_supervised_listener};
 use std::sync::Arc;
@@ -16,7 +16,14 @@ pub(super) struct ListenerTasks {
     running: Vec<Listener>,
 }
 
+pub(super) struct Envelope {
+    pub(super) message: ChannelMessage,
+    pub(super) life: CancellationToken,
+}
+
 struct Listener {
+    key: String,
+    forwarder: tokio::task::JoinHandle<()>,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
@@ -56,25 +63,89 @@ impl ListenerTasks {
     pub(super) fn start(
         &mut self,
         channel: &ConfiguredChannel,
-        tx: mpsc::Sender<ChannelMessage>,
+        tx: mpsc::Sender<Envelope>,
         initial_backoff: u64,
         max_backoff: u64,
-    ) {
+    ) -> tokio::sync::oneshot::Sender<()> {
         let key = super::composite_channel_key(channel.channel.name(), channel.alias.as_deref());
         let cancel = self
             .prepared
             .remove(&key)
             .unwrap_or_else(|| self.root.child_token());
         prepare_supervised_channel(&channel.channel, &cancel);
+        // Give the unchanged adapter API a bounded ingress. Attach the
+        // lifetime before messages from different listeners share a queue.
+        let (input, mut incoming) = mpsc::channel(100);
+        let (admit, ready) = tokio::sync::oneshot::channel();
+        let life = cancel.clone();
+        let forwarder = zeroclaw_spawn::spawn!(async move {
+            let admitted = tokio::select! {
+                biased;
+                _=life.cancelled()=>false,
+                ok=ready=>ok.is_ok(),
+            };
+            if admitted {
+                loop {
+                    let message: ChannelMessage = tokio::select! {
+                        biased;
+                        _=life.cancelled()=>break,
+                        item=incoming.recv()=>match item {Some(msg)=>msg,None=>return},
+                    };
+                    let capacity = tokio::select! {
+                        biased;
+                        _=life.cancelled()=>None,
+                        permit=tx.reserve()=>permit.ok(),
+                    };
+                    if let Some(permit) = capacity {
+                        permit.send(Envelope {
+                            message,
+                            life: life.clone(),
+                        });
+                    } else {
+                        super::ModelPickerDispatchOwnership::hold(&message.id).release();
+                        break;
+                    }
+                }
+            }
+            // A dropped private queue has no dispatcher to settle these
+            // deliveries. Only settle this lifetime's messages.
+            incoming.close();
+            while let Some(message) = incoming.recv().await {
+                super::ModelPickerDispatchOwnership::hold(&message.id).release();
+            }
+        });
         let task = spawn_supervised_listener(
             Arc::clone(&channel.channel),
             channel.alias.clone(),
-            tx,
+            input,
             initial_backoff,
             max_backoff,
             cancel.clone(),
         );
-        self.running.push(Listener { cancel, task });
+        self.running.push(Listener {
+            key,
+            cancel,
+            task,
+            forwarder,
+        });
+        admit
+    }
+
+    pub(super) fn lifetimes(&self) -> std::collections::HashMap<String, CancellationToken> {
+        self.running
+            .iter()
+            .map(|listener| (listener.key.clone(), listener.cancel.clone()))
+            .collect()
+    }
+
+    pub(super) async fn retire(&mut self, key: &str) -> bool {
+        let Some(index) = self.running.iter().position(|l| l.key == key) else {
+            return false;
+        };
+        let mut listener = self.running.swap_remove(index);
+        listener.cancel.cancel();
+        let stopped = (&mut listener.task).await.is_ok();
+        (&mut listener.forwarder).await.is_ok() && stopped
     }
 
     pub(super) async fn shutdown(mut self) {
@@ -83,12 +154,14 @@ impl ListenerTasks {
         }
         for listener in &mut self.running {
             let _ = (&mut listener.task).await;
+            let _ = (&mut listener.forwarder).await;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Channel;
     use super::*;
     use std::time::Duration;
     use tokio::sync::Notify;
@@ -131,7 +204,10 @@ mod tests {
                 alias: Some(alias.into()),
                 channel: Arc::new(Probe(alias, ready.clone())),
             };
-            listeners.start(&channel, tx.clone(), 1, 2);
+            listeners
+                .start(&channel, tx.clone(), 1, 2)
+                .send(())
+                .unwrap();
             tokio::time::timeout(Duration::from_secs(3), ready.notified())
                 .await
                 .unwrap();

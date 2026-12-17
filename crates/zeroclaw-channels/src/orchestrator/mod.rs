@@ -6,6 +6,7 @@ pub mod acp_embedded;
 pub mod acp_server;
 pub mod consolidation;
 mod listener_tasks;
+mod listener_updates;
 use listener_tasks::ListenerTasks;
 pub mod media_pipeline;
 #[cfg(feature = "channel-mqtt")]
@@ -12775,9 +12776,25 @@ async fn run_message_dispatch_loop(
     .await;
 }
 
+#[cfg(test)]
 async fn run_message_dispatch_loop_until_cancelled(
-    mut rx: tokio::sync::mpsc::Receiver<zeroclaw_api::channel::ChannelMessage>,
+    rx: tokio::sync::mpsc::Receiver<zeroclaw_api::channel::ChannelMessage>,
     router: AgentRouter,
+    max_in_flight_messages: usize,
+    cancel: CancellationToken,
+) {
+    run_listener_dispatch(
+        listener_updates::Input::Fixture(rx),
+        router,
+        max_in_flight_messages,
+        cancel,
+    )
+    .await;
+}
+
+async fn run_listener_dispatch(
+    mut rx: listener_updates::Input,
+    mut router: AgentRouter,
     max_in_flight_messages: usize,
     cancel: CancellationToken,
 ) {
@@ -12813,12 +12830,13 @@ async fn run_message_dispatch_loop_until_cancelled(
     // its replies). Recording the owner keeps a cancellation from retiring a
     // bucket another, still-live turn is waiting in.
     let mut debounce_bucket_owners: HashMap<String, u64> = HashMap::new();
+    let mut bucket_lifetimes: HashMap<String, CancellationToken> = HashMap::new();
 
     let cancelled = loop {
-        let msg = tokio::select! {
+        let (msg, life) = tokio::select! {
             biased;
             () = cancel.cancelled() => break true,
-            msg = rx.recv() => match msg {
+            msg = rx.recv(&mut router,&cancel) => match msg {
                 Some(msg) => msg,
                 None => break false,
             },
@@ -12829,6 +12847,9 @@ async fn run_message_dispatch_loop_until_cancelled(
         // this exact ingress id. Ordinary messages create an inert guard.
         let delivery_message_id = msg.id.clone();
         let dispatch_ownership = ModelPickerDispatchOwnership::hold(&delivery_message_id);
+        if life.is_cancelled() {
+            continue;
+        }
         // Gate answers (button-click markers / `approve <ref>` text replies)
         // resolve a PARKED run and must never start one, so they are consumed
         // BEFORE agent ownership lookup. A configured approval route may be
@@ -13079,6 +13100,24 @@ async fn run_message_dispatch_loop_until_cancelled(
                 &ctx.prompt_config.channels.telegram,
             );
 
+            // A new listener may have the same conversation key. Never
+            // extend a debounce slot owned by a cancelled predecessor.
+            if bucket_lifetimes
+                .get(&debounce_key)
+                .is_some_and(CancellationToken::is_cancelled)
+                && let Some(id) = debounce_bucket_owners.get(&debounce_key).copied()
+            {
+                retire_owned_bucket(
+                    ctx.as_ref(),
+                    &mut debounce_buckets,
+                    &mut debounce_bucket_owners,
+                    &debounce_key,
+                    id,
+                )
+                .await;
+                bucket_lifetimes.remove(&debounce_key);
+            }
+
             let debounce_result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break true,
@@ -13128,13 +13167,15 @@ async fn run_message_dispatch_loop_until_cancelled(
                     let (content, bucket) = spawn_debounce_forwarder(rx, &debounce_tasks);
                     debounce_buckets.retain(|_, open| !open.is_closed());
                     debounce_bucket_owners.retain(|key, _| debounce_buckets.contains_key(key));
+                    bucket_lifetimes.retain(|key, _| debounce_buckets.contains_key(key));
+                    bucket_lifetimes.insert(debounce_key.clone(), life.clone());
                     debounce_buckets.insert(debounce_key.clone(), bucket);
                     let registration = register_inbound_turn(
                         &ctx,
                         &msg,
                         &in_flight_by_sender,
                         &task_sequence,
-                        &cancel,
+                        &life,
                     )
                     .await;
                     // This turn owns the bucket it just opened: the reserved
@@ -13206,7 +13247,7 @@ async fn run_message_dispatch_loop_until_cancelled(
         // Hook execution and final routing are detached and globally bounded,
         // so the loop remains free to receive `/stop` and interruptions.
         let registration =
-            register_inbound_turn(&ctx, &msg, &in_flight_by_sender, &task_sequence, &cancel).await;
+            register_inbound_turn(&ctx, &msg, &in_flight_by_sender, &task_sequence, &life).await;
         // Registering with interruption enabled cancels the turn this one
         // supersedes. A message that bypasses debounce (a runtime command such
         // as `/new`, or a channel with no window) can supersede a turn that is
@@ -14661,6 +14702,16 @@ fn find_channel_for_message<'a>(
         if let Some(ch) = channels.get(&composite) {
             return Some(ch);
         }
+        // A missing explicit destination cannot fall through to the last
+        // remaining bot of that family after a live removal.
+        if matches!(msg.channel.as_str(), "telegram" | "slack")
+            && channels.keys().any(|key| {
+                key.split_once('.')
+                    .is_some_and(|(family, _)| family == msg.channel)
+            })
+        {
+            return None;
+        }
     }
     if let Some(ch) = channels.get(&msg.channel) {
         return Some(ch);
@@ -15219,6 +15270,140 @@ fn collect_configured_channels(
     )
 }
 
+#[cfg(feature = "channel-telegram")]
+fn configured_telegram(
+    config_arc: &zeroclaw_config::live::LiveConfigHandle,
+    config: &Config,
+    authority: &zeroclaw_runtime::LiveConfigAuthority,
+    tool_specs: &[(String, String)],
+    alias: &str,
+    listeners: &mut Option<&mut ListenerTasks>,
+) -> Option<ConfiguredChannel> {
+    let tg = config.channels.telegram.get(alias)?;
+    let ack = tg.ack_reactions.unwrap_or(config.channels.ack_reactions);
+    let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+        let cfg_arc = config_arc.clone();
+        let alias = alias.to_owned();
+        Arc::new(move || cfg_arc.read().channel_external_peers("telegram", &alias))
+    };
+    let voice_peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+        let cfg_arc = config_arc.clone();
+        let alias = alias.to_owned();
+        Arc::new(move || cfg_arc.read().channel_voice_peers("telegram", &alias))
+    };
+    let trusted_group_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+        let cfg_arc = config_arc.clone();
+        let alias = alias.to_owned();
+        Arc::new(move || {
+            cfg_arc
+                .read()
+                .channels
+                .telegram
+                .get(&alias)
+                .map(|tg| tg.trusted_groups.clone())
+                .unwrap_or_default()
+        })
+    };
+    Some(ConfiguredChannel {
+        display_name: "Telegram",
+        alias: Some(alias.to_owned()),
+        channel: ListenerTasks::wrap(
+            listeners,
+            Arc::new(
+                TelegramChannel::new(
+                    tg.bot_token.clone(),
+                    alias.to_owned(),
+                    peer_resolver,
+                    tg.mention_only,
+                )
+                .with_voice_peer_resolver(voice_peer_resolver)
+                .with_trusted_group_resolver(trusted_group_resolver)
+                .with_persistence_authority(authority.clone())
+                .with_api_base(tg.api_base_url.clone())
+                .with_ack_reactions(ack)
+                .with_streaming(tg.stream_mode, tg.draft_update_interval_ms)
+                .with_passive_group_context(tg.passive_group_context)
+                .with_transcription_manager(
+                    config.transcription.clone(),
+                    resolved_transcription_manager(config, &format!("telegram.{alias}")),
+                )
+                .with_tts(config)
+                .with_workspace_dir(config.channel_workspace_dir(&format!("telegram.{alias}")))
+                .with_proxy_url(tg.proxy_url.clone())
+                .with_tool_command_specs(tool_specs.to_vec())
+                .with_per_user_session(tg.per_user_session)
+                .with_approval_timeout_secs(tg.approval_timeout_secs)
+                .with_rich_messages(tg.rich_messages),
+            ),
+            alias,
+            tg,
+        ),
+    })
+}
+
+#[cfg(feature = "channel-slack")]
+fn configured_slack(
+    config_arc: &zeroclaw_config::live::LiveConfigHandle,
+    config: &Config,
+
+    alias: &str,
+    listeners: &mut Option<&mut ListenerTasks>,
+) -> Option<ConfiguredChannel> {
+    let sl = config.channels.slack.get(alias)?;
+    let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+        let cfg_arc = config_arc.clone();
+        let alias = alias.to_owned();
+        Arc::new(move || cfg_arc.read().channel_external_peers("slack", &alias))
+    };
+    let thread_context_max_messages_resolver =
+        slack_thread_context_max_messages_resolver(config_arc, alias);
+    let Some(bot_token) = sl.resolved_bot_token() else {
+        ::zeroclaw_log::record!(
+            ERROR,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({ "alias": alias.to_owned() })),
+            "Slack channel skipped: bot_token not set in config or via \
+                 ZEROCLAW_SLACK_BOT_TOKEN / SLACK_BOT_TOKEN env"
+        );
+        return None;
+    };
+    Some(ConfiguredChannel {
+        display_name: "Slack",
+        alias: Some(alias.to_owned()),
+        channel: ListenerTasks::wrap(
+            listeners,
+            Arc::new(
+                SlackChannel::new(
+                    bot_token,
+                    sl.resolved_app_token(),
+                    sl.channel_ids.clone(),
+                    alias.to_owned(),
+                    peer_resolver,
+                )
+                .with_supervised_poll_health()
+                .with_thread_context_max_messages_resolver(thread_context_max_messages_resolver)
+                .with_thread_replies(sl.thread_replies.unwrap_or(true))
+                .with_group_reply_policy(sl.mention_only, Vec::new())
+                .with_strict_mention_in_thread(sl.strict_mention_in_thread)
+                .with_workspace_dir(config.channel_workspace_dir(&format!("slack.{alias}")))
+                .with_markdown_blocks(sl.use_markdown_blocks)
+                .with_allow_bot_messages(sl.allow_bot_messages)
+                .with_proxy_url(sl.proxy_url.clone())
+                .with_transcription_manager(
+                    config.transcription.clone(),
+                    resolved_transcription_manager(config, &format!("slack.{alias}")),
+                )
+                .with_streaming(sl.stream_drafts, sl.draft_update_interval_ms)
+                .with_cancel_reaction(sl.cancel_reaction.clone())
+                .with_approval_timeout_secs(sl.approval_timeout_secs),
+            ),
+            alias,
+            sl,
+        ),
+    })
+}
+
 fn collect_configured_channels_with_authority(
     config_arc: &zeroclaw_config::live::LiveConfigHandle,
     authority: &zeroclaw_runtime::LiveConfigAuthority,
@@ -15307,65 +15492,16 @@ fn collect_configured_channels_with_authority(
         if !tg.enabled {
             continue;
         }
-        let ack = tg.ack_reactions.unwrap_or(config.channels.ack_reactions);
-        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
-            let cfg_arc = config_arc.clone();
-            let alias = alias.clone();
-            Arc::new(move || cfg_arc.read().channel_external_peers("telegram", &alias))
-        };
-        let voice_peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
-            let cfg_arc = config_arc.clone();
-            let alias = alias.clone();
-            Arc::new(move || cfg_arc.read().channel_voice_peers("telegram", &alias))
-        };
-        let trusted_group_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
-            let cfg_arc = config_arc.clone();
-            let alias = alias.clone();
-            Arc::new(move || {
-                cfg_arc
-                    .read()
-                    .channels
-                    .telegram
-                    .get(&alias)
-                    .map(|tg| tg.trusted_groups.clone())
-                    .unwrap_or_default()
-            })
-        };
-        channels.push(ConfiguredChannel {
-            display_name: "Telegram",
-            alias: Some(alias.clone()),
-            channel: ListenerTasks::wrap(
-                &mut listeners,
-                Arc::new(
-                    TelegramChannel::new(
-                        tg.bot_token.clone(),
-                        alias.clone(),
-                        peer_resolver,
-                        tg.mention_only,
-                    )
-                    .with_voice_peer_resolver(voice_peer_resolver)
-                    .with_trusted_group_resolver(trusted_group_resolver)
-                    .with_persistence_authority(authority.clone())
-                    .with_api_base(tg.api_base_url.clone())
-                    .with_ack_reactions(ack)
-                    .with_streaming(tg.stream_mode, tg.draft_update_interval_ms)
-                    .with_passive_group_context(tg.passive_group_context)
-                    .with_transcription_manager(
-                        config.transcription.clone(),
-                        resolved_transcription_manager(&config, &format!("telegram.{alias}")),
-                    )
-                    .with_tts(&config)
-                    .with_workspace_dir(config.channel_workspace_dir(&format!("telegram.{alias}")))
-                    .with_proxy_url(tg.proxy_url.clone())
-                    .with_tool_command_specs(tool_specs.to_vec())
-                    .with_per_user_session(tg.per_user_session)
-                    .with_approval_timeout_secs(tg.approval_timeout_secs)
-                    .with_rich_messages(tg.rich_messages),
-                ),
-                alias,
-                tg,
-            ),
-        });
+        if let Some(entry) = configured_telegram(
+            config_arc,
+            &config,
+            authority,
+            tool_specs,
+            alias,
+            &mut listeners,
+        ) {
+            channels.push(entry);
+        }
     }
 
     #[cfg(not(feature = "channel-telegram"))]
@@ -15451,57 +15587,9 @@ fn collect_configured_channels_with_authority(
         if !sl.enabled {
             continue;
         }
-        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
-            let cfg_arc = config_arc.clone();
-            let alias = alias.clone();
-            Arc::new(move || cfg_arc.read().channel_external_peers("slack", &alias))
-        };
-        let thread_context_max_messages_resolver =
-            slack_thread_context_max_messages_resolver(config_arc, alias);
-        let Some(bot_token) = sl.resolved_bot_token() else {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({ "alias": alias.clone() })),
-                "Slack channel skipped: bot_token not set in config or via \
-                 ZEROCLAW_SLACK_BOT_TOKEN / SLACK_BOT_TOKEN env"
-            );
-            continue;
-        };
-        channels.push(ConfiguredChannel {
-            display_name: "Slack",
-            alias: Some(alias.clone()),
-            channel: ListenerTasks::wrap(
-                &mut listeners,
-                Arc::new(
-                    SlackChannel::new(
-                        bot_token,
-                        sl.resolved_app_token(),
-                        sl.channel_ids.clone(),
-                        alias.clone(),
-                        peer_resolver,
-                    )
-                    .with_thread_context_max_messages_resolver(thread_context_max_messages_resolver)
-                    .with_thread_replies(sl.thread_replies.unwrap_or(true))
-                    .with_group_reply_policy(sl.mention_only, Vec::new())
-                    .with_strict_mention_in_thread(sl.strict_mention_in_thread)
-                    .with_workspace_dir(config.channel_workspace_dir(&format!("slack.{alias}")))
-                    .with_markdown_blocks(sl.use_markdown_blocks)
-                    .with_allow_bot_messages(sl.allow_bot_messages)
-                    .with_proxy_url(sl.proxy_url.clone())
-                    .with_transcription_manager(
-                        config.transcription.clone(),
-                        resolved_transcription_manager(&config, &format!("slack.{alias}")),
-                    )
-                    .with_streaming(sl.stream_drafts, sl.draft_update_interval_ms)
-                    .with_cancel_reaction(sl.cancel_reaction.clone())
-                    .with_approval_timeout_secs(sl.approval_timeout_secs),
-                ),
-                alias,
-                sl,
-            ),
-        });
+        if let Some(entry) = configured_slack(config_arc, &config, alias, &mut listeners) {
+            channels.push(entry);
+        }
     }
 
     #[cfg(not(feature = "channel-slack"))]
@@ -17578,6 +17666,8 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     let mut channels_by_name_shared: Option<Arc<HashMap<String, Arc<dyn Channel>>>> = None;
     let mut listeners = ListenerTasks::new(cancel.clone());
     let mut prepared_channels = Vec::new();
+    let mut live_handles = Vec::new();
+    let mut listener_tools = Vec::new();
     let mut collected_channel_keys: Vec<String> = Vec::new();
     let mut max_in_flight_messages: Option<usize> = None;
 
@@ -18031,6 +18121,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             max_in_flight_messages = Some(in_flight);
             channels_by_name_shared = Some(channels_by_name);
             prepared_channels = configured_channels;
+            listener_tools = tool_specs.clone();
         }
 
         let channels_by_name = Arc::clone(
@@ -18039,37 +18130,22 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                 .expect("channels_by_name initialized on first iteration"),
         );
 
-        // Wire this agent's reaction / ask_user / channel room / escalate tool handles
-        // into the shared `channels_by_name` map.
+        for handle in [
+            Some(&reaction_handle_ch),
+            ask_user_handle_ch.as_ref(),
+            channel_room_handle_ch.as_ref(),
+            poll_handle_ch.as_ref(),
+            escalate_handle_ch.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
         {
-            let mut map = reaction_handle_ch.write();
-            for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
-            }
-        }
-        if let Some(ref handle) = ask_user_handle_ch {
-            let mut map = handle.write();
-            for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
-            }
-        }
-        if let Some(ref handle) = channel_room_handle_ch {
-            let mut map = handle.write();
-            for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
-            }
-        }
-        if let Some(ref handle) = poll_handle_ch {
-            let mut map = handle.write();
-            for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
-            }
-        }
-        if let Some(ref handle) = escalate_handle_ch {
-            let mut map = handle.write();
-            for (name, ch) in channels_by_name.as_ref() {
-                map.insert(name.clone(), Arc::clone(ch));
-            }
+            handle.write().extend(
+                channels_by_name
+                    .iter()
+                    .map(|(k, ch)| (k.clone(), ch.clone())),
+            );
+            live_handles.push(handle.clone());
         }
 
         let mut provider_cache_seed: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
@@ -18187,6 +18263,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
         }
     }
 
+    drop(channels_by_name_shared);
     let owner_by_channel_key =
         build_owner_by_channel_key(&config, &enabled_agents, &collected_channel_keys);
 
@@ -18271,21 +18348,6 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
         }
     }
 
-    // One conversation owner per agent, over the routes that agent serves.
-    // Built here, while the contexts and the route map are still in hand, and
-    // published below together with the rest of this instance.
-    let routes = Arc::new(owner_by_channel_key.clone());
-    let conversation_owners: Vec<(String, Arc<ChannelConversationOwner>)> = agent_ctxs
-        .iter()
-        .map(|(alias, ctx)| {
-            let owner = ChannelConversationOwner {
-                ctx: Arc::clone(ctx),
-                owner_by_channel_key: Arc::clone(&routes),
-            };
-            (alias.clone(), Arc::new(owner))
-        })
-        .collect();
-
     let router = AgentRouter::multi(
         agent_ctxs,
         owner_by_channel_key,
@@ -18309,36 +18371,17 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     if cancel.is_cancelled() {
         return Ok(());
     }
-    let (_, cron_channel_registry_lease) = publish_cron_channel_registry(&prepared_channels);
-    // Published only now that this instance is committed: an instance that
-    // is cancelled before this point never replaces, and so never removes,
-    // the owners a still-serving predecessor published.
-    let conversation_owner_leases: Vec<_> = conversation_owners
-        .into_iter()
-        .map(|(alias, owner)| {
-            zeroclaw_infra::conversation_owners::publish_conversation_owner(
-                zeroclaw_api::conversation_binding::ConversationSurface::Channel,
-                &alias,
-                owner,
-            )
-        })
-        .collect();
-    let (tx, rx) = tokio::sync::mpsc::channel::<zeroclaw_api::channel::ChannelMessage>(100);
-    for cc in &prepared_channels {
-        listeners.start(
-            cc,
-            tx.clone(),
-            config
-                .reliability
-                .channel_initial_backoff_secs
-                .max(DEFAULT_CHANNEL_INITIAL_BACKOFF_SECS),
-            config
-                .reliability
-                .channel_max_backoff_secs
-                .max(DEFAULT_CHANNEL_MAX_BACKOFF_SECS),
-        );
-    }
-    drop(tx);
+    let (owner, mut changes) = listener_updates::Owner::new(cancel.clone());
+    let mut installation = listener_updates::Installation::new(
+        authority.clone(),
+        listeners,
+        prepared_channels,
+        router.clone(),
+        live_handles,
+        listener_tools,
+    );
+    let (inbox, mut routes) = installation.launch(&owner, &config);
+    authority.register_listener_owner(owner.clone());
     drop(publication_guard);
     zeroclaw_runtime::health::mark_component_ok("channels");
     println!("  Listening for messages... (Ctrl+C to stop)");
@@ -18350,11 +18393,22 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     // picker ack registrations are reclaimed.
     #[cfg(feature = "channel-telegram")]
     let _picker_ack_cleanup = ModelPickerAckCleanupGuard;
-    run_message_dispatch_loop_until_cancelled(rx, router, max_in_flight, cancel.clone()).await;
-
-    listeners.shutdown().await;
-    drop(cron_channel_registry_lease);
-    drop(conversation_owner_leases);
+    // Poll dispatch concurrently with readiness and drain. A slow change
+    // must not block a sibling's admission on the shared queue.
+    let control = async {
+        while let Some(command) = changes.recv().await {
+            installation
+                .apply(command, &owner, &mut routes, &cancel)
+                .await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = run_listener_dispatch(inbox,router,max_in_flight,cancel.clone()) => {},
+        () = control => {},
+    }
+    drop(owner);
+    installation.shutdown().await;
 
     Ok(())
 }
@@ -18426,10 +18480,20 @@ pub async fn deliver_announcement(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    if let Some(registry) = registry_snapshot
-        && let Some(ch) = registry.get(channel.to_ascii_lowercase().as_str())
-    {
-        return ch.send(&make_msg(&safe_output)).await;
+    if let Some(registry) = registry_snapshot {
+        if let Some(ch) = registry
+            .get(channel)
+            .or_else(|| registry.get(&channel.to_ascii_lowercase()))
+        {
+            return ch.send(&make_msg(&safe_output)).await;
+        }
+        // A captured job config predates the registry update. A managed
+        // transport must never be rebuilt from an obsolete token on a miss.
+        if channel.split_once('.').is_some_and(|(family, _)| {
+            family.eq_ignore_ascii_case("telegram") || family.eq_ignore_ascii_case("slack")
+        }) {
+            return Err(anyhow::Error::msg("channel listener is unavailable"));
+        }
     }
 
     let (raw_type, alias) = channel.split_once('.').ok_or_else(|| {
@@ -51133,6 +51197,21 @@ This is an example JSON object for profile settings."#;
     }
 
     #[test]
+    fn retired_alias_does_not_redirect_to_a_surviving_singleton() {
+        let sender: Arc<dyn Channel> = Arc::new(TelegramRecordingChannel::default());
+        let mut channels = HashMap::from([("telegram".to_string(), sender.clone())]);
+        let mut msg =
+            zeroclaw_api::channel::ChannelMessage::new("id", "peer", "peer", "text", "telegram", 0);
+        msg.channel_alias = Some("removed".to_owned());
+        // A legacy bare-only transport never had an alias table.
+        assert!(find_channel_for_message(&channels, &msg).is_some());
+        channels.insert("telegram.survivor".to_owned(), sender);
+        assert!(find_channel_for_message(&channels, &msg).is_none());
+        msg.channel_alias = Some("survivor".to_owned());
+        assert!(find_channel_for_message(&channels, &msg).is_some());
+    }
+
+    #[test]
     fn compiled_channel_families_have_listener_registration_or_explicit_runtime_ownership() {
         let source = include_str!("mod.rs");
         let collector = source
@@ -51165,6 +51244,15 @@ This is an example JSON object for profile settings."#;
                 source_block_after_channel_loop(collector, &field).is_some_and(|loop_body| {
                     if matches!(*key, "whatsapp" | "whatsapp-web" | "whatsapp_web") {
                         whatsapp_listener_registration_in_loop(loop_body, key)
+                    } else if matches!(*key, "telegram" | "slack") {
+                        let helper = format!("configured_{field}(");
+                        loop_body.contains(&helper)
+                            && loop_body.contains("channels.push(entry)")
+                            && source_block_after(collector, &format!("fn {helper}"), "")
+                                .is_some_and(|body| {
+                                    body.contains("Some(ConfiguredChannel {")
+                                        && body.contains("ListenerTasks::wrap(")
+                                })
                     } else {
                         loop_body.contains("channels.push(ConfiguredChannel {")
                     }
@@ -51208,7 +51296,7 @@ This is an example JSON object for profile settings."#;
                 "plugin" => source_segment_between(
                     async_assembly,
                     "zeroclaw_runtime::plugin_runtime::configured_plugin_channels_with_webhooks(",
-                    "publish_cron_channel_registry(&prepared_channels)",
+                    "installation.launch(",
                 )
                 .is_some_and(|block| {
                     block.contains("append_configured_plugin_channels(")
