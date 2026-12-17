@@ -17485,6 +17485,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
 ) -> Result<()> {
+    zeroclaw_runtime::install_default_ports();
     let plugin_webhook_registry_lease = plugin_webhooks
         .as_ref()
         .map(|registry| registry.start_generation());
@@ -22020,6 +22021,7 @@ pub(crate) mod tests {
             .collect();
         expected_absent_required_tools.sort_unstable();
 
+        zeroclaw_runtime::install_default_ports();
         let config = Arc::new(config);
         let security = Arc::new(SecurityPolicy::default());
         let registry = tools::all_tools(
@@ -22835,6 +22837,7 @@ temperature = 0.3
     use zeroclaw_runtime::tools::{Tool, ToolOutput, ToolResult};
 
     fn make_workspace() -> TempDir {
+        zeroclaw_runtime::install_default_ports();
         let tmp = TempDir::new().unwrap();
         // Create minimal workspace files
         std::fs::write(tmp.path().join("SOUL.md"), "# Soul\nBe helpful.").unwrap();
@@ -31412,6 +31415,7 @@ BTC is currently around $65,000 based on latest tool output."#
     /// runtime (not a default) drove construction.
     #[tokio::test]
     async fn assemble_channel_agent_tools_threads_the_given_runtime_to_skill_tools() {
+        zeroclaw_runtime::install_default_ports();
         let config = Config::default();
         let built = channel_all_tools_result(Vec::new());
         let security = Arc::new(SecurityPolicy::default());

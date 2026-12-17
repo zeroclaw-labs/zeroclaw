@@ -25,6 +25,13 @@ pub mod trigger_source;
 pub mod types;
 pub mod wire;
 
+#[cfg(test)]
+mod agent_integration_tests;
+#[cfg(test)]
+mod loop_integration_tests;
+#[cfg(test)]
+mod turn_reassembly_tests;
+
 pub(crate) use port::default_sop_runtime_port;
 pub use tools::{sop_advance, sop_approve, sop_execute, sop_list, sop_status, sop_workshop};
 
