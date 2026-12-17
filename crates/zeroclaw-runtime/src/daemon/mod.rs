@@ -960,44 +960,41 @@ pub async fn run_with_authority(
     }
 
     if let Some(channels_start) = registry.take_channels_start() {
-        if has_supervised_channels(&config) {
-            let channels_start = std::sync::Arc::new(channels_start);
-            let cancel_for_supervisor = channels_cancel.clone();
-            let generation_control = channel_generation_control.clone();
-            let channels_live_config_authority = live_config_authority.clone();
-            channels_handle = Some(spawn_component_supervisor(
-                "channels",
-                initial_backoff,
-                max_backoff,
-                channels_cancel.clone(),
-                move || {
-                    let start = channels_start.clone();
-                    let cancel = cancel_for_supervisor.clone();
-                    let generation_control = generation_control.clone();
-                    let live_config_authority = channels_live_config_authority.clone();
-                    async move {
-                        let Some(attempt) = generation_control.begin_attempt(&cancel) else {
-                            // A retired generation must never retry the old
-                            // configuration. Wait for daemon shutdown/reload
-                            // so the generic supervisor cannot hot-loop.
-                            cancel.cancelled().await;
-                            return Ok(());
-                        };
-                        let attempt_cancel = attempt.cancel();
-                        let result = start(live_config_authority, attempt_cancel).await;
-                        drop(attempt);
-                        result
-                    }
-                },
-            ));
-        } else {
+        // The registered channel starter parks without constructing agent
+        // state when there is no configured listener. It must still own the
+        // first supervised activation, including after the last removal.
+        if !has_supervised_channels(&config) {
             crate::health::mark_component_ok("channels");
-            ::zeroclaw_log::record!(
-                INFO,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                "No channels configured; channel supervisor disabled"
-            );
         }
+        let channels_start = std::sync::Arc::new(channels_start);
+        let cancel_for_supervisor = channels_cancel.clone();
+        let generation_control = channel_generation_control.clone();
+        let channels_live_config_authority = live_config_authority.clone();
+        channels_handle = Some(spawn_component_supervisor(
+            "channels",
+            initial_backoff,
+            max_backoff,
+            channels_cancel.clone(),
+            move || {
+                let start = channels_start.clone();
+                let cancel = cancel_for_supervisor.clone();
+                let generation_control = generation_control.clone();
+                let live_config_authority = channels_live_config_authority.clone();
+                async move {
+                    let Some(attempt) = generation_control.begin_attempt(&cancel) else {
+                        // A retired generation must never retry the old
+                        // configuration. Wait for daemon shutdown/reload
+                        // so the generic supervisor cannot hot-loop.
+                        cancel.cancelled().await;
+                        return Ok(());
+                    };
+                    let attempt_cancel = attempt.cancel();
+                    let result = start(live_config_authority, attempt_cancel).await;
+                    drop(attempt);
+                    result
+                }
+            },
+        ));
     } else {
         crate::health::mark_component_ok("channels");
         ::zeroclaw_log::record!(

@@ -119,6 +119,15 @@ pub fn mark_component_error(component: &str, error: impl ToString) {
     });
 }
 
+/// Remove a single listener after its last task has joined and before the
+/// supervisor can reuse its alias. Sibling health and the daemon stay intact.
+pub fn forget_stopped_listener(key: &str) {
+    registry()
+        .components
+        .lock()
+        .remove(&format!("channel:{key}"));
+}
+
 pub fn bump_component_restart(component: &str) {
     upsert_component(component, |entry| {
         entry.restart_count = entry.restart_count.saturating_add(1);

@@ -171,6 +171,23 @@ impl ListenerOwner for Owner {
         {
             return Err("Listener state changed, retry after the supervisor settles");
         }
+        if enable && !current.channels.has_any_enabled() {
+            let mut agents = next
+                .agents
+                .values()
+                .filter(|agent| agent.enabled)
+                .peekable();
+            if agents.peek().is_none()
+                || agents.any(|agent| {
+                    super::runtime_defaults_from_config(next, agent.model_provider.as_str())
+                        .is_err()
+                })
+            {
+                return Err(
+                    "First listener requires configured model providers for enabled agents",
+                );
+            }
+        }
         if enable && !verify(next, family, alias).await {
             return Err("Listener identity could not be verified");
         }
@@ -283,9 +300,21 @@ pub(super) struct Installation {
 
 // This producer is held by the supervisor, including when the last channel
 // stops. End of a particular listener must never end the dispatch loop.
+pub(super) struct Starting {
+    tx: mpsc::Sender<Envelope>,
+    rx: mpsc::Receiver<Envelope>,
+    admit: tokio::sync::oneshot::Sender<()>,
+}
+
 pub(super) struct Routes {
     ingress: mpsc::Sender<Envelope>,
     routes: watch::Sender<AgentRouter>,
+}
+
+impl Routes {
+    pub(super) fn initial_router(&self) -> AgentRouter {
+        self.routes.borrow().clone()
+    }
 }
 
 impl Installation {
@@ -331,7 +360,51 @@ impl Installation {
             .collect();
     }
 
-    pub(super) fn launch(&mut self, owner: &Owner, config: &Config) -> (Input, Routes) {
+    pub(super) async fn prepare_first(
+        &mut self,
+        config: &Config,
+        command: Option<&Command>,
+        cancel: &CancellationToken,
+    ) -> Option<Starting> {
+        let command = command?;
+        let [entry] = self.channels.as_slice() else {
+            return None;
+        };
+        if composite_channel_key(entry.channel.name(), entry.alias.as_deref()) != command.key() {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel(100);
+        let admit = Self::start(&mut self.listeners, entry, &tx, config);
+        ready(entry.channel.as_ref(), cancel)
+            .await
+            .then_some(Starting { tx, rx, admit })
+    }
+
+    /// The first credential can pass identity verification and still fail
+    /// to receive. Leave the supervisor accepting a corrective disable and
+    /// later retry without publishing any provisional sender.
+    pub(super) async fn discard_first(&mut self, command: Command) {
+        let previous = configured_channel_map(&self.channels);
+        self.listeners.retire(&command.key()).await;
+        for handle in &self.handles {
+            handle
+                .write()
+                .retain(|key, ch| !previous.get(key).is_some_and(|old| Arc::ptr_eq(old, ch)));
+        }
+        self.channels.clear();
+        let empty = Arc::new(HashMap::new());
+        for ctx in Arc::make_mut(&mut self.router.by_agent).values_mut() {
+            Arc::make_mut(ctx).channels_by_name = empty.clone();
+        }
+        command.receipt.complete(false);
+    }
+
+    pub(super) fn launch(
+        &mut self,
+        owner: &Owner,
+        config: &Config,
+        first: Option<Starting>,
+    ) -> (Input, Routes) {
         let (registry, lease) = publish_cron_channel_registry(&self.channels);
         self.registry = Some(lease);
         // A local RPC session may already exist when the first listener starts.
@@ -342,10 +415,19 @@ impl Installation {
             )
         });
         self.publish_bindings();
-        let (ingress, rx) = mpsc::channel(100);
-        for entry in &self.channels {
-            let _ = Self::start(&mut self.listeners, entry, &ingress, config).send(());
-        }
+        let (ingress, rx) = match first {
+            Some(Starting { tx, rx, admit }) => {
+                let _ = admit.send(());
+                (tx, rx)
+            }
+            None => {
+                let (ingress, rx) = mpsc::channel(100);
+                for entry in &self.channels {
+                    let _ = Self::start(&mut self.listeners, entry, &ingress, config).send(());
+                }
+                (ingress, rx)
+            }
+        };
         owner.bind(&self.listeners);
         let (routes, observer) = watch::channel(self.router.clone());
         (Input::Supervised(rx, observer), Routes { ingress, routes })
@@ -486,28 +568,36 @@ impl Installation {
         }
         // Keep active turns on their original Arcs, including their old
         // sender guard. Only subsequent admissions see the replacement.
+        // Only a newly created alias needs new constructor settings.
+        // Every channel context was built from the same startup config.
+        let updated = self.router.by_agent.values().next().and_then(|ctx| {
+            let snapshot = &ctx.prompt_config;
+            if enabled(snapshot, &command.family, &command.alias).is_some() {
+                return None;
+            }
+            let mut config_for_turn = snapshot.as_ref().clone();
+            match command.family.as_str() {
+                "telegram" => {
+                    config_for_turn.channels.telegram.insert(
+                        command.alias.clone(),
+                        config.channels.telegram.get(&command.alias)?.clone(),
+                    );
+                }
+                "slack" => {
+                    config_for_turn.channels.slack.insert(
+                        command.alias.clone(),
+                        config.channels.slack.get(&command.alias)?.clone(),
+                    );
+                }
+                _ => return None,
+            }
+            Some(Arc::new(config_for_turn))
+        });
         for ctx in Arc::make_mut(&mut self.router.by_agent).values_mut() {
             let ctx = Arc::make_mut(ctx);
             ctx.channels_by_name = available.clone();
-            let prompt = Arc::make_mut(&mut ctx.prompt_config);
-            match command.family.as_str() {
-                "telegram" => {
-                    if let Some(entry) = config.channels.telegram.get(&command.alias) {
-                        prompt
-                            .channels
-                            .telegram
-                            .insert(command.alias.clone(), entry.clone());
-                    }
-                }
-                "slack" => {
-                    if let Some(entry) = config.channels.slack.get(&command.alias) {
-                        prompt
-                            .channels
-                            .slack
-                            .insert(command.alias.clone(), entry.clone());
-                    }
-                }
-                _ => {}
+            if let Some(config) = updated.as_ref() {
+                ctx.prompt_config = config.clone();
             }
         }
         self.router.owner_by_channel_key = Arc::new(owners);
@@ -573,6 +663,28 @@ mod tests {
         cancel.cancel();
         candidate.0.store(true, Ordering::Relaxed);
         assert!(!ready(&candidate, &cancel).await);
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    async fn first_listener_refuses_missing_model_before_probe_or_publication() {
+        let (owner, mut commands) = Owner::new(CancellationToken::new());
+        let mut old = Config::default();
+        old.agents.clear();
+        old.channels
+            .telegram
+            .insert("demo".into(), Default::default());
+        let mut new = old.clone();
+        new.channels.telegram.get_mut("demo").unwrap().enabled = true;
+        let path = ["channels", "telegram", "demo", "enabled"].map(String::from);
+        for _ in 0..2 {
+            assert!(matches!(
+                owner.prepare(&old, &new, &path).await,
+                Err("First listener requires configured model providers for enabled agents")
+            ));
+            assert!(commands.try_recv().is_err());
+            assert_eq!(owner.transition.available_permits(), 1);
+        }
     }
 
     #[cfg(feature = "channel-telegram")]

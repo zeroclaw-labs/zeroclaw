@@ -42518,6 +42518,18 @@ mod tests {
             .unwrap();
         let older = rx.try_recv().unwrap();
         assert_eq!(outcome(), ConfigApplicationOutcome::Pending);
+        let previous = authority.application_status().records[0].revision.clone();
+        dispatcher
+            .handle_config_set(&json!({"prop":prop,"value":true}))
+            .await
+            .unwrap();
+        dispatcher
+            .handle_config_set_many(&json!({"sets":[{"prop":prop,"value":true}]}))
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(authority.application_status().records[0].revision, previous);
         dispatcher
             .handle_config_set_many(&json!({"sets":[{"prop":prop,"value":false}]}))
             .await
