@@ -241,6 +241,37 @@ Docs are built and published as part of the release pipeline rather than on ever
 
 ## Manual and Advisory Workflows
 
+### Docker dist rehearsal (`docker-dist-rehearsal.yml`)
+
+Dispatch **Docker dist rehearsal** on protected `master` after the release
+changes have landed. The default job times the regular AMD64 builder producing
+both Linux platforms. Set `compare_native` to add two independent jobs on native
+AMD64 and ARM64 hosts at the same commit. Each job has a 120-minute ceiling.
+Keep the comparison off the production release window to avoid competing for
+capacity.
+
+Each job reads the generated `dist` recipe from `dev/ci/docker-tags.toml`,
+uses the release build arguments and bounded memory settings, and exports a
+temporary OCI archive. The experiment adds a source revision label and omits
+Buildx provenance metadata to measure only the image payload. Candidate digests
+can differ from the signed registry images. The workflow has read-only access,
+makes no registry login, and deletes the runner-local archives after checking
+the copy. Only measurements and digests appear in the job summary.
+
+Record the build and export time, local copy time, verification time, bytes,
+wall time and aggregate runner minutes for at least three paired runs. Compare
+the slower native finish against the cross-build finish. The local copy excludes
+network transfer and the cost of joining native manifests. Neither native job
+alone qualifies a multi-platform image.
+
+Keep production publishing unchanged until a separate private staging trial
+measures transfer, assembly, signing, scanning and promotion within 15 minutes
+after approval. Require both architectures and the reviewed source. Before a
+retry, compare the pinned registry digest with the approved candidate. Reuse
+an exact match, stop on a conflict and never move a floating tag over a newer
+release. The rehearsal cannot promote images. To stop the experiment, cancel
+its run and leave `Docker Publish` as the release path.
+
 ### Monthly Outdated Scan (`monthly-outdated.yml`)
 
 Scheduled monthly scan on the 1st of every month at 09:00 UTC. Runs `cargo outdated --workspace` across all workspace members. Opens a `dependencies`-labeled issue when stale deps are found. Permissions: `contents: read` + `issues: write`. Dedup guard prevents piling up if the previous issue is still open.
@@ -525,7 +556,7 @@ All third-party refs are pinned to a full commit SHA with a trailing version com
 | `dtolnay/rust-toolchain` (`stable`, `v1`) | `ci.yml`, `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `daily-audit.yml`, `desktop-check.yml`, `docs-deploy.yml`, `codeql.yml` | Install Rust toolchain |
 | `Swatinem/rust-cache` (`v2.9.2`) | `ci.yml` (GitHub-hosted composite path and direct Blacksmith Windows recovery), `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `desktop-check.yml`, `docs-deploy.yml` | Cargo build/dependency caching on GitHub-hosted runners and Blacksmith Windows recovery |
 | `useblacksmith/rust-cache` (`v3.0.1`) | `ci.yml` (Blacksmith path of `./.github/actions/rust-cache`) | Cargo build/dependency caching on Blacksmith sticky disk; selected by the `use-blacksmith: 'true'` input each Blacksmith compile job passes to the composite (a checked-in constant) |
-| `docker/setup-buildx-action` (`v3.11.1`, `v4.0.0`) | `release-stable-manual.yml`, `docker-publish.yml` | Docker Buildx setup |
+| `docker/setup-buildx-action` (`v3.11.1`, `v4.0.0`, `v4.3.0`) | `release-stable-manual.yml`, `docker-publish.yml`, `docker-dist-rehearsal.yml` | Docker Buildx setup |
 | `docker/login-action` (`v3.4.0`, `v4.1.0`) | `release-stable-manual.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | GHCR authentication |
 | `docker/build-push-action` (`v6.18.0`, `v7.1.0`) | `release-stable-manual.yml`, `docker-publish.yml` | Multi-platform image build and push |
 | `sigstore/cosign-installer` (`v3.8.1`) | `release-stable-manual.yml`, `docker-publish.yml` | Install cosign for keyless GHCR container-image signing |
