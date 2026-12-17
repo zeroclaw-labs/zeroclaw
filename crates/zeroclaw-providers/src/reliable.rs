@@ -10033,7 +10033,7 @@ mod tests {
         );
     }
 
-    // ── Gap 2-4: Parity tests for chat() ────────────────────────
+    // ── Parity tests for chat() ────────────────────────
 
     #[test]
     fn homogeneous_chains_do_not_report_mixed_native_tool_support() {

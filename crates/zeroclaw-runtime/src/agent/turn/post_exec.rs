@@ -99,8 +99,8 @@ pub(crate) async fn record_executed_outcomes(
         }
 
         // Capture into the innermost live SOP step scope (no-op otherwise).
-        if crate::sop::executor::step_capture_active() {
-            crate::sop::executor::record_step_tool_call(
+        if crate::ports::sop::step_capture_active() {
+            crate::ports::sop::record_step_tool_call(
                 &call.name,
                 &call.arguments,
                 outcome.success,

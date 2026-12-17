@@ -904,7 +904,7 @@ mod tests {
     #[test]
     fn rejects_userinfo_targeting_private_host() {
         // `reqwest::Url` rejects userinfo outright — parser-level SSRF defense
-        // (no operator opt-out). Mirrors the `browser` tool fix in
+        // (no operator opt-out).
         let tool = private_tool(vec!["*"]);
         let err = tool
             .validate_url("http://example.com@127.0.0.1/")
