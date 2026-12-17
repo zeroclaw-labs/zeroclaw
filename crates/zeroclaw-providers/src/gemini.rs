@@ -8,7 +8,7 @@
 use crate::auth::AuthService;
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
-    ModelProvider, TokenUsage, ToolCall as ProviderToolCall, ToolRoundPolicy, ToolsPayload,
+    ModelProvider, TokenUsage, ToolCall as ProviderToolCall, ToolsPayload,
 };
 use async_trait::async_trait;
 use base64::Engine;
@@ -933,8 +933,12 @@ impl GeminiBuilder {
         self
     }
 
-    /// Override whether stored assistant reasoning / thought signatures are
+    /// Override whether stored assistant `reasoning_content` thought blocks are
     /// replayed on follow-up turns (defaults to `true`).
+    ///
+    /// Per-call `thoughtSignature` metadata attached to `functionCall` parts
+    /// (`extra_content.google.thought_signature`) is always preserved because
+    /// Gemini 3/4+ requires those signatures to continue multi-turn tool calls.
     pub fn replay_assistant_reasoning(mut self, replay: Option<bool>) -> Self {
         if let Some(v) = replay {
             self.replay_assistant_reasoning = v;
@@ -1576,6 +1580,16 @@ impl GeminiModelProvider {
         Ok(project)
     }
 
+    fn merge_provider_extra(&self, target: &mut Value) {
+        if let Some(extra) = self.provider_extra.as_ref().and_then(Value::as_object)
+            && let Some(obj) = target.as_object_mut()
+        {
+            for (k, v) in extra {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
     /// Build the HTTP request for generateContent.
     /// For OAuth, pass the resolved `oauth_token` and `project`.
     /// For API key, both are `None`.
@@ -1593,13 +1607,7 @@ impl GeminiModelProvider {
         let builder = match auth {
             GeminiAuth::ExplicitKey(key) => {
                 let mut payload = serde_json::to_value(request)?;
-                if let Some(extra) = self.provider_extra.as_ref().and_then(Value::as_object)
-                    && let Some(obj) = payload.as_object_mut()
-                {
-                    for (k, v) in extra {
-                        obj.insert(k.clone(), v.clone());
-                    }
-                }
+                self.merge_provider_extra(&mut payload);
                 client
                     .post(url)
                     .json(&payload)
@@ -1625,7 +1633,11 @@ impl GeminiModelProvider {
                         },
                     },
                 };
-                client.post(url).json(&internal_request).bearer_auth(token)
+                let mut payload = serde_json::to_value(internal_request)?;
+                if let Some(inner_request) = payload.get_mut("request") {
+                    self.merge_provider_extra(inner_request);
+                }
+                client.post(url).json(&payload).bearer_auth(token)
             }
         };
         Ok(self.apply_extra_headers(builder))
@@ -1821,6 +1833,9 @@ impl GeminiModelProvider {
                 call_id_to_name.insert(tc.id.clone(), tc.name.clone());
                 let args: Value = serde_json::from_str(&tc.arguments)
                     .unwrap_or_else(|_| Value::Object(Map::new()));
+                // Gemini 3/4+ requires per-call thoughtSignature metadata on
+                // functionCall parts even when standalone reasoning_content
+                // thought blocks are not replayed.
                 let thought_signature = extract_tool_thought_signature(tc.extra_content.as_ref());
                 parts.push(Part::FunctionCall {
                     function_call: GeminiFunctionCall {
@@ -1907,12 +1922,7 @@ impl GeminiModelProvider {
         temperature: Option<f64>,
     ) -> anyhow::Result<(String, Option<TokenUsage>)> {
         let resp = self
-            .chat_with_tool_round_policy(
-                ProviderChatRequest::new(messages),
-                model,
-                temperature,
-                ToolRoundPolicy::Batch,
-            )
+            .chat(ProviderChatRequest::new(messages), model, temperature)
             .await?;
         let text = resp
             .text
@@ -2301,9 +2311,9 @@ impl ModelProvider for GeminiModelProvider {
         self.native_tools_enabled
     }
 
-    fn supports_single_tool_rounds(&self, _model: &str) -> bool {
-        self.native_tools_enabled
-    }
+    // Gemini generateContent does not expose a native wire control to disable
+    // parallel tool calling, so `supports_single_tool_rounds` inherits the
+    // trait default (`false`).
 
     fn convert_tools(&self, tools: &[ToolSpec]) -> ToolsPayload {
         if !self.native_tools_enabled {
@@ -2361,17 +2371,6 @@ impl ModelProvider for GeminiModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        self.chat_with_tool_round_policy(request, model, temperature, ToolRoundPolicy::Batch)
-            .await
-    }
-
-    async fn chat_with_tool_round_policy(
-        &self,
-        request: ProviderChatRequest<'_>,
-        model: &str,
-        temperature: Option<f64>,
-        policy: ToolRoundPolicy,
-    ) -> anyhow::Result<ProviderChatResponse> {
         let tool_instructions = if let Some(tools) = request.tools
             && !tools.is_empty()
             && !self.supports_native_tools()
@@ -2384,14 +2383,6 @@ impl ModelProvider for GeminiModelProvider {
                     )
                 }
             })
-        } else if policy == ToolRoundPolicy::Single
-            && self.supports_native_tools()
-            && request.tools.is_some_and(|t| !t.is_empty())
-        {
-            Some(
-                "Call at most one tool per turn and wait for its result before invoking another tool."
-                    .to_string(),
-            )
         } else {
             None
         };
@@ -4389,5 +4380,171 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(min_25_pro["thinkingBudget"], 128);
+    }
+
+    #[test]
+    fn gemini_reports_single_tool_rounds_unsupported() {
+        let provider = GeminiModelProvider::builder("default")
+            .api_key(Some("test-key"))
+            .native_tools_enabled(Some(true))
+            .build();
+        assert!(provider.supports_native_tools());
+        assert!(!provider.supports_single_tool_rounds("gemini-4-hydrogen"));
+        assert!(!provider.supports_single_tool_rounds("gemini-2.5-flash"));
+    }
+
+    #[test]
+    fn provider_extra_merges_into_api_key_and_oauth_requests() {
+        let provider = GeminiModelProvider::builder("default")
+            .api_key(Some("test-key"))
+            .provider_extra(Some(json!({
+                "safetySettings": [{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"}],
+                "labels": {"env": "test"}
+            })))
+            .build();
+
+        let request = GenerateContentRequest {
+            contents: vec![Content {
+                role: Some("user".to_string()),
+                parts: vec![Part::text("hello")],
+            }],
+            system_instruction: None,
+            tools: None,
+            tool_config: None,
+            generation_config: GenerationConfig {
+                temperature: None,
+                max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+                thinking_config: None,
+            },
+        };
+
+        // API-key path merges provider_extra at top level.
+        let api_key_req = provider
+            .build_generate_content_request(
+                &GeminiAuth::ExplicitKey("test-key".to_string()),
+                "https://example.invalid/v1beta/models/gemini-2.5-flash:generateContent",
+                &request,
+                "gemini-2.5-flash",
+                true,
+                None,
+                None,
+            )
+            .expect("build api-key request")
+            .build()
+            .expect("finalize api-key request");
+        let api_key_body: Value = serde_json::from_slice(
+            api_key_req
+                .body()
+                .and_then(|b| b.as_bytes())
+                .expect("api-key request body"),
+        )
+        .expect("parse api-key body");
+        assert_eq!(api_key_body["labels"]["env"], "test");
+        assert_eq!(api_key_body["safetySettings"][0]["threshold"], "BLOCK_NONE");
+
+        // OAuth Code Assist path merges provider_extra into the inner `request` object.
+        let oauth_req = provider
+            .build_generate_content_request(
+                &GeminiAuth::ManagedOAuth,
+                "https://example.invalid/v1internal:generateContent",
+                &request,
+                "gemini-2.5-flash",
+                true,
+                Some("my-project"),
+                Some("ya29.test"),
+            )
+            .expect("build oauth request")
+            .build()
+            .expect("finalize oauth request");
+        let oauth_body: Value = serde_json::from_slice(
+            oauth_req
+                .body()
+                .and_then(|b| b.as_bytes())
+                .expect("oauth request body"),
+        )
+        .expect("parse oauth body");
+        assert!(oauth_body.get("labels").is_none());
+        assert_eq!(oauth_body["request"]["labels"]["env"], "test");
+        assert_eq!(
+            oauth_body["request"]["safetySettings"][0]["threshold"],
+            "BLOCK_NONE"
+        );
+    }
+
+    #[test]
+    fn replay_assistant_reasoning_false_omits_thought_blocks_but_preserves_tool_signature() {
+        let encoded_reasoning = encode_replay_thoughts(&[
+            ReplayThoughtBlock {
+                text: Some("internal step".to_string()),
+                signature: Some("sig-thought-1".to_string()),
+            },
+            ReplayThoughtBlock {
+                text: None,
+                signature: Some("sig-opaque-2".to_string()),
+            },
+        ])
+        .expect("encoded thoughts");
+
+        let assistant_history = json!({
+            "content": "Checking weather...",
+            "reasoning_content": encoded_reasoning,
+            "tool_calls": [{
+                "id": "call_1",
+                "name": "get_weather",
+                "arguments": "{\"city\":\"NYC\"}",
+                "extra_content": {
+                    "google": {
+                        "thought_signature": "sig-tool-required"
+                    }
+                }
+            }]
+        })
+        .to_string();
+
+        let messages = vec![
+            ChatMessage::user("Weather in NYC?"),
+            ChatMessage::assistant(assistant_history),
+        ];
+
+        // With replay enabled, thought blocks AND functionCall signature are included.
+        let (contents_with_replay, _) =
+            GeminiModelProvider::build_chat_contents_with_options(&messages, None, true)
+                .expect("build contents with replay");
+        let model_parts_on = &contents_with_replay[1].parts;
+        assert!(
+            model_parts_on
+                .iter()
+                .any(|p| matches!(p, Part::ThoughtText { .. }))
+        );
+        assert!(
+            model_parts_on
+                .iter()
+                .any(|p| matches!(p, Part::ThoughtSignatureOnly { .. }))
+        );
+        assert!(model_parts_on.iter().any(|p| matches!(
+            p,
+            Part::FunctionCall {
+                thought_signature: Some(sig),
+                ..
+            } if sig == "sig-tool-required"
+        )));
+
+        // With replay disabled, standalone thought blocks are omitted, while
+        // required per-call functionCall thoughtSignature metadata is kept.
+        let (contents_no_replay, _) =
+            GeminiModelProvider::build_chat_contents_with_options(&messages, None, false)
+                .expect("build contents without replay");
+        let model_parts_off = &contents_no_replay[1].parts;
+        assert!(!model_parts_off.iter().any(|p| matches!(
+            p,
+            Part::ThoughtText { .. } | Part::ThoughtSignatureOnly { .. }
+        )));
+        assert!(model_parts_off.iter().any(|p| matches!(
+            p,
+            Part::FunctionCall {
+                thought_signature: Some(sig),
+                ..
+            } if sig == "sig-tool-required"
+        )));
     }
 }
