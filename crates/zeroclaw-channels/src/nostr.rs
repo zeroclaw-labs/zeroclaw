@@ -123,40 +123,47 @@ impl InboxCursor {
     }
 }
 
-/// Track which relays have yet to finish sending stored events for
-/// `subscription`. Returns `true` when `message` empties `pending`. An
-/// `auth-required` CLOSED keeps the relay pending, because the client
-/// authenticates and resubscribes; any other CLOSED means it sends nothing.
-fn stored_events_done(
-    pending: &mut HashSet<RelayUrl>,
-    subscription: &SubscriptionId,
-    relay_url: &RelayUrl,
-    message: &RelayMessage<'_>,
-) -> bool {
-    let finished = match message {
-        RelayMessage::EndOfStoredEvents(id) => id.as_ref() == subscription,
-        RelayMessage::Closed {
-            subscription_id,
-            message,
-        } => subscription_id.as_ref() == subscription && !message.starts_with("auth-required:"),
-        _ => false,
-    };
-    finished && pending.remove(relay_url) && pending.is_empty()
+/// Stored-event progress of the inbox subscription across relays.
+///
+/// Catch-up is complete only when every relay that accepted the REQ has sent
+/// EOSE. A CLOSED is not completion: the relay sent no proof that it has
+/// nothing older, so the floor must not move past what it may still hold.
+struct CatchUp {
+    subscription: SubscriptionId,
+    /// Relays that have not yet sent EOSE for `subscription`.
+    pending: HashSet<RelayUrl>,
 }
 
-/// State file for `alias` under the data dir's `state/`. Characters outside
-/// `[A-Za-z0-9_-]` become `_` so an alias cannot leave the state dir.
-fn inbox_state_path(data_dir: &Path, alias: &str) -> PathBuf {
-    let name: String = alias
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
+impl CatchUp {
+    /// Whether `id` names the inbox subscription.
+    fn owns(&self, id: &SubscriptionId) -> bool {
+        *id == self.subscription
+    }
+
+    /// Track `message` from `relay_url`. Returns `true` when it is the last
+    /// EOSE that catch-up waits for.
+    fn observe(&mut self, relay_url: &RelayUrl, message: &RelayMessage<'_>) -> bool {
+        match message {
+            RelayMessage::EndOfStoredEvents(id) if self.owns(id) => {
+                self.pending.remove(relay_url) && self.pending.is_empty()
             }
-        })
-        .collect();
+            _ => false,
+        }
+    }
+}
+
+/// State file for `alias` under the data dir's `state/`. Bytes outside
+/// `[A-Za-z0-9_-]` become `%XX`, so an alias cannot leave the state dir and
+/// aliases such as `a.b` and `a_b` get distinct names.
+fn inbox_state_path(data_dir: &Path, alias: &str) -> PathBuf {
+    let mut name = String::with_capacity(alias.len());
+    for byte in alias.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            name.push(char::from(byte));
+        } else {
+            name.push_str(&format!("%{byte:02x}"));
+        }
+    }
     data_dir
         .join("state")
         .join("nostr")
@@ -425,7 +432,10 @@ impl Channel for NostrChannel {
             .await
             .context("Failed to subscribe to Nostr events")?;
         let subscription = subscribed.val;
-        let mut pending_relays = subscribed.success;
+        let mut catch_up = CatchUp {
+            subscription: subscription.clone(),
+            pending: subscribed.success,
+        };
 
         ::zeroclaw_log::record!(
             INFO,
@@ -451,9 +461,18 @@ impl Channel for NostrChannel {
 
             match notification {
                 RelayPoolNotification::Message {
-                    message: RelayMessage::Event { event, .. },
+                    message:
+                        RelayMessage::Event {
+                            subscription_id,
+                            event,
+                        },
                     ..
                 } => {
+                    // The pool notifies every subscription on the client;
+                    // only this one's filter matches the cursor's window.
+                    if !catch_up.owns(&subscription_id) {
+                        continue;
+                    }
                     let result = match event.kind {
                         Kind::EncryptedDirectMessage => {
                             // NIP-04: created_at is the real timestamp (no jitter)
@@ -619,14 +638,7 @@ impl Channel for NostrChannel {
                 RelayPoolNotification::Message {
                     relay_url, message, ..
                 } => {
-                    if !cursor.caught_up
-                        && stored_events_done(
-                            &mut pending_relays,
-                            &subscription,
-                            &relay_url,
-                            &message,
-                        )
-                    {
+                    if !cursor.caught_up && catch_up.observe(&relay_url, &message) {
                         cursor.mark_caught_up();
                         persist_cursor(&cursor, state_path.as_deref());
                     }
@@ -1058,43 +1070,71 @@ mod tests {
         assert!(InboxCursor::load(&path).is_err());
     }
 
-    #[test]
-    fn stored_events_done_waits_for_every_relay() {
+    fn two_relays() -> (SubscriptionId, RelayUrl, RelayUrl, CatchUp) {
         let sub = SubscriptionId::new("inbox");
-        let other = SubscriptionId::new("other");
         let a = RelayUrl::parse("wss://a.example.com").unwrap();
         let b = RelayUrl::parse("wss://b.example.com").unwrap();
-        let mut pending: HashSet<RelayUrl> = [a.clone(), b.clone()].into_iter().collect();
-
-        assert!(!stored_events_done(
-            &mut pending,
-            &sub,
-            &a,
-            &RelayMessage::eose(other)
-        ));
-        assert!(!stored_events_done(
-            &mut pending,
-            &sub,
-            &a,
-            &RelayMessage::eose(sub.clone())
-        ));
-        let auth = RelayMessage::closed(sub.clone(), "auth-required: sign in");
-        assert!(!stored_events_done(&mut pending, &sub, &b, &auth));
-        assert!(stored_events_done(
-            &mut pending,
-            &sub,
-            &b,
-            &RelayMessage::eose(sub.clone())
-        ));
+        let pending = [a.clone(), b.clone()].into_iter().collect();
+        let catch_up = CatchUp {
+            subscription: sub.clone(),
+            pending,
+        };
+        (sub, a, b, catch_up)
     }
 
     #[test]
-    fn closed_subscription_counts_as_done() {
-        let sub = SubscriptionId::new("inbox");
-        let a = RelayUrl::parse("wss://a.example.com").unwrap();
-        let mut pending: HashSet<RelayUrl> = [a.clone()].into_iter().collect();
-        let closed = RelayMessage::closed(sub.clone(), "error: shutting down");
-        assert!(stored_events_done(&mut pending, &sub, &a, &closed));
+    fn catch_up_waits_for_every_relay_eose() {
+        let (sub, a, b, mut catch_up) = two_relays();
+        let other = SubscriptionId::new("other");
+
+        assert!(!catch_up.observe(&a, &RelayMessage::eose(other)));
+        assert!(!catch_up.observe(&a, &RelayMessage::eose(sub.clone())));
+        let auth = RelayMessage::closed(sub.clone(), "auth-required: sign in");
+        assert!(!catch_up.observe(&b, &auth));
+        assert!(catch_up.observe(&b, &RelayMessage::eose(sub)));
+    }
+
+    #[test]
+    fn closed_subscription_is_not_catch_up() {
+        let (sub, a, b, mut catch_up) = two_relays();
+        assert!(!catch_up.observe(&a, &RelayMessage::eose(sub.clone())));
+        let closed = RelayMessage::closed(sub, "error: shutting down");
+        assert!(!catch_up.observe(&b, &closed));
+        assert!(catch_up.pending.contains(&b));
+    }
+
+    #[tokio::test]
+    async fn relay_error_keeps_unseen_message_for_next_start() {
+        // Down four days: relay A sends a recent DM and EOSE, relay B closes
+        // before it sends a DM from day one.
+        let dir = tempfile::tempdir().unwrap();
+        let path = inbox_state_path(dir.path(), "nostr_test_alias");
+        let day = 24 * 60 * 60;
+        let mut cursor = InboxCursor::starting_at(T);
+        cursor.save(&path).unwrap();
+        let (sub, a, b, mut catch_up) = two_relays();
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let now = T + 4 * day;
+        assert!(
+            dispatch_and_record(
+                &tx,
+                ChannelMessage::default(),
+                &mut cursor,
+                Some(&path),
+                "recent".into(),
+                now,
+                now,
+            )
+            .await
+        );
+        assert!(!catch_up.observe(&a, &RelayMessage::eose(sub.clone())));
+        let closed = RelayMessage::closed(sub, "error: shutting down");
+        assert!(!catch_up.observe(&b, &closed));
+
+        let reloaded = InboxCursor::load(&path).unwrap().unwrap();
+        assert!(reloaded.admits("unseen", T + day));
+        assert!(!reloaded.admits("recent", now));
     }
 
     #[test]
@@ -1102,7 +1142,14 @@ mod tests {
         let ws = Path::new("/ws");
         assert_eq!(
             inbox_state_path(ws, "../x/y"),
-            Path::new("/ws/state/nostr/___x_y.json")
+            Path::new("/ws/state/nostr/%2e%2e%2fx%2fy.json")
         );
+    }
+
+    #[test]
+    fn distinct_aliases_get_distinct_state_files() {
+        let ws = Path::new("/ws");
+        assert_ne!(inbox_state_path(ws, "a.b"), inbox_state_path(ws, "a_b"));
+        assert_ne!(inbox_state_path(ws, "a%2eb"), inbox_state_path(ws, "a.b"));
     }
 }
