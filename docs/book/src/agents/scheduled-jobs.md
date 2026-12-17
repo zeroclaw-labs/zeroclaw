@@ -62,7 +62,10 @@ single owning agent.
 When the scheduler starts, it reconciles declarative jobs into its job store.
 The config entry wins over the stored copy, and removing an entry from config
 deletes that job and its run history. The reconciliation never removes jobs
-created at runtime.
+created at runtime. The stored owner is the exception to the config entry
+winning: a job already in the store keeps its owner for as long as that agent
+is enabled, so moving its claim to another agent in config does not move the
+job.
 
 ## Jobs created at runtime
 
@@ -87,6 +90,9 @@ zeroclaw cron remove <id>
 ```
 
 </div>
+
+On `cron update`, `--agent` also reassigns the job: the agent it names becomes
+the job's owner. Name the job's current owner to leave ownership unchanged.
 
 Prompt jobs also accept `--allowed-tool` (repeatable) and `--uses-memory false`.
 `--channel`, `--to`, `--thread`, and `--no-best-effort` configure delivery. The
@@ -149,7 +155,7 @@ that profile does not allow is refused.
 
 In both formats, a failure that never reaches a process exit (a security-policy
 denial, a spawn failure, or a timeout) returns a plain error string. Setting
-`shell_output_format` on an agent job is a configuration error.
+`shell_output_format` to `"raw"` on an agent job is a configuration error.
 
 ## Delivery
 
@@ -162,6 +168,11 @@ history. With `mode = "announce"`, the output is sent to a channel:
 | `to` | Recipient on that channel, such as a Telegram chat id. |
 | `thread_id` | Optional thread or conversation id, for channels that route on one. |
 | `best_effort` | Default `true`: a failed delivery does not fail the job. Set `false` to mark the run failed when delivery fails. |
+
+One case announces without being asked. When an agent creates an agent job with
+`cron_add` from a conversation on Telegram, Discord, Slack, Mattermost, Matrix,
+DingTalk, Lark or Feishu and leaves `delivery` out, the job announces to that
+conversation. Pass `mode = "none"` to keep its output in the run history.
 
 ## When a job does not run
 

@@ -232,15 +232,19 @@ model:
 |---|---|
 | `history_pruning.keep_recent` | No effect. No runtime path reads it. |
 | `history_pruning.collapse_tool_results` | No effect. No runtime path reads it. Use `keep_tool_context_turns` to control how much tool output older turns carry. |
-| `context_compression.*` (every field) | No effect. The runtime context compressor was removed. |
+| `context_compression.protect_first_n`, `protect_last_n`, `max_passes`, `identifier_policy`, `tool_result_trim_exempt` | No effect. [Summary compaction](#summary-compaction) does not read them. |
 
 `history_pruning.enabled` and `history_pruning.max_tokens` are not in this list:
 together they can lower the token budget, as described in
 [Token budget](#token-budget). To bound context, use `max_context_tokens`,
 `context_compact_ratio`, `max_history_messages`, and `keep_tool_context_turns`.
 
-Config validation reports a `context_compression_unsupported` warning when a
-profile sets `context_compression.enabled = true` or gives any other
-`context_compression` field a non-default value. The warning is logged when the
-config loads and returned to dashboard callers. The two `history_pruning`
-settings above produce no warning.
+`context_compression.summary_provider` is not in this list. Summary compaction
+does not read it either, but it selects the provider that writes dashboard
+conversation titles for an agent that sets no `summary_provider` of its own.
+
+Config validation reports a `context_compression_unsupported` warning for each
+of those five `context_compression` fields, and for `summary_provider`, that a
+profile sets to a non-default value. Enabling summary compaction does not
+produce it. The warning is logged when the config loads and returned to
+dashboard callers. The two `history_pruning` settings above produce no warning.
