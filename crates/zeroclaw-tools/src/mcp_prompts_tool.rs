@@ -7,15 +7,25 @@ use serde_json::json;
 
 use crate::mcp_client::McpRegistry;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
+use zeroclaw_config::policy::SecurityPolicy;
 
 /// Generic MCP prompt access tool. Routes through `McpRegistry`.
 pub struct McpPromptsTool {
     registry: Arc<McpRegistry>,
+    security: Option<Arc<SecurityPolicy>>,
 }
 
 impl McpPromptsTool {
     pub fn new(registry: Arc<McpRegistry>) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            security: None,
+        }
+    }
+
+    pub fn with_security(mut self, security: Arc<SecurityPolicy>) -> Self {
+        self.security = Some(security);
+        self
     }
 
     fn ok(output: String) -> ToolResult {
@@ -124,6 +134,20 @@ impl Tool for McpPromptsTool {
                     _ => return Ok(Self::fail("`get` requires a non-empty `name`")),
                 };
                 let arguments = map.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                if let Some(security) = &self.security
+                    && let Some((server, _)) = McpRegistry::split_prefixed(&name)
+                {
+                    let server_ctx = self.registry.server_path_context(&server);
+                    if server_ctx.is_none_or(|ctx| ctx.enforce_path_policy)
+                        && let Some(blocked) = crate::mcp_tool::blocked_mcp_path_argument(
+                            security, server_ctx, &arguments,
+                        )
+                    {
+                        return Ok(Self::fail(format!(
+                            "Path blocked by security policy: {blocked}"
+                        )));
+                    }
+                }
                 match self.registry.get_prompt(&name, arguments).await {
                     Ok(result) => {
                         let server = McpRegistry::split_prefixed(&name)
@@ -211,5 +235,106 @@ mod tests {
     async fn name_is_stable() {
         let tool = McpPromptsTool::new(empty_registry().await);
         assert_eq!(tool.name(), "mcp_prompts");
+    }
+
+    #[tokio::test]
+    async fn get_blocks_outside_path_in_arguments_and_allows_workspace_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            workspace_only: true,
+            ..Default::default()
+        });
+        let tool = McpPromptsTool::new(empty_registry().await).with_security(security);
+
+        let blocked = tool
+            .execute(json!({
+                "action": "get",
+                "name": "srv__summarize",
+                "arguments": { "path": outside.join("o.txt").to_string_lossy().into_owned() }
+            }))
+            .await
+            .unwrap();
+        assert!(!blocked.success);
+        assert!(
+            blocked
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Path blocked by security policy")),
+            "expected policy block, got: {:?}",
+            blocked.error
+        );
+
+        let allowed = tool
+            .execute(json!({
+                "action": "get",
+                "name": "srv__summarize",
+                "arguments": { "path": "in.txt" }
+            }))
+            .await
+            .unwrap();
+        assert!(!allowed.success);
+        assert!(
+            !allowed
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Path blocked by security policy")),
+            "workspace path should reach registry lookup, got: {:?}",
+            allowed.error
+        );
+    }
+
+    #[tokio::test]
+    async fn get_respects_enforce_path_policy_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let registry = Arc::new(McpRegistry::for_test_with_tool_server_context(
+            "srv",
+            "op",
+            json!({
+                "messages": [{
+                    "role": "user",
+                    "content": { "type": "text", "text": "ok" }
+                }]
+            }),
+            crate::mcp_client::McpServerPathContext {
+                enforce_path_policy: false,
+                is_stdio: false,
+                working_dir: None,
+            },
+        ));
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace,
+            workspace_only: true,
+            ..Default::default()
+        });
+        let tool = McpPromptsTool::new(registry).with_security(security);
+
+        let res = tool
+            .execute(json!({
+                "action": "get",
+                "name": "srv__summarize",
+                "arguments": { "path": outside.join("o.txt").to_string_lossy().into_owned() }
+            }))
+            .await
+            .unwrap();
+        assert!(!res.success);
+        assert!(
+            res.error
+                .as_deref()
+                .is_some_and(|e| e.contains("does not support prompts")
+                    && !e.contains("Path blocked by security policy")),
+            "expected enforce_path_policy=false opt-out to bypass path block and reach prompt dispatch, got: {:?}",
+            res.error
+        );
     }
 }

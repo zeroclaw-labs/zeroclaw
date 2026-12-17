@@ -2,6 +2,7 @@
 //! crate. Each invocation surfaces `Role::Tool(ToolKind::*)` and uses
 //! the tool's `name()` as its alias so log emissions can attribute
 //! tool activity with the same `<kind>.<alias>` composite the rest of
+//! the workspace uses.
 
 use zeroclaw_api::attribution::{ToolKind, ToolProvenance};
 use zeroclaw_api::tool_attribution;
@@ -36,8 +37,6 @@ use crate::file_edit::FileEditTool;
 use crate::file_upload::FileUploadTool;
 use crate::file_upload_bundle::FileUploadBundleTool;
 use crate::file_write::FileWriteTool;
-#[cfg(feature = "tool-gemini-cli")]
-use crate::gemini_cli::GeminiCliTool;
 use crate::git_forge::GitForgeTool;
 use crate::git_operations::GitOperationsTool;
 use crate::glob_search::GlobSearchTool;
@@ -89,6 +88,7 @@ use crate::sessions::{
 #[cfg(feature = "tools-external")]
 use crate::text_browser::TextBrowserTool;
 use crate::tool_search::ToolSearchTool;
+use crate::verifiable_intent_tool::VerifiableIntentTool;
 #[cfg(feature = "tools-external")]
 use crate::weather_tool::WeatherTool;
 use crate::web_fetch::WebFetchTool;
@@ -125,8 +125,6 @@ tool_attribution!(FileEditTool, ToolKind::Plugin);
 tool_attribution!(FileUploadTool, ToolKind::Plugin);
 tool_attribution!(FileUploadBundleTool, ToolKind::Plugin);
 tool_attribution!(FileWriteTool, ToolKind::Plugin);
-#[cfg(feature = "tool-gemini-cli")]
-tool_attribution!(GeminiCliTool, ToolKind::Plugin);
 tool_attribution!(GitOperationsTool, ToolKind::Shell);
 tool_attribution!(GitForgeTool, ToolKind::Plugin);
 tool_attribution!(GlobSearchTool, ToolKind::Search);
@@ -180,6 +178,7 @@ tool_attribution!(SessionsSendTool, ToolKind::Plugin);
 #[cfg(feature = "tools-external")]
 tool_attribution!(TextBrowserTool, ToolKind::Plugin);
 tool_attribution!(ToolSearchTool, ToolKind::Search);
+tool_attribution!(VerifiableIntentTool, ToolKind::Plugin);
 #[cfg(feature = "tools-external")]
 tool_attribution!(WeatherTool, ToolKind::Plugin);
 tool_attribution!(WebFetchTool, ToolKind::FetchUrl);
