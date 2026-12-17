@@ -394,9 +394,9 @@ impl Tool for SendMessageToPeerTool {
             // its full tool surface and escape the headless step's boundary.
             // Sibling tools (`delegate`, `spawn_subagent`) already carry the
             // active step scope across the same spawn edge.
-            let parent_step_scope = crate::sop::active_scope::active_headless_step_scope();
+            let parent_step_scope = crate::ports::sop::active_step_scope();
             zeroclaw_spawn::spawn!(async move {
-                let result = crate::sop::active_scope::with_inherited_headless_step_scope(
+                let result = crate::ports::sop::with_inherited_step_scope(
                     parent_step_scope,
                     async {
                         let internal_principal =

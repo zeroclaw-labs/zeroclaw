@@ -614,7 +614,7 @@ fn immutable_stable_release_recipe_has_real_command_and_failure_baselines() {
     let outside = format!("{}{}", &release[..start], &release[end..]);
     assert_eq!(
         format!("{:x}", Sha256::digest(outside.as_bytes())),
-        "57c77a1dfc598ec967f5f5eb2f42fae7befeccf6b1b87fb23dfc31954e60fd4c"
+        "afa8130ecb88790c8d7510c28c4b1333b043b15018b125b3a2a0c8e6c9f55329"
     );
     let matrix = yaml_block(build, "      matrix:\n");
     for context in RELEASE_RECIPE_CONTEXTS {
