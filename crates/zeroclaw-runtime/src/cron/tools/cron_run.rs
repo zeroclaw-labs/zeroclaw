@@ -627,7 +627,7 @@ mod tests {
         }
 
         if run_cron_test_in_isolated_process(
-            "tools::cron_run::tests::registered_cron_run_keeps_supplied_sources_and_lifecycle",
+            "cron::tools::cron_run::tests::registered_cron_run_keeps_supplied_sources_and_lifecycle",
         )
         .await
         {
@@ -705,7 +705,7 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         if run_cron_test_in_isolated_process(
-            "tools::cron_run::tests::unbound_registered_cron_run_keeps_config_backed_agent_adapter",
+            "cron::tools::cron_run::tests::unbound_registered_cron_run_keeps_config_backed_agent_adapter",
         )
         .await
         {

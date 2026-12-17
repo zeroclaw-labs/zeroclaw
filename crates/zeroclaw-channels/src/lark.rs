@@ -423,7 +423,7 @@ fn truncate_card_markdown(text: &str, max_bytes: usize) -> String {
 /// Split markdown content into chunks that fit within the card size limit.
 /// Splits on line boundaries to avoid breaking markdown syntax.
 fn split_markdown_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
-    if text.len() <= max_bytes {
+    if text.len() <= max_bytes || max_bytes == 0 {
         return vec![text];
     }
 
@@ -431,40 +431,40 @@ fn split_markdown_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
     let mut start = 0;
 
     // `start` stays on a char boundary: it only ever takes a value checked
-    // with `is_char_boundary` below.
+    // with `is_char_boundary` below, or one whole character past the last.
     while let Some(rest) = text.get(start..).filter(|rest| !rest.is_empty()) {
-        if start + max_bytes >= text.len() {
+        if text.len() - start <= max_bytes {
             chunks.push(rest);
             break;
         }
 
-        let end = start + max_bytes;
-        // `end` is a byte budget and can fall inside a character (CJK text
-        // at the 28 000-byte card limit); search only up to the boundary
-        // before it.
-        let search_region = text
-            .get(start..text.floor_char_boundary(end))
-            .unwrap_or_default();
+        // Never cut at `start + max_bytes` directly: that byte may fall inside
+        // a multi-byte UTF-8 character. Walk back to the nearest character
+        // boundary first, then prefer a newline within the safe region.
+        let requested_end = start + max_bytes;
+        let end = (start..=requested_end)
+            .rev()
+            .find(|&i| text.is_char_boundary(i))
+            .unwrap_or(start);
+
+        if end <= start {
+            // `max_bytes` is smaller than the next character. Emit one whole
+            // character so the loop always makes progress.
+            let next = start + rest.chars().next().map_or(0, char::len_utf8);
+            chunks.push(text.get(start..next).unwrap_or_default());
+            start = next;
+            continue;
+        }
+
+        let search_region = text.get(start..end).unwrap_or_default();
         let split_at = search_region
             .rfind('\n')
             .map(|pos| start + pos + 1)
             .unwrap_or(end);
 
-        let split_at = if text.is_char_boundary(split_at) {
-            split_at
-        } else {
-            (start..split_at)
-                .rev()
-                .find(|&i| text.is_char_boundary(i))
-                .unwrap_or(start)
-        };
-
         if split_at <= start {
-            let forced = (end..=text.len())
-                .find(|&i| text.is_char_boundary(i))
-                .unwrap_or(text.len());
-            chunks.push(text.get(start..forced).unwrap_or_default());
-            start = forced;
+            chunks.push(text.get(start..end).unwrap_or_default());
+            start = end;
         } else {
             chunks.push(text.get(start..split_at).unwrap_or_default());
             start = split_at;
@@ -5892,6 +5892,36 @@ mod tests {
             split_markdown_chunks(&text, 8),
             vec!["日本", "語\n", "語語", "語語", "語"]
         );
+    }
+
+    #[test]
+    fn split_markdown_chunks_never_panics_inside_multibyte_char() {
+        let text = "好".repeat(100);
+        let chunks = split_markdown_chunks(&text, 10);
+
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.concat(), text);
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(chunk.len() <= 10, "chunk exceeded budget: {chunk:?}");
+            assert!(!chunk.is_empty());
+        }
+    }
+
+    #[test]
+    fn split_markdown_chunks_handles_multibyte_after_newline() {
+        let text = format!("{}\n{}", "a".repeat(8), "好".repeat(10));
+        let chunks = split_markdown_chunks(&text, 10);
+
+        assert_eq!(chunks.concat(), text);
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(chunk.len() <= 10, "chunk exceeded budget: {chunk:?}");
+        }
+    }
+
+    #[test]
+    fn split_markdown_chunks_zero_budget_returns_whole_text() {
+        let text = "好好好";
+        assert_eq!(split_markdown_chunks(text, 0), vec![text]);
     }
 
     #[test]

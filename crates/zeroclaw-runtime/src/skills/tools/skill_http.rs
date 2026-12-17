@@ -38,7 +38,7 @@ impl SkillHttpTool {
         nat64_prefixes: &[Nat64Prefix],
     ) -> Self {
         Self {
-            tool_name: crate::tools::skill_tool::composed_tool_name(skill_name, &tool.name),
+            tool_name: crate::ports::skills::composed_tool_name(skill_name, &tool.name),
             tool_description: tool.description.clone(),
             url_template: tool.command.clone(),
             args: tool.args.clone(),

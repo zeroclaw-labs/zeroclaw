@@ -319,9 +319,10 @@ fn shared_release_recipe() -> String {
     body
 }
 
-/// The Stable build gives both Linux ARM64 targets the bounded memory helper
-/// and two build jobs; the GNU-only qualification job has no musl leg.
-const STABLE_ARM64_TARGETS: &str = "(matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl')";
+/// Stable and the manual dist build give Linux ARM64 targets, including the
+/// Android NDK cross-build, the bounded memory helper and two build jobs. The
+/// GNU-only qualification job has no musl or Android leg.
+const STABLE_ARM64_TARGETS: &str = "(matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'aarch64-linux-android')";
 const GNU_ARM64_TARGET: &str = "matrix.target == 'aarch64-unknown-linux-gnu'";
 
 fn assert_release_caller(step: &str, emit_features: &str, arm64_targets: &str) {
@@ -923,6 +924,31 @@ fn shared_release_recipe_adapter_guards_have_failure_controls() {
         Some(0),
         "Stable's absent output file must expose an unguarded write: {}",
         observed.diagnostics
+    );
+}
+
+#[test]
+fn manual_dist_build_bounds_android_with_linux_arm64() {
+    let manual = workflow("cross-platform-build-manual.yml");
+    let build = yaml_block(&manual, "  build:\n");
+    let [prepare, cleanup] = arm64_build_memory_steps(STABLE_ARM64_TARGETS);
+    assert_eq!(build.matches(&prepare).count(), 1);
+    assert_eq!(build.matches(&cleanup).count(), 1);
+    assert_eq!(build.matches("dist_runner_memory.sh").count(), 2);
+    let release = build
+        .find("      - name: Build release\n")
+        .expect("manual dist build step");
+    assert!(build.find(&prepare).unwrap() < release && release < build.find(&cleanup).unwrap());
+    assert!(
+        build.contains(
+            "aarch64-unknown-linux-gnu|aarch64-unknown-linux-musl|aarch64-linux-android)\n                dist_build_jobs=\" --jobs 2\""
+        ),
+        "Android must share the two-job cap with the other Linux ARM64 dist legs"
+    );
+    let qualification = yaml_block(&manual, "  stable-gnu-build:\n");
+    assert!(
+        !qualification.contains("aarch64-linux-android"),
+        "the GNU qualification matrix has no Android leg"
     );
 }
 
