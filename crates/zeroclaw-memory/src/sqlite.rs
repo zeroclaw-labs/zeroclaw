@@ -691,11 +691,16 @@ impl SqliteMemory {
         let bytes = vector::vec_to_bytes(&embedding);
 
         // Store in cache + LRU eviction (offloaded to blocking thread)
+        let current = self.embedder.clone();
         let conn = self.conn.clone();
-        #[allow(clippy::cast_possible_wrap)]
         let cache_max = self.cache_max as i64;
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let conn = conn.lock();
+            // Serialize with swap_embedder. A late result still belongs to its
+            // caller, but must never populate the new provider's cache.
+            if !Arc::ptr_eq(&current.read(), &embedder) {
+                return Ok(());
+            }
             conn.execute(
                 "INSERT OR REPLACE INTO embedding_cache (content_hash, embedding, created_at, accessed_at)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -806,9 +811,7 @@ impl SqliteMemory {
         }
 
         let _ = write!(sql, " ORDER BY score LIMIT ?{param_idx}");
-        #[allow(clippy::cast_possible_wrap)]
-        let limit_i64 = limit as i64;
-        param_values.push(Box::new(limit_i64));
+        param_values.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
         let params_ref: Vec<&dyn rusqlite::types::ToSql> =
             param_values.iter().map(AsRef::as_ref).collect();
 
@@ -817,7 +820,6 @@ impl SqliteMemory {
             let id: String = row.get(0)?;
             let score: f64 = row.get(1)?;
             // BM25 returns negative scores (lower = better), negate for ranking
-            #[allow(clippy::cast_possible_truncation)]
             Ok((id, (-score) as f32))
         })?;
 
@@ -1026,8 +1028,7 @@ impl SqliteMemory {
                 idx += 1;
             }
             let _ = write!(sql, " ORDER BY m.updated_at DESC LIMIT ?{idx}");
-            #[allow(clippy::cast_possible_wrap)]
-            param_values.push(Box::new(limit as i64));
+            param_values.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
 
             let mut stmt = conn.prepare(&sql)?;
             let params_ref: Vec<&dyn rusqlite::types::ToSql> =
@@ -1150,6 +1151,8 @@ impl SqliteMemory {
             // (stock `embedding_provider = "none"` => Noop embedder, and
             // explicit `search_mode = "bm25"`) keeps its strict session filter.
             let vector_live = query_embedding.is_some();
+            // Runtime profiles use usize::MAX for unlimited recall.
+            let candidate_limit = limit.saturating_mul(2);
 
             // FTS5 BM25 keyword search (skip for embedding-only mode)
             let keyword_results = if search_mode == SearchMode::Embedding {
@@ -1159,20 +1162,20 @@ impl SqliteMemory {
                     Self::fts5_search_for_session_and_agents(
                         &conn,
                         &query,
-                        limit * 2,
+                        candidate_limit,
                         session_ref,
                         agent_filter,
                     )
                     .unwrap_or_default()
                 } else {
-                    Self::fts5_search_scoped(&conn, &query, limit * 2, None, Some(agent_filter))
+                    Self::fts5_search_scoped(&conn, &query, candidate_limit, None, Some(agent_filter))
                         .unwrap_or_default()
                 }
             } else if vector_live {
-                Self::fts5_search_for_session(&conn, &query, limit * 2, session_ref)
+                Self::fts5_search_for_session(&conn, &query, candidate_limit, session_ref)
                     .unwrap_or_default()
             } else {
-                Self::fts5_search(&conn, &query, limit * 2).unwrap_or_default()
+                Self::fts5_search(&conn, &query, candidate_limit).unwrap_or_default()
             };
 
             // Vector similarity search (skip for BM25-only mode)
@@ -1180,10 +1183,10 @@ impl SqliteMemory {
                 Vec::new()
             } else if let Some(ref qe) = query_embedding {
                 if let Some(agent_filter) = agent_filter {
-                    Self::vector_search_for_agents(&conn, qe, limit * 2, None, session_ref, agent_filter)
+                    Self::vector_search_for_agents(&conn, qe, candidate_limit, None, session_ref, agent_filter)
                         .unwrap_or_default()
                 } else {
-                    Self::vector_search(&conn, qe, limit * 2, None, session_ref).unwrap_or_default()
+                    Self::vector_search(&conn, qe, candidate_limit, None, session_ref).unwrap_or_default()
                 }
             } else {
                 Vec::new()
@@ -1230,23 +1233,16 @@ impl SqliteMemory {
             // instead of N round-trips (N+1 pattern).
             let mut results = Vec::new();
             if !merged.is_empty() {
-                let placeholders: String = (1..=merged.len())
-                    .map(|i| format!("?{i}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let sql = format!(
+                // Bind one JSON array so large result sets fit SQLite's parameter limit.
+                let ids: Vec<_> = merged.iter().map(|scored| scored.id.as_str()).collect();
+                let ids_json = serde_json::to_string(&ids)?;
+                let mut stmt = conn.prepare(
                     "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id \
                      FROM memories m LEFT JOIN agents a ON a.id = m.agent_id \
-                     WHERE m.superseded_by IS NULL AND m.principal_id IS NULL AND m.id IN ({placeholders})"
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let id_params: Vec<Box<dyn rusqlite::types::ToSql>> = merged
-                    .iter()
-                    .map(|s| Box::new(s.id.clone()) as Box<dyn rusqlite::types::ToSql>)
-                    .collect();
-                let params_ref: Vec<&dyn rusqlite::types::ToSql> =
-                    id_params.iter().map(AsRef::as_ref).collect();
-                let rows = stmt.query_map(params_ref.as_slice(), |row| {
+                     WHERE m.superseded_by IS NULL AND m.principal_id IS NULL \
+                       AND m.id IN (SELECT value FROM json_each(?1))"
+                )?;
+                let rows = stmt.query_map([ids_json], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -1431,8 +1427,7 @@ impl SqliteMemory {
                             param_values.push(Box::new(agent_id.clone()));
                         }
                     }
-                    #[allow(clippy::cast_possible_wrap)]
-                    param_values.push(Box::new(sql_limit as i64));
+                    param_values.push(Box::new(i64::try_from(sql_limit).unwrap_or(i64::MAX)));
                     let params_ref: Vec<&dyn rusqlite::types::ToSql> =
                         param_values.iter().map(AsRef::as_ref).collect();
                     let rows = stmt.query_map(params_ref.as_slice(), |row| {
@@ -1489,13 +1484,16 @@ impl SqliteMemory {
     /// holders observe the new embedder on their next embed without rebuilding
     /// the handle.
     pub(crate) fn swap_embedder(&self, embedder: Arc<dyn EmbeddingProvider>) {
+        // Publish the new provider and invalidate old entries under the same
+        // connection lock used by cache reads and writes.
+        let conn = self.conn.lock();
         *self.embedder.write() = embedder;
         // `embedding_cache` is keyed by content hash only, so every cached
         // vector belongs to the *previous* provider/model/dimensions. Drop the
         // cache on swap so the next embed goes through the new embedder instead
         // of returning a stale vector. Best-effort - a cache-clear failure must
         // not block the swap.
-        if let Err(e) = self.conn.lock().execute("DELETE FROM embedding_cache", []) {
+        if let Err(e) = conn.execute("DELETE FROM embedding_cache", []) {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -1794,16 +1792,12 @@ impl Memory for SqliteMemory {
         category: Option<&MemoryCategory>,
         session_id: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        const DEFAULT_LIST_LIMIT: i64 = 1000;
-
         let conn = self.conn.clone();
-        let category = category.cloned();
+        let category = category.map(Self::category_to_str);
         let sid = session_id.map(String::from);
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryEntry>> {
             let conn = conn.lock();
-            let session_ref = sid.as_deref();
-            let mut results = Vec::new();
 
             let row_mapper = |row: &rusqlite::Row| -> rusqlite::Result<MemoryEntry> {
                 Ok(MemoryEntry {
@@ -1826,40 +1820,26 @@ impl Memory for SqliteMemory {
                 })
             };
 
-            if let Some(ref cat) = category {
-                let cat_str = Self::category_to_str(cat);
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id
-                     FROM memories m LEFT JOIN agents a ON a.id = m.agent_id
-                     WHERE m.superseded_by IS NULL AND m.principal_id IS NULL AND m.category = ?1 ORDER BY m.updated_at DESC LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![cat_str, DEFAULT_LIST_LIMIT], row_mapper)?;
-                for row in rows {
-                    let entry = row?;
-                    if let Some(sid) = session_ref
-                        && entry.session_id.as_deref() != Some(sid) {
-                            continue;
-                        }
-                    results.push(entry);
-                }
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id
-                     FROM memories m LEFT JOIN agents a ON a.id = m.agent_id
-                     WHERE m.superseded_by IS NULL AND m.principal_id IS NULL ORDER BY m.updated_at DESC LIMIT ?1",
-                )?;
-                let rows = stmt.query_map(params![DEFAULT_LIST_LIMIT], row_mapper)?;
-                for row in rows {
-                    let entry = row?;
-                    if let Some(sid) = session_ref
-                        && entry.session_id.as_deref() != Some(sid) {
-                            continue;
-                        }
-                    results.push(entry);
-                }
+            // List callers page, export or delete from the complete matching set.
+            let mut sql = String::from(
+                "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id
+                 FROM memories m LEFT JOIN agents a ON a.id = m.agent_id
+                 WHERE m.superseded_by IS NULL AND m.principal_id IS NULL",
+            );
+            let mut filters = Vec::new();
+            if let Some(cat) = category {
+                sql.push_str(" AND m.category = ?");
+                filters.push(cat);
             }
+            if let Some(sid) = sid {
+                sql.push_str(" AND m.session_id = ?");
+                filters.push(sid);
+            }
+            sql.push_str(" ORDER BY m.updated_at DESC");
 
-            Ok(results)
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(filters), row_mapper)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await?
     }
@@ -2032,7 +2012,6 @@ impl Memory for SqliteMemory {
                 idx += 1;
             }
             let _ = write!(sql, " ORDER BY m.updated_at DESC LIMIT ?{idx}");
-            #[allow(clippy::cast_possible_wrap)]
             param_values.push(Box::new(limit as i64));
 
             let mut stmt = conn.prepare(&sql)?;
@@ -2173,7 +2152,6 @@ impl Memory for SqliteMemory {
                 .map(std::convert::AsRef::as_ref)
                 .collect();
             let count: i64 = conn.query_row(&sql, params_ref.as_slice(), |row| row.get(0))?;
-            #[allow(clippy::cast_sign_loss)]
             Ok(count as usize)
         })
         .await?
@@ -2299,7 +2277,6 @@ impl Memory for SqliteMemory {
                 "DELETE FROM memories WHERE namespace = ?1 AND principal_id IS NULL",
                 params![namespace],
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(affected)
         })
         .await?
@@ -2315,7 +2292,6 @@ impl Memory for SqliteMemory {
                 "DELETE FROM memories WHERE session_id = ?1 AND principal_id IS NULL",
                 params![session_id],
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(affected)
         })
         .await?
@@ -2337,7 +2313,6 @@ impl Memory for SqliteMemory {
                  AND principal_id IS NULL",
                 params![session_id, agent_id],
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(affected)
         })
         .await?
@@ -2354,7 +2329,6 @@ impl Memory for SqliteMemory {
                  AND principal_id IS NULL",
                 params![agent_alias],
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(affected)
         })
         .await?
@@ -2396,7 +2370,6 @@ impl Memory for SqliteMemory {
                 "UPDATE agents SET alias = ?2 WHERE alias = ?1",
                 params![from, to],
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(affected)
         })
         .await?
@@ -2417,7 +2390,6 @@ impl Memory for SqliteMemory {
                 params![agent_alias],
                 |row| row.get(0),
             )?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(count as usize)
         })
         .await?
@@ -2430,7 +2402,6 @@ impl Memory for SqliteMemory {
             let conn = conn.lock();
             let count: i64 =
                 conn.query_row("SELECT COUNT(*) FROM memories", [], |row| row.get(0))?;
-            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
             Ok(count as usize)
         })
         .await?
@@ -2830,8 +2801,9 @@ impl Memory for SqliteMemory {
                 [],
                 |row| row.get::<_, u64>(0),
             )?;
+            // Match byte budgeting: SQLite length(TEXT) counts characters.
             let bytes = conn.query_row(
-                "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM memories",
+                "SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) FROM memories",
                 [],
                 |row| row.get::<_, u64>(0),
             )?;
@@ -4355,6 +4327,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn swap_embedder_ignores_late_cache_writes() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let (_tmp, mem) = temp_sqlite();
+        let first = Arc::new(PausedKeyedEmbedding::default());
+        let next = Arc::new(StubEmbedding::new(4, 0.9));
+        mem.swap_embedder(first.clone());
+
+        let swap = async {
+            first.started.notified().await;
+            mem.swap_embedder(next.clone());
+            let fresh = mem.get_or_compute_embedding(OLD_TEXT).await;
+            first.resume.notify_one();
+            fresh
+        };
+        let (late, fresh) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(mem.get_or_compute_embedding(OLD_TEXT), swap)
+        })
+        .await?;
+        let fresh = fresh?;
+        assert_eq!(fresh, Some(vec![0.9; 4]));
+        assert_eq!(late?, Some(vec![1.0, 0.0, 0.0, 0.0]));
+
+        assert_eq!(mem.get_or_compute_embedding(OLD_TEXT).await?, fresh);
+        assert_eq!(next.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
     #[test]
     fn refresh_embedder_rebuilds_from_resolved_settings() {
         let (_tmp, mem) = temp_sqlite(); // NoopEmbedding, dims 0
@@ -4831,7 +4832,6 @@ mod tests {
         assert_eq!(results.len(), 2);
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn reindex_logs_empty_embedding_responses_and_preserves_rows_for_retry() {
         struct EmptyEmbedding;
@@ -5789,6 +5789,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_includes_older_sessions_beyond_the_first_thousand_rows() -> anyhow::Result<()> {
+        let (_tmp, mem) = temp_sqlite();
+        mem.store("first", "earlier note", MemoryCategory::Core, Some("early"))
+            .await?;
+        mem.conn.lock().execute(
+            "UPDATE memories SET updated_at = '2000-01-01T00:00:00Z' WHERE key = 'first'",
+            [],
+        )?;
+        for i in 0..1_000 {
+            mem.store(
+                &format!("recent-{i}"),
+                "recent note",
+                MemoryCategory::Core,
+                Some("late"),
+            )
+            .await?;
+        }
+
+        for category in [None, Some(&MemoryCategory::Core)] {
+            let early = mem.list(category, Some("early")).await?;
+            assert_eq!(early.len(), 1);
+            assert_eq!(early[0].key, "first");
+
+            let all = mem.list(category, None).await?;
+            assert_eq!(all.len(), 1_001);
+            assert_eq!(all[1_000].key, "first");
+        }
+        assert!(
+            mem.list(Some(&MemoryCategory::Daily), Some("early"))
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn list_with_session_filter() {
         let (_tmp, mem) = temp_sqlite();
         mem.store("k1", "a1", MemoryCategory::Core, Some("sess-a"))
@@ -5919,7 +5955,7 @@ mod tests {
 
         mem.store_with_options(
             "core_alpha",
-            "core alpha",
+            "core alpha 界🦀",
             MemoryCategory::Core,
             None,
             StoreOptions {
@@ -5949,7 +5985,7 @@ mod tests {
         assert_eq!(stats.pinned_rows, 1);
         assert_eq!(
             stats.bytes,
-            "core alpha".len() as u64 + "daily alpha".len() as u64 + "core beta".len() as u64
+            "core alpha 界🦀".len() as u64 + "daily alpha".len() as u64 + "core beta".len() as u64
         );
 
         let by_category: std::collections::HashMap<_, _> = stats.by_category.into_iter().collect();

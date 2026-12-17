@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test, { afterEach, beforeEach } from "node:test";
 import React, { createElement } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import type { SopRunSummary } from "../lib/sops.ts";
 
 // The SOP runs page's own socket under dashboard sign-in: it stops on the
 // session close codes and while a re-auth is pending, reconnects once when the
@@ -21,6 +22,10 @@ class FakeWebSocket {
   }
 
   send(): void {}
+
+  serverSend(frame: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(frame) });
+  }
 
   close(): void {
     this.serverClose(1000);
@@ -155,3 +160,47 @@ test("a resume while connected opens no second socket", async () => {
   await resume();
   assert.equal(sockets(), 1);
 });
+
+const running: SopRunSummary = {
+  run_id: "fixture-run",
+  sop_name: "fixture-sop",
+  status: "running",
+  current_step: 1,
+  total_steps: 2,
+  started_at: "2026-01-01T00:00:00Z",
+  completed_at: null,
+  trigger_source: "manual",
+  active: true,
+};
+
+for (const httpStatus of [202, 503]) {
+  test(`a late stop HTTP ${httpStatus} leaves a cancelled run out of the active list`, async (context) => {
+    let finishStop!: (response: Response) => void;
+    const pendingStop = new Promise<Response>((resolve) => { finishStop = resolve; });
+    const fetch = context.mock.method(globalThis, "fetch", async () => pendingStop);
+    await mountRuns();
+    assert.ok(renderer);
+    const { root } = renderer;
+    await act(async () => last().serverSend({ type: "snapshot", runs: [running] }));
+    const stop = root.findByType("button");
+    await act(async () => stop.props.onClick());
+    assert.equal(fetch.mock.callCount(), 1);
+
+    const cancelled = { ...running, status: "cancelled", active: false };
+    await act(async () => last().serverSend({ type: "run", run: cancelled }));
+    const status = () => root.findByType("tbody").findAllByType("td")[1];
+    assert.equal(status()?.findByType("span").children[0], "cancelled");
+
+    const requested = { ...running, status: "cancel_requested" };
+    const response = httpStatus === 202
+      ? { run: requested, run_id: running.run_id, sop_name: running.sop_name, status: requested.status, already_terminal: false }
+      : { error: "fixture stop error" };
+    await act(async () => finishStop(Response.json(response, { status: httpStatus })));
+
+    assert.equal(status()?.findByType("span").children[0], "cancelled");
+    assert.equal(root.findAllByType("button").length, 0);
+    assert.equal(root.findAllByType("span").some((span) => span.children.includes("Failed to stop run. Retry.")), false);
+    await act(async () => root.findByType("input").props.onChange({ target: { checked: true } }));
+    assert.equal(root.findAllByType("tbody").length, 0);
+  });
+}

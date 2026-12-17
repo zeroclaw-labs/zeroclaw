@@ -1,4 +1,5 @@
 //! ModelProvider subsystem for model inference backends.
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 
 pub(crate) mod acp_cli;
 pub mod anthropic;
@@ -15,11 +16,8 @@ pub mod embedding;
 pub mod factory;
 pub mod gemini;
 pub mod grok_cli;
-pub mod transcription;
-pub mod tts;
-pub mod turn_accounting;
-// glm.rs excluded — not compiled in upstream (dead code with known issues)
 pub mod hailo_ollama;
+pub mod integrations;
 pub mod kilocli;
 pub mod model_pin;
 pub mod models_dev;
@@ -38,6 +36,9 @@ pub mod safeguard_notice;
 pub(crate) mod stream_guard;
 pub mod telnyx;
 pub mod traits;
+pub mod transcription;
+pub mod tts;
+pub mod turn_accounting;
 pub mod vision_override;
 
 pub use anthropic::AnthropicRefusalError;
@@ -1010,7 +1011,8 @@ pub(crate) fn truncate_api_error(input: &str) -> String {
         end -= 1;
     }
 
-    format!("{}...", &input[..end])
+    // The loop above stops on a character boundary, so `get` always succeeds.
+    format!("{}...", input.get(..end).unwrap_or_default())
 }
 
 /// Sanitize API error text by scrubbing secrets and truncating length.
@@ -1027,33 +1029,29 @@ pub fn sanitize_api_error(input: &str) -> String {
 /// Only a bare `tool` / `tools` token matches.
 fn mentions_tools_token(message: &str) -> bool {
     let is_word_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    // Every word character is ASCII, so testing the neighbouring byte is
+    // exact: no byte of a multi-byte character is ASCII.
     let bytes = message.as_bytes();
-    let mut search_from = 0usize;
 
-    while let Some(found) = message[search_from..].find("tool") {
-        let start = search_from + found;
-        let mut end = start + "tool".len();
+    message.match_indices("tool").any(|(start, token)| {
+        let mut end = start + token.len();
         // Accept the plural form as part of the same token.
-        if message[end..].starts_with('s') {
+        if bytes.get(end) == Some(&b's') {
             end += 1;
         }
 
-        let preceded_by_word_char = message[..start]
-            .chars()
-            .next_back()
+        let preceded_by_word_char = start
+            .checked_sub(1)
+            .and_then(|before| bytes.get(before))
+            .map(|byte| *byte as char)
             .is_some_and(is_word_char);
         let followed_by_word_char = bytes
             .get(end)
             .map(|byte| *byte as char)
             .is_some_and(is_word_char);
 
-        if !preceded_by_word_char && !followed_by_word_char {
-            return true;
-        }
-        search_from = start + "tool".len();
-    }
-
-    false
+        !preceded_by_word_char && !followed_by_word_char
+    })
 }
 
 /// Split a provider error message into independent clauses at `;`, newlines,
@@ -1073,12 +1071,21 @@ fn error_message_clauses(message: &str) -> Vec<&str> {
             '.' => bytes.get(i + 1).is_none_or(u8::is_ascii_whitespace),
             _ => false,
         };
+        // `start` and `i` both come from `char_indices`, so `get` always
+        // succeeds. Were it ever to fail, no clause can satisfy a capability
+        // predicate, which is the safe answer.
         if is_boundary {
-            clauses.push(&message[start..i]);
+            let Some(clause) = message.get(start..i) else {
+                return Vec::new();
+            };
+            clauses.push(clause);
             start = i + c.len_utf8();
         }
     }
-    clauses.push(&message[start..]);
+    let Some(last) = message.get(start..) else {
+        return Vec::new();
+    };
+    clauses.push(last);
     clauses
 }
 
@@ -1442,12 +1449,10 @@ pub fn canonicalize_v2_model_provider_name(name: &str) -> &str {
 }
 
 fn split_v2_colon_url(name: &str) -> (&str, Option<&str>) {
-    if let Some(idx) = name.find(':') {
-        let (prefix, rest) = name.split_at(idx);
-        let url = &rest[1..];
-        if url.starts_with("http://") || url.starts_with("https://") {
-            return (prefix, Some(url));
-        }
+    if let Some((prefix, url)) = name.split_once(':')
+        && (url.starts_with("http://") || url.starts_with("https://"))
+    {
+        return (prefix, Some(url));
     }
     (name, None)
 }
@@ -1483,9 +1488,8 @@ fn create_model_provider_inner(
     api_url: Option<&str>,
     options: &ModelProviderRuntimeOptions,
 ) -> anyhow::Result<Box<dyn ModelProvider>> {
-    if let Some(idx) = raw_name.find(':') {
-        let prefix = &raw_name[..idx];
-        let url = raw_name[idx + 1..].trim();
+    if let Some((prefix, url)) = raw_name.split_once(':') {
+        let url = url.trim();
         if matches!(prefix, "custom" | "anthropic-custom")
             && (url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")))
         {
@@ -1532,7 +1536,11 @@ fn create_model_provider_inner(
             && !has_custom_url
             && let Some(likely_model_provider) = check_api_key_prefix(provider_kind, key_value)
         {
-            let visible = &key_value[..key_value.len().min(8)];
+            // A key is operator text and may hold multi-byte characters, so
+            // the eight-byte preview stops before one it would split.
+            let visible = key_value
+                .get(..key_value.floor_char_boundary(8))
+                .unwrap_or_default();
             anyhow::bail!(
                 "API key prefix mismatch: key \"{visible}...\" looks like a \
                      {likely_model_provider} key, but model_provider \"{provider_kind}\" is selected. \
@@ -2296,6 +2304,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
             ("atlascloud", "Atlas Cloud", false),
             ("cheaperinference", "Cheaper Inference", false),
             ("bf16", "bf16.ai", false),
+            ("lowrefusal", "LowRefusal", false),
             ("obscurify", "Obscurify.ai", false),
             ("moonshot", "Moonshot", false),
             ("synthetic", "Synthetic", false),
@@ -2604,6 +2613,73 @@ mod tests {
         assert!(
             create_model_provider("bf16", Some("sk-bf16-v1-test")).is_ok(),
             "bf16.ai should construct through the OpenAI-compatible family factory"
+        );
+    }
+
+    #[tokio::test]
+    async fn lowrefusal_native_provider_lists_models_and_uses_alias_credentials() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const MODEL: &str = "lowrefusal/deepseek-v4.1-flash";
+        assert!(list_model_providers().iter().any(|provider| {
+            provider.name == "lowrefusal" && provider.display_name == "LowRefusal"
+        }));
+        assert_eq!(
+            default_model_provider_url("lowrefusal"),
+            Some("https://lowrefusal.com/v1")
+        );
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": MODEL}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let base_url = format!("{}/v1", server.uri());
+        let public = create_model_provider_with_url("lowrefusal", None, Some(&base_url))
+            .expect("LowRefusal public model discovery must work without a key");
+        assert_eq!(public.list_models().await.unwrap(), vec![MODEL.to_owned()]);
+
+        let config: zeroclaw_config::schema::Config = toml::from_str(&format!(
+            r#"
+[providers.models.lowrefusal.default]
+uri = "{base_url}"
+api_key = "provider-test-credential"
+model = "{MODEL}"
+"#
+        ))
+        .unwrap();
+        assert_eq!(
+            config.providers.models.lowrefusal["default"]
+                .base
+                .model
+                .as_deref(),
+            Some(MODEL)
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(header("authorization", "Bearer provider-test-credential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "Summary ready."},
+                    "finish_reason": "stop"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let configured = create_model_provider_from_ref_with_model(&config, "lowrefusal.default")
+            .expect("LowRefusal should construct from its typed alias");
+        assert_eq!(configured.model.as_deref(), Some(MODEL));
+        assert_eq!(
+            configured
+                .provider
+                .simple_chat("Summarize a test report.", MODEL, None)
+                .await
+                .unwrap(),
+            "Summary ready."
         );
     }
 
@@ -5001,6 +5077,19 @@ mod tests {
         // Keys without a recognisable prefix should never flag a mismatch.
         assert_eq!(check_api_key_prefix("openai", "my-custom-key-123"), None);
         assert_eq!(check_api_key_prefix("anthropic", "some-random-key"), None);
+    }
+
+    #[test]
+    fn api_key_prefix_mismatch_error_does_not_split_a_multibyte_key() {
+        // `sk-ant-` is seven bytes, so an eight-byte cut lands inside the `é`.
+        let Err(error) = create_model_provider("openai", Some("sk-ant-é-not-a-real-key")) else {
+            panic!("an Anthropic-shaped key for OpenAI must be refused");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("API key prefix mismatch: key \"sk-ant-...\""),
+            "{message}"
+        );
     }
 
     #[test]

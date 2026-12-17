@@ -1,8 +1,4 @@
-#![allow(
-    clippy::to_string_in_format_args,
-    clippy::useless_format,
-    clippy::collapsible_if
-)]
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 
 #[cfg(feature = "a2a")]
 pub mod a2a;
@@ -40,6 +36,7 @@ pub mod dashboard_core;
 pub mod dashboard_session;
 pub mod node_tool;
 pub mod nodes;
+mod oidc_refresh_handoff;
 pub mod openapi;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_webhook;
@@ -47,13 +44,12 @@ pub mod principal_gate;
 mod relay_ingress;
 pub mod security_headers;
 pub mod session_queue;
+mod session_title;
 pub mod sse;
 mod startup_health;
 pub mod static_files;
 pub mod tls;
 pub mod version;
-#[cfg(feature = "gateway-voice-duplex")]
-pub mod voice_duplex;
 #[cfg(any(
     feature = "channel-linq",
     feature = "channel-nextcloud",
@@ -677,10 +673,10 @@ pub(crate) fn client_key_from_request(
         // Do not inherit a loopback peer exemption from a proxied path — that
         // would let a remote caller behind a same-host proxy skip per-client
         // limits. Prefer a non-loopback peer; otherwise a non-exempt sentinel.
-        if let Some(addr) = peer_addr {
-            if !addr.ip().is_loopback() {
-                return addr.ip().to_string();
-            }
+        if let Some(addr) = peer_addr
+            && !addr.ip().is_loopback()
+        {
+            return addr.ip().to_string();
         }
         return "unknown".to_string();
     }
@@ -1331,10 +1327,10 @@ async fn gateway_stop_requested(stopping: &mut tokio::sync::watch::Receiver<bool
 }
 
 /// Run the HTTP gateway using axum with proper HTTP/1.1 compliance.
-#[allow(clippy::too_many_lines)]
-// One parameter per daemon-owned dependency; a bundling struct would only
-// move the list. Matches the existing allowance on the runtime spawn paths.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one parameter per daemon-owned dependency; a bundling struct would only move the list"
+)]
 pub async fn run_gateway(
     host: &str,
     port: u16,
@@ -1384,7 +1380,10 @@ pub async fn run_gateway(
 
 /// Run the gateway with the live config authority owned by its daemon
 /// generation.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "supervised-run wiring: run_gateway's parameters plus the live config authority"
+)]
 pub async fn run_gateway_with_authority(
     host: &str,
     port: u16,
@@ -1421,10 +1420,24 @@ pub async fn run_gateway_with_authority(
     .await
 }
 
+fn oidc_enrollment_routes(
+    inbound: &Arc<principal_gate::GatewayInboundAuth>,
+    audit: Option<Arc<zeroclaw_security::security::audit::AuditLogger>>,
+    handoff: Option<Arc<oidc_refresh_handoff::RefreshHandoff>>,
+) -> Router<AppState> {
+    api_oidc::routes_for_handoff(handoff.clone()).merge(api_oidc_enroll::routes(
+        Arc::clone(inbound),
+        audit,
+        handoff,
+    ))
+}
+
 /// Run the supervised gateway with the daemon generation's channel-plugin
 /// webhook registry and live-config authority.
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::too_many_arguments)] // supervised-run wiring; params mirror run_gateway plus the plugin webhook registry
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run_gateway's bind settings and services plus supervision state"
+)]
 pub async fn run_gateway_with_plugin_webhooks(
     host: &str,
     port: u16,
@@ -1767,8 +1780,8 @@ pub async fn run_gateway_with_plugin_webhooks(
                 Some(canvas_store.clone()),
                 false,
                 None,
-                sop_engine.clone(),
-                sop_audit.clone(),
+                sop_engine.clone().map(Into::into),
+                sop_audit.clone().map(Into::into),
                 None,
             ) {
                 Ok(all_tools_result) => {
@@ -1918,8 +1931,8 @@ pub async fn run_gateway_with_plugin_webhooks(
             Some(canvas_store.clone()),
             false,
             None,
-            sop_engine.clone(),
-            sop_audit.clone(),
+            sop_engine.clone().map(Into::into),
+            sop_audit.clone().map(Into::into),
             None,
         ) {
             Ok(result) => result,
@@ -2245,7 +2258,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         .filter(|p| !p.is_empty());
 
     // ── Tunnel ────────────────────────────────────────────────
-    let tunnel = match zeroclaw_runtime::tunnel::create_tunnel(&config.tunnel) {
+    let tunnel = match zeroclaw_tunnel::create_tunnel(&config.tunnel) {
         Ok(t) => t,
         Err(e) => {
             ::zeroclaw_log::record!(
@@ -2274,7 +2287,7 @@ pub async fn run_gateway_with_plugin_webhooks(
                 // own TLS; publish them as raw TCP passthrough where the
                 // provider supports it. Resolved from this run's config, the
                 // same source the daemon starts those listeners from.
-                let services = zeroclaw_runtime::tunnel::daemon_tcp_services(&config);
+                let services = zeroclaw_tunnel::daemon_tcp_services(&config);
                 match tun.publish_tcp_services(&services).await {
                     Ok(published) => {
                         for p in &published {
@@ -2644,14 +2657,20 @@ pub async fn run_gateway_with_plugin_webhooks(
     // relay-served dashboard, where the relay would see the code.
     let no_relayed_pairing = axum::middleware::from_fn(relay_ingress::no_pairing_through_a_relay);
 
+    // A standalone gateway has no device issuance authority and holds no grants.
+    let oidc_handoff = shared_cert_audit.as_ref().map(|_| {
+        Arc::new(oidc_refresh_handoff::RefreshHandoff::new(Arc::clone(
+            &inbound_auth,
+        )))
+    });
+
     // Build router with middleware
     let inner = Router::new()
         .merge(config_admin_router(principal_gate::ConfigRouteAuth::new(
             &inbound_auth,
             &state.config,
         )))
-        .merge(api_oidc::routes())
-        .merge(api_oidc_enroll::routes(Arc::clone(&inbound_auth), shared_cert_audit))
+        .merge(oidc_enrollment_routes(&inbound_auth, shared_cert_audit, oidc_handoff.clone()))
         // ── Admin routes (for CLI management) ──
         .route("/admin/shutdown", post(handle_admin_shutdown))
         .route("/admin/reload", post(handle_admin_reload))
@@ -2675,7 +2694,10 @@ pub async fn run_gateway_with_plugin_webhooks(
         // ── Web Dashboard API routes ──
         .route("/api/status", get(dashboard_core::status))
         .route("/api/version/check", get(version::handle_version_check))
-        .route("/api/version/upgrade", post(version::handle_version_upgrade))
+        .route(
+            "/api/version/upgrade",
+            post(version::handle_version_upgrade),
+        )
         .route(
             "/api/version/upgrade/status",
             get(version::handle_version_upgrade_status),
@@ -2693,10 +2715,7 @@ pub async fn run_gateway_with_plugin_webhooks(
             "/api/sops/{name}/graph",
             get(api_sop_author::handle_sop_graph),
         )
-        .route(
-            "/api/sops/{name}/run",
-            post(api_sop_author::handle_sop_run),
-        )
+        .route("/api/sops/{name}/run", post(api_sop_author::handle_sop_run))
         .route(
             "/api/sops/{name}/rename",
             post(api_sop_author::handle_sop_rename),
@@ -3058,6 +3077,10 @@ pub async fn run_gateway_with_plugin_webhooks(
     );
     let tasks = ServeTasks::default();
     let _cancel_on_drop = ServeTasksGuard::new(tasks.clone());
+    if let Some(handoff) = oidc_handoff {
+        let stopping = shutdown_rx.clone();
+        tasks.spawn(async move { handoff.sweep_while_serving(stopping).await });
+    }
     let admission = Admission {
         stopping: shutdown_rx.clone(),
         tasks: tasks.clone(),
@@ -3473,8 +3496,8 @@ async fn handle_pair(
                 "new client paired successfully"
             );
             let token_hash = PairingGuard::token_hash(&token);
-            if let Some(ref registry) = state.device_registry {
-                if let Err(e) = registry.register(
+            if let Some(ref registry) = state.device_registry
+                && let Err(e) = registry.register(
                     token_hash.clone(),
                     api_pairing::DeviceInfo {
                         id: uuid::Uuid::new_v4().to_string(),
@@ -3485,23 +3508,23 @@ async fn handle_pair(
                         ip_address: Some(rate_key.clone()),
                         capabilities: None,
                     },
-                ) {
-                    ::zeroclaw_log::record!(
-                        ERROR,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{e}")})),
-                        "device registry insert failed after successful legacy /pair; rolling back in-process token"
-                    );
-                    state.pairing.revoke_token_hash(&token_hash);
-                    let body = serde_json::json!({
-                        "paired": false,
-                        "persisted": false,
-                        "error": format!("Device registry error: {e}"),
-                        "message": "Pairing failed; the in-process token was not retained.",
-                    });
-                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(body));
-                }
+                )
+            {
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"error": format!("{e}")})),
+                    "device registry insert failed after successful legacy /pair; rolling back in-process token"
+                );
+                state.pairing.revoke_token_hash(&token_hash);
+                let body = serde_json::json!({
+                    "paired": false,
+                    "persisted": false,
+                    "error": format!("Device registry error: {e}"),
+                    "message": "Pairing failed; the in-process token was not retained.",
+                });
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(body));
             }
             if let Err(err) = Box::pin(persist_pairing_tokens(&state)).await {
                 ::zeroclaw_log::record!(
@@ -4645,14 +4668,14 @@ async fn run_gateway_chat_streaming_response(
     continue_on_disconnect: bool,
     started_at: Instant,
 ) -> Response {
-    if let Some(err) = needs_quickstart_for(&state.model) {
-        if is_needs_quickstart_err(&err) {
-            let body = serde_json::json!({
-                "error": "needs_quickstart",
-                "url": "/quickstart"
-            });
-            return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
-        }
+    if let Some(err) = needs_quickstart_for(&state.model)
+        && is_needs_quickstart_err(&err)
+    {
+        let body = serde_json::json!({
+            "error": "needs_quickstart",
+            "url": "/quickstart"
+        });
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
     }
 
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<zeroclaw_api::agent::TurnEvent>(64);
@@ -4977,8 +5000,8 @@ async fn dispatch_gateway_turn_streaming_with_agent(
             true,
             false,
             false,
-            state.sop_engine.clone(),
-            state.sop_audit.clone(),
+            state.sop_engine.clone().map(Into::into),
+            state.sop_audit.clone().map(Into::into),
             Some(state.canvas_store.clone()),
             Some(execution_capability),
         )
@@ -5744,6 +5767,75 @@ fn admin_reload_gate(
     }
 }
 
+// A validator's text can contain arbitrary values. Even its dotted path may
+// contain a name taken from a value rather than a TOML key (e.g. a plugin).
+fn reload_field_error(field: &zeroclaw_config::api_error::ConfigApiError, raw: &str) -> String {
+    use zeroclaw_config::api_error::ConfigApiCode;
+    let Some(path) = field.path.as_deref() else {
+        return "config validation failed".into();
+    };
+    if path == "schema_version" {
+        return "schema_version: expected a supported schema version".into();
+    }
+    // A deserialization path identifies the input, not its expected type.
+    // Use the schema's generated property metadata, never the parser message.
+    if field.code == ConfigApiCode::ValueTypeMismatch {
+        let name = path.replace('_', "-");
+        if let Some(prop) = Config::default()
+            .prop_fields()
+            .into_iter()
+            .find(|f| f.name == name)
+        {
+            return format!("{path}: expected {}", prop.kind.wire_name());
+        }
+    }
+    let present = toml::from_str::<toml::Value>(raw).is_ok_and(|doc| {
+        path.split('.')
+            .try_fold(&doc, |parent, key| parent.get(key))
+            .is_some()
+    });
+    if !present {
+        return zeroclaw_config::sections::section_for_path(path).map_or_else(
+            || "config validation failed".into(),
+            |s| format!("invalid setting in {}", s.key()),
+        );
+    }
+    if let Some(related) = field.related_setting {
+        return format!("{path}: conflicts with {related}");
+    }
+    let reason = match field.code {
+        ConfigApiCode::DanglingReference => "referenced entry does not exist",
+        ConfigApiCode::InvalidNumericRange => "number is outside the allowed range",
+        ConfigApiCode::RequiredFieldEmpty => "value is required",
+        _ => "invalid setting",
+    };
+    format!("{path}: {reason}")
+}
+
+// Unlike cold start, reload must not create a missing config, salvage bad
+// sections or publish process-wide settings just to check the candidate.
+async fn preflight_reload(state: &AppState) -> Result<(), String> {
+    let (config_path, data_dir) = {
+        let live = state.config.read();
+        (live.config_path.clone(), live.data_dir.clone())
+    };
+    let raw = tokio::fs::read_to_string(&config_path)
+        .await
+        .map_err(|e| format!("cannot read config.toml: {e}"))?;
+    let prepare = Config::prepare_from_migrated_toml(&raw, &config_path, &data_dir);
+    Box::pin(prepare).await.map_err(|e| {
+        // TOML source and resolver chains can contain credentials.
+        if let Some(field) = e.downcast_ref::<zeroclaw_config::api_error::ConfigApiError>() {
+            reload_field_error(field, &raw)
+        } else if let Some(span) = e.downcast_ref::<toml::de::Error>().and_then(|e| e.span()) {
+            format!("invalid TOML at byte {} in config.toml", span.start)
+        } else {
+            "could not prepare config.toml: check its schema, secret references and environment overrides".into()
+        }
+    })?;
+    Ok(())
+}
+
 async fn handle_admin_reload(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -5801,6 +5893,15 @@ async fn handle_admin_reload(
             })),
         ));
     };
+
+    preflight_reload(&state).await.map_err(|detail| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Reload refused: {detail}")
+            })),
+        )
+    })?;
 
     ::zeroclaw_log::record!(
         INFO,
@@ -15601,6 +15702,7 @@ data: [DONE]\n\n";
         tokens: &[String],
     ) -> AppState {
         let mut state = admin_paircode_state(tmp, require_pairing, false);
+        std::fs::write(tmp.path().join("config.toml"), "schema_version = 4\n").unwrap();
         state.publish_test_config(|c| c.gateway.allow_remote_admin = allow_remote_admin);
         state.pairing = Arc::new(PairingGuard::new(
             require_pairing,
@@ -15637,12 +15739,115 @@ data: [DONE]\n\n";
     async fn admin_reload_loopback_no_token_reloads() {
         let tmp = tempfile::tempdir().unwrap();
         let state = admin_reload_state(&tmp, false, true, &[]);
+        let mut shutdown = state.shutdown_tx.subscribe();
+        let mut reload = state.reload_tx.as_ref().unwrap().reload_tx.subscribe();
         let resp =
             handle_admin_reload(State(state), ConnectInfo(loopback_peer()), HeaderMap::new())
                 .await
                 .unwrap()
                 .into_response();
         assert_eq!(resp.status(), StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            shutdown.wait_for(|&stop| stop).await.unwrap();
+            reload.wait_for(|&requested| requested).await.unwrap();
+        })
+        .await
+        .expect("accepted reload must signal both gateway and daemon");
+    }
+
+    #[tokio::test]
+    async fn admin_reload_refuses_conflicting_agent_memory_before_shutdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = admin_reload_state(&tmp, false, true, &[]);
+        let path = tmp.path().join("config.toml");
+        let candidate = r#"schema_version = 4
+[memory]
+backend = "sqlite"
+consolidation_extract_facts = true
+[agents.probe.memory]
+backend = "markdown"
+"#;
+        std::fs::write(&path, candidate).unwrap();
+        let mut shutdown = state.shutdown_tx.subscribe();
+        let mut reload = state.reload_tx.as_ref().unwrap().reload_tx.subscribe();
+        state
+            .pending_reload
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+
+        let (status, Json(body)) = handle_admin_reload(
+            State(state.clone()),
+            ConnectInfo(loopback_peer()),
+            HeaderMap::new(),
+        )
+        .await
+        .err()
+        .expect("invalid disk candidate must be refused");
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error = body["error"].as_str().unwrap();
+        assert!(error.contains("agents.probe.memory.backend"), "{error}");
+        assert!(
+            error.contains("memory.consolidation_extract_facts"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), candidate);
+        assert!(
+            state
+                .pending_reload
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        // Include the success path's delayed signal, not just synchronous sends.
+        tokio::select! {
+            _ = shutdown.changed() => panic!("rejected reload stopped the gateway"),
+            _ = reload.changed() => panic!("rejected reload signalled the daemon"),
+            () = tokio::time::sleep(Duration::from_millis(400)) => {},
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_reload_reports_validation_errors_without_echoing_file_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = admin_reload_state(&tmp, false, true, &[]);
+        let path = tmp.path().join("config.toml");
+        for (candidate, expected) in [
+            (
+                "schema_version = 4\n[risk_profiles.probe]\ndeny_all_tools = true\nallowed_tools = ['weather']",
+                "risk_profiles.probe.deny_all_tools",
+            ),
+            (
+                "schema_version = 4\n[heartbeat]\nenabled = true\nagent = 'secret-marker'",
+                "heartbeat.agent: referenced entry does not exist",
+            ),
+            (
+                "schema_version = 4\n[proxy]\nhttp_proxy = 'not-a-url-secret-marker'",
+                "proxy.http_proxy",
+            ),
+            (
+                "schema_version = 4\n[gateway]\nport = secret-marker",
+                "invalid TOML at byte",
+            ),
+            (
+                "schema_version = 4\n[gateway]\nport = 'secret-marker'",
+                "gateway.port: expected integer",
+            ),
+            (
+                "schema_version = 1000000",
+                "schema_version: expected a supported schema version",
+            ),
+        ] {
+            std::fs::write(&path, candidate).unwrap();
+            let (status, Json(body)) = handle_admin_reload(
+                State(state.clone()),
+                ConnectInfo(loopback_peer()),
+                HeaderMap::new(),
+            )
+            .await
+            .err()
+            .expect("bad candidate must be refused");
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            let error = body["error"].as_str().unwrap();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("secret-marker") && !error.contains("1000000"));
+        }
     }
 
     #[tokio::test]
