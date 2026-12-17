@@ -14050,6 +14050,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-channel-open-request-plugin-fixture"
+version = "0.0.0"
+dependencies = [
+ "wasi 0.14.7+wasi-0.2.4",
+ "wit-bindgen 0.51.0",
+]
+
+[[package]]
 name = "zeroclaw-channel-plugin-fixture"
 version = "0.0.0"
 dependencies = [
@@ -14396,6 +14404,68 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-kernel"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "cap-std",
+ "chrono",
+ "directories",
+ "futures-util",
+ "glob",
+ "hex",
+ "hmac 0.12.1",
+ "hostname",
+ "libc",
+ "mime_guess",
+ "parking_lot",
+ "process-wrap",
+ "rand 0.10.4",
+ "rcgen",
+ "regex",
+ "reqwest 0.12.28",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "rustls-pemfile",
+ "schemars 1.2.3",
+ "scopeguard",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
+ "uuid",
+ "which",
+ "windows 0.61.3",
+ "wiremock",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-i18n",
+ "zeroclaw-infra",
+ "zeroclaw-log",
+ "zeroclaw-memory",
+ "zeroclaw-observability",
+ "zeroclaw-plugins",
+ "zeroclaw-providers",
+ "zeroclaw-rpc-proto",
+ "zeroclaw-security",
+ "zeroclaw-service",
+ "zeroclaw-spawn",
+ "zeroclaw-tool-call-parser",
+ "zeroclaw-tools",
+ "zeroize",
+]
+
+[[package]]
 name = "zeroclaw-log"
 version = "0.9.1"
 dependencies = [
@@ -14699,6 +14769,7 @@ dependencies = [
  "zeroclaw-config",
  "zeroclaw-i18n",
  "zeroclaw-infra",
+ "zeroclaw-kernel",
  "zeroclaw-log",
  "zeroclaw-macros",
  "zeroclaw-memory",

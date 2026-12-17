@@ -65,6 +65,7 @@ async fn assemble_context(
     exclude_memory: bool,
     acp_delivery: bool,
 ) -> ScopedAssembled {
+    zeroclaw_runtime::install_default_ports();
     let workspace = tmp.path().join("workspace");
     let security = Arc::new(SecurityPolicy {
         workspace_dir: workspace.clone(),
