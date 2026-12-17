@@ -649,9 +649,21 @@ async fn persist_and_swap_prepared(
             format!("authorization policy would not compile: {e}"),
         )));
     }
-    let channel_generation_changed = {
+    let (channel_generation_changed, telegram_rotation) = {
         let current = commit.current_config();
-        channel_generation_projection(&current) != channel_generation_projection(&new_config)
+        let changed =
+            channel_generation_projection(&current) != channel_generation_projection(&new_config);
+        let rotation = if changed && reload_controls.is_some() {
+            commit
+                .prepare_telegram_rotation(&current, &new_config)
+                .await
+                .map_err(|reason| {
+                    error_response(ConfigApiError::new(ConfigApiCode::ValidationFailed, reason))
+                })?
+        } else {
+            None
+        };
+        (changed && rotation.is_none(), rotation)
     };
     let prepared_channel_generation = if channel_generation_changed {
         match reload_controls {
@@ -744,7 +756,9 @@ async fn persist_and_swap_prepared(
     let port_applied = commit
         .publish_with_gateway_port(revision, new_config, port)
         .map_err(|e| error_response(config_commit_publish_error(e)))?;
-    if !port_applied {
+    if let Some(activate) = telegram_rotation {
+        activate();
+    } else if !port_applied {
         pending_reload.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     Ok(prepared_channel_generation)

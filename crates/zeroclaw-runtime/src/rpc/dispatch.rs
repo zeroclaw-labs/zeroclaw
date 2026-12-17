@@ -3226,7 +3226,7 @@ impl RpcDispatcher {
         &self,
         mut commit: crate::live_config_authority::ConfigCommit,
         snapshot: zeroclaw_config::schema::Config,
-        effects: RpcConfigCommitEffects,
+        mut effects: RpcConfigCommitEffects,
     ) -> Result<zeroclaw_config::live::ConfigRevision, JsonRpcError> {
         snapshot.validate_auth().map_err(|e| {
             rpc_err(
@@ -3246,6 +3246,19 @@ impl RpcDispatcher {
         let revision = commit
             .next_revision()
             .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config revision unavailable: {e}")))?;
+        // Both set and set-many reach this point. Preparing a drain only
+        // captures handles. An eligible single semantic change can replace it.
+        let telegram_rotation = if effects.channel_generation.is_some() {
+            commit
+                .prepare_telegram_rotation(&commit.current_config(), &snapshot)
+                .await
+                .map_err(|reason| rpc_err(INVALID_PARAMS, reason))?
+        } else {
+            None
+        };
+        if telegram_rotation.is_some() {
+            effects.channel_generation = None;
+        }
         for refresh in &effects.prepared_sessions {
             commit.register_application(
                 crate::config_application::ConfigApplicationTarget::Session {
@@ -3268,6 +3281,9 @@ impl RpcDispatcher {
                     .await;
             match result {
                 Ok(fence) => {
+                    if let Some(activate) = telegram_rotation {
+                        activate();
+                    }
                     let accepted = Arc::new(commit.current_config());
                     if publish_accepted_config_policy(&ctx.auth, &accepted) {
                         finalize_device_refresh_fence(&ctx.auth, fence, &accepted);
