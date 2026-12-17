@@ -6,6 +6,15 @@
 #[macro_export]
 macro_rules! record {
     ($level:ident, $event:expr, $msg:expr $(,)?) => {{
+        $crate::record!(@emit $level, $event, $msg);
+    }};
+    ($level:ident, $event:expr, $msg:expr, tool_io = $payload:expr $(,)?) => {{
+        // Keep capture in the tracing field expression: when the callsite is
+        // disabled, do not build or scrub a payload that no sink will see.
+        $crate::record!(@emit $level, $event, $msg,
+            zc_tool_io = &$payload as &$crate::writer::ToolLogPayload as &(dyn ::std::error::Error + 'static));
+    }};
+    (@emit $level:ident, $event:expr, $msg:expr $(, $field:ident = $value:expr)?) => {{
         let __zc_event: $crate::Event = $event;
         $crate::__private::tracing::event!(
             target: "zeroclaw_log_event",
@@ -20,6 +29,7 @@ macro_rules! record {
             zc_duration_ms = %__zc_event.duration_ms_or_zero(),
             zc_file = %file!(),
             zc_line = %line!(),
+            $($field = $value,)?
             message = %$msg,
         );
     }};
@@ -67,6 +77,35 @@ mod tests {
     // concurrent `writer::tests` case has installed, and that test then counts
     // a line it never wrote.
     use crate::writer::WRITER_TEST_LOCK;
+
+    #[test]
+    fn filtered_debug_does_not_prepare_tool_payload() {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let calls = std::cell::Cell::new(0);
+            let capture = || {
+                calls.set(calls.get() + 1);
+                crate::writer::ToolLogPayload::capture("example", "example", || json!({}))
+            };
+            record!(
+                DEBUG,
+                Event::new(module_path!(), Action::Invoke),
+                "start",
+                tool_io = capture()
+            );
+            assert_eq!(calls.get(), 0);
+            record!(
+                WARN,
+                Event::new(module_path!(), Action::Fail),
+                "failed",
+                tool_io = capture()
+            );
+            assert_eq!(calls.get(), 1);
+        });
+    }
 
     #[test]
     fn record_compiles_minimal() {
