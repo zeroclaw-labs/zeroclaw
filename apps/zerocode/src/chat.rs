@@ -30,7 +30,7 @@ use crate::client::{
 use crate::diff;
 use crate::file_explorer::{ExplorerAction, FileExplorerState};
 use crate::input_bar::{InputBarAction, InputBarState};
-use crate::jsonrpc::RpcOutbound;
+use crate::jsonrpc::{JsonRpcError, RpcOutbound};
 use crate::mouse;
 #[cfg(test)]
 use crate::text_selection::{CellPoint, TextCell as TranscriptCell, row_breaks_for_line};
@@ -53,6 +53,7 @@ use context_menu::{
     ChatContextMenu, ChatContextMenuAction, ChatContextMenuRequest, ChatContextMenuTarget,
 };
 
+mod entry_time;
 mod message_queue;
 mod session_lookup;
 mod transcript_layout;
@@ -72,6 +73,16 @@ const SESSION_RECOVERY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const SESSION_RECOVERY_TERMINAL_TIMEOUT: Duration = Duration::from_secs(35);
 const SESSION_RECOVERY_MAX_ATTEMPTS: u8 = 4;
 const SESSION_RECOVERY_RETRY_BASE: Duration = Duration::from_millis(100);
+
+fn is_session_environment_refusal(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<JsonRpcError>().is_some_and(|error| {
+        error.code == -32012
+            && (error.message.contains("Session environment differs")
+                || error
+                    .message
+                    .contains("Session retains a local operator environment"))
+    })
+}
 
 fn append_cleanup_notice(mut message: String, cleanup: Option<String>) -> String {
     if let Some(cleanup) = cleanup {
@@ -459,9 +470,32 @@ pub(crate) struct ResumeEntry {
     /// red sidebar dot is carried here. `SessionLost` is not carried: the
     /// rebuild re-attaches the session, which is what clears it.
     turn_failed: bool,
+    /// The daemon refused this entry's immutable operator environment.
+    /// The retained entry owns this fact until explicit replacement succeeds.
+    environment_refused: bool,
     /// Bounded cleanup notice captured while the old pane was disconnected.
     /// It is restored only after the replacement pane successfully adopts.
     cleanup_notice: Option<String>,
+}
+
+impl ResumeEntry {
+    /// An entry read back from the saved open-session list at launch. Only
+    /// identity, order and focus survive a zerocode restart; the queue and
+    /// draft were never written, and no turn of this process was in flight.
+    pub(crate) fn saved(session_id: String, agent_alias: String, was_focused: bool) -> Self {
+        Self {
+            session_id,
+            agent_alias,
+            message_count: 0,
+            was_focused,
+            queue: ReconnectQueueState::default(),
+            interrupted: false,
+            recovery_required: false,
+            turn_failed: false,
+            environment_refused: false,
+            cleanup_notice: None,
+        }
+    }
 }
 
 /// Client-owned queue and composer state that cannot be reconstructed from the
@@ -516,7 +550,7 @@ fn classify_turn_failure(content: &str) -> SessionError {
 
 /// Upper bound on sessions one chat-like pane tracks (focused + background).
 /// Two panes keep the TUI comfortably under the daemon's 64-session cap.
-const MAX_TRACKED_SESSIONS_PER_PANE: usize = 8;
+pub(crate) const MAX_TRACKED_SESSIONS_PER_PANE: usize = 8;
 
 pub(crate) struct Chat {
     rpc: Arc<RpcClient>,
@@ -571,6 +605,8 @@ pub(crate) struct Chat {
     /// Sidebar-stable ordering of tracked session ids (creation order).
     /// Reconciled against the live states by `session_summaries`.
     session_order: Vec<String>,
+    /// Successful replacements awaiting application to the cross-pane sidebar.
+    session_replacements: Vec<(String, String)>,
     /// Session to restore focus to when an add/pick flow is cancelled or
     /// fails while background sessions exist.
     last_focused_sid: Option<String>,
@@ -1007,6 +1043,7 @@ impl Chat {
             launch_dir: std::env::current_dir,
             background: Vec::new(),
             session_order: Vec::new(),
+            session_replacements: Vec::new(),
             last_focused_sid: None,
             resume_focused: None,
             resume_backgrounds: Vec::new(),
@@ -1088,6 +1125,7 @@ impl Chat {
                         .session_resync_in_flight
                         .contains_key(&state.session_id),
                 turn_failed: state.last_error == Some(SessionError::TurnFailed),
+                environment_refused: false,
                 // Only the focused pane can display this notice. Cloning keeps
                 // it available when a transactional rebuild fails mid-flight.
                 cleanup_notice: summary
@@ -1282,6 +1320,81 @@ impl Chat {
         }
     }
 
+    pub(crate) fn take_session_replacements(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.session_replacements)
+    }
+
+    fn focused_environment_refusal(&self) -> bool {
+        matches!(self.phase, ChatPhase::Error(_))
+            && self
+                .resume_focused
+                .as_ref()
+                .is_some_and(|entry| entry.environment_refused)
+    }
+
+    fn environment_refusal_notice() -> String {
+        crate::i18n::t("zc-chat-restore-environment-refused")
+    }
+
+    fn show_environment_refusal(&mut self, mut entry: ResumeEntry) {
+        self.stash_active();
+        self.demote_focused_resume_to_background();
+        entry.was_focused = true;
+        self.resume_focused = Some(entry);
+        self.phase = ChatPhase::Error(Self::environment_refusal_notice());
+    }
+
+    /// Only an explicit new-conversation action may replace a refused ID.
+    /// Build separately so a failed creation leaves its slot and queue intact.
+    async fn replace_refused_session(&mut self) {
+        if !self.focused_environment_refusal() {
+            return;
+        }
+        let Some(entry) = self.resume_focused.as_ref() else {
+            return;
+        };
+        let old_sid = entry.session_id.clone();
+        let agent_alias = entry.agent_alias.clone();
+        let mut fresh = Self::new(self.rpc.clone(), self.pane_kind);
+        fresh.launch_dir = self.launch_dir;
+        match fresh.start_session(&agent_alias, None).await {
+            SessionStartOutcome::Started => {
+                let Some(new_sid) = fresh.current_session_id().map(str::to_owned) else {
+                    return;
+                };
+                let mut cleanup_report = CleanupReport::default();
+                if let Some(mut entry) = self.resume_focused.take() {
+                    for message in entry.queue.message_queue.clear() {
+                        cleanup_report.merge(cleanup_attachment_temps(&message.attachments));
+                    }
+                    cleanup_report
+                        .merge(cleanup_attachment_temps(&entry.queue.composer_attachments));
+                }
+                self.phase = fresh.phase;
+                if let ChatPhase::Active(state) = &mut self.phase {
+                    state.surface_cleanup_report(cleanup_report);
+                }
+                for sid in &mut self.session_order {
+                    if *sid == old_sid {
+                        *sid = new_sid.clone();
+                    }
+                }
+                if self.last_focused_sid.as_deref() == Some(old_sid.as_str()) {
+                    self.last_focused_sid = Some(new_sid.clone());
+                }
+                self.session_replacements.push((old_sid, new_sid));
+            }
+            SessionStartOutcome::Failed(error) => {
+                self.phase = ChatPhase::Error(format!(
+                    "{}\n{}",
+                    Self::environment_refusal_notice(),
+                    crate::i18n::t_args("zc-chat-error-create-session", &[("error", &error)]),
+                ));
+            }
+            SessionStartOutcome::Cancelled => {}
+        }
+    }
+
     fn state_for_session_mut(&mut self, session_id: &str) -> Option<&mut ChatState> {
         if let ChatPhase::Active(ref mut state) = self.phase
             && state.session_id == session_id
@@ -1341,7 +1454,25 @@ impl Chat {
                 .iter()
                 .any(|entry| entry.session_id == session_id)
         {
-            return self.retry_retained_session(session_id).await;
+            // Switching from a refused notice to another retained entry
+            // demotes the refused one. If the switch fails, it goes back to
+            // being the focused entry, so its notice and recovery still work.
+            let demoted_refusal = if self.focused_environment_refusal() {
+                self.resume_focused
+                    .as_ref()
+                    .filter(|entry| entry.session_id != session_id)
+                    .map(|entry| entry.session_id.clone())
+            } else {
+                None
+            };
+            if demoted_refusal.is_some() {
+                self.demote_focused_resume_to_background();
+            }
+            let switched = self.retry_retained_session(session_id).await;
+            if !switched && let Some(refused_id) = demoted_refusal {
+                self.refocus_demoted_refusal(&refused_id);
+            }
+            return switched;
         }
         let Some(idx) = self
             .background
@@ -1350,6 +1481,13 @@ impl Chat {
         else {
             return false;
         };
+        // Leaving a refused restore notice for a working session: the refused
+        // entry stops being the focused one, so closing it later cannot
+        // replace the session the user switched to. A retained entry that is
+        // not on screen (a pending reconnect) keeps its slot.
+        if self.focused_environment_refusal() {
+            self.demote_focused_resume_to_background();
+        }
         let incoming = self.background.remove(idx);
         if let Some(attempt) = self.session_refresh.as_mut() {
             attempt.invalidated = true;
@@ -1386,7 +1524,11 @@ impl Chat {
             return false;
         };
 
-        match self.attach_resume_entry(&entry).await {
+        if entry.environment_refused {
+            self.show_environment_refusal(entry);
+            return true;
+        }
+        match self.attach_resume_entry(&mut entry).await {
             Ok(state) => {
                 let needs_terminal_recovery = entry.interrupted || entry.recovery_required;
                 let resumed_id = state.session_id.clone();
@@ -1409,6 +1551,10 @@ impl Chat {
                 true
             }
             Err(error) => {
+                if entry.environment_refused {
+                    self.show_environment_refusal(entry);
+                    return true;
+                }
                 entry.was_focused = false;
                 self.resume_backgrounds.push(entry);
                 if let ChatPhase::Active(state) = &mut self.phase {
@@ -1439,10 +1585,19 @@ impl Chat {
             .background
             .iter()
             .position(|s| s.session_id == session_id);
-        let retained_was_focused = self
-            .resume_focused
-            .as_ref()
-            .is_some_and(|entry| entry.session_id == session_id);
+        // A refused entry owns the pane only while its notice is on screen.
+        // With a live session focused it is closed like a background row, so
+        // the live session stays put.
+        let retained_unfocused = matches!(self.phase, ChatPhase::Active(_))
+            && self
+                .resume_focused
+                .as_ref()
+                .is_some_and(|entry| entry.session_id == session_id && entry.environment_refused);
+        let retained_was_focused = !retained_unfocused
+            && self
+                .resume_focused
+                .as_ref()
+                .is_some_and(|entry| entry.session_id == session_id);
         let retained_background = self
             .resume_backgrounds
             .iter()
@@ -1450,6 +1605,7 @@ impl Chat {
         if !was_focused
             && in_background.is_none()
             && !retained_was_focused
+            && !retained_unfocused
             && retained_background.is_none()
         {
             return false;
@@ -1507,6 +1663,8 @@ impl Chat {
             self.background.remove(idx);
         } else if let Some(idx) = retained_background {
             self.resume_backgrounds.remove(idx);
+        } else if retained_unfocused {
+            self.resume_focused = None;
         } else {
             if retained_was_focused {
                 self.resume_focused = None;
@@ -1662,11 +1820,9 @@ impl Chat {
 
     pub(crate) fn note_elicitation_drop(&mut self) {
         if let ChatPhase::Active(ref mut state) = self.phase {
-            state
-                .entries
-                .push(ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
-                    "zc-chat-elicitation-dropped",
-                ))));
+            state.push_entry(ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
+                "zc-chat-elicitation-dropped",
+            ))));
             state.mark_dirty_append();
         }
     }
@@ -1772,6 +1928,7 @@ impl Chat {
         // rebuild and its agent is still present, reattach to it automatically
         // rather than forcing the user back through the picker and minting a
         // fresh session. The resume id is consumed by `start_session`.
+        self.promote_resumable_background(&agents);
         if let Some(prior) = self
             .resume_focused
             .as_ref()
@@ -1820,6 +1977,32 @@ impl Chat {
 
         self.show_agent_picker(agents);
         Ok(ChatInitOutcome::Other)
+    }
+
+    /// When the focused resume's agent is no longer enabled, focus the first
+    /// retained background whose agent still is, so one disabled agent does
+    /// not hold back the rest of the pane. The unmatched entry stays retained
+    /// for a later retry.
+    fn promote_resumable_background(&mut self, agents: &[String]) {
+        let Some(focused) = self.resume_focused.as_ref() else {
+            return;
+        };
+        if agents.iter().any(|a| a == &focused.agent_alias) {
+            return;
+        }
+        let Some(idx) = self
+            .resume_backgrounds
+            .iter()
+            .position(|entry| agents.iter().any(|a| a == &entry.agent_alias))
+        else {
+            return;
+        };
+        let mut promoted = self.resume_backgrounds.remove(idx);
+        promoted.was_focused = true;
+        if let Some(mut previous) = self.resume_focused.replace(promoted) {
+            previous.was_focused = false;
+            self.resume_backgrounds.insert(0, previous);
+        }
     }
 
     fn show_agent_picker(&mut self, agents: Vec<String>) {
@@ -1893,6 +2076,7 @@ impl Chat {
             interrupted: false,
             recovery_required: false,
             turn_failed: false,
+            environment_refused: false,
             cleanup_notice: None,
         });
         self.pick_or_start_session(&agent_alias).await;
@@ -1913,6 +2097,23 @@ impl Chat {
         self.cancel_entry_retry();
         self.pick_or_start_session_inner(agent_alias, None, None)
             .await;
+    }
+
+    /// Undo a refusal demotion after a failed switch: the refused entry
+    /// becomes the focused entry again while its notice is still on screen.
+    fn refocus_demoted_refusal(&mut self, session_id: &str) {
+        if self.resume_focused.is_some() || !matches!(self.phase, ChatPhase::Error(_)) {
+            return;
+        }
+        if let Some(idx) = self
+            .resume_backgrounds
+            .iter()
+            .position(|entry| entry.session_id == session_id)
+        {
+            let mut entry = self.resume_backgrounds.remove(idx);
+            entry.was_focused = true;
+            self.resume_focused = Some(entry);
+        }
     }
 
     /// Give up the focused-resume slot before a session start that must *not*
@@ -2176,6 +2377,9 @@ impl Chat {
     }
 
     pub(crate) async fn refresh_if_inactive(&mut self) {
+        if self.focused_environment_refusal() {
+            return;
+        }
         if should_retry_on_entry(&self.phase) {
             let _ = self.init().await;
         } else if !self.resume_backgrounds.is_empty() {
@@ -2189,7 +2393,10 @@ impl Chat {
         if self.pane_kind != PaneKind::Chat {
             return;
         }
-        if self.entry_retry_attempt.is_some() || !should_retry_on_entry(&self.phase) {
+        if self.entry_retry_attempt.is_some()
+            || self.focused_environment_refusal()
+            || !should_retry_on_entry(&self.phase)
+        {
             return;
         }
 
@@ -2264,7 +2471,9 @@ impl Chat {
                     return;
                 }
 
-                if matches!(result.chat.phase, ChatPhase::Error(_)) {
+                if matches!(result.chat.phase, ChatPhase::Error(_))
+                    && !result.chat.focused_environment_refusal()
+                {
                     if matches!(self.phase, ChatPhase::Error(_))
                         || result.init_outcome == ChatInitOutcome::NoEnabledAgents
                     {
@@ -2517,10 +2726,20 @@ impl Chat {
             }
             Err(e) => {
                 let error = e.to_string();
-                self.phase = ChatPhase::Error(crate::i18n::t_args(
-                    "zc-chat-error-create-session",
-                    &[("error", &error)],
-                ));
+                if resume.is_some() && is_session_environment_refusal(&e) {
+                    if let Some(entry) = &mut self.resume_focused {
+                        entry.environment_refused = true;
+                        if !self.session_order.contains(&entry.session_id) {
+                            self.session_order.push(entry.session_id.clone());
+                        }
+                    }
+                    self.phase = ChatPhase::Error(Self::environment_refusal_notice());
+                } else {
+                    self.phase = ChatPhase::Error(crate::i18n::t_args(
+                        "zc-chat-error-create-session",
+                        &[("error", &error)],
+                    ));
+                }
                 SessionStartOutcome::Failed(error)
             }
         };
@@ -2543,14 +2762,15 @@ impl Chat {
         // retained background that can. Failures stay queued for a later
         // reconnect instead of being retried repeatedly in this same pass.
         if start_error_notice.is_some()
+            && !self.focused_environment_refusal()
             && self.background.is_empty()
             && !self.resume_backgrounds.is_empty()
         {
             let entries = std::mem::take(&mut self.resume_backgrounds);
             let mut retained = Vec::new();
             let mut entries = entries.into_iter();
-            while let Some(entry) = entries.next() {
-                match self.attach_resume_entry(&entry).await {
+            while let Some(mut entry) = entries.next() {
+                match self.attach_resume_entry(&mut entry).await {
                     Ok(state) => {
                         let session_id = state.session_id.clone();
                         let needs_terminal_recovery = entry.interrupted || entry.recovery_required;
@@ -2573,11 +2793,11 @@ impl Chat {
             self.resume_backgrounds = retained;
         }
 
-        if matches!(self.phase, ChatPhase::Active(_)) {
+        if matches!(self.phase, ChatPhase::Active(_)) || self.focused_environment_refusal() {
             let entries = std::mem::take(&mut self.resume_backgrounds);
             let mut retained = Vec::new();
-            for entry in entries {
-                if failed_this_start.contains(&entry.session_id) {
+            for mut entry in entries {
+                if entry.environment_refused || failed_this_start.contains(&entry.session_id) {
                     retained.push(entry);
                     continue;
                 }
@@ -2592,7 +2812,7 @@ impl Chat {
                 {
                     continue;
                 }
-                match self.attach_resume_entry(&entry).await {
+                match self.attach_resume_entry(&mut entry).await {
                     Ok(state) => {
                         let session_id = state.session_id.clone();
                         let needs_terminal_recovery = entry.interrupted || entry.recovery_required;
@@ -2634,6 +2854,7 @@ impl Chat {
         // focused one and surface the error as a notice instead of taking
         // over the pane with the Error screen.
         if let ChatPhase::Error(msg) = &self.phase
+            && !self.focused_environment_refusal()
             && !self.background.is_empty()
         {
             let msg = msg.clone();
@@ -2652,7 +2873,7 @@ impl Chat {
         &self,
         agent_alias: &str,
         session_id: &str,
-    ) -> Result<ChatState, String> {
+    ) -> anyhow::Result<ChatState> {
         let result = if self.pane_kind == PaneKind::Acp {
             self.rpc
                 .session_new_acp(agent_alias, None, Some(session_id))
@@ -2662,7 +2883,7 @@ impl Chat {
                 .session_new_with_id(agent_alias, None, Some(session_id))
                 .await
         };
-        let session = result.map_err(|e| e.to_string())?;
+        let session = result?;
         let todo_fallback = match &self.phase {
             ChatPhase::Active(state) => state.todo_tracker.settings(),
             _ => self
@@ -2680,12 +2901,7 @@ impl Chat {
         state.message_count = session.message_count;
         state.cwd = session.workspace_dir;
         Self::refresh_model_identity(&self.rpc, &mut state).await;
-        let msgs = match self.rpc.session_messages(session_id).await {
-            Ok(messages) => messages,
-            Err(error) => {
-                return Err(error.to_string());
-            }
-        };
+        let msgs = self.rpc.session_messages(session_id).await?;
         state.message_count = msgs.total;
         state.load_history(msgs.messages, self.pane_kind == PaneKind::Acp);
         Ok(state)
@@ -2693,10 +2909,18 @@ impl Chat {
 
     /// Reattach one reconnect entry, restoring only the client-owned queue
     /// after the daemon-owned transcript has been reloaded.
-    async fn attach_resume_entry(&self, entry: &ResumeEntry) -> Result<ChatState, String> {
-        let mut state = self
+    async fn attach_resume_entry(&self, entry: &mut ResumeEntry) -> Result<ChatState, String> {
+        let mut state = match self
             .attach_session(&entry.agent_alias, &entry.session_id)
-            .await?;
+            .await
+        {
+            Ok(state) => state,
+            Err(error) => {
+                entry.environment_refused = is_session_environment_refusal(&error);
+                return Err(error.to_string());
+            }
+        };
+        entry.environment_refused = false;
         state.restore_reconnect_state(
             entry.queue.clone(),
             entry.interrupted,
@@ -2968,6 +3192,9 @@ impl Chat {
             } else {
                 None
             };
+            // Removing the prompt also removes its turn boundary. Any output
+            // left behind must not acquire the previous loaded prompt's start.
+            let record_turn_end = refused_text.is_none();
             // A busy refusal never started the turn: return the message to
             // the queue before settling, so settling neither cleans up its
             // attachments nor loses its text. The text comes from the
@@ -2993,7 +3220,7 @@ impl Chat {
             } else {
                 QueuePauseReason::MissingCompletion
             };
-            state.settle_turn_from_prompt_response(pause_reason);
+            state.settle_turn_from_prompt_response(pause_reason, record_turn_end);
             let prompt_error = completion.error.clone();
             if let Some(error) = completion.error {
                 let key = if requeued {
@@ -3367,11 +3594,9 @@ impl Chat {
                     // so the carrier owes nothing.
                     state.lag_reattach = None;
                 }
-                state
-                    .entries
-                    .push(ChatEntry::SystemMessage(Arc::<str>::from(
-                        crate::i18n::t_args("zc-chat-resync-failed", &[("error", &error)]),
-                    )));
+                state.push_entry(ChatEntry::SystemMessage(Arc::<str>::from(
+                    crate::i18n::t_args("zc-chat-resync-failed", &[("error", &error)]),
+                )));
                 state.last_error = Some(SessionError::ResyncFailed);
                 state.mark_dirty_append();
                 // Release the operation slot but keep dispatch fail-closed via
@@ -3629,11 +3854,9 @@ impl Chat {
                 state.pending_elicitation = Some(question);
                 state.withdraw_pending_elicitation(false);
             }
-            state
-                .entries
-                .push(ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
-                    "zc-cancel-timed-out",
-                ))));
+            state.push_entry(ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
+                "zc-cancel-timed-out",
+            ))));
             state.mark_dirty_append();
             state.commit_turn(String::new(), false);
             settled = true;
@@ -3660,9 +3883,7 @@ impl Chat {
             }
             Err(msg) => {
                 if let ChatPhase::Active(ref mut state) = self.phase {
-                    state
-                        .entries
-                        .push(ChatEntry::SystemMessage(Arc::<str>::from(msg)));
+                    state.push_entry(ChatEntry::SystemMessage(Arc::<str>::from(msg)));
                     state.mark_dirty_append();
                 }
             }
@@ -3800,11 +4021,9 @@ impl Chat {
                     let composer_busy = !state.input_bar.input().trim().is_empty()
                         || state.input_bar.has_pending_attachments();
                     if composer_busy {
-                        state
-                            .entries
-                            .push(ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
-                                "zc-queue-edit-busy",
-                            ))));
+                        state.push_entry(ChatEntry::SystemMessage(Arc::<str>::from(
+                            crate::i18n::t("zc-queue-edit-busy"),
+                        )));
                         state.mark_dirty_append();
                     } else if let Some((text, attachments)) = state.take_queued_for_edit(id) {
                         state.input_bar.load_for_edit(text, attachments);
@@ -3943,18 +4162,16 @@ impl Chat {
                 Err(e) => {
                     let cleanup_report = cleanup_attachment_temps(&attachments);
                     state.surface_cleanup_report(cleanup_report);
-                    state
-                        .entries
-                        .push(ChatEntry::SystemMessage(Arc::<str>::from(
-                            crate::i18n::t_args(
-                                "zc-queue-dispatch-failed",
-                                // The anyhow context includes the local
-                                // attachment path. Keep it out of the
-                                // transcript; the cleanup notice already
-                                // reports the bounded, actionable count.
-                                &[("error", &e.root_cause().to_string())],
-                            ),
-                        )));
+                    state.push_entry(ChatEntry::SystemMessage(Arc::<str>::from(
+                        crate::i18n::t_args(
+                            "zc-queue-dispatch-failed",
+                            // The anyhow context includes the local
+                            // attachment path. Keep it out of the
+                            // transcript; the cleanup notice already
+                            // reports the bounded, actionable count.
+                            &[("error", &e.root_cause().to_string())],
+                        ),
+                    )));
                     state.mark_dirty_append();
                     return;
                 }
@@ -4276,6 +4493,7 @@ impl Chat {
             state.advance_transcript_edge_drag();
         }
 
+        let environment_refused = self.focused_environment_refusal();
         match &mut self.phase {
             ChatPhase::PickAgent {
                 agents,
@@ -4323,7 +4541,23 @@ impl Chat {
                 );
             }
             ChatPhase::Error(msg) => {
-                draw_error(frame, area, msg, &self.pane_kind.name());
+                if environment_refused {
+                    let keys =
+                        crate::keymap::action_key_labels(crate::keymap::ChatTabAction::NewSession)
+                            .join(" / ");
+                    let hint = crate::i18n::t_args("zc-chat-restore-start-new", &[("key", &keys)]);
+                    let block = Block::default()
+                        .title(self.pane_kind.name())
+                        .borders(Borders::ALL);
+                    frame.render_widget(
+                        Paragraph::new(format!("{msg}\n\n{hint}"))
+                            .block(block)
+                            .wrap(Wrap { trim: false }),
+                        area,
+                    );
+                } else {
+                    draw_error(frame, area, msg, &self.pane_kind.name());
+                }
             }
         }
 
@@ -4358,6 +4592,13 @@ impl Chat {
                 == Some(crate::keymap::ChatTabAction::TodoToggle)
         {
             self.plan_toggle_requested = true;
+            return false;
+        }
+        if self.focused_environment_refusal()
+            && crate::keymap::ChatTabAction::from_chord(&key)
+                == Some(crate::keymap::ChatTabAction::NewSession)
+        {
+            self.replace_refused_session().await;
             return false;
         }
         // Determine which phase we're in without holding a borrow on self.
@@ -4942,9 +5183,7 @@ impl Chat {
                     } else {
                         crate::i18n::t("zc-chat-thinking-hidden")
                     };
-                    state
-                        .entries
-                        .push(ChatEntry::SystemMessage(Arc::<str>::from(status)));
+                    state.push_entry(ChatEntry::SystemMessage(Arc::<str>::from(status)));
                     state.mark_dirty_append();
                     return false;
                 }
@@ -5380,7 +5619,11 @@ impl Chat {
         }
         let agent_alias = entry.agent_alias.unwrap_or(fallback_alias);
 
-        if self.background.iter().any(|s| s.session_id == new_sid) {
+        if self
+            .session_summaries()
+            .iter()
+            .any(|row| row.session_id == new_sid)
+        {
             self.focus_session(&new_sid).await;
             return;
         }
@@ -5405,10 +5648,19 @@ impl Chat {
                 self.phase = ChatPhase::Active(Box::new(state));
             }
             Err(e) => {
-                if let ChatPhase::Active(ref mut state) = self.phase {
-                    state.info_message = Some(crate::widgets::InfoMessage::error(
-                        crate::i18n::t_args("zc-chat-session-switch-error", &[("error", &e)]),
-                    ));
+                if is_session_environment_refusal(&e) {
+                    let mut entry = ResumeEntry::saved(new_sid.clone(), agent_alias, true);
+                    entry.environment_refused = true;
+                    if !self.session_order.contains(&new_sid) {
+                        self.session_order.push(new_sid);
+                    }
+                    self.show_environment_refusal(entry);
+                } else if let ChatPhase::Active(ref mut state) = self.phase {
+                    state.info_message =
+                        Some(crate::widgets::InfoMessage::error(crate::i18n::t_args(
+                            "zc-chat-session-switch-error",
+                            &[("error", &e.to_string())],
+                        )));
                     state.mark_dirty_full();
                 }
             }
@@ -6593,6 +6845,13 @@ impl crate::widgets::HelpContext for Chat {
                     E::desc(crate::i18n::t("zc-chat-help-acp-memory")),
                 ])
             }
+            ChatPhase::Error(_) if self.focused_environment_refusal() => {
+                use crate::keymap::{ChatTabAction as C, action_key_labels};
+                HelpNode::entries(vec![E::new(
+                    action_key_labels(C::NewSession),
+                    crate::i18n::t("zc-chat-restore-new-conversation"),
+                )])
+            }
             ChatPhase::Error(_) => {
                 use crate::keymap::{ChatTabAction as C, GlobalAction, action_key_labels};
                 let keys = action_key_labels(C::ErrorDismiss)
@@ -7637,6 +7896,7 @@ fn render_tool_entry(
     name: &str,
     input_json: &str,
     result: Option<&str>,
+    waiting: bool,
     is_selected: bool,
     disclosure: ToolDisclosure,
 ) -> Option<usize> {
@@ -7954,7 +8214,13 @@ fn render_tool_entry(
     }
 
     if let Some(input) = subagent_input.as_ref() {
-        let missing = crate::i18n::t("zc-chat-tool-result-not-recorded");
+        // Only a call this pane saw start in the running turn may say it is
+        // waiting; restored history cannot know, so it stays neutral.
+        let missing = crate::i18n::t(if waiting {
+            "zc-chat-tool-waiting-for-response"
+        } else {
+            "zc-chat-tool-result-not-recorded"
+        });
         let res = result.unwrap_or(&missing);
         let (response, details) = if name == "delegate" {
             delegate_response_parts(input, res)
@@ -8040,12 +8306,74 @@ fn render_tool_entry(
 
 /// Render a single committed entry into `lines`.
 /// The transcript layout owner uses this renderer in every rebuild mode.
+/// The child tool calls under a delegate card: one summary line, and the
+/// call list when the card is open.
+fn render_delegate_activity(
+    lines: &mut Vec<Line<'static>>,
+    log: &DelegateActivityLog,
+    in_flight: bool,
+    is_selected: bool,
+    disclosure: ToolDisclosure,
+) {
+    if log.calls.is_empty() {
+        return;
+    }
+    let sel_mod = if is_selected {
+        Modifier::REVERSED
+    } else {
+        Modifier::empty()
+    };
+    let safe = |text: &str, max: usize| terminal_safe_tool_text_limited(text, max, 1).0;
+    let total = (log.calls.len() + log.dropped).to_string();
+    let mut summary = crate::i18n::t_args("zc-chat-tool-child-calls", &[("count", &total)]);
+    if in_flight && let Some(call) = log.running() {
+        summary.push_str(" · ");
+        summary.push_str(&crate::i18n::t_args(
+            "zc-chat-tool-child-now",
+            &[("tool", &safe(&call.tool_name, 64))],
+        ));
+    }
+    lines.push(Line::from(Span::styled(
+        format!("  {summary}"),
+        theme::tool_label_style().add_modifier(sel_mod),
+    )));
+    if !disclosure.is_open() {
+        return;
+    }
+    for call in &log.calls {
+        let mark = match call.success {
+            None if in_flight => "…",
+            None => "·",
+            Some(true) => "✓",
+            Some(false) => "✗",
+        };
+        let indent = "  ".repeat(call.depth.min(4) as usize);
+        let mut text = format!(
+            "    {indent}{mark} {}: {}",
+            safe(&call.agent, 40),
+            safe(&call.tool_name, 64)
+        );
+        if !call.arguments_summary.is_empty() {
+            text.push_str(&format!(" ({})", safe(&call.arguments_summary, 100)));
+        }
+        if call.success.is_none() && !in_flight {
+            text.push_str(" · ");
+            text.push_str(&crate::i18n::t("zc-chat-tool-result-not-recorded"));
+        }
+        lines.push(Line::from(Span::styled(
+            text,
+            theme::dim_style().add_modifier(sel_mod),
+        )));
+    }
+}
+
 fn render_entry_into(
     entry: &ChatEntry,
     is_selected: bool,
     show_thoughts: bool,
     tool_disclosure: ToolDisclosure,
     width: u16,
+    waiting: bool,
     lines: &mut Vec<Line<'static>>,
 ) -> Option<usize> {
     let sel_mod = if is_selected {
@@ -8115,16 +8443,28 @@ fn render_entry_into(
             name,
             input_json,
             result,
+            delegate_activity,
             ..
         } => {
-            return render_tool_entry(
+            let footer = render_tool_entry(
                 lines,
                 name.as_ref(),
                 input_json.as_ref(),
                 result.as_deref().map(|s| s as &str),
+                waiting && result.is_none(),
                 is_selected,
                 tool_disclosure,
             );
+            if let Some(log) = delegate_activity.as_deref() {
+                render_delegate_activity(
+                    lines,
+                    log,
+                    waiting && result.is_none(),
+                    is_selected,
+                    tool_disclosure,
+                );
+            }
+            return footer;
         }
     }
     None
@@ -8691,6 +9031,8 @@ fn render_conversation_with_path_links(
     // Width must be computed before cache rebuild — table column budgets
     // depend on it, and a width change invalidates cached layouts.
     let inner_width = area.width.saturating_sub(2);
+
+    state.refresh_labels_day(chrono::Local::now().date_naive());
 
     // ── Rebuild cached lines only when entries changed ────────
     let width_changed = state.transcript_layout.view().cached_render_width != inner_width;
@@ -10464,6 +10806,13 @@ impl PendingElicitation {
     }
 }
 
+/// Which cached transcript lines a turn-end mark invalidates.
+enum TurnEndChange {
+    None,
+    Tail(usize),
+    Full,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ChatEntry {
     AgentMessage(Arc<str>),
@@ -10489,7 +10838,68 @@ pub enum ChatEntry {
         /// Tool output. `None` while the call is in flight,
         /// `Some(Arc<str>)` once the result arrives.
         result: Option<Arc<str>>,
+        /// Live tool calls of the delegate this call ran. `None` for
+        /// ordinary tools and for restored history.
+        delegate_activity: Option<Box<DelegateActivityLog>>,
     },
+}
+
+/// Child tool calls reported for one parent `delegate` call, newest last.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct DelegateActivityLog {
+    pub calls: Vec<DelegateChildCall>,
+    /// Calls dropped from the front once the per-card limit is reached.
+    pub dropped: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DelegateChildCall {
+    pub agent: String,
+    pub depth: u32,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub arguments_summary: String,
+    /// `None` while running, else whether it succeeded.
+    pub success: Option<bool>,
+}
+
+/// Child calls kept per delegate card.
+const DELEGATE_ACTIVITY_LIMIT: usize = 50;
+
+impl DelegateActivityLog {
+    fn apply(&mut self, activity: zeroclaw_api::agent::DelegateActivity) {
+        use zeroclaw_api::agent::DelegateActivityPhase;
+        match activity.phase {
+            DelegateActivityPhase::Started { arguments_summary } => {
+                self.calls.push(DelegateChildCall {
+                    agent: activity.agent,
+                    depth: activity.depth,
+                    tool_call_id: activity.tool_call_id,
+                    tool_name: activity.tool_name,
+                    arguments_summary,
+                    success: None,
+                });
+                if self.calls.len() > DELEGATE_ACTIVITY_LIMIT {
+                    self.calls.remove(0);
+                    self.dropped += 1;
+                }
+            }
+            DelegateActivityPhase::Finished { success, .. } => {
+                if let Some(call) = self.calls.iter_mut().rev().find(|call| {
+                    call.tool_call_id == activity.tool_call_id
+                        && call.agent == activity.agent
+                        && call.depth == activity.depth
+                        && call.success.is_none()
+                }) {
+                    call.success = Some(success);
+                }
+            }
+        }
+    }
+
+    fn running(&self) -> Option<&DelegateChildCall> {
+        self.calls.iter().rev().find(|call| call.success.is_none())
+    }
 }
 
 impl ChatEntry {
@@ -10557,6 +10967,9 @@ impl ChatEntry {
             (Self::AgentMessageContinuation(old), Self::AgentMessage(new)) => {
                 old.as_str() == new.as_ref()
             }
+            (Self::Tool { .. }, Self::Tool { .. }) => {
+                self.without_delegate_activity() == canonical.without_delegate_activity()
+            }
             _ => self == canonical,
         }
     }
@@ -10579,7 +10992,49 @@ impl ChatEntry {
             Self::AgentMessageContinuation(text) => {
                 Some(Self::AgentMessage(Arc::from(text.as_str())))
             }
+            Self::Tool { .. } => Some(self.without_delegate_activity()),
             _ => Some(self.clone()),
+        }
+    }
+
+    /// Keep what this client knows that the store does not: the
+    /// already-rendered form of an unchanged user row, and a delegate
+    /// card's live child calls, which history never carries.
+    fn carry_into_refreshed(&self, refreshed: &mut Self) {
+        match (self, refreshed) {
+            (Self::UserMessage { .. }, refreshed) => *refreshed = self.clone(),
+            (
+                Self::Tool {
+                    delegate_activity: Some(activity),
+                    ..
+                },
+                Self::Tool {
+                    delegate_activity: slot @ None,
+                    ..
+                },
+            ) => *slot = Some(activity.clone()),
+            _ => {}
+        }
+    }
+
+    /// A tool row without its live delegate activity, which history never
+    /// carries, so a live card and its stored row compare equal.
+    fn without_delegate_activity(&self) -> Self {
+        match self {
+            Self::Tool {
+                tool_call_id,
+                name,
+                input_json,
+                result,
+                ..
+            } => Self::Tool {
+                tool_call_id: tool_call_id.clone(),
+                name: name.clone(),
+                input_json: input_json.clone(),
+                result: result.clone(),
+                delegate_activity: None,
+            },
+            other => other.clone(),
         }
     }
 }
@@ -10765,6 +11220,14 @@ pub struct ChatState {
     /// reaches a terminal outcome.
     active_turn_attachments: Vec<PendingAttachment>,
     entries: Vec<ChatEntry>,
+    /// Time facts per entry in `entries`, index-aligned; they place the
+    /// transcript's gap dividers and turn footers. A shorter vector means
+    /// "no time" for the tail. Kept in step by `push_entry*`, `remove_entry`
+    /// and `clear_entries`.
+    entry_times: Vec<entry_time::EntryStamp>,
+    /// The local date the cached divider and footer labels were rendered
+    /// against ("Today", "Yesterday"); a new day forces a full rebuild.
+    labels_day: Option<chrono::NaiveDate>,
     streaming_text: String,
     streaming_thought: String,
     pending_approval: Option<PendingApproval>,
@@ -10850,6 +11313,9 @@ pub struct ChatState {
     tool_footer_rects: Vec<(usize, ratatui::layout::Rect)>,
     /// Per-tool disclosure overrides; file tools otherwise default to preview.
     tool_disclosures: BTreeMap<Arc<str>, ToolDisclosure>,
+    /// Tool calls this pane saw start in the turn still running. Only these
+    /// may claim to be waiting; restored or abandoned calls stay neutral.
+    live_tool_calls: HashSet<Arc<str>>,
     /// Clickable `[Copy]` labels from the last draw.
     copy_hit_regions: Vec<CopyHitRegion>,
     /// URL hit segments projected from the complete wrapped transcript into
@@ -10949,6 +11415,8 @@ impl ChatState {
             input_bar: InputBarState::with_shared_commands(commands),
             active_turn_attachments: Vec::new(),
             entries: Vec::new(),
+            entry_times: Vec::new(),
+            labels_day: None,
             streaming_text: String::new(),
             streaming_thought: String::new(),
             pending_approval: None,
@@ -10978,6 +11446,7 @@ impl ChatState {
             tool_header_rects: Vec::new(),
             tool_footer_rects: Vec::new(),
             tool_disclosures: BTreeMap::new(),
+            live_tool_calls: HashSet::new(),
             copy_hit_regions: Vec::new(),
             url_hit_regions: Vec::new(),
             pending_url_activation: None,
@@ -11009,6 +11478,98 @@ impl ChatState {
             todo_close_hit_rect: None,
             todo_tracker: crate::todo_tracker::TodoTracker::from_settings(todo_settings),
         }
+    }
+
+    /// Append a transcript entry stamped with the local receive time.
+    fn push_entry(&mut self, entry: ChatEntry) {
+        self.push_entry_at(Some(chrono::Local::now()), entry);
+    }
+
+    /// Append a transcript entry with a known start time (`None`: unknown).
+    fn push_entry_at(&mut self, at: Option<chrono::DateTime<chrono::Local>>, entry: ChatEntry) {
+        self.entry_times
+            .resize(self.entries.len(), entry_time::EntryStamp::default());
+        self.entries.push(entry);
+        self.entry_times.push(entry_time::EntryStamp {
+            at,
+            ..Default::default()
+        });
+    }
+
+    fn entry_starts_turn(&self, index: usize) -> bool {
+        matches!(self.entries[index], ChatEntry::UserMessage { .. })
+            && !self
+                .entry_times
+                .get(index)
+                .is_some_and(|stamp| stamp.steered)
+    }
+
+    /// Mark the turn's last output as its end, at `at`, so its footer
+    /// follows it. The first live settle wins: a later terminal frame, or a
+    /// local notice pushed after it, does not move the end. An end inferred
+    /// from a history load (possibly taken mid-turn) is replaced. A turn with
+    /// no output has no end.
+    /// Returns which cached lines the change invalidates.
+    fn mark_turn_end(&mut self, at: chrono::DateTime<chrono::Local>) -> TurnEndChange {
+        let Some(last) = (0..self.entries.len()).rev().find(|&index| {
+            !self
+                .entry_times
+                .get(index)
+                .is_some_and(|stamp| stamp.steered)
+        }) else {
+            return TurnEndChange::None;
+        };
+        if matches!(self.entries[last], ChatEntry::UserMessage { .. }) {
+            return TurnEndChange::None;
+        }
+        self.entry_times
+            .resize(self.entries.len(), entry_time::EntryStamp::default());
+        let mut first = last;
+        while first > 0 && !self.entry_starts_turn(first - 1) {
+            first -= 1;
+        }
+        if self.entry_times[first..=last]
+            .iter()
+            .any(|stamp| stamp.ends_turn == entry_time::TurnEnd::Settled)
+        {
+            return TurnEndChange::None;
+        }
+        let start = first
+            .checked_sub(1)
+            .and_then(|user_index| self.entry_times[user_index].at);
+        let mut moved = false;
+        for stamp in &mut self.entry_times[first..last] {
+            moved |= std::mem::take(&mut stamp.ends_turn) != entry_time::TurnEnd::No;
+        }
+        let stamp = &mut self.entry_times[last];
+        let end = stamp.at.map_or(at, |known| known.max(at));
+        stamp.at = Some(end);
+        stamp.ends_turn = entry_time::TurnEnd::Settled;
+        if moved {
+            // An earlier footer may already be drawn in the cache.
+            TurnEndChange::Full
+        } else if start.is_some_and(|start| entry_time::shows_footer(start, end)) {
+            TurnEndChange::Tail(last)
+        } else {
+            TurnEndChange::None
+        }
+    }
+
+    fn remove_entry(&mut self, index: usize) -> ChatEntry {
+        if index < self.entry_times.len() {
+            self.entry_times.remove(index);
+        }
+        self.entries.remove(index)
+    }
+
+    fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.entry_times.clear();
+    }
+
+    #[cfg(test)]
+    fn entry_time(&self, index: usize) -> Option<chrono::DateTime<chrono::Local>> {
+        self.entry_times.get(index).and_then(|stamp| stamp.at)
     }
 
     fn mark_dirty_append(&mut self) {
@@ -11878,12 +12439,31 @@ impl ChatState {
         out
     }
 
+    /// Cached time labels say "Today" or "Yesterday" relative to the day they
+    /// were rendered; once the local date moves on, rebuild them all.
+    fn refresh_labels_day(&mut self, today: chrono::NaiveDate) {
+        if self.labels_day.is_some_and(|day| day != today) {
+            self.mark_dirty_full();
+        }
+    }
+
     fn rebuild_lines(&mut self, width: u16) {
         // Geometry-only callers have no transport context and must not probe files.
         self.rebuild_lines_with_path_links(width, false);
     }
 
+    #[cfg(test)]
+    fn rebuild_lines_on(&mut self, width: u16, today: chrono::NaiveDate) {
+        self.rebuild_lines_for(width, false, today);
+    }
+
     fn rebuild_lines_with_path_links(&mut self, width: u16, path_links: bool) {
+        self.rebuild_lines_for(width, path_links, chrono::Local::now().date_naive());
+    }
+
+    fn rebuild_lines_for(&mut self, width: u16, path_links: bool, today: chrono::NaiveDate) {
+        self.refresh_labels_day(today);
+        self.labels_day = Some(today);
         if self.transcript_layout.view().cached_render_width != width
             || self.transcript_layout.view().cached_path_links != path_links
         {
@@ -11899,34 +12479,51 @@ impl ChatState {
         let browse_cursor = self.browse_cursor;
         let browse_multi = &self.browse_multi;
         let tool_disclosures = &self.tool_disclosures;
-        let inputs =
-            self.entries[range.clone()]
-                .iter()
-                .enumerate()
-                .map(|(relative_index, entry)| {
-                    let index = range.start + relative_index;
-                    let highlighted = browse_multi.contains(&index)
-                        || browse_range.is_some_and(|(lo, hi)| index >= lo && index <= hi)
-                        || browse_cursor == Some(index);
-                    let disclosure = match entry {
-                        ChatEntry::Tool {
-                            tool_call_id,
-                            name,
-                            input_json,
-                            ..
-                        } => tool_disclosures
-                            .get(tool_call_id)
-                            .copied()
-                            .unwrap_or_else(|| default_tool_disclosure(name, input_json)),
-                        _ => ToolDisclosure::Collapsed,
-                    };
-                    EntryLayoutInput {
-                        index,
-                        entry,
-                        highlighted,
-                        disclosure,
-                    }
-                });
+        let live_tool_calls = &self.live_tool_calls;
+        let entries = &self.entries;
+        let marks = entry_time::time_marks_in(
+            |index| self.entry_starts_turn(index),
+            entries.len(),
+            &self.entry_times,
+            range.clone(),
+        );
+        let inputs = self.entries[range.clone()].iter().enumerate().map(
+            |(relative_index, entry)| {
+                let index = range.start + relative_index;
+                let highlighted = browse_multi.contains(&index)
+                    || browse_range.is_some_and(|(lo, hi)| index >= lo && index <= hi)
+                    || browse_cursor == Some(index);
+                let disclosure = match entry {
+                    ChatEntry::Tool {
+                        tool_call_id,
+                        name,
+                        input_json,
+                        ..
+                    } => tool_disclosures
+                        .get(tool_call_id)
+                        .copied()
+                        .unwrap_or_else(|| default_tool_disclosure(name, input_json)),
+                    _ => ToolDisclosure::Collapsed,
+                };
+                let waiting = matches!(
+                    entry,
+                    ChatEntry::Tool { tool_call_id, .. } if live_tool_calls.contains(tool_call_id)
+                );
+                EntryLayoutInput {
+                    index,
+                    entry,
+                    divider: marks[relative_index]
+                        .divider
+                        .map(|at| entry_time::divider_label(&at, today)),
+                    footer: marks[relative_index]
+                        .footer
+                        .map(|(start, end)| entry_time::footer_label(&start, &end, today)),
+                    highlighted,
+                    disclosure,
+                    waiting,
+                }
+            },
+        );
         self.transcript_layout.rebuild(
             width,
             range.clone(),
@@ -12500,7 +13097,7 @@ impl ChatState {
         if self.elicitation_card_index(question).is_some() {
             return;
         }
-        self.entries.push(ChatEntry::SystemMessage(Arc::<str>::from(
+        self.push_entry(ChatEntry::SystemMessage(Arc::<str>::from(
             elicitation_outcome_note(question, &text),
         )));
         self.mark_dirty_append();
@@ -12545,8 +13142,7 @@ impl ChatState {
     fn flush_streaming_thought(&mut self) {
         let thought = std::mem::take(&mut self.streaming_thought);
         if !thought.is_empty() {
-            self.entries
-                .push(ChatEntry::AgentThought(Arc::<str>::from(thought)));
+            self.push_entry(ChatEntry::AgentThought(Arc::<str>::from(thought)));
             self.mark_dirty_append();
         }
     }
@@ -12558,8 +13154,7 @@ impl ChatState {
     fn flush_streaming_text(&mut self) -> bool {
         let text = std::mem::take(&mut self.streaming_text);
         if !text.is_empty() {
-            self.entries
-                .push(ChatEntry::AgentMessage(Arc::<str>::from(text)));
+            self.push_entry(ChatEntry::AgentMessage(Arc::<str>::from(text)));
             self.mark_dirty_append();
             true
         } else {
@@ -12609,6 +13204,7 @@ impl ChatState {
             | SessionUpdate::HistoryTrimmed { session_id, .. }
             | SessionUpdate::TurnComplete { session_id, .. }
             | SessionUpdate::Plan { session_id, .. }
+            | SessionUpdate::DelegateActivity { session_id, .. }
             | SessionUpdate::BudgetWarning { session_id, .. } => session_id.as_str(),
         };
         if update_sid != self.session_id {
@@ -12661,13 +13257,18 @@ impl ChatState {
                 self.flush_streaming_thought();
                 self.turn_had_tool_calls = true;
                 self.set_turn_activity(TurnStatus::CallingTool(name.clone()));
-                self.entries.push(ChatEntry::Tool {
-                    tool_call_id: Arc::<str>::from(tool_call_id),
+                let tool_call_id = Arc::<str>::from(tool_call_id);
+                if self.turn_in_flight {
+                    self.live_tool_calls.insert(Arc::clone(&tool_call_id));
+                }
+                self.push_entry(ChatEntry::Tool {
+                    tool_call_id,
                     name: Arc::<str>::from(name),
                     input_json: Arc::<str>::from(
                         serde_json::to_string(&raw_input).unwrap_or_default(),
                     ),
                     result: None,
+                    delegate_activity: None,
                 });
                 self.mark_dirty_append();
             }
@@ -12699,6 +13300,25 @@ impl ChatState {
                 }
                 if self.turn_in_flight && matches!(self.turn_status, TurnStatus::CallingTool(_)) {
                     self.turn_status = TurnStatus::Working;
+                }
+            }
+            SessionUpdate::DelegateActivity { activity, .. } => {
+                let parent = activity.parent_tool_call_id.clone();
+                for entry in self.entries.iter_mut().rev() {
+                    if let ChatEntry::Tool {
+                        tool_call_id,
+                        result: None,
+                        delegate_activity,
+                        ..
+                    } = entry
+                        && tool_call_id.as_ref() == parent.as_str()
+                    {
+                        delegate_activity
+                            .get_or_insert_with(Default::default)
+                            .apply(activity);
+                        self.mark_dirty_full();
+                        break;
+                    }
                 }
             }
             SessionUpdate::ApprovalRequest {
@@ -12834,8 +13454,7 @@ impl ChatState {
                         ),
                     }
                 };
-                self.entries
-                    .push(ChatEntry::SystemMessage(Arc::<str>::from(notice)));
+                self.push_entry(ChatEntry::SystemMessage(Arc::<str>::from(notice)));
                 self.mark_dirty_append();
                 // A real trim supplies a new retained-context estimate. Its
                 // token_budget can be an emergency dispatch threshold, so the
@@ -12882,8 +13501,7 @@ impl ChatState {
                     ],
                 );
                 self.freeze_prompt_settled_stream();
-                self.entries
-                    .push(ChatEntry::SystemMessage(Arc::<str>::from(notice)));
+                self.push_entry(ChatEntry::SystemMessage(Arc::<str>::from(notice)));
                 self.mark_dirty_append();
             }
             SessionUpdate::TurnComplete {
@@ -12921,8 +13539,9 @@ impl ChatState {
                         if outcome == TurnEndOutcome::Failed {
                             self.last_error = Some(classify_turn_failure(&content));
                         }
-                        self.entries
-                            .push(ChatEntry::SystemMessage(Arc::<str>::from(content.as_str())));
+                        self.push_entry(ChatEntry::SystemMessage(Arc::<str>::from(
+                            content.as_str(),
+                        )));
                         self.mark_dirty_append();
                         self.commit_turn(String::new(), false);
                         if took_accepted_steer {
@@ -12950,8 +13569,7 @@ impl ChatState {
         // daemon-provided final text as a fallback so the turn is never
         // invisible to the user.
         if !self.turn_had_streaming_text && !full_text.is_empty() {
-            self.entries
-                .push(ChatEntry::AgentMessage(Arc::<str>::from(full_text)));
+            self.push_entry(ChatEntry::AgentMessage(Arc::<str>::from(full_text)));
             self.mark_dirty_append();
         } else if clean
             && !self.turn_had_streaming_text
@@ -12961,10 +13579,9 @@ impl ChatState {
             // Clean completion with no streamed text, no tool calls, and
             // no final content — render a diagnostic so the user knows the
             // turn finished rather than silently vanishing.
-            self.entries
-                .push(ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
-                    "zc-turn-no-output",
-                ))));
+            self.push_entry(ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
+                "zc-turn-no-output",
+            ))));
             self.mark_dirty_append();
         }
         self.turn_had_streaming_text = false;
@@ -12973,16 +13590,20 @@ impl ChatState {
         // A terminal notification resolves the earlier uncertainty, but the
         // queued backlog still waits for the user's deliberate resume.
         self.message_queue.acknowledge_terminal_notification();
-        self.settle_turn_lifecycle(clean, QueuePauseReason::Generic);
+        self.settle_turn_lifecycle(clean, QueuePauseReason::Generic, true);
     }
 
-    fn settle_turn_from_prompt_response(&mut self, pause_reason: QueuePauseReason) {
+    fn settle_turn_from_prompt_response(
+        &mut self,
+        pause_reason: QueuePauseReason,
+        record_turn_end: bool,
+    ) {
         self.freeze_prompt_settled_stream();
         let text = std::mem::take(&mut self.streaming_text);
         if !text.is_empty() {
             self.turn_had_streaming_text = true;
             let entry_index = self.entries.len();
-            self.entries.push(ChatEntry::AgentMessageContinuation(text));
+            self.push_entry(ChatEntry::AgentMessageContinuation(text));
             self.prompt_settled_stream_entry = Some((self.turn_generation, entry_index));
             self.mark_dirty_append();
         }
@@ -12996,11 +13617,30 @@ impl ChatState {
         // Preserve per-turn provenance for a delayed terminal notification;
         // the next turn resets it when its user message is committed.
         self.mark_dirty_append();
-        self.settle_turn_lifecycle(false, pause_reason);
+        self.settle_turn_lifecycle(false, pause_reason, record_turn_end);
     }
 
-    fn settle_turn_lifecycle(&mut self, clean: bool, pause_reason: QueuePauseReason) {
+    fn settle_turn_lifecycle(
+        &mut self,
+        clean: bool,
+        pause_reason: QueuePauseReason,
+        record_turn_end: bool,
+    ) {
+        // A new footer lands under the last cached entry: re-render that
+        // tail; a footer that moved needs every index. A refused prompt's
+        // optimistic row was removed, so the tail can belong to older history.
+        if record_turn_end {
+            match self.mark_turn_end(chrono::Local::now()) {
+                TurnEndChange::None => {}
+                TurnEndChange::Tail(entry_index) => self.mark_dirty_tail(entry_index),
+                TurnEndChange::Full => self.mark_dirty_full(),
+            }
+        }
         self.turn_in_flight = false;
+        if !self.live_tool_calls.is_empty() {
+            self.live_tool_calls.clear();
+            self.mark_dirty_full();
+        }
         self.optimistic_user_message = None;
         self.turn_status = TurnStatus::Idle;
         self.cancel_started_at = None;
@@ -13094,7 +13734,7 @@ impl ChatState {
             self.first_message = Some(t.clone());
         }
         let entry_index = self.entries.len();
-        self.entries.push(ChatEntry::UserMessage {
+        self.push_entry(ChatEntry::UserMessage {
             text: text.map(Arc::<str>::from),
             attachments: attachments.into_iter().map(Arc::<str>::from).collect(),
         });
@@ -13150,7 +13790,7 @@ impl ChatState {
             return None;
         };
         let removed = text.as_deref().unwrap_or_default().to_string();
-        self.entries.remove(entry_index);
+        self.remove_entry(entry_index);
         self.first_message = self.entries.iter().find_map(|entry| {
             let ChatEntry::UserMessage {
                 text: Some(text), ..
@@ -13234,10 +13874,13 @@ impl ChatState {
         if self.first_message.is_none() && !text.trim().is_empty() {
             self.first_message = Some(text.clone());
         }
-        self.entries.push(ChatEntry::UserMessage {
+        self.push_entry(ChatEntry::UserMessage {
             text: Some(Arc::<str>::from(text)),
             attachments: vec![],
         });
+        if let Some(stamp) = self.entry_times.last_mut() {
+            stamp.steered = true;
+        }
         self.mark_dirty_append();
         self.message_count = self.message_count.saturating_add(1);
     }
@@ -13299,10 +13942,9 @@ impl ChatState {
             self.last_error = Some(SessionError::TurnFailed);
         }
         if interrupted {
-            self.entries
-                .push(ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
-                    "zc-chat-reconnect-interrupted",
-                ))));
+            self.push_entry(ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
+                "zc-chat-reconnect-interrupted",
+            ))));
             self.mark_dirty_append();
         }
         // The old disconnected pane cannot survive a successful adoption.
@@ -13571,6 +14213,7 @@ impl ChatState {
         self.streaming_text.clear();
         self.streaming_thought.clear();
         self.turn_in_flight = false;
+        self.live_tool_calls.clear();
         self.optimistic_user_message = None;
         self.turn_had_streaming_text = false;
         self.turn_took_accepted_steer = false;
@@ -13598,10 +14241,13 @@ impl ChatState {
             self.turn_had_streaming_text = true;
         }
         self.flush_streaming_thought();
-        self.entries
-            .push(ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
+        // A local resync notice is not conversation activity.
+        self.push_entry_at(
+            None,
+            ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
                 "zc-chat-resynced-turn-running",
-            ))));
+            ))),
+        );
         self.info_message = None;
         self.lag_reattach = Some(LagReattach {
             generation: self.turn_generation,
@@ -13661,7 +14307,7 @@ impl ChatState {
         prompt_error: Option<String>,
         steer_ended_early: bool,
     ) {
-        self.entries.clear();
+        self.clear_entries();
         self.first_message = None;
         self.transcript_layout.reset();
         self.clear_transcript_selection();
@@ -13670,8 +14316,11 @@ impl ChatState {
             ResyncNotice::TurnFinished => crate::i18n::t("zc-chat-resynced-turn-finished"),
             ResyncNotice::Idle => crate::i18n::t("zc-chat-resynced"),
         };
-        self.entries
-            .push(ChatEntry::SystemMessage(Arc::<str>::from(notice_text)));
+        // Reloading history must not shorten the gap since the last exchange.
+        self.push_entry_at(
+            None,
+            ChatEntry::SystemMessage(Arc::<str>::from(notice_text)),
+        );
         self.info_message = None;
         // The reload clears the connection-class errors: a stale
         // `ResyncFailed` from this very resync must not stick once the
@@ -13693,10 +14342,10 @@ impl ChatState {
             match outcome {
                 crate::client::TurnEndOutcome::Failed => {
                     self.last_error = Some(classify_turn_failure(&text));
-                    self.entries.push(ChatEntry::SystemMessage(text.clone()));
+                    self.push_entry(ChatEntry::SystemMessage(text.clone()));
                 }
                 crate::client::TurnEndOutcome::Cancelled => {
-                    self.entries.push(ChatEntry::SystemMessage(text));
+                    self.push_entry(ChatEntry::SystemMessage(text));
                 }
                 crate::client::TurnEndOutcome::Completed => {}
             }
@@ -13726,9 +14375,16 @@ impl ChatState {
         strip_runtime_enrichment: bool,
     ) {
         let mut entries = std::mem::take(&mut self.entries);
-        Self::append_history(&mut entries, messages, strip_runtime_enrichment);
+        let mut entry_times = std::mem::take(&mut self.entry_times);
+        Self::append_history(
+            &mut entries,
+            &mut entry_times,
+            messages,
+            strip_runtime_enrichment,
+        );
         self.seed_first_message(&entries, strip_runtime_enrichment);
         self.entries = entries;
+        self.entry_times = entry_times;
         self.mark_dirty_full();
     }
 
@@ -13749,7 +14405,7 @@ impl ChatState {
         strip_runtime_enrichment: bool,
     ) -> Result<(), String> {
         let anchor_error = || crate::i18n::t("zc-chat-refresh-anchor");
-        let mut entries = Self::history_entries(messages, strip_runtime_enrichment);
+        let (mut entries, entry_times) = Self::history_entries(messages, strip_runtime_enrichment);
         let append_only = entries.len() >= self.entries.len()
             && self
                 .entries
@@ -13760,9 +14416,7 @@ impl ChatState {
         if append_only {
             for (index, old) in self.entries.iter().enumerate() {
                 mapped[index] = Some(index);
-                if matches!(old, ChatEntry::UserMessage { .. }) {
-                    entries[index] = old.clone();
-                }
+                old.carry_into_refreshed(&mut entries[index]);
             }
         } else {
             let mut by_identity: HashMap<ChatEntry, VecDeque<usize>> = HashMap::new();
@@ -13794,10 +14448,7 @@ impl ChatState {
                 if let Some(index) = exact.into_iter().chain(attachment_match).min() {
                     mapped[old_index] = Some(index);
                     next = index + 1;
-                    // Keep the already-rendered form of this unchanged user row.
-                    if matches!(old, ChatEntry::UserMessage { .. }) {
-                        entries[index] = old.clone();
-                    }
+                    old.carry_into_refreshed(&mut entries[index]);
                 }
             }
         }
@@ -13890,9 +14541,11 @@ impl ChatState {
 
         // All fallible anchor checks precede the replacement.
         let old_ranges = self.transcript_layout.view().cached_screen_ranges.clone();
-        let retain_prefix_cache =
-            append_only && start == self.transcript_layout.view().cached_render_start;
+        let retain_prefix_cache = append_only
+            && start == self.transcript_layout.view().cached_render_start
+            && self.entry_times.as_slice() == &entry_times[..self.entries.len()];
         self.entries = entries;
+        self.entry_times = entry_times;
         self.first_message = None;
         let entries = std::mem::take(&mut self.entries);
         self.seed_first_message(&entries, strip_runtime_enrichment);
@@ -13996,18 +14649,34 @@ impl ChatState {
     fn history_entries(
         messages: Vec<crate::client::MessageEntry>,
         acp_history: bool,
-    ) -> Vec<ChatEntry> {
+    ) -> (Vec<ChatEntry>, Vec<entry_time::EntryStamp>) {
         let mut entries = Vec::new();
-        Self::append_history(&mut entries, messages, acp_history);
-        entries
+        let mut entry_times = Vec::new();
+        Self::append_history(&mut entries, &mut entry_times, messages, acp_history);
+        (entries, entry_times)
     }
 
     fn append_history(
         entries: &mut Vec<ChatEntry>,
+        entry_times: &mut Vec<entry_time::EntryStamp>,
         messages: Vec<crate::client::MessageEntry>,
         acp_history: bool,
     ) {
+        entry_times.resize(entries.len(), entry_time::EntryStamp::default());
         for m in messages {
+            // History carries the store's time, or none from an older
+            // daemon; never stamp a reloaded row with the reload time.
+            let at = m
+                .created_at
+                .as_deref()
+                .and_then(entry_time::parse_created_at);
+            let mut push_entry = |entries: &mut Vec<ChatEntry>, entry| {
+                entries.push(entry);
+                entry_times.push(entry_time::EntryStamp {
+                    at,
+                    ..Default::default()
+                });
+            };
             match m.kind {
                 crate::client::MessageEntryKind::ToolCall => {
                     let input_json = m
@@ -14015,14 +14684,18 @@ impl ChatState {
                         .as_ref()
                         .and_then(|value| serde_json::to_string(value).ok())
                         .unwrap_or_else(|| "null".to_string());
-                    entries.push(ChatEntry::Tool {
-                        tool_call_id: Arc::<str>::from(m.tool_call_id.unwrap_or_default()),
-                        name: Arc::<str>::from(
-                            m.tool_name.unwrap_or_else(|| "unknown".to_string()),
-                        ),
-                        input_json: Arc::<str>::from(input_json),
-                        result: m.tool_output.map(bounded_tool_output).map(Arc::<str>::from),
-                    });
+                    push_entry(
+                        entries,
+                        ChatEntry::Tool {
+                            tool_call_id: Arc::<str>::from(m.tool_call_id.unwrap_or_default()),
+                            name: Arc::<str>::from(
+                                m.tool_name.unwrap_or_else(|| "unknown".to_string()),
+                            ),
+                            input_json: Arc::<str>::from(input_json),
+                            result: m.tool_output.map(bounded_tool_output).map(Arc::<str>::from),
+                            delegate_activity: None,
+                        },
+                    );
                     continue;
                 }
                 crate::client::MessageEntryKind::ToolResult => {
@@ -14042,14 +14715,18 @@ impl ChatState {
                     {
                         *result = Some(Arc::<str>::from(output));
                     } else {
-                        entries.push(ChatEntry::Tool {
-                            tool_call_id: Arc::<str>::from(tool_call_id),
-                            name: Arc::<str>::from(
-                                m.tool_name.unwrap_or_else(|| "unknown".to_string()),
-                            ),
-                            input_json: Arc::<str>::from("null"),
-                            result: Some(Arc::<str>::from(output)),
-                        });
+                        push_entry(
+                            entries,
+                            ChatEntry::Tool {
+                                tool_call_id: Arc::<str>::from(tool_call_id),
+                                name: Arc::<str>::from(
+                                    m.tool_name.unwrap_or_else(|| "unknown".to_string()),
+                                ),
+                                input_json: Arc::<str>::from("null"),
+                                result: Some(Arc::<str>::from(output)),
+                                delegate_activity: None,
+                            },
+                        );
                     }
                     continue;
                 }
@@ -14058,22 +14735,49 @@ impl ChatState {
             }
             match m.role() {
                 crate::client::MessageRole::User => {
-                    entries.push(ChatEntry::UserMessage {
-                        text: Some(Arc::<str>::from(m.content)),
-                        attachments: vec![],
-                    });
+                    push_entry(
+                        entries,
+                        ChatEntry::UserMessage {
+                            text: Some(Arc::<str>::from(m.content)),
+                            attachments: vec![],
+                        },
+                    );
                 }
                 crate::client::MessageRole::Assistant => {
-                    entries.push(ChatEntry::AgentMessage(Arc::<str>::from(m.content)));
+                    push_entry(
+                        entries,
+                        ChatEntry::AgentMessage(Arc::<str>::from(m.content)),
+                    );
                 }
                 crate::client::MessageRole::System if acp_history => {
                     // ACP history excludes real system prompts in the store.
                     // Its system rows are persisted recovery notices, not
                     // provider instructions. Ordinary Chat has no such contract.
-                    entries.push(ChatEntry::SystemMessage(Arc::<str>::from(m.content)));
+                    push_entry(
+                        entries,
+                        ChatEntry::SystemMessage(Arc::<str>::from(m.content)),
+                    );
                 }
                 crate::client::MessageRole::System | crate::client::MessageRole::Other => {}
             }
+        }
+        // Recompute inferred ends after appending history. A former tail can
+        // now have more output, while recovery/system tails have no duration.
+        for index in 0..entries.len() {
+            if entry_times[index].ends_turn == entry_time::TurnEnd::Settled {
+                continue;
+            }
+            let ends_turn = !matches!(
+                entries[index],
+                ChatEntry::UserMessage { .. } | ChatEntry::SystemMessage(_)
+            ) && entries
+                .get(index + 1)
+                .is_none_or(|next| matches!(next, ChatEntry::UserMessage { .. }));
+            entry_times[index].ends_turn = if ends_turn {
+                entry_time::TurnEnd::Loaded
+            } else {
+                entry_time::TurnEnd::No
+            };
         }
     }
     /// Reset conversational state for a new or switched session.
@@ -14094,7 +14798,7 @@ impl ChatState {
         self.model = None;
         self.input_bar.reset();
         let mut cleanup_report = self.input_bar.take_cleanup_report();
-        self.entries.clear();
+        self.clear_entries();
         self.streaming_text.clear();
         self.streaming_thought.clear();
         self.transcript_layout.reset();
@@ -14102,6 +14806,7 @@ impl ChatState {
         self.tool_header_rects.clear();
         self.tool_footer_rects.clear();
         self.tool_disclosures.clear();
+        self.live_tool_calls.clear();
         self.copy_hit_regions.clear();
         self.url_hit_regions.clear();
         self.pending_url_activation = None;
@@ -14422,6 +15127,409 @@ mod tests {
         }
     }
 
+    fn transcript_text(state: &ChatState) -> Vec<String> {
+        state
+            .transcript_layout
+            .view()
+            .cached_lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn today_at(hour: u32, minute: u32, second: u32) -> String {
+        use chrono::TimeZone;
+        let day = chrono::Local::now().date_naive();
+        chrono::Local
+            .from_local_datetime(&day.and_hms_opt(hour, minute, second).unwrap())
+            .earliest()
+            .unwrap()
+            .to_rfc3339()
+    }
+
+    /// RFC 3339 time `minutes` before now: a past time on any clock.
+    fn minutes_ago(minutes: i64) -> String {
+        (chrono::Local::now() - chrono::TimeDelta::minutes(minutes)).to_rfc3339()
+    }
+
+    fn timed(role: &str, content: &str, at: String) -> crate::client::MessageEntry {
+        crate::client::MessageEntry {
+            role: role.to_string(),
+            content: content.to_string(),
+            created_at: Some(at),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn day_labels_rebuild_when_the_local_date_changes() {
+        let mut s = state();
+        s.load_history(
+            vec![
+                timed("user", "evening ask", today_at(1, 0, 0)),
+                timed("assistant", "answer", today_at(1, 0, 5)),
+            ],
+            true,
+        );
+        let today = chrono::Local::now().date_naive();
+        s.rebuild_lines_on(80, today);
+        assert!(
+            transcript_text(&s)
+                .iter()
+                .any(|line| line.trim() == "── Today 01:00 ──")
+        );
+        assert_eq!(s.transcript_layout.view().dirty, LinesDirty::Clean);
+
+        s.refresh_labels_day(today);
+        assert_eq!(
+            s.transcript_layout.view().dirty,
+            LinesDirty::Clean,
+            "same day: the cache stands"
+        );
+
+        let tomorrow = today.succ_opt().unwrap();
+        s.refresh_labels_day(tomorrow);
+        assert_ne!(
+            s.transcript_layout.view().dirty,
+            LinesDirty::Clean,
+            "a new day must invalidate cached Today/Yesterday labels"
+        );
+        s.rebuild_lines_on(80, tomorrow);
+        assert!(
+            transcript_text(&s)
+                .iter()
+                .any(|line| line.trim() == "── Yesterday 01:00 ──"),
+            "{:#?}",
+            transcript_text(&s)
+        );
+    }
+
+    #[test]
+    fn transcript_shows_gap_dividers_and_long_turn_footers_not_message_times() {
+        let mut s = state();
+        s.load_history(
+            vec![
+                timed("user", "first ask", today_at(1, 0, 0)),
+                timed("assistant", "slow answer", today_at(1, 31, 40)),
+                // Four minutes later, a quick follow-up: no divider, no footer.
+                timed("user", "quick follow-up", today_at(1, 35, 0)),
+                timed("assistant", "quick answer", today_at(1, 35, 20)),
+                // After a 25-minute gap: a divider.
+                timed("user", "after a break", today_at(2, 0, 0)),
+                timed("assistant", "done", today_at(2, 0, 5)),
+            ],
+            true,
+        );
+        s.rebuild_lines(80);
+        let text = transcript_text(&s);
+        let dividers: Vec<_> = text
+            .iter()
+            .filter(|line| line.contains("── Today "))
+            .collect();
+        assert_eq!(dividers.len(), 2, "{text:#?}");
+        assert!(dividers[0].trim() == "── Today 01:00 ──");
+        assert!(dividers[1].trim() == "── Today 02:00 ──");
+        let footers: Vec<_> = text
+            .iter()
+            .filter(|line| line.starts_with("─── "))
+            .collect();
+        assert_eq!(footers, ["─── 01:00 → 01:31 · 31m 40s"], "{text:#?}");
+        let footer_at = text
+            .iter()
+            .position(|line| line.starts_with("─── "))
+            .unwrap();
+        assert_eq!(text[footer_at - 1], "slow answer");
+        assert!(text[footer_at + 1].starts_with(&crate::i18n::t("zc-chat-label-you")));
+        assert!(
+            text.iter()
+                .filter(
+                    |line| line.starts_with(&crate::i18n::t("zc-chat-label-you"))
+                        || line.starts_with(&crate::i18n::t("zc-chat-label-agent"))
+                )
+                .all(|line| !line.contains(":0") && !line.contains(":3")),
+            "message headers carry no time: {text:#?}"
+        );
+        // The marks sit outside the entries' own line ranges.
+        let view = s.transcript_layout.view();
+        for &(_, lo, hi) in &view.cached_line_ranges {
+            for line in &text[lo..hi] {
+                assert!(!line.starts_with("─── ") && !line.contains("── Today "));
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_after_a_reload_notice_keeps_the_last_exchange_gap() {
+        for notice in [ResyncNotice::Idle, ResyncNotice::TurnFinished] {
+            let mut s = state();
+            s.replace_history_after_notification_resync(
+                vec![
+                    timed("user", "old question", minutes_ago(121)),
+                    timed("assistant", "old answer", minutes_ago(120)),
+                ],
+                true,
+                notice,
+                None,
+                None,
+                false,
+            );
+            // Cache the reloaded history before appending the next live prompt.
+            s.rebuild_lines(80);
+            let notice_text = crate::i18n::t(match notice {
+                ResyncNotice::Idle => "zc-chat-resynced",
+                ResyncNotice::TurnFinished => "zc-chat-resynced-turn-finished",
+            });
+            assert!(
+                transcript_text(&s)
+                    .iter()
+                    .any(|line| line.contains(&notice_text)),
+                "the reload notice remains visible"
+            );
+
+            s.push_user_message(Some("new question".to_string()), Vec::new());
+            let prompt_index = s.entries.len() - 1;
+            let prompt_at = s.entry_time(prompt_index).unwrap();
+            let today = prompt_at.date_naive();
+            s.rebuild_lines_on(80, today);
+            let text = transcript_text(&s);
+            let divider = format!("── {} ──", entry_time::divider_label(&prompt_at, today));
+            let prompt_line = s
+                .transcript_layout
+                .view()
+                .cached_line_ranges
+                .iter()
+                .find(|(index, _, _)| *index == prompt_index)
+                .map(|(_, lo, _)| *lo)
+                .expect("the new prompt is rendered");
+            assert_eq!(
+                text[prompt_line - 1].trim(),
+                divider,
+                "the two-hour gap survives the local {notice:?} notice: {text:#?}"
+            );
+
+            s.mark_dirty_full();
+            s.rebuild_lines_on(80, today);
+            assert_eq!(transcript_text(&s), text);
+        }
+    }
+
+    #[test]
+    fn a_recovered_turn_gets_no_footer_from_its_recovery_time() {
+        let mut s = state();
+        s.load_history(
+            vec![
+                timed("user", "long task", today_at(1, 0, 0)),
+                timed("assistant", "partial", today_at(9, 0, 0)),
+                // Recovery wrote both rows hours later, with one time.
+                timed("system", "[stream interrupted]", today_at(9, 0, 0)),
+            ],
+            true,
+        );
+        s.rebuild_lines(80);
+        let text = transcript_text(&s);
+        assert!(
+            !text.iter().any(|line| line.starts_with("─── ")),
+            "{text:#?}"
+        );
+    }
+
+    #[test]
+    fn a_history_load_taken_mid_turn_hands_the_footer_to_the_live_settle() {
+        let mut s = state();
+        s.load_history(
+            vec![
+                // Relative to now: the live settle below stamps the end
+                // with the current time, so the start must be in the past.
+                timed("user", "long task", minutes_ago(40)),
+                timed("assistant", "partial so far", minutes_ago(30)),
+            ],
+            true,
+        );
+        s.rebuild_lines(80);
+        assert_eq!(
+            transcript_text(&s)
+                .iter()
+                .filter(|line| line.starts_with("─── "))
+                .count(),
+            1,
+            "the loaded turn looks finished at first"
+        );
+        // The turn was still running: more output arrives, then it settles.
+        s.push_entry(ChatEntry::AgentMessage(Arc::from("final answer")));
+        s.mark_dirty_append();
+        s.rebuild_lines(80);
+        s.turn_had_streaming_text = true;
+        s.commit_turn(String::new(), true);
+        assert_eq!(
+            s.transcript_layout.view().dirty,
+            LinesDirty::Full,
+            "a footer that moves invalidates the cached copy"
+        );
+        s.rebuild_lines(80);
+        let text = transcript_text(&s);
+        let footers: Vec<_> = text
+            .iter()
+            .filter(|line| line.starts_with("─── "))
+            .collect();
+        assert_eq!(
+            footers.len(),
+            1,
+            "the stale cached footer must go: {text:#?}"
+        );
+        assert_eq!(text.last(), Some(footers[0]), "{text:#?}");
+    }
+
+    #[test]
+    fn a_footer_on_a_divided_entry_keeps_one_divider() {
+        let mut s = state();
+        let at = entry_time::parse_created_at(&today_at(1, 0, 0)).unwrap();
+        let today = at.date_naive();
+        // A tool-only turn: its single output entry may be the one re-rendered.
+        s.push_user_message(Some("long task".to_string()), Vec::new());
+        s.entry_times[0].at = Some(at);
+        s.mark_dirty_full();
+        s.rebuild_lines_on(80, today);
+        // Re-render the divided user entry itself as a tail change.
+        s.mark_dirty_tail(0);
+        s.rebuild_lines_on(80, today);
+        let text = transcript_text(&s);
+        assert_eq!(
+            text.iter()
+                .filter(|line| line.contains("── Today "))
+                .count(),
+            1,
+            "{text:#?}"
+        );
+        s.mark_dirty_full();
+        s.rebuild_lines_on(80, today);
+        assert_eq!(transcript_text(&s), text);
+    }
+
+    #[test]
+    fn a_live_turn_gets_its_footer_when_it_settles() {
+        let mut s = state();
+        s.push_user_message(Some("long task".to_string()), Vec::new());
+        // Pretend the prompt went out five minutes ago.
+        s.entry_times[0].at = Some(chrono::Local::now() - chrono::TimeDelta::minutes(5));
+        // A streamed reply, committed before the terminal frame.
+        s.push_entry(ChatEntry::AgentMessage(Arc::from("working on it")));
+        s.turn_had_streaming_text = true;
+        s.mark_dirty_append();
+        s.rebuild_lines(80);
+        assert!(
+            !transcript_text(&s)
+                .iter()
+                .any(|line| line.starts_with("─── ")),
+            "no footer while the turn runs"
+        );
+        s.commit_turn(String::new(), true);
+        assert_eq!(
+            s.transcript_layout.view().dirty,
+            LinesDirty::TailChanged(1),
+            "a new footer re-renders only the tail"
+        );
+        s.rebuild_lines(80);
+        let text = transcript_text(&s);
+        let footers: Vec<_> = text
+            .iter()
+            .filter(|line| line.starts_with("─── "))
+            .collect();
+        assert_eq!(footers.len(), 1, "{text:#?}");
+        assert!(footers[0].ends_with("· 5m 00s"), "{}", footers[0]);
+        assert_eq!(text.last(), Some(footers[0]), "the footer closes the turn");
+
+        // A later terminal frame (here it adds a notice) does not move the
+        // end: the footer stays under the turn's output.
+        s.commit_turn(String::new(), true);
+        s.rebuild_lines(80);
+        let later = transcript_text(&s);
+        assert_eq!(later[..text.len()], text[..], "{later:#?}");
+        assert_eq!(
+            later.iter().filter(|line| line.starts_with("─── ")).count(),
+            1,
+            "{later:#?}"
+        );
+        let text = later;
+
+        // The incremental result equals a full rebuild.
+        s.mark_dirty_full();
+        s.rebuild_lines(80);
+        assert_eq!(transcript_text(&s), text);
+    }
+
+    #[test]
+    fn history_entries_take_the_daemon_time_and_stay_aligned() {
+        use crate::client::{MessageEntry, MessageEntryKind};
+
+        let mut s = state();
+        s.load_history(
+            vec![
+                MessageEntry {
+                    role: "user".to_string(),
+                    content: "question".to_string(),
+                    created_at: Some("2026-10-08T17:00:00+00:00".to_string()),
+                    ..Default::default()
+                },
+                MessageEntry {
+                    role: "assistant".to_string(),
+                    content: "Tool call: shell".to_string(),
+                    kind: MessageEntryKind::ToolCall,
+                    tool_call_id: Some("call-1".to_string()),
+                    tool_name: Some("shell".to_string()),
+                    created_at: Some("2026-10-08T17:05:00+00:00".to_string()),
+                    ..Default::default()
+                },
+                MessageEntry {
+                    role: "assistant".to_string(),
+                    content: "from an older daemon".to_string(),
+                    ..Default::default()
+                },
+            ],
+            true,
+        );
+        assert_eq!(s.entries().len(), 3);
+        fn utc(s: &ChatState, index: usize) -> Option<String> {
+            s.entry_time(index)
+                .map(|at| at.with_timezone(&chrono::Utc).to_rfc3339())
+        }
+        assert_eq!(utc(&s, 0).as_deref(), Some("2026-10-08T17:00:00+00:00"));
+        assert_eq!(utc(&s, 1).as_deref(), Some("2026-10-08T17:05:00+00:00"));
+        assert_eq!(utc(&s, 2), None, "a reload never invents a time");
+
+        // Live entries are stamped on receipt and stay index-aligned when an
+        // optimistic row is removed.
+        s.push_entry(ChatEntry::SystemMessage(Arc::from("notice")));
+        assert!(s.entry_time(3).is_some());
+        s.remove_entry(1);
+        assert_eq!(utc(&s, 0).as_deref(), Some("2026-10-08T17:00:00+00:00"));
+        assert_eq!(utc(&s, 1), None);
+        assert!(s.entry_time(2).is_some());
+        s.clear_entries();
+        assert_eq!(s.entry_time(0), None);
+    }
+
+    #[test]
+    fn older_daemon_message_entries_without_created_at_still_deserialize() {
+        let entry: crate::client::MessageEntry =
+            serde_json::from_value(serde_json::json!({"role": "user", "content": "hi"})).unwrap();
+        assert_eq!(entry.created_at, None);
+        let entry: crate::client::MessageEntry = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": "hi",
+            "created_at": "2026-10-08T17:00:00+00:00"
+        }))
+        .unwrap();
+        assert_eq!(
+            entry.created_at.as_deref(),
+            Some("2026-10-08T17:00:00+00:00")
+        );
+    }
+
     #[test]
     fn user_message_urls_receive_the_same_link_style() {
         let mut lines = Vec::new();
@@ -14434,6 +15542,7 @@ mod tests {
             false,
             ToolDisclosure::Collapsed,
             80,
+            false,
             &mut lines,
         );
         let url_span = lines[0]
@@ -15294,6 +16403,7 @@ mod tests {
             interrupted: false,
             recovery_required: false,
             turn_failed: false,
+            environment_refused: false,
             cleanup_notice: None,
         }
     }
@@ -18378,18 +19488,109 @@ mod tests {
     fn session_refresh_missing_anchor_is_a_non_destructive_failure() {
         let mut state = state();
         state.load_history(
-            refresh_messages(&[("user", "keep ask"), ("assistant", "selected reply")]),
+            vec![
+                timed("user", "keep ask", today_at(1, 0, 0)),
+                timed("assistant", "selected reply", today_at(1, 2, 0)),
+            ],
             false,
         );
         state.browse_cursor = Some(1);
         let expected = state.entries.clone();
+        let expected_times = state.entry_times.clone();
         assert!(
             state
                 .refresh_history(refresh_messages(&[("user", "replacement")]), false)
                 .is_err()
         );
         assert_eq!(state.entries, expected);
+        assert_eq!(state.entry_times, expected_times);
         assert_eq!(state.browse_cursor, Some(1));
+    }
+
+    #[test]
+    fn session_refresh_timestamp_changes_rebuild_existing_rows() {
+        for append in ["none", "same turn", "new turn"] {
+            let mut state = state();
+            state.load_history(
+                vec![
+                    timed("user", "ask", today_at(1, 0, 0)),
+                    timed("assistant", "selected answer", today_at(1, 0, 30)),
+                ],
+                true,
+            );
+            state.pinned_to_bottom = false;
+            let mut output =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+            output
+                .draw(|f| {
+                    render_conversation(f, &mut state, f.area());
+                })
+                .unwrap();
+            assert!(
+                !transcript_text(&state)
+                    .iter()
+                    .any(|line| line.starts_with("─── "))
+            );
+            let row = state.transcript_layout.view().cached_screen_ranges[1].1;
+            let (first, last) = state
+                .transcript_snapshot
+                .as_ref()
+                .unwrap()
+                .row_text_bounds(row)
+                .unwrap();
+            state.transcript_selection = Some(TranscriptSelection {
+                anchor: CellPoint { column: first, row },
+                head: CellPoint { column: last, row },
+                dragged: true,
+            });
+            let selected = state.transcript_selected_text().unwrap();
+            let mut messages = vec![
+                timed("user", "ask", today_at(1, 0, 0)),
+                timed("assistant", "selected answer", today_at(1, 2, 0)),
+            ];
+            if append == "same turn" {
+                messages.push(timed("assistant", "external answer", today_at(1, 3, 0)));
+            } else if append == "new turn" {
+                messages.push(timed("user", "external ask", today_at(1, 20, 0)));
+                messages.push(timed("assistant", "external answer", today_at(1, 20, 5)));
+            }
+            state.refresh_history(messages, true).unwrap();
+            assert_eq!(state.entry_times.len(), state.entries.len());
+            assert_eq!(
+                state.entry_times[1].at,
+                entry_time::parse_created_at(&today_at(1, 2, 0))
+            );
+            let expected_end = if append == "same turn" { 2 } else { 1 };
+            assert_eq!(
+                state.entry_times[expected_end].ends_turn,
+                entry_time::TurnEnd::Loaded
+            );
+            if append == "same turn" {
+                assert_eq!(state.entry_times[1].ends_turn, entry_time::TurnEnd::No);
+            }
+            let refreshed = transcript_text(&state);
+            assert!(
+                refreshed.iter().any(|line| line.starts_with("─── ")),
+                "{append}"
+            );
+            state.mark_dirty_full();
+            state.rebuild_lines(state.transcript_layout.view().cached_render_width);
+            assert_eq!(
+                transcript_text(&state),
+                refreshed,
+                "{append}: cached marks must match a full rebuild"
+            );
+            output
+                .draw(|f| {
+                    render_conversation(f, &mut state, f.area());
+                })
+                .unwrap();
+            assert_eq!(
+                state.transcript_selected_text().as_deref(),
+                Some(selected.as_str()),
+                "{append}"
+            );
+        }
     }
 
     #[test]
@@ -19946,6 +21147,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_disabled_focused_agent_does_not_block_the_other_resumes() {
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        chat.set_resume_sessions(vec![
+            resume_entry("sess-ghost", "ghost", true),
+            resume_entry("sess-alpha", "alpha", false),
+        ]);
+
+        let init = tokio::spawn(async move {
+            let _ = chat.init().await;
+            chat
+        });
+        let request = next_rpc_request(&mut rx, "init should request agents/status").await;
+        assert_eq!(request["method"], method::AGENTS_STATUS);
+        respond_ok(
+            &rpc,
+            &request,
+            serde_json::json!({
+                "agents": [
+                    {"alias": "ghost", "enabled": false, "live_sessions": 0, "persisted_sessions": 1},
+                    {"alias": "alpha", "enabled": true, "live_sessions": 1, "persisted_sessions": 1},
+                    {"alias": "beta", "enabled": true, "live_sessions": 0, "persisted_sessions": 0}
+                ]
+            }),
+        );
+
+        // Fail every later request; record which sessions init tries.
+        let mut attached = Vec::new();
+        let chat = loop {
+            if init.is_finished() {
+                break init.await.unwrap();
+            }
+            match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+                Ok(Some(line)) => {
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    if request["method"] == method::SESSION_NEW {
+                        attached.push(
+                            request["params"]["session_id"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string(),
+                        );
+                    }
+                    respond_err(&rpc, &request, -32000, "stop here");
+                }
+                _ => {
+                    if !init.is_finished() {
+                        panic!("init stalled; attached so far: {attached:?}");
+                    }
+                }
+            }
+        };
+        assert_eq!(
+            attached.first().map(String::as_str),
+            Some("sess-alpha"),
+            "the enabled background is resumed first"
+        );
+        let retained: Vec<_> = chat
+            .resume_focused
+            .iter()
+            .chain(chat.resume_backgrounds.iter())
+            .map(|entry| entry.session_id.as_str())
+            .collect();
+        assert!(
+            retained.contains(&"sess-ghost"),
+            "the disabled agent's session stays retained for a later retry"
+        );
+    }
+
+    #[tokio::test]
     async fn failed_focused_resume_is_retained_for_reconnect_retry() {
         let (tx, mut rx) = mpsc::channel::<String>(16);
         let rpc = Arc::new(RpcOutbound::new(tx));
@@ -20473,6 +21746,8 @@ mod tests {
     fn a_steered_message_joins_the_running_turn_without_starting_one() {
         let mut s = state();
         s.push_user_message(Some("first".into()), Vec::new());
+        let start = chrono::Local::now() - chrono::TimeDelta::minutes(30);
+        s.entry_times[0].at = Some(start);
         let generation = s.turn_generation;
         s.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
@@ -20510,10 +21785,28 @@ mod tests {
             "text streamed before the steer is committed above it"
         );
         assert!(s.streaming_text.is_empty());
+        let steer_index = s.entries.len() - 1;
+        assert!(s.entry_times[steer_index].at.is_some());
+        assert!(!s.entry_starts_turn(steer_index));
+        s.rebuild_lines(80);
 
         // The turn's own completion still settles it.
-        s.apply_update(turn_complete("sess-1", TurnEndOutcome::Completed, "done"));
+        s.apply_update(turn_complete("sess-1", TurnEndOutcome::Completed, ""));
         assert!(!s.turn_in_flight);
+        let marks = entry_time::time_marks_in(
+            |index| s.entry_starts_turn(index),
+            s.entries.len(),
+            &s.entry_times,
+            0..s.entries.len(),
+        );
+        assert_eq!(marks[steer_index].divider, None);
+        let (footer_start, _) = marks[steer_index - 1].footer.expect("finished turn footer");
+        assert_eq!(footer_start, start);
+        s.rebuild_lines(80);
+        let incremental = transcript_text(&s);
+        s.mark_dirty_full();
+        s.rebuild_lines(80);
+        assert_eq!(transcript_text(&s), incremental);
     }
 
     #[test]
@@ -26630,6 +27923,745 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saved_open_sessions_attach_exactly_the_restore_cap() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        for pane in [PaneKind::Chat, PaneKind::Acp] {
+            for cap in [1, 4, MAX_TRACKED_SESSIONS_PER_PANE] {
+                let rows: Vec<_> = (0..=cap)
+                    .map(|i| SidebarSessionSummary {
+                        session_id: format!("saved-{i}"),
+                        agent_alias: "alpha".into(),
+                        message_count: 0,
+                        status: SidebarStatus::Ready,
+                        pane_kind: pane,
+                        focused: i == 0,
+                    })
+                    .collect();
+                let snapshot = crate::open_sessions::Snapshot::from_rows(&rows, Some(pane));
+                let (chat_entries, code_entries) = snapshot.resume_entries(cap);
+                let (tx, mut rx) = mpsc::channel::<String>(16);
+                let rpc = Arc::new(RpcOutbound::new(tx));
+                let client = Arc::new(RpcClient::with_rpc_transport(
+                    Arc::clone(&rpc),
+                    crate::client::Transport::Local,
+                ));
+                let mut chat = Chat::new(client, pane);
+                chat.launch_dir =
+                    || panic!("a restored session must not read the launch directory");
+                chat.set_resume_sessions(match pane {
+                    PaneKind::Chat => chat_entries,
+                    PaneKind::Acp => code_entries,
+                });
+                let task = tokio::spawn(async move {
+                    chat.init().await.unwrap();
+                    chat
+                });
+                let request = next_rpc_request(&mut rx, "restore requests enabled agents").await;
+                assert_eq!(request["method"], method::AGENTS_STATUS);
+                respond_ok(
+                    &rpc,
+                    &request,
+                    serde_json::json!({ "agents": [
+                        {"alias": "alpha", "enabled": true, "live_sessions": 0, "persisted_sessions": cap + 1}
+                    ]}),
+                );
+                for i in 0..cap {
+                    let id = format!("saved-{i}");
+                    let request = next_rpc_request(&mut rx, "restore attaches a saved id").await;
+                    assert_eq!(request["method"], method::SESSION_NEW);
+                    assert_eq!(request["params"]["session_id"], id);
+                    assert!(request["params"]["cwd"].is_null());
+                    respond_ok(&rpc, &request, serde_json::json!({ "session_id": id }));
+                    let request =
+                        next_rpc_request(&mut rx, "restore resolves model identity").await;
+                    assert_eq!(request["method"], method::CONFIG_LIST);
+                    respond_ok(&rpc, &request, serde_json::json!([]));
+                    let request = next_rpc_request(&mut rx, "restore reloads the transcript").await;
+                    assert_eq!(request["method"], method::SESSION_MESSAGES);
+                    respond_ok(&rpc, &request, serde_json::json!({ "messages": [] }));
+                }
+                let chat = tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .expect("restore must finish without attaching the extra saved entry")
+                    .unwrap();
+                assert_eq!(chat.tracked_session_count(), cap);
+                assert_eq!(chat.session_summaries().len(), cap);
+                assert!(rx.try_recv().is_err(), "restore must not attach cap + 1");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_open_sessions_reattach_by_id_at_launch() {
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc_transport(
+            Arc::clone(&rpc),
+            crate::client::Transport::Local,
+        ));
+        let mut chat = Chat::new(client, PaneKind::Acp);
+        chat.launch_dir = || panic!("a restored session must not read the launch directory");
+        chat.set_resume_sessions(vec![
+            ResumeEntry::saved("sess-a".into(), "alpha".into(), false),
+            ResumeEntry::saved("sess-b".into(), "alpha".into(), true),
+        ]);
+        let task = tokio::spawn(async move {
+            let _ = chat.init().await;
+            chat
+        });
+
+        let request = next_rpc_request(&mut rx, "init should request agents/status").await;
+        assert_eq!(request["method"], method::AGENTS_STATUS);
+        respond_ok(
+            &rpc,
+            &request,
+            serde_json::json!({ "agents": [
+                {"alias": "alpha", "enabled": true, "live_sessions": 0, "persisted_sessions": 2},
+                {"alias": "beta", "enabled": true, "live_sessions": 0, "persisted_sessions": 0}
+            ]}),
+        );
+        // The focused saved session reattaches first, by id, with no cwd and
+        // no session picker in between.
+        let request = next_rpc_request(&mut rx, "the focused saved session reattaches").await;
+        assert_eq!(request["method"], method::SESSION_NEW);
+        assert_eq!(request["params"]["session_id"], "sess-b");
+        assert!(request["params"]["cwd"].is_null());
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// Exercise the saved-snapshot startup path with one rejected attachment
+    /// and one successful attachment, not an injected UI error state.
+    async fn restore_with_refused_entry(
+        pane: PaneKind,
+        refuse_focused: bool,
+        code: i32,
+        message: &str,
+    ) -> (Chat, Arc<RpcOutbound>, mpsc::Receiver<String>) {
+        let rows = [
+            SidebarSessionSummary {
+                session_id: "saved-bg".into(),
+                agent_alias: "beta".into(),
+                message_count: 2,
+                status: SidebarStatus::Ready,
+                pane_kind: pane,
+                focused: false,
+            },
+            SidebarSessionSummary {
+                session_id: "saved-focused".into(),
+                agent_alias: "alpha".into(),
+                message_count: 3,
+                status: SidebarStatus::Ready,
+                pane_kind: pane,
+                focused: true,
+            },
+        ];
+        let snapshot = crate::open_sessions::Snapshot::from_rows(&rows, Some(pane));
+        let (chat_entries, code_entries) = snapshot.resume_entries(MAX_TRACKED_SESSIONS_PER_PANE);
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc_transport(
+            rpc.clone(),
+            crate::client::Transport::Local,
+        ));
+        let mut chat = Chat::new(client, pane);
+        chat.set_resume_sessions(match pane {
+            PaneKind::Chat => chat_entries,
+            PaneKind::Acp => code_entries,
+        });
+        let task = tokio::spawn(async move {
+            chat.init().await.unwrap();
+            chat
+        });
+        let request = next_rpc_request(&mut rx, "restore lists enabled agents").await;
+        assert_eq!(request["method"], method::AGENTS_STATUS);
+        respond_ok(
+            &rpc,
+            &request,
+            serde_json::json!({"agents": [
+                {"alias": "alpha", "enabled": true, "live_sessions": 0, "persisted_sessions": 1},
+                {"alias": "beta", "enabled": true, "live_sessions": 0, "persisted_sessions": 1}
+            ]}),
+        );
+        for (id, alias, refused) in [
+            ("saved-focused", "alpha", refuse_focused),
+            ("saved-bg", "beta", !refuse_focused),
+        ] {
+            let request = next_rpc_request(&mut rx, "restore attaches the saved ID").await;
+            assert_eq!(request["method"], method::SESSION_NEW);
+            assert_eq!(request["params"]["session_id"], id);
+            assert_eq!(request["params"]["agent_alias"], alias);
+            assert!(request["params"]["cwd"].is_null());
+            if refused {
+                respond_err(&rpc, &request, code, message);
+            } else {
+                respond_ok(&rpc, &request, serde_json::json!({"session_id": id}));
+                let request = next_rpc_request(&mut rx, "restore refreshes model identity").await;
+                assert_eq!(request["method"], method::CONFIG_LIST);
+                respond_ok(&rpc, &request, serde_json::json!([]));
+                let request = next_rpc_request(&mut rx, "restore replays history").await;
+                assert_eq!(request["method"], method::SESSION_MESSAGES);
+                respond_ok(&rpc, &request, serde_json::json!({"messages": []}));
+            }
+        }
+        let chat = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("restore completes without an automatic replacement")
+            .unwrap();
+        (chat, rpc, rx)
+    }
+
+    fn rendered_restore_pane(chat: &mut Chat) -> String {
+        let area = Rect::new(0, 0, 100, 20);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        terminal.draw(|frame| chat.draw(frame, area)).unwrap();
+        overlay_text(&terminal, Rect::new(1, 1, area.width - 2, area.height - 2))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn assert_restore_notice_visible(chat: &mut Chat) {
+        let text = rendered_restore_pane(chat);
+        let notice = crate::i18n::t("zc-chat-restore-environment-refused");
+        let compact_text: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let compact_notice: String = notice.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(compact_text.contains(&compact_notice), "{text}");
+        let keys =
+            crate::keymap::action_key_labels(crate::keymap::ChatTabAction::NewSession).join(" / ");
+        let hint = crate::i18n::t_args("zc-chat-restore-start-new", &[("key", &keys)]);
+        let compact_hint: String = hint.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(compact_text.contains(&compact_hint), "{text}");
+    }
+
+    #[tokio::test]
+    async fn focused_restored_environment_refusal_keeps_slot_focus_and_notice() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        for pane in [PaneKind::Chat, PaneKind::Acp] {
+            for message in [
+                "Session environment differs from the current terminal",
+                "Session retains a local operator environment unavailable here",
+            ] {
+                let (mut chat, _rpc, mut rx) =
+                    restore_with_refused_entry(pane, true, -32012, message).await;
+                let rows = chat.session_summaries();
+                assert_eq!(
+                    rows.iter()
+                        .map(|row| row.session_id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["saved-bg", "saved-focused"]
+                );
+                assert!(!rows[0].focused);
+                assert!(
+                    rows[1].focused,
+                    "the refused entry must keep focus instead of promoting a background"
+                );
+                assert_eq!(chat.session_order, ["saved-bg", "saved-focused"]);
+                let snapshot = crate::open_sessions::Snapshot::from_rows(&rows, Some(pane));
+                assert_eq!(snapshot.sessions[1].session_id, "saved-focused");
+                assert!(snapshot.sessions[1].focused);
+                assert_restore_notice_visible(&mut chat);
+                chat.refresh_if_inactive().await;
+                chat.start_entry_retry();
+                assert!(chat.entry_retry_attempt.is_none());
+                assert_no_rpc_request(
+                    &mut rx,
+                    "refusal and pane re-entry must not start a new conversation",
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_a_refused_entry_after_switching_away_keeps_the_working_session() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        for pane in [PaneKind::Chat, PaneKind::Acp] {
+            let (mut chat, rpc, mut rx) = restore_with_refused_entry(
+                pane,
+                true,
+                -32012,
+                "Session environment differs from the current terminal",
+            )
+            .await;
+            assert!(matches!(chat.phase, ChatPhase::Error(_)));
+            assert!(chat.focus_session("saved-bg").await);
+            assert_eq!(chat.current_session_id(), Some("saved-bg"));
+            let rows = chat.session_summaries();
+            assert!(
+                rows.iter()
+                    .any(|row| row.session_id == "saved-focused" && !row.focused),
+                "the refused row stays listed but loses focus"
+            );
+
+            let close = tokio::spawn(async move {
+                let closed = chat.close_session("saved-focused").await;
+                (chat, closed)
+            });
+            let request = next_rpc_request(&mut rx, "closing the refused row closes it").await;
+            assert_eq!(request["method"], method::SESSION_CLOSE);
+            assert_eq!(request["params"]["session_id"], "saved-focused");
+            respond_ok(&rpc, &request, serde_json::json!({}));
+            let (mut chat, closed) = tokio::time::timeout(Duration::from_secs(2), close)
+                .await
+                .expect("close completes")
+                .unwrap();
+            assert!(closed);
+            let ChatPhase::Active(state) = &chat.phase else {
+                panic!("the working session must stay on screen");
+            };
+            assert_eq!(state.session_id, "saved-bg");
+            assert_eq!(
+                chat.session_summaries()
+                    .iter()
+                    .map(|row| row.session_id.as_str())
+                    .collect::<Vec<_>>(),
+                ["saved-bg"]
+            );
+            assert_no_rpc_request(&mut rx, "closing the refused row sends nothing else").await;
+            let _ = &mut chat;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_switch_from_a_refused_notice_keeps_the_refused_entry_focused() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        for pane in [PaneKind::Chat, PaneKind::Acp] {
+            let (mut chat, rpc, mut rx) = restore_with_refused_entry(
+                pane,
+                true,
+                -32012,
+                "Session environment differs from the current terminal",
+            )
+            .await;
+            assert!(chat.focused_environment_refusal());
+            // Another retained entry that is still waiting to reattach.
+            let mut other = chat.resume_focused.clone().expect("refused entry");
+            other.session_id = "saved-other".into();
+            other.environment_refused = false;
+            other.was_focused = false;
+            chat.resume_backgrounds.push(other);
+
+            let switch = tokio::spawn(async move {
+                let switched = chat.focus_session("saved-other").await;
+                (chat, switched)
+            });
+            let request = next_rpc_request(&mut rx, "the switch tries to attach").await;
+            assert_eq!(request["method"], method::SESSION_NEW);
+            assert_eq!(request["params"]["session_id"], "saved-other");
+            respond_err(&rpc, &request, -32603, "daemon unavailable");
+            let (mut chat, switched) = tokio::time::timeout(Duration::from_secs(2), switch)
+                .await
+                .expect("switch completes")
+                .unwrap();
+            assert!(!switched);
+            assert!(
+                chat.focused_environment_refusal(),
+                "a failed switch must leave the refused entry focused"
+            );
+            let focused = chat.resume_focused.as_ref().unwrap();
+            assert_eq!(focused.session_id, "saved-focused");
+            assert!(focused.was_focused);
+            assert!(
+                chat.resume_backgrounds
+                    .iter()
+                    .any(|entry| entry.session_id == "saved-other")
+            );
+            assert_restore_notice_visible(&mut chat);
+        }
+    }
+
+    #[tokio::test]
+    async fn background_restored_environment_refusal_keeps_slot_and_opens_notice_on_focus() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        for pane in [PaneKind::Chat, PaneKind::Acp] {
+            for message in [
+                "Session environment differs from the current terminal",
+                "Session retains a local operator environment unavailable here",
+            ] {
+                let (mut chat, _rpc, mut rx) =
+                    restore_with_refused_entry(pane, false, -32012, message).await;
+                assert_eq!(chat.current_session_id(), Some("saved-focused"));
+                let rows = chat.session_summaries();
+                assert_eq!(
+                    rows.iter()
+                        .map(|row| row.session_id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["saved-bg", "saved-focused"]
+                );
+                assert!(!rows[0].focused);
+                assert!(rows[1].focused);
+                assert_no_rpc_request(
+                    &mut rx,
+                    "a background refusal must not create another session",
+                )
+                .await;
+                assert!(
+                    tokio::time::timeout(Duration::from_secs(2), chat.focus_session("saved-bg"))
+                        .await
+                        .expect("selecting a refused row must show its notice without another RPC")
+                );
+                assert!(chat.session_summaries()[0].focused);
+                assert_restore_notice_visible(&mut chat);
+                assert_no_rpc_request(
+                    &mut rx,
+                    "selecting the refused row is not consent to replacement",
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn restored_environment_refusal_new_conversation_replaces_only_the_selected_slot() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        use crate::keymap::{ChatTabAction, RebindableActions};
+        for pane in [PaneKind::Chat, PaneKind::Acp] {
+            for refuse_focused in [true, false] {
+                let (mut chat, rpc, mut rx) = restore_with_refused_entry(
+                    pane,
+                    refuse_focused,
+                    -32012,
+                    "Session environment differs",
+                )
+                .await;
+                let (old_id, alias) = if refuse_focused {
+                    ("saved-focused", "alpha")
+                } else {
+                    assert!(chat.focus_session("saved-bg").await);
+                    ("saved-bg", "beta")
+                };
+                let other_pane = if pane == PaneKind::Chat {
+                    PaneKind::Acp
+                } else {
+                    PaneKind::Chat
+                };
+                let other_row = SidebarSessionSummary {
+                    session_id: "other-pane".into(),
+                    agent_alias: "gamma".into(),
+                    message_count: 0,
+                    status: SidebarStatus::Ready,
+                    pane_kind: other_pane,
+                    focused: true,
+                };
+                let mut sidebar = crate::agent_sidebar::AgentSidebar::new();
+                sidebar.restore_order(vec![
+                    (pane, "saved-bg".into()),
+                    (other_pane, "other-pane".into()),
+                    (pane, "saved-focused".into()),
+                ]);
+                let chord = ChatTabAction::NewSession.resolved()[0].clone();
+                let key = KeyEvent::new(chord.code, chord.effective_modifiers());
+                let task = tokio::spawn(async move {
+                    let mut term: crate::config_manager::Term = ratatui::Terminal::with_options(
+                        crate::terminal_backend::WideCellCleanupBackend::new(std::io::stdout()),
+                        ratatui::TerminalOptions {
+                            viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+                        },
+                    )
+                    .unwrap();
+                    assert!(!chat.handle_key(key, &mut term).await);
+                    chat
+                });
+                let request =
+                    next_rpc_request(&mut rx, "explicit recovery creates a fresh session").await;
+                assert_eq!(request["method"], method::SESSION_NEW);
+                assert!(request["params"]["session_id"].is_null());
+                assert_eq!(request["params"]["agent_alias"], alias);
+                assert_eq!(request["params"]["keep_siblings"], true);
+                if pane == PaneKind::Acp {
+                    assert_eq!(request["params"]["chat_mode"], "acp");
+                    assert_eq!(request["params"]["exclude_memory"], true);
+                    assert_eq!(request["params"]["interaction_surface"], "zerocode_code");
+                } else {
+                    assert!(request["params"]["chat_mode"].is_null());
+                    assert!(request["params"]["exclude_memory"].is_null());
+                }
+                respond_ok(
+                    &rpc,
+                    &request,
+                    serde_json::json!({"session_id": "fresh-id"}),
+                );
+                let request =
+                    next_rpc_request(&mut rx, "fresh conversation refreshes model identity").await;
+                assert_eq!(request["method"], method::CONFIG_LIST);
+                respond_ok(&rpc, &request, serde_json::json!([]));
+                let mut chat = tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(chat.current_session_id(), Some("fresh-id"));
+                assert!(
+                    !chat
+                        .resume_entries()
+                        .iter()
+                        .any(|entry| entry.session_id == old_id)
+                );
+                let expected = if refuse_focused {
+                    ["saved-bg", "fresh-id"]
+                } else {
+                    ["fresh-id", "saved-focused"]
+                };
+                assert_eq!(chat.session_order, expected);
+                let replacements = chat.take_session_replacements();
+                assert_eq!(replacements, [(old_id.to_string(), "fresh-id".to_string())]);
+                for (old, new) in replacements {
+                    sidebar.replace_session_id(pane, &old, new);
+                }
+                let mut rows = chat.session_summaries();
+                rows.push(other_row);
+                sidebar.sort_in_display_order(&mut rows);
+                let snapshot = crate::open_sessions::Snapshot::from_rows(&rows, Some(pane));
+                assert_eq!(
+                    snapshot
+                        .sessions
+                        .iter()
+                        .map(|entry| entry.session_id.as_str())
+                        .collect::<Vec<_>>(),
+                    [expected[0], "other-pane", expected[1]]
+                );
+                assert!(
+                    snapshot
+                        .sessions
+                        .iter()
+                        .find(|entry| entry.session_id == "fresh-id")
+                        .unwrap()
+                        .focused
+                );
+                assert_no_rpc_request(
+                    &mut rx,
+                    "replacement must neither close the old conversation nor replay its history",
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_refused_session_replacement_keeps_saved_id_and_notice() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        for pane in [PaneKind::Chat, PaneKind::Acp] {
+            let (mut chat, rpc, mut rx) = restore_with_refused_entry(
+                pane,
+                true,
+                -32012,
+                "Session retains a local operator environment",
+            )
+            .await;
+            let task = tokio::spawn(async move {
+                chat.replace_refused_session().await;
+                chat
+            });
+            let request =
+                next_rpc_request(&mut rx, "explicit replacement attempts a fresh ID").await;
+            assert!(request["params"]["session_id"].is_null());
+            respond_err(&rpc, &request, -32603, "creation failed");
+            let mut chat = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(chat.session_order, ["saved-bg", "saved-focused"]);
+            assert!(chat.session_summaries()[1].focused);
+            assert!(chat.take_session_replacements().is_empty());
+            assert_restore_notice_visible(&mut chat);
+            assert!(rendered_restore_pane(&mut chat).contains("creation failed"));
+            assert_no_rpc_request(
+                &mut rx,
+                "failed recovery must keep the refused conversation",
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_forbidden_restore_keeps_existing_error_behaviour() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        for pane in [PaneKind::Chat, PaneKind::Acp] {
+            for refuse_focused in [true, false] {
+                let (mut chat, _rpc, mut rx) = restore_with_refused_entry(
+                    pane,
+                    refuse_focused,
+                    -32012,
+                    "Caller cannot access this session",
+                )
+                .await;
+                // An ordinary focused failure still promotes a healthy background.
+                assert_eq!(
+                    chat.current_session_id(),
+                    Some(if refuse_focused {
+                        "saved-bg"
+                    } else {
+                        "saved-focused"
+                    })
+                );
+                assert!(!chat.focused_environment_refusal());
+                assert!(
+                    chat.resume_focused
+                        .iter()
+                        .chain(chat.resume_backgrounds.iter())
+                        .all(|entry| !entry.environment_refused)
+                );
+                let text = rendered_restore_pane(&mut chat);
+                assert!(!text.contains(&crate::i18n::t("zc-chat-restore-environment-refused")));
+                assert!(!text.contains(&crate::i18n::t("zc-chat-restore-new-conversation")));
+                assert_no_rpc_request(
+                    &mut rx,
+                    "other FORBIDDEN errors must not trigger replacement",
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_picker_environment_refusal_keeps_selected_entry_and_notice() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        for pane in [PaneKind::Chat, PaneKind::Acp] {
+            for startup_picker in [true, false] {
+                let (tx, mut rx) = mpsc::channel::<String>(16);
+                let rpc = Arc::new(RpcOutbound::new(tx));
+                let client = Arc::new(RpcClient::with_rpc_transport(
+                    rpc.clone(),
+                    crate::client::Transport::Local,
+                ));
+                let mut chat = Chat::new(client, pane);
+                if !startup_picker {
+                    chat.phase = ChatPhase::Active(Box::new(state_for("existing", "alpha")));
+                    chat.session_order.push("existing".into());
+                }
+                let entry = SessionEntry {
+                    session_id: "picker-saved".into(),
+                    session_key: "picker-saved".into(),
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                    last_activity: "2026-01-01T00:00:00Z".into(),
+                    message_count: 3,
+                    agent_alias: Some("beta".into()),
+                    channel_id: None,
+                    name: None,
+                };
+                let task = tokio::spawn(async move {
+                    if startup_picker {
+                        chat.resume_session_entry(entry).await;
+                    } else {
+                        chat.switch_to_session_entry(entry).await;
+                    }
+                    chat
+                });
+                let request =
+                    next_rpc_request(&mut rx, "picker reattaches the selected saved conversation")
+                        .await;
+                assert_eq!(request["method"], method::SESSION_NEW);
+                assert_eq!(request["params"]["session_id"], "picker-saved");
+                respond_err(&rpc, &request, -32012, "Session environment differs");
+                let mut chat = tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let rows = chat.session_summaries();
+                assert_eq!(rows.last().unwrap().session_id, "picker-saved");
+                assert!(rows.last().unwrap().focused);
+                if !startup_picker {
+                    assert_eq!(rows[0].session_id, "existing");
+                }
+                assert_restore_notice_visible(&mut chat);
+                assert_no_rpc_request(
+                    &mut rx,
+                    "picker refusal must not automatically replace the session",
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_entry_retry_adopts_restored_environment_refusal_action() {
+        let _lock = env_test_lock_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = ConfigDirGuard::set(dir.path());
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc_transport(
+            rpc.clone(),
+            crate::client::Transport::Local,
+        ));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        chat.phase = ChatPhase::Error("previous attachment failed".into());
+        chat.set_resume_sessions(vec![ResumeEntry::saved(
+            "saved-focused".into(),
+            "alpha".into(),
+            true,
+        )]);
+        chat.start_entry_retry();
+        let request = next_rpc_request(&mut rx, "entry retry lists enabled agents").await;
+        assert_eq!(request["method"], method::AGENTS_STATUS);
+        respond_ok(
+            &rpc,
+            &request,
+            serde_json::json!({"agents": [
+                {"alias": "alpha", "enabled": true, "live_sessions": 0, "persisted_sessions": 1}
+            ]}),
+        );
+        let request = next_rpc_request(&mut rx, "entry retry uses the saved ID").await;
+        assert_eq!(request["params"]["session_id"], "saved-focused");
+        respond_err(&rpc, &request, -32012, "Session environment differs");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.entry_retry_attempt.is_some() {
+                chat.drain_entry_retry_results();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("entry retry completes");
+        assert!(chat.focused_environment_refusal());
+        assert!(chat.session_summaries()[0].focused);
+        assert_restore_notice_visible(&mut chat);
+        assert_no_rpc_request(&mut rx, "entry retry must retain the refused ID").await;
+    }
+
+    #[test]
+    fn restored_environment_refusal_requires_typed_code_and_specific_message() {
+        for (code, message, expected) in [
+            (-32012, "Session environment differs: changed", true),
+            (
+                -32012,
+                "Session retains a local operator environment: denied",
+                true,
+            ),
+            (-32012, "Caller cannot access this session", false),
+            (-32603, "Session environment differs", false),
+        ] {
+            let error = anyhow::Error::new(JsonRpcError {
+                code,
+                message: message.into(),
+                data: None,
+            });
+            assert_eq!(is_session_environment_refusal(&error), expected);
+        }
+        let error = anyhow::Error::msg("Session environment differs (-32012)");
+        assert!(!is_session_environment_refusal(&error));
+    }
+
+    #[tokio::test]
     async fn fresh_wss_chat_session_sends_no_launch_directory() {
         let (tx, mut rx) = mpsc::channel::<String>(16);
         let rpc = Arc::new(RpcOutbound::new(tx));
@@ -28563,6 +30595,7 @@ mod tests {
                 "path": "fixture.txt", "content": "a line that wraps at narrow widths\n".repeat(10)
             }).to_string()),
             result: None,
+            delegate_activity: None,
         });
         s.mark_dirty_append();
         s.rebuild_lines(40);
@@ -29507,6 +31540,7 @@ mod tests {
     fn budget_warning_shows_one_notice_per_period_and_limit() {
         let mut s = state();
         s.apply_update(budget_warning(8.25, 10.0, "day"));
+        assert!(s.entry_time(0).is_some(), "the live notice has a time");
         // The daemon repeats it every turn while spend stays over the line.
         s.apply_update(budget_warning(9.10, 10.0, "day"));
         let notices = system_messages(&s);
@@ -29521,6 +31555,8 @@ mod tests {
         s.apply_update(budget_warning(850.0, 1000.0, "month"));
         let notices = system_messages(&s);
         assert_eq!(notices.len(), 3, "{notices:?}");
+        assert_eq!(s.entry_times.len(), s.entries().len());
+        assert!(s.entry_times.iter().all(|stamp| stamp.at.is_some()));
         assert!(notices[2].contains("monthly"), "{}", notices[2]);
 
         // Coming back to a pair already shown stays quiet, even after others.
@@ -30140,6 +32176,291 @@ mod tests {
     }
 
     #[test]
+    fn delegate_activity_finishes_match_agent_and_depth_for_reused_provider_ids() {
+        use zeroclaw_api::agent::{DelegateActivity, DelegateActivityPhase};
+        let mut log = DelegateActivityLog::default();
+        let activity = |agent: &str, depth, phase| DelegateActivity {
+            parent_tool_call_id: "parent".into(),
+            agent: agent.into(),
+            depth,
+            tool_call_id: "call_1".into(),
+            tool_name: "shell".into(),
+            phase,
+        };
+        for (agent, depth) in [("researcher", 0), ("researcher", 1), ("helper", 0)] {
+            log.apply(activity(
+                agent,
+                depth,
+                DelegateActivityPhase::Started {
+                    arguments_summary: String::new(),
+                },
+            ));
+        }
+        log.apply(activity(
+            "researcher",
+            0,
+            DelegateActivityPhase::Finished {
+                success: false,
+                output_preview: String::new(),
+            },
+        ));
+        assert_eq!(log.calls[0].success, Some(false));
+        assert_eq!(log.calls[1].success, None);
+        assert_eq!(log.calls[2].success, None);
+        log.apply(activity(
+            "researcher",
+            1,
+            DelegateActivityPhase::Finished {
+                success: true,
+                output_preview: String::new(),
+            },
+        ));
+        assert_eq!(log.calls[1].success, Some(true));
+        assert_eq!(log.calls[2].success, None);
+    }
+
+    /// A refresh replaces rows with stored history, which has no delegate
+    /// activity; the live card keeps its child calls on the appended and
+    /// the remapped path alike.
+    #[test]
+    fn delegate_activity_survives_session_refresh() {
+        use crate::client::{MessageEntry, MessageEntryKind};
+        let input = serde_json::json!({"agent": "researcher", "prompt": "look"});
+        let mut log = DelegateActivityLog::default();
+        log.calls.push(DelegateChildCall {
+            agent: "researcher".into(),
+            depth: 1,
+            tool_call_id: "child_1".into(),
+            tool_name: "shell".into(),
+            arguments_summary: "ls".into(),
+            success: Some(true),
+        });
+        let mut s = state();
+        s.entries = vec![
+            ChatEntry::UserMessage {
+                text: Some(Arc::from("go")),
+                attachments: vec![],
+            },
+            ChatEntry::Tool {
+                tool_call_id: Arc::from("delegate_1"),
+                name: Arc::from("delegate"),
+                input_json: Arc::from(input.to_string()),
+                result: Some(Arc::from("done")),
+                delegate_activity: Some(Box::new(log.clone())),
+            },
+        ];
+        let message = |role: &str, content: &str| MessageEntry {
+            role: role.into(),
+            content: content.into(),
+            ..Default::default()
+        };
+        let mut messages = vec![
+            message("user", "go"),
+            MessageEntry {
+                role: "assistant".into(),
+                kind: MessageEntryKind::ToolCall,
+                tool_call_id: Some("delegate_1".into()),
+                tool_name: Some("delegate".into()),
+                tool_input: Some(input.clone()),
+                tool_output: Some("done".into()),
+                ..Default::default()
+            },
+            message("assistant", "external answer"),
+        ];
+        let activity_at = |s: &ChatState, index: usize| match &s.entries[index] {
+            ChatEntry::Tool {
+                delegate_activity, ..
+            } => delegate_activity.as_deref().cloned(),
+            other => panic!("row {index} is not a tool: {other:?}"),
+        };
+
+        s.refresh_history(messages.clone(), false).unwrap();
+        assert_eq!(s.entries.len(), 3);
+        assert_eq!(activity_at(&s, 1), Some(log.clone()));
+
+        // Another client's earlier prompt shifts every row.
+        messages.insert(0, message("user", "earlier prompt"));
+        s.refresh_history(messages, false).unwrap();
+        assert_eq!(s.entries.len(), 4);
+        assert_eq!(activity_at(&s, 2), Some(log));
+    }
+
+    #[test]
+    fn delegate_activity_finishes_skip_settled_calls_with_reused_provider_ids() {
+        use zeroclaw_api::agent::{DelegateActivity, DelegateActivityPhase};
+        let mut log = DelegateActivityLog::default();
+        let activity = |phase| DelegateActivity {
+            parent_tool_call_id: "parent".into(),
+            agent: "researcher".into(),
+            depth: 0,
+            tool_call_id: "call_1".into(),
+            tool_name: "shell".into(),
+            phase,
+        };
+        for _ in 0..2 {
+            log.apply(activity(DelegateActivityPhase::Started {
+                arguments_summary: String::new(),
+            }));
+        }
+        for success in [false, true, false] {
+            log.apply(activity(DelegateActivityPhase::Finished {
+                success,
+                output_preview: String::new(),
+            }));
+        }
+        assert_eq!(log.calls[0].success, Some(true));
+        assert_eq!(log.calls[1].success, Some(false));
+    }
+
+    #[test]
+    fn delegate_card_shows_child_activity_while_running_and_keeps_it_after() {
+        use zeroclaw_api::agent::{DelegateActivity, DelegateActivityPhase};
+        let mut s = state();
+        s.apply_update(SessionUpdate::ToolCall {
+            session_id: "sess-1".into(),
+            tool_call_id: "parent".into(),
+            name: "delegate".into(),
+            raw_input: serde_json::json!({"agent": "researcher", "prompt": "Look it up"}),
+        });
+        let activity = |id: &str, phase| SessionUpdate::DelegateActivity {
+            session_id: "sess-1".into(),
+            activity: DelegateActivity {
+                parent_tool_call_id: "parent".into(),
+                agent: "researcher".into(),
+                depth: 0,
+                tool_call_id: id.into(),
+                tool_name: "web_fetch".into(),
+                phase,
+            },
+        };
+        s.apply_update(activity(
+            "c1",
+            DelegateActivityPhase::Started {
+                arguments_summary: "url: https://example.com".into(),
+            },
+        ));
+        let render = |s: &ChatState, disclosure| {
+            let mut lines = Vec::new();
+            render_entry_into(
+                &s.entries()[0],
+                false,
+                false,
+                disclosure,
+                120,
+                true,
+                &mut lines,
+            );
+            rendered_text(&lines)
+        };
+        let running = render(&s, ToolDisclosure::Collapsed);
+        assert!(
+            running.contains("1 child tool calls · now: web_fetch"),
+            "{running}"
+        );
+
+        s.apply_update(activity(
+            "c1",
+            DelegateActivityPhase::Finished {
+                success: true,
+                output_preview: "page".into(),
+            },
+        ));
+        s.apply_update(SessionUpdate::ToolResult {
+            session_id: "sess-1".into(),
+            tool_call_id: "parent".into(),
+            raw_output: "found it".into(),
+        });
+        let done = render(&s, ToolDisclosure::Full);
+        assert!(done.contains("1 child tool calls"), "{done}");
+        assert!(!done.contains("now:"), "{done}");
+        assert!(
+            done.contains("researcher: web_fetch (url: https://example.com)"),
+            "{done}"
+        );
+
+        // Activity for a call that is not a running tool card is ignored.
+        s.apply_update(activity(
+            "c2",
+            DelegateActivityPhase::Started {
+                arguments_summary: String::new(),
+            },
+        ));
+        assert!(!render(&s, ToolDisclosure::Full).contains("2 child tool calls"));
+    }
+
+    #[test]
+    fn cancelled_delegate_card_stops_naming_a_running_child_tool() {
+        use zeroclaw_api::agent::{DelegateActivity, DelegateActivityPhase};
+        let mut s = state();
+        s.turn_in_flight = true;
+        s.apply_update(SessionUpdate::ToolCall {
+            session_id: "sess-1".into(),
+            tool_call_id: "parent".into(),
+            name: "delegate".into(),
+            raw_input: serde_json::json!({"agent": "researcher", "prompt": "Look it up"}),
+        });
+        s.apply_update(SessionUpdate::DelegateActivity {
+            session_id: "sess-1".into(),
+            activity: DelegateActivity {
+                parent_tool_call_id: "parent".into(),
+                agent: "researcher".into(),
+                depth: 0,
+                tool_call_id: "c1".into(),
+                tool_name: "web_fetch".into(),
+                phase: DelegateActivityPhase::Started {
+                    arguments_summary: String::new(),
+                },
+            },
+        });
+        s.tool_disclosures
+            .insert(Arc::from("parent"), ToolDisclosure::Full);
+        let render = |s: &mut ChatState| {
+            s.rebuild_lines(120);
+            rendered_text(&s.transcript_layout.view().cached_lines)
+        };
+        let running = render(&mut s);
+        assert!(running.contains("now: web_fetch"), "{running}");
+        assert!(running.contains("… researcher: web_fetch"), "{running}");
+
+        // Cancelled: no parent result, no child finish.
+        s.settle_turn_lifecycle(false, QueuePauseReason::Generic, true);
+        let settled = render(&mut s);
+        assert!(settled.contains("1 child tool calls"), "{settled}");
+        assert!(!settled.contains("now:"), "{settled}");
+        assert!(
+            settled.contains("· researcher: web_fetch · Result not recorded"),
+            "{settled}"
+        );
+        assert!(!settled.contains("… researcher: web_fetch"), "{settled}");
+    }
+
+    #[test]
+    fn subagent_card_says_waiting_only_while_its_turn_runs() {
+        let mut s = state();
+        s.turn_in_flight = true;
+        s.apply_update(SessionUpdate::ToolCall {
+            session_id: "sess-1".into(),
+            tool_call_id: "child".into(),
+            name: "delegate".into(),
+            raw_input: serde_json::json!({"agent": "reviewer", "prompt": "Inspect the parser"}),
+        });
+        let render = |s: &mut ChatState| {
+            s.rebuild_lines(120);
+            rendered_text(&s.transcript_layout.view().cached_lines)
+        };
+        assert!(render(&mut s).contains("Response:\n    Waiting for response"));
+
+        // The turn ends without a result (cancelled, failed): neutral again.
+        s.settle_turn_lifecycle(false, QueuePauseReason::Generic, true);
+        let settled = render(&mut s);
+        assert!(
+            settled.contains("Response:\n    Result not recorded"),
+            "{settled}"
+        );
+        assert!(!settled.contains("Waiting"));
+    }
+
+    #[test]
     fn subagent_card_live_results_stay_with_the_call_not_the_prompt() {
         let mut s = state();
         for id in ["child-a", "child-b"] {
@@ -30162,7 +32483,15 @@ mod tests {
             .iter()
             .map(|entry| {
                 let mut lines = Vec::new();
-                render_entry_into(entry, false, false, ToolDisclosure::Full, 80, &mut lines);
+                render_entry_into(
+                    entry,
+                    false,
+                    false,
+                    ToolDisclosure::Full,
+                    80,
+                    false,
+                    &mut lines,
+                );
                 rendered_text(&lines)
             })
             .collect::<Vec<_>>();
@@ -30203,6 +32532,7 @@ mod tests {
             false,
             ToolDisclosure::Full,
             80,
+            false,
             &mut lines,
         );
         let text = rendered_text(&lines);
@@ -30231,6 +32561,7 @@ mod tests {
             &input,
             Some(output),
             false,
+            false,
             ToolDisclosure::Full,
         );
         let text = rendered_text(&lines);
@@ -30256,6 +32587,7 @@ mod tests {
                 "delegate",
                 &input.to_string(),
                 Some("Task started"),
+                false,
                 false,
                 ToolDisclosure::Full,
             );
@@ -30283,6 +32615,7 @@ mod tests {
             &input,
             Some(&result),
             false,
+            false,
             ToolDisclosure::Collapsed,
         );
         let collapsed = rendered_text(&collapsed);
@@ -30295,6 +32628,7 @@ mod tests {
             "delegate",
             &input,
             Some(&result),
+            false,
             false,
             ToolDisclosure::Full,
         );
@@ -30312,6 +32646,7 @@ mod tests {
             name: Arc::from("delegate"),
             input_json: Arc::from(input),
             result: Some(Arc::from(result)),
+            delegate_activity: None,
         };
         let copied = clipboard_text(&entry);
         assert!(copied.contains("task-tail"));
@@ -30331,6 +32666,7 @@ mod tests {
                 "spawn_subagent",
                 &input,
                 None,
+                false,
                 false,
                 ToolDisclosure::Full,
             );
@@ -30353,6 +32689,7 @@ mod tests {
                 input,
                 Some(result),
                 false,
+                false,
                 disclosure,
             );
             let text = rendered_text(&lines);
@@ -30372,6 +32709,7 @@ mod tests {
             name: Arc::from("delegate"),
             input_json: Arc::from(input),
             result: Some(Arc::from(result)),
+            delegate_activity: None,
         };
         assert!(clipboard_text(&entry).contains(result));
         for raw in [
@@ -30391,6 +32729,7 @@ mod tests {
                 "delegate",
                 input,
                 Some(raw),
+                false,
                 false,
                 ToolDisclosure::Full,
             );
@@ -30422,6 +32761,7 @@ mod tests {
             &input,
             Some(&result),
             false,
+            false,
             ToolDisclosure::Collapsed,
         );
         let collapsed_text = rendered_text(&collapsed);
@@ -30437,6 +32777,7 @@ mod tests {
             "shell",
             &input,
             Some(&result),
+            false,
             false,
             ToolDisclosure::Full,
         );
@@ -30464,6 +32805,7 @@ mod tests {
             &input,
             Some(&result),
             false,
+            false,
             ToolDisclosure::Full,
         );
 
@@ -30478,6 +32820,7 @@ mod tests {
             name: Arc::from("shell"),
             input_json: Arc::from(input),
             result: Some(Arc::from(result)),
+            delegate_activity: None,
         };
         let copied = clipboard_text(&entry);
         assert!(copied.contains(input_tail));
@@ -30498,6 +32841,7 @@ mod tests {
             "file_edit",
             &edit_input,
             Some("done"),
+            false,
             false,
             ToolDisclosure::Collapsed,
         );
@@ -30524,6 +32868,7 @@ mod tests {
             "file_write",
             &write_input,
             Some(&result),
+            false,
             false,
             ToolDisclosure::Preview,
         );
@@ -30555,6 +32900,7 @@ mod tests {
             &write_input,
             Some(&result),
             false,
+            false,
             ToolDisclosure::Full,
         );
         let full_text = rendered_text(&full_lines);
@@ -30582,6 +32928,7 @@ mod tests {
             &base64_input,
             None,
             false,
+            false,
             ToolDisclosure::Preview,
         );
         let base64_text = rendered_text(&base64_lines);
@@ -30597,6 +32944,7 @@ mod tests {
             "file_write",
             malformed,
             None,
+            false,
             false,
             ToolDisclosure::Preview,
         );
@@ -30650,6 +32998,7 @@ mod tests {
             name: Arc::<str>::from("file_write"),
             input_json: Arc::<str>::from(r#"{"path":"a.txt","content":"raw"}"#),
             result: Some(Arc::<str>::from("written")),
+            delegate_activity: None,
         };
         let copied = clipboard_text(&entry);
         assert!(copied.contains(r#""content":"raw""#));
@@ -30679,6 +33028,7 @@ mod tests {
                     serde_json::json!({"path": path, "content": content.clone()}).to_string(),
                 ),
                 result: Some(Arc::<str>::from("written")),
+                delegate_activity: None,
             });
         }
         state.mark_dirty_full();
@@ -35300,6 +37650,7 @@ mod tests {
                     tool_name: Some("shell".to_string()),
                     tool_input: Some(serde_json::json!({"command": "pwd"})),
                     tool_output: None,
+                    created_at: None,
                 },
                 MessageEntry {
                     role: "tool".to_string(),
@@ -35309,6 +37660,7 @@ mod tests {
                     tool_name: Some("shell".to_string()),
                     tool_input: None,
                     tool_output: Some("/tmp".to_string()),
+                    created_at: None,
                 },
             ],
             false,
@@ -35341,6 +37693,7 @@ mod tests {
                 tool_name: Some("shell".to_string()),
                 tool_input: Some(serde_json::json!({})),
                 tool_output: Some("λ".repeat(9_000)),
+                created_at: None,
             }],
             false,
         );
@@ -35575,6 +37928,7 @@ mod tests {
                     &input,
                     Some(&result),
                     false,
+                    false,
                     ToolDisclosure::Collapsed
                 )
                 .is_some()
@@ -35590,6 +37944,7 @@ mod tests {
                 name,
                 &input,
                 Some(&result),
+                false,
                 false,
                 ToolDisclosure::Full,
             );
@@ -35899,6 +38254,7 @@ mod tests {
             &input,
             Some("Only A and C now, B waits for the dogfood rebase"),
             false,
+            false,
             ToolDisclosure::Collapsed,
         );
         let text = rendered_text(&lines);
@@ -35929,6 +38285,7 @@ mod tests {
             &input,
             None,
             false,
+            false,
             ToolDisclosure::Full,
         );
         let text = rendered_text(&lines);
@@ -35943,6 +38300,7 @@ mod tests {
             "ask_user",
             &input,
             None,
+            false,
             false,
             ToolDisclosure::Collapsed,
         );
@@ -35965,6 +38323,7 @@ mod tests {
             "poll",
             &serde_json::json!({ "options": choices, "question": "Pick" }).to_string(),
             None,
+            false,
             false,
             ToolDisclosure::Full,
         );
@@ -36777,6 +39136,62 @@ mod tests {
 
         assert!(!active_state(&mut chat).turn_in_flight);
         assert_eq!(active_state(&mut chat).message_count, 7);
+    }
+
+    #[tokio::test]
+    async fn refused_prompt_preserves_loaded_turn_times() {
+        for (error_code, partial_output) in [
+            (crate::jsonrpc::error_codes::SESSION_BUSY, false),
+            (crate::jsonrpc::error_codes::INVALID_PARAMS, false),
+            (crate::jsonrpc::error_codes::INVALID_PARAMS, true),
+        ] {
+            let (mut chat, mut writer_rx) = test_chat();
+            let mut active = state();
+            active.load_history(
+                vec![
+                    timed("user", "old prompt", "2026-10-08T17:00:00Z".into()),
+                    timed("assistant", "old answer", "2026-10-08T17:00:05Z".into()),
+                ],
+                true,
+            );
+            let render_day = chrono::Local::now().date_naive();
+            active.rebuild_lines_on(80, render_day);
+            let original_times = active.entry_times.clone();
+            let original_text = transcript_text(&active);
+            active
+                .enqueue_message("refused prompt".to_string(), Vec::new())
+                .unwrap();
+            chat.phase = ChatPhase::Active(Box::new(active));
+            chat.pump_all_queues();
+            let request = next_rpc_request(&mut writer_rx, "prompt should be sent").await;
+            if partial_output {
+                active_state(&mut chat).apply_update(SessionUpdate::AgentMessageChunk {
+                    session_id: "sess-1".to_string(),
+                    text: "partial reply before the error".to_string(),
+                });
+            }
+            respond_err(&chat.rpc_out, &request, error_code, "prompt refused");
+            tokio::task::yield_now().await;
+            chat.drain_prompt_completions();
+
+            let active = active_state(&mut chat);
+            assert!(!active.turn_in_flight);
+            assert_eq!(active.entries().len(), 2 + usize::from(partial_output));
+            assert_eq!(
+                active.entry_times[..2],
+                original_times[..],
+                "error code {error_code}"
+            );
+            active.rebuild_lines_on(80, render_day);
+            let text = transcript_text(active);
+            assert_eq!(text[..original_text.len()], original_text[..]);
+            assert!(
+                !transcript_text(active)
+                    .iter()
+                    .any(|line| line.starts_with("─── ")),
+                "a refused prompt cannot add a footer to an old five-second turn"
+            );
+        }
     }
 
     #[tokio::test]

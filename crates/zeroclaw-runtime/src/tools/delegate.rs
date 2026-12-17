@@ -630,7 +630,7 @@ pub(crate) struct IndependentTargetTools {
     /// `tool_search` tool was registered), threaded into the sub-agent turn loop.
     activated_handle: Option<Arc<std::sync::Mutex<crate::tools::ActivatedToolSet>>>,
     workspace_dir: PathBuf,
-    skills: Vec<crate::skills::Skill>,
+    skills: Vec<crate::ports::skills::Skill>,
 }
 
 impl DelegateTool {
@@ -1047,17 +1047,6 @@ impl DelegateTool {
     /// itself).
     pub fn with_caller_alias(mut self, alias: impl Into<String>) -> Self {
         self.caller_alias = alias.into();
-        self
-    }
-
-    /// Set the delegation chain above this tool's `caller_alias`, root caller
-    /// first. Bounded sub-delegate constructions derive it from their parent
-    /// tool via `lineage`; this setter is for tests and other manual assembly.
-    pub fn with_originator_chain(
-        mut self,
-        chain: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Self {
-        self.originator_chain = chain.into_iter().map(Into::into).collect();
         self
     }
 
@@ -1867,7 +1856,7 @@ impl DelegateTool {
         )?;
         let target_workspace = config.agent_workspace_dir(agent_name);
         let skills = if construction == crate::composition::RegistryConstruction::NativeCompat {
-            crate::skills::load_skills_for_agent_from_config(config, agent_name)
+            crate::ports::skills::skill_port().load_skills_for_agent(config, agent_name)
         } else {
             Vec::new()
         };
@@ -3902,7 +3891,7 @@ impl DelegateTool {
         // Captured here and restored inside the task: a background delegation
         // leaves the caller's task, and with it the SOP step scope this call was
         // made under. Backgrounding the work must not widen what it may do.
-        let parent_step_scope = crate::sop::active_scope::active_headless_step_scope();
+        let parent_step_scope = crate::ports::sop::active_step_scope();
         let parent_channel_restriction =
             crate::security::channel_restriction::active_channel_tool_restriction();
         let __zc_delegate_alias = agent_name_owned.clone();
@@ -3945,7 +3934,7 @@ impl DelegateTool {
                     parent_session_key,
                     crate::security::channel_restriction::with_inherited_channel_tool_restriction(
                         parent_channel_restriction,
-                        crate::sop::active_scope::with_inherited_headless_step_scope(
+                        crate::ports::sop::with_inherited_step_scope(
                         parent_step_scope,
                         // Detached receipt scope: the launching turn's generator with a
                         // fresh per-task collector; nothing appends to the launching
@@ -4249,7 +4238,7 @@ impl DelegateTool {
         // target runs on its own spawned task, which does not inherit the SOP
         // step scope this call was made under. Fanning work out must not widen
         // it any more than backgrounding it does.
-        let parent_step_scope = crate::sop::active_scope::active_headless_step_scope();
+        let parent_step_scope = crate::ports::sop::active_step_scope();
         let parent_channel_restriction =
             crate::security::channel_restriction::active_channel_tool_restriction();
 
@@ -4318,6 +4307,9 @@ impl DelegateTool {
             let unrestricted_tools = self.unrestricted_tools.for_child();
             let task_control_plane = Arc::clone(&self.task_control_plane);
             let __zc_delegate_alias = agent_name.clone();
+            // Spawned tasks drop task-locals; carry the parent turn's event
+            // sink so each worker's tool calls still reach it.
+            let parent_turn_events = crate::agent::tool_execution::current_parent_turn_events();
 
             // Build this worker's cost-tracking context BEFORE the detached
             // spawn from the TARGET's resolved policy, and carry it into the
@@ -4374,37 +4366,46 @@ impl DelegateTool {
                         progress: None,
                     };
                     let agent_name_for_return = agent_name.clone();
-                    let result = ExecutionTreeBudget::scope_optional(
-                        inherited_budget,
-                        TOOL_LOOP_THREAD_ID.scope(
-                            thread_scope,
-                            crate::security::channel_restriction::with_inherited_channel_tool_restriction(
-                                channel_restriction,
-                                crate::sop::active_scope::with_inherited_headless_step_scope(
-                                step_scope,
-                                scope_delegate_session_key(session_key, async move {
-                                    crate::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
-                                        .scope(receipt_scope, async move {
-                                            let worker: std::pin::Pin<
-                                                Box<
-                                                    dyn std::future::Future<
-                                                            Output = anyhow::Result<ToolResult>,
-                                                        > + Send
-                                                        + '_,
-                                                >,
-                                            > = Box::pin(inner.execute_sync_with_target_admission(
-                                                &agent_name,
-                                                &prompt,
-                                                &args_clone,
-                                                DelegateAdmission::Required,
-                                                target_execution_admission,
-                                            ));
-                                            worker.await
-                                        })
-                                        .await
-                                }),
-                            )),
-                        ),
+                    // Boxed so the parent-events scope holds only a pointer. Inline,
+                    // the worker chain overflowed a 2 MiB debug test stack in a nested
+                    // fan-out (cancelling_the_root_turn_stops_every_parallel_worker).
+                    let result = crate::agent::tool_execution::scope_parent_turn_events(
+                        parent_turn_events,
+                        Box::pin(ExecutionTreeBudget::scope_optional(
+                            inherited_budget,
+                            TOOL_LOOP_THREAD_ID.scope(
+                                thread_scope,
+                                crate::security::channel_restriction::with_inherited_channel_tool_restriction(
+                                    channel_restriction,
+                                    crate::ports::sop::with_inherited_step_scope(
+                                        step_scope,
+                                        scope_delegate_session_key(session_key, async move {
+                                            crate::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
+                                                .scope(receipt_scope, async move {
+                                                    let worker: std::pin::Pin<
+                                                        Box<
+                                                            dyn std::future::Future<
+                                                                    Output = anyhow::Result<ToolResult>,
+                                                                > + Send
+                                                                + '_,
+                                                        >,
+                                                    > = Box::pin(
+                                                        inner.execute_sync_with_target_admission(
+                                                            &agent_name,
+                                                            &prompt,
+                                                            &args_clone,
+                                                            DelegateAdmission::Required,
+                                                            target_execution_admission,
+                                                        ),
+                                                    );
+                                                    worker.await
+                                                })
+                                                .await
+                                        }),
+                                    ),
+                                ),
+                            ),
+                        )),
                     )
                     .await;
                     (agent_name_for_return, result)
@@ -5089,7 +5090,7 @@ impl DelegateTool {
         sub_tools: &[Box<dyn Tool>],
         workspace_dir: &Path,
         sends_native_tool_specs: bool,
-        skills_override: Option<&[crate::skills::Skill]>,
+        skills_override: Option<&[crate::ports::skills::Skill]>,
         approval_policy: Option<&ApprovalManager>,
     ) -> Option<String> {
         self.build_enriched_system_prompt_from_config(
@@ -5118,7 +5119,7 @@ impl DelegateTool {
         hidden_builtin_names: Option<&HashSet<String>>,
         workspace_dir: &Path,
         sends_native_tool_specs: bool,
-        skills_override: Option<&[crate::skills::Skill]>,
+        skills_override: Option<&[crate::ports::skills::Skill]>,
         approval_policy: Option<&ApprovalManager>,
         inject_memory: bool,
     ) -> Option<String> {
@@ -5127,27 +5128,17 @@ impl DelegateTool {
             self.resolve_loop_runtime_from_config(config, agent_alias, agent_config);
         let agent_config = &resolved_agent_config;
 
-        let resolved_skills: Vec<crate::skills::Skill>;
-        let skills: &[crate::skills::Skill] = match skills_override {
+        let resolved_skills: Vec<crate::ports::skills::Skill>;
+        let skills: &[crate::ports::skills::Skill] = match skills_override {
             Some(s) => s,
             None => {
-                let bundle_dirs =
-                    self.resolve_skill_bundle_dirs_from_config(config, &agent_config.skill_bundles);
-                resolved_skills = if bundle_dirs.is_empty() {
-                    let default_dir = crate::skills::skills_dir(workspace_dir);
-                    crate::skills::load_skills_from_directory(&default_dir, false).0
-                } else {
-                    bundle_dirs
-                        .into_iter()
-                        .flat_map(|dir| {
-                            crate::skills::load_skills_from_directory(
-                                &workspace_dir.join(dir),
-                                false,
-                            )
-                            .0
-                        })
-                        .collect()
-                };
+                let bundle_dirs: Vec<PathBuf> = self
+                    .resolve_skill_bundle_dirs_from_config(config, &agent_config.skill_bundles)
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
+                resolved_skills = crate::ports::skills::skill_port()
+                    .load_skills_from_workspace(workspace_dir, &bundle_dirs);
                 &resolved_skills
             }
         };
@@ -5388,7 +5379,7 @@ impl DelegateTool {
         // The target's canonical skills (Some for independent), so the prompt's SkillsSection
         // describes exactly the assembled skill tools rather than the local bundle resolver's
         // narrower view. None for bounded delegation (local resolution).
-        let mut sub_skills: Option<Vec<crate::skills::Skill>> = None;
+        let mut sub_skills: Option<Vec<crate::ports::skills::Skill>> = None;
         let mut sub_tools: crate::tools::scoped::ScopedToolRegistry = match target_mode {
             DelegateExecutionMode::Independent => {
                 let Some(config) = target_config.or(self.root_config.as_deref()) else {
@@ -5672,7 +5663,7 @@ impl DelegateTool {
         // knows about the step. Handing work to another agent is not a way to
         // run what the step denied — including the SOP control tools, which
         // would otherwise let the target drive the very run it is a step of.
-        if let Some(scope) = crate::sop::active_scope::active_headless_step_scope() {
+        if let Some(scope) = crate::ports::sop::active_step_scope() {
             let names: Vec<String> = sub_tools.iter().map(|t| t.name().to_string()).collect();
             let excluded = scope.excluded(&names);
             sub_tools.retain(|tool| {
@@ -5778,13 +5769,22 @@ impl DelegateTool {
                 })
             });
         // Background delegations report the loop's events to their progress
-        // sink; every other delegation keeps the inert observer.
-        let loop_observer: &dyn Observer = match self.progress.as_deref() {
-            Some(sink) => {
+        // sink. A foreground delegation inside a turn that streams events
+        // reports its tool calls to that turn; any other keeps the inert
+        // observer. Background work never sees the parent's sink: its turn
+        // may be gone, and `check_result` progress covers it.
+        let parent_turn_events = crate::agent::tool_execution::current_parent_turn_events()
+            .filter(|_| self.progress.is_none());
+        let activity_forwarder = parent_turn_events.clone().map(|parent| {
+            super::delegate_activity::DelegateActivityForwarder::new(parent, agent_name)
+        });
+        let loop_observer: &dyn Observer = match (self.progress.as_deref(), &activity_forwarder) {
+            (Some(sink), _) => {
                 sink.set_timeout_budget(agentic_timeout_secs);
                 sink
             }
-            None => &noop_observer,
+            (None, Some(forwarder)) => forwarder,
+            (None, None) => &noop_observer,
         };
         let receipt_scope = crate::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
             .try_with(Clone::clone)
@@ -5907,6 +5907,21 @@ impl DelegateTool {
             .instrument(::zeroclaw_log::attribution_span!(
                 &crate::agent::AgentAttribution(agent_name)
             )),
+        );
+        // A delegate the child runs reports one level deeper, still against
+        // the parent's delegate call. The child loop is type-erased first so
+        // the extra scope does not deepen the `Send` proof for `execute`.
+        let execution: std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<anyhow::Result<String>, tokio::time::error::Elapsed>,
+                    > + Send
+                    + '_,
+            >,
+        > = Box::pin(execution);
+        let execution = crate::agent::tool_execution::scope_parent_turn_events(
+            parent_turn_events.map(super::delegate_activity::one_level_deeper),
+            execution,
         );
         let execution =
             ExecutionTreeBudget::scope_optional(execution_tree_budget, Box::pin(execution));
@@ -14645,6 +14660,116 @@ target = "memory_recall"
                 error: None,
             })
         }
+    }
+
+    fn drain_delegate_activity(
+        rx: &mut tokio::sync::mpsc::Receiver<zeroclaw_api::agent::TurnEvent>,
+    ) -> Vec<zeroclaw_api::agent::DelegateActivity> {
+        let mut activity = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let zeroclaw_api::agent::TurnEvent::DelegateActivity(a) = event {
+                activity.push(a);
+            }
+        }
+        activity
+    }
+
+    #[tokio::test]
+    async fn foreground_agentic_delegate_reports_child_tool_calls_to_the_parent_turn() {
+        use zeroclaw_api::agent::DelegateActivityPhase;
+        let config = agentic_agent_config();
+        let tool = DelegateTool::new(HashMap::new(), None, test_security())
+            .with_runtime_profiles(agentic_runtime_profiles(10))
+            .with_risk_profiles(agentic_risk_profiles_with_approved_echo())
+            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])));
+        let model_provider = EchoToolResultThenFinalModelProvider::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let parent = crate::agent::tool_execution::ParentTurnEvents {
+            tx,
+            parent_tool_call_id: "parent-delegate-call".into(),
+            depth: 0,
+        };
+        let result = crate::agent::tool_execution::scope_parent_turn_events(
+            Some(parent),
+            tool.execute_agentic(
+                "agentic",
+                &config,
+                "openrouter",
+                "model-test",
+                &model_provider,
+                "run",
+                Some(0.2),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.success, "delegate failed: {result:?}");
+
+        let activity = drain_delegate_activity(&mut rx);
+        assert_eq!(activity.len(), 2, "one start and one finish: {activity:?}");
+        for a in &activity {
+            assert_eq!(a.parent_tool_call_id, "parent-delegate-call");
+            assert_eq!(a.agent, "agentic");
+            assert_eq!(a.depth, 0);
+            assert_eq!(a.tool_call_id, "call_1");
+            assert_eq!(a.tool_name, "echo_tool");
+        }
+        let DelegateActivityPhase::Started { arguments_summary } = &activity[0].phase else {
+            panic!("first is the start: {activity:?}");
+        };
+        assert!(
+            arguments_summary.starts_with("value: tool-result-limit"),
+            "{arguments_summary}"
+        );
+        let DelegateActivityPhase::Finished {
+            success,
+            output_preview,
+        } = &activity[1].phase
+        else {
+            panic!("second is the finish: {activity:?}");
+        };
+        assert!(*success);
+        assert!(output_preview.contains("echo:"), "{output_preview}");
+    }
+
+    #[tokio::test]
+    async fn background_delegate_does_not_report_to_the_parent_turn() {
+        let config = agentic_agent_config();
+        let mut tool = DelegateTool::new(HashMap::new(), None, test_security())
+            .with_runtime_profiles(agentic_runtime_profiles(10))
+            .with_risk_profiles(agentic_risk_profiles_with_approved_echo())
+            .with_parent_tools(Arc::new(RwLock::new(vec![Arc::new(EchoTool)])));
+        // The rebuilt background tool is the one that carries a progress sink.
+        tool.progress = Some(crate::tools::delegate_progress::DelegateProgressSink::new(
+            None,
+        ));
+        let model_provider = EchoToolResultThenFinalModelProvider::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let parent = crate::agent::tool_execution::ParentTurnEvents {
+            tx,
+            parent_tool_call_id: "parent-delegate-call".into(),
+            depth: 0,
+        };
+        let result = crate::agent::tool_execution::scope_parent_turn_events(
+            Some(parent),
+            tool.execute_agentic(
+                "agentic",
+                &config,
+                "openrouter",
+                "model-test",
+                &model_provider,
+                "run",
+                Some(0.2),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.success, "delegate failed: {result:?}");
+        assert!(
+            model_provider.tool_message().is_some(),
+            "the child must have run its tool for the absence to mean anything"
+        );
+        assert!(drain_delegate_activity(&mut rx).is_empty());
     }
 
     #[tokio::test]

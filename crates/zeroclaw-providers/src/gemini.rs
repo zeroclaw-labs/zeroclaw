@@ -15,6 +15,7 @@ use reqwest::{Client, header::HeaderValue};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
+use zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS;
 
 const GOOGLE_API_KEY_HEADER: &str = "x-goog-api-key";
 const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8192;
@@ -24,6 +25,7 @@ pub struct GeminiModelProvider {
     /// `[providers.models.gemini.<alias>]` config-key alias.
     alias: String,
     max_output_tokens: u32,
+    timeout_secs: u64,
     auth: Option<GeminiAuth>,
     oauth_project: Arc<tokio::sync::Mutex<Option<String>>>,
     oauth_project_seed: Option<String>,
@@ -143,17 +145,15 @@ fn build_parts(content: &str) -> Vec<Part> {
     }
     for uri in &image_refs {
         if let Some(rest) = uri.strip_prefix("data:")
-            && let Some(semi_pos) = rest.find(';')
+            && let Some((mime, after_semi)) = rest.split_once(';')
+            && let Some(b64) = after_semi.strip_prefix("base64,")
         {
-            let mime = &rest[..semi_pos];
-            if let Some(b64) = rest[semi_pos + 1..].strip_prefix("base64,") {
-                parts.push(Part::Inline {
-                    inline_data: InlineData {
-                        mime_type: mime.to_string(),
-                        data: b64.to_string(),
-                    },
-                });
-            }
+            parts.push(Part::Inline {
+                inline_data: InlineData {
+                    mime_type: mime.to_string(),
+                    data: b64.to_string(),
+                },
+            });
         }
     }
     if parts.is_empty() {
@@ -533,6 +533,7 @@ async fn refresh_gemini_cli_token_async(
 pub struct GeminiBuilder {
     alias: String,
     max_output_tokens: u32,
+    timeout_secs: Option<u64>,
     api_key: Option<String>,
     auth_service: Option<AuthService>,
     profile_override: Option<String>,
@@ -547,6 +548,14 @@ impl GeminiBuilder {
         self.max_output_tokens = max_tokens
             .filter(|&limit| limit > 0)
             .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+        self
+    }
+
+    /// Override the HTTP request timeout with a positive number of seconds.
+    pub fn timeout_secs(mut self, secs: u64) -> Self {
+        if secs > 0 {
+            self.timeout_secs = Some(secs);
+        }
         self
     }
 
@@ -648,6 +657,7 @@ impl GeminiBuilder {
         GeminiModelProvider {
             alias: self.alias,
             max_output_tokens: self.max_output_tokens,
+            timeout_secs: self.timeout_secs.unwrap_or(BASELINE_TIMEOUT_SECS),
             auth,
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: self.oauth_project_seed,
@@ -676,6 +686,7 @@ impl GeminiModelProvider {
         GeminiBuilder {
             alias: alias.to_string(),
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            timeout_secs: None,
             api_key: None,
             auth_service: None,
             profile_override: None,
@@ -922,6 +933,12 @@ impl GeminiModelProvider {
             }
             _ => {
                 let model_name = Self::format_model_name(model);
+                #[cfg(test)]
+                if let Ok(url) = tests::TEST_BASE_URL
+                    .try_with(|base_url| format!("{base_url}/{model_name}:generateContent"))
+                {
+                    return url;
+                }
                 format!("{BASE_URL}/{model_name}:generateContent")
             }
         }
@@ -930,7 +947,7 @@ impl GeminiModelProvider {
     fn http_client(&self) -> Client {
         zeroclaw_config::schema::build_runtime_proxy_client_with_timeouts(
             "model_provider.gemini",
-            120,
+            self.timeout_secs,
             10,
         )
     }
@@ -1631,9 +1648,32 @@ impl ::zeroclaw_api::attribution::Attributable for GeminiModelProvider {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use reqwest::{StatusCode, header::AUTHORIZATION};
+    use std::time::Duration;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // Scope the API endpoint override to the chat call under test.
+    tokio::task_local! { pub(crate) static TEST_BASE_URL: String; }
+
+    pub(crate) async fn delayed_generate_content_server(expected_requests: u64) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/models/test-model:generateContent"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "candidates": [{"content": {"parts": [{"text": "ok"}]}}]
+                    }))
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .expect(expected_requests)
+            .mount(&server)
+            .await;
+        server
+    }
 
     fn test_oauth_auth(token: &str) -> GeminiAuth {
         GeminiAuth::OAuthToken(Arc::new(tokio::sync::Mutex::new(OAuthTokenState {
@@ -1649,6 +1689,7 @@ mod tests {
         GeminiModelProvider {
             alias: "test".to_string(),
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             auth,
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: None,
@@ -1834,6 +1875,50 @@ mod tests {
             model_provider.auth,
             Some(GeminiAuth::ExplicitKey(ref key)) if key == "test-api-key"
         ));
+    }
+
+    #[test]
+    fn builder_defaults_to_baseline_timeout_and_ignores_zero() {
+        let builder = || GeminiModelProvider::builder("test").api_key(Some("test-key"));
+        assert_eq!(builder().build().timeout_secs, BASELINE_TIMEOUT_SECS);
+        assert_eq!(
+            builder().timeout_secs(0).build().timeout_secs,
+            BASELINE_TIMEOUT_SECS
+        );
+        assert_eq!(builder().timeout_secs(300).build().timeout_secs, 300);
+        assert_eq!(
+            builder()
+                .timeout_secs(300)
+                .timeout_secs(0)
+                .build()
+                .timeout_secs,
+            300
+        );
+    }
+
+    #[tokio::test]
+    async fn builder_timeout_applies_to_generate_content() {
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = delayed_generate_content_server(1).await;
+        let provider = GeminiModelProvider::builder("test")
+            .api_key(Some("test-key"))
+            .timeout_secs(1)
+            .build();
+
+        let result = TEST_BASE_URL
+            .scope(
+                server.uri(),
+                provider.chat_with_system(None, "hello", "test-model", None),
+            )
+            .await;
+
+        let error = result.expect_err("configured 1s timeout should reject a slow response");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected an HTTP timeout, got {error:#}"
+        );
     }
 
     #[test]
@@ -2609,6 +2694,7 @@ mod tests {
         let model_provider = GeminiModelProvider {
             alias: "test".to_string(),
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+            timeout_secs: BASELINE_TIMEOUT_SECS,
             auth: Some(GeminiAuth::ManagedOAuth),
             oauth_project: Arc::new(tokio::sync::Mutex::new(None)),
             oauth_project_seed: None,

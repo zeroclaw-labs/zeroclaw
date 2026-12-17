@@ -1333,7 +1333,8 @@ fn check_config_semantics(config: &Config, items: &mut Vec<DiagItem>) {
                 TranscriptionProviderEntry::Deepgram(c) => c.base.api_key.as_deref(),
                 TranscriptionProviderEntry::AssemblyAi(c) => c.base.api_key.as_deref(),
                 TranscriptionProviderEntry::Google(c) => c.base.api_key.as_deref(),
-                TranscriptionProviderEntry::LocalWhisper(_) => continue,
+                TranscriptionProviderEntry::LocalWhisper(_)
+                | TranscriptionProviderEntry::Custom(_) => continue,
             };
             let label = format!("providers.transcription.{family}.{alias}");
             if api_key.map(str::trim).is_some_and(|k| !k.is_empty()) {
@@ -2385,6 +2386,7 @@ mod tests {
             zeroclaw_config::schema::LocalWhisperTranscriptionProviderConfig {
                 model: None,
                 uri: "http://localhost:8001/inference".to_string(),
+                stream_uri: None,
                 bearer_token: None,
                 language: None,
                 max_audio_bytes: 25 * 1024 * 1024,
