@@ -216,11 +216,25 @@ impl ResolvedGrants {
     /// Whether this principal may write the given dotted config path.
     /// A granted `foo.*` covers `foo` itself and every descendant; a
     /// granted bare `foo.bar` covers exactly that prop; the [`WILDCARD`]
-    /// entry covers every path. Empty = none.
+    /// entry covers every path. Changing the Codex search billing binding,
+    /// including by replacing its section, requires an explicit grant for
+    /// that binding or unrestricted writes. Empty = none.
     #[must_use]
     pub fn may_write_config(&self, path: &str) -> bool {
         if self.admin {
             return true;
+        }
+        // A section maintainer can tune search, but selecting the subscription
+        // that pays is a separate delegation. A whole-section replacement can
+        // change that binding too. Keep `*` and admin as unrestricted writes.
+        const BILLING: &str = "web_search.codex_auth_profile";
+        if matches!(path, "web_search" | BILLING)
+            && !self
+                .config_write_paths
+                .iter()
+                .any(|p| p == BILLING || p == WILDCARD)
+        {
+            return false;
         }
         self.config_write_paths.iter().any(|granted| {
             if granted == WILDCARD {
@@ -362,6 +376,24 @@ mod tests {
         assert!(g.may_write_config("cron.enabled"));
         assert!(!g.may_write_config("cron.max_jobs"));
         assert!(!g.may_write_config("security.estop"));
+    }
+
+    #[test]
+    fn codex_search_billing_is_not_implicitly_delegated() {
+        let binding = "web_search.codex_auth_profile";
+        let mut g = ResolvedGrants::none();
+        g.config_write_paths = vec!["web_search.*".into()];
+        assert!(g.may_write_config("web_search.max_results"));
+        assert!(!g.may_write_config(binding));
+        assert!(!g.may_write_config("web_search"));
+        g.config_write_paths = vec![binding.into()];
+        assert!(g.may_write_config(binding));
+        assert!(!g.may_write_config("web_search"));
+        g.config_write_paths.push("web_search.*".into());
+        assert!(g.may_write_config("web_search"));
+        g.config_write_paths = vec![WILDCARD.into()];
+        assert!(g.may_write_config(binding));
+        assert!(g.may_write_config("web_search"));
     }
 
     #[test]

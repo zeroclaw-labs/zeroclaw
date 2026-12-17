@@ -143,7 +143,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, Autom, or Sofya |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, Autom, Sofya, or Codex (opt-in subscription) |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -161,6 +161,22 @@ where they may be retained and used to train Parallel's models under its
 [Privacy Policy](https://parallel.ai/privacy-policy). Searches return source
 links and excerpts. Anonymous access is rate limited and requires no API key or
 MCP bundle. The built-in tool calls only `web_search`.
+
+### Codex subscription search (experimental)
+
+Any main model can use `web_search_tool` to ask Codex for a cited answer:
+
+```toml
+[web_search]
+search_provider = "codex"
+codex_model = "gpt-6.2-astra" # Choose a hosted-search model available on your account.
+codex_auth_profile = "research" # Existing ZeroClaw OAuth profile, not a provider alias.
+timeout_secs = 60
+```
+
+Choosing the billed account is a separate permission: a delegated `web_search.*` config writer can tune search but cannot change `web_search.codex_auth_profile` or replace the entire section without an additional exact grant for the binding. This changes whole-section writes on upgrade even when Codex search is disabled. Existing delegates can still update non-billing fields individually. Administrators and unrestricted config writers retain access. After a change of billing profile, a retained search tool refuses lookups until rebuilt on reload; it cannot switch accounts mid-conversation.
+
+Each tool call sends the explicit query (not chat history, workspace files, or other tools) to the native ChatGPT Codex endpoint. It reads only the named ZeroClaw Codex OAuth profile, never switches the active profile, and uses neither the Codex CLI nor a custom gateway. Subscription search requires a locally stored OAuth access token (plaintext or ZeroClaw-encrypted). It rejects a 1Password (`op://`) reference before invoking `op`, charging an action, or sending a request. The CLI and WebUI quota checks still report their own selected account, not the last search account. The lookup does not refresh an expired token. For the example above, refresh the research profile explicitly with `zeroclaw auth refresh --model-provider openai-codex --profile research`. If refresh cannot renew it (for example, the token expired before the stored expiry), sign in again with `zeroclaw auth login --model-provider openai-codex --profile research`. For login, use the short name (`research`), not the full ID (`openai-codex:research`). Login activates that profile; use `zeroclaw auth use` to restore the previous chat profile if needed. Search uses the `tool.web_search` proxy policy; quota checks continue to use `model_provider.openai`. A lookup consumes one action when the request is dispatched, even if the transport fails or the answer lacks citations. A local rejection (such as a missing profile) does not consume an action. OpenAI may perform multiple searches within one request. The reply is JSON text: `answer`, URL `citations`, and `additional_sources` (consulted URLs, not necessarily cited). Answers longer than 4,000 characters return the first 4,000 characters followed by `[excerpt truncated]`; the source lists still describe the full answer. `max_results` limits the combined source list (1–10), not upstream searches. No snippets or rankings are inferred. Missing auth, timeout, or missing evidence of a completed cited search is an error, not a fallback. Restore your previous `search_provider` to switch back.
 
 ### AnySearch provider
 

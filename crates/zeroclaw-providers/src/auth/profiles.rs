@@ -143,10 +143,17 @@ impl Default for AuthProfilesData {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccessTokenResolution {
+    AllowExternal,
+    LocalOnly,
+}
+
 /// Result of checking the selected profile without decoding other credentials.
 pub(crate) enum OAuthAccessSnapshot {
     NotOAuth,
     MissingAccessToken,
+    ExternalReference,
     Access {
         account_id: Option<String>,
         tokens: TokenSet,
@@ -185,6 +192,7 @@ impl AuthProfilesStore {
         &self,
         model_provider: &str,
         profile_override: Option<&str>,
+        resolution: AccessTokenResolution,
     ) -> Result<Option<OAuthAccessSnapshot>> {
         let persisted = self.read_persisted_snapshot().await?;
         let Some(profile_id) = super::select_profile_id_from(
@@ -208,10 +216,21 @@ impl AuthProfilesStore {
         let Some(stored_access) = p.access_token.as_deref().filter(|v| !v.trim().is_empty()) else {
             return Ok(Some(OAuthAccessSnapshot::MissingAccessToken));
         };
+        if resolution == AccessTokenResolution::LocalOnly
+            && SecretStore::is_onepassword_ref(stored_access.trim())
+        {
+            return Ok(Some(OAuthAccessSnapshot::ExternalReference));
+        }
         let access_token = self
             .secret_store
             .decrypt(stored_access)
             .map_err(|_| anyhow::Error::msg("failed to decode the selected access credential"))?;
+        // An encrypted literal reference must not be sent to the provider as a bearer token.
+        if resolution == AccessTokenResolution::LocalOnly
+            && SecretStore::is_onepassword_ref(access_token.trim())
+        {
+            return Ok(Some(OAuthAccessSnapshot::ExternalReference));
+        }
         if access_token.trim().is_empty() {
             return Ok(Some(OAuthAccessSnapshot::MissingAccessToken));
         }
@@ -867,7 +886,7 @@ mod tests {
         // A writer holding the lock must not block this read-only path.
         let _lock = store.acquire_lock().await.unwrap();
         let loaded = store
-            .read_oauth_access_only("openai-codex", None)
+            .read_oauth_access_only("openai-codex", None, AccessTokenResolution::AllowExternal)
             .await
             .unwrap()
             .unwrap();

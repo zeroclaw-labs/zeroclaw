@@ -67,10 +67,11 @@ impl AuthService {
         &self,
         model_provider: &str,
         profile_override: Option<&str>,
+        resolution: profiles::AccessTokenResolution,
     ) -> Result<Option<OAuthAccessSnapshot>> {
         let model_provider = normalize_model_provider(model_provider)?;
         self.store
-            .read_oauth_access_only(&model_provider, profile_override)
+            .read_oauth_access_only(&model_provider, profile_override, resolution)
             .await
     }
 
