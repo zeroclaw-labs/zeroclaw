@@ -829,7 +829,7 @@ pub(crate) fn build_system_prompt_for_turn(
     model_name: &str,
     tool_descs: &[(&str, &str)],
     deferred_section: &str,
-    skills: &[crate::skills::Skill],
+    skills: &[crate::ports::skills::Skill],
     identity_config: Option<&zeroclaw_config::schema::IdentityConfig>,
     bootstrap_max_chars: Option<usize>,
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
@@ -1853,7 +1853,7 @@ pub async fn run_with_capability_source(
             principal.as_ref(),
         )?;
         let skills = if construction == crate::composition::RegistryConstruction::NativeCompat {
-            crate::skills::load_skills_for_agent_from_config(&config, agent_alias)
+            crate::ports::skills::skill_port().load_skills_for_agent(&config, agent_alias)
         } else {
             Vec::new()
         };
@@ -2081,7 +2081,9 @@ pub async fn run_with_capability_source(
                 "Delete a memory entry. Use when: memory is incorrect/stale or explicitly requested for removal. Don't use when: impact is uncertain.",
             ),
         ];
-        if crate::skills::skills_require_read_tool(&skills, eff_prompt_injection_mode) {
+        if crate::ports::skills::skill_port()
+            .skills_require_read_tool(&skills, eff_prompt_injection_mode)
+        {
             tool_descs.push((
                 "read_skill",
                 crate::i18n::get_tool_description("read_skill").unwrap_or(
@@ -2336,14 +2338,16 @@ pub async fn run_with_capability_source(
                 .map(|tool| tool.name())
                 .filter(|name| !excluded_tool_names.contains(*name))
                 .collect::<Vec<_>>();
-            if let Some(suggestion) = crate::skills::render_missing_skill_install_suggestion(
-                &effective_msg,
-                &skills,
-                &runtime_capability_names,
-                &config.data_dir,
-                &config.skills.extra_registries,
-                config.skills.install_suggestions.enabled,
-            ) {
+            if let Some(suggestion) = crate::ports::skills::skill_port()
+                .render_missing_skill_install_suggestion(
+                    &effective_msg,
+                    &skills,
+                    &runtime_capability_names,
+                    &config.data_dir,
+                    &config.skills.extra_registries,
+                    config.skills.install_suggestions.enabled,
+                )
+            {
                 final_output = suggestion;
                 if interactive {
                     println!("{final_output}");
@@ -2626,74 +2630,24 @@ pub async fn run_with_capability_source(
                     .into_iter()
                     .map(|name| name.to_ascii_lowercase())
                     .collect();
-                let tool_calls = crate::skills::creator::extract_tool_calls_from_history(
-                    &history,
-                    &known_tool_names,
-                );
-                if tool_calls.len() >= 2 {
-                    let creator = crate::skills::creator::SkillCreator::new(
-                        config.agent_workspace_dir(agent_alias),
-                        config.skills.skill_creation.clone(),
-                    );
-                    // Opt-in reflection synthesizes a `SKILL.md` from a bounded
-                    // slice of the execution; it falls back to `SKILL.toml`
-                    // internally when the provider call or its output is
-                    // unusable. Default path stays the deterministic generator.
-                    let creation_result = if config.skills.skill_creation.reflection_enabled {
-                        TOOL_LOOP_COST_TRACKING_CONTEXT
-                            .scope(
-                                cost_tracking_context.clone(),
-                                creator.create_from_execution_reflected(
-                                    &msg,
-                                    &tool_calls,
-                                    &response,
-                                    None,
-                                    &provider_name,
-                                    model_provider.as_ref(),
-                                    &model_name,
-                                ),
-                            )
-                            .await
-                    } else {
-                        creator.create_from_execution(&msg, &tool_calls, None).await
-                    };
-                    match creation_result {
-                        Ok(Some(slug)) => {
-                            ::zeroclaw_log::record!(
-                                INFO,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Register
-                                )
-                                .with_category(::zeroclaw_log::EventCategory::Agent)
-                                .with_attrs(::serde_json::json!({"slug": slug})),
-                                "Auto-created skill from execution"
-                            );
-                        }
-                        Ok(None) => {
-                            ::zeroclaw_log::record!(
-                                DEBUG,
-                                ::zeroclaw_log::Event::new(
-                                    module_path!(),
-                                    ::zeroclaw_log::Action::Skip
-                                )
-                                .with_category(::zeroclaw_log::EventCategory::Agent),
-                                "Skill creation skipped (duplicate or disabled)"
-                            );
-                        }
-                        Err(e) => ::zeroclaw_log::record!(
-                            WARN,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Fail
-                            )
-                            .with_category(::zeroclaw_log::EventCategory::Agent)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                            "Skill creation failed"
+                TOOL_LOOP_COST_TRACKING_CONTEXT
+                    .scope(
+                        cost_tracking_context.clone(),
+                        crate::ports::skills::skill_port().maybe_create_skill_from_turn(
+                            crate::ports::skills::SkillCreationRequest {
+                                config: &config,
+                                agent_alias,
+                                message: &msg,
+                                response: &response,
+                                history: &history,
+                                known_tool_names: &known_tool_names,
+                                provider_name: &provider_name,
+                                model_provider: model_provider.as_ref(),
+                                model_name: &model_name,
+                            },
                         ),
-                    }
-                }
+                    )
+                    .await;
             }
             // Emit the user-visible response before any background work so the
             // skill-review fork can never delay the user's answer.
@@ -2707,35 +2661,24 @@ pub async fn run_with_capability_source(
             if construction == crate::composition::RegistryConstruction::NativeCompat
                 && config.skills.skill_improvement.enabled
             {
-                let review_workspace = config.agent_workspace_dir(agent_alias);
-                let review_config = config.skills.skill_improvement.clone();
-                let failed_slugs: Vec<String> =
-                    crate::skills::improver::extract_skill_executions_from_history(&history)
-                        .into_iter()
-                        .filter_map(|(slug, ok)| if ok { None } else { Some(slug) })
-                        .collect();
                 TOOL_LOOP_COST_TRACKING_CONTEXT
                     .scope(
                         cost_tracking_context.clone(),
-                        crate::skills::review::maybe_run_skill_review(
-                            Some(&config),
-                            review_workspace,
-                            review_config,
-                            config.skills.allow_scripts,
-                            history.clone(),
-                            failed_slugs,
-                            model_provider.as_ref(),
-                            &provider_name,
-                            &model_name,
-                            effective_temperature,
-                            observer.as_ref(),
-                            &config.multimodal,
-                            &config.pacing,
-                            agent.resolved.max_tool_result_chars,
-                            agent.resolved.effective_context_budget(),
-                            None, // cancellation_token — no parent token in single-shot run
-                            Some(agent_alias),
-                            Some(&bound_capabilities),
+                        crate::ports::skills::skill_port().maybe_review_skills_after_turn(
+                            crate::ports::skills::SkillReviewRequest {
+                                config: &config,
+                                agent_alias,
+                                history: history.clone(),
+                                model_provider: model_provider.as_ref(),
+                                provider_name: &provider_name,
+                                model_name: &model_name,
+                                effective_temperature,
+                                observer: observer.as_ref(),
+                                max_tool_result_chars: agent.resolved.max_tool_result_chars,
+                                effective_context_budget: agent.resolved.effective_context_budget(),
+                                cancellation_token: None, // no parent token in single-shot run
+                                bound_capabilities: Some(&bound_capabilities),
+                            },
                         ),
                     )
                     .await;
@@ -2953,14 +2896,16 @@ pub async fn run_with_capability_source(
                     .map(|tool| tool.name())
                     .filter(|name| !excluded_tool_names.contains(*name))
                     .collect::<Vec<_>>();
-                if let Some(suggestion) = crate::skills::render_missing_skill_install_suggestion(
-                    &effective_input,
-                    &skills,
-                    &runtime_capability_names,
-                    &config.data_dir,
-                    &config.skills.extra_registries,
-                    config.skills.install_suggestions.enabled,
-                ) {
+                if let Some(suggestion) = crate::ports::skills::skill_port()
+                    .render_missing_skill_install_suggestion(
+                        &effective_input,
+                        &skills,
+                        &runtime_capability_names,
+                        &config.data_dir,
+                        &config.skills.extra_registries,
+                        config.skills.install_suggestions.enabled,
+                    )
+                {
                     final_output = suggestion;
                     if let Err(e) = zeroclaw_api::channel::Channel::send(
                         &*cli,
@@ -3997,7 +3942,7 @@ async fn process_message_inner(
             principal.as_ref(),
         )?;
         let skills = if construction == crate::composition::RegistryConstruction::NativeCompat {
-            crate::skills::load_skills_for_agent_from_config(&config, agent_alias)
+            crate::ports::skills::skill_port().load_skills_for_agent(&config, agent_alias)
         } else {
             Vec::new()
         };
@@ -4151,7 +4096,9 @@ async fn process_message_inner(
             ("screenshot", "Capture a screenshot."),
             ("image_info", "Read image metadata."),
         ];
-        if crate::skills::skills_require_read_tool(&skills, eff_prompt_injection_mode) {
+        if crate::ports::skills::skill_port()
+            .skills_require_read_tool(&skills, eff_prompt_injection_mode)
+        {
             tool_descs.push((
                 "read_skill",
                 "Load the full source for an available skill by name.",
@@ -4342,14 +4289,16 @@ async fn process_message_inner(
 
         let effective_msg_ref = effective_message.as_str();
         let runtime_capability_names: Vec<&str> = effective_tool_names.iter().copied().collect();
-        if let Some(suggestion) = crate::skills::render_missing_skill_install_suggestion(
-            effective_msg_ref,
-            &skills,
-            &runtime_capability_names,
-            &config.data_dir,
-            &config.skills.extra_registries,
-            config.skills.install_suggestions.enabled,
-        ) {
+        if let Some(suggestion) = crate::ports::skills::skill_port()
+            .render_missing_skill_install_suggestion(
+                effective_msg_ref,
+                &skills,
+                &runtime_capability_names,
+                &config.data_dir,
+                &config.skills.extra_registries,
+                config.skills.install_suggestions.enabled,
+            )
+        {
             return Ok(suggestion);
         }
 

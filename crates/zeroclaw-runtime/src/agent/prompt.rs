@@ -1,7 +1,7 @@
 use crate::agent::personality;
 use crate::identity;
+use crate::ports::skills::Skill;
 use crate::security::AutonomyLevel;
-use crate::skills::Skill;
 use crate::tools::Tool;
 use anyhow::Result;
 use chrono::{DateTime, Datelike, Local, TimeZone};
@@ -662,15 +662,15 @@ impl PromptSection for SkillsSection {
     }
 
     fn build(&self, ctx: &PromptContext<'_>) -> Result<String> {
-        let mode = crate::skills::skills_prompt_mode_with_loader_fallback(
+        let mode = crate::ports::skills::skills_prompt_mode_with_loader_fallback(
             ctx.skills_prompt_mode,
             ctx.tools.iter().any(|tool| tool.name() == "read_skill"),
         );
-        Ok(crate::skills::skills_to_prompt_with_mode_and_availability(
+        Ok(crate::ports::skills::skill_port().render_skills_prompt(
             ctx.skills,
             ctx.workspace_dir,
             mode,
-            |name| ctx.tools.iter().any(|tool| tool.name() == name),
+            &|name| ctx.tools.iter().any(|tool| tool.name() == name),
         ))
     }
 }

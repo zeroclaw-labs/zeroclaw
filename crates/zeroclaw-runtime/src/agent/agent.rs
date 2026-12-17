@@ -588,7 +588,7 @@ pub struct Agent {
     agent_workspace_dir: std::path::PathBuf,
     identity_config: zeroclaw_config::schema::IdentityConfig,
     interaction_context: Option<InteractionContext>,
-    skills: Vec<crate::skills::Skill>,
+    skills: Vec<crate::ports::skills::Skill>,
     skills_prompt_mode: zeroclaw_config::schema::SkillsPromptInjectionMode,
     auto_save: bool,
     memory_session_id: Option<String>,
@@ -884,7 +884,7 @@ pub struct AgentBuilder {
     agent_workspace_dir: Option<std::path::PathBuf>,
     identity_config: Option<zeroclaw_config::schema::IdentityConfig>,
     interaction_context: Option<InteractionContext>,
-    skills: Option<Vec<crate::skills::Skill>>,
+    skills: Option<Vec<crate::ports::skills::Skill>>,
     skills_prompt_mode: Option<zeroclaw_config::schema::SkillsPromptInjectionMode>,
     auto_save: Option<bool>,
     memory_session_id: Option<String>,
@@ -1108,7 +1108,7 @@ impl AgentBuilder {
         self
     }
 
-    pub fn skills(mut self, skills: Vec<crate::skills::Skill>) -> Self {
+    pub fn skills(mut self, skills: Vec<crate::ports::skills::Skill>) -> Self {
         self.skills = Some(skills);
         self
     }
@@ -3554,7 +3554,7 @@ impl Agent {
             origin.principal(),
         )?;
         let skills = if construction == crate::composition::RegistryConstruction::NativeCompat {
-            crate::skills::load_skills_for_agent_from_config(config, agent_alias)
+            crate::ports::skills::skill_port().load_skills_for_agent(config, agent_alias)
         } else {
             Vec::new()
         };

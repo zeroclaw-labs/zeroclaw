@@ -14,47 +14,7 @@ use zeroclaw_config::policy::ShellTarget;
 /// its SKILL.toml `[[tools]]` entry.
 const SKILL_SHELL_TIMEOUT_SECS: u64 = 60;
 
-const MAX_TOOL_NAME_LEN: usize = 64;
-
-fn is_name_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
-}
-
-/// Dependency-free, build-stable 64-bit FNV-1a hash, rendered as 16 hex chars.
-/// Used only to disambiguate names that had to be altered. A bounded 64-bit
-/// hash reduces accidental collisions among sanitized names; it is not a
-/// uniqueness proof and cannot make the mapping injective.
-fn short_hash(s: &str) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in s.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{h:016x}")
-}
-
-pub(crate) fn composed_tool_name(skill_name: &str, tool_name: &str) -> String {
-    sanitize_tool_name(&format!("{skill_name}__{tool_name}"))
-}
-
-fn sanitize_tool_name(raw: &str) -> String {
-    let already_valid =
-        !raw.is_empty() && raw.len() <= MAX_TOOL_NAME_LEN && raw.chars().all(is_name_char);
-    if already_valid {
-        return raw.to_string();
-    }
-
-    let mapped: String = raw
-        .chars()
-        .map(|c| if is_name_char(c) { c } else { '_' })
-        .collect();
-
-    // Reserve room for `_<16 hex>` so the disambiguating hash always survives.
-    let suffix = format!("_{}", short_hash(raw));
-    let budget = MAX_TOOL_NAME_LEN - suffix.len();
-    let head: String = mapped.chars().take(budget).collect();
-    format!("{head}{suffix}")
-}
+pub(crate) use crate::ports::skills::composed_tool_name;
 
 /// Name of the environment variable that carries the in-flight session key
 /// into skill shell tools.
@@ -200,7 +160,7 @@ impl Tool for SkillShellTool {
             });
         }
 
-        if let Some(error) = super::runtime_command_error::memory_watchdog_support_error(
+        if let Some(error) = crate::tools::runtime_command_error::memory_watchdog_support_error(
             self.security.shell_max_memory_mb,
             self.runtime.name(),
             "none",
@@ -221,9 +181,9 @@ impl Tool for SkillShellTool {
                 return Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
-                    error: Some(super::runtime_command_error::format_runtime_command_error(
-                        &e,
-                    )),
+                    error: Some(
+                        crate::tools::runtime_command_error::format_runtime_command_error(&e),
+                    ),
                 });
             }
         };
@@ -251,7 +211,7 @@ impl Tool for SkillShellTool {
             cmd.env(SESSION_ID_ENV_VAR, session_id);
         }
 
-        Ok(super::shell::run_shell_command(
+        Ok(crate::tools::shell::run_shell_command(
             cmd,
             self.timeout_secs,
             self.security.shell_max_memory_mb,
@@ -274,15 +234,6 @@ pub struct SkillBuiltinTool {
     advertised_schema: Arc<serde_json::Value>,
 }
 
-/// Assembly-local identity of the one pipeline that has not been shared yet.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SlotId(pub(crate) usize);
-
-pub(crate) enum TargetRef {
-    Existing(Arc<dyn Tool>),
-    Pipeline(SlotId),
-}
-
 /// Constructor metadata only: this cannot execute or escape as a `Tool`.
 pub(crate) struct PreparedSkillBuiltin {
     pub(crate) tool_name: String,
@@ -291,12 +242,18 @@ pub(crate) struct PreparedSkillBuiltin {
     advertised_schema: Arc<serde_json::Value>,
 }
 
-pub(crate) enum PreparedSkill {
-    Ready(Box<dyn Tool>),
-    Elevated {
-        prepared: PreparedSkillBuiltin,
-        target: TargetRef,
-    },
+impl crate::ports::skills::PreparedElevatedTool for PreparedSkillBuiltin {
+    fn tool_name(&self) -> &str {
+        &self.tool_name
+    }
+
+    fn spec(&self) -> zeroclaw_api::tool::ToolSpec {
+        PreparedSkillBuiltin::spec(self)
+    }
+
+    fn bind(self: Box<Self>, target: Arc<dyn Tool>) -> Box<dyn Tool> {
+        Box::new((*self).bind(target))
+    }
 }
 
 impl SkillBuiltinTool {
