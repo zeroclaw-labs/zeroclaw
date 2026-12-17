@@ -4,9 +4,13 @@ use zeroclaw_api::runtime_traits::RuntimeAdapter;
 use zeroclaw_config::policy::{CommandShell, ShellTarget};
 use zeroclaw_config::schema::{Config, CronShellOutputFormat};
 
+mod port;
 mod schedule;
 mod store;
+pub mod tools;
 mod types;
+
+pub(crate) use port::default_cron_runtime_port;
 
 #[cfg(feature = "plugins-wasm")]
 pub mod outbox;
@@ -14,6 +18,10 @@ pub mod scheduler;
 
 pub use schedule::{
     next_run_for_schedule, normalize_expression, schedule_cron_expression, validate_schedule,
+};
+pub(crate) use store::{
+    JobSnapshot, add_agent_job_bound, job_conversation_binding, job_snapshot_for_agent,
+    list_job_snapshots_by_agent,
 };
 pub use store::{
     RunOutcomes, RunProvenance, add_agent_job, all_overdue_jobs, claim_job, claim_job_for_agent,
@@ -24,7 +32,6 @@ pub use store::{
     reschedule_after_run_with_status, resolve_job_id_or_name, skip_missed_run,
     sync_declarative_jobs, update_job, update_job_for_agent, update_job_reassigning_owner,
 };
-pub(crate) use store::{add_agent_job_bound, job_conversation_binding};
 pub(crate) use store::{finish_agent_claim, update_job_authorized};
 #[cfg(test)]
 pub(crate) use store::{

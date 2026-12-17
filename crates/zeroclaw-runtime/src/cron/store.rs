@@ -342,11 +342,59 @@ pub(crate) fn job_conversation_binding(
     })?
     .flatten()
     .flatten();
+    parse_conversation_binding(stored)
+}
+
+fn parse_conversation_binding(stored: Option<String>) -> Result<Option<ConversationBinding>> {
     stored
         .map(|raw| {
             serde_json::from_str(&raw).context("Stored cron job conversation binding is invalid")
         })
         .transpose()
+}
+
+/// A job and the conversation binding stored beside it, read by one statement.
+/// Whoever decides who may read the job's `last_output` must judge it by this
+/// binding: one read later may already have been cleared together with the
+/// stored output, while the copy in `job` still holds it.
+pub(crate) struct JobSnapshot {
+    pub(crate) job: CronJob,
+    /// `Err` when a stored binding does not parse: the job is bound, but to
+    /// nothing this build can resolve.
+    pub(crate) binding: Result<Option<ConversationBinding>>,
+}
+
+fn map_job_snapshot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobSnapshot> {
+    Ok(JobSnapshot {
+        job: map_cron_job_row(row)?,
+        binding: parse_conversation_binding(row.get("conversation_binding")?),
+    })
+}
+
+/// One job owned by `agent_alias`, with its binding. `Ok(None)` when the agent
+/// owns no such job.
+pub(crate) fn job_snapshot_for_agent(
+    config: &Config,
+    job_id: &str,
+    agent_alias: &str,
+) -> Result<Option<JobSnapshot>> {
+    let snapshot = with_read_connection(config, |conn| {
+        conn.query_row(
+            "SELECT id, expression, command, schedule, job_type, prompt, name, session_target, model,
+                     enabled, delivery, delete_after_run, created_at, next_run, last_run, last_status, last_output,
+                     allowed_tools, source, uses_memory, agent_alias, shell_output_format, conversation_binding
+             FROM cron_jobs WHERE id = ?1 AND agent_alias = ?2",
+            params![job_id, agent_alias],
+            map_job_snapshot_row,
+        )
+        .optional()
+        .context("Failed to read cron job with its conversation binding")
+    })?
+    .flatten();
+    Ok(snapshot.map(|mut snapshot| {
+        resolve_declarative_shell_output_format(config, &mut snapshot.job);
+        snapshot
+    }))
 }
 
 pub fn list_jobs(config: &Config) -> Result<Vec<CronJob>> {
@@ -570,19 +618,30 @@ pub fn remove_job(config: &Config, id: &str) -> Result<()> {
 /// Cron jobs owned by `agent_alias`, for the agent-deletion export-then-delete
 /// archive
 pub fn list_jobs_by_agent(config: &Config, agent_alias: &str) -> Result<Vec<CronJob>> {
+    Ok(list_job_snapshots_by_agent(config, agent_alias)?
+        .into_iter()
+        .map(|snapshot| snapshot.job)
+        .collect())
+}
+
+/// [`list_jobs_by_agent`], each job with the binding stored beside it.
+pub(crate) fn list_job_snapshots_by_agent(
+    config: &Config,
+    agent_alias: &str,
+) -> Result<Vec<JobSnapshot>> {
     let Some(jobs) = with_read_connection(config, |conn| {
         let mut stmt = conn.prepare(
             "SELECT id, expression, command, schedule, job_type, prompt, name, session_target, model,
                      enabled, delivery, delete_after_run, created_at, next_run, last_run, last_status, last_output,
-                     allowed_tools, source, uses_memory, agent_alias, shell_output_format
+                     allowed_tools, source, uses_memory, agent_alias, shell_output_format, conversation_binding
              FROM cron_jobs WHERE agent_alias = ?1 ORDER BY next_run ASC",
         )?;
-        let rows = stmt.query_map(params![agent_alias], map_cron_job_row)?;
+        let rows = stmt.query_map(params![agent_alias], map_job_snapshot_row)?;
         let mut jobs = Vec::new();
         for row in rows {
-            let mut job = row?;
-            resolve_declarative_shell_output_format(config, &mut job);
-            jobs.push(job);
+            let mut snapshot = row?;
+            resolve_declarative_shell_output_format(config, &mut snapshot.job);
+            jobs.push(snapshot);
         }
         Ok(jobs)
     })?
@@ -2646,7 +2705,7 @@ fn apply_schema_and_migrations(conn: &Connection, config: &Config) -> Result<()>
     // In-flight execution lock: RFC3339 timestamp of when a run claimed this job,
     // or NULL when idle. `due_jobs`/`all_overdue_jobs` skip locked rows so a job that
     // runs longer than the poll interval cannot be launched again while still in
-    // flight (see `claim_job`/`release_job` and
+    // flight (see `claim_job`/`release_job`).
     add_column_if_missing(conn, "cron_jobs", "locked_at", "TEXT")?;
     // Agent-triggered claims also carry an opaque per-execution token. Startup
     // recovery preserves only tokens whose manual-run guards are still live in
@@ -3156,6 +3215,118 @@ mod tests {
         claim_job_in_config(&mut config, "test-agent", true, &[]);
         std::fs::create_dir_all(&config.data_dir).unwrap();
         config
+    }
+
+    #[test]
+    fn chronology_baseline_historical_job_timestamps_round_trip() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_shell_job(
+            &config,
+            "test-agent",
+            None,
+            Schedule::Every { every_ms: 300_000 },
+            "echo ok",
+            None,
+        )
+        .unwrap();
+        with_initialized_connection(&config, |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET schedule = ?1, created_at = ?2, next_run = ?3,
+                 last_run = NULL WHERE id = ?4",
+                params![
+                    r#"{"kind":"at","at":"2025-01-02T09:15:00.123456+05:45"}"#,
+                    "2025-01-01T09:15:00-03:30",
+                    "2025-01-02T09:15:00.123456+05:45",
+                    job.id,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO cron_runs (job_id, started_at, finished_at, status)
+                 VALUES (?1, ?2, ?3, 'ok')",
+                params![
+                    job.id,
+                    "2025-01-01T09:00:00.001-03:30",
+                    "2025-01-01T12:30:01.002Z",
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let reopened = test_config(&tmp);
+        let job = get_job(&reopened, &job.id).unwrap();
+        assert_eq!(job.created_at.to_rfc3339(), "2025-01-01T12:45:00+00:00");
+        assert_eq!(
+            job.next_run.to_rfc3339(),
+            "2025-01-02T03:30:00.123456+00:00"
+        );
+        assert_eq!(job.last_run, None);
+        assert_eq!(
+            serde_json::to_value(&job.schedule).unwrap(),
+            serde_json::json!({"kind": "at", "at": "2025-01-02T03:30:00.123456Z"})
+        );
+        let round_trip: CronJob =
+            serde_json::from_value(serde_json::to_value(&job).unwrap()).unwrap();
+        assert_eq!(round_trip.schedule, job.schedule);
+        assert_eq!(round_trip.created_at, job.created_at);
+        assert_eq!(round_trip.next_run, job.next_run);
+        assert_eq!(round_trip.last_run, job.last_run);
+        let runs = list_runs(&reopened, &job.id, 1).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            runs[0].started_at.to_rfc3339(),
+            "2025-01-01T12:30:00.001+00:00"
+        );
+        assert_eq!(
+            runs[0].finished_at.to_rfc3339(),
+            "2025-01-01T12:30:01.002+00:00"
+        );
+    }
+
+    #[test]
+    fn chronology_baseline_next_run_survives_reopening_store() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_shell_job(
+            &config,
+            "test-agent",
+            None,
+            Schedule::Every { every_ms: 300_000 },
+            "echo ok",
+            None,
+        )
+        .unwrap();
+        with_initialized_connection(&config, |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET expression = ?1, schedule = ?2, next_run = ?3 WHERE id = ?4",
+                params![
+                    "30 2 * * *",
+                    r#"{"kind":"cron","expr":"30 2 * * *","tz":"America/New_York"}"#,
+                    "2025-03-08T07:30:00+00:00",
+                    job.id,
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let job = get_job(&config, &job.id).unwrap();
+        let restart = "2025-03-09T06:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        // The startup catch-up path writes the next real wall-clock occurrence.
+        skip_missed_run(&config, &job, restart).unwrap();
+        drop(config);
+
+        let reopened = test_config(&tmp);
+        let persisted = get_job(&reopened, &job.id).unwrap();
+        assert_eq!(persisted.next_run.to_rfc3339(), "2025-03-10T06:30:00+00:00");
+        assert!(
+            due_jobs(&reopened, persisted.next_run - ChronoDuration::seconds(1))
+                .unwrap()
+                .is_empty()
+        );
+        let due = due_jobs(&reopened, persisted.next_run).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, job.id);
     }
 
     #[test]

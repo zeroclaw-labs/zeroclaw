@@ -81,7 +81,8 @@ pub async fn consolidate_turn(
             .take_while(|&i| i <= 4000)
             .last()
             .unwrap_or(0);
-        format!("{}…", &turn_text[..end])
+        let head = turn_text.split_at_checked(end).map_or("", |(head, _)| head);
+        format!("{head}…")
     } else {
         turn_text.clone()
     };
@@ -459,7 +460,10 @@ fn parse_consolidation_response(raw: &str, fallback_text: &str) -> Consolidation
                 .take_while(|&i| i <= 200)
                 .last()
                 .unwrap_or(0);
-            format!("{}…", &fallback_text[..end])
+            let head = fallback_text
+                .split_at_checked(end)
+                .map_or("", |(head, _)| head);
+            format!("{head}…")
         } else {
             fallback_text.to_string()
         };

@@ -567,7 +567,7 @@ pub async fn handle_sop_decide(
                 // Route through the broker (membership + quorum), not `resolve_gate`
                 // directly, otherwise this authoring surface would
                 // clear a policied approval gate without enforcing group membership or
-                // quorum. With no `[sop.approval]` policy this is exactly `resolve_gate`.
+                // quorum.
                 match guard.resolve_via_broker_deferred(&run_id, decision, principal) {
                     Ok(outcome @ BrokerOutcome::Resolved(ResolveOutcome::Resumed(_))) => {
                         resolved_outcome = Some(outcome);

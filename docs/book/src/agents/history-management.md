@@ -125,6 +125,46 @@ logs only, without the breadcrumb or `HistoryTrimmed` event. This path serves
 interactive use as well as one-shot and non-interactive daemon, cron, subagent,
 and SOP callers.
 
+## Summary compaction
+
+With `context_compression.enabled = true` in the runtime profile, the oldest
+turns are summarized instead of dropped. After a turn's final answer, if the
+provider-reported input tokens (or the estimate, whichever is larger; the
+estimate alone when the response carries no usage) reach `threshold_ratio` of
+the token budget, the runtime:
+
+1. Keeps the newest turns that fit within 80% of that threshold, after reserving
+   room for the system prompt, tool schemas and the summary. The newest turn is
+   always kept. When the provider reports more tokens than the estimate, the
+   kept tail shrinks in proportion.
+2. Sends the older whole turns to the turn's own model as a plain-text
+   transcript, with no tool definitions, so every provider accepts it. Tool
+   results are cut to `tool_result_retrim_chars`, and the transcript is limited
+   to its newest `source_max_chars`. The summarizer is told to treat the
+   transcript as data, not instructions.
+3. Replaces those turns with one summary row in the breadcrumb slot. A later
+   compaction passes the existing summary back as `<previous-summary>` so the
+   model updates it rather than starting over; there is never more than one
+   summary row. The summary is capped at `summary_max_chars`.
+4. Emits `HistoryTrimmed` with the summarized reason.
+
+The summary call is metered and budget-gated like any other model call, honors
+turn cancellation, and gives up after `timeout_secs` (`0` disables the
+deadline). If it fails, times out, is cancelled or returns nothing, history is
+left unchanged and the regular token-budget trim runs as before. That trim
+always runs after compaction and remains the hard bound.
+
+When the token budget is `0`, the threshold applies to the model's configured
+context window; with an unknown window compaction does not run.
+
+Compaction applies to structured agent sessions and the interactive CLI, which
+both keep the rewritten history for the next turn. Channel conversations,
+one-shot runs and other callers rebuild history from their own stores, so they
+keep whole-turn trimming only. `protect_first_n`, `protect_last_n`,
+`max_passes`, `summary_provider`, `identifier_policy` and
+`tool_result_trim_exempt` are not read; setting them produces a
+`context_compression_unsupported` warning.
+
 ## Tool context retention
 
 `keep_tool_context_turns` (runtime profile, default `2`) is the number of
@@ -216,12 +256,13 @@ way:
   the agent's cron tools show it only there. `cron_runs` leaves out the
   output of every run tied to a conversation (any `persistence` other than
   `not_bound`) and marks it `output_withheld`, unless the call is made from
-  the conversation the job is bound to. `cron_list` does the same for a bound
-  job's `last_output` and marks it `last_output_withheld`. When a job loses
-  its binding, its `last_output` is cleared, and the output of its earlier
-  bound runs stays withheld from every conversation. A run that started
-  before the binding was removed leaves no `last_output` behind. Status,
-  timing and the outcome fields stay visible everywhere. Rescheduling or
+  the conversation the job is bound to. `cron_list` and the answer of
+  `cron_update` do the same for a bound job's `last_output` and mark it
+  `last_output_withheld`. When a job loses its binding, its `last_output` is
+  cleared, and the output of its earlier bound runs stays withheld from every
+  conversation. A run that started before the binding was removed leaves no
+  `last_output` behind. Status, timing and the outcome fields stay visible
+  everywhere. Rescheduling or
   resuming a bound job from elsewhere keeps the binding and can make it run
   sooner, but its output still reaches only the conversation and the job's
   delivery target. The operator surfaces (the CLI, the gateway cron API and
