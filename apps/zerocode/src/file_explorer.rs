@@ -15,7 +15,7 @@ use ratatui::{
     widgets::{Clear, List, ListItem, ListState, Paragraph},
 };
 
-use crate::theme;
+use crate::{display_width, theme};
 
 // ── Types ────────────────────────────────────────────────────────
 
@@ -565,13 +565,8 @@ impl FileExplorerState {
 
         f.render_widget(Clear, overlay_area);
 
-        // Title: current path.
-        let cwd_display = self.cwd.display().to_string();
-        let title = if cwd_display.len() > 50 {
-            format!(" ...{} ", &cwd_display[cwd_display.len() - 47..])
-        } else {
-            format!(" {cwd_display} ")
-        };
+        // Budget terminal cells for the path after the borders and title padding.
+        let title = path_title(&self.cwd.display().to_string(), overlay_area.width);
 
         let block = theme::modal_block(&title);
 
@@ -665,6 +660,27 @@ impl crate::widgets::HelpContext for FileExplorerState {
     }
 }
 
+fn path_title(path: &str, overlay_width: u16) -> String {
+    let width = usize::from(overlay_width.saturating_sub(4)).min(50);
+    if width == 0 {
+        return String::new();
+    }
+    if display_width::display_width(path) <= width {
+        return format!(" {path} ");
+    }
+
+    let mut remaining = width - 1; // Leading ellipsis.
+    let mut start = path.len();
+    for (offset, _, grapheme_width) in display_width::grapheme_widths(path).rev() {
+        if grapheme_width > remaining {
+            break;
+        }
+        remaining -= grapheme_width;
+        start = offset;
+    }
+    format!(" …{} ", &path[start..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -675,6 +691,26 @@ mod tests {
         let state = FileExplorerState::new(tmp.clone());
         assert_eq!(state.cwd, tmp);
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn narrow_overlay_keeps_the_end_of_a_unicode_directory_visible() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(format!("{}-notes", "資料".repeat(14)));
+        std::fs::create_dir(&path).unwrap();
+        let mut state = FileExplorerState::new(path.clone());
+        let mut terminal = Terminal::new(TestBackend::new(64, 24)).unwrap();
+        terminal.draw(|f| state.render(f, f.area())).unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let shows_suffix = buffer.content.chunks(64).any(|row| {
+            let text: String = row.iter().map(|cell| cell.symbol()).collect();
+            text.contains("┌ …") && text.contains("-notes ") && text.contains('┐')
+        });
+        assert!(shows_suffix, "expected a clipped path with its end visible");
+        assert_eq!(state.cwd, path);
     }
 
     #[test]

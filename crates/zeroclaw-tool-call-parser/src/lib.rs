@@ -2,7 +2,16 @@
 
 use regex::Regex;
 use std::{collections::HashSet, sync::LazyLock};
+
 pub use zeroclaw_api::model_provider::strip_think_tags;
+
+pub mod protocol_detect;
+pub mod stream_guard;
+
+pub use stream_guard::{
+    ProtocolSuppressionDiagnostic, StreamTerminalMarkerStripper, StreamTextGuard,
+    StreamThinkTagStripper,
+};
 
 /// A single parsed tool call extracted from LLM output.
 #[derive(Debug, Clone)]
@@ -37,8 +46,8 @@ fn parse_arguments_value(raw: Option<&serde_json::Value>) -> serde_json::Value {
 /// stripped from final response text. This is the single source of truth for
 /// the marker vocabulary, shared by the non-streaming
 /// [`strip_trailing_terminal_markers`] helper and the streaming state machine
-/// (`zeroclaw-runtime`'s `StreamTerminalMarkerStripper`) so a vocabulary or
-/// matching-rule change cannot drift one path.
+/// (`StreamTerminalMarkerStripper`) so a vocabulary or matching-rule change
+/// cannot drift one path.
 ///
 /// Order matters: longer spellings must precede shorter ones so a suffix check
 /// matches the most specific marker first.
@@ -1485,6 +1494,93 @@ fn parse_xml_attribute_tool_calls(response: &str) -> Vec<ParsedToolCall> {
     calls
 }
 
+/// LFM / chat-template tool calls wrapped in special tokens, e.g.
+/// `<|tool_call_start|>[file_read(path='/tmp/x')]<|tool_call_end|>`.
+/// Models emit this when tools were described in the prompt rather than as a
+/// native `tools` array; the text-fallback path must still execute them.
+fn parse_special_token_tool_calls(response: &str) -> Vec<ParsedToolCall> {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)<\|tool_call_start\|>(.*?)<\|tool_call_end\|>")
+            .expect("SPECIAL_TOKEN_TOOL_CALL_RE regex must compile")
+    });
+    let mut calls = Vec::new();
+    for cap in RE.captures_iter(response) {
+        let mut inner = cap.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+        if inner.starts_with('[') && inner.ends_with(']') && inner.len() >= 2 {
+            inner = inner[1..inner.len() - 1].trim();
+        }
+        let segments = split_top_level_function_calls(inner);
+        let mut segment_calls = Vec::with_capacity(segments.len());
+        let mut ok = true;
+        for segment in segments {
+            match parse_glm_shortened_body(segment) {
+                Some(call) => segment_calls.push(call),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        // Only consume the envelope when every listed call parsed cleanly.
+        if ok && !segment_calls.is_empty() {
+            calls.extend(segment_calls);
+        }
+    }
+    calls
+}
+
+/// Split `file_read(...), file_read(...)` on top-level commas outside quotes
+/// and parentheses so a list envelope yields every call, not only the first.
+fn split_top_level_function_calls(inner: &str) -> Vec<&str> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, ch) in trimmed.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                let part = trimmed[start..i].trim();
+                if !part.is_empty() {
+                    parts.push(part);
+                }
+                start = i + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = trimmed[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    if parts.is_empty() {
+        vec![trimmed]
+    } else {
+        parts
+    }
+}
+
 fn parse_perl_style_tool_calls(response: &str) -> Vec<ParsedToolCall> {
     let mut calls = Vec::new();
 
@@ -1724,6 +1820,108 @@ fn default_param_for_tool(tool: &str) -> &'static str {
     }
 }
 
+/// Parse `key="value"` / `key='value'` / `key=bare` pairs from a function-style
+/// argument list. Escaped quotes inside strings are preserved. Bare values keep
+/// JSON types (`10` stays a number). Incomplete or malformed input returns
+/// `None` instead of a partial argument object.
+fn parse_function_style_kwargs(
+    value_part: &str,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let mut args = serde_json::Map::new();
+    let mut rest = value_part.trim();
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if rest.is_empty() {
+            break;
+        }
+        let Some(eq_pos) = rest.find('=') else {
+            // Trailing junk after a complete arg list is a parse failure.
+            return None;
+        };
+        let key = rest[..eq_pos]
+            .trim()
+            .trim_matches(|c: char| c == ',' || c == ';');
+        if key.is_empty() || !key.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return None;
+        }
+        let after_eq = rest[eq_pos + 1..].trim_start();
+        let (value, consumed) =
+            if let Some(quote) = after_eq.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                let body = &after_eq[quote.len_utf8()..];
+                let mut out = String::new();
+                let mut chars = body.char_indices();
+                let mut end_byte = None;
+                while let Some((i, ch)) = chars.next() {
+                    if ch == '\\' {
+                        match chars.next() {
+                            Some((_, '"')) => out.push('"'),
+                            Some((_, '\'')) => out.push('\''),
+                            Some((_, '\\')) => out.push('\\'),
+                            Some((_, '/')) => out.push('/'),
+                            Some((_, 'b')) => out.push('\u{0008}'),
+                            Some((_, 'f')) => out.push('\u{000c}'),
+                            Some((_, 'n')) => out.push('\n'),
+                            Some((_, 'r')) => out.push('\r'),
+                            Some((_, 't')) => out.push('\t'),
+                            Some((_, other)) => {
+                                // Preserve unknown escapes instead of dropping the slash.
+                                out.push('\\');
+                                out.push(other);
+                            }
+                            None => return None, // dangling backslash
+                        }
+                        continue;
+                    }
+                    if ch == quote {
+                        end_byte = Some(i);
+                        break;
+                    }
+                    out.push(ch);
+                }
+                let Some(end) = end_byte else {
+                    return None; // unclosed quote
+                };
+                (
+                    serde_json::Value::String(out),
+                    quote.len_utf8() + end + quote.len_utf8(),
+                )
+            } else {
+                let end = after_eq.find(',').unwrap_or(after_eq.len());
+                let raw = after_eq[..end].trim();
+                if raw.is_empty() {
+                    return None;
+                }
+                let value = parse_bare_kwarg_value(raw);
+                (value, end)
+            };
+        args.insert(key.to_string(), value);
+        // Attribute style uses spaces between pairs (`channel="a" message="b"`);
+        // function style uses commas. Both are fine — the next loop iteration
+        // trims whitespace/commas, and non-key junk fails the key=/`=` checks.
+        rest = after_eq[consumed..].trim_start();
+    }
+    if args.is_empty() { None } else { Some(args) }
+}
+
+fn parse_bare_kwarg_value(raw: &str) -> serde_json::Value {
+    match raw {
+        "true" => serde_json::Value::Bool(true),
+        "false" => serde_json::Value::Bool(false),
+        "null" => serde_json::Value::Null,
+        _ => {
+            if let Ok(n) = raw.parse::<i64>() {
+                serde_json::Value::Number(n.into())
+            } else if let Ok(n) = raw.parse::<f64>() {
+                serde_json::Number::from_f64(n)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or_else(|| serde_json::Value::String(raw.to_string()))
+            } else {
+                serde_json::Value::String(raw.to_string())
+            }
+        }
+    }
+}
+
 fn parse_glm_shortened_body(body: &str) -> Option<ParsedToolCall> {
     let body = body.trim();
     if body.is_empty() {
@@ -1741,8 +1939,11 @@ fn parse_glm_shortened_body(body: &str) -> Option<ParsedToolCall> {
     // Check attribute-style FIRST: `tool_name key="value" />`
     // Must come before `>` check because `/>` contains `>` and would
     // misparse the tool name in the first branch.
-    let (tool_raw, value_part) = if let Some((tool, args)) = function_style {
-        (tool, args)
+    // `allow_kwargs`: parenthesized function style and attribute style may use
+    // key=value pairs. The raw `tool>value` form must stay on the single-value
+    // path even when the value contains `=` (e.g. `shell>FOO=bar env`).
+    let (tool_raw, value_part, allow_kwargs) = if let Some((tool, args)) = function_style {
+        (tool, args, true)
     } else if body.contains("=\"") {
         // Attribute-style: split at first whitespace to get tool name
         let split_pos = body.find(|c: char| c.is_whitespace()).unwrap_or(body.len());
@@ -1753,7 +1954,7 @@ fn parse_glm_shortened_body(body: &str) -> Option<ParsedToolCall> {
             .trim_end_matches('>')
             .trim_end_matches('/')
             .trim();
-        (tool, attrs)
+        (tool, attrs, true)
     } else {
         let gt_pos = body.find('>')?;
         // GLM shortened: `tool_name>value`
@@ -1761,7 +1962,7 @@ fn parse_glm_shortened_body(body: &str) -> Option<ParsedToolCall> {
         let value = body[gt_pos + 1..].trim();
         // Strip trailing self-close markers that some models emit
         let value = value.trim_end_matches("/>").trim_end_matches('/').trim();
-        (tool, value)
+        (tool, value, false)
     };
 
     // Validate tool name: must be alphanumeric + underscore only
@@ -1772,40 +1973,15 @@ fn parse_glm_shortened_body(body: &str) -> Option<ParsedToolCall> {
 
     let tool_name = map_tool_name_alias(tool_raw);
 
-    // Try attribute-style: `key="value" key2="value2"`
-    if value_part.contains("=\"") {
-        let mut args = serde_json::Map::new();
-        // Simple attribute parser: key="value" pairs
-        let mut rest = value_part;
-        while let Some(eq_pos) = rest.find("=\"") {
-            let key_start = rest[..eq_pos]
-                .rfind(|c: char| c.is_whitespace())
-                .map(|p| p + 1)
-                .unwrap_or(0);
-            let key = rest[key_start..eq_pos]
-                .trim()
-                .trim_matches(|c: char| c == ',' || c == ';');
-            let after_quote = &rest[eq_pos + 2..];
-            if let Some(end_quote) = after_quote.find('"') {
-                let value = &after_quote[..end_quote];
-                if !key.is_empty() {
-                    args.insert(
-                        key.to_string(),
-                        serde_json::Value::String(value.to_string()),
-                    );
-                }
-                rest = &after_quote[end_quote + 1..];
-            } else {
-                break;
-            }
-        }
-        if !args.is_empty() {
-            return Some(ParsedToolCall {
-                name: tool_name.to_string(),
-                arguments: serde_json::Value::Object(args),
-                tool_call_id: None,
-            });
-        }
+    // Try attribute / kwargs style: key="value", key='value', or key=bare.
+    // When the call looks like named arguments, a parse failure must reject the
+    // whole call — do not reinterpret broken kwargs as a raw single value.
+    if allow_kwargs && value_part.contains('=') {
+        return parse_function_style_kwargs(value_part).map(|args| ParsedToolCall {
+            name: tool_name.to_string(),
+            arguments: serde_json::Value::Object(args),
+            tool_call_id: None,
+        });
     }
 
     // Try YAML-style multi-line: each line is `key: value`
@@ -2087,14 +2263,78 @@ fn range_hits_rejected_span(rejected: &[std::ops::Range<usize>], start: usize, e
         .any(|span| !span.is_empty() && start < span.end && span.start < end)
 }
 
+/// Find the end byte offset of one or more valid top-level JSON objects/arrays
+/// starting at the beginning of `input` (skipping Unicode whitespace between
+/// values). Each value is parsed with `serde_json::Deserializer` so malformed
+/// payloads with stray quotes can never resync across a subsequent `<tool_call>`
+/// block and merge or drop calls. An incomplete or invalid trailing value does
+/// not invalidate earlier valid values.
+fn find_json_values_extent(input: &str) -> Option<usize> {
+    let mut pos = 0;
+    let mut last_complete = None;
+
+    loop {
+        let rest = &input[pos..];
+        let trimmed = rest.trim_start();
+        pos = input.len() - trimmed.len();
+        if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+            break;
+        }
+
+        let mut stream =
+            serde_json::Deserializer::from_str(trimmed).into_iter::<serde_json::Value>();
+        match stream.next() {
+            Some(Ok(_)) => {
+                let consumed = stream.byte_offset();
+                if consumed == 0 {
+                    break;
+                }
+                pos += consumed;
+                last_complete = Some(pos);
+            }
+            _ => break,
+        }
+    }
+
+    last_complete
+}
+
+/// Locate the earliest tag from `tags` in `input` while keeping quoted close
+/// tags inside valid leading JSON values inert.
+///
+/// Advances past any leading valid JSON objects/arrays via
+/// [`find_json_values_extent`], then searches textually from that offset:
+/// - Quoted `</tool_call>` inside valid JSON string arguments stays inert on
+///   both closed and unclosed wrappers.
+/// - Prose containing a stray `"` between a valid JSON value and the real close
+///   tag still matches the close tag.
+/// - Malformed or incomplete payloads stop advancing at the last valid value
+///   (or offset `0` if the first value is invalid) so recovery paths such as
+///   `parse_malformed_file_write_call` operate on their own bounded block and
+///   never merge or drop adjacent calls.
+fn find_first_tag_json_aware<'a>(input: &str, tags: &'a [&'a str]) -> Option<(usize, &'a str)> {
+    let start = find_json_values_extent(input).unwrap_or(0);
+    find_first_tag(&input[start..], tags).map(|(rel, tag)| (start + rel, tag))
+}
+
+/// Locate `close_tag` in `input` while keeping quoted close tags inside any
+/// leading valid JSON objects or arrays inert.
+fn find_close_tag_json_aware(input: &str, close_tag: &str) -> Option<usize> {
+    find_first_tag_json_aware(input, &[close_tag]).map(|(idx, _)| idx)
+}
+
 pub fn parse_tool_calls(response: &str) -> (String, Vec<ParsedToolCall>) {
     // Strip `<think>...</think>` blocks before parsing.  Qwen and other
     // reasoning models embed chain-of-thought inline in the response text;
     // these tags can interfere with `<tool_call>` extraction and must be
     // removed first.
     let cleaned = strip_think_tags(response);
-    let response = cleaned.as_str();
+    parse_tool_calls_from_text(&cleaned)
+}
 
+/// Parse tool-call envelopes without removing textual reasoning. Callers that
+/// own model-specific reasoning policy sanitize the text before this boundary.
+pub fn parse_tool_calls_from_text(response: &str) -> (String, Vec<ParsedToolCall>) {
     let mut text_parts = Vec::new();
     let mut calls = Vec::new();
     let mut remaining = response;
@@ -2194,7 +2434,7 @@ pub fn parse_tool_calls(response: &str) -> (String, Vec<ParsedToolCall>) {
         };
 
         let after_open = &remaining[start + open_tag.len()..];
-        if let Some(close_idx) = after_open.find(close_tag) {
+        if let Some(close_idx) = find_close_tag_json_aware(after_open, close_tag) {
             let inner = &after_open[..close_idx];
             let mut parsed_any = false;
 
@@ -2240,7 +2480,8 @@ pub fn parse_tool_calls(response: &str) -> (String, Vec<ParsedToolCall>) {
             // Matching close tag not found — try cross-alias close tags first.
             // Models sometimes mix open/close tag aliases (e.g. <tool_call>...</invoke>).
             let mut resolved = false;
-            if let Some((cross_idx, cross_tag)) = find_first_tag(after_open, &TOOL_CALL_CLOSE_TAGS)
+            if let Some((cross_idx, cross_tag)) =
+                find_first_tag_json_aware(after_open, &TOOL_CALL_CLOSE_TAGS)
             {
                 let inner = &after_open[..cross_idx];
                 let mut parsed_any = false;
@@ -2473,6 +2714,23 @@ pub fn parse_tool_calls(response: &str) -> (String, Vec<ParsedToolCall>) {
                     }
                 }
             }
+            if !cleaned_text.trim().is_empty() {
+                text_parts.push(cleaned_text.trim().to_string());
+            }
+            remaining = "";
+        }
+    }
+
+    if calls.is_empty() {
+        let special_calls = parse_special_token_tool_calls(remaining);
+        if !special_calls.is_empty() {
+            // Drop every special-token envelope from the visible text.
+            static STRIP_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?s)<\|tool_call_start\|>.*?<\|tool_call_end\|>")
+                    .expect("SPECIAL_TOKEN_STRIP_RE regex must compile")
+            });
+            let cleaned_text = STRIP_RE.replace_all(remaining, "").to_string();
+            calls.extend(special_calls);
             if !cleaned_text.trim().is_empty() {
                 text_parts.push(cleaned_text.trim().to_string());
             }
@@ -2725,6 +2983,20 @@ pub fn build_native_assistant_history_from_parsed_calls(
 mod tools_wrapper_body_boundary_tests {
     use super::*;
 
+    #[test]
+    fn preserves_complete_values_before_an_incomplete_tail() {
+        let value = r#"{"caption":"literal </tool_call> text"}"#;
+        for padding in [" ", "\u{2003}"] {
+            let prefix = format!("{padding}{value}{padding}{value}");
+            let body = format!("{prefix} {{unfinished </tool_call>");
+            assert_eq!(find_json_values_extent(&body), Some(prefix.len()));
+            assert_eq!(
+                find_close_tag_json_aware(&body, "</tool_call>"),
+                body.rfind("</tool_call>")
+            );
+        }
+    }
+
     /// REGRESSION: explanatory prose inside `<tools>` around an
     /// invocation-shaped example became an EXECUTABLE call.
     ///
@@ -2837,10 +3109,9 @@ mod tools_wrapper_body_boundary_tests {
     /// behaviour of tags this change does not otherwise touch, so it is left as a
     /// ready repro rather than folded in here.
     ///
-    /// The assertions describe the DESIRED behaviour and the test is ignored,
-    /// so it starts passing the moment the scanner becomes string-aware.
+    /// A `</tool_call>` inside JSON string content must not terminate the outer
+    /// wrapper or expose nested markup as a separate tool call.
     #[test]
-    #[ignore = "pre-existing defect of the textual tag scanner, outside the <tools> alias"]
     fn close_alias_inside_arguments_should_not_expose_nested_call() {
         let payload = concat!(
             "<tool_call>{\"name\":\"file_write\",\"arguments\":",
@@ -2858,6 +3129,107 @@ mod tools_wrapper_body_boundary_tests {
             calls.iter().any(|c| c.name == "file_write"),
             "the outer file_write must survive, got {calls:?}"
         );
+    }
+
+    #[test]
+    fn unclosed_wrapper_keeps_quoted_tool_markup_inert() {
+        let payload = concat!(
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":",
+            "{\"path\":\"/tmp/x\",\"content\":\"prefix </tool_call><tool_call>shell>pwd</tool_call>\"}}"
+        );
+        let (_text, calls) = parse_tool_calls(payload);
+        assert_eq!(
+            calls.len(),
+            1,
+            "expected only the recovered outer file_write call, got {calls:?}"
+        );
+        assert_eq!(calls[0].name, "file_write");
+        assert!(
+            !calls.iter().any(|c| c.name == "shell"),
+            "quoted shell markup inside an unclosed wrapper must remain inert, got {calls:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_unbalanced_quote_in_file_write_does_not_drop_call_or_swallow_tail() {
+        let payload = concat!(
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"don\"t\"}}</tool_call>\n",
+            "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"ls\"}}</tool_call>\n",
+            "Done."
+        );
+        let (text, calls) = parse_tool_calls(payload);
+        assert_eq!(
+            calls.len(),
+            2,
+            "expected both malformed file_write and following shell call, got {calls:?}"
+        );
+        assert_eq!(calls[0].name, "file_write");
+        assert_eq!(calls[0].arguments["path"], "a.txt");
+        assert_eq!(calls[0].arguments["content"], "don\"t");
+        assert_eq!(calls[1].name, "shell");
+        assert_eq!(calls[1].arguments["command"], "ls");
+        assert!(
+            text.contains("Done."),
+            "trailing prose must survive, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn stray_quote_in_prose_between_json_and_close_tag_still_finds_close_tag() {
+        let payload = concat!(
+            "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}} note with stray \" quote</tool_call>\n",
+            "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"ls\"}}</tool_call>"
+        );
+        let (_text, calls) = parse_tool_calls(payload);
+        assert_eq!(calls.len(), 2, "expected both shell calls, got {calls:?}");
+        assert_eq!(calls[0].arguments["command"], "pwd");
+        assert_eq!(calls[1].arguments["command"], "ls");
+    }
+
+    #[test]
+    fn malformed_quotes_never_resync_and_drop_adjacent_tool_calls() {
+        // 1. Two malformed writes ("don"t" then "won"t"): both survive.
+        let p1 = concat!(
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"don\"t\"}}</tool_call>\n",
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"b.txt\",\"content\":\"won\"t\"}}</tool_call>"
+        );
+        let (_, calls1) = parse_tool_calls(p1);
+        assert_eq!(calls1.len(), 2, "case 1: {calls1:?}");
+        assert_eq!(calls1[0].arguments["path"], "a.txt");
+        assert_eq!(calls1[1].arguments["path"], "b.txt");
+
+        // 2. Malformed write followed by valid write containing escaped quote `it\"s`: both survive.
+        let p2 = concat!(
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"don\"t\"}}</tool_call>\n",
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"b.txt\",\"content\":\"it\\\"s\"}}</tool_call>"
+        );
+        let (_, calls2) = parse_tool_calls(p2);
+        assert_eq!(calls2.len(), 2, "case 2: {calls2:?}");
+        assert_eq!(calls2[0].arguments["path"], "a.txt");
+        assert_eq!(calls2[1].arguments["path"], "b.txt");
+
+        // 3. Malformed write followed by valid shell call containing escaped quote: both survive.
+        let p3 = concat!(
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"don\"t\"}}</tool_call>\n",
+            "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"echo \\\"hi\"}}</tool_call>"
+        );
+        let (_, calls3) = parse_tool_calls(p3);
+        assert_eq!(calls3.len(), 2, "case 3: {calls3:?}");
+        assert_eq!(calls3[0].name, "file_write");
+        assert_eq!(calls3[0].arguments["path"], "a.txt");
+        assert_eq!(calls3[1].name, "shell");
+
+        // 4. Malformed write, valid shell ls, then another malformed write: all 3 survive.
+        let p4 = concat!(
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"don\"t\"}}</tool_call>\n",
+            "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"ls\"}}</tool_call>\n",
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"b.txt\",\"content\":\"won\"t\"}}</tool_call>"
+        );
+        let (_, calls4) = parse_tool_calls(p4);
+        assert_eq!(calls4.len(), 3, "case 4: {calls4:?}");
+        assert_eq!(calls4[0].arguments["path"], "a.txt");
+        assert_eq!(calls4[1].name, "shell");
+        assert_eq!(calls4[2].arguments["path"], "b.txt");
     }
 
     /// REGRESSION: the admitted value must be the
@@ -3480,6 +3852,16 @@ mod tests {
     }
 
     #[test]
+    fn parse_tool_calls_from_text_preserves_reasoning_when_caller_keeps_it() {
+        let response = "<think>reasoning</think>Answer\n<tool_call>{\"name\":\"shell\",\"arguments\":{}}</tool_call>";
+        let (text, calls) = parse_tool_calls_from_text(response);
+        assert!(text.contains("<think>reasoning</think>Answer"));
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "shell");
+        assert!(!parse_tool_calls(response).0.contains("<think>"));
+    }
+
+    #[test]
     fn parse_tool_calls_handles_malformed_json() {
         let response = r#"<tool_call>
 not valid json
@@ -3599,6 +3981,106 @@ I will now call the tool with this payload:
         assert_eq!(
             calls[0].arguments.get("message").unwrap().as_str().unwrap(),
             "Hello! How can I assist you today?"
+        );
+    }
+
+    #[test]
+    fn parse_tool_calls_handles_lfm_special_token_function_style() {
+        // Regression: LFM2.5 (and similar chat-template models) emit
+        // special-token envelopes with Python-like kwargs when the request did
+        // not carry a native tools array. Text fallback must still execute them.
+        let response = "<|tool_call_start|>[file_read(path='/root/zc-repro/data/estado.txt')]<|tool_call_end|>";
+        let (text, calls) = parse_tool_calls(response);
+        assert!(
+            text.is_empty(),
+            "envelope must not leak as visible text: {text:?}"
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "file_read");
+        assert_eq!(
+            calls[0].arguments.get("path").and_then(|v| v.as_str()),
+            Some("/root/zc-repro/data/estado.txt")
+        );
+    }
+
+    #[test]
+    fn parse_function_style_kwargs_accepts_single_and_double_quotes() {
+        let double = parse_function_style_kwargs(r#"path="/tmp/a", mode="r""#).expect("double");
+        assert_eq!(double.get("path").and_then(|v| v.as_str()), Some("/tmp/a"));
+        assert_eq!(double.get("mode").and_then(|v| v.as_str()), Some("r"));
+        let single = parse_function_style_kwargs("path='/tmp/b'").expect("single");
+        assert_eq!(single.get("path").and_then(|v| v.as_str()), Some("/tmp/b"));
+    }
+
+    #[test]
+    fn parse_function_style_kwargs_keeps_escaped_quotes_and_bare_types() {
+        let args = parse_function_style_kwargs(r"path='it\'s.txt', offset=10, limit=2")
+            .expect("escaped quote + bare ints");
+        assert_eq!(args.get("path").and_then(|v| v.as_str()), Some("it's.txt"));
+        assert_eq!(args.get("offset").and_then(|v| v.as_i64()), Some(10));
+        assert_eq!(args.get("limit").and_then(|v| v.as_i64()), Some(2));
+    }
+
+    #[test]
+    fn parse_function_style_kwargs_rejects_incomplete_quoted_value() {
+        assert!(
+            parse_function_style_kwargs(r"path='it\'s.txt").is_none(),
+            "unclosed / truncated quote must not yield a partial object"
+        );
+    }
+
+    #[test]
+    fn parse_function_style_kwargs_decodes_common_escapes_and_keeps_unknown() {
+        let args = parse_function_style_kwargs(r"path='a.txt', content='first\nsecond\qtail'")
+            .expect("escapes");
+        assert_eq!(
+            args.get("content").and_then(|v| v.as_str()),
+            Some("first\nsecond\\qtail")
+        );
+    }
+
+    #[test]
+    fn parse_glm_shortened_body_rejects_broken_named_arguments() {
+        assert!(
+            parse_glm_shortened_body("file_read(path='a', limit=)").is_none(),
+            "empty bare value after = must not fall through to raw path"
+        );
+        assert!(
+            parse_glm_shortened_body("shell(command='echo hi', broken)").is_none(),
+            "trailing junk must not become the shell command string"
+        );
+    }
+
+    #[test]
+    fn parse_tool_calls_preserves_shell_env_assignment_on_single_value_path() {
+        // Regression: value containing `=` must stay on the single-value path.
+        let response = "<tool_call>shell>FOO=bar env</tool_call>";
+        let (text, calls) = parse_tool_calls(response);
+        assert!(text.is_empty(), "{text:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "shell");
+        assert_eq!(
+            calls[0].arguments.get("command").and_then(|v| v.as_str()),
+            Some("FOO=bar env")
+        );
+    }
+
+    #[test]
+    fn parse_tool_calls_handles_lfm_special_token_call_list() {
+        let response =
+            "<|tool_call_start|>[file_read(path='a'), file_read(path='b')]<|tool_call_end|>";
+        let (text, calls) = parse_tool_calls(response);
+        assert!(text.is_empty(), "{text:?}");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "file_read");
+        assert_eq!(
+            calls[0].arguments.get("path").and_then(|v| v.as_str()),
+            Some("a")
+        );
+        assert_eq!(calls[1].name, "file_read");
+        assert_eq!(
+            calls[1].arguments.get("path").and_then(|v| v.as_str()),
+            Some("b")
         );
     }
 
