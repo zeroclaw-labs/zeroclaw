@@ -2932,9 +2932,11 @@ impl RpcDispatcher {
         let Some(factory) = self.local_session_channel_factory.as_ref() else {
             return;
         };
-        for (name, channel) in factory(self.ctx.config.clone(), agent_alias.to_string()) {
-            agent.channel_handles().register_channel(name, channel);
-        }
+        self.ctx.config_authority.populate_local_listener_handles(
+            agent_alias,
+            agent.channel_handles(),
+            || factory(self.ctx.config.clone(), agent_alias.to_string()),
+        );
     }
 
     fn prepare_channel_generation_revocation(
@@ -3248,15 +3250,15 @@ impl RpcDispatcher {
             .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Config revision unavailable: {e}")))?;
         // Both set and set-many reach this point. Preparing a drain only
         // captures handles. An eligible single semantic change can replace it.
-        let telegram_rotation = if effects.channel_generation.is_some() {
+        let channel_update = if effects.channel_generation.is_some() {
             commit
-                .prepare_telegram_rotation(&commit.current_config(), &snapshot)
+                .prepare_channel_update(&commit.current_config(), &snapshot)
                 .await
                 .map_err(|reason| rpc_err(INVALID_PARAMS, reason))?
         } else {
             None
         };
-        if telegram_rotation.is_some() {
+        if channel_update.is_some() {
             effects.channel_generation = None;
         }
         for refresh in &effects.prepared_sessions {
@@ -3281,7 +3283,7 @@ impl RpcDispatcher {
                     .await;
             match result {
                 Ok(fence) => {
-                    if let Some(activate) = telegram_rotation {
+                    if let Some(activate) = channel_update {
                         activate();
                     }
                     let accepted = Arc::new(commit.current_config());
@@ -15730,6 +15732,70 @@ mod tests {
                 "{tool} lost live channel"
             );
             assert!(channels.contains_key("rpc"), "{tool} lost RPC back-channel");
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_listener_updates_all_local_maps_during_a_held_prompt() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_acp_test_config(&tmp);
+        config
+            .tools
+            .optional
+            .extend(["ask_user", "channel_room", "poll", "escalate_to_human"].map(str::to_string));
+        let (mut dispatcher, sessions) = make_acp_test_dispatcher(config);
+        dispatcher.local_session_channel_factory = Some(session_factory_stub());
+        dispatcher.set_tui_id_for_test(Some("tui-local".into()));
+        dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "session_id": "listener-session",
+            }))
+            .await
+            .unwrap();
+        let session = sessions.get_agent("listener-session").await.unwrap();
+        let agent = session.lock().await;
+        let handles = agent.channel_handles();
+        assert_local_session_channels(&agent);
+        let old = handles.get_channel("git.main").unwrap();
+        let rpc = handles.get_channel("rpc").unwrap();
+        let new: Arc<dyn zeroclaw_api::channel::Channel> = Arc::new(SessionFactoryStubChannel);
+        let foreign: Arc<dyn zeroclaw_api::channel::Channel> = Arc::new(SessionFactoryStubChannel);
+        handles.register_channel("git", old.clone());
+        handles.register_channel("git.foreign", foreign.clone());
+        let authority = &dispatcher.ctx.config_authority;
+        authority.refresh_local_listener_handles(|alias| {
+            assert_eq!(alias, "test-agent");
+            (
+                HashMap::from([
+                    ("git".into(), old.clone()),
+                    ("git.main".into(), old.clone()),
+                    ("git.foreign".into(), old.clone()),
+                    ("git.withheld".into(), old.clone()),
+                ]),
+                HashMap::from([
+                    ("git".into(), new.clone()),
+                    ("git.new".into(), new.clone()),
+                    ("git.foreign".into(), new.clone()),
+                    ("git.withheld".into(), new.clone()),
+                    ("rpc".into(), new.clone()),
+                ]),
+            )
+        });
+        for map in [
+            handles.ask_user.as_ref().unwrap(),
+            handles.channel_room.as_ref().unwrap(),
+            &handles.reaction,
+            handles.poll.as_ref().unwrap(),
+            handles.escalate.as_ref().unwrap(),
+        ] {
+            let active = map.read();
+            assert!(!active.contains_key("git.main"));
+            assert!(!active.contains_key("git.withheld"));
+            assert!(Arc::ptr_eq(&active["git"], &new));
+            assert!(Arc::ptr_eq(&active["git.new"], &new));
+            assert!(Arc::ptr_eq(&active["git.foreign"], &foreign));
+            assert!(Arc::ptr_eq(&active["rpc"], &rpc));
         }
     }
 
@@ -42409,6 +42475,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_listener_rpc_single_and_batch_wait_for_the_exact_supervisor_receipt() {
+        use crate::config_application::ConfigApplicationOutcome;
+        use crate::live_config_authority::{ListenerOwner, ListenerReceipt, PreparedListener};
+        struct Owner(tokio::sync::mpsc::UnboundedSender<ListenerReceipt>);
+        #[async_trait::async_trait]
+        impl ListenerOwner for Owner {
+            async fn prepare(
+                &self,
+                _: &Config,
+                _: &Config,
+                path: &[String],
+            ) -> Result<Option<PreparedListener>, &'static str> {
+                assert_eq!(path, ["channels", "telegram", "desk", "enabled"]);
+                let tx = self.0.clone();
+                Ok(Some(Box::new(move |receipt| {
+                    assert!(tx.send(receipt).is_ok());
+                })))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = make_secret_test_config(&tmp);
+        config.channels.telegram.insert(
+            "desk".into(),
+            zeroclaw_config::schema::TelegramConfig {
+                bot_token: "41:fixture".into(),
+                ..Default::default()
+            },
+        );
+        config.save().await.unwrap();
+        let (dispatcher, clears) = make_supervised_generation_dispatcher(config);
+        let authority = &dispatcher.ctx.config_authority;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let owner = Arc::new(Owner(tx));
+        authority.register_listener_owner(owner.clone());
+        let outcome = || authority.application_status().records[0].outcome;
+        let prop = "channels.telegram.desk.enabled";
+        dispatcher
+            .handle_config_set(&json!({"prop":prop,"value":true}))
+            .await
+            .unwrap();
+        let older = rx.try_recv().unwrap();
+        assert_eq!(outcome(), ConfigApplicationOutcome::Pending);
+        dispatcher
+            .handle_config_set_many(&json!({"sets":[{"prop":prop,"value":false}]}))
+            .await
+            .unwrap();
+        let latest = rx.try_recv().unwrap();
+        older.complete(true);
+        assert_eq!(outcome(), ConfigApplicationOutcome::Pending);
+        latest.complete(true);
+        assert_eq!(outcome(), ConfigApplicationOutcome::AppliedLive);
+        let status = dispatcher.handle_config_status().await.unwrap();
+        assert_eq!(
+            status["application"]["records"][0]["revision"],
+            status["application"]["published_revision"]
+        );
+        dispatcher
+            .handle_config_set(&json!({"prop":prop,"value":true}))
+            .await
+            .unwrap();
+        drop(rx.try_recv().unwrap());
+        assert_eq!(outcome(), ConfigApplicationOutcome::Rejected);
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // A disappeared supervisor cannot authorize another bypass.
+        drop(owner);
+        dispatcher
+            .handle_config_set(&json!({"prop":prop,"value":false}))
+            .await
+            .unwrap();
+        assert_eq!(clears.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(outcome(), ConfigApplicationOutcome::QueuedForReload);
+    }
+
+    #[tokio::test]
     async fn agent_routing_config_edits_retire_the_old_channel_generation() {
         for (prop, value) in [
             ("agents.route_owner.enabled", json!(false)),
@@ -47729,6 +47871,28 @@ mod tests {
                 .read()
                 .contains_key("git.local"),
             "remote WSS dispatchers must not receive local channel capabilities"
+        );
+        let added: Arc<dyn zeroclaw_api::channel::Channel> = Arc::new(SessionFactoryStubChannel);
+        local
+            .ctx
+            .config_authority
+            .refresh_local_listener_handles(|_| {
+                (
+                    HashMap::new(),
+                    HashMap::from([("git.new".into(), added.clone())]),
+                )
+            });
+        assert!(
+            local_agent
+                .channel_handles()
+                .get_channel("git.new")
+                .is_some()
+        );
+        assert!(
+            remote_agent
+                .channel_handles()
+                .get_channel("git.new")
+                .is_none()
         );
     }
 
