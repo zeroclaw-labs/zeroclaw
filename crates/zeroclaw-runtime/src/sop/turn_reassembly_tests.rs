@@ -782,6 +782,7 @@ async fn drive_step_with_audit(
     multimodal_config: &zeroclaw_config::schema::MultimodalConfig,
     capability_binding: Option<&crate::composition::BoundCapabilities>,
 ) {
+    crate::install_default_ports();
     use crate::sop::executor::QueuedSopAction;
 
     let queued = QueuedSopAction {

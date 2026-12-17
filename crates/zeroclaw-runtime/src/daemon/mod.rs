@@ -8081,6 +8081,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn device_refresh_reconciles_before_transports_start_and_only_claims_refresher_when_wss_enabled()
      {
@@ -8092,6 +8093,7 @@ mod tests {
         };
         use std::sync::Arc;
 
+        let _broadcast_guard = hold_broadcast_hooks().await;
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp);
         config.secrets.encrypt = true;
@@ -8317,9 +8319,11 @@ mod tests {
         assert_eq!(exit2, DaemonExit::Reload);
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn device_refresh_reconciliation_failure_stops_daemon_before_starting_transports() {
         use std::sync::Arc;
+        let _broadcast_guard = hold_broadcast_hooks().await;
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp);
         std::fs::create_dir_all(config.data_dir.join("tls")).unwrap();

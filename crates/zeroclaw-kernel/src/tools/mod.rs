@@ -5681,7 +5681,7 @@ permissions = ["http_client"]
         feature = "tool-opencode-cli"
     ))]
     struct CapturingRuntime {
-        seen_command: Arc<Mutex<Option<String>>>,
+        seen_command: Arc<std::sync::Mutex<Option<String>>>,
         filesystem_access: bool,
     }
 
@@ -5782,7 +5782,7 @@ permissions = ["http_client"]
                 sandbox_backend: Some("none".to_string()),
                 ..zeroclaw_config::schema::RiskProfileConfig::default()
             };
-            let seen_command = Arc::new(Mutex::new(None));
+            let seen_command = Arc::new(std::sync::Mutex::new(None));
 
             let tools = all_tools_with_runtime(
                 Arc::new(cfg.clone()),
