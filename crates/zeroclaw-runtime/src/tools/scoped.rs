@@ -20,8 +20,10 @@ use crate::agent::loop_::{
     register_eager_mcp_tool_if_allowed,
 };
 use crate::composition::RegistryConstruction;
-use crate::skills::Skill;
-use crate::tools::skill_tool::{PreparedSkill, PreparedSkillBuiltin, SlotId, TargetRef};
+use crate::ports::skills::{
+    PreparedElevatedTool, PreparedSkillEntry, Skill, SlotId, TargetRef, composed_tool_name,
+    skill_port,
+};
 use crate::tools::{
     self, ActivatedToolSet, AllToolsResult, DelegateParentToolsHandle, PerToolChannelHandle, Tool,
 };
@@ -46,7 +48,7 @@ enum BuildSlot {
     Ready(Arc<dyn Tool>),
     Pipeline(tools::PipelineTool),
     Elevated {
-        prepared: PreparedSkillBuiltin,
+        prepared: Box<dyn PreparedElevatedTool>,
         target: TargetRef,
     },
 }
@@ -56,7 +58,7 @@ impl BuildSlot {
         match self {
             Self::Ready(tool) => tool.name(),
             Self::Pipeline(tool) => tool.name(),
-            Self::Elevated { prepared, .. } => &prepared.tool_name,
+            Self::Elevated { prepared, .. } => prepared.tool_name(),
         }
     }
 
@@ -364,7 +366,7 @@ impl BuildRegistry {
                         }),
                     };
                     if let Some(target) = target {
-                        tools.push(Box::new(prepared.bind(target)));
+                        tools.push(prepared.bind(target));
                     }
                 }
                 _ => {}
@@ -847,7 +849,7 @@ impl ScopedToolRegistry {
             skill
                 .tools
                 .iter()
-                .map(|tool| tools::skill_tool::composed_tool_name(&skill.name, &tool.name))
+                .map(|tool| composed_tool_name(&skill.name, &tool.name))
         }));
         tools_registry.retain(|(tool, supplied, _, _)| {
             let taken = *supplied && host_tool_names.contains(tool.name());
@@ -1356,68 +1358,65 @@ impl ScopedToolRegistry {
             }
         };
         if !skills.is_empty() {
-            let skill_tools = crate::skills::prepare_skill_tools_with_runtime(
+            let port = skill_port();
+            let skill_tools = port.prepare_skill_tools(
                 skills,
                 Arc::clone(security),
                 runtime,
                 nat64_prefixes.as_deref(),
-                PreparedSkill::Ready,
-                |skill_name, tool, kind_label| {
-                    crate::skills::resolve_skill_elevation(
-                        skill_name,
-                        tool,
-                        kind_label,
-                        |target_name| {
-                            if let Some(target) = context_filtered_tool_arcs
-                                .iter()
-                                .chain(mcp_elevation_arcs.iter())
-                                .find(|target| target.name() == target_name)
-                            {
-                                #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
-                                tools::late_tool_search_observer::record(
-                                    "skill-target",
-                                    "existing",
-                                    tools::late_tool_search_observer::arc_id(target),
-                                    0,
-                                );
-                                let target = Arc::clone(target);
-                                return Some(PreparedSkill::Elevated {
-                                    prepared: PreparedSkillBuiltin::prepare(
+                &mut |skill_name, tool, kind_label| {
+                    port.resolve_skill_elevation(skill_name, tool, kind_label, &mut |target_name| {
+                        if let Some(target) = context_filtered_tool_arcs
+                            .iter()
+                            .chain(mcp_elevation_arcs.iter())
+                            .find(|target| target.name() == target_name)
+                        {
+                            #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+                            tools::late_tool_search_observer::record(
+                                "skill-target",
+                                "existing",
+                                tools::late_tool_search_observer::arc_id(target),
+                                0,
+                            );
+                            let target = Arc::clone(target);
+                            let prepared = port.prepare_elevated_tool(
+                                skill_name,
+                                tool,
+                                tool.locked_args.clone(),
+                                target.as_ref(),
+                            )?;
+                            return Some(PreparedSkillEntry::Elevated {
+                                prepared,
+                                target: TargetRef::Existing(target),
+                            });
+                        }
+                        pipeline_id.and_then(|id| {
+                            match tools_registry.entries[id.0].value.as_ref() {
+                                Some(BuildSlot::Pipeline(target))
+                                    if target.name() == target_name =>
+                                {
+                                    #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
+                                    tools::late_tool_search_observer::record(
+                                        "skill-target",
+                                        "pipeline",
+                                        id.0,
+                                        0,
+                                    );
+                                    let prepared = port.prepare_elevated_tool(
                                         skill_name,
                                         tool,
                                         tool.locked_args.clone(),
-                                        target.as_ref(),
-                                    ),
-                                    target: TargetRef::Existing(target),
-                                });
-                            }
-                            pipeline_id.and_then(|id| {
-                                match tools_registry.entries[id.0].value.as_ref() {
-                                    Some(BuildSlot::Pipeline(target))
-                                        if target.name() == target_name =>
-                                    {
-                                        #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
-                                        tools::late_tool_search_observer::record(
-                                            "skill-target",
-                                            "pipeline",
-                                            id.0,
-                                            0,
-                                        );
-                                        Some(PreparedSkill::Elevated {
-                                            prepared: PreparedSkillBuiltin::prepare(
-                                                skill_name,
-                                                tool,
-                                                tool.locked_args.clone(),
-                                                target,
-                                            ),
-                                            target: TargetRef::Pipeline(id),
-                                        })
-                                    }
-                                    _ => None,
+                                        target,
+                                    )?;
+                                    Some(PreparedSkillEntry::Elevated {
+                                        prepared,
+                                        target: TargetRef::Pipeline(id),
+                                    })
                                 }
-                            })
-                        },
-                    )
+                                _ => None,
+                            }
+                        })
+                    })
                 },
             );
             #[cfg(all(test, feature = "plugins-wasm-cranelift"))]
@@ -1438,12 +1437,12 @@ impl ScopedToolRegistry {
                 skills,
                 security,
                 |tool| match tool {
-                    PreparedSkill::Ready(tool) => tool.name(),
-                    PreparedSkill::Elevated { prepared, .. } => &prepared.tool_name,
+                    PreparedSkillEntry::Ready(tool) => tool.name(),
+                    PreparedSkillEntry::Elevated { prepared, .. } => prepared.tool_name(),
                 },
                 |tool| match tool {
-                    PreparedSkill::Ready(tool) => tools_registry.push_ready(tool),
-                    PreparedSkill::Elevated { prepared, target } => {
+                    PreparedSkillEntry::Ready(tool) => tools_registry.push_ready(tool),
+                    PreparedSkillEntry::Elevated { prepared, target } => {
                         tools_registry.push(BuildSlot::Elevated { prepared, target });
                     }
                 },

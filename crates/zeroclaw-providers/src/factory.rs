@@ -1914,6 +1914,7 @@ impl FamilyProviderFactory for KiloCliModelProviderConfig {
         Ok(Box::new(
             crate::kilocli::KiloCliModelProvider::builder(alias)
                 .binary_path(self.binary_path.as_deref())
+                .timeout_secs(self.base.timeout_secs)
                 .build(),
         ))
     }
@@ -2511,6 +2512,51 @@ mod tests {
         assert_eq!(
             KiloEndpoint::default().uri(),
             "https://api.kilo.ai/api/gateway"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kilocli_factory_forwards_timeout_secs() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let script = temp.path().join("kilo");
+        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nsleep 5\necho late\n")
+            .expect("write fake kilo");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake kilo executable");
+
+        let config = KiloCliModelProviderConfig {
+            base: ModelProviderConfig {
+                timeout_secs: Some(1),
+                ..Default::default()
+            },
+            binary_path: Some(script.display().to_string()),
+        };
+        let provider = config
+            .create_provider(
+                "default",
+                None,
+                None,
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .expect("kilocli provider builds");
+
+        let started = Instant::now();
+        let error = provider
+            .chat_with_system(None, "hello", "default", None)
+            .await
+            .expect_err("a 1s timeout_secs should stop a 5s kilo run");
+        assert!(
+            error.to_string().contains("timed out after 1s"),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "request waited {:?} instead of using timeout_secs",
+            started.elapsed()
         );
     }
 
