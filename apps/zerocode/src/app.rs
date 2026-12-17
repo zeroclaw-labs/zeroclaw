@@ -1758,6 +1758,7 @@ pub async fn run(
     let mut reconnect_attempt: Option<ReconnectAttempt<(RpcClient, crate::ActiveLeg)>> = None;
     let mut ephemeral_respawn_done = false;
     let mut needs_intervention = false;
+    let mut auth_reconnect_halted = false;
     let mut disconnected_at: Option<Instant> = None;
     let mut pending_respawn: Option<crate::SpawnedDaemon> = None;
 
@@ -2353,7 +2354,7 @@ pub async fn run(
                 }
             }
 
-            {
+            if !auth_reconnect_halted {
                 let now = std::time::Instant::now();
                 let due = reconnect_last_attempt
                     .map(|t| now.duration_since(t) >= Duration::from_secs(1))
@@ -2363,7 +2364,7 @@ pub async fn run(
                     // Reclaim the same TUI identity so the daemon restores
                     // our UID via HMAC signature verification.
                     let prev_id = rpc.tui_id().map(String::from);
-                    let prev_sig = rpc.tui_sig().map(String::from);
+                    let prev_sig = rpc.tui_sig();
                     reconnect_attempt =
                         Some(ReconnectAttempt::start(target.clone(), prev_id, prev_sig));
                 }
@@ -2376,47 +2377,63 @@ pub async fn run(
                     reconnect_attempt = None;
                     // The connect prefers the direct path and falls back to the
                     // relay, so a reconnect lands on whichever leg is reachable.
-                    if let Ok((new_client, leg)) = result {
-                        let pending_respawn_pid =
-                            pending_respawn.as_ref().map(crate::SpawnedDaemon::id);
-                        if !reconnect_matches_owned_daemon(
-                            owned_daemon_pid,
-                            pending_respawn_pid,
-                            new_client.server_pid,
-                        ) {
-                            new_client.shutdown();
-                            if pending_respawn_pid.is_none() {
-                                needs_intervention = true;
+                    match result {
+                        Ok((new_client, leg)) => {
+                            let pending_respawn_pid =
+                                pending_respawn.as_ref().map(crate::SpawnedDaemon::id);
+                            if !reconnect_matches_owned_daemon(
+                                owned_daemon_pid,
+                                pending_respawn_pid,
+                                new_client.server_pid,
+                            ) {
+                                new_client.shutdown();
+                                if pending_respawn_pid.is_none() {
+                                    needs_intervention = true;
+                                }
+                                continue;
                             }
+                            // A reconnect may land on a DIFFERENT leg than the one
+                            // that dropped: direct can fall back to the relay, and a
+                            // relay session can come back direct. The leg is
+                            // committed only once the panes run on that client.
+                            let adopted = adopt_client!(new_client);
+                            active_leg = leg_after_adoption(adopted, active_leg, leg);
+                            if adopted {
+                                chrome_status.clear();
+                                chrome_status.tick(&rpc);
+                                reconnect_last_attempt = None;
+                                ephemeral_respawn_done = false;
+                                needs_intervention = false;
+                                auth_reconnect_halted = false;
+                                disconnected_at = None;
+                                if let Some(daemon) = pending_respawn.take() {
+                                    owned_daemon_pid = Some(daemon.id());
+                                    daemon.detach();
+                                }
+                            }
+                            // Adopted or not, go round again: a failed rebuild means
+                            // the daemon flapped mid-init, and the previous client is
+                            // back in place for the next throttle window.
                             continue;
                         }
-                        // A reconnect may land on a DIFFERENT leg than the one
-                        // that dropped: direct can fall back to the relay, and a
-                        // relay session can come back direct. The leg is
-                        // committed only once the panes run on that client.
-                        let adopted = adopt_client!(new_client);
-                        active_leg = leg_after_adoption(adopted, active_leg, leg);
-                        if adopted {
-                            chrome_status.clear();
-                            chrome_status.tick(&rpc);
-                            reconnect_last_attempt = None;
-                            ephemeral_respawn_done = false;
-                            needs_intervention = false;
-                            disconnected_at = None;
-                            if let Some(daemon) = pending_respawn.take() {
-                                owned_daemon_pid = Some(daemon.id());
-                                daemon.detach();
-                            }
+                        Err(err)
+                            if err
+                                .downcast_ref::<crate::client::AuthenticationRequired>()
+                                .is_some() =>
+                        {
+                            // Terminal authentication refusal: stop polling the
+                            // daemon with rejected credentials and flag the user.
+                            needs_intervention = true;
+                            auth_reconnect_halted = true;
+                            rpc.set_disconnected_reason(err.to_string());
                         }
-                        // Adopted or not, go round again: a failed rebuild means
-                        // the daemon flapped mid-init, and the previous client is
-                        // back in place for the next throttle window.
-                        continue;
-                    } else if owned_daemon_pid.is_some() && ephemeral_respawn_done {
-                        // The one permitted respawn did not come back — flag
-                        // for the user. We keep polling above, so a manual
-                        // daemon restart still recovers.
-                        needs_intervention = true;
+                        Err(_) if owned_daemon_pid.is_some() && ephemeral_respawn_done => {
+                            // The one permitted respawn did not come back — flag
+                            // for the user. We keep polling above, so a manual
+                            // daemon restart still recovers.
+                            needs_intervention = true;
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -2445,7 +2462,7 @@ pub async fn run(
             if direct_reprobe_attempt.is_none() && due {
                 reprobe_last_attempt = Some(now);
                 let prev_id = rpc.tui_id().map(String::from);
-                let prev_sig = rpc.tui_sig().map(String::from);
+                let prev_sig = rpc.tui_sig();
                 direct_reprobe_attempt = Some(ReconnectAttempt::start_direct(
                     route.as_ref().clone(),
                     prev_id,
