@@ -627,7 +627,7 @@ pub(crate) struct IndependentTargetTools {
     /// `tool_search` tool was registered), threaded into the sub-agent turn loop.
     activated_handle: Option<Arc<std::sync::Mutex<crate::tools::ActivatedToolSet>>>,
     workspace_dir: PathBuf,
-    skills: Vec<crate::skills::Skill>,
+    skills: Vec<crate::ports::skills::Skill>,
 }
 
 impl DelegateTool {
@@ -1044,17 +1044,6 @@ impl DelegateTool {
     /// itself).
     pub fn with_caller_alias(mut self, alias: impl Into<String>) -> Self {
         self.caller_alias = alias.into();
-        self
-    }
-
-    /// Set the delegation chain above this tool's `caller_alias`, root caller
-    /// first. Bounded sub-delegate constructions derive it from their parent
-    /// tool via `lineage`; this setter is for tests and other manual assembly.
-    pub fn with_originator_chain(
-        mut self,
-        chain: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Self {
-        self.originator_chain = chain.into_iter().map(Into::into).collect();
         self
     }
 
@@ -1864,7 +1853,7 @@ impl DelegateTool {
         )?;
         let target_workspace = config.agent_workspace_dir(agent_name);
         let skills = if construction == crate::composition::RegistryConstruction::NativeCompat {
-            crate::skills::load_skills_for_agent_from_config(config, agent_name)
+            crate::ports::skills::skill_port().load_skills_for_agent(config, agent_name)
         } else {
             Vec::new()
         };
@@ -3921,7 +3910,7 @@ impl DelegateTool {
         // Captured here and restored inside the task: a background delegation
         // leaves the caller's task, and with it the SOP step scope this call was
         // made under. Backgrounding the work must not widen what it may do.
-        let parent_step_scope = crate::sop::active_scope::active_headless_step_scope();
+        let parent_step_scope = crate::ports::sop::active_step_scope();
         let __zc_delegate_alias = agent_name_owned.clone();
 
         // Build the target's cost-tracking context BEFORE the detached spawn
@@ -3960,7 +3949,7 @@ impl DelegateTool {
                 parent_thread_id,
                 scope_delegate_session_key(
                     parent_session_key,
-                    crate::sop::active_scope::with_inherited_headless_step_scope(
+                    crate::ports::sop::with_inherited_step_scope(
                         parent_step_scope,
                         // Detached receipt scope: the launching turn's generator with a
                         // fresh per-task collector; nothing appends to the launching
@@ -4267,7 +4256,7 @@ impl DelegateTool {
         // target runs on its own spawned task, which does not inherit the SOP
         // step scope this call was made under. Fanning work out must not widen
         // it any more than backgrounding it does.
-        let parent_step_scope = crate::sop::active_scope::active_headless_step_scope();
+        let parent_step_scope = crate::ports::sop::active_step_scope();
 
         // Spawn all agents concurrently
         let mut handles = Vec::with_capacity(agent_names.len());
@@ -4401,7 +4390,7 @@ impl DelegateTool {
                             inherited_budget,
                             TOOL_LOOP_THREAD_ID.scope(
                                 thread_scope,
-                                crate::sop::active_scope::with_inherited_headless_step_scope(
+                                crate::ports::sop::with_inherited_step_scope(
                                     step_scope,
                                     scope_delegate_session_key(session_key, async move {
                                         crate::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
@@ -5115,7 +5104,7 @@ impl DelegateTool {
         sub_tools: &[Box<dyn Tool>],
         workspace_dir: &Path,
         sends_native_tool_specs: bool,
-        skills_override: Option<&[crate::skills::Skill]>,
+        skills_override: Option<&[crate::ports::skills::Skill]>,
         approval_policy: Option<&ApprovalManager>,
     ) -> Option<String> {
         self.build_enriched_system_prompt_from_config(
@@ -5144,7 +5133,7 @@ impl DelegateTool {
         hidden_builtin_names: Option<&HashSet<String>>,
         workspace_dir: &Path,
         sends_native_tool_specs: bool,
-        skills_override: Option<&[crate::skills::Skill]>,
+        skills_override: Option<&[crate::ports::skills::Skill]>,
         approval_policy: Option<&ApprovalManager>,
         inject_memory: bool,
     ) -> Option<String> {
@@ -5153,27 +5142,17 @@ impl DelegateTool {
             self.resolve_loop_runtime_from_config(config, agent_alias, agent_config);
         let agent_config = &resolved_agent_config;
 
-        let resolved_skills: Vec<crate::skills::Skill>;
-        let skills: &[crate::skills::Skill] = match skills_override {
+        let resolved_skills: Vec<crate::ports::skills::Skill>;
+        let skills: &[crate::ports::skills::Skill] = match skills_override {
             Some(s) => s,
             None => {
-                let bundle_dirs =
-                    self.resolve_skill_bundle_dirs_from_config(config, &agent_config.skill_bundles);
-                resolved_skills = if bundle_dirs.is_empty() {
-                    let default_dir = crate::skills::skills_dir(workspace_dir);
-                    crate::skills::load_skills_from_directory(&default_dir, false).0
-                } else {
-                    bundle_dirs
-                        .into_iter()
-                        .flat_map(|dir| {
-                            crate::skills::load_skills_from_directory(
-                                &workspace_dir.join(dir),
-                                false,
-                            )
-                            .0
-                        })
-                        .collect()
-                };
+                let bundle_dirs: Vec<PathBuf> = self
+                    .resolve_skill_bundle_dirs_from_config(config, &agent_config.skill_bundles)
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect();
+                resolved_skills = crate::ports::skills::skill_port()
+                    .load_skills_from_workspace(workspace_dir, &bundle_dirs);
                 &resolved_skills
             }
         };
@@ -5414,7 +5393,7 @@ impl DelegateTool {
         // The target's canonical skills (Some for independent), so the prompt's SkillsSection
         // describes exactly the assembled skill tools rather than the local bundle resolver's
         // narrower view. None for bounded delegation (local resolution).
-        let mut sub_skills: Option<Vec<crate::skills::Skill>> = None;
+        let mut sub_skills: Option<Vec<crate::ports::skills::Skill>> = None;
         let mut sub_tools: crate::tools::scoped::ScopedToolRegistry = match target_mode {
             DelegateExecutionMode::Independent => {
                 let Some(config) = target_config.or(self.root_config.as_deref()) else {
@@ -5698,7 +5677,7 @@ impl DelegateTool {
         // knows about the step. Handing work to another agent is not a way to
         // run what the step denied — including the SOP control tools, which
         // would otherwise let the target drive the very run it is a step of.
-        if let Some(scope) = crate::sop::active_scope::active_headless_step_scope() {
+        if let Some(scope) = crate::ports::sop::active_step_scope() {
             let names: Vec<String> = sub_tools.iter().map(|t| t.name().to_string()).collect();
             let excluded = scope.excluded(&names);
             sub_tools.retain(|tool| {

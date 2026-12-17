@@ -1,5 +1,5 @@
 //! install.sh renderer. Hand-authored helpers surround generated route-control
-//! zones so the published invocation, selection, fallback, Rust, app, PATH,
+//! zones so the published invocation, selection, Rust, app, PATH,
 //! and Quickstart contracts drive their executable shell boundaries.
 
 use super::spec::{
@@ -53,7 +53,7 @@ const ZONE_LAYOUTS: [ZoneLayout; 12] = [
     ZoneLayout {
         zone: ZONE_ROUTE_DECISION,
         range_start: "# ── Decide: pre-built or source ───────────────────────────────────",
-        range_end: "[ \"${PREBUILT_OK:-false}\" = true ] && [ \"$DRY_RUN\" != true ] && {",
+        range_end: "[ \"$INSTALL_MODE\" = \"prebuilt\" ] && [ \"$DRY_RUN\" != true ] && {",
     },
     ZoneLayout {
         zone: ZONE_SOURCE_DISPATCH_OPEN,
@@ -121,17 +121,17 @@ fn render_route_contract(routes: &[InstallRoute]) -> anyhow::Result<String> {
     let piped_route = route_by_id(routes, RouteId::UnixFast)?;
     let piped = unix_variant(piped_route)?;
     anyhow::ensure!(
-        piped.branch == BranchPolicy::PreferPrebuiltThenSource
+        piped.branch == BranchPolicy::PrebuiltOnly
             && piped.handoff == QuickstartHandoff::PrintCommand
             && piped.invocation == Invocation::PipedScript
             && piped.interaction == Interaction::NonInteractive
             && piped.features == FeaturePolicy::Fixed
-            && piped.rust == RustPolicy::BootstrapIfMissing,
+            && piped.rust == RustPolicy::NotRequired,
         "UnixFast route must be a noninteractive piped install with fixed choices"
     );
     let piped_defaults = match piped.apps {
-        AppPolicy::ArchiveOptionalOrSourceDefaults(apps) => apps,
-        _ => anyhow::bail!("UnixFast route must provide source-fallback app defaults"),
+        AppPolicy::ArchiveOptional(apps) => apps,
+        _ => anyhow::bail!("UnixFast route must provide optional archive apps"),
     };
 
     let guided_route = route_by_id(routes, RouteId::UnixGuided)?;
@@ -176,7 +176,7 @@ fn render_route_contract(routes: &[InstallRoute]) -> anyhow::Result<String> {
     };
     anyhow::ensure!(
         piped_defaults == guided_defaults && guided_defaults == source_defaults,
-        "Unix source-capable routes must agree on default apps"
+        "Unix install routes must agree on the companion app"
     );
     anyhow::ensure!(
         piped.quickstart_command == guided.quickstart_command
@@ -226,45 +226,32 @@ fn render_route_decision() -> &'static str {
 # build.
 if [ "$MINIMAL" = true ] || [ -n "$USER_FEATURES" ] || [ -n "$USER_APPS" ] ||
   [ "$WITH_GATEWAY" = "false" ] || [ "$PRESET" = "full" ] || [ "$PRESET" = "cli-only" ]; then
+  [ "$INSTALL_MODE" != "prebuilt" ] || die "--prebuilt cannot customize the archive. Use --source for custom builds."
   INSTALL_MODE="source"
 fi
 
 if [ "$INSTALL_MODE" = "" ]; then
-  triple=$(detect_target_triple)
-  if [ -n "$triple" ]; then
-    if [ "$GUIDED_INSTALL_MODE" = "choice" ] && [ -t 0 ]; then
-      echo
-      printf "  %s\n" "$(bold "How would you like to install ZeroClaw?")"
-      printf "  [P] Pre-built binary  — fast, no Rust required  %s\n" "$(bold "(default)")"
-      printf "  [s] Build from source — custom features, latest code\n"
-      printf "\n  Choice [P/s]: "
-      read -r install_choice
-      case "$install_choice" in
-      [Ss]*) INSTALL_MODE="source" ;;
-      *) INSTALL_MODE="prebuilt" ;;
-      esac
-    else
-      # Non-interactive (curl | bash): default to pre-built silently
-      INSTALL_MODE="$PIPED_INSTALL_MODE"
-    fi
-  else
-    INSTALL_MODE="source"
+  INSTALL_MODE="$PIPED_INSTALL_MODE"
+  if [ "$GUIDED_INSTALL_MODE" = "choice" ] && [ -t 0 ]; then
+    echo
+    printf "  %s\\n" "$(bold "How would you like to install ZeroClaw?")"
+    printf "  [P] Pre-built binary  — fast, no Rust required  %s\\n" "$(bold "(default)")"
+    printf "  [s] Build from source — custom features, latest code, may take 15+ minutes\\n"
+    printf "\\n  Choice [P/s]: "
+    read -r install_choice
+    case "$install_choice" in
+    [Ss]*) INSTALL_MODE="source" ;;
+    esac
   fi
 fi
 
 if [ "$INSTALL_MODE" = "prebuilt" ]; then
-  if install_prebuilt; then
-    PREBUILT_OK=true
-  else
-    warn "Pre-built install failed — continuing with source build"
-    INSTALL_MODE="source"
-    PREBUILT_OK=false
-  fi
+  install_prebuilt || die "Pre-built install failed. Retry the download or explicitly compile with --source (may take 15+ minutes)."
 fi"#
 }
 
 fn render_source_dispatch_open() -> &'static str {
-    r#"if [ "${PREBUILT_OK:-false}" != true ]; then"#
+    r#"if [ "$INSTALL_MODE" = "source" ]; then"#
 }
 
 fn render_rust_bootstrap() -> &'static str {
@@ -759,7 +746,7 @@ mod tests {
 
         let mut wrong_policy = spec::install_routes().unwrap();
         mutate_unix_variant(&mut wrong_policy, RouteId::UnixFast, |variant| {
-            variant.apps = AppPolicy::ArchiveOptional(&["zerocode"]);
+            variant.apps = AppPolicy::CoreOnly;
         });
         assert!(render_route_contract(&wrong_policy).is_err());
     }
@@ -859,13 +846,13 @@ mod tests {
             ),
             (
                 "source dispatch",
-                "if [ \"${PREBUILT_OK:-false}\" != true ]; then",
+                "if [ \"$INSTALL_MODE\" = \"source\" ]; then",
                 "if false; then",
             ),
             (
-                "prebuilt fallback transition",
-                "    warn \"Pre-built install failed — continuing with source build\"\n    INSTALL_MODE=\"source\"",
-                "    die \"Pre-built install failed\"",
+                "prebuilt failure must stop",
+                "  install_prebuilt || die",
+                "  install_prebuilt || warn",
             ),
             ("feature-picker guard", "  if [ -t 0 ] &&", "  if true &&"),
             (
@@ -1000,7 +987,7 @@ mod tests {
 
     #[test]
     fn cli_only_builds_from_source_and_offers_only_the_cli_quickstart() {
-        let source_route = "[ \"$PRESET\" = \"cli-only\" ]; then\n  INSTALL_MODE=\"source\"";
+        let source_route = "[ \"$PRESET\" = \"cli-only\" ]; then";
         assert!(render_route_decision().contains(source_route));
         let handoff = render_quickstart_handoff();
         let (_, cli_only) = handoff

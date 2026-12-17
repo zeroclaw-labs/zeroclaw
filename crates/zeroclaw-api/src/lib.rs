@@ -1,5 +1,7 @@
 //! ZeroClaw API layer — trait definitions and shared types.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 pub mod a2a_wire;
 pub mod agent;
 pub mod asr;
