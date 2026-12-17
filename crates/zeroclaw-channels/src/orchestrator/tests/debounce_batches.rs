@@ -180,3 +180,16 @@ async fn concurrent_buckets_keep_their_own_media() {
     assert_eq!(batches[1].attachments.len(), 1);
     assert_eq!(batches[1].attachments[0].data, [9]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn singleton_registry_alias_can_supply_a_missing_inbound_alias() {
+    let channels = toml::from_str(r#"debounce_ms_by_alias = { "signal.test" = 100 }"#).unwrap();
+    let mut messages = vec![signal("first", "describe this"), photo()];
+    for message in &mut messages {
+        message.channel_alias = None;
+    }
+    let batches = dispatch(channels, messages).await;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].channel_alias, None);
+    assert_eq!(batches[0].attachments.len(), 1);
+}

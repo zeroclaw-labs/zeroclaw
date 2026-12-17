@@ -12734,22 +12734,28 @@ fn resolve_effective_debounce_window(
     channels: &zeroclaw_config::schema::ChannelsConfig,
     channel: &str,
     channel_alias: Option<&str>,
+    registry: &HashMap<String, Arc<dyn Channel>>,
 ) -> Duration {
-    if let Some(alias) = channel_alias.filter(|alias| !alias.is_empty()) {
-        if !channels.debounce_ms_by_alias.is_empty()
-            && let Some(&ms) = channels
-                .debounce_ms_by_alias
-                .get(&composite_channel_key(channel, Some(alias)))
-            && ms > 0
-        {
-            return Duration::from_millis(ms);
-        }
-        if channel == "telegram"
-            && let Some(ms) = channels.telegram.get(alias).and_then(|cfg| cfg.debounce_ms)
-            && ms > 0
-        {
-            return Duration::from_millis(ms);
-        }
+    let alias = channel_alias.filter(|alias| !alias.is_empty());
+    // Some adapters omit the alias. Only singletons have a bare registry
+    // key. Never infer an alias from a different instance of the same type.
+    if !channels.debounce_ms_by_alias.is_empty()
+        && let Some(key) = alias.or_else(|| registry.get(channel).map(|ch| ch.alias()))
+        && !key.is_empty()
+        && let Some(&ms) = channels
+            .debounce_ms_by_alias
+            .get(&composite_channel_key(channel, Some(key)))
+        && ms > 0
+    {
+        return Duration::from_millis(ms);
+    }
+    if channel == "telegram"
+        && let Some(ms) = alias
+            .and_then(|key| channels.telegram.get(key))
+            .and_then(|cfg| cfg.debounce_ms)
+        && ms > 0
+    {
+        return Duration::from_millis(ms);
     }
     Duration::from_millis(channels.debounce_ms)
 }
@@ -13084,6 +13090,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                 &ctx.live_config.read().channels,
                 &msg.channel,
                 msg.channel_alias.as_deref(),
+                &ctx.channels_by_name,
             );
 
             let debounce_result = tokio::select! {
@@ -61706,7 +61713,9 @@ mod debounce_resolution_tests {
         channels
             .debounce_ms_by_alias
             .insert("signal.inbox".into(), 0);
-        let window = |name, alias| resolve_effective_debounce_window(&channels, name, alias);
+        let window = |name, alias| {
+            resolve_effective_debounce_window(&channels, name, alias, &Default::default())
+        };
         assert_eq!(window("discord", Some("inbox")), Duration::from_millis(200));
         for (name, alias) in [
             ("discord", None),
@@ -61743,8 +61752,12 @@ mod debounce_resolution_tests {
                     .debounce_ms_by_alias
                     .insert("telegram.default".into(), ms);
             }
-            let duration =
-                resolve_effective_debounce_window(&channels, "telegram", Some("default"));
+            let duration = resolve_effective_debounce_window(
+                &channels,
+                "telegram",
+                Some("default"),
+                &Default::default(),
+            );
             assert_eq!(duration, Duration::from_millis(expected));
         }
     }
