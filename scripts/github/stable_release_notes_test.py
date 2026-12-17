@@ -118,3 +118,7 @@ class ReleaseNotesTests(unittest.TestCase):
             self.assertIn("REVIEWED_CHANGELOG: ${{ inputs.reviewed_changelog }}", child)
             self.assertIn("Cannot compose from the verified release notes.", child)
             self.assertIn('read_notes > "$NOTES_FILE"', child)
+        # Reddit posts a link to the release, so it waits for the same check.
+        reddit = workflow.split("\n  reddit:\n")[1].split("    uses:")[0]
+        self.assertRegex(reddit, r"needs: *\[[^\]]*\bverify-public-notes\b")
+        self.assertIn("needs.verify-public-notes.result == 'success'", reddit)

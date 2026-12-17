@@ -1406,9 +1406,10 @@ jobs:
 
   reddit:
     name: Reddit Release
-    needs: [validate, publish, redeploy-website]
+    needs: [validate, publish, redeploy-website, verify-public-notes]
     if: >-
       !cancelled() && needs.publish.result == 'success' &&
+      needs.verify-public-notes.result == 'success' &&
       github.repository == 'zeroclaw-labs/zeroclaw' &&
       (vars.REDDIT_ZEROCLAW_ENABLED == 'true' || vars.REDDIT_ZEROCLAWLABS_ENABLED == 'true')
     strategy:
