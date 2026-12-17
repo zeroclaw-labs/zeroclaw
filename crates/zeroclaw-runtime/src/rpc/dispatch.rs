@@ -10965,14 +10965,10 @@ impl RpcDispatcher {
             .is_some_and(|i| i.is_secret || i.derived_from_secret)
             || Config::prop_is_secret(prop);
         if is_secret_prop
-            && (value_str == zeroclaw_config::traits::MASKED_SECRET
-                || value_str == "****"
-                || value_str.is_empty())
+            && let Some(refusal) =
+                zeroclaw_config::helpers::secret_api_write_refusal(prop, &value_str)
         {
-            return Err(rpc_err(
-                INVALID_PARAMS,
-                format!("Refusing to overwrite secret `{prop}` with a masked or empty value"),
-            ));
+            return Err(rpc_err(INVALID_PARAMS, refusal));
         }
         config
             .set_prop_persistent(prop, &value_str)
@@ -43653,6 +43649,134 @@ mod tests {
             Some("sk-live-secret"),
             "live secret must NOT be clobbered by a masked write"
         );
+    }
+
+    /// One secret of each kind, with the value it holds: a plain secret and
+    /// a secret inside a per-alias table.
+    const RPC_REPLAY_SECRETS: &[(&str, &str)] = &[
+        ("gateway.webhook_secret", "rpc-replay-plain-secret"),
+        (
+            "channels.gmail_push.review.webhook_secret",
+            "rpc-replay-alias-secret",
+        ),
+    ];
+
+    /// The value stored at a dotted config path, read from the serialized
+    /// config rather than through a getter, which would mask it.
+    fn stored_config_value(config: &Config, path: &str) -> Option<toml::Value> {
+        let mut node = toml::Value::try_from(config).ok()?;
+        for segment in path.split('.') {
+            node = node.as_table()?.get(segment)?.clone();
+        }
+        Some(node)
+    }
+
+    /// Whether an RPC error is the placeholder refusal for a secret.
+    fn is_placeholder_refusal(code: &Value, message: &Value) -> bool {
+        *code == json!(INVALID_PARAMS)
+            && message
+                .as_str()
+                .is_some_and(|message| message.contains("placeholder"))
+    }
+
+    /// A client that sends back what an RPC read showed for a secret must
+    /// not store that text as the secret: `config/get` for the one property
+    /// and the masked whole-config `config/get`, replayed through
+    /// `config/set`, `config/set-many` and a raw `config/set` frame, for one
+    /// secret of each kind. Each write is refused as a placeholder and the
+    /// stored value is unchanged.
+    #[tokio::test]
+    async fn config_set_refuses_the_reply_of_each_rpc_read_for_each_kind_of_secret() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = make_secret_test_config(&tmp);
+        cfg.create_map_key("channels.gmail_push", "review").unwrap();
+        for (path, value) in RPC_REPLAY_SECRETS {
+            cfg.set_prop(path, value).unwrap();
+        }
+        let before: Vec<Option<toml::Value>> = RPC_REPLAY_SECRETS
+            .iter()
+            .map(|(path, _)| stored_config_value(&cfg, path))
+            .collect();
+        assert!(before.iter().all(Option::is_some));
+
+        // A supervised daemon: a channel write passes the channel-generation
+        // checks and reaches the value checks. `framed` is a second
+        // connection to it that sends and reads raw JSON-RPC frames.
+        let (dispatcher, _clears) = make_supervised_generation_dispatcher(cfg);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut framed = RpcDispatcher::new(Arc::clone(&dispatcher.ctx), tx, "test-frame".into());
+        framed.set_authenticated_for_test();
+
+        let mut id = 0;
+        for (path, _) in RPC_REPLAY_SECRETS {
+            id += 1;
+            let single = rpc(
+                &mut framed,
+                &mut rx,
+                id,
+                "config/get",
+                json!({"prop": path}),
+            )
+            .await;
+            id += 1;
+            let whole = rpc(&mut framed, &mut rx, id, "config/get", json!({})).await;
+            let mut snapshot_leaf = whole["result"].clone();
+            for segment in path.split('.') {
+                snapshot_leaf = snapshot_leaf[segment].clone();
+            }
+            for (read, reply) in [
+                (
+                    "config/get for the property",
+                    single["result"]["value"].clone(),
+                ),
+                ("whole-config config/get", snapshot_leaf),
+            ] {
+                let reply_len = reply.as_str().map_or(0, str::len);
+                assert!(reply_len > 0, "{path}: the {read} reply must be a string");
+
+                let single_write = dispatcher
+                    .handle_config_set(&json!({"prop": path, "value": reply}))
+                    .await;
+                assert!(
+                    single_write.as_ref().err().is_some_and(|error| {
+                        is_placeholder_refusal(&json!(error.code), &json!(error.message))
+                    }),
+                    "{path}: config/set must refuse the {read} reply ({reply_len} bytes) as a placeholder"
+                );
+
+                let batch_write = dispatcher
+                    .handle_config_set_many(&json!({"sets": [{"prop": path, "value": reply}]}))
+                    .await;
+                assert!(
+                    batch_write.as_ref().err().is_some_and(|error| {
+                        is_placeholder_refusal(&json!(error.code), &json!(error.message))
+                    }),
+                    "{path}: config/set-many must refuse the {read} reply ({reply_len} bytes) as a placeholder"
+                );
+
+                id += 1;
+                let frame = rpc(
+                    &mut framed,
+                    &mut rx,
+                    id,
+                    "config/set",
+                    json!({"prop": path, "value": reply}),
+                )
+                .await;
+                assert!(
+                    is_placeholder_refusal(&frame["error"]["code"], &frame["error"]["message"]),
+                    "{path}: a config/set frame must refuse the {read} reply ({reply_len} bytes) as a placeholder"
+                );
+            }
+        }
+
+        let after = dispatcher.ctx.config.read().clone();
+        for ((path, _), before) in RPC_REPLAY_SECRETS.iter().zip(&before) {
+            assert!(
+                stored_config_value(&after, path) == *before,
+                "{path}: replaying a read reply changed the stored secret"
+            );
+        }
     }
 
     #[tokio::test]
