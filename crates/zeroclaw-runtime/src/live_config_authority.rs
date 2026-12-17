@@ -138,10 +138,14 @@ impl LiveConfigAuthority {
         observed: zeroclaw_config::live::ConfigRevision,
         target: ConfigApplicationTarget,
         installed: bool,
+        memory_live: bool,
     ) {
-        self.application_results
-            .lock()
-            .registry_admission(observed, target, installed);
+        self.application_results.lock().registry_admission(
+            observed,
+            target,
+            installed,
+            memory_live,
+        );
     }
 
     pub(crate) fn complete_application(

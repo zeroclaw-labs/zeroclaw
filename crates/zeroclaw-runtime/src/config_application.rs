@@ -117,18 +117,24 @@ impl ConfigApplicationLedger {
         observed: ConfigRevision,
         target: ConfigApplicationTarget,
         installed: bool,
+        memory_live: bool,
     ) {
-        let key = (vec!["knowledge".into(), "enabled".into()], target);
-        if let Some(result) = self.records.get_mut(&key)
-            && result.outcome == ConfigApplicationOutcome::Pending
-            && (observed == result.revision || observed.succeeds_within_epoch(&result.revision))
-        {
-            if installed {
-                result.outcome = ConfigApplicationOutcome::AppliedLive;
-                result.reason = None;
-            } else {
-                result.outcome = ConfigApplicationOutcome::QueuedForReload;
-                result.reason = Some(ConfigApplicationReason::DaemonReloadRequired);
+        for (section, field, applied) in [
+            ("knowledge", "enabled", installed),
+            ("memory", "backend", memory_live),
+        ] {
+            let key = (vec![section.into(), field.into()], target.clone());
+            if let Some(result) = self.records.get_mut(&key)
+                && result.outcome == ConfigApplicationOutcome::Pending
+                && (observed == result.revision || observed.succeeds_within_epoch(&result.revision))
+            {
+                if applied {
+                    result.outcome = ConfigApplicationOutcome::AppliedLive;
+                    result.reason = None;
+                } else {
+                    result.outcome = ConfigApplicationOutcome::QueuedForReload;
+                    result.reason = Some(ConfigApplicationReason::DaemonReloadRequired);
+                }
             }
         }
     }
