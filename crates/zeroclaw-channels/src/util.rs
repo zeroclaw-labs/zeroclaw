@@ -447,10 +447,17 @@ pub(crate) const MAX_MEDIA_CAPTION_CHARS: usize = 1024;
 ///
 /// Surrounding blank lines belong to the message layout rather than to the
 /// caption the recipient reads, so the returned caption is trimmed.
+///
+/// The limit is measured in UTF-16 code units: Telegram counts astral
+/// characters (emoji) as two units, so a scalar-value count would let a
+/// caption just under the limit be rejected after upload. Markdown formatting
+/// is stripped by Telegram's entity parsing, so the raw text is an upper bound
+/// on the caption Telegram actually counts.
 #[cfg(any(feature = "channel-telegram", feature = "whatsapp-web"))]
 pub(crate) fn media_caption(text: &str) -> Option<&str> {
     let caption = text.trim();
-    (!caption.is_empty() && caption.chars().count() <= MAX_MEDIA_CAPTION_CHARS).then_some(caption)
+    (!caption.is_empty() && caption.encode_utf16().count() <= MAX_MEDIA_CAPTION_CHARS)
+        .then_some(caption)
 }
 
 /// Minimum reply size, in bytes, that earns a voice note. Byte-measured, so a

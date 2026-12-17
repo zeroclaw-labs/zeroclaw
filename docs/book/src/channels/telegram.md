@@ -124,13 +124,16 @@ placeholder is client-side and is not the text ZeroClaw stores.
 When an outbound message contains both text and an `[IMAGE:...]`,
 `[VIDEO:...]`, or `[DOCUMENT:...]` marker, the first such marker carries the
 text as its caption instead of the text going out as its own message; further
-media in the same message is sent without a caption. Captions are sent as
-plain text.
+media in the same message is sent without a caption. Captions are rendered
+from markdown as Telegram HTML, matching the text-message path. If Telegram
+rejects the caption, the attachment is retried without it and the text is sent
+as a separate message.
 
-`[AUDIO:...]` and `[VOICE:...]` markers cannot carry a caption, so a message
-whose media are only those keeps the text in its own message; the same applies
-to a message whose text is longer than the Bot API's 1024-character caption
-limit.
+The Bot API also accepts captions on audio and voice messages, but ZeroClaw
+keeps the text next to `[AUDIO:...]` and `[VOICE:...]` markers in its own
+message so the marker grammar behaves the same on every channel. A message
+whose text is longer than the Bot API's 1024-character caption limit also
+keeps the text in its own message.
 
 ## 3. Choose how the first users are authorized
 

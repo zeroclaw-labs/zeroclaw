@@ -3231,6 +3231,22 @@ fn caption_marker<'a>(markers: &[WhatsAppMarker], text: &'a str) -> Option<(usiz
         .map(|index| (index, caption))
 }
 
+/// Drop the reply text that rode as a caption once the marker carrying it was
+/// delivered. A marker that failed (or a different marker) leaves the text in
+/// place, so the normal text send below still delivers it.
+fn caption_text_consumed(
+    text_content: &mut String,
+    caption_index: Option<usize>,
+    delivered_marker: Option<usize>,
+) -> bool {
+    if caption_index.is_some() && caption_index == delivered_marker {
+        text_content.clear();
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(feature = "whatsapp-web")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WhatsAppMarkerFailure {
@@ -4019,7 +4035,7 @@ impl Channel for WhatsAppWebChannel {
             .map(|(index, caption)| (index, markdown_to_whatsapp(caption)))
             .filter(|(_, caption)| {
                 !caption.is_empty()
-                    && caption.chars().count() <= crate::util::MAX_MEDIA_CAPTION_CHARS
+                    && caption.encode_utf16().count() <= crate::util::MAX_MEDIA_CAPTION_CHARS
             });
 
         let mut delivered_markers = 0usize;
@@ -4098,12 +4114,11 @@ impl Channel for WhatsAppWebChannel {
             match result {
                 Ok(()) => {
                     delivered_markers += 1;
-                    if caption
-                        .as_ref()
-                        .is_some_and(|(caption_index, _)| *caption_index == index)
-                    {
-                        text_content.clear();
-                    }
+                    caption_text_consumed(
+                        &mut text_content,
+                        caption.as_ref().map(|(caption_index, _)| *caption_index),
+                        Some(index),
+                    );
                 }
                 Err(err) => {
                     ::zeroclaw_log::record!(
@@ -5965,6 +5980,27 @@ mod tests {
 
         assert!(caption_marker(&markers, &"x".repeat(limit)).is_some());
         assert_eq!(caption_marker(&markers, &"x".repeat(limit + 1)), None);
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn caption_text_is_cleared_only_when_its_marker_was_delivered() {
+        let caption_index = Some(1);
+        let mut text = String::from("caption");
+
+        assert!(!caption_text_consumed(&mut text, caption_index, Some(0)));
+        assert_eq!(text, "caption", "another marker must not consume the text");
+        assert!(!caption_text_consumed(&mut text, caption_index, None));
+        assert_eq!(
+            text, "caption",
+            "a failed marker must leave the text in place"
+        );
+        assert!(caption_text_consumed(&mut text, caption_index, Some(1)));
+        assert!(text.is_empty());
+
+        let mut no_caption = String::from("text");
+        assert!(!caption_text_consumed(&mut no_caption, None, Some(0)));
+        assert_eq!(no_caption, "text");
     }
 
     #[test]
