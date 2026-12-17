@@ -11,6 +11,7 @@ pub mod executor;
 pub mod external_content;
 pub mod graph;
 pub mod metrics;
+mod port;
 pub mod procedural_memory;
 pub mod route;
 pub mod rundata;
@@ -18,10 +19,14 @@ pub mod schema;
 pub mod scope;
 pub mod step_contract;
 pub mod store;
+pub mod tools;
 pub mod trigger_registry;
 pub mod trigger_source;
 pub mod types;
 pub mod wire;
+
+pub(crate) use port::default_sop_runtime_port;
+pub use tools::{sop_advance, sop_approve, sop_execute, sop_list, sop_status, sop_workshop};
 
 pub use approval::ApprovalDecision;
 pub use audit::SopAuditLogger;
