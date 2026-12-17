@@ -1,5 +1,5 @@
 //! Local, opt-in ChatGPT/Codex subscription usage lookup for a ZeroClaw-native
-//! Codex OAuth account (`zeroclaw auth usage`).
+//! Codex OAuth account (`zeroclaw auth usage` or an operator's dashboard check).
 //!
 //! The endpoint is undocumented. It is the same `wham/usage` resource the
 //! open-source Codex client reads, so the wire shape may change without notice;
@@ -18,7 +18,7 @@
 
 use super::OpenAiCodexModelProvider;
 use crate::auth::openai_oauth::extract_chatgpt_account_id_from_jwt;
-use crate::auth::profiles::OAuthAccessSnapshot;
+use crate::auth::profiles::{AccessSecretPolicy, OAuthAccessSnapshot};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -284,6 +284,18 @@ pub fn codex_usage_provider_for_route(
     Ok(provider)
 }
 
+/// Dashboard lookup: validate the native route, then use only plaintext or
+/// locally encrypted access credentials. Unlike the CLI, a chat socket must
+/// not cause an external secret resolver to run.
+pub async fn fetch_dashboard_codex_usage(
+    config: &Config,
+    route: &str,
+) -> Result<CodexUsage, CodexUsageError> {
+    codex_usage_provider_for_route(config, route)?
+        .fetch_usage_with_policy(USAGE_URL, AccessSecretPolicy::LocalOnly)
+        .await
+}
+
 // ── Provider method ──
 
 struct UsageCredentials {
@@ -301,12 +313,21 @@ impl OpenAiCodexModelProvider {
     /// `url` is a parameter only so tests can target a local mock; the sole
     /// production caller passes [`USAGE_URL`].
     async fn fetch_usage_from(&self, url: &str) -> Result<CodexUsage, CodexUsageError> {
+        self.fetch_usage_with_policy(url, AccessSecretPolicy::AllowExternal)
+            .await
+    }
+
+    async fn fetch_usage_with_policy(
+        &self,
+        url: &str,
+        policy: AccessSecretPolicy,
+    ) -> Result<CodexUsage, CodexUsageError> {
         if self.custom_endpoint {
             return Err(CodexUsageError::UnsupportedRoute(
                 "custom endpoints are not supported",
             ));
         }
-        let credentials = self.read_usage_credentials().await?;
+        let credentials = self.read_usage_credentials(policy).await?;
         let client = usage_client()?;
 
         let mut response = client
@@ -345,13 +366,17 @@ impl OpenAiCodexModelProvider {
 
     /// One read-only snapshot of the selected OAuth profile. Never refreshes,
     /// writes, or falls back to another profile/credential.
-    async fn read_usage_credentials(&self) -> Result<UsageCredentials, CodexUsageError> {
+    async fn read_usage_credentials(
+        &self,
+        policy: AccessSecretPolicy,
+    ) -> Result<UsageCredentials, CodexUsageError> {
         let explicit_override = self.auth_profile_override.is_some();
         let profile = self
             .auth
             .get_oauth_profile_access_only(
                 CODEX_AUTH_PROVIDER,
                 self.auth_profile_override.as_deref(),
+                policy,
             )
             .await
             .map_err(|_| CodexUsageError::AuthStoreUnreadable)?
