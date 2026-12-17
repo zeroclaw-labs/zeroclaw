@@ -26,10 +26,10 @@ pub mod security_ops;
 pub mod send_message_to_peer;
 pub mod shell;
 pub(crate) mod shell_env;
-pub(crate) use zeroclaw_infra::shell_output;
 pub use crate::sop::tools::{
     sop_advance, sop_approve, sop_execute, sop_list, sop_status, sop_workshop,
 };
+pub(crate) use zeroclaw_infra::shell_output;
 pub mod spawn_subagent;
 mod subprocess_memory;
 pub mod todo_write;
