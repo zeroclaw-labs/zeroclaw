@@ -14,6 +14,7 @@ pub use zeroclaw_infra::util;
 
 pub mod agent;
 pub mod agent_lifecycle;
+pub mod agent_owned_state;
 pub mod announcement;
 // Re-export approval and security from zeroclaw-security crate.
 // The `approval` and `security` modules now live in `crates/zeroclaw-security`;
