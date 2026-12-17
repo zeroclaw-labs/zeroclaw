@@ -8,6 +8,7 @@ pub mod asr;
 pub mod attribution;
 pub mod channel;
 pub mod conversation_binding;
+pub mod cost;
 pub mod decision;
 pub mod elicitation;
 pub mod embedding;

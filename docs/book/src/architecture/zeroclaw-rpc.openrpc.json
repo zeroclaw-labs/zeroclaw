@@ -5486,6 +5486,36 @@
       }
     },
     {
+      "name": "session/cost",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "description": "`ConversationCostSummary`, defined in `zeroclaw-api`; no schema is exported yet."
+        },
+        "x-zeroclaw-owner": "zeroclaw-api",
+        "x-zeroclaw-shape": "external"
+      },
+      "x-zeroclaw-authorization": {
+        "kind": "grant",
+        "resource": "sessions",
+        "verb": "read"
+      },
+      "x-zeroclaw-params": {
+        "shape": "typed",
+        "type": "SessionIdParams"
+      }
+    },
+    {
       "name": "session/state",
       "paramStructure": "by-name",
       "params": [
