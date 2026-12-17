@@ -180,7 +180,9 @@ fn resolve_target_agent(config: &Config, requested: Option<&str>) -> Result<Opti
         == zeroclaw_memory::MemoryBackendKind::Markdown
     {
         if requested.is_some() {
-            bail!("--agent is not supported with the markdown memory backend");
+            bail!(zeroclaw_i18n::get_required_cli_string(
+                "cli-migrate-openclaw-agent-markdown-unsupported"
+            ));
         }
         return Ok(None);
     }
@@ -188,25 +190,47 @@ fn resolve_target_agent(config: &Config, requested: Option<&str>) -> Result<Opti
     let mut aliases: Vec<&str> = config.agents.keys().map(String::as_str).collect();
     aliases.sort_unstable();
 
-    match requested {
-        Some(alias) if config.agents.contains_key(alias) => Ok(Some(alias.to_string())),
-        Some(alias) => bail!(
-            "Agent '{alias}' is not configured. Configured agents: {}",
-            if aliases.is_empty() {
-                "(none)".to_string()
+    let alias = match requested {
+        Some(alias) if config.agents.contains_key(alias) => alias,
+        Some(alias) => {
+            let configured = if aliases.is_empty() {
+                zeroclaw_i18n::get_required_cli_string("cli-migrate-openclaw-no-agents")
             } else {
                 aliases.join(", ")
-            }
-        ),
+            };
+            bail!(zeroclaw_i18n::get_required_cli_string_with_args(
+                "cli-migrate-openclaw-agent-not-configured",
+                &[("alias", alias), ("agents", configured.as_str())],
+            ));
+        }
         None => match aliases.as_slice() {
-            [] => Ok(Some("default".to_string())),
-            [only] => Ok(Some((*only).to_string())),
-            _ => bail!(
-                "Several agents are configured ({}); pass --agent <alias> to choose which one receives the imported memory",
-                aliases.join(", ")
-            ),
+            [] => return Ok(Some("default".to_string())),
+            [only] => only,
+            _ => bail!(zeroclaw_i18n::get_required_cli_string_with_args(
+                "cli-migrate-openclaw-agent-choice-required",
+                &[("agents", aliases.join(", ").as_str())],
+            )),
         },
+    };
+
+    // The import writes to the install-wide store. Agents on workspace
+    // Markdown or with memory disabled never read it, so importing for them
+    // would report success while the agent sees nothing.
+    use zeroclaw_config::multi_agent::MemoryBackendKind as AgentBackend;
+    let agent_backend = config.agents[alias].memory.backend;
+    if matches!(agent_backend, AgentBackend::Markdown | AgentBackend::None) {
+        let agent_backend = zeroclaw_memory::configured_memory_backend(config, Some(alias));
+        bail!(zeroclaw_i18n::get_required_cli_string_with_args(
+            "cli-migrate-openclaw-agent-backend-incompatible",
+            &[
+                ("alias", alias),
+                ("backend", agent_backend.as_str()),
+                ("store", backend.as_str()),
+            ],
+        ));
     }
+
+    Ok(Some(alias.to_string()))
 }
 
 async fn get_target_entry(
@@ -782,6 +806,42 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn migration_rejects_target_agents_that_cannot_read_the_import() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind as AgentBackend;
+
+        for (agent_backend, explicit) in [
+            (AgentBackend::Markdown, true),
+            (AgentBackend::Markdown, false),
+            (AgentBackend::None, true),
+            (AgentBackend::None, false),
+        ] {
+            for dry_run in [true, false] {
+                let source = TempDir::new().unwrap();
+                let target = TempDir::new().unwrap();
+                write_source_row(source.path(), "pref", "prefers terse output");
+                let mut config = config_with_agents(target.path(), &["alpha"]);
+                config.agents.get_mut("alpha").unwrap().memory.backend = agent_backend;
+
+                let err = migrate_openclaw_memory(
+                    &config,
+                    Some(source.path().to_path_buf()),
+                    explicit.then(|| "alpha".to_string()),
+                    dry_run,
+                    false,
+                )
+                .await
+                .expect_err("an agent outside the install-wide store must be rejected")
+                .to_string();
+                assert!(err.contains("alpha"), "{err}");
+                assert!(
+                    !target.path().join("memory").exists(),
+                    "rejection must happen before backup or writes ({agent_backend:?}, dry_run={dry_run})"
+                );
+            }
+        }
     }
 
     #[tokio::test]

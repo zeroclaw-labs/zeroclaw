@@ -195,6 +195,11 @@ cli-sop-show-about = 显示 SOP 的详细信息
 cli-migrate-openclaw-about = 将 OpenClaw 工作区中的记忆导入到此 ZeroClaw 工作区
 cli-migrate-openclaw-qdrant-unsupported = Qdrant 当前不支持作为 OpenClaw 迁移目标。请将 memory.backend 设置为 sqlite、lucid 或 markdown，然后重试。
 cli-migrate-openclaw-target-agent = 智能体: {$alias}
+cli-migrate-openclaw-agent-markdown-unsupported = markdown 记忆后端不支持 --agent
+cli-migrate-openclaw-agent-not-configured = 智能体 '{$alias}' 未配置。已配置的智能体: {$agents}
+cli-migrate-openclaw-no-agents = (无)
+cli-migrate-openclaw-agent-choice-required = 配置了多个智能体 ({$agents})；请使用 --agent <alias> 选择接收导入记忆的智能体
+cli-migrate-openclaw-agent-backend-incompatible = 智能体 '{$alias}' 使用 {$backend} 记忆后端，无法读取导入到全局 {$store} 存储中的记忆。请选择使用全局存储的智能体，或在迁移前修改 agents.{$alias}.memory.backend。
 cli-agent-long-about =
     启动 AI 代理循环。
 
