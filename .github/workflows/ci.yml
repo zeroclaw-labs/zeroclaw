@@ -224,6 +224,9 @@ jobs:
       - name: Test release announcement composer
         run: bash scripts/ci/release_post_text.test.sh
 
+      - name: Test Reddit release announcements offline
+        run: python3 scripts/ci/reddit_release_test.py
+
       - name: Test binary size report
         run: bash scripts/ci/binary_size_report.test.sh
 
@@ -731,11 +734,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p zeroclaw-runtime --lib \
+          cargo test --locked -p zeroclaw-kernel --lib \
             --target x86_64-pc-windows-msvc \
             control_plane::authority::tests::windows_process_exit_is_detected -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-owner-exit.log"
           grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-owner-exit.log"
-          cargo test --locked -p zeroclaw-runtime --lib \
+          cargo test --locked -p zeroclaw-kernel --lib \
             --target x86_64-pc-windows-msvc \
             control_plane::boot::tests::recovery_retains_live_foreign_process_then_reclaims_after_exit -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-owner-recovery.log"
           grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-owner-recovery.log"
@@ -880,7 +883,7 @@ jobs:
         run: cargo check --locked -p zeroclaw-plugins --no-default-features --features ${{ matrix.features }}
       - name: Run plugin component tests
         if: steps.changed.outputs.run == 'true' && matrix.suite == 'components'
-        run: cargo test --locked -p zeroclaw-plugins --features plugins-wasm-cranelift --test channel_plugin_e2e --test egress_plugin_e2e --test memory_plugin_e2e --test tool_plugin_timeout_e2e --test reference_plugin --test reference_plugin_e2e --test tool_plugin_e2e --test socket_plugin_e2e --test websocket_plugin_e2e --test dispatch_plugin_e2e
+        run: cargo test --locked -p zeroclaw-plugins --features plugins-wasm-cranelift --test channel_plugin_e2e --test egress_plugin_e2e --test memory_plugin_e2e --test tool_plugin_timeout_e2e --test reference_plugin --test reference_plugin_e2e --test tool_plugin_e2e --test socket_plugin_e2e --test websocket_plugin_e2e --test dispatch_plugin_e2e --test channel_poll_on_answer_e2e
       - name: Run plugins lib unit tests
         if: steps.changed.outputs.run == 'true' && matrix.suite == 'components'
         run: cargo test --locked -p zeroclaw-plugins --no-default-features --features plugins-wasm-cranelift --lib
@@ -895,14 +898,14 @@ jobs:
         # test name silently skips the others. The filter only scopes the step:
         # the receipt-bound late_tool_search tests ignore themselves without the
         # fixture receipt the next step prepares.
-        run: cargo test --locked -p zeroclaw-runtime --features plugins-wasm-cranelift --lib agent::plugin_live_config
+        run: cargo test --locked -p zeroclaw-kernel --features plugins-wasm-cranelift --lib agent::plugin_live_config
       - name: Run runtime plugin wake dispatch tests
         if: steps.changed.outputs.run == 'true' && matrix.suite == 'runtime'
         # Module filter: tools::plugin_wake holds the wake backend's grant,
         # rate-limit, coalescing, hop-depth and cost regressions, the compiled
         # dispatch-fixture end-to-end path, and the restricted-principal
         # boundary. The default-feature Test job never compiles them.
-        run: cargo test --locked -p zeroclaw-runtime --features plugins-wasm-cranelift --lib tools::plugin_wake
+        run: cargo test --locked -p zeroclaw-kernel --features plugins-wasm-cranelift --lib tools::plugin_wake
       # Feature-gated admission proofs. These only compile under plugins-wasm, so
       # the default-feature workspace Test job never runs them: the activation
       # plan (plugin_runtime), the shared instance ceiling, the auto_discover
@@ -1311,11 +1314,17 @@ jobs:
                      ZEROCLAW_LATE_TOOL_SEARCH_COMPONENT=components['namespace']['path'],
                      ZEROCLAW_LATE_TOOL_SEARCH_FIXTURE_RECEIPT=str(receipt_path),
                      ZEROCLAW_LATE_TOOL_SEARCH_CASE_RECEIPTS=str(cases))
+          kernel_base = ['cargo', 'test', '--locked', '-p', 'zeroclaw-kernel', '--features', 'plugins-wasm-cranelift', '--lib', '--']
+          selectors_kernel = ['plugin_runtime::', 'tools::tests::colliding_plugin',
+                              'tools::tests::plugin_tls_coherence']
+          code, kernel_output = run(kernel_base + selectors_kernel, 16 * 1024 * 1024, env=env)
+          print(kernel_output.decode('utf-8', errors='replace'), end='', flush=True)
+          if code or not re.search(rb'^test result: ok\.', kernel_output, re.M):
+              raise RuntimeError('kernel plugin admission regressions failed')
           base = ['cargo', 'test', '--locked', '-p', 'zeroclaw-runtime', '--features', 'plugins-wasm-cranelift', '--lib', '--']
           # Keep the original larger OR selection and its order; new prefix is appended.
-          selectors_old = ['plugin_runtime::', 'tools::tests::shared_ceiling', 'tools::tests::repeated_loader',
-                           'tools::tests::auto_discover', 'tools::tests::colliding_plugin',
-                           'tools::tests::plugin_tls_coherence']
+          selectors_old = ['tools::tests::shared_ceiling', 'tools::tests::repeated_loader',
+                           'tools::tests::auto_discover', 'tools::tests::colliding_plugin']
           # The ignored tests in the whole selection must be exactly the 23: one
           # that lost its #[ignore], or another ignored test --include-ignored
           # would sweep in, refuses the listing.
@@ -1346,7 +1355,7 @@ jobs:
                   raise RuntimeError('case receipt result refused')
               if item['fixture_receipt_sha256'] != digest(receipt_path, 32768)['sha256']:
                   raise RuntimeError('case fixture binding refused')
-              if item['runtime_source_sha256'] != digest(workspace / 'crates/zeroclaw-runtime/src/tools/scoped.rs', 4 * 1024 * 1024)['sha256']:
+              if item['runtime_source_sha256'] != digest(workspace / 'crates/zeroclaw-kernel/src/tools/scoped.rs', 4 * 1024 * 1024)['sha256']:
                   raise RuntimeError('case source binding refused')
               if len(item['events']) > 4096 or not re.fullmatch('[0-9a-f]{64}', item['test_executable']['sha256']):
                   raise RuntimeError('case trace/executable binding refused')
@@ -1615,7 +1624,7 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-      # The root package enables runtime/test-util in its dev-dependencies.
+      # The root package enables runtime/test-util and its forwarded kernel/test-util.
       # Select only the external consumer to exercise its public API contract.
       - name: Test runtime composition as an external consumer
         run: cargo test --locked -p runtime-composition-consumer
@@ -1748,7 +1757,7 @@ jobs:
       - name: Run opt-in tool tests
         run: >-
           cargo nextest run --locked --no-fail-fast
-          -p zeroclaw -p zeroclaw-config -p zeroclaw-tools -p zeroclaw-runtime -p zeroclaw-channels -p zeroclaw-gateway
+          -p zeroclaw -p zeroclaw-config -p zeroclaw-tools -p zeroclaw-kernel -p zeroclaw-runtime -p zeroclaw-channels -p zeroclaw-gateway
           --features tools-compat
           --lib --test integration
           -E 'not binary(integration) or test(/^report_template_tool_test::/)'
@@ -2017,6 +2026,7 @@ jobs:
               ".github/workflows/pr-risk-labeler.yml",
               ".github/workflows/pr-size-labeler.yml",
               ".github/workflows/release-stable-manual.yml",
+              ".github/workflows/reddit-release.yml",
           ):
               yaml.safe_load(open(path))
               print(f"{path}: valid")

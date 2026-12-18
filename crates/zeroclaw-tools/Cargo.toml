@@ -28,6 +28,10 @@ futures-util = { version = "0.3", default-features = false }
 fluent = "0.16"
 glob = "0.3"
 hex = "0.4"
+# direct-image decode plus tiff encode/decode. Vision providers accept png,
+# jpeg, webp, and gif only, so read_image transcodes tiff to png before
+# attaching.
+image = { version = "0.25", default-features = false, features = ["png", "tiff", "gif", "jpeg", "webp"] }
 infer = { version = "0.19", default-features = false }
 fantoccini = { version = "0.22.1", optional = true, default-features = false, features = ["rustls-tls"] }
 nanohtml2text = "0.2"

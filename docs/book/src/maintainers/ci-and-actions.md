@@ -138,6 +138,13 @@ Today the release publisher is the only automated writer:
 1. **`pub-scoop.yml` pushes on release.** Scoop users see the new version immediately when this succeeds. It needs the cross-repo `SCOOP_BUCKET_TOKEN`, which is the fragile part.
 2. **Maintainers recover failed pushes.** Rotate or repair the token, dispatch Scoop Bucket Canary to verify it through the fail-closed `credential_canary` path, rerun the publisher with `dry_run: false`, and confirm the bucket manifest landed the release version.
 
+Before a real update, the publisher compares the generated manifest with a fresh
+bucket clone. A missing manifest permits the first publication. A newer bucket
+version, an invalid manifest or a conflicting URL or checksum for the same
+version stops publication. An equivalent retry preserves bucket metadata.
+If another writer wins the push, inspect the bucket before rerunning the
+publisher for the intended release. Never force the push.
+
 A bucket-side Excavator is proposed in [scoop-zeroclaw#1](https://github.com/zeroclaw-labs/scoop-zeroclaw/pull/1). Once that workflow is merged, the bucket repository grants Actions read/write workflow permission, and a maintainer smoke test proves that it commits an update, it can become a credential-independent recovery layer. Until all three conditions are satisfied, do not assume a failed publisher will self-heal.
 
 The `checkver` and `autoupdate` blocks are already load-bearing for the planned Excavator path. The current push path also uses `scripts/release/scoop_metadata.sh` to derive its release URL template from `autoupdate`, so both paths share one manifest contract. Do not remove those blocks, and do not hand-edit them out of `dist/scoop/zeroclaw.json`.
@@ -205,6 +212,17 @@ Builds, signs, and scans the generated four-variant matrix from `dev/ci/docker-t
 
 This matrix supplements rather than replaces the stable release's prebuilt `latest`, versioned, and `debian` images. The two paths use different build inputs and publish distinct tags.
 
+For a manual repair, dispatch Docker Publish from `master`. Set `release_ref`
+to an existing `vX.Y.Z` tag and use `stems` to select the affected variants.
+Leaving `stems` empty also builds the relay. Dry runs accept a branch, tag
+or commit. With `push` enabled, all builds use the commit resolved from the
+release tag, even if a branch has the same name.
+
+Keep `floating` off for an older release. A manual floating update checks
+GitHub Latest before building and again before promoting each signed image
+digest. If Latest changes during a build, the versioned image may already
+be published. Check its digest and the current floating tag before retrying.
+
 ### Discord Release (`discord-release.yml`)
 
 Fires after a successful stable release. Posts the release notes to the community Discord.
@@ -212,6 +230,22 @@ Fires after a successful stable release. Posts the release notes to the communit
 ### Tweet Release (`tweet-release.yml`)
 
 Fires after a successful stable release. Posts an announcement tweet.
+
+### Reddit Release (`reddit-release.yml`)
+
+Stable can publish a different link for each project community. Both are off by default.
+
+| Community | Link | Enable variable | Optional link flair template |
+| --- | --- | --- | --- |
+| r/zeroclaw | Release notes and downloads | `REDDIT_ZEROCLAW_ENABLED` | `REDDIT_ZEROCLAW_FLAIR_ID` |
+| r/zeroclawlabs | Source comparison from the tagged changelog | `REDDIT_ZEROCLAWLABS_ENABLED` | `REDDIT_ZEROCLAWLABS_FLAIR_ID` |
+
+1. Confirm the community permits release links and obtain [Reddit approval](https://support.reddithelp.com/hc/en-us/articles/42728983564564-Responsible-Builder-Policy) for the integration. Use a dedicated app account and its approved OAuth client with the `submit` scope.
+2. Set the repository variable `REDDIT_APP_USERNAME` without `u/`. Set the corresponding flair variable if a community requires a link flair template.
+3. Store the three app credentials listed below as Actions secrets. Keep them out of workflow inputs. Preview the link using the [release runbook](release-runbook.md).
+4. Set the enable variable to `true` for each approved community. Clear it to disable posting. The next published stable release is eligible. Older releases are never backfilled automatically.
+
+Submissions are serialized per community and tag and request duplicate-link rejection. Check the post receipt in the job summary. If the network drops or the result is uncertain, check the community before a manual retry. The workflow makes no automatic retry. A manual live run requires `master`, the community's enable switch and the current public GitHub Latest tag. The contributor job requires a canonical comparison URL under the final `## Full Changelog` heading in the tagged `CHANGELOG-next.md`. Without that URL, it stops before posting.
 
 ### Weekly AUR Freshness Check (`aur-freshness-check.yml`)
 
@@ -224,6 +258,37 @@ If the AUR RPC is unreachable the check warns and passes rather than failing. An
 Docs are built and published as part of the release pipeline rather than on every `master` push. Translation is a local-only workflow for dedicated translation-cache PRs, new locales, and release translation passes. Routine English docs PRs may defer broad generated `.po` churn. See [Docs & Translations](./docs-and-translations.md) for contributor guidance and the [Release Runbook](./release-runbook.md#refresh-and-pin-translations) for the release procedure.
 
 ## Manual and Advisory Workflows
+
+### Docker dist rehearsal (`docker-dist-rehearsal.yml`)
+
+Dispatch **Docker dist rehearsal** on protected `master` after the release
+changes have landed. The default job times the regular AMD64 builder producing
+both Linux platforms. Set `compare_native` to add two independent jobs on native
+AMD64 and ARM64 hosts at the same commit. Each job has a 120-minute ceiling.
+Keep the comparison off the production release window to avoid competing for
+capacity.
+
+Each job reads the generated `dist` recipe from `dev/ci/docker-tags.toml`,
+uses the release build arguments and bounded memory settings, and exports a
+temporary OCI archive. The experiment adds a source revision label and omits
+Buildx provenance metadata to measure only the image payload. Candidate digests
+can differ from the signed registry images. The workflow has read-only access,
+makes no registry login, and deletes the runner-local archives after checking
+the copy. Only measurements and digests appear in the job summary.
+
+Record the build and export time, local copy time, verification time, bytes,
+wall time and aggregate runner minutes for at least three paired runs. Compare
+the slower native finish against the cross-build finish. The local copy excludes
+network transfer and the cost of joining native manifests. Neither native job
+alone qualifies a multi-platform image.
+
+Keep production publishing unchanged until a separate private staging trial
+measures transfer, assembly, signing, scanning and promotion within 15 minutes
+after approval. Require both architectures and the reviewed source. Before a
+retry, compare the pinned registry digest with the approved candidate. Reuse
+an exact match, stop on a conflict and never move a floating tag over a newer
+release. The rehearsal cannot promote images. To stop the experiment, cancel
+its run and leave `Docker Publish` as the release path.
 
 ### Monthly Outdated Scan (`monthly-outdated.yml`)
 
@@ -244,9 +309,29 @@ MUSL build legs also install `cross` through `scripts/ci/install_release_tool.sh
 The default `qualification_profile: normal` retains the full matrix, the
 `dist-broad` raw-binary smoke route, the standard `dist` archive route, the
 normal cache policies, and the existing ARM64 memory lifecycle and macOS
-180-minute ceiling. Its five jobs keep `CARGO_INCREMENTAL=0` at job scope.
-The release-tool smoke validates the dispatch inputs before installing tools;
-normal product jobs retain their independent scheduling.
+180-minute ceiling. The normal jobs keep `CARGO_INCREMENTAL=0`. Once the
+dashboard and fixture uploads finish, each of the ten targets calls the
+read-only `cross-platform-target.yml` workflow. Each of the seven plugin
+hosts runs its own native smoke immediately after its build. Android and the
+two ARM32 targets have no native plugin smoke. An unexpected caller,
+unsupported distribution or skipped required job fails qualification.
+The normal completion check also requires successful release tools,
+dashboard, plugin packages and the whole target matrix.
+
+For a runner failure, retry just that target's **Build** job and its
+dependents. For a transient smoke failure, retry that **Plugin Smoke** job
+while its inputs remain available. The normal `dist` smoke downloads a single
+artifact by the successful build's ID and checks its uploaded ZIP digest.
+Normal-profile uploads keep their existing names on the first attempt and
+append `-attempt-N` on retries. Earlier uploads remain available until expiry.
+It verifies the archive against the producing attempt, current source, run
+and target. The smoke's `archive-producer-<target>.json` records both attempt
+numbers alongside the original archive validation and plugin report. A
+missing output, missing artifact or identity mismatch fails the job. Start
+a fresh qualification if evidence cannot be restored, including after
+the one-day dashboard or seven-day archive retention period. Never edit
+an attempt number or substitute an archive by name. The finite GNU profile
+below still requires all receipts in one attempt.
 
 Select `qualification_profile: stable-gnu-ubuntu22` with `distribution: dist`
 and `release_tools_only: false` for a finite, nonpublishing qualification.
@@ -301,6 +386,23 @@ these runtime results.
 For [#11839](https://github.com/zeroclaw-labs/zeroclaw/issues/11839), run **macOS sidecar timing trial** manually on a reviewed revision with an agreed runner budget. Each dispatch uses one Linux dashboard build, three concurrent macOS builds, a macOS join job and a Linux report. The trial uses standard hosted runners with no restored Cargo caches. It has no publishing permissions or Apple credentials.
 
 All three builds consume one dashboard and use the same locked `dist` release recipe with `embedded-web`. The control calls the production universal helper. Two separate jobs call it once per target, using the same macOS runner class as the control. The join checks both producer receipts and thin architectures before `lipo`. Both universal binaries must serve the dashboard from an empty directory. Temporary workflow artifacts expire after one day.
+
+The report separates feature resolution (`cargo run`, including the host build
+of `xtask`) from each kernel compilation (`cargo build --timings`). The serial
+control can reuse the first slice's host build. Compare both rows before
+estimating how much time a shared resolver could save. Wall time uses a
+monotonic clock. CPU time combines user and system time for the child
+processes and can exceed wall time. Max RSS is the child resource usage
+reported by macOS, in MiB when available. It does not measure the combined
+peak of overlapping processes or the runner's total memory use.
+
+Each `sidecar-timings-<job>-<run>-<attempt>` artifact contains `timings.json`
+and one `<job>-<target>.html` Cargo report per compilation. The serial job
+saves the ARM report before Cargo builds the Intel slice. The JSON binds
+the measurements and report digests to the source, dashboard, run, attempt
+and producing job. Download all three artifacts within one day. Stage
+times include measurement overhead. Elapsed times also include uploads.
+Only the manual trial passes `--trial-timings` to the desktop helper.
 
 Rerun **all jobs** for another sample. GitHub can list retained jobs under the latest attempt even when only the report ran again. The report checks the original dashboard receipt and rejects timings carried over from an earlier attempt.
 
@@ -371,6 +473,7 @@ authoritative automation.
 | `AUR_SSH_KEY` | `pub-aur.yml` |
 | `CARGO_REGISTRY_TOKEN` | Repository secret explicitly passed to `pub-crates.yml` and referenced only by its protected publish job; v0.8.5 needs `publish-new` for `zerorelay`, `zeroclaw-relay-proto`, and `zeroclaw-tls`, while later coordinated updates need `publish-update` |
 | `DISCORD_WEBHOOK_URL` | `discord-release.yml` |
+| `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`, `REDDIT_REFRESH_TOKEN` | `reddit-release.yml`, only for opt-in link submissions |
 | `TWITTER_ACCESS_TOKEN`, `TWITTER_ACCESS_TOKEN_SECRET`, `TWITTER_CONSUMER_API_KEY`, `TWITTER_CONSUMER_API_SECRET_KEY` | `tweet-release.yml` |
 | `SCOOP_BUCKET_TOKEN` | `pub-scoop.yml`, `release-stable-manual.yml`, `scoop-bucket-canary.yml`; fine-grained PAT limited to `zeroclaw-labs/scoop-zeroclaw` with Contents read/write |
 | `WEBSITE_REPO_PAT` | `release-stable-manual.yml` (triggers the website repo redeploy) |
@@ -488,7 +591,7 @@ All third-party refs are pinned to a full commit SHA with a trailing version com
 | `dtolnay/rust-toolchain` (`stable`, `v1`) | `ci.yml`, `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `macos-sidecar-trial.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `daily-audit.yml`, `desktop-check.yml`, `docs-deploy.yml`, `codeql.yml` | Install Rust toolchain |
 | `Swatinem/rust-cache` (`v2.9.2`) | `ci.yml` (GitHub-hosted composite path and direct Blacksmith Windows recovery), `platform-tests.yml`, `pub-crates.yml`, `release-stable-manual.yml`, `cross-platform-build-manual.yml`, `cross-platform-clippy.yml`, `desktop-check.yml`, `docs-deploy.yml` | Cargo build/dependency caching on GitHub-hosted runners and Blacksmith Windows recovery |
 | `useblacksmith/rust-cache` (`v3.0.1`) | `ci.yml` (Blacksmith path of `./.github/actions/rust-cache`) | Cargo build/dependency caching on Blacksmith sticky disk; selected by the `use-blacksmith: 'true'` input each Blacksmith compile job passes to the composite (a checked-in constant) |
-| `docker/setup-buildx-action` (`v3.11.1`, `v4.0.0`) | `release-stable-manual.yml`, `docker-publish.yml` | Docker Buildx setup |
+| `docker/setup-buildx-action` (`v3.11.1`, `v4.0.0`, `v4.3.0`) | `release-stable-manual.yml`, `docker-publish.yml`, `docker-dist-rehearsal.yml` | Docker Buildx setup |
 | `docker/login-action` (`v3.4.0`, `v4.1.0`) | `release-stable-manual.yml`, `docker-publish.yml`, `trivy-scheduled.yml` | GHCR authentication |
 | `docker/build-push-action` (`v6.18.0`, `v7.1.0`) | `release-stable-manual.yml`, `docker-publish.yml` | Multi-platform image build and push |
 | `sigstore/cosign-installer` (`v3.8.1`) | `release-stable-manual.yml`, `docker-publish.yml` | Install cosign for keyless GHCR container-image signing |
