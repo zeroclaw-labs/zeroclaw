@@ -2199,15 +2199,21 @@ impl Agent {
         self.automatic_model_routing = false;
     }
 
-    pub(crate) fn take_turn_model_switch(&mut self) -> bool {
+    /// RPC consumes this signal once, while holding both the canonical session
+    /// and its agent, before reconciling a queued profile with the last turn.
+    #[doc(hidden)]
+    pub fn take_turn_model_switch(&mut self) -> bool {
         std::mem::take(&mut self.switched_in_turn)
     }
 
+    /// RPC calls this with the admission gate and agent lock held, after it
+    /// confirms the session identity and before it reads attribution.
     /// The prompt obtains attribution before handing the Agent to the stream
     /// task. A config write in between must not move just the route limits or
     /// switch source forward. Each RPC admission renews this pin, including
     /// after cancellation before the previous task entered the stream.
-    pub(crate) fn pin_stream_generation(&mut self) {
+    #[doc(hidden)]
+    pub fn pin_stream_generation(&mut self) {
         // Admission has reconciled any pending edit from the previous turn,
         // including a handler dropped before its normal finish boundary.
         self.switched_in_turn = false;
@@ -2272,13 +2278,15 @@ impl Agent {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn pause_stream_for_test(&mut self, pause: TestTurnEntryPause) {
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn pause_stream_for_test(&mut self, pause: TestTurnEntryPause) {
         self.turn_entry_pause = Some(pause);
     }
 
-    #[cfg(test)]
-    pub(crate) fn switch_during_turn_for_test(&mut self, provider: &str, model: &str) {
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn switch_during_turn_for_test(&mut self, provider: &str, model: &str) {
         let active = self.model_name.clone();
         assert!(
             self.try_apply_model_switch(&active, None, provider.into(), model.into())
