@@ -851,17 +851,19 @@ jobs:
         with:
           # Depth 2 keeps the parents of a pull request's test merge commit,
           # which the admission proof records. The change detector below
-          # fetches the one base commit it compares against.
+          # reuses the local base, fetching it only when absent.
           fetch-depth: 2
       - name: Verify plugin backend change filter
-        run: bash scripts/ci/plugin_backend_change_filter.test.sh
+        run: |
+          bash scripts/ci/plugin_backend_change_filter.test.sh
+          bash scripts/ci/plugin_backend_change_filter_base.test.sh
       - name: Detect plugin backend changes
         id: changed
         run: |
           base="${{ github.event.pull_request.base.sha }}"
           if [ -z "$base" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          # Fetch only the base commit. A two-dot diff needs no merge base.
-          git fetch --no-tags --depth=1 origin "$base"
+          # A two-dot diff needs only the base commit, not a merge base.
+          bash scripts/ci/plugin_backend_change_filter_base.sh "$base"
           run="$(git diff --name-only "$base" HEAD | bash scripts/ci/plugin_backend_change_filter.sh)"
           echo "run=$run" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
