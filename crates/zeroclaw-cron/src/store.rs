@@ -1533,7 +1533,8 @@ pub fn claim_job_for_agent_with_token(
             Ok(None)
         }
         Err(error) => {
-            finish_agent_claim(config, job_id, &lock_token);
+            // As with scheduled claims, a failed SQLite operation may have
+            // an ambiguous commit outcome. Keep the token live until restart.
             Err(error)
         }
     }
