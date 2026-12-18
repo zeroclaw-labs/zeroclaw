@@ -13,49 +13,151 @@
 # Status vocabulary matches the page legend: supported | partial | experimental
 # | planned | none | unknown.
 #
-# Sources (source-walked from the upstream repositories, checked 2026-07-06).
+# Sources (source-walked from the upstream repositories, checked 2026-12-09).
 # The @ <sha> is the exact clone HEAD each column was walked against, so the next
 # re-walk diffs a fixed commit instead of re-verifying every slot from scratch.
+# Every OpenClaw and Hermes cell was re-walked at these revisions; the July 2026
+# walk and the September 2026 scoped Hermes refresh are superseded.
 #   OpenClaw: https://github.com/openclaw/openclaw
-#     @ 5aa7c6267cc06bd5e33679c4f6845046a677cbb5
-#     channels  -> extensions/ platform plugins + src/channels/
-#     providers -> extensions/ provider plugins (litellm gateway for custom)
-#     tools     -> extensions/openshell + src/ file/glob/ripgrep tooling
+#     @ 7f11a9083cb00d43a524a099b74e24515d35b901
+#     channels  -> extensions/*/openclaw.plugin.json, src/hooks/gmail*.ts,
+#                  src/gateway/hooks.ts, docs/nodes/voicewake.md,
+#                  scripts/lib/official-external-channel-catalog.json
+#     providers -> extensions/*/openclaw.plugin.json, extensions/acpx (ACP CLI
+#                  runtimes), docs/providers/, docs/concepts/model-providers/,
+#                  scripts/lib/official-external-provider-catalog.json
+#     tools     -> src/agents/core-tool-facts.ts, src/agents/core-coding-tools.ts
 #   Hermes:   https://github.com/NousResearch/hermes-agent
-#     @ 7426c09beee73bdff94d916015bac71384f6bc92
-#     channels  -> plugins/platforms/ + gateway/platforms/
-#     providers -> agent/*_adapter.py + website/docs/integrations/providers.md
-#     tools     -> tools/ (file_operations, shell/bash, grep, search_files)
-# A cell is `supported` when the upstream tree ships a first-class module for it,
-# `none` when the tree has no equivalent, and `partial` where support is indirect
-# (e.g. reachable only through a generic gateway rather than a dedicated module).
+#     @ b1730c13bf27946c1285d0a4e052fad947140a0d
+#     channels  -> plugins/platforms/, gateway/platforms/webhook.py,
+#                  speech/wake_word/, plugin-catalog/*.yaml
+#     providers -> plugins/model-providers/, hermes_cli/auth.py PROVIDER_REGISTRY,
+#                  hermes_cli/models_catalog_static.py CANONICAL_PROVIDERS,
+#                  agent/message_sanitization.py,
+#                  apps/docs/content/en/integrations/providers.md
+#     tools     -> tools/toolsets.py _HERMES_CORE_TOOLS, tools/file_tools.py,
+#                  tools/terminal_tool.py
+#   Hermes moved platforms and providers out of core into catalog plugins; those
+#   were walked at the SHA its plugin-catalog/*.yaml pins:
+#     NousResearch/hermes-official-plugins
+#       @ a2cd37a61a887b9f82125be046bb7e096e349610 (feishu, qqbot)
+#       @ 53b5b5b543e65c27c110bb985a7b36117d85274e (weixin)
+#       @ ce5fd3d438d00c2ff6f7bb720088e3effbcc1bca (google)
+#       @ f814c83d070944b376f16b20379867d64cef3d4b (xchat)
+#     NousResearch/hermes-labs-plugins
+#       @ 49f0c0fa124107ab6e672dfe187ddd669f648bd6
+#         (dingtalk, wecom, github-copilot)
+#
+# A cell is `supported` when a first-party module is wired into a real path.
+# First-party plugins that the product's own setup installs on demand count:
+# OpenClaw official packages built from extensions/ (`openclaw channels add`,
+# onboarding), and Hermes official-tier catalog plugins that are default
+# installs or offered by `hermes gateway setup`
+# (hermes_cli/catalog_platform_listing.py).
+# A cell is `partial` when support is real but qualified: reachable only through
+# a generic OpenAI-compatible route that the tree names in its docs or in
+# request-path handling; a subset of the surface; a Hermes Labs plugin (community
+# tier, labelled "not supported" by Nous, manual install); or a third-party
+# vendor plugin listed in the competitor's official or verified catalog whose
+# source is outside the competitor's tree.
+# A cell is `none` when the tree has no module and no named generic route.
+# Speech-, search- or decision-only modules, aliases to a different product, and
+# community-tier marketplace listings are not support.
 # A cell is `planned` only with an accepted maintainer commitment or maintained
 # roadmap entry, not an open request alone. Use `unknown` for unverified support.
 #
-# Scoped Hermes refresh, checked 2026-09-19: doubao, deepinfra, venice,
-# cloudflare, vllm, and litellm below. Neighboring ollama, sglang, llamacpp, and
-# lmstudio checked at the same revision on 2026-09-21; other cells retain July.
-#   https://github.com/NousResearch/hermes-agent
-#     @ a51143fbbe6ddbc0c7f403d0579c4d75504c6793
-#   deepinfra: plugins/model-providers/deepinfra/__init__.py registers its profile;
-#     providers/__init__.py discovers bundled profiles; hermes_cli/auth.py and
-#     hermes_cli/runtime_provider.py resolve its credentials and runtime.
-#   vllm/litellm: website/docs/integrations/providers.md documents custom-endpoint
-#     integration; plugins/model-providers/custom/__init__.py and
-#     hermes_cli/runtime_provider_custom.py wire that generic route (partial).
-#   ollama/sglang/llamacpp: the same providers guide documents custom-endpoint
-#     setup; hermes_cli/runtime_provider_backends.py resolves the generic route
-#     (partial). plugins/model-providers/custom/__init__.py also registers
-#     ollama and llamacpp aliases, not dedicated providers.
-#   lmstudio: remains supported; the providers guide has a named LM Studio flow,
-#     hermes_cli/providers.py defines its provider overlay, and
-#     hermes_cli/runtime_provider.py applies its dedicated runtime handling.
-#   doubao: https://github.com/NousResearch/hermes-agent/issues/51319 has no
-#     maintainer commitment; custom-route reports/config fixtures are not proof.
-#   venice: https://github.com/NousResearch/hermes-agent/issues/14102#issuecomment-4951894849
-#   cloudflare: https://github.com/NousResearch/hermes-agent/issues/52543#issuecomment-4976572735
-#     Both requests were closed as not planned. This bounded walk did not verify
-#     inference support through generic routes or external plugins; unknown, not none.
+# Evidence for changed or non-obvious verdicts (paths at the SHAs above):
+# OpenClaw channels
+#   whatsapp (Business Cloud API): none. extensions/whatsapp is WhatsApp Web
+#     (baileys in package.json); no Cloud API module. whatsapp-web stays
+#     supported.
+#   email: partial. extensions/imap is an inbound-only trigger, off by default
+#     (enabledByDefault false; docs/automation/imap.md: it does not send email).
+#   gmail-push: partial. src/hooks/gmail*.ts and the gateway gmail-watch sidecar
+#     carry Gmail Pub/Sub through the external gog CLI into hooks; inbound only.
+#   qq, wechat: partial. Vendor plugins @tencent-connect/openclaw-qqbot and
+#     @tencent-weixin/openclaw-weixin (official-external-channel-catalog.json,
+#     docs/channels/qqbot.md, docs/channels/wechat.md); source outside the tree.
+#     The WeChat plugin declares direct chats only.
+#   wecom, wecom-ws: unknown. @wecom/wecom-openclaw-plugin is in the same
+#     catalog, but docs/channels/wecom.md defers connection modes to the external
+#     package, so the tree cannot say which WeCom mode it covers.
+#   twitter: partial. extensions/x (core package) handles allowlisted mentions
+#     and public replies; docs/channels/x.md: no DMs or original posts.
+#   voice-wake: supported. Gateway-owned wake words (docs/nodes/voicewake.md)
+#     with Voice Wake runtimes in apps/macos, apps/ios and apps/android.
+#   dingtalk, mqtt: none. Only third-party packages named in SDK compatibility
+#     comments (src/plugin-sdk/setup.ts,
+#     src/channels/plugins/setup-promotion-helpers.ts).
+# OpenClaw providers
+#   grok_cli, antigravity_cli, kilocli: supported. extensions/acpx native agents
+#     grok-build (`grok agent stdio`), antigravity (`agy acp`) and kilocode run as
+#     model-picker entries (src/config-schema.ts, docs/tools/acp-agents-setup.md).
+#   hunyuan: supported. extensions/tencent serves Hunyuan chat models (hy3, hy4)
+#     through Tencent TokenHub and TokenPlan (docs/providers/tencent.md).
+#   baseten, featherless: supported. extensions/baseten, extensions/featherless.
+#   telnyx: partial. Vendor package @telnyx/openclaw-provider
+#     (official-external-provider-catalog.json, docs/providers/telnyx.md).
+#   siliconflow: partial. No plugin; a models.providers custom route with a
+#     payload patch keyed to provider id "siliconflow"
+#     (src/llm/providers/stream-wrappers/moonshot.ts, wired in
+#     src/agents/embedded-agent-runner/extra-params.ts).
+#   perplexity: none. extensions/perplexity is web search and Decisions, not chat.
+#   github_models: none. extensions/migrate-hermes maps it to github-copilot.
+# OpenClaw tools
+#   glob_search, content_search: partial. The coding profile ships ls, read,
+#     write, edit, apply_patch, exec and process (src/agents/core-tool-facts.ts);
+#     there is no glob or content-search tool, so both run through exec.
+# Hermes channels
+#   lark, qq, wechat: supported. Official catalog plugins feishu (offered by
+#     gateway setup), qqbot and weixin (default ">=0.24.0"; Hermes v1.0.0 is
+#     current), each registering a platform adapter.
+#   dingtalk, wecom, wecom-ws: partial. Hermes Labs plugins (hermes-labs-plugins
+#     dingtalk/, wecom/). wecom is the AI Bot WebSocket platform; wecom_callback
+#     is a self-built-app callback, not the group-bot webhook ZeroClaw's wecom
+#     uses.
+#   twitter: partial. Official xchat plugin: X Chat encrypted DMs only, no
+#     mentions or posts.
+#   voice-wake: supported. speech/wake_word/listener.py ("Hey Hermes"), started
+#     by hermes_cli/cli_voice_mixin.py when wake_word.enabled is set.
+#   nostr: none. plugins/platforms/buzz is Block's Buzz relay, not Nostr DMs.
+#   voice-call: none. gateway/run_voice.py is Discord voice, not phone calls.
+#   nextcloud, reddit, bluesky, mqtt: none. Community-tier catalog entries only.
+# Hermes providers
+#   gemini: supported. Official google plugin, default ">=1.0.0"; vertex in core.
+#   vercel, opencode, kilo, nebius, upstage, hunyuan: supported. ai-gateway,
+#     opencode-zen, kilocode, nebius-token-factory, upstage and
+#     tencent-tokenhub/tencent-tokenplan (hermes_cli/auth.py,
+#     plugins/model-providers/).
+#   copilot: partial. Moved out of core into the Hermes Labs github-copilot
+#     plugin.
+#   together, groq, mistral, cerebras, perplexity, cohere, sambanova,
+#     atomic_chat: partial. No dedicated provider. The providers guide documents
+#     Together, Groq, Mistral, Cerebras, Perplexity and Jan (atomic_chat) as
+#     custom endpoints. agent/models_dev.py keys groq, mistral, togetherai,
+#     perplexity and cohere for custom-provider catalogs.
+#     agent/message_sanitization.py keys wire shaping to the Groq, Mistral,
+#     Cerebras and SambaNova hosts; agent/transports/codex.py keys Perplexity.
+#     Together also has a verified-tier third-party plugin.
+#   reka: partial. Verified-tier vendor plugin reka-provider
+#     (reka-ai/reka-hermes).
+#   doubao, siliconflow: none. No provider, docs entry, or host- or id-keyed
+#     handling; Doubao appears only as a TTS example (speech-only).
+#   venice, cloudflare, telnyx, aihubmix, morph: none. Community-tier catalog
+#     entries only (cloudflare's is Workers AI, not AI Gateway).
+#   github_models: none. Alias of the Labs Copilot provider; its credentials
+#     module says the GitHub Models free tier cannot run the agent loop.
+#   grok_cli, antigravity_cli, kilocli: none. No ACP or CLI runtime for them;
+#     xai-oauth is the xAI API with SuperGrok sign-in.
+#
+# `planned` check (open issues, title search, 2026-12-09): no slot has an
+# accepted maintainer commitment, so no cell is `planned`. Open requests
+# without one: Hermes #50148 (Nextcloud Talk), #8950 (Nostr), #61144 (MQTT),
+# #51319 (Doubao), #65343 (Grok Build), #83244 and #103368 (Antigravity), #2205
+# (Venice). Hermes #58029 (maintainer comment, 2026-12-02) says Mistral, Cohere
+# and SiliconFlow are not built-in providers and work through custom_providers;
+# it makes no commitment. OpenClaw has no open title-level requests for its
+# `none` slots.
 
 # ── Channels ────────────────────────────────────────────────────────────────
 
@@ -88,7 +190,7 @@ openclaw = "supported"
 hermes = "supported"
 
 [channels.whatsapp]
-openclaw = "supported"
+openclaw = "none"
 hermes = "supported"
 
 [channels.whatsapp-web]
@@ -104,11 +206,11 @@ openclaw = "supported"
 hermes = "none"
 
 [channels.email]
-openclaw = "none"
+openclaw = "partial"
 hermes = "supported"
 
 [channels.gmail-push]
-openclaw = "none"
+openclaw = "partial"
 hermes = "none"
 
 [channels.lark]
@@ -117,22 +219,22 @@ hermes = "supported"
 
 [channels.dingtalk]
 openclaw = "none"
-hermes = "supported"
+hermes = "partial"
 
 [channels.wecom]
-openclaw = "none"
-hermes = "supported"
+openclaw = "unknown"
+hermes = "partial"
 
 [channels.wecom-ws]
-openclaw = "none"
-hermes = "supported"
+openclaw = "unknown"
+hermes = "partial"
 
 [channels.wechat]
-openclaw = "none"
+openclaw = "partial"
 hermes = "supported"
 
 [channels.qq]
-openclaw = "supported"
+openclaw = "partial"
 hermes = "supported"
 
 [channels.nostr]
@@ -152,8 +254,8 @@ openclaw = "none"
 hermes = "none"
 
 [channels.twitter]
-openclaw = "none"
-hermes = "none"
+openclaw = "partial"
+hermes = "partial"
 
 [channels.mochat]
 openclaw = "none"
@@ -168,8 +270,8 @@ openclaw = "supported"
 hermes = "none"
 
 [channels.voice-wake]
-openclaw = "none"
-hermes = "none"
+openclaw = "supported"
+hermes = "supported"
 
 [channels.mqtt]
 openclaw = "none"
@@ -188,11 +290,12 @@ openclaw = "supported"
 hermes = "supported"
 
 # ── Provider slots ──────────────────────────────────────────────────────────
-# Source-walked from each upstream tree: OpenClaw extensions/ provider plugins
-# (litellm covers the custom passthrough), Hermes agent adapters + the
-# providers.md first-class list + hermes_cli model-setup provider branches.
-# Verified absence is `none`; a verified generic route is `partial`.
-# An incomplete walk is `unknown`, not proof of absence.
+# Source-walked from each upstream tree: OpenClaw extensions/ provider plugins,
+# extensions/acpx native CLI agents and the models.providers custom route;
+# Hermes PROVIDER_REGISTRY rows, plugins/model-providers/, catalog plugins and
+# the providers guide's custom-endpoint list. Verified absence is `none`; a
+# generic route the tree names (docs, or handling keyed to the provider's host
+# or id) is `partial`. An incomplete walk is `unknown`, not proof of absence.
 
 [providers.openai]
 openclaw = "supported"
@@ -228,15 +331,15 @@ hermes = "supported"
 
 [providers.doubao]
 openclaw = "supported"
-hermes = "unknown"
+hermes = "none"
 
 [providers.yi]
 openclaw = "none"
 hermes = "none"
 
 [providers.hunyuan]
-openclaw = "none"
-hermes = "none"
+openclaw = "supported"
+hermes = "supported"
 
 [providers.qianfan]
 openclaw = "supported"
@@ -259,11 +362,11 @@ openclaw = "supported"
 hermes = "supported"
 
 [providers.grok_cli]
-openclaw = "none"
+openclaw = "supported"
 hermes = "none"
 
 [providers.antigravity_cli]
-openclaw = "none"
+openclaw = "supported"
 hermes = "none"
 
 [providers.bedrock]
@@ -271,12 +374,12 @@ openclaw = "supported"
 hermes = "supported"
 
 [providers.telnyx]
-openclaw = "none"
+openclaw = "partial"
 hermes = "none"
 
 [providers.together]
 openclaw = "supported"
-hermes = "supported"
+hermes = "partial"
 
 [providers.fireworks]
 openclaw = "supported"
@@ -284,11 +387,11 @@ hermes = "supported"
 
 [providers.groq]
 openclaw = "supported"
-hermes = "supported"
+hermes = "partial"
 
 [providers.mistral]
 openclaw = "supported"
-hermes = "supported"
+hermes = "partial"
 
 [providers.deepseek]
 openclaw = "supported"
@@ -296,15 +399,15 @@ hermes = "supported"
 
 [providers.atomic_chat]
 openclaw = "none"
-hermes = "none"
+hermes = "partial"
 
 [providers.cohere]
 openclaw = "supported"
-hermes = "supported"
+hermes = "partial"
 
 [providers.perplexity]
 openclaw = "none"
-hermes = "supported"
+hermes = "partial"
 
 [providers.xai]
 openclaw = "supported"
@@ -312,11 +415,11 @@ hermes = "supported"
 
 [providers.cerebras]
 openclaw = "supported"
-hermes = "supported"
+hermes = "partial"
 
 [providers.sambanova]
 openclaw = "none"
-hermes = "none"
+hermes = "partial"
 
 [providers.hyperbolic]
 openclaw = "none"
@@ -336,10 +439,10 @@ hermes = "none"
 
 [providers.reka]
 openclaw = "none"
-hermes = "none"
+hermes = "partial"
 
 [providers.baseten]
-openclaw = "none"
+openclaw = "supported"
 hermes = "none"
 
 [providers.nscale]
@@ -352,7 +455,7 @@ hermes = "none"
 
 [providers.nebius]
 openclaw = "none"
-hermes = "none"
+hermes = "supported"
 
 [providers.friendli]
 openclaw = "none"
@@ -367,7 +470,7 @@ openclaw = "none"
 hermes = "none"
 
 [providers.siliconflow]
-openclaw = "none"
+openclaw = "partial"
 hermes = "none"
 
 [providers.astrai]
@@ -384,7 +487,7 @@ hermes = "none"
 
 [providers.venice]
 openclaw = "supported"
-hermes = "unknown"
+hermes = "none"
 
 [providers.nearai]
 openclaw = "none"
@@ -400,11 +503,11 @@ hermes = "supported"
 
 [providers.vercel]
 openclaw = "supported"
-hermes = "none"
+hermes = "supported"
 
 [providers.cloudflare]
 openclaw = "supported"
-hermes = "unknown"
+hermes = "none"
 
 [providers.ovh]
 openclaw = "none"
@@ -412,7 +515,7 @@ hermes = "none"
 
 [providers.copilot]
 openclaw = "supported"
-hermes = "supported"
+hermes = "partial"
 
 [providers.lmstudio]
 openclaw = "supported"
@@ -456,10 +559,10 @@ hermes = "none"
 
 [providers.upstage]
 openclaw = "none"
-hermes = "none"
+hermes = "supported"
 
 [providers.featherless]
-openclaw = "none"
+openclaw = "supported"
 hermes = "none"
 
 [providers.arcee]
@@ -480,7 +583,7 @@ hermes = "none"
 
 [providers.opencode]
 openclaw = "supported"
-hermes = "none"
+hermes = "supported"
 
 [providers.kilocli]
 openclaw = "supported"
@@ -488,17 +591,18 @@ hermes = "none"
 
 [providers.kilo]
 openclaw = "supported"
-hermes = "none"
+hermes = "supported"
 
 [providers.custom]
 openclaw = "supported"
 hermes = "supported"
 
 # ── Default tools ───────────────────────────────────────────────────────────
-# The six default tools are generic runtime capability. Both trees ship
-# equivalents: OpenClaw via the openshell extension plus src/ file and
-# glob/ripgrep tooling; Hermes via tools/ (file_operations, shell/bash, grep,
-# search_files). Mapped by capability, not by identical tool name.
+# The six default tools are generic runtime capability, mapped by capability,
+# not by identical tool name. OpenClaw's coding profile ships exec, read, write
+# and edit (src/agents/core-tool-facts.ts) but no glob or content-search tool,
+# so those two run through exec. Hermes ships terminal, read_file, write_file,
+# patch and search_files with files and content modes (tools/toolsets.py).
 
 [tools.shell]
 openclaw = "supported"
@@ -517,9 +621,9 @@ openclaw = "supported"
 hermes = "supported"
 
 [tools.glob_search]
-openclaw = "supported"
+openclaw = "partial"
 hermes = "supported"
 
 [tools.content_search]
-openclaw = "supported"
+openclaw = "partial"
 hermes = "supported"

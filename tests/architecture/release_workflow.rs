@@ -614,7 +614,7 @@ fn immutable_stable_release_recipe_has_real_command_and_failure_baselines() {
     let outside = format!("{}{}", &release[..start], &release[end..]);
     assert_eq!(
         format!("{:x}", Sha256::digest(outside.as_bytes())),
-        "66f09db2031628474b3b1076554edbd0285118e205b4dfdf101cd198ee0f4a16"
+        "d127de1fece82648c816c1caf06662c048b0c31782fdfaa26dc56f1b4c542544"
     );
     let matrix = yaml_block(build, "      matrix:\n");
     for context in RELEASE_RECIPE_CONTEXTS {
@@ -930,8 +930,10 @@ fn shared_release_recipe_adapter_guards_have_failure_controls() {
 #[test]
 fn manual_dist_build_bounds_android_with_linux_arm64() {
     let manual = workflow("cross-platform-build-manual.yml");
-    let build = yaml_block(&manual, "  build:\n");
-    let [prepare, cleanup] = arm64_build_memory_steps(STABLE_ARM64_TARGETS);
+    let target = workflow("cross-platform-target.yml");
+    let build = yaml_block(&target, "  build:\n");
+    let selector = STABLE_ARM64_TARGETS.replace("matrix.target", "inputs.target");
+    let [prepare, cleanup] = arm64_build_memory_steps(&selector);
     assert_eq!(build.matches(&prepare).count(), 1);
     assert_eq!(build.matches(&cleanup).count(), 1);
     assert_eq!(build.matches("dist_runner_memory.sh").count(), 2);
@@ -2533,16 +2535,68 @@ fn plugin_execution_smoke_gates_the_release() {
         );
     }
     let manual = workflow("cross-platform-build-manual.yml");
-    let rehearsal = yaml_block(&manual, "  plugin-smoke:\n");
-    assert_eq!(
-        matrix_targets(rehearsal),
-        smoke_targets,
-        "the manual workflow must rehearse exactly the release smoke legs"
-    );
-    // Build legs without a smoke leg (ARM32, Android) must not take the
-    // rehearsal down with them: it requires the packages to succeed, not every
-    // build leg, and skips only for a cancelled run, a release-tools-only run,
-    // or failed packages. The invocation is pinned whole, as in the release.
+    let target = workflow("cross-platform-target.yml");
+    let rehearsal = yaml_block(&target, "  plugin-smoke:\n");
+    let caller = yaml_block(&manual, "  build:\n");
+    let rows = yaml_block(caller, "      matrix:\n");
+    let mut actual = matrix_targets(rows);
+    actual.sort_unstable();
+    let mut expected = RELEASE_RECIPE_CONTEXTS.map(|context| context.target);
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "each build must be present exactly once");
+    let mut native = Vec::new();
+    for row in rows.split("          - os: ").skip(1) {
+        let key = |prefix: &str| {
+            row.lines()
+                .find_map(|line| line.trim().strip_prefix(prefix))
+        };
+        if let Some(runner) = key("smoke_os: ") {
+            let triple = key("target: ").unwrap();
+            let expected_os = match triple {
+                "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl" => "ubuntu-24.04-arm",
+                _ => row.lines().next().unwrap(),
+            };
+            assert_eq!(runner, expected_os, "{triple} must execute natively");
+            native.push(triple);
+        }
+    }
+    assert_eq!(native, smoke_targets, "rehearse the same native targets");
+    for binding in [
+        "needs: [web, plugin-smoke-packages]",
+        "fail-fast: false",
+        "uses: ./.github/workflows/cross-platform-target.yml",
+        "distribution: ${{ inputs.distribution }}",
+        "target: ${{ matrix.target }}",
+        "os: ${{ matrix.os }}",
+        "smoke_os: ${{ matrix.smoke_os || '' }}",
+        "use_cross: ${{ matrix.use_cross || false }}",
+        "cross_compiler: ${{ matrix.cross_compiler || '' }}",
+        "linker_env: ${{ matrix.linker_env || '' }}",
+        "linker: ${{ matrix.linker || '' }}",
+        "web_id: ${{ needs.web.outputs.artifact_id }}",
+        "fixtures_id: ${{ needs.plugin-smoke-packages.outputs.artifact_id }}",
+    ] {
+        assert!(caller.contains(binding), "missing target binding {binding}");
+    }
+    assert!(!manual.contains("\n  plugin-smoke:\n"));
+    assert!(!target.contains("secrets.") && !target.contains(": write"));
+    assert!(!target.contains("continue-on-error"));
+    assert!(target.contains("TARGET: ${{ inputs.target }}"));
+    assert!(target.contains("DISTRIBUTION: ${{ inputs.distribution }}"));
+    let producer = yaml_block(&target, "  build:\n");
+    for required in [
+        "binary_id: ${{ steps.binary.outputs.artifact-id }}",
+        "archive_id: ${{ steps.packaged.outputs.artifact-id }}",
+        "archive_sha256: ${{ steps.packaged.outputs.artifact-digest }}",
+        "attempt: ${{ steps.producer.outputs.attempt }}",
+        "echo \"attempt=$GITHUB_RUN_ATTEMPT\" >> \"$GITHUB_OUTPUT\"",
+        "name: zeroclaw-manual-archive-dist-${{ inputs.target }}",
+        "artifact-ids: ${{ inputs.web_id || 'missing' }}",
+    ] {
+        assert!(producer.contains(required), "missing producer {required}");
+    }
+    // Each target's native job depends on that build alone. The omitted
+    // native runner on Android and ARM32 leaves those three builds intact.
     let rehearsal_invocation = "bash scripts/ci/plugin_artifact_smoke.sh \\\n            \
 --binary \"$binary\" \\\n            \
 --expect host \\\n            \
@@ -2551,9 +2605,10 @@ fn plugin_execution_smoke_gates_the_release() {
 ${archive_args[@]+\"${archive_args[@]}\"} \\\n            \
 --evidence \"$SMOKE_EVIDENCE\"\n";
     for required in [
-        "needs: [build, plugin-smoke-packages]",
-        "if: ${{ !cancelled() && inputs.qualification_profile == 'normal' && !inputs.release_tools_only && needs.plugin-smoke-packages.result == 'success' }}",
-        "name: zeroclaw-manual-${{ inputs.distribution }}-${{ matrix.target }}",
+        "needs: [build]",
+        "if: inputs.smoke_os != ''",
+        "runs-on: ${{ inputs.smoke_os || 'ubuntu-latest' }}",
+        "artifact-ids: ${{ inputs.fixtures_id || 'missing' }}",
         rehearsal_invocation,
     ] {
         assert!(
@@ -2572,8 +2627,8 @@ ${archive_args[@]+\"${archive_args[@]}\"} \\\n            \
         "raw download, archive download, extraction and evidence conditions must retain their order"
     );
     for binding in [
-        "if: inputs.distribution != 'dist'\n        with:\n          name: zeroclaw-manual-${{ inputs.distribution }}-${{ matrix.target }}\n          path: binary",
-        "if: inputs.distribution == 'dist'\n        with:\n          name: zeroclaw-manual-archive-dist-${{ matrix.target }}\n          path: archive",
+        "if: inputs.distribution != 'dist'\n        with:\n          artifact-ids: ${{ needs.build.outputs.binary_id || 'missing' }}\n          merge-multiple: true\n          digest-mismatch: error\n          path: binary",
+        "if: inputs.distribution == 'dist'\n        with:\n          artifact-ids: ${{ needs.build.outputs.archive_id || 'missing' }}\n          merge-multiple: true\n          digest-mismatch: error\n          skip-decompress: true\n          path: ${{ runner.temp }}/qualification-download",
     ] {
         assert!(
             rehearsal.contains(binding),
@@ -2586,8 +2641,14 @@ ${archive_args[@]+\"${archive_args[@]}\"} \\\n            \
     );
     assert!(archive_extraction.starts_with("        if: inputs.distribution == 'dist'\n"));
     assert!(archive_extraction.contains("id: archive"));
-    assert!(archive_extraction.contains("--archive \"archive/zeroclaw-$target.$ext\""));
-    assert!(archive_extraction.contains("--manifest archive/archive-evidence/input-manifest.json"));
+    for field in [
+        "PRODUCER_ATTEMPT: ${{ needs.build.outputs.attempt }}",
+        "ARCHIVE_ID: ${{ needs.build.outputs.archive_id }}",
+        "ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}",
+        "scripts/ci/verify_qualification_download.py",
+    ] {
+        assert!(archive_extraction.contains(field), "missing {field}");
+    }
     // Download/extraction conditions must not make the actual smoke optional
     // or let it ignore a failed control. Scope these checks to that step.
     let rehearsal_smoke = yaml_block(
@@ -2607,8 +2668,8 @@ ${archive_args[@]+\"${archive_args[@]}\"} \\\n            \
         "SMOKE_BINARY: ${{ steps.archive.outputs.binary }}",
         "SMOKE_ARCHIVE: ${{ steps.archive.outputs.archive }}",
         "SMOKE_BINARY_NAME: ${{ runner.os == 'Windows' && 'zeroclaw.exe' || 'zeroclaw' }}",
-        "SMOKE_LABEL: ${{ inputs.distribution }} / ${{ matrix.target }}",
-        "SMOKE_EVIDENCE: plugin-smoke-${{ matrix.target }}.md",
+        "SMOKE_LABEL: ${{ inputs.distribution }} / ${{ inputs.target }}",
+        "SMOKE_EVIDENCE: plugin-smoke-${{ inputs.target }}.md",
     ] {
         assert!(rehearsal_smoke.contains(binding));
     }

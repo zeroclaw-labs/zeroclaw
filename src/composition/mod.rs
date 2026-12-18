@@ -57,6 +57,7 @@ impl DefaultCapabilities {
 /// registration wins; calling this again is a no-op. The binary calls it
 /// before any adapter runs.
 pub fn install() {
+    zeroclaw_runtime::install_default_ports();
     let _ =
         zeroclaw_runtime::composition::register_config_backed_factory(ConfigBackedFactory::new(
             config_backed::capabilities,
