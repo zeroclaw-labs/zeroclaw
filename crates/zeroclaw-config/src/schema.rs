@@ -16941,7 +16941,7 @@ pub struct CronPreHookDecl {
     /// Command to run in the daemon data directory under the owning agent's policy.
     #[serde(default)]
     pub command: String,
-    /// Maximum runtime in seconds; must be greater than zero. Default: 30.
+    /// Maximum runtime in seconds, from 1 through 86,400. Default: 30.
     #[serde(default = "default_cron_pre_hook_timeout_secs")]
     pub timeout_secs: u64,
 }
