@@ -359,14 +359,22 @@ fn get_job_raw(config: &Config, job_id: &str) -> Result<CronJob> {
 }
 
 fn get_job_raw_on(conn: &Connection, job_id: &str) -> Result<CronJob> {
+    get_job_raw_with_token_on(conn, job_id, None)
+}
+
+fn get_job_raw_with_token_on(
+    conn: &Connection,
+    job_id: &str,
+    token: Option<&str>,
+) -> Result<CronJob> {
     let mut stmt = conn.prepare(
             "SELECT id, expression, command, schedule, job_type, prompt, name, session_target, model,
                      enabled, delivery, delete_after_run, created_at, next_run, last_run, last_status, last_output,
                      allowed_tools, source, uses_memory, agent_alias, shell_output_format
-             FROM cron_jobs WHERE id = ?1",
+             FROM cron_jobs WHERE id = ?1 AND (?2 IS NULL OR lock_token = ?2)",
         )?;
 
-    let mut rows = stmt.query(params![job_id])?;
+    let mut rows = stmt.query(params![job_id, token])?;
     if let Some(row) = rows.next()? {
         map_cron_job_row(row).map_err(Into::into)
     } else {
@@ -568,6 +576,45 @@ pub fn rename_jobs_by_agent(config: &Config, from: &str, to: &str) -> Result<usi
     Ok(changed)
 }
 
+/// Re-read the claimed row before execution. The token fences replacement
+/// claims, while the projection detects edits between selection and claim.
+pub(crate) fn claimed_execution_matches(
+    config: &Config,
+    selected: &CronJob,
+    token: &str,
+) -> Result<bool> {
+    let Some(current) = with_read_connection(config, |conn| {
+        get_job_raw_with_token_on(conn, &selected.id, Some(token))
+    })?
+    else {
+        return Ok(false);
+    };
+    Ok(execution_projection_matches(&current, selected)
+        && declarative_job_matches_config(config, &current))
+}
+
+fn execution_projection_matches(left: &CronJob, right: &CronJob) -> bool {
+    left.id == right.id
+        && left.source == right.source
+        && left.agent_alias == right.agent_alias
+        && left.schedule == right.schedule
+        && left.command == right.command
+        && left.prompt == right.prompt
+        && left.name == right.name
+        && left.job_type == right.job_type
+        && left.session_target == right.session_target
+        && left.model == right.model
+        && left.enabled == right.enabled
+        && left.delivery == right.delivery
+        && left.delete_after_run == right.delete_after_run
+        && left.allowed_tools == right.allowed_tools
+        && left.uses_memory == right.uses_memory
+        && left.created_at == right.created_at
+        // Declarative output format is resolved from admitted config, not the
+        // database shadow column. Imperative format is persisted in the row.
+        && (left.source == "declarative" || left.shell_output_format == right.shell_output_format)
+}
+
 /// Resolve execution authority from the canonical config. Declarative jobs use
 /// the unique enabled config claimant; an imperative job uses its enabled
 /// stored owner, falling back to a unique claimant for legacy unowned rows.
@@ -614,6 +661,20 @@ pub const NO_OWNER_MESSAGE: &str = "Cron job has no single owning agent; exactly
                                            enabled [agents.<x>].cron_jobs list must claim it";
 
 pub fn due_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
+    due_jobs_inner(config, now, false)
+}
+
+/// Scheduler selection filters stale declarations before consuming the poll
+/// quota. Public inspection keeps returning rows regardless of reconciliation.
+pub(crate) fn due_jobs_for_execution(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
+    due_jobs_inner(config, now, true)
+}
+
+fn due_jobs_inner(
+    config: &Config,
+    now: DateTime<Utc>,
+    require_matching_config: bool,
+) -> Result<Vec<CronJob>> {
     let lim = config.scheduler.max_tasks.max(1);
     let Some(jobs) = with_read_connection(config, |conn| {
         // Fetch all eligible rows without a SQL LIMIT: orphan filtering
@@ -644,6 +705,19 @@ pub fn due_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
                             .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                             .with_attrs(::serde_json::json!({"job_id": job.id})),
                             "Skipping orphaned declarative cron job not present in live config"
+                        );
+                        continue;
+                    }
+                    if require_matching_config && !declarative_job_matches_config(config, &job) {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Reject
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"job_id": job.id})),
+                            "Skipping cron job whose stored body differs from admitted config"
                         );
                         continue;
                     }
@@ -1795,6 +1869,99 @@ pub fn is_valid_declarative_owner(config: &Config, job_id: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Materialize the scheduler's declarations from the admitted config. The
+/// built-in backup is derived here so reconciliation and admission agree.
+pub(crate) fn builtin_backup_declaration(
+    config: &Config,
+) -> Option<zeroclaw_config::schema::CronJobDecl> {
+    config
+        .backup
+        .schedule_cron
+        .as_ref()
+        .map(|expression| zeroclaw_config::schema::CronJobDecl {
+            name: Some("Scheduled backup".into()),
+            schedule: zeroclaw_config::schema::CronScheduleDecl::Cron {
+                expr: expression.clone(),
+                tz: config.backup.schedule_timezone.clone(),
+            },
+            command: Some("backup create".into()),
+            ..Default::default()
+        })
+}
+
+pub(crate) fn effective_declarative_jobs(
+    config: &Config,
+) -> std::collections::HashMap<String, zeroclaw_config::schema::CronJobDecl> {
+    let mut declarations = config.cron.clone();
+    if let Some(backup) = builtin_backup_declaration(config) {
+        declarations.insert("__builtin_backup".into(), backup);
+    }
+    declarations
+}
+
+/// Compare the execution-bearing projection of a selected job against its
+/// admitted configuration. No reconciliation flag or cached policy is kept:
+/// the selected row and the request's config snapshot remain authoritative.
+pub(crate) fn declarative_job_matches_config(config: &Config, job: &CronJob) -> bool {
+    if job.source != "declarative" {
+        // A stale imperative row must not run under a newly introduced
+        // same-ID declaration before reconciliation changes its source.
+        return !config.cron.contains_key(&job.id)
+            && !(job.id == "__builtin_backup" && config.backup.schedule_cron.is_some());
+    }
+    let backup = (job.id == "__builtin_backup")
+        .then(|| builtin_backup_declaration(config))
+        .flatten();
+    let declaration = match backup.as_ref().or_else(|| config.cron.get(&job.id)) {
+        Some(declaration) => declaration,
+        None => return false,
+    };
+    if validate_decl(&job.id, declaration).is_err()
+        || validate_delivery_config(
+            declaration
+                .delivery
+                .as_ref()
+                .map(convert_delivery_decl)
+                .as_ref(),
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let Ok(schedule) = convert_schedule_decl(&declaration.schedule) else {
+        return false;
+    };
+    let Ok(job_type) = JobType::try_from(declaration.job_type.as_str()) else {
+        return false;
+    };
+    let session_target = match declaration.session_target.as_deref() {
+        Some(value) => match SessionTarget::try_parse(value) {
+            Ok(value) => value,
+            Err(_) => return false,
+        },
+        None => SessionTarget::Isolated,
+    };
+    let delivery = declaration
+        .delivery
+        .as_ref()
+        .map(convert_delivery_decl)
+        .unwrap_or_default();
+    job.schedule == schedule
+        && job.job_type == job_type
+        && job.command == declaration.command.as_deref().unwrap_or("")
+        && job.prompt == declaration.prompt
+        // Explicitly disabled declarations cannot authorize execution. A
+        // row disabled by a completed one-shot or an operator pause remains
+        // manually runnable, so do not compare the mutable row enabled bit.
+        && declaration.enabled
+        && job.model == declaration.model
+        && job.session_target == session_target
+        && job.allowed_tools == declaration.allowed_tools
+        && job.uses_memory == declaration.uses_memory
+        && job.delivery == delivery
+        && job.delete_after_run == matches!(schedule, Schedule::At { .. })
 }
 
 fn decode_schedule(schedule_raw: Option<&str>, expression: &str) -> Result<Schedule> {
@@ -7049,6 +7216,72 @@ mod tests {
         assert_eq!(
             get_job(&config, "second").unwrap().command,
             "echo old-second"
+        );
+    }
+
+    #[test]
+    fn declarative_witness_checks_execution_fields_and_derived_backup() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["agent-job", "__builtin_backup"]);
+        let (id, mut decl) = make_agent_decl("agent-job", "*/15 * * * *", "original prompt");
+        decl.session_target = Some(" MAIN ".into());
+        decl.allowed_tools = Some(vec!["file_read".into()]);
+        decl.model = Some("model-a".into());
+        config.cron.insert(id.clone(), decl);
+        config.backup.schedule_cron = Some("0 2 * * *".into());
+        let decls = effective_declarative_jobs(&config);
+        sync_declarative_jobs(&config, &decls).unwrap();
+        let job = get_job(&config, &id).unwrap();
+        let backup = get_job(&config, "__builtin_backup").unwrap();
+        assert!(declarative_job_matches_config(&config, &job));
+        assert!(declarative_job_matches_config(&config, &backup));
+        let mut changed = config.clone();
+        changed.cron.get_mut(&id).unwrap().prompt = Some("different prompt".into());
+        assert!(!declarative_job_matches_config(&changed, &job));
+        let mut changed = config.clone();
+        changed.cron.get_mut(&id).unwrap().allowed_tools = None;
+        assert!(!declarative_job_matches_config(&changed, &job));
+        let mut changed = config.clone();
+        changed.cron.get_mut(&id).unwrap().enabled = false;
+        assert!(!declarative_job_matches_config(&changed, &job));
+        let mut changed = config.clone();
+        changed.backup.schedule_cron = Some("0 4 * * *".into());
+        assert!(!declarative_job_matches_config(&changed, &backup));
+    }
+
+    #[test]
+    fn stale_declarative_row_does_not_consume_scheduler_quota() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.scheduler.max_tasks = 1;
+        seed_claiming_agent(&mut config, &["stale"]);
+        config.cron = decls_map(vec![make_shell_decl("stale", "0 2 * * *", "echo old")]);
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        let imperative = add_job(&config, "test-agent", "*/5 * * * *", "echo current").unwrap();
+        with_initialized_connection(&config, |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET next_run = '2000-01-01T00:00:00Z' WHERE id = 'stale'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE cron_jobs SET next_run = '2001-01-01T00:00:00Z' WHERE id = ?1",
+                [&imperative.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        config.cron.get_mut("stale").unwrap().command = Some("echo new".into());
+        assert_eq!(
+            due_jobs(&config, Utc::now()).unwrap()[0].id,
+            "stale",
+            "inspection remains unchanged"
+        );
+        let selected = due_jobs_for_execution(&config, Utc::now()).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(
+            selected[0].id, imperative.id,
+            "stale declaration must not starve a valid job"
         );
     }
 
