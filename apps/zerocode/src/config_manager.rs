@@ -19,7 +19,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::Modifier,
     text::{Line, Span, Text},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{List, ListItem, ListState, Paragraph, Wrap},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -38,6 +38,14 @@ fn keyboard_enhancement_flags() -> KeyboardEnhancementFlags {
 /// events to the application instead of reserving Shift for local selection.
 pub(crate) fn mouse_shift_capture_sequence(capture: bool) -> &'static str {
     if capture { "\x1b[>1s" } else { "\x1b[>0s" }
+}
+
+// Config/list displays string arrays as TOML values. Accept JSON too for
+// older responders, without dropping unresolved strings containing escapes.
+fn string_array_entries(raw: &str) -> Option<Vec<String>> {
+    serde_json::from_str(raw)
+        .ok()
+        .or_else(|| raw.parse::<toml::Value>().ok()?.try_into().ok())
 }
 
 fn type_template_label(template: &ConfigTemplateEntry) -> String {
@@ -555,6 +563,13 @@ fn shorten_home(path: &Path) -> String {
 
 // ── App state ────────────────────────────────────────────────────
 
+struct ArraySelection {
+    entries: Vec<String>,
+    // The resolver supplies the configured prefix of select_items. Saved-only
+    // rows follow it, so their origin survives toggling without a second list.
+    configured_len: usize,
+}
+
 pub(crate) struct App {
     rpc: Arc<RpcClient>,
     /// Cached display string for the active config directory, computed once at
@@ -603,6 +618,8 @@ pub(crate) struct App {
     // Enum/bool select state
     select_cursor: usize,
     select_items: Vec<String>,
+    // Attempt-local ordered selection; None retains the scalar/text editor.
+    array_selection: Option<ArraySelection>,
     status_msg: Option<String>,
     mutation_dialog: Option<ConfigMutationDialog>,
     /// Created by each new dialog; only the renderer and outer input drain
@@ -692,6 +709,7 @@ impl App {
             confirmation_buttons: None,
             select_cursor: 0,
             select_items: Vec::new(),
+            array_selection: None,
             status_msg: None,
             mutation_dialog: None,
             mutation_input: std::cell::Cell::new(MutationDialogInput::AwaitingDraw),
@@ -917,8 +935,10 @@ impl App {
         self.draw_confirmation(frame, body);
     }
 
-    fn field_draft(&self) -> &str {
-        if self.is_select_edit() {
+    fn field_draft(&self) -> String {
+        if let Some(selected) = &self.array_selection {
+            serde_json::json!(selected.entries).to_string()
+        } else if self.is_select_edit() {
             let idx = if self.filter.is_some() {
                 self.filtered_indices(&self.select_items)
                     .get(self.filter_cursor)
@@ -927,10 +947,10 @@ impl App {
                 Some(self.select_cursor)
             };
             idx.and_then(|idx| self.select_items.get(idx))
-                .map(String::as_str)
+                .cloned()
                 .unwrap_or_default()
         } else {
-            &self.edit_buf
+            self.edit_buf.clone()
         }
     }
 
@@ -958,7 +978,11 @@ impl App {
 
     fn discard_drafts(&mut self) {
         if matches!(self.screen, Screen::FieldEdit { .. }) {
-            if self.is_select_edit() {
+            if let Some(selected) = &mut self.array_selection {
+                if let Ok(loaded) = serde_json::from_str(&self.field_draft_loaded) {
+                    selected.entries = loaded;
+                }
+            } else if self.is_select_edit() {
                 self.select_cursor = self
                     .select_items
                     .iter()
@@ -996,7 +1020,7 @@ impl App {
             height,
         );
         frame.render_widget(ratatui::widgets::Clear, dialog);
-        let block = theme::panel_block(&crate::i18n::t(if external {
+        let block = theme::drawer_block(&crate::i18n::t(if external {
             "zc-config-external-editor-title"
         } else {
             "zc-config-discard-title"
@@ -1256,7 +1280,21 @@ impl App {
                 )
             }
             Screen::FieldEdit { field_idx, .. } => {
-                if self.is_select_edit() {
+                if self.array_selection.is_some() {
+                    format!(
+                        " {}={}  {}={}  {}={}",
+                        editor_key(E::Confirm),
+                        crate::i18n::t("zc-config-action-toggle-selection"),
+                        editor_key(E::Save),
+                        crate::i18n::t("zc-config-footer-action-save"),
+                        editor_key(E::Cancel),
+                        crate::i18n::t(if self.detail_filter().is_some() {
+                            "zc-config-footer-action-clear-filter"
+                        } else {
+                            "zc-config-footer-action-cancel"
+                        }),
+                    )
+                } else if self.is_select_edit() {
                     if self.detail_filter().is_some() {
                         let help = crate::i18n::t("zc-config-footer-action-help");
                         format!(
@@ -1333,13 +1371,9 @@ impl App {
         let mut spans = Vec::new();
         for (i, sec) in CONFIG_SECTIONS.iter().enumerate() {
             if i > 0 {
-                spans.push(Span::styled(" │ ", theme::dim_style()));
+                spans.push(Span::raw(theme::TAB_GAP));
             }
-            let style = if *sec == self.section {
-                theme::accent_style().add_modifier(Modifier::BOLD)
-            } else {
-                theme::dim_style()
-            };
+            let style = theme::subtab_style(*sec == self.section);
             spans.push(Span::styled(sec.label(), style));
         }
         // Surface the zerocode pane's last status inline on the bar.
@@ -1591,7 +1625,9 @@ impl App {
             && mouse::in_rect(mouse.column, mouse.row, bar)
         {
             let labels: Vec<&str> = CONFIG_SECTIONS.iter().map(|s| s.label()).collect();
-            if let Some(idx) = mouse::tab_click_index(mouse.column, mouse.row, bar, &labels, 3) {
+            if let Some(idx) =
+                mouse::tab_click_index(mouse.column, mouse.row, bar, &labels, theme::TAB_GAP.len())
+            {
                 if self.section != CONFIG_SECTIONS[idx] {
                     self.cancel_alias_rename();
                 }
@@ -1648,9 +1684,13 @@ impl App {
                         })
                         .collect();
                     let display_refs: Vec<&str> = display.iter().map(|s| s.as_str()).collect();
-                    if let Some(idx) =
-                        mouse::tab_click_index(mouse.column, mouse.row, tab_rect, &display_refs, 3)
-                        && idx < labels.len()
+                    if let Some(idx) = mouse::tab_click_index(
+                        mouse.column,
+                        mouse.row,
+                        tab_rect,
+                        &display_refs,
+                        theme::TAB_GAP.len(),
+                    ) && idx < labels.len()
                     {
                         self.zeroclaw_pane = ZeroclawPane::Detail;
                         if idx != self.alias_tab {
@@ -1687,7 +1727,7 @@ impl App {
                         mouse.row,
                         tab_rect,
                         &display_refs,
-                        3, // " │ " separator
+                        theme::TAB_GAP.len(),
                     ) && idx < self.tab_names.len()
                     {
                         self.zeroclaw_pane = ZeroclawPane::Detail;
@@ -1707,7 +1747,8 @@ impl App {
                 // rows resolve through the draw-time `last_section_rows` map so
                 // group headers are dead zones rather than off-by-N selections.
                 if mouse::in_rect(mouse.column, mouse.row, self.last_section_pane_area) {
-                    if let Some(pos) = mouse::list_click_index(
+                    if let Some(pos) = mouse::panel_list_click_index(
+                        mouse.column,
                         mouse.row,
                         self.last_section_list_area,
                         self.last_section_list_offset,
@@ -1755,12 +1796,10 @@ impl App {
                 }
 
                 // List area click.
-                if mouse::in_rect(mouse.column, mouse.row, self.last_main_area)
-                    && mouse.column > self.last_main_area.x
-                    && mouse.column < self.last_main_area.right().saturating_sub(1)
-                {
+                if mouse::in_rect(mouse.column, mouse.row, self.last_main_area) {
                     let count = self.visible_count();
-                    if let Some(pos) = mouse::list_click_index(
+                    if let Some(pos) = mouse::panel_list_click_index(
+                        mouse.column,
                         mouse.row,
                         self.last_main_area,
                         self.last_list_offset,
@@ -1861,7 +1900,8 @@ impl App {
                     return idx < current;
                 }
                 if in_rect(mouse.column, mouse.row, self.last_section_pane_area) {
-                    return crate::mouse::list_click_index(
+                    return crate::mouse::panel_list_click_index(
+                        mouse.column,
                         mouse.row,
                         self.last_section_list_area,
                         self.last_section_list_offset,
@@ -1892,7 +1932,7 @@ impl App {
                         mouse.row,
                         area,
                         &labels,
-                        3,
+                        theme::TAB_GAP.len(),
                     )
                     .is_some_and(|idx| idx != self.active_tab);
                 }
@@ -2248,20 +2288,28 @@ impl App {
                     }
                 }
             }
-            Screen::FieldEdit { .. } => {
-                if self.is_select_edit() {
-                    let visible = self.filtered_indices(&self.select_items);
-                    let cursor = if self.detail_filter().is_some() {
-                        self.filter_cursor
-                    } else {
-                        self.select_cursor
-                    };
-                    if let Some(&orig) = visible.get(cursor) {
-                        self.deactivate_filter();
-                        self.commit_select(orig).await?;
-                    }
-                }
+            Screen::FieldEdit { .. } => self.activate_select_row().await?,
+        }
+        Ok(())
+    }
+
+    /// Mouse activation of the highlighted choice. An array picker stays open
+    /// after a toggle, so it keeps the search, as Enter does.
+    async fn activate_select_row(&mut self) -> Result<()> {
+        if !self.is_select_edit() {
+            return Ok(());
+        }
+        let visible = self.filtered_indices(&self.select_items);
+        let cursor = if self.detail_filter().is_some() {
+            self.filter_cursor
+        } else {
+            self.select_cursor
+        };
+        if let Some(&orig) = visible.get(cursor) {
+            if self.array_selection.is_none() {
+                self.deactivate_filter();
             }
+            self.commit_select(orig).await?;
         }
         Ok(())
     }
@@ -4142,9 +4190,7 @@ impl App {
         if let Some(ConfigMutationDialog::Outcome { message, scroll }) =
             self.mutation_dialog.as_ref()
         {
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .title(crate::i18n::t("zc-config-confirm-result-title"));
+            let block = theme::panel_block(&crate::i18n::t("zc-config-confirm-result-title"));
             let inner = block.inner(area);
             frame.render_widget(block, area);
             let chunks = Layout::default()
@@ -4181,7 +4227,10 @@ impl App {
         } else {
             "zc-config-confirm-reset-title"
         });
-        let block = Block::default().borders(Borders::ALL).title(title);
+        let block = theme::workspace_block(Span::styled(
+            format!(" {title}"),
+            theme::warn_style().add_modifier(Modifier::BOLD),
+        ));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let chunks = Layout::default()
@@ -4780,25 +4829,10 @@ impl App {
             }
         }
 
-        // Alias-reference fields resolve their picker list generically from
-        // the field's `alias_source` — no per-path special-casing.
-        if let Some(source) = self.fields[idx].alias_source {
+        if self.fields[idx].alias_source.is_some() {
             self.status_msg = Some(crate::i18n::t("zc-config-status-loading-aliases"));
             let _ = self.draw(term);
-            match self.rpc.config_resolve_alias_source(source).await {
-                Ok(values) if !values.is_empty() => {
-                    self.select_cursor =
-                        values.iter().position(|v| v == &field_current).unwrap_or(0);
-                    self.select_items = values;
-                    self.status_msg = None;
-                }
-                Ok(_) => {
-                    self.status_msg = Some(crate::i18n::t("zc-config-status-no-aliases"));
-                }
-                Err(_) => {
-                    self.status_msg = Some(crate::i18n::t("zc-config-status-alias-fetch-failed"));
-                }
-            }
+            self.resolve_field_aliases(idx).await;
         }
 
         if let Screen::FieldList {
@@ -4815,10 +4849,59 @@ impl App {
                 field_idx: idx,
             };
         }
-        self.field_draft_loaded = self.field_draft().to_string();
+        self.field_draft_loaded = self.field_draft();
+    }
+
+    async fn resolve_field_aliases(&mut self, idx: usize) {
+        let Some(source) = self.fields[idx].alias_source else {
+            return;
+        };
+        match self.rpc.config_resolve_alias_source(source).await {
+            Ok(mut values) if !values.is_empty() => {
+                if self.fields[idx].kind == PropKind::StringArray {
+                    let field = &self.fields[idx];
+                    let current = if field.populated {
+                        field.value.as_ref().and_then(|v| v.as_str()).unwrap_or("")
+                    } else {
+                        "[]"
+                    };
+                    // Do not replace an unreadable saved list with an empty selection.
+                    let Some(selected) = string_array_entries(current) else {
+                        return;
+                    };
+                    let configured_len = values.len();
+                    for entry in &selected {
+                        if !values.contains(entry) {
+                            values.push(entry.clone());
+                        }
+                    }
+                    self.array_selection = Some(ArraySelection {
+                        entries: selected,
+                        configured_len,
+                    });
+                    self.select_cursor = 0;
+                } else {
+                    let current = self.fields[idx].value.as_ref().and_then(|v| v.as_str());
+                    self.select_cursor = values
+                        .iter()
+                        .position(|v| Some(v.as_str()) == current)
+                        .unwrap_or(0);
+                }
+                self.select_items = values;
+                self.status_msg = None;
+            }
+            Ok(_) => {
+                self.status_msg = Some(crate::i18n::t("zc-config-status-no-aliases"));
+            }
+            Err(_) => {
+                self.status_msg = Some(crate::i18n::t("zc-config-status-alias-fetch-failed"));
+            }
+        }
     }
 
     fn prepare_edit_at(&mut self, idx: usize) {
+        self.array_selection = None;
+        self.deactivate_filter();
         let kind = self.fields[idx].kind;
         self.secret_map_entry_key = None;
         let value = if self.fields[idx].populated {
@@ -4854,8 +4937,7 @@ impl App {
                 // Deserialize the JSON array into one entry-per-line for editing.
                 self.select_items.clear();
                 let raw = value.unwrap_or_default();
-                let entries: Vec<String> =
-                    serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default();
+                let entries = string_array_entries(&raw).unwrap_or_default();
                 self.edit_buf = entries.join("\n");
             }
             _ => {
@@ -4864,11 +4946,11 @@ impl App {
             }
         }
         self.edit_cursor = self.edit_buf.len();
-        self.field_draft_loaded = self.field_draft().to_string();
+        self.field_draft_loaded = self.field_draft();
     }
 
     fn is_select_edit(&self) -> bool {
-        !self.select_items.is_empty()
+        self.array_selection.is_some() || !self.select_items.is_empty()
     }
 
     // ── Filter helpers ───────────────────────────────────────────
@@ -5189,13 +5271,21 @@ impl App {
                 Some(ConfigEditorAction::Save) => {
                     if let Screen::FieldEdit { field_idx, .. } = &self.screen {
                         let prop = self.fields[*field_idx].path.clone();
-                        let entries: Vec<String> = self
-                            .edit_buf
-                            .lines()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .collect();
+                        let original = self.fields[*field_idx]
+                            .value
+                            .as_ref()
+                            .and_then(|value| value.as_str())
+                            .and_then(string_array_entries);
+                        let entries = match original {
+                            Some(entries) if entries.join("\n") == self.edit_buf => entries,
+                            _ => self
+                                .edit_buf
+                                .lines()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect(),
+                        };
                         let value = serde_json::Value::Array(
                             entries.into_iter().map(serde_json::Value::String).collect(),
                         );
@@ -5293,6 +5383,12 @@ impl App {
     }
 
     async fn handle_select_edit(&mut self, key: KeyEvent) -> Result<()> {
+        if self.array_selection.is_some()
+            && crate::keymap::ConfigEditorAction::from_chord(&key)
+                == Some(crate::keymap::ConfigEditorAction::Save)
+        {
+            return self.save_array_selection().await;
+        }
         let visible = self.filtered_indices(&self.select_items);
 
         use crate::keymap::ConfigEditorAction as E;
@@ -5300,6 +5396,8 @@ impl App {
             Some(E::Cancel) => {
                 if self.filter.is_some() {
                     self.cancel_filter().await?;
+                } else if self.array_selection.is_some() && self.has_pending_edits() {
+                    self.pending_confirmation = Some(PendingConfirmation::DiscardKey(key));
                 } else {
                     self.pop_to_field_list().await?;
                 }
@@ -5324,7 +5422,9 @@ impl App {
             FilterAction::Cancel => return self.cancel_filter().await,
             FilterAction::Accept => {
                 if let Some(&orig) = visible.get(self.filter_cursor) {
-                    self.deactivate_filter();
+                    if self.array_selection.is_none() {
+                        self.deactivate_filter();
+                    }
                     return self.commit_select(orig).await;
                 }
                 return Ok(());
@@ -5362,6 +5462,16 @@ impl App {
     }
 
     async fn commit_select(&mut self, orig_idx: usize) -> Result<()> {
+        if let Some(selected) = &mut self.array_selection {
+            if let Some(chosen) = self.select_items.get(orig_idx) {
+                if selected.entries.contains(chosen) {
+                    selected.entries.retain(|entry| entry != chosen);
+                } else {
+                    selected.entries.push(chosen.clone());
+                }
+            }
+            return Ok(());
+        }
         if let Some(chosen) = self.select_items.get(orig_idx)
             && let Screen::FieldEdit { field_idx, .. } = &self.screen
         {
@@ -5387,7 +5497,40 @@ impl App {
         Ok(())
     }
 
+    async fn save_array_selection(&mut self) -> Result<()> {
+        if self.array_selection.is_some()
+            && matches!(self.screen, Screen::FieldEdit { .. })
+            && self.field_draft() == self.field_draft_loaded
+        {
+            return self.pop_to_field_list_keep_cursor().await;
+        }
+        if let Some(selected) = &self.array_selection
+            && let Screen::FieldEdit { field_idx, .. } = &self.screen
+        {
+            let prop = self.fields[*field_idx].path.clone();
+            let value = serde_json::json!(selected.entries);
+            match self.rpc.config_set(&prop, value).await {
+                Ok(revision) => {
+                    self.application_feedback
+                        .record_saved(prop.clone(), revision);
+                    // The application summary below names the saved field.
+                    self.status_msg = None;
+                    self.pop_to_field_list_keep_cursor().await?;
+                }
+                Err(e) => {
+                    self.status_msg = Some(crate::i18n::t_args(
+                        "zc-config-status-set-failed",
+                        &[("err", &e.to_string())],
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn pop_to_field_list(&mut self) -> Result<()> {
+        self.array_selection = None;
+        self.deactivate_filter();
         if let Screen::FieldEdit {
             section_idx,
             prefix,
@@ -5407,6 +5550,8 @@ impl App {
     }
 
     async fn pop_to_field_list_keep_cursor(&mut self) -> Result<()> {
+        self.array_selection = None;
+        self.deactivate_filter();
         if let Screen::FieldEdit {
             section_idx,
             prefix,
@@ -5436,6 +5581,10 @@ impl App {
     fn draw(&mut self, term: &mut Term) -> Result<()> {
         term.draw(|frame| {
             let area = frame.area();
+            frame.render_widget(
+                ratatui::widgets::Block::default().style(theme::fill_style()),
+                area,
+            );
             self.draw_into(frame, area);
         })?;
         Ok(())
@@ -5455,6 +5604,10 @@ impl App {
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Min(0)])
             .split(area);
+        frame.render_widget(
+            ratatui::widgets::Block::default().style(theme::panel_surface_style()),
+            rows[0],
+        );
         if let Some(buf) = self.filter_for(ZeroclawPane::Sections) {
             render_filter_bar(
                 frame,
@@ -5465,7 +5618,7 @@ impl App {
         } else {
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    format!("ZeroClaw v{}", self.rpc.server_version),
+                    format!(" ZeroClaw v{}", self.rpc.server_version),
                     theme::dim_style(),
                 )),
                 rows[0],
@@ -5477,7 +5630,8 @@ impl App {
             let notice = crate::i18n::t_args("zc-config-refused", &[("reason", reason)]);
             frame.render_widget(
                 Paragraph::new(Span::styled(notice, theme::warn_style()))
-                    .wrap(ratatui::widgets::Wrap { trim: true }),
+                    .wrap(ratatui::widgets::Wrap { trim: true })
+                    .block(theme::drawer_block("")),
                 list_area,
             );
             return;
@@ -5540,9 +5694,10 @@ impl App {
             (theme::selection_highlight(false, false), "  ")
         };
 
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
-                .block(theme::panel_block(" Sections "))
+                .block(theme::drawer_block("Sections"))
                 .highlight_style(style)
                 .highlight_symbol(symbol),
             list_area,
@@ -5555,7 +5710,14 @@ impl App {
         self.last_section_list_offset = state.offset();
         self.last_tab_area = None;
         if self.section_filter_has_no_matches() {
-            render_no_matches(frame, list_area);
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    crate::i18n::t("zc-config-filter-no-matches"),
+                    theme::dim_style(),
+                ))
+                .block(theme::drawer_block("Sections")),
+                list_area,
+            );
         }
     }
 
@@ -5577,7 +5739,7 @@ impl App {
         frame.render_widget(
             Paragraph::new(Span::styled(help, theme::body_style()))
                 .wrap(ratatui::widgets::Wrap { trim: true })
-                .block(theme::panel_block(" ")),
+                .block(theme::panel_block("")),
             rows[0],
         );
 
@@ -5645,9 +5807,10 @@ impl App {
         }
 
         let (dstyle, dsym) = self.detail_highlight();
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
-                .block(theme::panel_block(&format!(" {} ", section.label)))
+                .block(theme::panel_block(&section.label))
                 .highlight_style(dstyle)
                 .highlight_symbol(dsym),
             r.main,
@@ -5724,12 +5887,12 @@ impl App {
             let mut spans = Vec::new();
             for (i, label) in labels.iter().enumerate() {
                 if i > 0 {
-                    spans.push(Span::styled(" │ ", theme::dim_style()));
+                    spans.push(Span::raw(theme::TAB_GAP));
                 }
                 if i == self.alias_tab {
                     spans.push(Span::styled(
                         format!("▸ {label}"),
-                        theme::accent_style().add_modifier(Modifier::BOLD),
+                        theme::subtab_style(true),
                     ));
                 } else {
                     spans.push(Span::styled(*label, theme::dim_style()));
@@ -5799,9 +5962,10 @@ impl App {
         }
 
         let (dstyle, dsym) = self.detail_highlight();
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
-                .block(theme::panel_block(" Aliases "))
+                .block(theme::panel_block("Aliases"))
                 .highlight_style(dstyle)
                 .highlight_symbol(dsym),
             r.main,
@@ -5845,7 +6009,8 @@ impl App {
         }
 
         let (dstyle, dsym) = self.detail_highlight();
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
                 .block(theme::panel_block(&format!(
                     " {} ",
@@ -5914,7 +6079,7 @@ impl App {
             input_display,
             theme::input_style(),
         )))
-        .block(theme::panel_block(" Alias name "));
+        .block(theme::panel_block("Alias name"));
         frame.render_widget(input, r.main);
 
         self.draw_status(frame, r);
@@ -6006,13 +6171,13 @@ impl App {
             let mut spans = Vec::new();
             for (i, name) in self.tab_names.iter().enumerate() {
                 if i > 0 {
-                    spans.push(Span::styled(" │ ", theme::dim_style()));
+                    spans.push(Span::raw(theme::TAB_GAP));
                 }
                 let label = name.label();
                 if i == self.active_tab {
                     spans.push(Span::styled(
                         format!("▸ {label}"),
-                        theme::accent_style().add_modifier(Modifier::BOLD),
+                        theme::subtab_style(true),
                     ));
                 } else {
                     spans.push(Span::styled(label, theme::dim_style()));
@@ -6099,17 +6264,18 @@ impl App {
                         + 3
                         + env_marker.len(),
                 );
-                let line = format!(
-                    "{label}{setup_marker} = {}{env_marker}",
-                    field_summary(&value, value_width)
-                );
-
                 let style = if f.populated {
                     theme::body_style()
                 } else {
                     theme::dim_style()
                 };
-                ListItem::new(Line::from(Span::styled(line, style)))
+                ListItem::new(Line::from(vec![
+                    Span::styled(label, style),
+                    Span::styled(setup_marker, theme::warn_style()),
+                    Span::styled(" = ", theme::dim_style()),
+                    Span::styled(field_summary(&value, value_width), style),
+                    Span::styled(env_marker, theme::heading_style()),
+                ]))
             })
             .collect();
 
@@ -6119,9 +6285,10 @@ impl App {
         }
 
         let (dstyle, dsym) = self.detail_highlight();
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
-                .block(theme::panel_block(" Fields "))
+                .block(theme::panel_block("Fields"))
                 .highlight_style(dstyle)
                 .highlight_symbol(dsym),
             r.main,
@@ -6155,7 +6322,7 @@ impl App {
             );
 
             // Show last ~N lines that fit the area, with a cursor block.
-            let height = r.main.height.saturating_sub(2) as usize; // border eats 2
+            let height = r.main.height.saturating_sub(2) as usize; // heading and bottom inset
             let lines: Vec<&str> = self.personality_content.split('\n').collect();
             let start = lines.len().saturating_sub(height);
             let mut visible_lines: Vec<Line> = lines[start..]
@@ -6170,7 +6337,7 @@ impl App {
             }
 
             frame.render_widget(
-                Paragraph::new(visible_lines).block(theme::panel_block(&format!(" {filename} "))),
+                Paragraph::new(visible_lines).block(theme::panel_block(filename)),
                 r.main,
             );
 
@@ -6218,9 +6385,10 @@ impl App {
                 ));
             }
 
-            frame.render_stateful_widget(
+            crate::widgets::render_panel_list(
+                frame,
                 List::new(items)
-                    .block(theme::panel_block(" Personality Files "))
+                    .block(theme::panel_block("Personality Files"))
                     .highlight_style(self.detail_highlight().0)
                     .highlight_symbol(self.detail_highlight().1),
                 r.main,
@@ -6263,7 +6431,7 @@ impl App {
 
             frame.render_widget(
                 Paragraph::new(visible_lines)
-                    .block(theme::panel_block(&format!(" SKILL.md — {name} "))),
+                    .block(theme::panel_block(&format!("SKILL.md — {name}"))),
                 r.main,
             );
 
@@ -6307,9 +6475,10 @@ impl App {
                 state.select(Some(self.skills_cursor.min(items.len().saturating_sub(1))));
             }
 
-            frame.render_stateful_widget(
+            crate::widgets::render_panel_list(
+                frame,
                 List::new(items)
-                    .block(theme::panel_block(" Skills "))
+                    .block(theme::panel_block("Skills"))
                     .highlight_style(self.detail_highlight().0)
                     .highlight_symbol(self.detail_highlight().1),
                 r.main,
@@ -6363,7 +6532,26 @@ impl App {
                 .iter()
                 .map(|&i| {
                     ListItem::new(Line::from(Span::styled(
-                        self.select_items[i].clone(),
+                        match &self.array_selection {
+                            Some(selected) => format!(
+                                "[{}] {}{}",
+                                if selected.entries.contains(&self.select_items[i]) {
+                                    "x"
+                                } else {
+                                    " "
+                                },
+                                self.select_items[i],
+                                if i >= selected.configured_len {
+                                    format!(
+                                        " ({})",
+                                        crate::i18n::t("zc-config-array-not-configured")
+                                    )
+                                } else {
+                                    String::new()
+                                }
+                            ),
+                            None => self.select_items[i].clone(),
+                        },
                         theme::body_style(),
                     )))
                 })
@@ -6386,20 +6574,39 @@ impl App {
                 _ => format!(" {short_name} "),
             };
 
-            frame.render_stateful_widget(
+            let list_area = if self
+                .array_selection
+                .as_ref()
+                .is_some_and(|selected| selected.entries.is_empty())
+            {
+                let areas = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(0), Constraint::Length(1)])
+                    .split(r.main);
+                frame.render_widget(
+                    Paragraph::new(crate::i18n::t("zc-config-array-empty-selection"))
+                        .style(theme::dim_style()),
+                    areas[1],
+                );
+                areas[0]
+            } else {
+                r.main
+            };
+            crate::widgets::render_panel_list(
+                frame,
                 List::new(items)
                     .block(theme::panel_block(&title))
                     .highlight_style(theme::selection_highlight(true, false))
                     .highlight_symbol("\u{203a} "),
-                r.main,
+                list_area,
                 &mut state,
             );
-            self.last_main_area = r.main;
+            self.last_main_area = list_area;
             self.last_list_offset = state.offset();
             self.last_tab_area = None;
 
             if self.detail_filter().is_some() && visible.is_empty() {
-                render_no_matches(frame, r.main);
+                render_no_matches(frame, list_area);
             }
             self.draw_status(frame, r);
         } else {
@@ -6496,7 +6703,7 @@ impl App {
                 Line::from(Span::styled(&kind_hint, theme::dim_style())),
                 Line::from(Span::styled(input_display, theme::input_style())),
             ])
-            .block(theme::panel_block(&format!(" {short_name} ")));
+            .block(theme::panel_block(short_name));
 
             frame.render_widget(input, r.main);
 
@@ -6929,7 +7136,41 @@ impl App {
                     .get(*field_idx)
                     .map(|f| f.kind == PropKind::StringArray)
                     .unwrap_or(false);
-                if self.is_select_edit() {
+                if self.array_selection.is_some() {
+                    let entries = vec![
+                        nav(),
+                        E::new(
+                            vec![editor_key(crate::keymap::ConfigEditorAction::Confirm)],
+                            crate::i18n::t("zc-config-action-toggle-selection"),
+                        ),
+                        E::new(
+                            vec![editor_key(crate::keymap::ConfigEditorAction::Save)],
+                            crate::i18n::t("zc-config-help-save-array"),
+                        ),
+                        if self.detail_filter().is_some() {
+                            clear_filter()
+                        } else {
+                            filter()
+                        },
+                        if self.detail_filter().is_some() {
+                            E::key(
+                                format!(
+                                    "{0}, {0}",
+                                    editor_key(crate::keymap::ConfigEditorAction::Cancel)
+                                ),
+                                crate::i18n::t("zc-config-help-cancel"),
+                            )
+                        } else {
+                            E::new(
+                                vec![editor_key(crate::keymap::ConfigEditorAction::Cancel)],
+                                crate::i18n::t("zc-config-help-cancel"),
+                            )
+                        },
+                        help(),
+                        E::key("Mouse", crate::i18n::t("zc-config-help-mouse-toggle")),
+                    ];
+                    HelpNode::entries(entries)
+                } else if self.is_select_edit() {
                     let save_selection = || {
                         E::new(
                             vec![
@@ -7126,7 +7367,7 @@ fn render_no_matches(frame: &mut Frame, area: Rect) {
     frame.render_widget(
         Paragraph::new(crate::i18n::t("zc-config-filter-no-matches"))
             .style(theme::dim_style())
-            .block(theme::panel_block(" ")),
+            .block(theme::panel_block("")),
         area,
     );
 }
@@ -8037,6 +8278,49 @@ mod tests {
             prefix: "Agents".into(),
             breadcrumb: vec!["Agents".into()],
         };
+    }
+
+    #[tokio::test]
+    async fn config_draws_themed_navigation_and_repaints_confirmation() {
+        let mut manager = test_manager();
+        filter_fixture(&mut manager);
+        manager.pending_confirmation = Some(PendingConfirmation::ExternalSkill);
+        let _guard = theme::set_active_for_test(theme::theme_by_name("operator_light").unwrap());
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 25)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                frame.render_widget(
+                    ratatui::widgets::Block::default().style(theme::fill_style()),
+                    area,
+                );
+                manager.draw_into(frame, area);
+            })
+            .unwrap();
+        let cells = terminal.backend().buffer();
+        let (stay, proceed) = manager.confirmation_buttons.expect("visible confirmation");
+        assert!(!stay.intersects(proceed));
+        let rail = manager.last_section_list_area;
+        assert_eq!(
+            Some(cells[(rail.x, rail.y)].bg),
+            theme::panel_surface_style().bg
+        );
+        assert_eq!(
+            Some(cells[(stay.x, stay.y)].bg),
+            theme::panel_surface_style().bg
+        );
+        assert!(
+            cells
+                .content()
+                .iter()
+                .all(|c| c.bg != ratatui::style::Color::Reset)
+        );
+        assert!(
+            cells
+                .content()
+                .iter()
+                .all(|c| !c.symbol().contains(['│', '─', '╭', '╯']))
+        );
     }
 
     #[tokio::test]
@@ -11010,6 +11294,13 @@ mod tests {
     /// and answers config/set and config/list. List responses echo the
     /// two-field tabbed fixture, applying the saved value to a.second.
     fn responding_manager() -> (App, Arc<std::sync::Mutex<Vec<String>>>) {
+        responding_manager_with_aliases(None, false)
+    }
+
+    fn responding_manager_with_aliases(
+        aliases: Option<Vec<String>>,
+        canonical_array_readback: bool,
+    ) -> (App, Arc<std::sync::Mutex<Vec<String>>>) {
         use crate::jsonrpc::RpcOutbound;
         use tokio::sync::mpsc;
         let (writer_tx, mut writer_rx) = mpsc::channel::<String>(16);
@@ -11031,7 +11322,22 @@ mod tests {
                     .unwrap_or_else(|e| e.into_inner())
                     .push(method.clone());
                 let id = req["id"].as_str().unwrap_or_default().to_string();
-                let result = if method == crate::client::method::CONFIG_SET {
+                if method == crate::client::method::CONFIG_RESOLVE_ALIAS_SOURCE && aliases.is_none()
+                {
+                    outbound_for_task.dispatch_response(
+                        &id,
+                        None,
+                        Some(crate::jsonrpc::JsonRpcError {
+                            code: -32601,
+                            message: "Unsupported method".into(),
+                            data: None,
+                        }),
+                    );
+                    continue;
+                }
+                let result = if method == crate::client::method::CONFIG_RESOLVE_ALIAS_SOURCE {
+                    serde_json::json!({ "values": aliases.as_ref().unwrap() })
+                } else if method == crate::client::method::CONFIG_SET {
                     saved = Some((
                         req["params"]["prop"]
                             .as_str()
@@ -11050,7 +11356,15 @@ mod tests {
                     if let Some((prop, value)) = &saved
                         && prop == "a.second"
                     {
-                        second.value = Some(value.clone());
+                        if canonical_array_readback && value.is_array() {
+                            second.kind = PropKind::StringArray;
+                            second.alias_source = Some(crate::wire::AliasSource::Channels);
+                            second.value = Some(serde_json::json!(
+                                toml::Value::try_from(value).unwrap().to_string()
+                            ));
+                        } else {
+                            second.value = Some(value.clone());
+                        }
                         second.populated = true;
                     }
                     serde_json::json!({ "entries": [
@@ -11079,6 +11393,398 @@ mod tests {
             }
         });
         (manager, calls)
+    }
+
+    async fn array_picker_manager(
+        current: &[&str],
+        aliases: Option<Vec<String>>,
+    ) -> (App, Arc<std::sync::Mutex<Vec<String>>>) {
+        let (mut manager, calls) = responding_manager_with_aliases(aliases, true);
+        let first = field("a.first");
+        let mut second = field_with_value(
+            PropKind::StringArray,
+            &toml::Value::try_from(current).unwrap().to_string(),
+            true,
+        );
+        second.path = "a.second".into();
+        second.alias_source = Some(crate::wire::AliasSource::Channels);
+        manager.fields = vec![first, second];
+        manager.zeroclaw_pane = ZeroclawPane::Detail;
+        manager.screen = Screen::FieldEdit {
+            section_idx: 0,
+            prefix: "a".into(),
+            breadcrumb: vec!["a".into()],
+            field_idx: 1,
+        };
+        manager.prepare_edit_at(1);
+        manager.resolve_field_aliases(1).await;
+        manager.field_draft_loaded = manager.field_draft();
+        (manager, calls)
+    }
+
+    #[tokio::test]
+    async fn array_picker_marks_unresolved_rows_and_explains_empty_selection() {
+        let (mut manager, _) = array_picker_manager(
+            &["missing", "a.live"],
+            Some(vec!["a.live".into(), "b.new".into()]),
+        )
+        .await;
+        manager.sections = vec![typed_section("a")];
+        manager.loaded_section = Some(0);
+        let rendered = render_config_120(&mut manager);
+        assert!(
+            rendered.contains("[x] missing (not configured)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("[x] a.live"), "{rendered}");
+        assert!(rendered.contains("[ ] b.new"), "{rendered}");
+        assert!(!rendered.contains("a.live (not configured)"));
+        assert!(!rendered.contains("No entries selected"));
+
+        // Saved-only rows keep their marker even when unchecked or filtered.
+        manager.select_cursor = 2;
+        manager
+            .handle_field_edit(key(KeyCode::Enter))
+            .await
+            .unwrap();
+        let rendered = render_config_120(&mut manager);
+        assert!(
+            rendered.contains("[ ] missing (not configured)"),
+            "{rendered}"
+        );
+        manager.select_cursor = 0;
+        manager
+            .handle_field_edit(key(KeyCode::Enter))
+            .await
+            .unwrap();
+        manager
+            .handle_field_edit(key(KeyCode::Char('/')))
+            .await
+            .unwrap();
+        for c in "missing".chars() {
+            manager
+                .handle_field_edit(key(KeyCode::Char(c)))
+                .await
+                .unwrap();
+        }
+        let rendered = render_config_120(&mut manager);
+        assert!(
+            rendered.contains("[ ] missing (not configured)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("No entries selected; saving clears this list"),
+            "{rendered}"
+        );
+        manager
+            .handle_field_edit(key(KeyCode::Char('!')))
+            .await
+            .unwrap();
+        let rendered = render_config_120(&mut manager);
+        assert!(rendered.contains("No matches"), "{rendered}");
+        assert!(rendered.contains("No entries selected; saving clears this list"));
+    }
+
+    #[tokio::test]
+    async fn array_picker_mouse_toggle_keeps_search() {
+        let (mut manager, _calls) = array_picker_manager(
+            &["z.old"],
+            Some(vec!["a.live".into(), "b.new".into(), "b.next".into()]),
+        )
+        .await;
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE))
+            .await
+            .unwrap();
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE))
+            .await
+            .unwrap();
+        manager.activate_select_row().await.unwrap();
+        assert_eq!(
+            &manager.array_selection.as_ref().unwrap().entries,
+            &["z.old", "b.new"]
+        );
+        assert_eq!(manager.detail_filter().map(String::as_str), Some("b"));
+        assert_eq!(manager.filtered_indices(&manager.select_items).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn array_picker_stages_filtered_toggles_and_saves_ordered_unresolved_values() {
+        let (mut manager, calls) = array_picker_manager(
+            &["z.old", "a.live", "missing"],
+            Some(vec!["a.live".into(), "b.new".into(), "z.old".into()]),
+        )
+        .await;
+        assert!(manager.select_items.contains(&"missing".into()));
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE))
+            .await
+            .unwrap();
+        for c in "b.new".chars() {
+            manager
+                .handle_field_edit(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+                .await
+                .unwrap();
+        }
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(
+            &manager.array_selection.as_ref().unwrap().entries,
+            &["z.old", "a.live", "missing", "b.new"]
+        );
+        assert_eq!(*calls.lock().unwrap(), vec!["config/resolve-alias-source"]);
+        assert!(matches!(manager.screen, Screen::FieldEdit { .. }));
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert_eq!(
+            string_array_entries(manager.fields[1].value.as_ref().unwrap().as_str().unwrap()),
+            Some(vec![
+                "z.old".into(),
+                "a.live".into(),
+                "missing".into(),
+                "b.new".into()
+            ])
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["config/resolve-alias-source", "config/set", "config/list"]
+        );
+        assert!(manager.array_selection.is_none());
+        assert!(manager.filter.is_none());
+        manager.prepare_edit_at(1);
+        manager.resolve_field_aliases(1).await;
+        assert_eq!(
+            &manager.array_selection.as_ref().unwrap().entries,
+            &["z.old", "a.live", "missing", "b.new"]
+        );
+    }
+
+    #[tokio::test]
+    async fn array_picker_save_reports_saved_path_without_status_message() {
+        let (mut manager, calls) =
+            array_picker_manager(&["a.live"], Some(vec!["a.live".into(), "b.new".into()])).await;
+        assert!(manager.application_feedback.summary().is_empty());
+        manager.select_cursor = 1;
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["config/resolve-alias-source", "config/set", "config/list"]
+        );
+        assert_eq!(
+            string_array_entries(manager.fields[1].value.as_ref().unwrap().as_str().unwrap()),
+            Some(vec!["a.live".into(), "b.new".into()])
+        );
+        assert!(matches!(manager.screen, Screen::FieldList { .. }));
+        let summary = manager.application_feedback.summary();
+        assert!(summary.contains("a.second"), "{summary}");
+        // Successful saves name the field only in the application summary.
+        assert_eq!(manager.status_msg, None);
+    }
+
+    #[tokio::test]
+    async fn array_picker_cancel_confirms_discard_and_reentry_loads_saved_values() {
+        let (mut manager, calls) =
+            array_picker_manager(&["a.live"], Some(vec!["a.live".into(), "b.new".into()])).await;
+        let mut term = filter_test_term();
+        assert!(!manager.has_pending_edits());
+        assert!(manager.bottom_hint().contains("No pending edits"));
+        manager.select_cursor = 1;
+        config_key(&mut manager, &mut term, KeyCode::Enter).await;
+        assert!(manager.has_pending_edits());
+        assert!(manager.bottom_hint().contains("Pending edits"));
+
+        config_key(&mut manager, &mut term, KeyCode::Char('/')).await;
+        config_key(&mut manager, &mut term, KeyCode::Char('b')).await;
+        config_key(&mut manager, &mut term, KeyCode::Esc).await;
+        assert!(manager.filter.is_none());
+        assert!(manager.pending_confirmation.is_none());
+        assert!(manager.has_pending_edits());
+        config_key(&mut manager, &mut term, KeyCode::Esc).await;
+        assert!(manager.pending_confirmation.is_some());
+        assert_eq!(*calls.lock().unwrap(), vec!["config/resolve-alias-source"]);
+        // Stay preserves the entire staged list.
+        config_key(&mut manager, &mut term, KeyCode::Esc).await;
+        assert!(manager.pending_confirmation.is_none());
+        assert_eq!(
+            &manager.array_selection.as_ref().unwrap().entries,
+            &["a.live", "b.new"]
+        );
+        config_key(&mut manager, &mut term, KeyCode::Esc).await;
+        config_key(&mut manager, &mut term, KeyCode::Enter).await;
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["config/resolve-alias-source", "config/list"]
+        );
+        assert!(manager.array_selection.is_none());
+        assert!(matches!(manager.screen, Screen::FieldList { .. }));
+        manager.fields[1] = field_with_value(PropKind::StringArray, r#"["a.live"]"#, true);
+        manager.fields[1].alias_source = Some(crate::wire::AliasSource::Channels);
+        manager.prepare_edit_at(1);
+        manager.resolve_field_aliases(1).await;
+        assert_eq!(
+            &manager.array_selection.as_ref().unwrap().entries,
+            &["a.live"]
+        );
+    }
+
+    #[tokio::test]
+    async fn array_picker_skips_unchanged_saves_including_reverted_toggles() {
+        for current in [vec![], vec!["b.new", "a.live", "missing"]] {
+            for toggle_twice in [false, true] {
+                let (mut manager, calls) = array_picker_manager(
+                    &current,
+                    Some(vec!["a.live".into(), "b.new".into(), "c.new".into()]),
+                )
+                .await;
+                let feedback = manager.application_feedback.summary();
+                if toggle_twice {
+                    // Toggle an unselected entry, preserving the saved order.
+                    manager.select_cursor = 2;
+                    manager
+                        .handle_field_edit(key(KeyCode::Enter))
+                        .await
+                        .unwrap();
+                    assert!(manager.has_pending_edits());
+                    manager
+                        .handle_field_edit(key(KeyCode::Enter))
+                        .await
+                        .unwrap();
+                }
+                assert!(!manager.has_pending_edits());
+                if toggle_twice {
+                    manager
+                        .handle_field_edit(key(KeyCode::Char('/')))
+                        .await
+                        .unwrap();
+                    manager
+                        .handle_field_edit(key(KeyCode::Char('!')))
+                        .await
+                        .unwrap();
+                    assert!(manager.filtered_indices(&manager.select_items).is_empty());
+                }
+                manager
+                    .handle_field_edit(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    *calls.lock().unwrap(),
+                    vec!["config/resolve-alias-source", "config/list"]
+                );
+                assert_eq!(manager.application_feedback.summary(), feedback);
+                assert!(matches!(manager.screen, Screen::FieldList { .. }));
+                assert!(manager.array_selection.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn array_picker_removes_unresolved_entries_and_saves_empty_array() {
+        let (mut manager, calls) =
+            array_picker_manager(&["missing"], Some(vec!["a.live".into()])).await;
+        manager.select_cursor = 1;
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert_eq!(
+            string_array_entries(manager.fields[1].value.as_ref().unwrap().as_str().unwrap()),
+            Some(vec![])
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["config/resolve-alias-source", "config/set", "config/list"]
+        );
+    }
+
+    #[tokio::test]
+    async fn array_picker_resolver_failure_or_empty_options_retains_text_fallback() {
+        for aliases in [None, Some(vec![])] {
+            let (mut manager, _) = array_picker_manager(&["old", "missing"], aliases).await;
+            assert!(!manager.is_select_edit());
+            assert_eq!(manager.edit_buf, "old\nmissing");
+            manager
+                .handle_field_edit(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+                .await
+                .unwrap();
+            assert_eq!(
+                string_array_entries(manager.fields[1].value.as_ref().unwrap().as_str().unwrap()),
+                Some(vec!["old".into(), "missing".into()])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn array_picker_preserves_toml_quoted_and_escaped_unresolved_entries() {
+        let current = [
+            "known",
+            "missing\"name",
+            r"missing\path",
+            " padded ",
+            "two\nlines",
+        ];
+        for aliases in [Some(vec!["known".into(), "new".into()]), None, Some(vec![])] {
+            let (mut manager, _) = array_picker_manager(&current, aliases).await;
+            let mut expected: Vec<String> = current.iter().map(|s| s.to_string()).collect();
+            if manager.array_selection.is_some() {
+                manager.select_cursor = 1;
+                manager
+                    .handle_field_edit(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                    .await
+                    .unwrap();
+                expected.push("new".into());
+            }
+            manager
+                .handle_field_edit(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL))
+                .await
+                .unwrap();
+            assert_eq!(
+                string_array_entries(manager.fields[1].value.as_ref().unwrap().as_str().unwrap()),
+                Some(expected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scalar_alias_picker_still_commits_a_string_on_enter() {
+        let (mut manager, calls) =
+            array_picker_manager(&[], Some(vec!["a.live".into(), "b.new".into()])).await;
+        manager.fields[1].kind = PropKind::AliasRef;
+        manager.fields[1].value = Some(serde_json::json!("b.new"));
+        manager.prepare_edit_at(1);
+        manager.resolve_field_aliases(1).await;
+        assert!(manager.array_selection.is_none());
+        assert_eq!(manager.select_cursor, 1);
+        manager
+            .handle_field_edit(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(manager.fields[1].value, Some(serde_json::json!("b.new")));
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| *m == "config/set")
+                .count(),
+            1
+        );
     }
 
     fn confirmation_manager(
