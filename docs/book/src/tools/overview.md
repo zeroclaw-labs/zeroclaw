@@ -149,7 +149,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
 | `memory_store` | Store a fact, preference, or note in long-term memory |
-| `ask_user` | Send a question to the active channel and wait for a reply. Supports optional `choices` for structured responses (inline keyboard on Telegram, numbered list on CLI). On ACP, `choices` are required: free-form ask awaits the ACP elicitation RFD. Parameters: `question` (required), `choices` (optional list), `timeout_secs` (default 600). |
+| `ask_user` | Send a question to the active channel and wait for a reply. Supports optional `choices` for structured responses (inline keyboard on Telegram, numbered list on CLI). On ACP, `choices` are required: free-form ask awaits the ACP elicitation RFD. Parameters: `question` (required), `choices` (optional list), `timeout_secs` (default 600). During Goal execution, see [Answering a Goal question](#answering-a-goal-question). |
 | `escalate_to_human` | Send a structured escalation message with urgency routing. `high` / `critical` urgency additionally notifies any channels listed in `[escalation] alert_channels`. Parameters: `summary` (required), `context` (optional), `urgency` (`low`/`medium`/`high`/`critical`, default `medium`), `wait_for_response` (bool, default false), `timeout_secs` (default 600). On ACP, `wait_for_response: true` fails immediately if the channel cannot receive free-form replies (awaits ACP elicitation RFD). |
 
 ### Parallel provider
@@ -331,6 +331,23 @@ The schema has no per-channel `tools_allow` / `tools_deny` field. Tool gating li
 If you need finer-grained gating under Full autonomy, put sensitive tools in the per-profile `always_ask` list: they still prompt (or fail closed) even when `level = "full"`. Dropping the profile to `read_only` or `supervised` is only required when you want the whole risk-tier matrix, not when you need a handful of exceptions.
 
 See [Autonomy levels](../security/autonomy.md) for the full set of per-profile fields.
+
+## Answering a Goal question
+
+When the Goal worker uses `ask_user`, the question appears in the current
+conversation and the Goal pauses. The tool's `channel` and `timeout_secs`
+cannot redirect the question or expire the pause. In Matrix or ZeroCode,
+answer with `/goal resume <response>`. Your answer becomes a user message
+in that same session. Plain `/goal resume` supplies no answer or approval.
+
+In Matrix, Goal questions support emphasis, lists, inline code and fenced
+code blocks. Links, mentions, HTML and attachment markers are treated as text.
+
+Goal questions allow up to 32 choices and 8,192 bytes of text in total
+across the question and choices. Each must contain nonblank text.
+Compatible ZeroCode clients also offer a selector for questions with choices.
+Selecting sends the choice text. Dismissing it leaves the Goal paused;
+you can still type a different answer. Reconnecting does not resume work.
 
 ## See also
 

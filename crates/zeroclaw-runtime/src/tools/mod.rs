@@ -21,3 +21,6 @@ mod r5_namespace_tests;
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod goal_pipeline_tests;
