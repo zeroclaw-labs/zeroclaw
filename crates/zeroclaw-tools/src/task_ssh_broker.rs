@@ -18,7 +18,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use zeroclaw_config::{
-    schema::{Config, ScopedCredentialSource, ScopedHttpAuth, ScopedHttpCredential},
+    schema::{ScopedCredentialSource, ScopedHttpAuth, ScopedHttpCredential},
     secrets::SecretStore,
 };
 
@@ -213,7 +213,9 @@ fn record_at(
     effective: &str,
 ) -> Result<(String, ScopedCredentialSource, String)> {
     ensure!(ScopedHttpCredential::valid_name(alias), "invalid alias");
-    let config: Config = toml::from_str(&std::fs::read_to_string(root.join("config.toml"))?)?;
+    let config = crate::config_file::parse_for_credentials(&std::fs::read_to_string(
+        root.join("config.toml"),
+    )?)?;
     let stored = config
         .http_request
         .scoped_credentials
@@ -1470,6 +1472,17 @@ mod tests {
         let (revision, _, key) = record_at(dir.path(), "FIXTURE", allowed).unwrap();
         assert_eq!(revision.len(), 64);
         assert_eq!(key, "synthetic-key");
+        let path = dir.path().join("config.toml");
+        let contents = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(
+            &path,
+            format!("{contents}\n[web_search]\nmax_results = \"bad\"\n"),
+        )
+        .unwrap();
+        assert_eq!(record_at(dir.path(), "FIXTURE", allowed).unwrap().2, key);
+        std::fs::write(&path, format!("{contents}\n[proxy]\nenabled = \"bad\"\n")).unwrap();
+        assert!(record_at(dir.path(), "FIXTURE", allowed).is_err());
+        std::fs::write(&path, &contents).unwrap();
         assert!(record_at(dir.path(), "MISSING", allowed).is_err());
         for effective in [
             "hostname other.example\nport 2222\nuser runner\n",
