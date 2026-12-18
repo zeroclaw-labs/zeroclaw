@@ -76,6 +76,7 @@ use crate::proxy_config::ProxyConfigTool;
 #[cfg(feature = "tools-external")]
 use crate::pushover::PushoverTool;
 use crate::reaction::ReactionTool;
+use crate::read_image::ReadImageTool;
 #[cfg(feature = "tool-project-intel")]
 use crate::report_template_tool::ReportTemplateTool;
 #[cfg(feature = "tools-external")]
@@ -137,6 +138,7 @@ tool_attribution!(HttpRequestTool, ToolKind::HttpRequest);
 #[cfg(feature = "tools-external")]
 tool_attribution!(ImageGenTool, ToolKind::Plugin);
 tool_attribution!(ImageInfoTool, ToolKind::Plugin);
+tool_attribution!(ReadImageTool, ToolKind::Plugin);
 #[cfg(feature = "tool-jira")]
 tool_attribution!(JiraTool, ToolKind::Plugin);
 tool_attribution!(KnowledgeTool, ToolKind::Plugin);

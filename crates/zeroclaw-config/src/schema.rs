@@ -14793,6 +14793,7 @@ pub fn default_auto_approve() -> Vec<String> {
         "glob_search".into(),
         "content_search".into(),
         "image_info".into(),
+        "read_image".into(),
         "weather".into(),
         "tool_search".into(),
         // `browser_open` only hands a URL to the system browser — no
@@ -52150,7 +52151,7 @@ allow_public_bind = true
 
 [risk_profiles.default]
 level = "supervised"
-auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "image_info", "weather", "git_operations"]
+auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "image_info", "read_image", "weather", "git_operations"]
 "#;
 
     #[test]
@@ -52175,6 +52176,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             "glob_search",
             "content_search",
             "image_info",
+            "read_image",
             "weather",
             "git_operations",
         ] {

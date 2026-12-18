@@ -23,7 +23,6 @@ zc-sidebar-title = Agents
 zc-dock-header = Dock { $side }
 zc-dock-side-left = left
 zc-dock-side-right = right
-zc-dock-switch-side = [↔]
 zc-dock-setting-sessions = Sessions visibility
 zc-dock-setting-side = Dock side
 zc-dock-setting-width = Dock width
@@ -147,6 +146,10 @@ zc-zerocode-agent-theme-cleared = Override cleared for { $agent }
 zc-input-no-pending-attachments = No pending attachments.
 zc-input-no-clipboard-image = Clipboard is empty.
 zc-input-placeholder-chat = Type to chat
+
+# ── Empty conversation ────────────────────────────────────────────
+zc-chat-transcript-empty = Nothing here yet
+zc-chat-transcript-empty-hint = Your first message starts the transcript.
 
 zc-input-help-completions-navigate = Navigate completions
 zc-input-help-completions-accept = Accept

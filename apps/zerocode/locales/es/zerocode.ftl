@@ -22,7 +22,6 @@ zc-sidebar-title = Agentes
 zc-dock-header = Panel { $side }
 zc-dock-side-left = izquierda
 zc-dock-side-right = derecha
-zc-dock-switch-side = [↔]
 zc-dock-setting-sessions = Visibilidad de sesiones
 zc-dock-setting-side = Lado del panel
 zc-dock-setting-width = Ancho del panel

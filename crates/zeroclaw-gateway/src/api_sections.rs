@@ -1404,6 +1404,7 @@ mod tests {
                 "glob_search",
                 "content_search",
                 "image_info",
+                "read_image",
                 "git_operations",
             ]
         );
