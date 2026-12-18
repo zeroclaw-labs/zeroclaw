@@ -6645,7 +6645,7 @@ async fn pending_worker_collectible_result_continues_but_external_prerequisite_p
         r#"{"decision":"continue","reason":"Collect the existing review job result.","blockers":[]}"#,
         "Collect the existing review job result.",
         (
-            "I collected the review. The remaining check requires an unavailable external service.",
+            "I collected the review. The external service is still unavailable. I can check its status, but I cannot restore it or proceed without it.",
             r#"{"decision":"blocked","reason":"The check cannot proceed without the service.","blockers":[{"kind":"external_dependency","message":"Wait for the external service to return."}]}"#,
             TaskStatus::Paused,
             GoalExecutionNotice::PausedForBlocker {
