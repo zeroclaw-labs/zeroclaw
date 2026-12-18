@@ -11,13 +11,14 @@ pub(super) enum Outcome<T> {
 pub(super) async fn run<F: Future>(
     future: F,
     cancellation: &CancellationToken,
+    work_cancellation: &CancellationToken,
     budget: Duration,
 ) -> Outcome<F::Output> {
     if cancellation.is_cancelled() {
         return Outcome::Cancelled;
     }
     if budget.is_zero() {
-        cancellation.cancel();
+        work_cancellation.cancel();
         return Outcome::TimedOut;
     }
     tokio::pin!(future);
@@ -29,7 +30,7 @@ pub(super) async fn run<F: Future>(
         () = cancellation.cancelled() => Outcome::Cancelled,
         () = tokio::time::sleep(budget) => Outcome::TimedOut,
     };
-    cancellation.cancel();
+    work_cancellation.cancel();
     // The executor returns completed batch slots when cancellation is observed.
     // A provider/adapter that ignores it must not retain the conversation lane.
     let _ = tokio::time::timeout(Duration::from_secs(5), &mut future).await;
@@ -54,6 +55,7 @@ mod tests {
                 output.lock().unwrap().push("partial batch closed");
             },
             &token,
+            &token,
             Duration::from_secs(20),
         )
         .await;
@@ -72,6 +74,7 @@ mod tests {
         let outcome = run(
             std::future::pending::<()>(),
             &token,
+            &token,
             Duration::from_secs(20),
         )
         .await;
@@ -89,6 +92,7 @@ mod tests {
                 std::future::pending::<()>().await;
             },
             &token,
+            &token,
             Duration::from_secs(20),
         )
         .await;
@@ -99,7 +103,7 @@ mod tests {
     async fn normal_completion_does_not_cancel_the_turn() {
         let token = CancellationToken::new();
         assert!(matches!(
-            run(async { 42 }, &token, Duration::from_secs(20)).await,
+            run(async { 42 }, &token, &token, Duration::from_secs(20)).await,
             Outcome::Completed(42)
         ));
         assert!(!token.is_cancelled());
@@ -114,6 +118,7 @@ mod tests {
                 cancel.cancel();
                 42
             },
+            &token,
             &token,
             Duration::from_secs(20),
         )
@@ -130,11 +135,32 @@ mod tests {
                 calls += 1;
             },
             &token,
+            &token,
             Duration::ZERO,
         )
         .await;
         assert!(matches!(outcome, Outcome::TimedOut));
         assert_eq!(calls, 0);
         assert!(token.is_cancelled());
+    }
+}
+
+#[cfg(test)]
+mod parent_isolation_tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn timeout_cancels_only_the_attempt_not_the_channel_generation() {
+        let parent = CancellationToken::new();
+        let work = parent.child_token();
+        let result = run(
+            std::future::pending::<()>(),
+            &parent,
+            &work,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(result, Outcome::TimedOut));
+        assert!(work.is_cancelled());
+        assert!(!parent.is_cancelled());
     }
 }
