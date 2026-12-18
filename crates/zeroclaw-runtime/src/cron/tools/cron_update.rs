@@ -153,7 +153,7 @@ impl Tool for CronUpdateTool {
                         "session_target": {
                             "type": "string",
                             "enum": ["isolated", "main"],
-                            "description": "Agent session context: 'isolated' starts fresh each run; 'main' runs with the conversation the job was created from as context and records each run there, when the job was created as 'main' from a channel conversation (otherwise it runs without conversation context)"
+                            "description": crate::i18n::get_required_cli_string("tool-cron-update-param-session-target")
                         },
                         "delete_after_run": {
                             "type": "boolean",

@@ -266,7 +266,7 @@ impl Tool for CronAddTool {
                 "session_target": {
                     "type": "string",
                     "enum": ["isolated", "main"],
-                    "description": "Agent session context: 'isolated' starts a fresh session each run; 'main' runs with the conversation this job is created from as context and records each run there (channel conversations only; created anywhere else, a 'main' job runs without conversation context)"
+                    "description": crate::i18n::get_required_cli_string("tool-cron-add-param-session-target")
                 },
                 "model": {
                     "type": "string",
