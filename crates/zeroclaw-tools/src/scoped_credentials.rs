@@ -1,9 +1,6 @@
 use std::{path::Path, time::Duration};
 
-use zeroclaw_config::{
-    schema::{Config, ScopedHttpCredential},
-    secrets::SecretStore,
-};
+use zeroclaw_config::{schema::ScopedHttpCredential, secrets::SecretStore};
 
 pub(crate) fn scoped_credential_message(key: &str) -> String {
     crate::i18n::get_required_tool_string(key)
@@ -23,7 +20,7 @@ pub(crate) fn load_scoped_credential_snapshot(
     })?;
     let contents = std::fs::read_to_string(path)
         .map_err(|_| anyhow::Error::msg(scoped_credential_message("tool-http-credential-store")))?;
-    let config: Config = toml::from_str(&contents)
+    let config = crate::config_file::parse_for_credentials(&contents)
         .map_err(|_| anyhow::Error::msg(scoped_credential_message("tool-http-credential-store")))?;
     let stored = config
         .http_request
