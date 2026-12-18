@@ -474,8 +474,8 @@ fn escape_prompt_preview(content: &str) -> String {
 /// Union of Unicode 17 Default_Ignorable_Code_Point and General_Category=Cf.
 /// Keep reserved default-ignorables too: a renderer cannot make them reliably
 /// inspectable. The exhaustive property regression detects table drift.
-/// Sources: https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt
-/// and https://www.unicode.org/Public/17.0.0/ucd/extracted/DerivedGeneralCategory.txt.
+/// Sources: <https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt>
+/// and <https://www.unicode.org/Public/17.0.0/ucd/extracted/DerivedGeneralCategory.txt>.
 fn is_invisible_prompt_character(ch: char) -> bool {
     matches!(
         ch,
