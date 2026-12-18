@@ -16471,7 +16471,22 @@ fn collect_configured_channels_with_authority(
             let alias = alias.clone();
             Arc::new(move || cfg_arc.read().channel_external_peers("wechat", &alias))
         };
-        match WeChatChannel::new_with_text_format(
+        let text_format_resolver: Arc<
+            dyn Fn() -> zeroclaw_config::schema::WeChatTextFormat + Send + Sync,
+        > = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || {
+                cfg_arc
+                    .read()
+                    .channels
+                    .wechat
+                    .get(&alias)
+                    .map(|config| config.text_format)
+                    .unwrap_or_default()
+            })
+        };
+        match WeChatChannel::new_with_text_format_resolver(
             alias.clone(),
             peer_resolver,
             wechat.api_base_url.clone(),
@@ -16479,7 +16494,7 @@ fn collect_configured_channels_with_authority(
             Some(WeChatChannel::resolve_state_dir(
                 wechat.state_dir.as_deref(),
             )),
-            wechat.text_format,
+            text_format_resolver,
         ) {
             Ok(channel) => {
                 channels.push(ConfiguredChannel {

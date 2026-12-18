@@ -721,8 +721,11 @@ pub struct WeChatChannel {
     account_id: RwLock<Option<String>>,
     /// API base URL.
     api_base_url: String,
-    /// Outgoing text encoding mode.
-    text_format: WeChatTextFormat,
+    /// Resolves the outgoing text encoding mode from canonical configuration.
+    /// Legacy/test constructors provide a fixed-value resolver; daemon-managed
+    /// channels use the live config resolver so published changes apply without
+    /// rebuilding the channel handle.
+    text_format_resolver: Arc<dyn Fn() -> WeChatTextFormat + Send + Sync>,
     /// CDN base URL.
     cdn_base_url: String,
     /// The alias key under `[channels.wechat.<alias>]` this handle is
@@ -1019,6 +1022,24 @@ impl WeChatChannel {
         state_dir: Option<PathBuf>,
         text_format: WeChatTextFormat,
     ) -> anyhow::Result<Self> {
+        Self::new_with_text_format_resolver(
+            alias,
+            peer_resolver,
+            api_base_url,
+            cdn_base_url,
+            state_dir,
+            Arc::new(move || text_format),
+        )
+    }
+
+    pub fn new_with_text_format_resolver(
+        alias: impl Into<String>,
+        peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+        api_base_url: Option<String>,
+        cdn_base_url: Option<String>,
+        state_dir: Option<PathBuf>,
+        text_format_resolver: Arc<dyn Fn() -> WeChatTextFormat + Send + Sync>,
+    ) -> anyhow::Result<Self> {
         let api_base_url = https_base_url("api_base_url", api_base_url, DEFAULT_API_BASE_URL)?;
         let cdn_base_url = https_base_url("cdn_base_url", cdn_base_url, CDN_BASE_URL)?;
 
@@ -1073,7 +1094,7 @@ impl WeChatChannel {
             bot_token: RwLock::new(None),
             account_id: RwLock::new(None),
             api_base_url,
-            text_format,
+            text_format_resolver,
             cdn_base_url,
             alias,
             peer_resolver,
@@ -2500,7 +2521,7 @@ impl WeChatChannel {
             vec![serde_json::json!({
                 "type": ITEM_TYPE_TEXT,
                 "text_item": {
-                    "text": match self.text_format {
+                    "text": match (self.text_format_resolver)() {
                         WeChatTextFormat::Plain => markdown_to_plain_text(text),
                         WeChatTextFormat::Native => text.to_string(),
                     }
@@ -4583,6 +4604,56 @@ mod tests {
             "Level six",
         );
         assert_eq!(texts, vec![expected_plain, input]);
+    }
+
+    #[tokio::test]
+    async fn send_text_reads_updated_text_format_from_live_resolver() {
+        use std::sync::RwLock as StdRwLock;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ret": 0,
+                "errcode": 0
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let text_format = Arc::new(StdRwLock::new(WeChatTextFormat::Native));
+        let resolver = {
+            let text_format = Arc::clone(&text_format);
+            Arc::new(move || *text_format.read().unwrap())
+        };
+        let state = tempdir().unwrap();
+        let mut channel = WeChatChannel::new_with_text_format_resolver(
+            "wechat_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            None,
+            None,
+            Some(state.path().to_path_buf()),
+            resolver,
+        )
+        .unwrap();
+        channel.api_base_url = server.uri();
+        *channel.bot_token.write().unwrap() = Some("test-token".into());
+
+        let input = "# Title\n**bold** [link](https://example.com)";
+        channel.send_text("recipient", input, None).await.expect("native send should succeed");
+        *text_format.write().unwrap() = WeChatTextFormat::Plain;
+        channel.send_text("recipient", input, None).await.expect("plain send should succeed after live config update");
+
+        let requests = server.received_requests().await.unwrap();
+        let texts: Vec<String> = requests.iter().map(|request| {
+            serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()
+                .get("msg").and_then(|msg| msg.get("item_list")).and_then(|items| items.get(0))
+                .and_then(|item| item.get("text_item")).and_then(|item| item.get("text"))
+                .and_then(serde_json::Value::as_str).unwrap().to_string()
+        }).collect();
+        assert_eq!(texts, vec![input, "Title\nbold link"]);
     }
 
     #[test]
