@@ -1480,6 +1480,7 @@ impl AllToolsResult {
     pub fn with_tools_for_test(tools: Vec<Box<dyn Tool>>) -> Self {
         Self {
             native_memory: Default::default(),
+            skill_sandbox: None,
             tools,
             reserved_host_names: std::collections::HashSet::new(),
             delegate_handle: None,
