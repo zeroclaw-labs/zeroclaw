@@ -106,20 +106,28 @@ fn redact_response_body(
                 if !closed {
                     // No later quote can close a JSON string in this suffix.
                     // Copy it once; never rescan every escaped quote inside it.
-                    if body[start..].contains('\\') {
+                    let Some(suffix) = body.get(start..) else {
+                        return "[REDACTED]".to_owned();
+                    };
+                    if suffix.contains('\\') {
                         output.push_str("[REDACTED]");
                     } else {
-                        output.push_str(&body[start..]);
+                        output.push_str(suffix);
                     }
                     break;
                 }
-                let token = &body[start..cursor];
+                let Some(token) = body.get(start..cursor) else {
+                    return "[REDACTED]".to_owned();
+                };
                 if let Ok(decoded) = serde_json::from_str::<String>(token) {
                     let redacted = redact(&decoded);
                     if redacted == decoded && !is_json {
                         // Reconsider the closing quote as an opening boundary,
                         // but never rewind through the already decoded string.
-                        output.push_str(&body[start..cursor - 1]);
+                        let Some(prefix) = body.get(start..cursor - 1) else {
+                            return "[REDACTED]".to_owned();
+                        };
+                        output.push_str(prefix);
                         cursor -= 1;
                     } else if redacted == decoded {
                         output.push_str(token);
@@ -147,7 +155,9 @@ fn redact_response_body(
                 {
                     cursor += 1;
                 }
-                let token = &body[start..cursor];
+                let Some(token) = body.get(start..cursor) else {
+                    return "[REDACTED]".to_owned();
+                };
                 let redacted = redact(token);
                 if redacted == token {
                     output.push_str(token);
@@ -158,7 +168,10 @@ fn redact_response_body(
                 }
             }
             _ => {
-                let character = body[cursor..].chars().next().expect("cursor is in bounds");
+                let Some(character) = body.get(cursor..).and_then(|suffix| suffix.chars().next())
+                else {
+                    return "[REDACTED]".to_owned();
+                };
                 output.push(character);
                 cursor += character.len_utf8();
             }
@@ -441,12 +454,13 @@ impl HttpRequestTool {
                 config_path.display()
             ))
         })?;
-        let config: zeroclaw_config::schema::Config = toml::from_str(&contents).map_err(|e| {
-            anyhow::Error::msg(format!(
-                "Failed to parse config file {} for auth_secret '{secret_name}': {e}",
-                config_path.display()
-            ))
-        })?;
+        let config =
+            crate::config_file::parse_for_section(&contents, "http_request").map_err(|e| {
+                anyhow::Error::msg(format!(
+                    "Failed to parse config file {} for auth_secret '{secret_name}': {e:#}",
+                    config_path.display()
+                ))
+            })?;
 
         let raw_secret = config
             .http_request
@@ -587,7 +601,7 @@ impl HttpRequestTool {
     {
         use base64::Engine as _;
         use zeroclaw_config::{
-            schema::{Config, ScopedApiKeyHeader, ScopedHttpAuth, ScopedHttpCredential},
+            schema::{ScopedApiKeyHeader, ScopedHttpAuth, ScopedHttpCredential},
             secrets::SecretStore,
         };
 
@@ -605,7 +619,7 @@ impl HttpRequestTool {
         let contents = std::fs::read_to_string(path).map_err(|_| {
             anyhow::Error::msg(scoped_credential_message("tool-http-credential-store"))
         })?;
-        let config: Config = toml::from_str(&contents).map_err(|_| {
+        let config = crate::config_file::parse_for_credentials(&contents).map_err(|_| {
             anyhow::Error::msg(scoped_credential_message("tool-http-credential-store"))
         })?;
         let stored = config
@@ -667,9 +681,9 @@ impl HttpRequestTool {
                 )));
             }
         };
-        let current: Config = std::fs::read_to_string(path)
+        let current = std::fs::read_to_string(path)
             .ok()
-            .and_then(|contents| toml::from_str(&contents).ok())
+            .and_then(|contents| crate::config_file::parse_for_credentials(&contents).ok())
             .ok_or_else(|| {
                 anyhow::Error::msg(scoped_credential_message("tool-http-credential-store"))
             })?;
@@ -1214,12 +1228,15 @@ fn extract_host(url: &str) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::Error::msg("URL must include a host"))?;
 
     let trimmed = host.trim();
-    let host_no_brackets = match (trimmed.starts_with('['), trimmed.ends_with(']')) {
-        (true, true) => &trimmed[1..trimmed.len() - 1],
-        (false, false) => trimmed,
-        _ => {
-            anyhow::bail!("URL host has unmatched IPv6 brackets");
-        }
+    let host_no_brackets = if let Some(inner) = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        inner
+    } else if trimmed.starts_with('[') || trimmed.ends_with(']') {
+        anyhow::bail!("URL host has unmatched IPv6 brackets");
+    } else {
+        trimmed
     };
     let host = host_no_brackets.trim_end_matches('.').to_lowercase();
 
@@ -1544,6 +1561,64 @@ mod tests {
             secrets_encrypt,
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scoped_credential_matches_effective_encryption_with_unrelated_broken_section() {
+        const CHILD: &str = "CBT_HTTP_CREDENTIAL_OVERRIDE_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let enabled = mode == "true";
+            let directory = tempfile::tempdir().unwrap();
+            let mut tool =
+                test_tool_with_auth_config(directory.path().join("config.toml"), enabled);
+            let credential = serde_json::from_value(serde_json::json!({
+                "origin": "https://example.com", "http_use_allowed": true,
+                "auth": {"kind": "api_key", "value": "fixture-token", "header": "bearer"}
+            }))
+            .unwrap();
+            tool.scoped_credential_fixture(directory.path(), credential);
+            let path = tool.config_path.as_ref().unwrap();
+            let mut disk: toml::Value =
+                toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            disk["secrets"]["encrypt"] = toml::Value::Boolean(!enabled);
+            disk["web_search"]["max_results"] = toml::Value::String("ten".into());
+            let persisted = toml::to_string(&disk).unwrap();
+            std::fs::write(path, &persisted).unwrap();
+            let target = ValidatedHttpRequestTarget {
+                url: "https://example.com/".into(),
+                host: String::new(),
+                resolved_addrs: Vec::new(),
+            };
+            let mut headers = HeaderMap::new();
+            let result = tool
+                .apply_scoped_credential(&mut headers, "TEST", &target)
+                .await;
+            if enabled {
+                result.unwrap();
+                assert_eq!(headers[AUTHORIZATION], "Bearer fixture-token");
+                assert!(headers[AUTHORIZATION].is_sensitive());
+            } else {
+                assert!(result.is_err());
+                assert!(
+                    headers.is_empty(),
+                    "disabled effective encryption must refuse credential use"
+                );
+            }
+            assert_eq!(std::fs::read_to_string(path).unwrap(), persisted);
+            return;
+        }
+        for mode in ["true", "false"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "http_request::tests::scoped_credential_matches_effective_encryption_with_unrelated_broken_section", "--nocapture"])
+                .env(CHILD, mode).env("ZEROCLAW_secrets__encrypt", mode).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
     }
 
     #[test]
@@ -2004,6 +2079,94 @@ api_token = "Bearer from-disk"
             tool.resolve_auth_secret("api_token").unwrap(),
             "Bearer from-disk"
         );
+    }
+
+    /// A pre-V3 file: the daemon migrates it in memory and leaves the file on
+    /// disk as it is, so the reload must read it through the same chain.
+    #[test]
+    fn auth_secret_reloads_a_schema_2_file_the_daemon_runs_from() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let raw = r#"
+schema_version = 2
+
+[channels.discord]
+enabled = true
+bot_token = "tok"
+guild_id = "123"
+
+[http_request.secrets]
+api_token = "Bearer from-disk"
+"#;
+        std::fs::write(&config_path, raw).unwrap();
+        let live = zeroclaw_config::migration::migrate_to_current(raw).unwrap();
+        assert_eq!(
+            live.http_request
+                .secrets
+                .get("api_token")
+                .map(String::as_str),
+            Some("Bearer from-disk"),
+            "premise: the running daemon holds the secret"
+        );
+
+        let tool = test_tool_with_auth_config(config_path, false);
+        assert_eq!(
+            tool.resolve_auth_secret("api_token")
+                .map_err(|e| format!("{e:#}")),
+            Ok("Bearer from-disk".to_string())
+        );
+    }
+
+    /// One bad value in an unrelated section: the daemon skips that section
+    /// and serves, so the secret reload must not fail on it either.
+    #[test]
+    fn auth_secret_reload_ignores_a_broken_unrelated_section() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let raw = format!(
+            "schema_version = {}\n\n[gateway]\nport = \"8O80\"\n\n\
+             [http_request.secrets]\napi_token = \"Bearer from-disk\"\n",
+            zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+        );
+        std::fs::write(&config_path, &raw).unwrap();
+        let live = zeroclaw_config::migration::migrate_to_current_salvaged(&raw).config;
+        assert_eq!(
+            live.http_request
+                .secrets
+                .get("api_token")
+                .map(String::as_str),
+            Some("Bearer from-disk"),
+            "premise: the running daemon holds the secret"
+        );
+
+        let tool = test_tool_with_auth_config(config_path, false);
+        assert_eq!(
+            tool.resolve_auth_secret("api_token")
+                .map_err(|e| format!("{e:#}")),
+            Ok("Bearer from-disk".to_string())
+        );
+    }
+
+    /// A broken `[http_request]` is reported as a broken config, not as a
+    /// secret that is "not found" in the defaults the section fell back to.
+    #[test]
+    fn auth_secret_reload_reports_a_broken_http_request_section() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "schema_version = {}\n\n[http_request]\nmax_response_size = \"big\"\n\n\
+                 [http_request.secrets]\napi_token = \"Bearer from-disk\"\n",
+                zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+            ),
+        )
+        .unwrap();
+
+        let tool = test_tool_with_auth_config(config_path, false);
+        let err = format!("{:#}", tool.resolve_auth_secret("api_token").unwrap_err());
+        assert!(err.contains("Failed to parse config file"), "{err}");
+        assert!(!err.contains("not found"), "{err}");
     }
 
     #[test]
@@ -3170,6 +3333,24 @@ api_token = "Bearer from-secret"
             .collect();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row["message"] == "[REDACTED]"));
+    }
+
+    #[test]
+    fn authenticated_redaction_preserves_unicode_boundaries_in_malformed_text() {
+        for body in [
+            "á🦀 \"fixture-secret\"",
+            "\"🦀\\",
+            "\"á",
+            "🦀callback(\"fixture-secret\")",
+        ] {
+            let redacted = redact_response_body(
+                body.to_owned(),
+                &|text| text.replace("fixture-secret", "[REDACTED]"),
+                true,
+                false,
+            );
+            assert!(!redacted.contains("fixture-secret"));
+        }
     }
 
     #[test]
