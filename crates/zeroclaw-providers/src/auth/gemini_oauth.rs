@@ -710,17 +710,19 @@ pub async fn import_gemini_auth_profile(
     profile: &str,
     import_path: &std::path::Path,
 ) -> Result<()> {
-    import_gemini_auth_profile_with_fallback(auth_service, profile, import_path, None).await
+    import_gemini_auth_profile_with_options(auth_service, profile, import_path, None, None).await
 }
 
 /// Import an existing Gemini OAuth credentials JSON file, using an optional
 /// configured alias `fallback_client_id` when the file carries a `refresh_token`
-/// without embedded `client_id` or ID token `aud`/`azp`.
-pub async fn import_gemini_auth_profile_with_fallback(
+/// without embedded `client_id` or ID token `aud`/`azp`, and an optional CLI
+/// Fluent formatter for user-facing error text.
+pub(crate) async fn import_gemini_auth_profile_with_options(
     auth_service: &super::AuthService,
     profile: &str,
     import_path: &std::path::Path,
     fallback_client_id: Option<&str>,
+    format_cli: Option<super::CliTextFormatter<'_>>,
 ) -> Result<()> {
     let fallback = non_empty(fallback_client_id).map(ToString::to_string);
     ::zeroclaw_log::scope!(
@@ -732,6 +734,7 @@ pub async fn import_gemini_auth_profile_with_fallback(
                 profile,
                 import_path,
                 fallback.as_deref(),
+                format_cli,
             )
             .await
         }
@@ -744,7 +747,15 @@ async fn import_gemini_auth_profile_inner(
     profile: &str,
     import_path: &std::path::Path,
     fallback_client_id: Option<&str>,
+    format_cli: Option<super::CliTextFormatter<'_>>,
 ) -> Result<()> {
+    let cli_msg = |key: &str, args: &[(&str, &str)], fallback: String| -> String {
+        match format_cli {
+            Some(fmt) => fmt(key, args, &fallback),
+            None => fallback,
+        }
+    };
+
     #[derive(Debug, Deserialize)]
     struct ImportedGeminiCreds {
         access_token: Option<String>,
@@ -772,25 +783,29 @@ async fn import_gemini_auth_profile_inner(
         dpop_private_key_pkcs8: Option<String>,
     }
 
+    let path_display = import_path.display().to_string();
     let raw = std::fs::read_to_string(import_path).with_context(|| {
-        format!(
-            "Failed to read Gemini auth import file {}",
-            import_path.display()
+        cli_msg(
+            "cli-auth-gemini-import-read-failed",
+            &[("path", &path_display)],
+            format!("Failed to read Gemini auth import file {path_display}"),
         )
     })?;
     let parsed: ImportedGeminiCreds = serde_json::from_str(&raw).with_context(|| {
-        format!(
-            "Failed to parse Gemini auth import file {}",
-            import_path.display()
+        cli_msg(
+            "cli-auth-gemini-import-parse-failed",
+            &[("path", &path_display)],
+            format!("Failed to parse Gemini auth import file {path_display}"),
         )
     })?;
 
     let access_token = non_empty(parsed.access_token.as_deref())
         .map(ToString::to_string)
         .ok_or_else(|| {
-            anyhow::Error::msg(format!(
-                "Gemini auth file {} is missing a non-empty `access_token`",
-                import_path.display()
+            anyhow::Error::msg(cli_msg(
+                "cli-auth-gemini-import-missing-access-token",
+                &[("path", &path_display)],
+                format!("Gemini auth file {path_display} is missing a non-empty `access_token`"),
             ))
         })?;
     let refresh_token = non_empty(parsed.refresh_token.as_deref()).map(ToString::to_string);
@@ -810,27 +825,42 @@ async fn import_gemini_auth_profile_inner(
         && non_empty(fallback_client_id).is_none()
     {
         anyhow::bail!(
-            "Gemini auth file {} includes a `refresh_token` but has no `client_id` (nor ID token `aud`/`azp`), \
-             and `[providers.models.gemini.{profile}]` has no `oauth_client_id` configured. \
-             Include `client_id` in the imported file or set `providers.models.gemini.{profile}.oauth_client_id` first.",
-            import_path.display()
+            "{}",
+            cli_msg(
+                "cli-auth-gemini-import-missing-client-id",
+                &[("path", &path_display), ("profile", profile)],
+                format!(
+                    "Gemini auth file {path_display} includes a `refresh_token` but has no `client_id` (nor ID token `aud`/`azp`), \
+                     and `[providers.models.gemini.{profile}]` has no `oauth_client_id` configured. \
+                     Include `client_id` in the imported file or set `providers.models.gemini.{profile}.oauth_client_id` first."
+                ),
+            )
         );
     }
 
     let dpop_private_key_pkcs8 = non_empty(parsed.dpop_private_key_pkcs8.as_deref())
         .map(|pkcs8| {
-            DpopKeyPair::from_pkcs8_b64(pkcs8)
-                .context("Invalid `dpop_private_key_pkcs8` in Gemini auth import file")?;
+            DpopKeyPair::from_pkcs8_b64(pkcs8).with_context(|| {
+                cli_msg(
+                    "cli-auth-gemini-import-invalid-dpop-key",
+                    &[],
+                    "Invalid `dpop_private_key_pkcs8` in Gemini auth import file".to_string(),
+                )
+            })?;
             Ok::<_, anyhow::Error>(pkcs8.to_string())
         })
         .transpose()?;
 
     let explicit_expires_at = if let Some(ms) = parsed.expiry_date {
+        let ts_str = ms.to_string();
         Some(
             chrono::DateTime::<Utc>::from_timestamp_millis(ms).ok_or_else(|| {
-                anyhow::Error::msg(format!(
-                    "Invalid `expiry_date` timestamp ({ms}) in Gemini auth import file {}",
-                    import_path.display()
+                anyhow::Error::msg(cli_msg(
+                    "cli-auth-gemini-import-invalid-expiry-date",
+                    &[("timestamp", &ts_str), ("path", &path_display)],
+                    format!(
+                        "Invalid `expiry_date` timestamp ({ms}) in Gemini auth import file {path_display}"
+                    ),
                 ))
             })?,
         )
@@ -840,9 +870,12 @@ async fn import_gemini_auth_profile_inner(
         Some(
             chrono::DateTime::parse_from_rfc3339(raw_exp)
                 .with_context(|| {
-                    format!(
-                        "Invalid RFC 3339 expiry ({raw_exp:?}) in Gemini auth import file {}",
-                        import_path.display()
+                    cli_msg(
+                        "cli-auth-gemini-import-invalid-expiry-rfc3339",
+                        &[("value", raw_exp), ("path", &path_display)],
+                        format!(
+                            "Invalid RFC 3339 expiry ({raw_exp}) in Gemini auth import file {path_display}"
+                        ),
                     )
                 })?
                 .with_timezone(&Utc),
