@@ -33188,13 +33188,15 @@ mod tests {
 
     async fn cost_override_approve_during_peer_lookup(revoke: bool) {
         use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
-        use crate::agent::turn::TurnCtx;
-        use crate::agent::turn::provider_call::gate_tool_loop_budget;
+        use crate::agent::loop_::{
+            LoopKnobs, ResolvedAgentExecution, ResolvedModelAccess, ToolLoop, run_tool_call_loop,
+        };
+        use crate::composition::test_support::{STUB_REPLY, StubProvider};
         use crate::cost::CostTracker;
         use crate::cost::types::{BudgetCheck, TokenUsage};
         use crate::rpc::approval_channel::RpcApprovalChannel;
         use zeroclaw_api::grants::{Resource, Verb};
-        use zeroclaw_config::schema::{CostConfig, PacingConfig, StreamReasoningMode};
+        use zeroclaw_config::schema::{CostConfig, PacingConfig};
 
         let tmp = tempfile::TempDir::new().unwrap();
         let sid = "s-cost-override-peer-lookup";
@@ -33253,37 +33255,74 @@ mod tests {
         let gate = zeroclaw_spawn::spawn!(async move {
             let observer = crate::observability::NoopObserver;
             let pacing = PacingConfig::default();
-            let turn = TurnCtx {
-                observer: &observer,
-                provider_name: "stub",
-                model: "stub-model",
-                context_limits: zeroclaw_config::schema::ResolvedContextLimits {
-                    model_context_window: 32_000,
-                    context_token_budget: 32_000,
-                    model_context_window_source:
-                        zeroclaw_config::schema::ModelContextWindowSource::Configured,
+            let tools = crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![]);
+            let mut history = vec![ChatMessage::user("budget probe")];
+            let mut history_has_trim_breadcrumb = false;
+            let mut injected_memory_preamble = None;
+            let multimodal = zeroclaw_config::schema::MultimodalConfig::default();
+            let knobs = LoopKnobs::default();
+            let turn = ToolLoop {
+                exec: ResolvedAgentExecution {
+                    model_access: ResolvedModelAccess {
+                        model_provider: &StubProvider,
+                        provider_name: "stub",
+                        model: "stub-model",
+                        dispatch_model: "stub-model",
+                        temperature: None,
+                    },
+                    tools_registry: &tools,
+                    observer: &observer,
+                    silent: true,
+                    approval: None,
+                    security: None,
+                    multimodal_config: &multimodal,
+                    config: None,
+                    max_tool_iterations: 2,
+                    hooks: None,
+                    excluded_tools: &[],
+                    dedup_exempt_tools: &[],
+                    activated_tools: None,
+                    model_switch_callback: None,
+                    pacing: &pacing,
+                    strict_tool_parsing: false,
+                    parallel_tools: false,
+                    max_tool_result_chars: 0,
+                    keep_tool_context_turns: 2,
+                    context_limits: zeroclaw_config::schema::ResolvedContextLimits {
+                        model_context_window: 32_000,
+                        context_token_budget: 32_000,
+                        model_context_window_source:
+                            zeroclaw_config::schema::ModelContextWindowSource::Configured,
+                    },
+                    context_limits_resolver: None,
+                    receipt_generator: None,
+                    knobs: &knobs,
                 },
-                temperature: None,
-                approval: None,
+                history: &mut history,
+                history_has_trim_breadcrumb: &mut history_has_trim_breadcrumb,
+                injected_memory_preamble: &mut injected_memory_preamble,
                 channel_name: "rpc",
                 channel_reply_target: None,
                 cancellation_token: None,
                 on_delta: None,
-                event_tx: None,
-                hooks: None,
-                dedup_exempt_tools: &[],
-                pacing: &pacing,
-                strict_tool_parsing: false,
+                shared_budget: None,
                 channel: Some(&channel),
-                draft_reasoning: StreamReasoningMode::Status,
+                collected_receipts: None,
+                event_tx: None,
+                steering: None,
+                new_messages_out: None,
+                image_cache: None,
+                ingress: IngressContext::sub_turn(),
+                memory: None,
                 turn_id: "cost-override-peer-lookup",
                 agent_alias: None,
                 parent_agent_alias: None,
-                serving_provider_name: None,
-                serving_model: None,
+                served_route_sink: None,
+                sop_reassembly: None,
+                capability_binding: None,
             };
             TOOL_LOOP_COST_TRACKING_CONTEXT
-                .scope(Some(scope), gate_tool_loop_budget(&turn))
+                .scope(Some(scope), run_tool_call_loop(turn))
                 .await
         });
         let notice = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
@@ -33339,11 +33378,12 @@ mod tests {
         } else {
             assert_eq!(response["result"]["acknowledged"], true, "{response}");
             // The real budget gate accepts only an operator-attributed Approve.
-            tokio::time::timeout(std::time::Duration::from_secs(10), gate)
+            let reply = tokio::time::timeout(std::time::Duration::from_secs(10), gate)
                 .await
                 .expect("the waiting prompt receives Approve")
                 .expect("budget task completes")
                 .expect("the approved budget gate continues");
+            assert_eq!(reply, STUB_REPLY);
             assert!(!ctx.approval_pending.contains(request_id));
             assert!(
                 tracker.override_offer().is_none(),
