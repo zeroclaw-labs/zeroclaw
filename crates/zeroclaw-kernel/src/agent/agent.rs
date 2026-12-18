@@ -5170,12 +5170,14 @@ impl Agent {
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
         let mut steering = CloseSteeringOnExit(steering_rx);
-        self.turn_streamed_with_steering_body(
-            user_message,
-            event_tx,
-            cancel_token,
-            steering.0.as_deref_mut(),
-        )
+        zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(
+            self.turn_streamed_with_steering_body(
+                user_message,
+                event_tx,
+                cancel_token,
+                steering.0.as_deref_mut(),
+            ),
+        ))
         .await
     }
 
