@@ -181,12 +181,15 @@ impl MarkdownMemory {
         .collect()
     }
 
-    async fn read_all_entries(&self) -> anyhow::Result<Vec<MemoryEntry>> {
+    async fn read_entries(
+        &self,
+        category: Option<&MemoryCategory>,
+    ) -> anyhow::Result<Vec<MemoryEntry>> {
         let mut entries = Vec::new();
 
-        // Read MEMORY.md (core)
+        // The file determines the category. An unrelated log may not be readable.
         let core_path = self.core_path();
-        if core_path.exists() {
+        if matches!(category, None | Some(MemoryCategory::Core)) && core_path.exists() {
             let content = fs::read_to_string(&core_path).await?;
             entries.extend(Self::parse_entries_from_file(
                 &core_path,
@@ -197,7 +200,7 @@ impl MarkdownMemory {
 
         // Read daily logs
         let mem_dir = self.memory_dir();
-        if mem_dir.exists() {
+        if matches!(category, None | Some(MemoryCategory::Daily)) && mem_dir.exists() {
             let mut dir = fs::read_dir(&mem_dir).await?;
             while let Some(entry) = dir.next_entry().await? {
                 let path = entry.path();
@@ -289,7 +292,7 @@ impl Memory for MarkdownMemory {
             anyhow::bail!("'since' must be before 'until'");
         }
 
-        let all = self.read_all_entries().await?;
+        let all = self.read_entries(None).await?;
         let keywords: Vec<String> = if is_recent_recall_query(query) {
             Vec::new()
         } else {
@@ -343,7 +346,7 @@ impl Memory for MarkdownMemory {
     }
 
     async fn get(&self, key: &str) -> anyhow::Result<Option<MemoryEntry>> {
-        let all = self.read_all_entries().await?;
+        let all = self.read_entries(None).await?;
         Ok(all
             .into_iter()
             .find(|e| e.key == key || e.content.contains(key)))
@@ -354,11 +357,7 @@ impl Memory for MarkdownMemory {
         category: Option<&MemoryCategory>,
         _session_id: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        let all = self.read_all_entries().await?;
-        match category {
-            Some(cat) => Ok(all.into_iter().filter(|e| &e.category == cat).collect()),
-            None => Ok(all),
-        }
+        self.read_entries(category).await
     }
 
     async fn forget(&self, _key: &str) -> anyhow::Result<bool> {
@@ -372,7 +371,7 @@ impl Memory for MarkdownMemory {
     }
 
     async fn count(&self) -> anyhow::Result<usize> {
-        let all = self.read_all_entries().await?;
+        let all = self.read_entries(None).await?;
         Ok(all.len())
     }
 
@@ -547,6 +546,38 @@ mod tests {
 
         let daily = mem.list(Some(&MemoryCategory::Daily), None).await.unwrap();
         assert!(daily.iter().all(|e| e.category == MemoryCategory::Daily));
+    }
+
+    #[tokio::test]
+    async fn core_list_ignores_unreadable_daily_log() {
+        let (_tmp, mem) = temp_workspace();
+        mem.store("a", "core fact", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        fs::create_dir_all(mem.memory_dir()).await.unwrap();
+        // A UTF-16LE log with a BOM is not valid UTF-8.
+        fs::write(mem.daily_path(), b"\xff\xfeX\0").await.unwrap();
+
+        let core = mem.list(Some(&MemoryCategory::Core), None).await.unwrap();
+        assert_eq!(core.len(), 1);
+        assert_eq!(core[0].content, "**a**: core fact");
+        assert!(mem.list(Some(&MemoryCategory::Daily), None).await.is_err());
+        assert!(mem.list(None, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn daily_list_ignores_unreadable_core_file() {
+        let (_tmp, mem) = temp_workspace();
+        mem.store("b", "daily note", MemoryCategory::Daily, None)
+            .await
+            .unwrap();
+        fs::write(mem.core_path(), b"\xff").await.unwrap();
+
+        let daily = mem.list(Some(&MemoryCategory::Daily), None).await.unwrap();
+        assert_eq!(daily.len(), 1);
+        assert_eq!(daily[0].content, "**b**: daily note");
+        assert!(mem.list(Some(&MemoryCategory::Core), None).await.is_err());
+        assert!(mem.list(None, None).await.is_err());
     }
 
     #[tokio::test]

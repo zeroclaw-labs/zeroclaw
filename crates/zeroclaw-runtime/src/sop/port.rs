@@ -20,18 +20,6 @@ use super::engine::SopEngine;
 use super::executor::QueuedSopAction;
 use super::types::{SopRunAction, SopStep, SopStepResult, SopStepStatus};
 
-impl From<Arc<Mutex<SopEngine>>> for SopEngineHandle {
-    fn from(engine: Arc<Mutex<SopEngine>>) -> Self {
-        Self::new(engine)
-    }
-}
-
-impl From<Arc<SopAuditLogger>> for SopAuditHandle {
-    fn from(audit: Arc<SopAuditLogger>) -> Self {
-        Self::new(audit)
-    }
-}
-
 /// Live step scope filter resolving `SOP_CONTROL_TOOLS` plus the step's
 /// declared scope against the engine's config.
 struct LiveStepScopeFilter {
