@@ -1,15 +1,15 @@
 use crate::cron::{
-    CronJob, DeliveryConfig, JobType, Schedule, SessionTarget, all_overdue_jobs, claim_job,
-    clear_stale_locks, due_jobs, next_run_for_schedule, release_job, skip_missed_run,
-    sync_declarative_jobs,
+    CronJob, DeliveryConfig, JobType, Schedule, SessionTarget, all_overdue_jobs, clear_stale_locks,
+    due_jobs, next_run_for_schedule, skip_missed_run, sync_declarative_jobs,
 };
 use crate::live_config_authority::{
     AgentExecutionAdmission, AgentExecutionCapability, AgentExecutionSelection,
 };
 use crate::security::SecurityPolicy;
 use crate::store::{
-    RunCompletionAction, persist_manual_run_result, persist_run_completion_state,
-    persist_run_result,
+    RunCompletionAction, claim_scheduled_job_with_token, finish_agent_claim,
+    persist_manual_run_result, persist_run_completion_state, persist_run_result,
+    release_job_for_token,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -288,9 +288,28 @@ pub async fn run_manual_job_with_selection(
     event_tx: &EventBroadcast,
     execution_selection: Option<AgentExecutionSelection>,
 ) -> ManualCronRunResult {
-    run_manual_job_inner(
+    let started_at = Utc::now();
+    // Gateway and RPC callers do not hold a claim. Acquire the same tokened
+    // claim as the scheduler before dispatch; the cron_run tool uses its own
+    // ownership-qualified guard and enters through the private adapters below.
+    let Some(mut claim) = claim_due_jobs(config, vec![job.clone()]).pop() else {
+        return ManualCronRunResult {
+            job_id: job.id.clone(),
+            success: false,
+            status: "error".into(),
+            output: crate::i18n::get_required_cli_string_with_args(
+                "cron-manual-unavailable",
+                &[("id", &job.id)],
+            ),
+            duration_ms: 0,
+            started_at,
+            finished_at: Utc::now(),
+        };
+    };
+    claim.execution_started = true;
+    let result = run_manual_job_inner(
         config,
-        job,
+        &claim.job,
         context,
         event_tx,
         None,
@@ -298,7 +317,9 @@ pub async fn run_manual_job_with_selection(
         None,
         execution_selection,
     )
-    .await
+    .await;
+    claim.execution_started = false;
+    result
 }
 
 pub(crate) async fn run_manual_job_with_runtime_and_selection(
@@ -1342,42 +1363,98 @@ fn agent_job_turn<'a>(
     ))
 }
 
-fn claim_due_jobs(config: &Config, jobs: Vec<CronJob>) -> Vec<CronJob> {
+/// Owns a scheduled claim through execution. Queued cancellation releases the
+/// token; interrupted active work retains it until process restart because its
+/// external effects may still be in flight. A failed release of a queued or
+/// completed claim leaves the database lock eligible for later recovery.
+struct ScheduledClaim {
+    config: Arc<Config>,
+    job: CronJob,
+    token: Option<String>,
+    execution_started: bool,
+}
+
+impl ScheduledClaim {
+    fn release(&mut self) {
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        if let Err(error) = release_job_for_token(&self.config, &self.job.id, &token) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(
+                        ::serde_json::json!({"job_id": self.job.id, "error": error.to_string()})
+                    ),
+                "Cron job: failed to release scheduled claim"
+            );
+        }
+        finish_agent_claim(&self.config, &self.job.id, &token);
+    }
+}
+
+impl Drop for ScheduledClaim {
+    fn drop(&mut self) {
+        if self.execution_started {
+            // Cancelling the async future does not prove that an external
+            // effect or subprocess tree stopped. Keep the claim registered
+            // until process restart rather than permit overlapping execution.
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"job_id": self.job.id})),
+                "Cron job: interrupted execution retains claim until process restart"
+            );
+        } else {
+            self.release();
+        }
+    }
+}
+
+fn claim_due_jobs(config: &Config, jobs: Vec<CronJob>) -> Vec<ScheduledClaim> {
     jobs.into_iter()
-        .filter(|job| claim_due_job(config, job))
+        .filter_map(|job| claim_due_job(config, job))
         .collect()
 }
 
-/// Take a selected job's in-flight claim. A job already in flight, or one
-/// whose claim cannot be written, is skipped.
-fn claim_due_job(config: &Config, job: &CronJob) -> bool {
-    match claim_job(config, &job.id, Utc::now()) {
-        Ok(true) => true,
-        Ok(false) => {
+/// Claim one job using the same tokened guard as manual execution.
+fn claim_due_job(config: &Config, job: CronJob) -> Option<ScheduledClaim> {
+    match claim_scheduled_job_with_token(config, &job.id, Utc::now()) {
+        Ok(Some(token)) => Some(ScheduledClaim {
+            config: Arc::new(config.clone()),
+            job,
+            token: Some(token),
+            execution_started: false,
+        }),
+        Ok(None) => {
             ::zeroclaw_log::record!(
                 DEBUG,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_attrs(::serde_json::json!({"job_id": job.id})),
                 "Cron job already in flight; skipping duplicate launch"
             );
-            false
+            None
         }
-        Err(e) => {
+        Err(error) => {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"job_id": job.id, "error": format!("{}", e)})),
+                    .with_attrs(
+                        ::serde_json::json!({"job_id": job.id, "error": error.to_string()})
+                    ),
                 "Cron job: failed to claim in-flight lock; skipping launch"
             );
-            false
+            None
         }
     }
 }
 
 async fn process_due_jobs(
     config: &Config,
-    jobs: Vec<CronJob>,
+    jobs: Vec<ScheduledClaim>,
     component: &str,
     event_tx: &EventBroadcast,
     execution_selection: Option<AgentExecutionSelection>,
@@ -1387,8 +1464,8 @@ async fn process_due_jobs(
 
     let max_concurrent = config.scheduler.max_concurrent.max(1);
     let mut in_flight =
-        stream::iter(jobs.into_iter().filter_map(|job| {
-            prepare_due_job(config, job, component, execution_selection.as_ref())
+        stream::iter(jobs.into_iter().filter_map(|claim| {
+            prepare_due_job(config, claim, component, execution_selection.as_ref())
         }))
         .buffer_unordered(max_concurrent);
 
@@ -1409,7 +1486,7 @@ struct ScheduledJobResult {
 /// The run owns everything it uses, so it can outlive the poll that claimed it.
 fn prepare_due_job(
     config: &Config,
-    job: CronJob,
+    claim: ScheduledClaim,
     component: &str,
     execution_selection: Option<&AgentExecutionSelection>,
 ) -> Option<
@@ -1417,21 +1494,21 @@ fn prepare_due_job(
     + Send
     + use<>,
 > {
+    let job = &claim.job;
     // Selection already drops unowned jobs; this guards callers that
     // hand in jobs from elsewhere.
-    if resolve_owning_agent(config, &job).is_none() {
+    if resolve_owning_agent(config, job).is_none() {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(super::store::ownership_refusal_attrs(config, &job)),
+                .with_attrs(super::store::ownership_refusal_attrs(config, job)),
             NO_OWNER_MESSAGE
         );
-        let _ = release_job(config, &job.id);
         return None;
     }
     let (agent_alias, execution_admission, execution_config) =
-        match resolve_execution_target(config, &job, execution_selection) {
+        match resolve_execution_target(config, job, execution_selection) {
             Ok(target) => target,
             Err(error) => {
                 ::zeroclaw_log::record!(
@@ -1443,7 +1520,6 @@ fn prepare_due_job(
                         ),
                     "Cron job: target admission failed"
                 );
-                let _ = release_job(config, &job.id);
                 return None;
             }
         };
@@ -1451,25 +1527,27 @@ fn prepare_due_job(
         Ok(s) => Arc::new(s),
         Err(e) => {
             ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"job_id": job.id, "agent": agent_alias, "error": format!("{}", e)})), "Cron job: failed to build SecurityPolicy for owning agent");
-            let _ = release_job(&execution_config, &job.id);
             return None;
         }
     };
     let config = execution_config;
     let component = component.to_owned();
     Some(async move {
+        let mut claim = claim;
+        claim.execution_started = true;
         let (job_id, success, output) = Box::pin(execute_and_persist_job(
             &config,
             security.as_ref(),
             &agent_alias,
-            &job,
+            &claim.job,
             &component,
             execution_admission.clone(),
         ))
         .await;
+        claim.execution_started = false;
         let result = ScheduledJobResult {
             job_id,
-            job_type: job.job_type,
+            job_type: claim.job.job_type.clone(),
             success,
             output,
         };
@@ -1519,7 +1597,6 @@ async fn execute_and_persist_job(
     if let Some(admission) = execution_admission.as_ref()
         && let Err(error) = admission.revalidate()
     {
-        let _ = release_job(config, &job.id);
         return (
             job.id.clone(),
             false,
@@ -1566,20 +1643,6 @@ async fn execute_and_persist_job(
         persistence,
     ))
     .await;
-
-    // Release the in-flight lock claimed during selection (`claim_due_jobs`) now
-    // that the run (and its reschedule/disable/delete in `persist_job_result`) is
-    // done. A deleted one-shot row simply releases nothing. If this fails the lock
-    // is recovered by `clear_stale_locks` at the next startup
-    if let Err(e) = release_job(&effective_config, &job.id) {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(::serde_json::json!({"job_id": job.id, "error": format!("{}", e)})),
-            "Cron job: failed to release in-flight lock after run"
-        );
-    }
 
     (job.id.clone(), success, output)
 }
@@ -2464,7 +2527,27 @@ async fn run_job_command_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cron::{self, DeliveryConfig};
+    use crate::cron::{self, DeliveryConfig, claim_job, release_job};
+
+    async fn process_due_jobs(
+        config: &Config,
+        jobs: Vec<CronJob>,
+        component: &str,
+        event_tx: &EventBroadcast,
+        selection: Option<AgentExecutionSelection>,
+    ) {
+        let jobs = jobs
+            .into_iter()
+            .map(|job| ScheduledClaim {
+                config: Arc::new(config.clone()),
+                job,
+                token: None,
+                execution_started: false,
+            })
+            .collect();
+        super::process_due_jobs(config, jobs, component, event_tx, selection).await;
+    }
+
     use crate::security::SecurityPolicy;
     use chrono::{Duration as ChronoDuration, Utc};
     use tempfile::TempDir;
@@ -4383,7 +4466,8 @@ mod tests {
             } else {
                 let claimed = claim_due_jobs(&config, vec![selected_job]);
                 assert_eq!(claimed.len(), 1);
-                process_due_jobs(&config, claimed, "stale-cron", &events, Some(selection)).await;
+                super::process_due_jobs(&config, claimed, "stale-cron", &events, Some(selection))
+                    .await;
                 assert!(
                     claim_job(&config, &job.id, Utc::now()).unwrap(),
                     "stale rejection releases claim"
@@ -4461,13 +4545,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn declarative_reassignment_during_selection_refuses_old_enabled_owner() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        let id = "daily-owner-change";
+        config
+            .agents
+            .get_mut(TEST_AGENT)
+            .unwrap()
+            .cron_jobs
+            .push(id.into());
+        config.agents.insert("other".into(), Default::default());
+        config.cron.insert(
+            id.into(),
+            CronJobDecl {
+                command: Some("echo old-owner-must-not-run".into()),
+                schedule: CronScheduleDecl::Every { every_ms: 60_000 },
+                ..Default::default()
+            },
+        );
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        let authority = zeroclaw_kernel::LiveConfigAuthority::new(config.clone());
+        let selection = authority.execution_capability().capture_selection();
+        let job = cron::get_job(&config, id).unwrap();
+        assert_eq!(job.agent_alias, TEST_AGENT);
+        {
+            let commit = authority.begin_config_commit().await.unwrap();
+            let mut next = commit.current_config();
+            next.agents.get_mut(TEST_AGENT).unwrap().cron_jobs.clear();
+            next.agents
+                .get_mut("other")
+                .unwrap()
+                .cron_jobs
+                .push(id.into());
+            assert!(next.agents[TEST_AGENT].enabled);
+            let revision = commit.next_revision().unwrap();
+            commit.publish(revision, next).unwrap();
+        }
+        let claimed = claim_due_jobs(&config, vec![job]);
+        assert_eq!(claimed.len(), 1);
+        let (tx, mut events) = tokio::sync::broadcast::channel(4);
+        super::process_due_jobs(
+            &config,
+            claimed,
+            "declarative-reassign",
+            &Some(tx),
+            Some(selection),
+        )
+        .await;
+        assert!(cron::list_runs(&config, id, 10).unwrap().is_empty());
+        assert!(events.try_recv().is_err());
+        assert!(
+            claim_job(&config, id, Utc::now()).unwrap(),
+            "rejected work must release its claim"
+        );
+        release_job(&config, id).unwrap();
+    }
+
+    #[tokio::test]
     async fn closed_queued_cron_admission_does_not_execute_or_persist() {
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp).await;
         let job = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo stale").unwrap();
         let authority = zeroclaw_kernel::LiveConfigAuthority::new(config.clone());
         let admission = authority.execution_capability().admit(TEST_AGENT).unwrap();
-        assert!(claim_job(&config, &job.id, Utc::now()).unwrap());
+        let claimed = claim_due_jobs(&config, vec![job.clone()]);
+        assert_eq!(claimed.len(), 1);
         authority.close_agent_lifecycle();
         let (_, success, output) = execute_and_persist_job(
             &config,
@@ -4481,6 +4624,7 @@ mod tests {
         assert!(!success);
         assert!(output.contains("lifecycle generation is closing"));
         assert!(cron::list_runs(&config, &job.id, 10).unwrap().is_empty());
+        drop(claimed);
         assert!(claim_job(&config, &job.id, Utc::now()).unwrap());
         release_job(&config, &job.id).unwrap();
     }
@@ -6529,6 +6673,8 @@ mod tests {
     static DELIVERED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static DELIVERY_ENTERED: tokio::sync::Notify = tokio::sync::Notify::const_new();
     static DELIVERY_RELEASE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    static ABORT_DELIVERY_ENTERED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    static MANUAL_ABORT_DELIVERY_ENTERED: tokio::sync::Notify = tokio::sync::Notify::const_new();
     static CONTEXT_FAILURES_DELIVERED: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
     const CONTEXT_FAILURE_CHANNEL: &str = "context-failure-delivery";
@@ -6554,6 +6700,14 @@ mod tests {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .push(unfurl);
+                    }
+                    if channel == "aborted-manual-delivery" {
+                        MANUAL_ABORT_DELIVERY_ENTERED.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    if channel == "aborted-claim-delivery" {
+                        ABORT_DELIVERY_ENTERED.notify_one();
+                        std::future::pending::<()>().await;
                     }
                     if channel == "paused-admission-delivery" {
                         DELIVERY_ENTERED.notify_one();
@@ -7147,13 +7301,164 @@ mod tests {
             "an in-flight job must be skipped by the next selection pass"
         );
 
-        cron::release_job(&config, &job.id).unwrap();
+        drop(claimed);
         let after_release = claim_due_jobs(&config, vec![job]);
         assert_eq!(
             after_release.len(),
             1,
             "after release the job is selectable again"
         );
+    }
+
+    #[tokio::test]
+    async fn queued_claim_drop_releases_and_stale_drop_cannot_clear_replacement() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let job = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo ok").unwrap();
+        let first = claim_due_jobs(&config, vec![job.clone()]).pop().unwrap();
+        assert_eq!(clear_stale_locks(&config).unwrap(), 0);
+        let token = first.token.as_ref().unwrap().clone();
+        assert!(release_job_for_token(&config, &job.id, &token).unwrap());
+        let second = claim_due_jobs(&config, vec![job.clone()]).pop().unwrap();
+        drop(first);
+        assert!(
+            claim_due_jobs(&config, vec![job.clone()]).is_empty(),
+            "stale guard cleared a replacement"
+        );
+        drop(second);
+        assert_eq!(claim_due_jobs(&config, vec![job]).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_queued_release_is_recovered_without_clearing_live_work() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let stale = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo stale").unwrap();
+        let live = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo live").unwrap();
+        let stale_claim = claim_due_jobs(&config, vec![stale.clone()]).pop().unwrap();
+        let live_claim = claim_due_jobs(&config, vec![live.clone()]).pop().unwrap();
+        crate::store::force_release_failure_for_tests(&config, true);
+        drop(stale_claim);
+        crate::store::force_release_failure_for_tests(&config, false);
+        assert_eq!(clear_stale_locks(&config).unwrap(), 1);
+        assert!(claim_due_jobs(&config, vec![live]).is_empty());
+        assert_eq!(claim_due_jobs(&config, vec![stale]).len(), 1);
+        drop(live_claim);
+    }
+
+    #[tokio::test]
+    async fn operator_manual_trigger_refuses_a_live_scheduled_claim() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let job = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo no-overlap").unwrap();
+        let scheduled = claim_due_jobs(&config, vec![job.clone()]);
+        assert_eq!(scheduled.len(), 1);
+        for context in [
+            CronDeliveryContext::GatewayManual,
+            CronDeliveryContext::RpcManual,
+        ] {
+            let (tx, mut events) = tokio::sync::broadcast::channel(4);
+            let result = run_manual_job(&config, &job, context, &Some(tx)).await;
+            assert!(!result.success);
+            assert_eq!(
+                result.output,
+                crate::i18n::get_required_cli_string_with_args(
+                    "cron-manual-unavailable",
+                    &[("id", &job.id)]
+                )
+            );
+            assert!(cron::list_runs(&config, &job.id, 10).unwrap().is_empty());
+            assert!(events.try_recv().is_err());
+            assert!(claim_due_jobs(&config, vec![job.clone()]).is_empty());
+        }
+        drop(scheduled);
+        assert_eq!(claim_due_jobs(&config, vec![job]).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn scheduled_dispatch_refuses_an_active_manual_trigger() {
+        register_recording_delivery_fn();
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let mut job = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo manual").unwrap();
+        job.delivery = DeliveryConfig {
+            mode: "announce".into(),
+            channel: Some("aborted-manual-delivery".into()),
+            to: Some("local-test".into()),
+            thread_id: None,
+            best_effort: false,
+        };
+        let active_job = job.clone();
+        let run_config = config.clone();
+        let task = zeroclaw_spawn::spawn!(async move {
+            run_manual_job(
+                &run_config,
+                &active_job,
+                CronDeliveryContext::RpcManual,
+                &None,
+            )
+            .await
+        });
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            MANUAL_ABORT_DELIVERY_ENTERED.notified(),
+        )
+        .await
+        .unwrap();
+        assert!(claim_due_jobs(&config, vec![job.clone()]).is_empty());
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        assert!(
+            claim_due_jobs(&config, vec![job.clone()]).is_empty(),
+            "cancelled manual effects remain uncertain"
+        );
+        assert_eq!(clear_stale_locks(&config).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_active_execution_retains_claim_until_process_restart() {
+        register_recording_delivery_fn();
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config.scheduler.max_concurrent = 1;
+        let mut job = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo admitted").unwrap();
+        let queued = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo queued").unwrap();
+        job.delivery = DeliveryConfig {
+            mode: "announce".into(),
+            channel: Some("aborted-claim-delivery".into()),
+            to: Some("local-test".into()),
+            thread_id: None,
+            best_effort: false,
+        };
+        let claims = claim_due_jobs(&config, vec![job.clone(), queued.clone()]);
+        assert_eq!(claims.len(), 2);
+        let token = claims[0].token.as_ref().unwrap().clone();
+        let run_config = config.clone();
+        let task = zeroclaw_spawn::spawn!(async move {
+            super::process_due_jobs(&run_config, claims, "aborted-cron", &None, None).await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), ABORT_DELIVERY_ENTERED.notified())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            clear_stale_locks(&config).unwrap(),
+            0,
+            "same-process recovery must preserve uncertain execution"
+        );
+        assert!(claim_due_jobs(&config, vec![job.clone()]).is_empty());
+        let queued_claim = claim_due_jobs(&config, vec![queued]);
+        assert_eq!(
+            queued_claim.len(),
+            1,
+            "aborting the batch must release jobs not yet polled"
+        );
+        drop(queued_claim);
+        // Simulate a new process, whose live registry does not contain this token.
+        finish_agent_claim(&config, &job.id, &token);
+        assert_eq!(clear_stale_locks(&config).unwrap(), 1);
+        assert_eq!(claim_due_jobs(&config, vec![job]).len(), 1);
     }
 
     #[tokio::test]
@@ -7169,20 +7474,15 @@ mod tests {
         // With an empty alias and an id bound to no [agents.<x>].cron_jobs list,
         // resolve_owning_agent returns None, so the job is skipped as an orphan.
         let job = cron::add_job(&config, TEST_AGENT, "* * * * *", "echo orphan").unwrap();
-        assert!(cron::claim_job(&config, &job.id, Utc::now()).unwrap());
+        let mut claimed = claim_due_jobs(&config, vec![job.clone()]);
+        assert_eq!(claimed.len(), 1);
         let orphan = CronJob {
             agent_alias: String::new(),
             ..job.clone()
         };
 
-        process_due_jobs(
-            &config,
-            vec![orphan],
-            &unique_component("orphan"),
-            &None,
-            None,
-        )
-        .await;
+        claimed[0].job = orphan;
+        super::process_due_jobs(&config, claimed, &unique_component("orphan"), &None, None).await;
 
         assert!(
             cron::claim_job(&config, &job.id, Utc::now()).unwrap(),
@@ -7248,10 +7548,11 @@ mod tests {
         cron::release_job(&config, &job.id).unwrap();
 
         // Defensive guard in process_due_jobs for jobs handed in directly.
-        assert!(cron::claim_job(&config, &job.id, Utc::now()).unwrap());
-        process_due_jobs(
+        let claimed = claim_due_jobs(&config, vec![contested.clone()]);
+        assert_eq!(claimed.len(), 1);
+        super::process_due_jobs(
             &config,
-            vec![contested.clone()],
+            claimed,
             &unique_component("contested"),
             &None,
             None,
