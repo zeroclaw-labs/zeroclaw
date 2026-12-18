@@ -354,25 +354,31 @@ fn text_pieces(text: String, inherited: Option<char>) -> Vec<Piece> {
 
     while let Some(start) = next_math_start(&text, cursor) {
         if start > cursor {
-            result.push(Piece::new(&text[cursor..start], inherited, false));
+            result.push(Piece::new(
+                source_slice(&text, &(cursor..start)),
+                inherited,
+                false,
+            ));
         }
         if let Some(math) = parse_simple_math(&text, start) {
             let mark = if math.literal { None } else { inherited };
             result.push(Piece::new(math.text, mark, math.literal));
             cursor = math.end;
         } else {
-            let ch = text[start..].chars().next().unwrap_or('$');
-            result.push(Piece::new(
-                text[start..start + ch.len_utf8()].to_owned(),
-                inherited,
-                false,
-            ));
+            let Some(ch) = text.get(start..).and_then(|s| s.chars().next()) else {
+                break;
+            };
+            result.push(Piece::new(ch.to_string(), inherited, false));
             cursor = start + ch.len_utf8();
         }
     }
 
     if cursor < text.len() {
-        result.push(Piece::new(&text[cursor..], inherited, false));
+        result.push(Piece::new(
+            text.get(cursor..).unwrap_or_default(),
+            inherited,
+            false,
+        ));
     }
     result
 }
@@ -412,17 +418,17 @@ fn parse_simple_math(source: &str, start: usize) -> Option<SimpleMath> {
     let tail = source.get(start..)?;
     let (body, end) = if let Some(after) = tail.strip_prefix("$$") {
         let close = after.find("$$")?;
-        (&after[..close], start + 2 + close + 2)
+        (after.get(..close)?, start + 2 + close + 2)
     } else if let Some(after) = tail.strip_prefix('$') {
         let close = after.find('$')?;
-        (&after[..close], start + 1 + close + 1)
+        (after.get(..close)?, start + 1 + close + 1)
     } else if let Some(after) = tail.strip_prefix("\\(") {
         let close = after.find("\\)")?;
-        (&after[..close], start + 2 + close + 2)
+        (after.get(..close)?, start + 2 + close + 2)
     } else {
         let after = tail.strip_prefix("\\[")?;
         let close = after.find("\\]")?;
-        (&after[..close], start + 2 + close + 2)
+        (after.get(..close)?, start + 2 + close + 2)
     };
     if body.is_empty() || body.contains('\n') || body.contains('$') || !has_latex_command(body) {
         return None;
@@ -439,13 +445,13 @@ fn parse_simple_math(source: &str, start: usize) -> Option<SimpleMath> {
                 name_end += 1;
             }
             if name_end > name_start {
-                let name = &body[name_start..name_end];
-                minified.push_str(arrow(name).unwrap_or_else(|| &body[index..name_end]));
+                let name = body.get(name_start..name_end)?;
+                minified.push_str(arrow(name).unwrap_or(body.get(index..name_end)?));
                 index = name_end;
                 continue;
             }
         }
-        let ch = body[index..].chars().next()?;
+        let ch = body.get(index..)?.chars().next()?;
         minified.push(ch);
         index += ch.len_utf8();
     }
@@ -455,7 +461,7 @@ fn parse_simple_math(source: &str, start: usize) -> Option<SimpleMath> {
         .any(|ch| matches!(ch, '\\' | '$' | '{' | '}' | '^' | '_'));
     Some(SimpleMath {
         text: if literal {
-            source[start..end].to_owned()
+            source.get(start..end)?.to_owned()
         } else {
             minified.trim().to_owned()
         },
@@ -612,7 +618,7 @@ fn trailing_newlines<'a>(source: &'a str, range: &Range<usize>) -> &'a str {
         .iter()
         .rposition(|byte| *byte != b'\n')
         .map_or(0, |index| index + 1);
-    &text[start..]
+    text.get(start..).unwrap_or_default()
 }
 
 fn code_block_source<'a>(
@@ -772,23 +778,14 @@ fn append_marked(builder: &mut MessageBuilder, piece: &Piece, mark: char) {
 }
 
 fn split_whitespace(text: &str) -> (&str, &str, &str) {
-    let content_start = text
-        .char_indices()
-        .find_map(|(index, ch)| (!ch.is_whitespace()).then_some(index))
-        .unwrap_or(text.len());
-    if content_start == text.len() {
+    let rest = text.trim_start();
+    if rest.is_empty() {
         return ("", "", text);
     }
-    let content_end = text
-        .char_indices()
-        .rev()
-        .find_map(|(index, ch)| (!ch.is_whitespace()).then_some(index + ch.len_utf8()))
-        .unwrap_or(content_start);
-    (
-        &text[..content_start],
-        &text[content_start..content_end],
-        &text[content_end..],
-    )
+    let content = rest.trim_end();
+    let leading = text.strip_suffix(rest).unwrap_or_default();
+    let trailing = rest.strip_prefix(content).unwrap_or_default();
+    (leading, content, trailing)
 }
 
 fn json_string_len(value: &str) -> usize {

@@ -72,12 +72,12 @@ pub fn segment_for_speech(text: &str, cfg: &SpeechSegmentConfig) -> Vec<String> 
     let mut out: Vec<String> = Vec::new();
 
     let first_end = bounded_first_end(trimmed, cfg);
-    let first = trimmed[..first_end].trim();
+    let (first, rest) = trimmed.split_at(first_end);
+    let first = first.trim();
     if !first.is_empty() {
         out.push(first.to_string());
     }
 
-    let rest = &trimmed[first_end..];
     for line in rest.split('\n') {
         let block = collapse_whitespace(line);
         let block = block.trim();
@@ -113,11 +113,9 @@ pub(crate) fn ready_segments(text: &str, cfg: &SpeechSegmentConfig, finished: bo
         return Vec::new();
     }
     let first_end = bounded_first_end(text, cfg);
-    let first = text[..first_end].trim();
-    let has_delimiter = text[first_end..]
-        .chars()
-        .next()
-        .is_some_and(char::is_whitespace);
+    let (first, rest) = text.split_at(first_end);
+    let first = first.trim();
+    let has_delimiter = rest.chars().next().is_some_and(char::is_whitespace);
     let ends_sentence = first
         .trim_end_matches(['"', '\'', ')', ']', '}', '”', '’', '»'])
         .chars()
@@ -134,7 +132,7 @@ pub(crate) fn ready_segments(text: &str, cfg: &SpeechSegmentConfig, finished: bo
         return Vec::new();
     }
     let mut out = vec![first.to_owned()];
-    for line in text[first_end..].split_inclusive('\n') {
+    for line in rest.split_inclusive('\n') {
         let block = collapse_whitespace(line);
         let block = block.trim();
         if block.is_empty() {
@@ -193,7 +191,7 @@ fn is_sentence_terminator(ch: char) -> bool {
 /// A terminator only ends a sentence when what follows looks like a boundary.
 /// Without this, `3.5` and `v0.8.7` split mid-token and the audio stumbles.
 fn is_sentence_boundary_at(text: &str, end: usize) -> bool {
-    match text[end..].chars().next() {
+    match text.get(end..).and_then(|tail| tail.chars().next()) {
         None => true,
         Some(next) => {
             next.is_whitespace() || matches!(next, '"' | '\'' | ')' | ']' | '}' | '”' | '’' | '»')
@@ -207,7 +205,7 @@ fn first_chunk_end(text: &str, min: usize, max: usize) -> usize {
     let mut count = 0usize;
     let mut boundary: Option<usize> = None;
     let mut last_space: Option<usize> = None;
-    let mut last_terminator: Option<usize> = None;
+    let mut last_terminator = None;
 
     for (idx, ch) in text.char_indices() {
         count += 1;
@@ -216,7 +214,7 @@ fn first_chunk_end(text: &str, min: usize, max: usize) -> usize {
         }
         if is_sentence_terminator(ch) {
             let end = idx + ch.len_utf8();
-            last_terminator = Some(end);
+            last_terminator = Some((end, count));
             if is_sentence_boundary_at(text, end) {
                 boundary = Some(end);
                 if count >= min {
@@ -230,8 +228,8 @@ fn first_chunk_end(text: &str, min: usize, max: usize) -> usize {
             if let Some(b) = boundary {
                 return extend_over_closers(text, b);
             }
-            if let Some(t) = last_terminator
-                && text[..t].chars().count() * 4 >= max
+            if let Some((t, chars)) = last_terminator
+                && chars * 4 >= max
             {
                 return extend_over_closers(text, t);
             }
@@ -244,7 +242,7 @@ fn first_chunk_end(text: &str, min: usize, max: usize) -> usize {
 /// Pull trailing closing punctuation/quotes into the chunk so the next chunk
 /// does not open with a stray `"` or `)`.
 fn extend_over_closers(text: &str, mut end: usize) -> usize {
-    while let Some(ch) = text[end..].chars().next() {
+    while let Some(ch) = text.get(end..).and_then(|tail| tail.chars().next()) {
         if matches!(ch, '"' | '\'' | ')' | ']' | '}' | '”' | '’' | '»') {
             end += ch.len_utf8();
         } else {
@@ -267,13 +265,13 @@ fn split_sentences(block: &str) -> Vec<String> {
             continue;
         }
         let end = extend_over_closers(block, end);
-        let piece = block[start..end].trim();
+        let piece = block.get(start..end).unwrap_or_default().trim();
         if !piece.is_empty() {
             out.push(piece.to_string());
         }
         start = end;
     }
-    let tail = block[start..].trim();
+    let tail = block.get(start..).unwrap_or_default().trim();
     if !tail.is_empty() {
         out.push(tail.to_string());
     }

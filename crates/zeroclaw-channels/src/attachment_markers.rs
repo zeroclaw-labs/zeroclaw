@@ -83,32 +83,42 @@ pub fn project(text: &str, finished: bool) -> Projection {
             literal += 1;
         }
         if let Some(range) = ranges.get(literal).filter(|r| r.contains(&i)) {
-            result.text.push_str(&text[i..range.end]);
+            let Some(literal_text) = text.get(i..range.end) else {
+                result.invalid = true;
+                break;
+            };
+            result.text.push_str(literal_text);
             i = range.end;
             continue;
         }
-        let rest = &text[i..];
-        let escaped = text[..i].bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1;
+        let Some((before, rest)) = text.split_at_checked(i) else {
+            result.invalid = true;
+            break;
+        };
+        let escaped = before.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1;
         if !escaped
             && rest
                 .get(..PREFIX.len())
                 .is_some_and(|s| s.eq_ignore_ascii_case(PREFIX))
         {
-            let Some(relative_end) = rest[PREFIX.len()..].find(">>") else {
+            let Some((payload, tail)) = rest.get(PREFIX.len()..).and_then(|s| s.split_once(">>"))
+            else {
                 result.invalid = finished;
                 break;
             };
-            let end = i + PREFIX.len() + relative_end + 2;
-            let quote = text[..i]
+            let end = text.len() - tail.len();
+            let quote = before
                 .chars()
                 .next_back()
                 .filter(|c| matches!(c, '\'' | '"'));
-            if quote.is_some_and(|q| text[end..].starts_with(q)) {
-                result.text.push_str(&text[i..end]);
+            if quote.is_some_and(|q| tail.starts_with(q)) {
+                result
+                    .text
+                    .push_str(rest.strip_suffix(tail).unwrap_or_default());
                 i = end;
                 continue;
             }
-            let path = text[i + PREFIX.len()..end - 2].trim();
+            let path = payload.trim();
             if path.is_empty() || path.len() > MAX_PATH_BYTES || path.chars().any(char::is_control)
             {
                 result.invalid = true;
@@ -122,7 +132,11 @@ pub fn project(text: &str, finished: bool) -> Projection {
             i = end;
             continue;
         }
-        if !escaped && rest.len() < PREFIX.len() && PREFIX[..rest.len()].eq_ignore_ascii_case(rest)
+        if !escaped
+            && rest.len() < PREFIX.len()
+            && PREFIX
+                .get(..rest.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(rest))
         {
             if !finished {
                 break;
@@ -175,7 +189,7 @@ mod tests {
     fn every_stream_split_withholds_control_prefix_and_path_without_losing_following_text() {
         let text = "Hello. <<file:exports/猫 photo.png>> Finished.";
         for (i, _) in text.char_indices() {
-            let p = project(&text[..i], false);
+            let p = project(text.split_at(i).0, false);
             assert!(!p.text.contains("<<"), "split {i}: {p:?}");
             assert!(!p.text.contains("exports/"), "split {i}: {p:?}");
         }
