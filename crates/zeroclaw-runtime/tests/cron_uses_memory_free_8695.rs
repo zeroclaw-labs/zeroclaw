@@ -12,6 +12,9 @@ use zeroclaw_config::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
 use zeroclaw_memory::{Memory, MemoryCategory, SqliteMemory};
 use zeroclaw_runtime::agent::loop_::AgentRunOverrides;
 
+#[path = "common/install_config_backed.rs"]
+mod install_config_backed;
+
 // Present ONLY in the planted memory entry: if it surfaces in a provider
 // request body, recall injected it. A memory-free run must never surface it.
 const SECRET_SENTINEL: &str = "amber-lynx-8695-uses-memory-free-canary";
@@ -94,6 +97,7 @@ async fn config_with_planted_memory(provider_uri: &str, workspace_dir: &std::pat
 
 /// Drive one cron-origin `agent::run` and return the captured request bodies.
 async fn run_cron_once(config: Config, overrides: AgentRunOverrides) -> Vec<String> {
+    install_config_backed::install();
     let (addr, captured) = spawn_mock_provider().await;
     let provider_uri = format!("http://{addr}");
     // Re-point the provider at this run's mock instance.
