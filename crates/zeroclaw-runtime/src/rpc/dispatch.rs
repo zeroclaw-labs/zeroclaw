@@ -1207,6 +1207,7 @@ impl RpcDispatcher {
         access_policy: RpcAccessPolicy,
         local_session_channel_factory: Option<LocalRpcSessionChannelFactory>,
     ) -> Self {
+        crate::install_default_ports();
         Self {
             ctx,
             rpc: Arc::new(RpcOutbound::new(writer_tx)),
@@ -2172,6 +2173,64 @@ impl RpcDispatcher {
             "forwarded client environment is not retained for this connection"
         );
         std::collections::HashMap::new()
+    }
+
+    /// Connection origin and live read authority own this private UI capability.
+    /// An unbound direct adapter cannot inherit local native RPC permission.
+    fn local_file_diffs_allowed(&self, agent_alias: &str) -> bool {
+        let lease = self.ctx.auth.hold_authority();
+        self.local_file_diffs_allowed_under(&lease, agent_alias)
+    }
+
+    fn local_file_diffs_allowed_under(
+        &self,
+        lease: &crate::rpc::auth::AuthorityLease<'_>,
+        agent_alias: &str,
+    ) -> bool {
+        use zeroclaw_api::grants::{Resource, Verb};
+        if self.transport_kind != crate::rpc::transport::TransportKind::Local
+            || self.access_policy != RpcAccessPolicy::TrustedLocal
+            || self.connection_cancel.is_cancelled()
+        {
+            return false;
+        }
+        let Some(auth) = self.auth.as_ref() else {
+            return false;
+        };
+        current_authority_under(lease, auth, Method::SessionPrompt).is_ok_and(|grants| {
+            grants.admin
+                || (grants.permits(Resource::Files, Verb::Read)
+                    && grants.permits(Resource::Sessions, Verb::Read)
+                    && grants.may_use_agent(agent_alias))
+        })
+    }
+
+    async fn forward_local_file_diff(
+        &self,
+        session_id: &str,
+        agent_alias: &str,
+        event: &TurnEvent,
+    ) {
+        let TurnEvent::LocalFileDiff { id, diff } = event else {
+            return;
+        };
+        let params = serde_json::json!({
+            "type": "local_file_diff",
+            "session_id": session_id,
+            "tool_call_id": id,
+            "previous": diff.previous(),
+            "written": diff.written(),
+        });
+        let notification = JsonRpcNotification::new(notification::SESSION_UPDATE, params);
+        if let Ok(serialized) = serde_json::to_string(&notification) {
+            // Order the final authority check and enqueue before any policy
+            // revocation. A full queue drops this private payload immediately;
+            // waiting for space could send it after its grants are revoked.
+            let lease = self.ctx.auth.hold_authority();
+            if self.local_file_diffs_allowed_under(&lease, agent_alias) {
+                let _ = self.rpc.try_send_raw(serialized);
+            }
+        }
     }
 
     /// A caller that is not this host's local IPC: the WSS listener, or the
@@ -7654,6 +7713,9 @@ impl RpcDispatcher {
             )
             .with_agent_alias(&attribution_agent_alias)
         });
+        let local_file_diffs = self.local_file_diffs_allowed(&agent_alias);
+        let local_diff_agent_alias = agent_alias.clone();
+        let local_diff_delivery = Arc::new(self.spawn_handle());
         let usage_fold = Arc::new(parking_lot::Mutex::new(
             super::turn::TurnUsageFold::default(),
         ));
@@ -7736,6 +7798,7 @@ impl RpcDispatcher {
                 model_provider,
                 model,
                 channel: "rpc",
+                local_file_diffs,
             },
             cost_context,
             self.connection_activity.clone(),
@@ -7749,8 +7812,16 @@ impl RpcDispatcher {
                 let checkpoint_turn_id = checkpoint_turn_id_for_events.clone();
                 let checkpoint_error = Arc::clone(&checkpoint_error_for_events);
                 let checkpoint_cancel = checkpoint_cancel.clone();
+                let local_diff_delivery = Arc::clone(&local_diff_delivery);
+                let local_diff_agent_alias = local_diff_agent_alias.clone();
                 usage_fold_for_events.lock().apply(&event);
                 async move {
+                    if matches!(&event, TurnEvent::LocalFileDiff { .. }) {
+                        local_diff_delivery
+                            .forward_local_file_diff(&sid, &local_diff_agent_alias, &event)
+                            .await;
+                        return;
+                    }
                     if let (
                         Some(store),
                         TurnEvent::Usage {
@@ -10347,10 +10418,17 @@ impl RpcDispatcher {
                 )
                 .await
                 .map_err(|e| Self::map_private_memory_err(&e))?,
-            None => mem
-                .store(&req.key, &req.content, category, req.session_id.as_deref())
-                .await
-                .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Memory store failed: {e}")))?,
+            None => {
+                use zeroclaw_api::attribution::{MemoryKind, Role};
+
+                // Let the audit wrapper record the attempt even on the no-op backend.
+                mem.store(&req.key, &req.content, category, req.session_id.as_deref())
+                    .await
+                    .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Memory store failed: {e}")))?;
+                if mem.role() == Role::Memory(MemoryKind::None) {
+                    return Err(rpc_err(INTERNAL_ERROR, "Memory persistence is disabled"));
+                }
+            }
         }
         to_result(MemoryStoreResult {
             key: req.key,
@@ -10965,14 +11043,10 @@ impl RpcDispatcher {
             .is_some_and(|i| i.is_secret || i.derived_from_secret)
             || Config::prop_is_secret(prop);
         if is_secret_prop
-            && (value_str == zeroclaw_config::traits::MASKED_SECRET
-                || value_str == "****"
-                || value_str.is_empty())
+            && let Some(refusal) =
+                zeroclaw_config::helpers::secret_api_write_refusal(prop, &value_str)
         {
-            return Err(rpc_err(
-                INVALID_PARAMS,
-                format!("Refusing to overwrite secret `{prop}` with a masked or empty value"),
-            ));
+            return Err(rpc_err(INVALID_PARAMS, refusal));
         }
         config
             .set_prop_persistent(prop, &value_str)
@@ -15256,6 +15330,7 @@ pub(crate) fn notification_for_turn_event_for_test(
 
 fn notification_for_turn_event(session_id: &str, event: &TurnEvent) -> Option<String> {
     let update = match event {
+        TurnEvent::LocalFileDiff { .. } => return None,
         TurnEvent::Chunk { delta } => SessionUpdateEvent::AgentMessageChunk {
             session_id: session_id.to_string(),
             text: delta.clone(),
@@ -17115,6 +17190,158 @@ mod tests {
             },
         );
         config
+    }
+
+    fn private_file_diff_event() -> TurnEvent {
+        TurnEvent::LocalFileDiff {
+            id: "write-1".into(),
+            diff: zeroclaw_api::local_file_diff::LocalFileDiff::new(
+                "private-old-sentinel".into(),
+                "replacement".into(),
+            )
+            .unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn local_file_diff_delivery_requires_current_local_connection_authority() {
+        let ctx = enforcement_ctx(zeroclaw_config::schema::Config::default());
+        let (mut dispatcher, mut rx) = local_operator(&ctx).await;
+        let event = private_file_diff_event();
+        assert!(dispatcher.local_file_diffs_allowed("test-agent"));
+        dispatcher
+            .forward_local_file_diff("local-chat-or-code", "test-agent", &event)
+            .await;
+        let notification: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(notification["method"], "session/update");
+        assert_eq!(notification["params"]["type"], "local_file_diff");
+        assert_eq!(notification["params"]["session_id"], "local-chat-or-code");
+        assert_eq!(notification["params"]["tool_call_id"], "write-1");
+        assert_eq!(notification["params"]["previous"], "private-old-sentinel");
+        assert_eq!(notification["params"]["written"], "replacement");
+
+        dispatcher.transport_kind = crate::rpc::transport::TransportKind::Wss;
+        assert!(!dispatcher.local_file_diffs_allowed("test-agent"));
+        dispatcher
+            .forward_local_file_diff("s1", "test-agent", &event)
+            .await;
+        assert!(rx.try_recv().is_err());
+        dispatcher.transport_kind = crate::rpc::transport::TransportKind::Local;
+        dispatcher.access_policy = RpcAccessPolicy::RemoteSessionOwner;
+        assert!(!dispatcher.local_file_diffs_allowed("test-agent"));
+        dispatcher
+            .forward_local_file_diff("s1", "test-agent", &event)
+            .await;
+        assert!(rx.try_recv().is_err());
+        dispatcher.access_policy = RpcAccessPolicy::TrustedLocal;
+        dispatcher.auth = None;
+        assert!(!dispatcher.local_file_diffs_allowed("test-agent"));
+        dispatcher
+            .forward_local_file_diff("s1", "test-agent", &event)
+            .await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn local_file_diff_delivery_rechecks_scoped_read_grants() {
+        use zeroclaw_api::grants::{Resource, Verb};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = roster_config_in(&tmp, 4242);
+        configure_agent_alpha(&mut config);
+        let profile = config.permission_profiles.get_mut("reader").unwrap();
+        profile
+            .grants
+            .insert(Resource::Sessions, vec![Verb::Execute, Verb::Read]);
+        profile.grants.insert(Resource::Files, vec![Verb::Read]);
+        profile.allowed_agents = vec!["alpha".into()];
+        let ctx = enforcement_ctx(config.clone());
+        let (dispatcher, mut rx) = roster_peer(&ctx, 4242).await;
+        assert!(dispatcher.local_file_diffs_allowed("alpha"));
+        let event = private_file_diff_event();
+        dispatcher
+            .forward_local_file_diff("s1", "alpha", &event)
+            .await;
+        assert!(rx.try_recv().is_ok());
+        // Retain prompt authority while independently removing each read grant.
+        // The connection's original grants still contain both permissions.
+        for resource in [Resource::Files, Resource::Sessions] {
+            let mut narrowed = config.clone();
+            let verbs = narrowed
+                .permission_profiles
+                .get_mut("reader")
+                .unwrap()
+                .grants
+                .get_mut(&resource)
+                .unwrap();
+            verbs.retain(|verb| *verb != Verb::Read);
+            ctx.auth.refresh_from_config(&narrowed).unwrap();
+            assert!(!dispatcher.local_file_diffs_allowed("alpha"));
+            dispatcher
+                .forward_local_file_diff("s1", "alpha", &event)
+                .await;
+            assert!(rx.try_recv().is_err());
+        }
+        let profile = config.permission_profiles.get_mut("reader").unwrap();
+        profile.allowed_agents.clear();
+        ctx.auth.refresh_from_config(&config).unwrap();
+        assert!(!dispatcher.local_file_diffs_allowed("alpha"));
+        dispatcher
+            .forward_local_file_diff("s1", "alpha", &event)
+            .await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn local_file_diff_has_no_checkpoint_or_generic_notification_projection() {
+        let event = private_file_diff_event();
+        assert!(checkpoint_fragment_for_event(&event).is_none());
+        assert!(notification_for_turn_event("s1", &event).is_none());
+    }
+
+    #[tokio::test]
+    async fn local_file_diff_full_writer_queue_drops_payload_without_delayed_delivery() {
+        use futures_util::FutureExt;
+        use zeroclaw_api::grants::{Resource, Verb};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = roster_config_in(&tmp, 4242);
+        configure_agent_alpha(&mut config);
+        let profile = config.permission_profiles.get_mut("reader").unwrap();
+        profile
+            .grants
+            .insert(Resource::Sessions, vec![Verb::Execute, Verb::Read]);
+        profile.grants.insert(Resource::Files, vec![Verb::Read]);
+        profile.allowed_agents = vec!["alpha".into()];
+        let ctx = enforcement_ctx(config.clone());
+        let (mut dispatcher, _original_rx) = roster_peer(&ctx, 4242).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        dispatcher.rpc = Arc::new(RpcOutbound::new(tx));
+        assert!(dispatcher.rpc.try_send_raw("occupied".into()));
+        assert!(dispatcher.local_file_diffs_allowed("alpha"));
+
+        let event = private_file_diff_event();
+        dispatcher
+            .forward_local_file_diff("s1", "alpha", &event)
+            .now_or_never()
+            .expect("a full writer queue must drop the private diff without waiting");
+
+        config
+            .permission_profiles
+            .get_mut("reader")
+            .unwrap()
+            .grants
+            .remove(&Resource::Files);
+        ctx.auth.refresh_from_config(&config).unwrap();
+        assert!(!dispatcher.local_file_diffs_allowed("alpha"));
+        assert_eq!(rx.recv().await.as_deref(), Some("occupied"));
+        // Reopening the slot must not release a private payload retained by a
+        // waiting send. A new event is also denied by the now-revoked grant.
+        tokio::task::yield_now().await;
+        assert!(rx.try_recv().is_err());
+        dispatcher
+            .forward_local_file_diff("s1", "alpha", &event)
+            .await;
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -22581,8 +22808,8 @@ mod tests {
     }
 
     /// `sop_as_loaded` restates how `save_sop` writes steps and how the loader
-    /// reads them back. Save and reload real procedures, including injected
-    /// overrides and extra steps, and require the same steps and agents.
+    /// reads them back. Save and reload real procedures and require the same
+    /// steps and agents; injected overrides and extra steps are refused.
     #[test]
     fn sop_as_loaded_matches_a_real_save_and_reload() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -22604,7 +22831,14 @@ mod tests {
             gated_sop("plain", "alpha"),
         ] {
             if let Err(e) = crate::sop::save_sop(tmp.path(), &sop) {
-                assert_ne!(sop.name, "in-body", "the body case must save: {e}");
+                // A strict save refuses text that SOP.md would load back as
+                // an agent bullet or another step.
+                assert!(
+                    ["in-body", "in-title", "extra-step"].contains(&sop.name.as_str())
+                        && e.to_string().contains("SOP.md"),
+                    "{}: {e}",
+                    sop.name
+                );
                 continue;
             }
             saved += 1;
@@ -22626,7 +22860,7 @@ mod tests {
             );
             assert_eq!(predicted.agent, reloaded.agent, "{}", sop.name);
         }
-        assert!(saved >= 3, "most fixtures must save, saved {saved}");
+        assert_eq!(saved, 2, "the overridden and plain fixtures must save");
     }
 
     #[tokio::test]
@@ -28429,6 +28663,57 @@ mod tests {
         ctx.auth.refresh_from_config(&config).unwrap();
         ctx.config_authority.publish_for_test(config);
         ctx
+    }
+
+    #[tokio::test]
+    async fn memory_store_reports_disabled_agent_without_claiming_persistence() {
+        for audit_enabled in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let ctx = two_agent_memory_ctx(&tmp);
+            let mut config = ctx.config.read().clone();
+            config.memory.audit_enabled = audit_enabled;
+            let audit_db = config.data_dir.join("memory/audit.db");
+            config.agents.get_mut("test-agent").unwrap().memory.backend =
+                zeroclaw_config::multi_agent::MemoryBackendKind::None;
+            ctx.config_authority.publish_for_test(config);
+
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let mut operator = RpcDispatcher::new(ctx, tx, "unix:test".into());
+            operator.set_authenticated_for_test();
+
+            let store = |agent: &str| json!({"agent": agent, "key": "plan", "content": "sample"});
+            let get = |agent: &str| json!({"agent": agent, "key": "plan"});
+            let result = operator.handle_memory_store(&store("test-agent")).await;
+            let missing = operator
+                .handle_memory_get(&get("test-agent"))
+                .await
+                .unwrap_err();
+            assert!(missing.message.contains("not found"));
+            let error = result.expect_err("disabled memory must not acknowledge a stored entry");
+            assert!(error.message.contains("disabled"), "{}", error.message);
+            if audit_enabled {
+                let conn = rusqlite::Connection::open(audit_db).unwrap();
+                let attempts: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM memory_audit WHERE operation = 'store' AND key = 'plan'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(attempts, 1);
+            }
+
+            let stored = operator
+                .handle_memory_store(&store("other-agent"))
+                .await
+                .unwrap();
+            assert_eq!(stored["stored"], true);
+            let found = operator
+                .handle_memory_get(&get("other-agent"))
+                .await
+                .unwrap();
+            assert_eq!(found["entry"]["content"], "sample");
+        }
     }
 
     /// A principal entitled to one agent cannot name another agent's memory.
@@ -43646,6 +43931,134 @@ mod tests {
             Some("sk-live-secret"),
             "live secret must NOT be clobbered by a masked write"
         );
+    }
+
+    /// One secret of each kind, with the value it holds: a plain secret and
+    /// a secret inside a per-alias table.
+    const RPC_REPLAY_SECRETS: &[(&str, &str)] = &[
+        ("gateway.webhook_secret", "rpc-replay-plain-secret"),
+        (
+            "channels.gmail_push.review.webhook_secret",
+            "rpc-replay-alias-secret",
+        ),
+    ];
+
+    /// The value stored at a dotted config path, read from the serialized
+    /// config rather than through a getter, which would mask it.
+    fn stored_config_value(config: &Config, path: &str) -> Option<toml::Value> {
+        let mut node = toml::Value::try_from(config).ok()?;
+        for segment in path.split('.') {
+            node = node.as_table()?.get(segment)?.clone();
+        }
+        Some(node)
+    }
+
+    /// Whether an RPC error is the placeholder refusal for a secret.
+    fn is_placeholder_refusal(code: &Value, message: &Value) -> bool {
+        *code == json!(INVALID_PARAMS)
+            && message
+                .as_str()
+                .is_some_and(|message| message.contains("placeholder"))
+    }
+
+    /// A client that sends back what an RPC read showed for a secret must
+    /// not store that text as the secret: `config/get` for the one property
+    /// and the masked whole-config `config/get`, replayed through
+    /// `config/set`, `config/set-many` and a raw `config/set` frame, for one
+    /// secret of each kind. Each write is refused as a placeholder and the
+    /// stored value is unchanged.
+    #[tokio::test]
+    async fn config_set_refuses_the_reply_of_each_rpc_read_for_each_kind_of_secret() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = make_secret_test_config(&tmp);
+        cfg.create_map_key("channels.gmail_push", "review").unwrap();
+        for (path, value) in RPC_REPLAY_SECRETS {
+            cfg.set_prop(path, value).unwrap();
+        }
+        let before: Vec<Option<toml::Value>> = RPC_REPLAY_SECRETS
+            .iter()
+            .map(|(path, _)| stored_config_value(&cfg, path))
+            .collect();
+        assert!(before.iter().all(Option::is_some));
+
+        // A supervised daemon: a channel write passes the channel-generation
+        // checks and reaches the value checks. `framed` is a second
+        // connection to it that sends and reads raw JSON-RPC frames.
+        let (dispatcher, _clears) = make_supervised_generation_dispatcher(cfg);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut framed = RpcDispatcher::new(Arc::clone(&dispatcher.ctx), tx, "test-frame".into());
+        framed.set_authenticated_for_test();
+
+        let mut id = 0;
+        for (path, _) in RPC_REPLAY_SECRETS {
+            id += 1;
+            let single = rpc(
+                &mut framed,
+                &mut rx,
+                id,
+                "config/get",
+                json!({"prop": path}),
+            )
+            .await;
+            id += 1;
+            let whole = rpc(&mut framed, &mut rx, id, "config/get", json!({})).await;
+            let mut snapshot_leaf = whole["result"].clone();
+            for segment in path.split('.') {
+                snapshot_leaf = snapshot_leaf[segment].clone();
+            }
+            for (read, reply) in [
+                (
+                    "config/get for the property",
+                    single["result"]["value"].clone(),
+                ),
+                ("whole-config config/get", snapshot_leaf),
+            ] {
+                let reply_len = reply.as_str().map_or(0, str::len);
+                assert!(reply_len > 0, "{path}: the {read} reply must be a string");
+
+                let single_write = dispatcher
+                    .handle_config_set(&json!({"prop": path, "value": reply}))
+                    .await;
+                assert!(
+                    single_write.as_ref().err().is_some_and(|error| {
+                        is_placeholder_refusal(&json!(error.code), &json!(error.message))
+                    }),
+                    "{path}: config/set must refuse the {read} reply ({reply_len} bytes) as a placeholder"
+                );
+
+                let batch_write = dispatcher
+                    .handle_config_set_many(&json!({"sets": [{"prop": path, "value": reply}]}))
+                    .await;
+                assert!(
+                    batch_write.as_ref().err().is_some_and(|error| {
+                        is_placeholder_refusal(&json!(error.code), &json!(error.message))
+                    }),
+                    "{path}: config/set-many must refuse the {read} reply ({reply_len} bytes) as a placeholder"
+                );
+
+                id += 1;
+                let frame = rpc(
+                    &mut framed,
+                    &mut rx,
+                    id,
+                    "config/set",
+                    json!({"prop": path, "value": reply}),
+                )
+                .await;
+                assert!(
+                    is_placeholder_refusal(&frame["error"]["code"], &frame["error"]["message"]),
+                    "{path}: a config/set frame must refuse the {read} reply ({reply_len} bytes) as a placeholder"
+                );
+            }
+        }
+
+        let after = dispatcher.ctx.config.read().clone();
+        for ((path, _), before) in RPC_REPLAY_SECRETS.iter().zip(&before) {
+            assert!(
+                stored_config_value(&after, path) == *before,
+                "{path}: replaying a read reply changed the stored secret"
+            );
+        }
     }
 
     #[tokio::test]
