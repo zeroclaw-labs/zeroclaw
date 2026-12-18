@@ -4152,9 +4152,11 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
 
-        assert!(screen.contains("email_jö  msgs:1"), "{screen}");
+        // The name column is as wide as the longest name, so the shortened
+        // ids are padded to it.
+        assert!(screen.contains("email_jö    msgs:1"), "{screen}");
         assert!(screen.contains("my session  msgs:1"), "{screen}");
-        assert!(screen.contains("abcdefgh  msgs:1"), "{screen}");
+        assert!(screen.contains("abcdefgh    msgs:1"), "{screen}");
     }
 
     #[tokio::test]
