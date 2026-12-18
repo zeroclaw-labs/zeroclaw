@@ -1268,6 +1268,9 @@ impl FamilyProviderFactory for AnthropicModelProviderConfig {
         opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
         let oauth = self.auth_mode == Some(AnthropicAuthMode::OAuth);
+        if oauth {
+            crate::reject_anthropic_oauth_persisted_fields(alias, self)?;
+        }
         // Config loading intentionally warns and continues after validation
         // errors. OAuth aliases name stored-profile namespaces, so repeat the
         // canonical-alias admission check at the construction boundary rather
@@ -1975,6 +1978,7 @@ impl FamilyProviderFactory for KiloCliModelProviderConfig {
         Ok(Box::new(
             crate::kilocli::KiloCliModelProvider::builder(alias)
                 .binary_path(self.binary_path.as_deref())
+                .timeout_secs(self.base.timeout_secs)
                 .build(),
         ))
     }
@@ -2630,6 +2634,51 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kilocli_factory_forwards_timeout_secs() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let script = temp.path().join("kilo");
+        std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nsleep 5\necho late\n")
+            .expect("write fake kilo");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake kilo executable");
+
+        let config = KiloCliModelProviderConfig {
+            base: ModelProviderConfig {
+                timeout_secs: Some(1),
+                ..Default::default()
+            },
+            binary_path: Some(script.display().to_string()),
+        };
+        let provider = config
+            .create_provider(
+                "default",
+                None,
+                None,
+                &ModelProviderRuntimeOptions::default(),
+            )
+            .expect("kilocli provider builds");
+
+        let started = Instant::now();
+        let error = provider
+            .chat_with_system(None, "hello", "default", None)
+            .await
+            .expect_err("a 1s timeout_secs should stop a 5s kilo run");
+        assert!(
+            error.to_string().contains("timed out after 1s"),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "request waited {:?} instead of using timeout_secs",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn grok_cli_factory_accepts_typed_api_key_but_not_with_env_passthrough_key() {
         let working_directory = tempfile::tempdir().expect("temporary working directory");
@@ -3149,6 +3198,59 @@ mod tests {
                 provider.supports_single_tool_rounds("claude-sonnet-4-6"),
                 "accepted official endpoint {endpoint:?} must retain Single support"
             );
+        }
+    }
+
+    #[test]
+    fn oauth_family_dispatch_validates_persisted_fields_without_overrides() {
+        let opts = ModelProviderRuntimeOptions::default();
+        let mut config = zeroclaw_config::schema::Config::default();
+        for (base, expected) in [
+            (ModelProviderConfig::default(), None),
+            (
+                ModelProviderConfig {
+                    api_key: Some(String::new()),
+                    ..Default::default()
+                },
+                Some("must not be combined with api_key"),
+            ),
+            (
+                ModelProviderConfig {
+                    kind: Some("openai".into()),
+                    ..Default::default()
+                },
+                Some("must not be combined with kind"),
+            ),
+            (
+                ModelProviderConfig {
+                    uri: Some(String::new()),
+                    ..Default::default()
+                },
+                Some("requires the official https://api.anthropic.com endpoint"),
+            ),
+        ] {
+            config.providers.models.anthropic.insert(
+                "subscription".into(),
+                AnthropicModelProviderConfig {
+                    base,
+                    auth_mode: Some(AnthropicAuthMode::OAuth),
+                    ..Default::default()
+                },
+            );
+            let result = dispatch_family_factory(
+                Some(&config),
+                "anthropic",
+                "subscription",
+                None,
+                None,
+                &opts,
+            );
+            if let Some(expected) = expected {
+                let error = result.err().expect("invalid saved slot must be refused");
+                assert!(error.to_string().contains(expected), "{error:#}");
+            } else {
+                assert!(result.is_ok());
+            }
         }
     }
 

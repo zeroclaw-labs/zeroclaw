@@ -417,6 +417,15 @@ impl AccountedChatScope {
         crate::reliable::record_stream_recovery_failure(error);
     }
 
+    /// Classify an exact-profile rejection when no Reliable stream owns recovery.
+    /// Buffered recovery of that direct stream would recheck the same profile.
+    pub fn direct_stream_profile_rejection(
+        &self,
+        error: &anyhow::Error,
+    ) -> Option<crate::reliable::ReliableProviderTerminalFailure> {
+        self.inner.direct_stream_profile_rejection(error)
+    }
+
     /// Clear a provisional route before an in-scope recovery replaces it.
     ///
     /// This has no presentation effect until [`commit_accepted_provider_route`]

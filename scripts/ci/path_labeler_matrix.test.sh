@@ -62,7 +62,7 @@ const negatives = [
   ['cli', 'crates/zeroclaw-memory/src/cli.rs'],
   ['hardware', 'src/peripherals/driver.rs'],
   ['hardware', 'crates/zeroclaw-api/src/channel.rs'],
-  ['hardware', 'crates/zeroclaw-runtime/src/agent/history.rs'],
+  ['hardware', 'crates/zeroclaw-kernel/src/agent/history.rs'],
   ['hardware', 'docs/book/src/hardware/subsystem.md'],
   ['tool:web', 'crates/zeroclaw-tools/src/mcp_client.rs'],
 ];
