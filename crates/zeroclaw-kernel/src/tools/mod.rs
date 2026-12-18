@@ -2605,11 +2605,10 @@ fn all_tools_with_runtime_on_thread(
         // that created the task. Daemon restart (process exit) naturally
         // clears it (orphaned routes are stale after a restart).
         let a2a_route_cache = zeroclaw_tools::a2a_client::shared_a2a_route_cache();
-        match A2aHttpClient::new(
+        match zeroclaw_tools::a2a_client::build_a2a_client(
             live,
             root_config.a2a.client.request_timeout_secs,
             a2a_zeroclaw_dir,
-            root_config.secrets.encrypt,
             a2a_route_cache,
         ) {
             Ok(client) => {
