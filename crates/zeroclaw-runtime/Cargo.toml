@@ -130,6 +130,7 @@ browser-native = ["zeroclaw-kernel/browser-native"]
 plugins-wasm = [
     "dep:zeroclaw-plugins",
     "zeroclaw-kernel/plugins-wasm",
+    "zeroclaw-cron/plugins-wasm",
     "zeroclaw-plugins/plugins-wasmtime",
 ]
 # Adds the Cranelift JIT to the plugin host so a `.wasm` component can be
@@ -165,9 +166,10 @@ sandbox-bubblewrap = ["zeroclaw-kernel/sandbox-bubblewrap", "zeroclaw-security/s
 # zeroclaw-channels and zeroclaw-gateway). Off by default and never enabled by
 # any production dependency edge, so these helpers are absent from shipped
 # builds.
-test-util = ["zeroclaw-kernel/test-util"]
+test-util = ["zeroclaw-kernel/test-util", "zeroclaw-cron/test-util"]
 
 [dev-dependencies]
+zeroclaw-cron = { workspace = true, features = ["test-util"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

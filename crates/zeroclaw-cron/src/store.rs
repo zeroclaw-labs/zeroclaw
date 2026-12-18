@@ -1,4 +1,4 @@
-use crate::cron::{
+use crate::{
     CronJob, CronJobPatch, CronRun, DeliveryConfig, JobType, Schedule, SessionTarget,
     next_run_for_schedule, schedule_cron_expression, validate_delivery_config, validate_schedule,
 };
@@ -12,7 +12,7 @@ use zeroclaw_config::schema::{Config, CronShellOutputFormat};
 
 const MAX_CRON_OUTPUT_BYTES: usize = 16 * 1024;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 thread_local! {
     static PATCH_WRITER_WAIT: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
 }
@@ -20,8 +20,8 @@ thread_local! {
 /// Only the worker thread's next patch transaction installs this notifier.
 /// Its first SQLite busy callback proves an actual writer wait, not arrival
 /// somewhere before the database acquisition.
-#[cfg(test)]
-pub(crate) fn notify_patch_writer_wait_for_test(sender: std::sync::mpsc::Sender<()>) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn notify_patch_writer_wait_for_test(sender: std::sync::mpsc::Sender<()>) {
     PATCH_WRITER_WAIT.set(Some(sender));
 }
 const TRUNCATED_OUTPUT_MARKER: &str = "\n...[truncated]";
@@ -35,7 +35,7 @@ static CRON_PROCESS_LOCK_OWNER: OnceLock<String> = OnceLock::new();
 static LIVE_AGENT_CLAIM_TOKENS: LazyLock<Mutex<HashSet<(std::path::PathBuf, String, String)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 static FORCED_RELEASE_FAILURES: LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -58,7 +58,7 @@ fn register_live_agent_claim(config: &Config, job_id: &str, lock_token: &str) {
     ));
 }
 
-pub(crate) fn finish_agent_claim(config: &Config, job_id: &str, lock_token: &str) {
+pub fn finish_agent_claim(config: &Config, job_id: &str, lock_token: &str) {
     let mut claims = LIVE_AGENT_CLAIM_TOKENS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -69,8 +69,8 @@ pub(crate) fn finish_agent_claim(config: &Config, job_id: &str, lock_token: &str
     ));
 }
 
-#[cfg(test)]
-pub(crate) fn force_release_failure_for_tests(config: &Config, enabled: bool) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn force_release_failure_for_tests(config: &Config, enabled: bool) {
     let mut failures = FORCED_RELEASE_FAILURES
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -82,7 +82,7 @@ pub(crate) fn force_release_failure_for_tests(config: &Config, enabled: bool) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 fn should_force_release_failure(config: &Config) -> bool {
     FORCED_RELEASE_FAILURES
         .lock()
@@ -91,27 +91,27 @@ fn should_force_release_failure(config: &Config) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RunCompletionAction {
+pub enum RunCompletionAction {
     Reschedule,
     Disable,
     Delete,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 static WRITE_CONNECTION_COUNTS_FOR_TESTS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, usize>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-#[cfg(test)]
-pub(crate) fn reset_write_connection_count_for_tests(config: &Config) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn reset_write_connection_count_for_tests(config: &Config) {
     let mut counts = WRITE_CONNECTION_COUNTS_FOR_TESTS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     counts.insert(cron_db_path(config), 0);
 }
 
-#[cfg(test)]
-pub(crate) fn write_connection_count_for_tests(config: &Config) -> usize {
+#[cfg(any(test, feature = "test-util"))]
+pub fn write_connection_count_for_tests(config: &Config) -> usize {
     let counts = WRITE_CONNECTION_COUNTS_FOR_TESTS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -153,7 +153,7 @@ pub fn add_shell_job(
     )
 }
 
-pub(super) fn add_shell_job_with_format<G>(
+pub fn add_shell_job_with_format<G>(
     config: &Config,
     agent_alias: &str,
     name: Option<String>,
@@ -212,7 +212,10 @@ pub(super) fn add_shell_job_with_format<G>(
     get_job(config, &id)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Preserve the existing cron store interface during extraction"
+)]
 pub fn add_agent_job(
     config: &Config,
     agent_alias: &str,
@@ -575,7 +578,7 @@ pub fn rename_jobs_by_agent(config: &Config, from: &str, to: &str) -> Result<usi
 /// that keeps running after its agent is disabled. Because the fallback is the
 /// same unique-claimant rule recovery and declarative sync apply, a job that
 /// recovery leaves unowned is not executed under an arbitrary claimant.
-pub(crate) fn resolve_owning_agent<'a>(config: &'a Config, job: &CronJob) -> Option<&'a str> {
+pub fn resolve_owning_agent<'a>(config: &'a Config, job: &CronJob) -> Option<&'a str> {
     if !job.agent_alias.is_empty()
         && let Some((alias, agent)) = config.agents.get_key_value(job.agent_alias.as_str())
         && agent.enabled
@@ -588,7 +591,7 @@ pub(crate) fn resolve_owning_agent<'a>(config: &'a Config, job: &CronJob) -> Opt
 /// Log attributes explaining why a job has no owner, so an operator can tell
 /// a contested claim (remove one) from a disabled-only claim (enable the
 /// agent) from an unclaimed job (add a claim) or a stale stored alias.
-pub(crate) fn ownership_refusal_attrs(config: &Config, job: &CronJob) -> serde_json::Value {
+pub fn ownership_refusal_attrs(config: &Config, job: &CronJob) -> serde_json::Value {
     let (claim, claimants): (&str, Vec<&str>) = match config.cron_job_claim(&job.id) {
         zeroclaw_config::schema::CronJobClaim::Unclaimed => ("unclaimed", Vec::new()),
         zeroclaw_config::schema::CronJobClaim::DisabledOnly => ("disabled_only", Vec::new()),
@@ -608,7 +611,7 @@ pub(crate) fn ownership_refusal_attrs(config: &Config, job: &CronJob) -> serde_j
     })
 }
 
-pub(crate) const NO_OWNER_MESSAGE: &str = "Cron job has no single owning agent; exactly one \
+pub const NO_OWNER_MESSAGE: &str = "Cron job has no single owning agent; exactly one \
                                            enabled [agents.<x>].cron_jobs list must claim it";
 
 pub fn due_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
@@ -775,7 +778,7 @@ fn update_job_inner(
     update_job_authorized(config, job_id, owner, patch, |_| Ok(()))
 }
 
-pub(crate) fn update_job_authorized<G>(
+pub fn update_job_authorized<G>(
     config: &Config,
     job_id: &str,
     owner: Option<&str>,
@@ -919,7 +922,7 @@ fn update_job_authorized_with_owner<G>(
             if requested.is_empty() {
                 anyhow::bail!(
                     "{}",
-                    crate::i18n::get_required_cli_string_with_args(
+                    zeroclaw_i18n::get_required_cli_string_with_args(
                         "cli-cron-owner-empty",
                         &[("id", job_id)]
                     )
@@ -929,7 +932,7 @@ fn update_job_authorized_with_owner<G>(
                 if job.source == "declarative" {
                     anyhow::bail!(
                         "{}",
-                        crate::i18n::get_required_cli_string_with_args(
+                        zeroclaw_i18n::get_required_cli_string_with_args(
                             "cli-cron-owner-declarative",
                             &[("id", job_id)]
                         )
@@ -1206,7 +1209,7 @@ pub fn claim_job_for_agent_with_token(
 
 /// Release an agent claim only when it still owns the supplied token.
 pub fn release_job_for_token(config: &Config, job_id: &str, lock_token: &str) -> Result<bool> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     if should_force_release_failure(config) {
         anyhow::bail!("forced cron lock release failure for test");
     }
@@ -1310,7 +1313,6 @@ pub struct RunProvenance<'a> {
     pub job_source: Option<&'a str>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn record_run(
     config: &Config,
     job_id: &str,
@@ -1364,8 +1366,7 @@ fn ensure_job_still_exists(conn: &Connection, job_id: &str) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn persist_manual_run_result(
+pub fn persist_manual_run_result(
     config: &Config,
     job: &CronJob,
     started_at: DateTime<Utc>,
@@ -1410,8 +1411,11 @@ pub(crate) fn persist_manual_run_result(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn persist_run_result(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Preserve the existing cron store interface during extraction"
+)]
+pub fn persist_run_result(
     config: &Config,
     job: &CronJob,
     started_at: DateTime<Utc>,
@@ -1459,7 +1463,7 @@ pub(crate) fn persist_run_result(
     })
 }
 
-pub(crate) fn persist_run_completion_state(
+pub fn persist_run_completion_state(
     config: &Config,
     job: &CronJob,
     job_state_at: DateTime<Utc>,
@@ -1472,7 +1476,6 @@ pub(crate) fn persist_run_completion_state(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn insert_run_and_prune(
     conn: &Connection,
     config: &Config,
@@ -1745,7 +1748,7 @@ fn resolve_declarative_shell_output_format(config: &Config, job: &mut CronJob) {
 /// Returns `true` if a declarative job still has a live config owner.
 /// Covers both `config.cron` entries and derived declarations like
 /// `__builtin_backup` (from `config.backup.schedule_cron`).
-pub(crate) fn is_valid_declarative_owner(config: &Config, job_id: &str) -> bool {
+pub fn is_valid_declarative_owner(config: &Config, job_id: &str) -> bool {
     if config.cron.contains_key(job_id) {
         return true;
     }
@@ -2252,23 +2255,18 @@ fn with_existing_initialized_connection<T>(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .with_context(|| {
-        format!(
-            "Failed to open existing cron DB: {}",
-            db_path.display().to_string()
-        )
-    })?;
+    .with_context(|| format!("Failed to open existing cron DB: {}", db_path.display()))?;
     initialize_schema(&conn, config)?;
 
     f(&conn).map(Some)
 }
 
-pub(super) fn with_initialized_connection<T>(
+pub(crate) fn with_initialized_connection<T>(
     config: &Config,
     f: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<T> {
     let db_path = cron_db_path(config);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     {
         let mut counts = WRITE_CONNECTION_COUNTS_FOR_TESTS
             .lock()
@@ -2279,19 +2277,24 @@ pub(super) fn with_initialized_connection<T>(
     }
 
     if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "Failed to create cron directory: {}",
-                parent.display().to_string()
-            )
-        })?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create cron directory: {}", parent.display()))?;
     }
 
     let conn = Connection::open(&db_path)
-        .with_context(|| format!("Failed to open cron DB: {}", db_path.display().to_string()))?;
+        .with_context(|| format!("Failed to open cron DB: {}", db_path.display()))?;
     initialize_schema(&conn, config)?;
 
     f(&conn)
+}
+
+/// Access the initialized store only in cross-crate lifecycle tests.
+#[cfg(any(test, feature = "test-util"))]
+pub fn with_initialized_connection_for_test<T>(
+    config: &Config,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    with_initialized_connection(config, f)
 }
 
 fn apply_run_completion_state(
@@ -2553,7 +2556,7 @@ const MIGRATION_CONTENTION_CONTEXT: &str = concat!(
 /// it — unlike a deferred transaction's read-to-write upgrade, which SQLite
 /// fails immediately without consulting the busy handler.
 fn begin_immediate<'c>(conn: &'c Connection, phase: &str) -> Result<Transaction<'c>> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     if phase == "job patch" && PATCH_WRITER_WAIT.with(|sender| sender.borrow().is_some()) {
         conn.busy_handler(Some(|attempt| {
             PATCH_WRITER_WAIT.with(|sender| {
@@ -2962,8 +2965,8 @@ fn drop_cron_runs_job_fk(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn claim_job_in_config(config: &mut Config, alias: &str, enabled: bool, ids: &[&str]) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn claim_job_in_config(config: &mut Config, alias: &str, enabled: bool, ids: &[&str]) {
     config.agents.insert(
         alias.to_string(),
         zeroclaw_config::schema::AliasedAgentConfig {
@@ -3238,34 +3241,6 @@ mod tests {
         .unwrap();
         assert!(!updated.enabled);
         assert!(!get_job(&config, &job.id).unwrap().enabled);
-    }
-
-    #[test]
-    fn the_operator_shell_update_path_is_not_agent_scoped() {
-        // update_shell_job_with_approval is the gateway API's and the CLI's entry
-        // point. Its agent_alias names whose risk profile validates a command, NOT
-        // the job's owner — patching an agent-type job's prompt is not agent-gated
-        // and may name a different agent entirely. Scoping it once broke exactly
-        // that, so pin the behaviour here rather than only in the gateway crate.
-        let tmp = TempDir::new().unwrap();
-        let config = test_config(&tmp);
-        let job = add_job(&config, "owner-agent", "*/5 * * * *", "echo ok").unwrap();
-
-        crate::cron::update_shell_job_with_approval(
-            &config,
-            "some-other-agent",
-            &job.id,
-            CronJobPatch {
-                name: Some("renamed by the operator".into()),
-                ..CronJobPatch::default()
-            },
-            false,
-        )
-        .expect("an operator patch must not require owning the job");
-
-        let updated = get_job(&config, &job.id).unwrap();
-        assert_eq!(updated.name.as_deref(), Some("renamed by the operator"));
-        assert_eq!(updated.agent_alias, "owner-agent", "ownership is unchanged");
     }
 
     #[test]
@@ -5784,7 +5759,6 @@ mod tests {
         assert!(list_jobs(&config).unwrap().is_empty());
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn remove_job_emits_structured_cron_delete_event() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -7231,8 +7205,7 @@ schedule = { kind = "every", every_ms = 300000 }
         };
         let schedule_json = serde_json::to_string(&job.schedule).unwrap();
         let delivery_json = serde_json::to_string(&job.delivery).unwrap();
-        let allowed_tools_json =
-            crate::cron::store::encode_allowed_tools(job.allowed_tools.as_ref()).unwrap();
+        let allowed_tools_json = encode_allowed_tools(job.allowed_tools.as_ref()).unwrap();
         with_initialized_connection(config, |conn| {
             conn.execute(
                 "INSERT INTO cron_jobs

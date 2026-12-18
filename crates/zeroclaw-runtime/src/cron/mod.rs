@@ -1,17 +1,17 @@
 use crate::security::SecurityPolicy;
-use anyhow::{Result, bail};
+use anyhow::Result;
 use zeroclaw_api::runtime_traits::RuntimeAdapter;
 use zeroclaw_config::policy::{CommandShell, ShellTarget};
 use zeroclaw_config::schema::{Config, CronShellOutputFormat};
 
 mod port;
-mod store;
+use zeroclaw_cron::store;
 pub mod tools;
 
 pub(crate) use port::default_cron_runtime_port;
 
 #[cfg(feature = "plugins-wasm")]
-pub mod outbox;
+pub use zeroclaw_cron::outbox;
 pub mod scheduler;
 
 pub use store::{
@@ -29,6 +29,7 @@ pub(crate) use store::{
     force_release_failure_for_tests, notify_patch_writer_wait_for_test,
     reset_write_connection_count_for_tests, write_connection_count_for_tests,
 };
+pub use zeroclaw_cron::validate_delivery_config;
 pub use zeroclaw_cron::{
     CronJob, CronJobPatch, CronRun, DeliveryConfig, JobType, Schedule, SessionTarget,
     deserialize_maybe_stringified,
@@ -156,35 +157,6 @@ pub(crate) fn add_shell_job_with_runtime(
         CronShellOutputFormat::default(),
         || Ok(()),
     )
-}
-
-pub fn validate_delivery_config(delivery: Option<&DeliveryConfig>) -> Result<()> {
-    let Some(delivery) = delivery else {
-        return Ok(());
-    };
-
-    if delivery.mode.eq_ignore_ascii_case("none") {
-        return Ok(());
-    }
-    if !delivery.mode.eq_ignore_ascii_case("announce") {
-        bail!("unsupported delivery mode: {}", delivery.mode);
-    }
-
-    let channel = delivery.channel.as_deref().map(str::trim);
-    if channel.filter(|value| !value.is_empty()).is_none() {
-        bail!("delivery.channel is required for announce mode");
-    }
-
-    let has_target = delivery
-        .to
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty());
-    if !has_target {
-        bail!("delivery.to is required for announce mode");
-    }
-
-    Ok(())
 }
 
 pub fn add_shell_job_with_approval(
@@ -880,3 +852,6 @@ mod remap_agent_command_tests {
         assert_eq!(updated.command, "");
     }
 }
+
+#[cfg(test)]
+mod operator_update_test;

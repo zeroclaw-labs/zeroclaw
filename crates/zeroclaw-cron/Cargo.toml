@@ -20,6 +20,18 @@ zeroclaw-api.workspace = true
 zeroclaw-config.workspace = true
 zeroclaw-infra.workspace = true
 zeroclaw-log.workspace = true
+zeroclaw-i18n.workspace = true
+zeroclaw-plugins = { workspace = true, optional = true }
+uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
+
+[features]
+test-util = []
+plugins-wasm = ["dep:zeroclaw-plugins", "zeroclaw-plugins/plugins-wasmtime"]
+
+[dev-dependencies]
+tempfile = "3.26"
+tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "time", "sync"] }
+toml = "1.0"
 
 [lints.clippy]
 allow_attributes = "deny"

@@ -4800,7 +4800,7 @@ mod tests {
         );
 
         // Selection: make the stored row legacy-shaped and overdue.
-        crate::cron::store::with_initialized_connection(&config, |conn| {
+        crate::cron::store::with_initialized_connection_for_test(&config, |conn| {
             conn.execute(
                 "UPDATE cron_jobs SET agent_alias = '', next_run = '2000-01-01T00:00:00Z' WHERE id = ?1",
                 [&job.id],
