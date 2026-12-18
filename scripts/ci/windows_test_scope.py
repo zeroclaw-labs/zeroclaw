@@ -30,6 +30,7 @@ IRRELEVANT_WORKFLOW_PATHS = {
 FULL_PATH_PREFIXES = (".github/actions/", "wit/")
 PLUGIN_HOST_PATH_PREFIXES = (
     "crates/zeroclaw-plugins/",
+    "crates/zeroclaw-kernel/",
     "crates/zeroclaw-runtime/",
     "crates/zeroclaw-config/",
     "wit/",
@@ -444,6 +445,7 @@ def select_required_jobs(
     owners = {
         "zeroclaw",
         "zeroclaw-channels",
+        "zeroclaw-kernel",
         "zeroclaw-runtime",
         "zeroclaw-service",
         "zeroclaw-config",
@@ -464,7 +466,7 @@ def select_required_jobs(
         if package is None:
             return run_all
         closure = close_over_reverse_dependents({package.name}, reverse_dependents)
-        manifests_affect_runtime |= "zeroclaw-runtime" in closure
+        manifests_affect_runtime |= "zeroclaw-kernel" in closure or "zeroclaw-runtime" in closure
         manifests_affect_service |= "zeroclaw-service" in closure
 
     return {
@@ -472,8 +474,11 @@ def select_required_jobs(
         or "scripts/install_windows_prebuilt.ps1" in changed_paths,
         "windows_voice_wake": "zeroclaw-channels" in selection.packages,
         "windows_recovery": manifests_affect_runtime or any(
-            path == "crates/zeroclaw-runtime/src/lib.rs"
-            or path.startswith("crates/zeroclaw-runtime/src/control_plane/")
+            path in {
+                "crates/zeroclaw-kernel/src/lib.rs",
+                "crates/zeroclaw-runtime/src/lib.rs",
+            }
+            or path.startswith("crates/zeroclaw-kernel/src/control_plane/")
             for path in changed_paths
         ),
         "windows_service": manifests_affect_service
