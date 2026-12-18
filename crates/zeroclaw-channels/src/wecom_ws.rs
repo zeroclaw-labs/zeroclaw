@@ -2110,12 +2110,15 @@ fn text_mentions_bot_name(text: &str, bot_name: &str) -> bool {
         return false;
     }
 
-    text.match_indices(&needle).any(|(start, _)| {
-        let after = start + needle.len();
-        text[after..]
-            .chars()
-            .next()
-            .is_none_or(|ch| ch.is_whitespace() || !(ch == '_' || ch.is_alphanumeric()))
+    // A match ends on a char boundary, so `get` cannot miss; a miss would
+    // not count as a mention.
+    text.match_indices(&needle).any(|(start, matched)| {
+        text.get(start + matched.len()..).is_some_and(|after| {
+            after
+                .chars()
+                .next()
+                .is_none_or(|ch| ch.is_whitespace() || !(ch == '_' || ch.is_alphanumeric()))
+        })
     })
 }
 
@@ -2302,7 +2305,12 @@ fn strip_edge_mentions(text: &str) -> String {
         }
     }
 
-    s[start..end].trim().to_string()
+    // Both cuts sit next to an ASCII whitespace or `@` byte, so they are char
+    // boundaries; were they not, nothing would be kept.
+    s.get(start..end)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn extract_stop_signal_text(inbound: &ParsedInbound) -> Option<String> {
@@ -2421,11 +2429,11 @@ fn split_stream_content_and_overflow(input: &str) -> (String, Option<String>) {
 fn strip_trailing_provider_sentinels(input: &str) -> String {
     let mut trimmed = input.trim_end();
 
-    while let Some(sentinel) = TERMINAL_MARKERS
+    while let Some(stripped) = TERMINAL_MARKERS
         .iter()
-        .find(|sentinel| trimmed.ends_with(**sentinel))
+        .find_map(|sentinel| trimmed.strip_suffix(*sentinel))
     {
-        trimmed = trimmed[..trimmed.len() - sentinel.len()].trim_end();
+        trimmed = stripped.trim_end();
     }
 
     trimmed.to_string()
