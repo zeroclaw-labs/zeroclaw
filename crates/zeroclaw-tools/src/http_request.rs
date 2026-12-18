@@ -3267,7 +3267,7 @@ api_token = "Bearer from-secret"
             "\"á",
             "🦀callback(\"fixture-secret\")",
         ] {
-            let redacted = redact_response_body(
+            let redacted = redact_response_with_limit(
                 body.to_owned(),
                 &|text| text.replace("fixture-secret", "[REDACTED]"),
                 true,
