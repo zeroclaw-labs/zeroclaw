@@ -61,6 +61,11 @@ import {
   nextUtcDayStart,
   nextUtcMonthStart,
 } from "@/pages/costBudget.logic";
+import {
+  healthBg,
+  healthBorder,
+  healthColor,
+} from "@/pages/dashboardHealth.logic";
 import DoctorFixModal from "@/components/DoctorFixModal";
 
 type CostWindow = "today" | "7d" | "30d" | "month" | "all";
@@ -362,48 +367,6 @@ function formatRelative(iso: string): string {
     return `${days}${t("dashboard.rel.days_ago")}`;
   } catch {
     return iso;
-  }
-}
-
-function healthColor(status: string): string {
-  switch (status.toLowerCase()) {
-    case "ok":
-    case "healthy":
-      return "var(--color-status-success)";
-    case "warn":
-    case "warning":
-    case "degraded":
-      return "var(--color-status-warning)";
-    default:
-      return "var(--color-status-error)";
-  }
-}
-
-function healthBorder(status: string): string {
-  switch (status.toLowerCase()) {
-    case "ok":
-    case "healthy":
-      return "rgba(0, 230, 138, 0.2)";
-    case "warn":
-    case "warning":
-    case "degraded":
-      return "rgba(255, 170, 0, 0.2)";
-    default:
-      return "rgba(255, 68, 102, 0.2)";
-  }
-}
-
-function healthBg(status: string): string {
-  switch (status.toLowerCase()) {
-    case "ok":
-    case "healthy":
-      return "rgba(0, 230, 138, 0.05)";
-    case "warn":
-    case "warning":
-    case "degraded":
-      return "rgba(255, 170, 0, 0.05)";
-    default:
-      return "rgba(255, 68, 102, 0.05)";
   }
 }
 
@@ -729,7 +692,7 @@ function OverviewTab({
           </div>
           {/* The card stretches to the tallest card in its row, so on wide
               screens the list fills the card and scrolls inside it. Size
-              containment keeps a long list from making the row taller (#4178);
+              containment keeps a long list from making the row taller;
               stacked on narrow screens it keeps the fixed cap. */}
           <div className="space-y-2 overflow-y-auto max-h-48 pr-1 lg:flex-1 lg:min-h-48 lg:max-h-none lg:[contain:size]">
             {Object.entries(status.channels).length === 0 ? (
@@ -1868,6 +1831,7 @@ export default function Dashboard() {
           setCost(c.cost);
           setCostBudget(c.budget);
           setTuis(t);
+          setError(null);
         })
         .catch((err) => {
           if (!isStale()) setError(err.message);

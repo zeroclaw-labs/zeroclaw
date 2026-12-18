@@ -27,9 +27,9 @@ HEAD = "a" * 40
 BASE = "b" * 40
 MERGE_BASE = "d" * 40
 EXPECTED_HIGH_GLOBS = (
-    "crates/zeroclaw-runtime/src/security/**",
-    "crates/zeroclaw-runtime/src/approval/**",
-    "crates/zeroclaw-runtime/src/trust/**",
+    "crates/zeroclaw-security/src/security/**",
+    "crates/zeroclaw-security/src/approval/**",
+    "src/trust/**",
     "crates/zeroclaw-providers/src/auth/**",
     "wit/**",
     ".cargo/**",
@@ -748,7 +748,7 @@ class RiskClassifierTest(unittest.TestCase):
             self.assertIn('"path": "wit/```escape.wit"', text)
 
     def test_9530_positive_test_only_rust_high_path_proposes_medium(self) -> None:
-        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        path = "crates/zeroclaw-security/src/security/policy.rs"
         api = FakeAPI(pull(), [changed_file(path, 1, 1, TEST_PATCH)])
         api.add_source(path, BASE, TEST_SOURCE)
         api.add_source(path, HEAD, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(1, 2)"))
@@ -757,7 +757,7 @@ class RiskClassifierTest(unittest.TestCase):
         self.assertTrue(report["exception_9530"]["applied"])
 
     def test_9530_negative_cases_propose_high(self) -> None:
-        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        path = "crates/zeroclaw-security/src/security/policy.rs"
         cases = [
             ("missing patch", changed_file(path, 1, 1, None), TEST_SOURCE, TEST_SOURCE),
             (
@@ -878,7 +878,7 @@ pub fn allowed() -> bool {
                 self.assertFalse(report["exception_9530"]["applied"])
 
     def test_9530_negative_statuses_and_mixed_files_propose_high(self) -> None:
-        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        path = "crates/zeroclaw-security/src/security/policy.rs"
         for status in ("added", "removed", "renamed", "copied"):
             with self.subTest(status=status):
                 file = changed_file(path, 1, 1, TEST_PATCH, status=status)
@@ -904,7 +904,7 @@ pub fn allowed() -> bool {
 
     def test_9530_source_proof_has_bounded_file_count(self) -> None:
         files = [
-            changed_file(f"crates/zeroclaw-runtime/src/security/policy_{index}.rs", 1, 1, TEST_PATCH)
+            changed_file(f"crates/zeroclaw-security/src/security/policy_{index}.rs", 1, 1, TEST_PATCH)
             for index in range(classifier.MAX_TEST_ONLY_SOURCE_FILES + 1)
         ]
         report = evaluate(FakeAPI(pull(), files))
@@ -913,7 +913,7 @@ pub fn allowed() -> bool {
         self.assertIn("too many high-risk Rust files", report["exception_9530"]["detail"])
 
     def test_9530_malformed_source_and_patch_mismatch_propose_high(self) -> None:
-        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        path = "crates/zeroclaw-security/src/security/policy.rs"
         report = evaluate(FakeAPI(pull(), [changed_file(path, 1, 1, TEST_PATCH)]))
         self.assertEqual(report["proposed_risk"], "risk:high")
 
@@ -924,7 +924,7 @@ pub fn allowed() -> bool {
         self.assertEqual(report["proposed_risk"], "risk:high")
 
     def test_9530_lexer_does_not_extend_test_scope_through_literals_or_comments(self) -> None:
-        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        path = "crates/zeroclaw-security/src/security/policy.rs"
         base_source = '''mod outer {
     #[cfg(test)]
     mod tests {
@@ -1077,7 +1077,9 @@ class WorkflowContractTest(unittest.TestCase):
             "TRUSTED_REF: ${{ github.event_name == 'pull_request_target' && github.sha || github.event.repository.default_branch }}",
             workflow,
         )
-        self.assertIn("?ref=$TRUSTED_REF", workflow)
+        self.assertIn('gh api "repos/$REPOSITORY/commits/$TRUSTED_REF" --jq .sha', workflow)
+        self.assertIn("?ref=$trusted_sha", workflow)
+        self.assertNotIn("?ref=$TRUSTED_REF", workflow)
         self.assertIn('test -s "$output"', workflow)
         self.assertIn('"$RUNNER_TEMP/pr_risk_label.py"', workflow)
 
@@ -1103,6 +1105,10 @@ class WorkflowContractTest(unittest.TestCase):
                 "#!/bin/sh\n"
                 'case "$1" in api) ;; *) exit 45 ;; esac\n'
                 'case "$FETCH_CASE" in api-failure) exit 42 ;; esac\n'
+                'case "$2" in repos/zeroclaw-labs/zeroclaw/commits/trusted-workflow-sha)\n'
+                '  [ "$FETCH_CASE" = resolve-failure ] || printf "%s\\n" "$RESOLVED_SHA"; exit 0 ;;\n'
+                'esac\n'
+                'case "$2" in *"?ref=$RESOLVED_SHA") ;; *) exit 47 ;; esac\n'
                 'case "$*" in *pr_risk_label.py*) printf "%s" "$ENCODED_CLASSIFIER" ;; *risk-labeler.yml*) printf "%s" "$ENCODED_POLICY" ;; *) exit 46 ;; esac\n',
                 encoding="utf-8",
             )
@@ -1117,7 +1123,14 @@ class WorkflowContractTest(unittest.TestCase):
             gh_stub.chmod(0o755)
             base64_stub.chmod(0o755)
 
-            for fetch_case in ("api-failure", "decode-failure", "empty-classifier", "empty-policy", "success"):
+            for fetch_case in (
+                "api-failure",
+                "resolve-failure",
+                "decode-failure",
+                "empty-classifier",
+                "empty-policy",
+                "success",
+            ):
                 with self.subTest(fetch_case=fetch_case):
                     classifier_path = temp_path / "pr_risk_label.py"
                     policy_path = temp_path / "risk-labeler.yml"
@@ -1134,6 +1147,7 @@ class WorkflowContractTest(unittest.TestCase):
                         "REPOSITORY": "zeroclaw-labs/zeroclaw",
                         "RUNNER_TEMP": str(temp_path),
                         "TRUSTED_REF": "trusted-workflow-sha",
+                        "RESOLVED_SHA": "c" * 40,
                         "PATH": f"{bin_path}{os.pathsep}{os.environ['PATH']}",
                     }
                     result = subprocess.run(
@@ -1150,6 +1164,11 @@ class WorkflowContractTest(unittest.TestCase):
                         self.assertEqual(policy_path.read_text(encoding="utf-8"), '{"risk:high":[]}\n')
                     else:
                         self.assertNotEqual(result.returncode, 0)
+                        if fetch_case == "resolve-failure":
+                            self.assertIn(
+                                "could not resolve the trusted ref to a commit: trusted-workflow-sha",
+                                result.stderr,
+                            )
                         if fetch_case == "empty-classifier":
                             self.assertIn(
                                 "trusted file fetch produced an empty file: scripts/github/pr_risk_label.py",

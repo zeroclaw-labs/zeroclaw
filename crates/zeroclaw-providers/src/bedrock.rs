@@ -1183,38 +1183,32 @@ impl BedrockModelProvider {
             )
         );
 
-        while let Some(start) = remaining.find("[IMAGE:") {
+        while let Some((text_before, after)) = remaining.split_once("[IMAGE:") {
             // Add any text before the marker
-            let text_before = &remaining[..start];
             if !text_before.trim().is_empty() {
                 blocks.push(ContentBlock::Text(TextBlock {
                     text: text_before.to_string(),
                 }));
             }
 
-            let after = &remaining[start + 7..]; // skip "[IMAGE:"
-            if let Some(end) = after.find(']') {
-                let src = &after[..end];
-                remaining = &after[end + 1..];
+            if let Some((src, after_marker)) = after.split_once(']') {
+                remaining = after_marker;
 
                 // Only handle data URIs (base64 encoded images)
                 if let Some(rest) = src.strip_prefix("data:")
-                    && let Some(semi) = rest.find(';')
+                    && let Some((mime, after_semi)) = rest.split_once(';')
+                    && let Some(b64) = after_semi.strip_prefix("base64,")
                 {
-                    let mime = &rest[..semi];
-                    let after_semi = &rest[semi + 1..];
-                    if let Some(b64) = after_semi.strip_prefix("base64,") {
-                        let format = Self::image_format_for_mime(mime);
-                        blocks.push(ContentBlock::Image(ImageWrapper {
-                            image: ImageBlock {
-                                format: format.to_string(),
-                                source: ImageSource {
-                                    bytes: b64.to_string(),
-                                },
+                    let format = Self::image_format_for_mime(mime);
+                    blocks.push(ContentBlock::Image(ImageWrapper {
+                        image: ImageBlock {
+                            format: format.to_string(),
+                            source: ImageSource {
+                                bytes: b64.to_string(),
                             },
-                        }));
-                        continue;
-                    }
+                        },
+                    }));
+                    continue;
                 }
                 // Non-data-uri image: just include as text reference
                 blocks.push(ContentBlock::Text(TextBlock {
@@ -2007,7 +2001,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the env lock serializes tests that change process environment, across awaits"
+    )]
     async fn chat_honors_disabled_ec2_metadata() {
         let _env_lock = env_lock();
         let dir = tempfile::tempdir().unwrap();
@@ -2036,7 +2033,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "the env lock serializes tests that change process environment, across awaits"
+    )]
     async fn environment_credentials_precede_disabled_imds() {
         let _env_lock = env_lock();
         let _ak = EnvGuard::set("AWS_ACCESS_KEY_ID", Some("FROM_ENV_WHILE_IMDS_DISABLED"));
