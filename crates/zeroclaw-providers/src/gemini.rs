@@ -10,7 +10,7 @@ pub(crate) mod sse;
 
 use crate::auth::AuthService;
 use crate::gemini::sse::SseParser;
-use crate::stream_guard::AbortOnDrop;
+use crate::stream_guard::{AbortOnDrop, finish_sse_stream};
 use crate::traits::{
     ChatMessage, ChatRequest as ProviderChatRequest, ChatResponse as ProviderChatResponse,
     ModelProvider, StreamChunk, StreamError, StreamEvent, StreamOptions, StreamResult, TokenUsage,
@@ -411,6 +411,8 @@ struct GeminiUsageMetadata {
 struct Candidate {
     #[serde(default)]
     content: Option<CandidateContent>,
+    #[serde(default, rename = "finishReason")]
+    finish_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1350,6 +1352,16 @@ impl GeminiModelProvider {
             GeminiAuth::OAuthToken(_) | GeminiAuth::ManagedOAuth => {
                 // OAuth tokens are scoped for the internal Code Assist API.
                 // The model is passed in the request body, not the URL path.
+                #[cfg(test)]
+                if let Ok(url) = tests::TEST_CLOUDCODE_BASE_URL.try_with(|test_base| {
+                    if stream {
+                        format!("{test_base}:streamGenerateContent?alt=sse")
+                    } else {
+                        format!("{test_base}:generateContent")
+                    }
+                }) {
+                    return url;
+                }
                 if stream {
                     format!("{CLOUDCODE_PA_ENDPOINT}:streamGenerateContent?alt=sse")
                 } else {
@@ -1551,8 +1563,14 @@ impl GeminiModelProvider {
 
         // Call loadCodeAssist
         let client = self.http_client();
+        #[cfg(test)]
+        let load_code_assist_url = tests::TEST_CLOUDCODE_BASE_URL
+            .try_with(|test_base| format!("{test_base}:loadCodeAssist"))
+            .unwrap_or_else(|_| LOAD_CODE_ASSIST_ENDPOINT.to_string());
+        #[cfg(not(test))]
+        let load_code_assist_url = LOAD_CODE_ASSIST_ENDPOINT;
         let response = client
-            .post(LOAD_CODE_ASSIST_ENDPOINT)
+            .post(load_code_assist_url)
             .bearer_auth(token)
             .json(&serde_json::json!({
                 "cloudaicompanionProject": project_seed_for_request,
@@ -1621,6 +1639,7 @@ impl GeminiModelProvider {
     /// Build the HTTP request for generateContent / streamGenerateContent.
     /// For OAuth, pass the resolved `oauth_token` and `project`.
     /// For API key, both are `None`.
+    #[cfg(test)]
     fn build_generate_content_request(
         &self,
         auth: &GeminiAuth,
@@ -2073,29 +2092,15 @@ impl GeminiModelProvider {
         )
     }
 
-    async fn send_generate_content_full(
+    async fn resolve_oauth_token_and_project(
         &self,
-        contents: Vec<Content>,
-        system_instruction: Option<Content>,
-        tools: Option<Vec<GeminiTool>>,
-        tool_config: Option<GeminiToolConfig>,
-        model: &str,
-        temperature: Option<f64>,
-        thinking_config: Option<ThinkingConfig>,
-    ) -> anyhow::Result<ProviderChatResponse> {
-        let auth = self.auth.as_ref().ok_or_else(Self::no_auth_error)?;
-
-        let oauth_state = match auth {
-            GeminiAuth::OAuthToken(state) => Some(state.clone()),
-            _ => None,
-        };
-
-        // For OAuth: get a valid (potentially refreshed) token and resolve project
-        let (mut oauth_token, mut project) = match auth {
+        auth: &GeminiAuth,
+    ) -> anyhow::Result<(Option<String>, Option<String>)> {
+        match auth {
             GeminiAuth::OAuthToken(state) => {
                 let token = Self::get_valid_oauth_token(state).await?;
                 let proj = self.resolve_oauth_project(&token).await?;
-                (Some(token), Some(proj))
+                Ok((Some(token), Some(proj)))
             }
             GeminiAuth::ManagedOAuth => {
                 let auth_service = self.auth_service.as_ref().ok_or_else(|| {
@@ -2118,9 +2123,12 @@ impl GeminiModelProvider {
                     .ok_or_else(|| {
                         ::zeroclaw_log::record!(
                             ERROR,
-                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                                .with_attrs(::serde_json::json!({"oauth_provider": "gemini"})),
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Reject
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"oauth_provider": "gemini"})),
                             "gemini: auth profile not found"
                         );
                         anyhow::Error::msg(
@@ -2128,42 +2136,55 @@ impl GeminiModelProvider {
                         )
                     })?;
                 let proj = self.resolve_oauth_project(&token).await?;
-                (Some(token), Some(proj))
+                Ok((Some(token), Some(proj)))
             }
-            _ => (None, None),
+            _ => Ok((None, None)),
+        }
+    }
+
+    async fn send_generate_content_http(
+        &self,
+        client: &Client,
+        auth: &GeminiAuth,
+        request: &GenerateContentRequest,
+        model: &str,
+        stream: bool,
+    ) -> Result<reqwest::Response, GenerateContentHttpError> {
+        let oauth_state = match auth {
+            GeminiAuth::OAuthToken(state) => Some(state.clone()),
+            _ => None,
         };
 
-        let request = self.generate_content_body_full(
-            contents,
-            system_instruction,
-            tools,
-            tool_config,
-            temperature,
-            thinking_config,
-        );
+        let (mut oauth_token, mut project) = self
+            .resolve_oauth_token_and_project(auth)
+            .await
+            .map_err(GenerateContentHttpError::Other)?;
 
-        let url = Self::build_generate_content_url_with_base(&self.base_url, model, auth, false);
+        let url = Self::build_generate_content_url_with_base(&self.base_url, model, auth, stream);
 
         let mut response = self
-            .build_generate_content_request(
+            .build_generate_content_request_with_client(
+                client,
                 auth,
                 &url,
-                &request,
+                request,
                 model,
                 true,
                 project.as_deref(),
                 oauth_token.as_deref(),
-            )?
+            )
+            .map_err(GenerateContentHttpError::Other)?
             .send()
-            .await?;
+            .await
+            .map_err(GenerateContentHttpError::Transport)?;
 
         if !response.status().is_success() {
             let status = response.status();
             let error_text = response.text().await.unwrap_or_default();
 
             if auth.is_oauth() && Self::should_rotate_oauth_on_error(status, &error_text) {
-                // For CLI OAuth: rotate credentials
-                // For ManagedOAuth: AuthService handles refresh, just retry
+                // For CLI OAuth: rotate credentials and refresh project lookup.
+                // For ManagedOAuth: AuthService handles refresh, just retry.
                 let can_retry = match auth {
                     GeminiAuth::OAuthToken(_) => {
                         if let Some(state) = oauth_state.as_ref() {
@@ -2172,71 +2193,37 @@ impl GeminiModelProvider {
                             false
                         }
                     }
-                    GeminiAuth::ManagedOAuth => true, // AuthService refreshes automatically
+                    GeminiAuth::ManagedOAuth => true,
                     _ => false,
                 };
 
                 if can_retry {
-                    // Re-fetch token (may be refreshed)
-                    let (new_token, new_project) = match auth {
-                        GeminiAuth::OAuthToken(state) => {
-                            let token = Self::get_valid_oauth_token(state).await?;
-                            let proj = self.resolve_oauth_project(&token).await?;
-                            (token, proj)
-                        }
-                        GeminiAuth::ManagedOAuth => {
-                            let Some(auth_service) = self.auth_service.as_ref() else {
-                                return Err(anyhow::Error::msg(
-                                    "Gemini managed OAuth requires an auth service",
-                                ));
-                            };
-                            let token = auth_service
-                                .get_valid_gemini_access_token(
-                                    self.auth_profile_override.as_deref(),
-                                    self.oauth_client_id.as_deref().unwrap_or(""),
-                                    self.oauth_client_secret.as_deref().unwrap_or(""),
-                                )
-                                .await?
-                                .ok_or_else(|| {
-                                    ::zeroclaw_log::record!(
-                                        ERROR,
-                                        ::zeroclaw_log::Event::new(
-                                            module_path!(),
-                                            ::zeroclaw_log::Action::Reject
-                                        )
-                                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                                        .with_attrs(
-                                            ::serde_json::json!({"oauth_provider": "gemini"})
-                                        ),
-                                        "gemini: auth profile not found"
-                                    );
-                                    anyhow::Error::msg("Gemini auth profile not found")
-                                })?;
-                            let proj = self.resolve_oauth_project(&token).await?;
-                            (token, proj)
-                        }
-                        _ => {
-                            return Err(anyhow::Error::msg(
-                                "Gemini retry reached a non-refreshable authentication mode",
-                            ));
-                        }
-                    };
-                    oauth_token = Some(new_token);
-                    project = Some(new_project);
+                    let (new_token, new_project) = self
+                        .resolve_oauth_token_and_project(auth)
+                        .await
+                        .map_err(GenerateContentHttpError::Other)?;
+                    oauth_token = new_token;
+                    project = new_project;
                     response = self
-                        .build_generate_content_request(
+                        .build_generate_content_request_with_client(
+                            client,
                             auth,
                             &url,
-                            &request,
+                            request,
                             model,
                             true,
                             project.as_deref(),
                             oauth_token.as_deref(),
-                        )?
+                        )
+                        .map_err(GenerateContentHttpError::Other)?
                         .send()
-                        .await?;
+                        .await
+                        .map_err(GenerateContentHttpError::Transport)?;
                 } else {
-                    anyhow::bail!("Gemini API error ({status}): {error_text}");
+                    return Err(GenerateContentHttpError::HttpStatus {
+                        status,
+                        body: error_text,
+                    });
                 }
             } else if auth.is_oauth()
                 && Self::should_retry_oauth_without_generation_config(status, &error_text)
@@ -2248,19 +2235,25 @@ impl GeminiModelProvider {
                     "Gemini OAuth internal endpoint rejected generationConfig; retrying without generationConfig"
                 );
                 response = self
-                    .build_generate_content_request(
+                    .build_generate_content_request_with_client(
+                        client,
                         auth,
                         &url,
-                        &request,
+                        request,
                         model,
                         false,
                         project.as_deref(),
                         oauth_token.as_deref(),
-                    )?
+                    )
+                    .map_err(GenerateContentHttpError::Other)?
                     .send()
-                    .await?;
+                    .await
+                    .map_err(GenerateContentHttpError::Transport)?;
             } else {
-                anyhow::bail!("Gemini API error ({status}): {error_text}");
+                return Err(GenerateContentHttpError::HttpStatus {
+                    status,
+                    body: error_text,
+                });
             }
         }
 
@@ -2277,27 +2270,73 @@ impl GeminiModelProvider {
                     "Gemini OAuth internal endpoint rejected generationConfig; retrying without generationConfig"
                 );
                 response = self
-                    .build_generate_content_request(
+                    .build_generate_content_request_with_client(
+                        client,
                         auth,
                         &url,
-                        &request,
+                        request,
                         model,
                         false,
                         project.as_deref(),
                         oauth_token.as_deref(),
-                    )?
+                    )
+                    .map_err(GenerateContentHttpError::Other)?
                     .send()
-                    .await?;
+                    .await
+                    .map_err(GenerateContentHttpError::Transport)?;
             } else {
-                anyhow::bail!("Gemini API error ({status}): {error_text}");
+                return Err(GenerateContentHttpError::HttpStatus {
+                    status,
+                    body: error_text,
+                });
             }
         }
 
         if !response.status().is_success() {
             let status = response.status();
             let error_text = response.text().await.unwrap_or_default();
-            anyhow::bail!("Gemini API error ({status}): {error_text}");
+            return Err(GenerateContentHttpError::HttpStatus {
+                status,
+                body: error_text,
+            });
         }
+
+        Ok(response)
+    }
+
+    async fn send_generate_content_full(
+        &self,
+        contents: Vec<Content>,
+        system_instruction: Option<Content>,
+        tools: Option<Vec<GeminiTool>>,
+        tool_config: Option<GeminiToolConfig>,
+        model: &str,
+        temperature: Option<f64>,
+        thinking_config: Option<ThinkingConfig>,
+    ) -> anyhow::Result<ProviderChatResponse> {
+        let auth = self.auth.as_ref().ok_or_else(Self::no_auth_error)?;
+
+        let request = self.generate_content_body_full(
+            contents,
+            system_instruction,
+            tools,
+            tool_config,
+            temperature,
+            thinking_config,
+        );
+
+        let client = self.http_client();
+        let response = match self
+            .send_generate_content_http(&client, auth, &request, model, false)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(GenerateContentHttpError::HttpStatus { status, body }) => {
+                anyhow::bail!("Gemini API error ({status}): {body}");
+            }
+            Err(GenerateContentHttpError::Transport(err)) => return Err(err.into()),
+            Err(GenerateContentHttpError::Other(err)) => return Err(err),
+        };
 
         let result: GenerateContentResponse = response.json().await?;
         if let Some(err) = &result.error {
@@ -2394,70 +2433,6 @@ impl GeminiModelProvider {
         let client = self.stream_http_client();
         let idle_timeout = Duration::from_secs(self.timeout_secs.max(MIN_STREAM_IDLE_TIMEOUT_SECS));
 
-        let (oauth_token, project) = match auth {
-            GeminiAuth::OAuthToken(state) => match Self::get_valid_oauth_token(state).await {
-                Ok(token) => match self.resolve_oauth_project(&token).await {
-                    Ok(proj) => (Some(token), Some(proj)),
-                    Err(err) => {
-                        let _ = tx
-                            .send(Err(StreamError::ModelProvider(err.to_string())))
-                            .await;
-                        return;
-                    }
-                },
-                Err(err) => {
-                    let _ = tx
-                        .send(Err(StreamError::ModelProvider(err.to_string())))
-                        .await;
-                    return;
-                }
-            },
-            GeminiAuth::ManagedOAuth => {
-                let Some(auth_service) = self.auth_service.as_ref() else {
-                    let _ = tx
-                        .send(Err(StreamError::ModelProvider(
-                            "ManagedOAuth requires auth_service".into(),
-                        )))
-                        .await;
-                    return;
-                };
-                let token = match auth_service
-                    .get_valid_gemini_access_token(
-                        self.auth_profile_override.as_deref(),
-                        self.oauth_client_id.as_deref().unwrap_or(""),
-                        self.oauth_client_secret.as_deref().unwrap_or(""),
-                    )
-                    .await
-                {
-                    Ok(Some(t)) => t,
-                    Ok(None) => {
-                        let _ = tx
-                            .send(Err(StreamError::ModelProvider(
-                                "Gemini auth profile not found. Run `zeroclaw auth login --model-provider gemini`.".into(),
-                            )))
-                            .await;
-                        return;
-                    }
-                    Err(err) => {
-                        let _ = tx
-                            .send(Err(StreamError::ModelProvider(err.to_string())))
-                            .await;
-                        return;
-                    }
-                };
-                match self.resolve_oauth_project(&token).await {
-                    Ok(proj) => (Some(token), Some(proj)),
-                    Err(err) => {
-                        let _ = tx
-                            .send(Err(StreamError::ModelProvider(err.to_string())))
-                            .await;
-                        return;
-                    }
-                }
-            }
-            GeminiAuth::ExplicitKey(_) => (None, None),
-        };
-
         let tool_instructions = if let Some(ref tool_specs) = tools
             && !tool_specs.is_empty()
             && !self.native_tools_enabled
@@ -2501,89 +2476,34 @@ impl GeminiModelProvider {
             temperature,
             thinking_config,
         );
-        let url = Self::build_generate_content_url_with_base(&self.base_url, &model, auth, true);
-        let req = match self.build_generate_content_request_with_client(
-            &client,
-            auth,
-            &url,
-            &body,
-            &model,
-            true,
-            project.as_deref(),
-            oauth_token.as_deref(),
-        ) {
-            Ok(r) => r,
-            Err(err) => {
+
+        let response = match self
+            .send_generate_content_http(&client, auth, &body, &model, true)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(GenerateContentHttpError::HttpStatus { status, body }) => {
+                let _ = tx
+                    .send(Err(StreamError::HttpStatus {
+                        status: status.as_u16(),
+                        message: body,
+                    }))
+                    .await;
+                return;
+            }
+            Err(GenerateContentHttpError::Transport(err)) => {
+                let _ = tx
+                    .send(Err(classify_reqwest_stream_error(err.into())))
+                    .await;
+                return;
+            }
+            Err(GenerateContentHttpError::Other(err)) => {
                 let _ = tx
                     .send(Err(StreamError::ModelProvider(err.to_string())))
                     .await;
                 return;
             }
         };
-
-        let mut response = match req.send().await {
-            Ok(resp) => resp,
-            Err(err) => {
-                let _ = tx
-                    .send(Err(classify_reqwest_stream_error(err.into())))
-                    .await;
-                return;
-            }
-        };
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let message = response.text().await.unwrap_or_default();
-            let is_oauth = matches!(auth, GeminiAuth::OAuthToken(_) | GeminiAuth::ManagedOAuth);
-            if is_oauth && Self::should_retry_oauth_without_generation_config(status, &message) {
-                let retry_req = match self.build_generate_content_request_with_client(
-                    &client,
-                    auth,
-                    &url,
-                    &body,
-                    &model,
-                    false,
-                    project.as_deref(),
-                    oauth_token.as_deref(),
-                ) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        let _ = tx
-                            .send(Err(StreamError::ModelProvider(err.to_string())))
-                            .await;
-                        return;
-                    }
-                };
-                response = match retry_req.send().await {
-                    Ok(resp) => resp,
-                    Err(err) => {
-                        let _ = tx
-                            .send(Err(classify_reqwest_stream_error(err.into())))
-                            .await;
-                        return;
-                    }
-                };
-                if !response.status().is_success() {
-                    let retry_status = response.status().as_u16();
-                    let retry_message = response.text().await.unwrap_or_default();
-                    let _ = tx
-                        .send(Err(StreamError::HttpStatus {
-                            status: retry_status,
-                            message: retry_message,
-                        }))
-                        .await;
-                    return;
-                }
-            } else {
-                let _ = tx
-                    .send(Err(StreamError::HttpStatus {
-                        status: status.as_u16(),
-                        message,
-                    }))
-                    .await;
-                return;
-            }
-        }
 
         let mut byte_stream = response.bytes_stream();
         let mut parser = SseParser::new();
@@ -2632,6 +2552,11 @@ impl GeminiModelProvider {
             }
         }
 
+        if !state.saw_terminal_signal {
+            finish_sse_stream(&tx, false, "finishReason").await;
+            return;
+        }
+
         if !state.flush_thought(&tx).await {
             return;
         }
@@ -2642,8 +2567,17 @@ impl GeminiModelProvider {
             return;
         }
 
-        let _ = tx.send(Ok(StreamEvent::Final)).await;
+        finish_sse_stream(&tx, true, "finishReason").await;
     }
+}
+
+enum GenerateContentHttpError {
+    HttpStatus {
+        status: reqwest::StatusCode,
+        body: String,
+    },
+    Transport(reqwest::Error),
+    Other(anyhow::Error),
 }
 
 fn classify_reqwest_stream_error(err: anyhow::Error) -> StreamError {
@@ -2663,6 +2597,7 @@ struct GenerateContentStreamState {
     pending_thought_sig: Option<String>,
     emitted_reasoning: bool,
     seen_tool_call_ids: HashSet<String>,
+    saw_terminal_signal: bool,
 }
 
 impl GenerateContentStreamState {
@@ -2700,7 +2635,11 @@ impl GenerateContentStreamState {
         tx: &tokio::sync::mpsc::Sender<StreamResult<StreamEvent>>,
     ) -> bool {
         let trimmed = data.trim();
-        if trimmed.is_empty() || trimmed == "[DONE]" {
+        if trimmed.is_empty() {
+            return true;
+        }
+        if trimmed == "[DONE]" {
+            self.saw_terminal_signal = true;
             return true;
         }
         let parsed: GenerateContentResponse = match serde_json::from_str(trimmed) {
@@ -2727,12 +2666,18 @@ impl GenerateContentStreamState {
             self.last_usage = Some(usage);
         }
 
-        let Some(parts) = effective
-            .candidates
-            .and_then(|c| c.into_iter().next())
-            .and_then(|c| c.content)
-            .map(|c| c.parts)
-        else {
+        let Some(candidate) = effective.candidates.and_then(|c| c.into_iter().next()) else {
+            return true;
+        };
+        if candidate
+            .finish_reason
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|r| !r.is_empty() && r != "FINISH_REASON_UNSPECIFIED")
+        {
+            self.saw_terminal_signal = true;
+        }
+        let Some(parts) = candidate.content.map(|c| c.parts) else {
             return true;
         };
 
@@ -3132,6 +3077,7 @@ pub(crate) mod tests {
 
     // Scope the API endpoint override to the chat call under test.
     tokio::task_local! { pub(crate) static TEST_BASE_URL: String; }
+    tokio::task_local! { pub(crate) static TEST_CLOUDCODE_BASE_URL: String; }
 
     pub(crate) async fn delayed_generate_content_server(expected_requests: u64) -> MockServer {
         let server = MockServer::start().await;
@@ -5221,7 +5167,7 @@ pub(crate) mod tests {
         let sse_body = concat!(
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"Thinking...\"}]}}]}\n\n",
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello \"}]}}]}\n\n",
-            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"world!\"},{\"functionCall\":{\"id\":\"fc_1\",\"name\":\"ping\",\"args\":{}},\"thoughtSignature\":\"sig-stream\"}]}}],\"usageMetadata\":{\"promptTokenCount\":40,\"candidatesTokenCount\":12,\"cachedContentTokenCount\":10}}\n\n",
+            "data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"world!\"},{\"functionCall\":{\"id\":\"fc_1\",\"name\":\"ping\",\"args\":{}},\"thoughtSignature\":\"sig-stream\"}]}}],\"usageMetadata\":{\"promptTokenCount\":40,\"candidatesTokenCount\":12,\"cachedContentTokenCount\":10}}\n\n",
         );
 
         Mock::given(method("POST"))
@@ -5297,7 +5243,7 @@ pub(crate) mod tests {
         let sse_body = concat!(
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"Step 1\",\"thoughtSignature\":\"sig-1\"}]}}]}\n\n",
             "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"Step 2\",\"thoughtSignature\":\"sig-2\"}]}}]}\n\n",
-            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Done\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"Done\"}]}}]}\n\n",
         );
 
         Mock::given(method("POST"))
@@ -5376,5 +5322,188 @@ pub(crate) mod tests {
         );
         assert!(chunks.iter().any(|c| c.delta == "Done"));
         assert!(chunks.last().is_some_and(|c| c.is_final));
+    }
+
+    #[tokio::test]
+    async fn generate_content_sse_truncation_without_finish_reason_errors_without_final() {
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // Body ends cleanly after a complete SSE frame, but without any terminal
+        // `finishReason` (simulating a proxy closing the stream mid-answer).
+        let truncated_sse = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Partial answer\"}]}}]}\n\n";
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1beta/models/gemini-4-hydrogen:streamGenerateContent",
+            ))
+            .and(query_param("alt", "sse"))
+            .and(header("x-goog-api-key", "stream-key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(truncated_sse),
+            )
+            .mount(&server)
+            .await;
+
+        let base_url = format!("{}/v1beta", server.uri());
+        let provider = GeminiModelProvider::builder("default")
+            .base_url(Some(&base_url))
+            .api_key(Some("stream-key"))
+            .build();
+
+        let messages = vec![ChatMessage::user("Tell me a story")];
+        let events: Vec<_> = provider
+            .stream_chat(
+                ProviderChatRequest::new(&messages),
+                "gemini-4-hydrogen",
+                None,
+                StreamOptions::new(true),
+            )
+            .collect()
+            .await;
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Ok(StreamEvent::TextDelta(c)) if c.delta == "Partial answer")),
+            "expected partial text delta before truncation: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Ok(StreamEvent::Final))),
+            "truncated SSE stream must not emit Final: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(Err(StreamError::Http(msg)))
+                    if msg.contains("truncated") && msg.contains("finishReason")
+            ),
+            "expected truncation StreamError::Http, got: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn generate_content_sse_rotates_oauth_credential_and_refreshes_project_on_429() {
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        // First credential resolves project-1, second resolves project-2.
+        Mock::given(method("POST"))
+            .and(path("/v1internal:loadCodeAssist"))
+            .and(header("authorization", "Bearer test-oauth-cred-1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"cloudaicompanionProject": "project-1"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1internal:loadCodeAssist"))
+            .and(header("authorization", "Bearer test-oauth-cred-2"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"cloudaicompanionProject": "project-2"})),
+            )
+            .mount(&server)
+            .await;
+
+        // First credential returns 429 RESOURCE_EXHAUSTED on streaming;
+        // second credential verifies refreshed project-2 and succeeds.
+        struct RotatedStreamResponder;
+        impl Respond for RotatedStreamResponder {
+            fn respond(&self, req: &Request) -> ResponseTemplate {
+                let auth = req
+                    .headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                if auth == "Bearer test-oauth-cred-1" {
+                    assert_eq!(body["project"], "project-1");
+                    ResponseTemplate::new(429).set_body_string("RESOURCE_EXHAUSTED")
+                } else {
+                    assert_eq!(auth, "Bearer test-oauth-cred-2");
+                    assert_eq!(body["project"], "project-2");
+                    let sse = "data: {\"response\":{\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"Rotated OK\"}]}}]}}\n\n";
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(sse)
+                }
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/v1internal:streamGenerateContent"))
+            .and(query_param("alt", "sse"))
+            .respond_with(RotatedStreamResponder)
+            .mount(&server)
+            .await;
+
+        let future_expiry_ms = (chrono::Utc::now() + chrono::Duration::hours(1)).timestamp_millis();
+        let tmp = tempfile::tempdir().unwrap();
+        let cred1_path = tmp.path().join("oauth_creds_1.json");
+        let cred2_path = tmp.path().join("oauth_creds_2.json");
+        std::fs::write(
+            &cred1_path,
+            json!({
+                "access_token": "test-oauth-cred-1",
+                "expiry_date": future_expiry_ms
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &cred2_path,
+            json!({
+                "access_token": "test-oauth-cred-2",
+                "expiry_date": future_expiry_ms
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let state = Arc::new(tokio::sync::Mutex::new(OAuthTokenState {
+            access_token: "test-oauth-cred-1".to_string(),
+            refresh_token: None,
+            client_id: None,
+            client_secret: None,
+            expiry_millis: Some(future_expiry_ms),
+        }));
+        let mut provider = test_model_provider(Some(GeminiAuth::OAuthToken(state)));
+        provider.oauth_cred_paths = vec![cred1_path, cred2_path];
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let cloudcode_base = format!("{}/v1internal", server.uri());
+        TEST_CLOUDCODE_BASE_URL
+            .scope(
+                cloudcode_base,
+                provider.pump_stream_events(
+                    vec![ChatMessage::user("Hello")],
+                    None,
+                    None,
+                    "gemini-2.5-flash".to_string(),
+                    None,
+                    StreamOptions::new(true),
+                    tx,
+                ),
+            )
+            .await;
+
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev.expect("rotated stream event should succeed"));
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::TextDelta(c) if c.delta == "Rotated OK")),
+            "expected rotated credential response: {events:?}"
+        );
+        assert!(matches!(events.last(), Some(StreamEvent::Final)));
     }
 }
