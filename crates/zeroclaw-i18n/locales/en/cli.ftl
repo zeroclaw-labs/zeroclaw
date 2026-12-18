@@ -1826,6 +1826,7 @@ rpc-auth-first-call-initialize = First call must be 'initialize'
 rpc-auth-revalidation-due = Credential revalidation due: re-initialize to revalidate
 rpc-auth-pairing-revoked = Pairing token revoked: re-pair and re-initialize
 
+cron-manual-unavailable = Scheduled task {$id} is unavailable or already running.
 cron-agent-job-failed = The scheduled task could not be completed. Please try again or ask an administrator to check the logs.
 
 # Principal-owned delegation

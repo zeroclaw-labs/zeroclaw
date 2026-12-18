@@ -29,9 +29,9 @@ const TRUNCATED_OUTPUT_MARKER: &str = "\n...[truncated]";
 static CRON_PROCESS_LOCK_OWNER: OnceLock<String> = OnceLock::new();
 
 // A process-owned token is only safe to preserve during startup recovery while
-// its manual-run guard is still alive. The database cannot represent that
-// distinction, so keep the live set in process memory and fail closed for any
-// current-process token whose guard has terminated.
+// its owning guard is alive or execution may still have external effects. The
+// database cannot represent that distinction, so the process-local set is the
+// authority for preserving a claim during same-process recovery.
 static LIVE_AGENT_CLAIM_TOKENS: LazyLock<Mutex<HashSet<(std::path::PathBuf, String, String)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -568,17 +568,16 @@ pub fn rename_jobs_by_agent(config: &Config, from: &str, to: &str) -> Result<usi
     Ok(changed)
 }
 
-/// The agent a job executes under and is cleaned up by: its stored alias when
-/// that names an ENABLED configured agent, otherwise the single enabled agent
-/// claiming the id through `[agents.<x>].cron_jobs`. A stored alias is not
-/// re-checked against live `cron_jobs` membership (a declarative move is
-/// reconciled by sync, not here), but a disabled agent runs nothing through
-/// either arm — otherwise ownership recovery, which stamps a then-enabled
-/// claimant onto the row, would turn a job that is refused today into one
-/// that keeps running after its agent is disabled. Because the fallback is the
-/// same unique-claimant rule recovery and declarative sync apply, a job that
-/// recovery leaves unowned is not executed under an arbitrary claimant.
+/// Resolve execution authority from the canonical config. Declarative jobs use
+/// the unique enabled config claimant; an imperative job uses its enabled
+/// stored owner, falling back to a unique claimant for legacy unowned rows.
 pub fn resolve_owning_agent<'a>(config: &'a Config, job: &CronJob) -> Option<&'a str> {
+    // Declarative membership belongs to the live config, never to a stored
+    // alias from an older reconciliation. A stale or contested owner must not
+    // acquire execution authority merely because it remains enabled.
+    if job.source == "declarative" {
+        return config.agent_for_cron_job(&job.id);
+    }
     if !job.agent_alias.is_empty()
         && let Some((alias, agent)) = config.agents.get_key_value(job.agent_alias.as_str())
         && agent.enabled
@@ -1144,6 +1143,44 @@ pub fn claim_job(config: &Config, job_id: &str, now: DateTime<Utc>) -> Result<bo
             .context("Failed to claim cron job for execution")?;
         Ok(claimed == 1)
     })
+}
+
+/// Claim a scheduled job with a process-owned execution token.
+///
+/// Unlike the legacy unqualified claim, this token stays in the live registry
+/// until its owner releases it, so concurrent startup recovery cannot reclaim
+/// work that is still in flight. Selection and admission remain the caller's
+/// responsibility.
+pub(crate) fn claim_scheduled_job_with_token(
+    config: &Config,
+    job_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<String>> {
+    let lock_token = new_agent_lock_token();
+    register_live_agent_claim(config, job_id, &lock_token);
+    let result = with_initialized_connection(config, |conn| {
+        let claimed = conn
+            .execute(
+                "UPDATE cron_jobs SET locked_at = ?1, lock_token = ?2 \
+                 WHERE id = ?3 AND locked_at IS NULL",
+                params![now.to_rfc3339(), lock_token, job_id],
+            )
+            .context("Failed to claim scheduled cron job for execution")?;
+        Ok((claimed == 1).then(|| lock_token.clone()))
+    });
+    match result {
+        Ok(Some(token)) => Ok(Some(token)),
+        Ok(None) => {
+            finish_agent_claim(config, job_id, &lock_token);
+            Ok(None)
+        }
+        Err(error) => {
+            // Opening the DB or executing its UPDATE failed; its commit state
+            // may be ambiguous. Leave the token live until process restart so
+            // same-process recovery cannot release a possibly acquired claim.
+            Err(error)
+        }
+    }
 }
 
 /// Claim a job only while it is still owned by `agent_alias`.
@@ -3435,6 +3472,83 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_token_survives_recovery_and_fences_stale_release() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_job(&config, "test-agent", "*/5 * * * *", "echo ok").unwrap();
+        let first = claim_scheduled_job_with_token(&config, &job.id, Utc::now())
+            .unwrap()
+            .unwrap();
+        assert!(
+            claim_scheduled_job_with_token(&config, &job.id, Utc::now())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(clear_stale_locks(&config).unwrap(), 0);
+        assert!(release_job_for_token(&config, &job.id, &first).unwrap());
+        let second = claim_scheduled_job_with_token(&config, &job.id, Utc::now())
+            .unwrap()
+            .unwrap();
+        assert!(!release_job_for_token(&config, &job.id, &first).unwrap());
+        assert_eq!(clear_stale_locks(&config).unwrap(), 0);
+        assert!(release_job_for_token(&config, &job.id, &second).unwrap());
+    }
+
+    #[test]
+    fn scheduled_claim_recovers_after_owner_process_exit() {
+        const CHILD: &str = "ZEROCLAW_TEST_CRON_CLAIM_CHILD";
+        const JOB: &str = "ZEROCLAW_TEST_CRON_CLAIM_JOB";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let config = Config {
+                data_dir: std::path::PathBuf::from(dir),
+                ..Config::default()
+            };
+            let id = std::env::var(JOB).unwrap();
+            let token = claim_scheduled_job_with_token(&config, &id, Utc::now())
+                .unwrap()
+                .expect("child must claim the scheduled job");
+            assert_eq!(clear_stale_locks(&config).unwrap(), 0);
+            // The claim's process-local registration vanishes when this child
+            // exits; no in-process cleanup runs for this deliberately raw token.
+            assert!(!token.is_empty());
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_job(&config, "test-agent", "*/5 * * * *", "echo ok").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::scheduled_claim_recovers_after_owner_process_exit",
+                "--nocapture",
+            ])
+            .env(CHILD, &config.data_dir)
+            .env(JOB, &job.id)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "child test was not executed"
+        );
+        assert!(
+            claim_scheduled_job_with_token(&config, &job.id, Utc::now())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(clear_stale_locks(&config).unwrap(), 1);
+        let recovered = claim_scheduled_job_with_token(&config, &job.id, Utc::now())
+            .unwrap()
+            .expect("new process can claim after recovery");
+        assert!(release_job_for_token(&config, &job.id, &recovered).unwrap());
+    }
+
+    #[test]
     fn clear_stale_locks_serializes_new_agent_claims() {
         let tmp = TempDir::new().unwrap();
         let config = std::sync::Arc::new(test_config(&tmp));
@@ -4735,6 +4849,42 @@ mod tests {
             runs.len(),
             1,
             "the well-formed job is still recovered: {runs:?}"
+        );
+    }
+
+    #[test]
+    fn declarative_execution_owner_is_resolved_from_live_membership() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        claim_job_in_config(&mut config, "agent-a", true, &["daily-report"]);
+        let decls = decls_map(vec![make_shell_decl(
+            "daily-report",
+            "0 2 * * *",
+            "echo report",
+        )]);
+        config.cron = decls.clone();
+        sync_declarative_jobs(&config, &decls).unwrap();
+        let job = get_job(&config, "daily-report").unwrap();
+        assert_eq!(job.agent_alias, "agent-a");
+        assert_eq!(resolve_owning_agent(&config, &job), Some("agent-a"));
+
+        // The old stored alias is still enabled. New membership must still win.
+        config.agents.get_mut("agent-a").unwrap().cron_jobs.clear();
+        claim_job_in_config(&mut config, "agent-b", true, &["daily-report"]);
+        assert_eq!(resolve_owning_agent(&config, &job), Some("agent-b"));
+        assert!(config.agents.get("agent-a").unwrap().enabled);
+        claim_job_in_config(&mut config, "agent-a", true, &["daily-report"]);
+        assert_eq!(
+            resolve_owning_agent(&config, &job),
+            None,
+            "contested membership is not authority"
+        );
+        config.agents.get_mut("agent-b").unwrap().enabled = false;
+        config.agents.get_mut("agent-a").unwrap().cron_jobs.clear();
+        assert_eq!(
+            resolve_owning_agent(&config, &job),
+            None,
+            "disabled or absent ownership fails closed"
         );
     }
 
