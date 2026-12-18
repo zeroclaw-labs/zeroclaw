@@ -1303,6 +1303,7 @@ cli-auth-gemini-imported = Imported Gemini auth profile from {$path}
 cli-auth-gemini-device-code-started = Google/Gemini device-code login started.
 cli-auth-gemini-open-oauth-url = Open this Google/Gemini OAuth URL in your browser and authorize access:
 cli-auth-gemini-no-pending-login = No pending Gemini login found. Run `zeroclaw auth login --model-provider gemini` first.
+cli-auth-gemini-per-user-quota-no-device-code = Gemini `per_user_quota` OAuth requires the browser PKCE + RFC 9449 DPoP flow (Google's device-code grant does not support DPoP key binding). Run `zeroclaw auth login --model-provider gemini --profile {$profile}` without `--device-code`, or use `zeroclaw auth paste-redirect --model-provider gemini --profile {$profile}` on headless hosts.
 cli-auth-gemini-personal-account-warning =
     ================================================================================
     WARNING: PERSONAL GOOGLE ACCOUNTS DO NOT WORK WITH CODE ASSIST LOGIN

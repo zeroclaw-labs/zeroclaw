@@ -2774,6 +2774,8 @@ mod tests {
                     token_type: Some("Bearer".into()),
                     scope: None,
                     dpop_private_key_pkcs8: None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
                 },
                 Some("test-account".into()),
                 true,

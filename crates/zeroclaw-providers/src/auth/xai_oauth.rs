@@ -346,6 +346,8 @@ async fn parse_token_response(response: reqwest::Response) -> Result<TokenSet> {
         token_type: parsed.token_type.or_else(|| Some("Bearer".into())),
         scope: parsed.scope,
         dpop_private_key_pkcs8: None,
+        oauth_client_id: None,
+        oauth_client_secret: None,
     })
 }
 
@@ -521,6 +523,8 @@ async fn import_grok_auth_profile_inner(
         token_type: Some("Bearer".to_string()),
         scope: None,
         dpop_private_key_pkcs8: None,
+        oauth_client_id: None,
+        oauth_client_secret: None,
     };
     let account_id = entry
         .email

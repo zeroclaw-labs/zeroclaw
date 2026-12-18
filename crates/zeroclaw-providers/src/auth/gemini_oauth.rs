@@ -219,6 +219,8 @@ fn parse_token_response(
             .or_else(|| Some(default_token_type.into())),
         scope: token_response.scope,
         dpop_private_key_pkcs8: dpop.map(DpopKeyPair::to_pkcs8_b64),
+        oauth_client_id: None,
+        oauth_client_secret: None,
     })
 }
 
@@ -412,6 +414,8 @@ pub async fn poll_device_code_tokens(
                 token_type: token_response.token_type.or_else(|| Some("Bearer".into())),
                 scope: token_response.scope,
                 dpop_private_key_pkcs8: None,
+                oauth_client_id: None,
+                oauth_client_secret: None,
             });
         }
 
@@ -676,6 +680,28 @@ pub fn extract_account_email_from_id_token(id_token: &str) -> Option<String> {
     payload.email
 }
 
+/// Extract the issuing OAuth `client_id` from a Google ID token's `aud` or `azp` claim.
+pub fn extract_client_id_from_id_token(id_token: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct IdTokenClientClaims {
+        #[serde(default)]
+        aud: Option<String>,
+        #[serde(default)]
+        azp: Option<String>,
+    }
+
+    let payload_b64 = id_token.split('.').nth(1)?;
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .ok()?;
+    let claims: IdTokenClientClaims = serde_json::from_slice(&payload).ok()?;
+    claims
+        .aud
+        .or(claims.azp)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Import an existing Gemini OAuth credentials JSON file (for example
 /// `~/.gemini/oauth_creds.json` or an exported DPoP token set) into ZeroClaw's
 /// encrypted auth profile store and mark it as the active `gemini` profile.
@@ -684,11 +710,30 @@ pub async fn import_gemini_auth_profile(
     profile: &str,
     import_path: &std::path::Path,
 ) -> Result<()> {
+    import_gemini_auth_profile_with_fallback(auth_service, profile, import_path, None).await
+}
+
+/// Import an existing Gemini OAuth credentials JSON file, using an optional
+/// configured alias `fallback_client_id` when the file carries a `refresh_token`
+/// without embedded `client_id` or ID token `aud`/`azp`.
+pub async fn import_gemini_auth_profile_with_fallback(
+    auth_service: &super::AuthService,
+    profile: &str,
+    import_path: &std::path::Path,
+    fallback_client_id: Option<&str>,
+) -> Result<()> {
+    let fallback = non_empty(fallback_client_id).map(ToString::to_string);
     ::zeroclaw_log::scope!(
         model_provider_type: "gemini",
         model_provider_alias: profile,
         => async move {
-            import_gemini_auth_profile_inner(auth_service, profile, import_path).await
+            import_gemini_auth_profile_inner(
+                auth_service,
+                profile,
+                import_path,
+                fallback.as_deref(),
+            )
+            .await
         }
     )
     .await
@@ -698,6 +743,7 @@ async fn import_gemini_auth_profile_inner(
     auth_service: &super::AuthService,
     profile: &str,
     import_path: &std::path::Path,
+    fallback_client_id: Option<&str>,
 ) -> Result<()> {
     #[derive(Debug, Deserialize)]
     struct ImportedGeminiCreds {
@@ -706,6 +752,10 @@ async fn import_gemini_auth_profile_inner(
         refresh_token: Option<String>,
         #[serde(default, alias = "idToken")]
         id_token: Option<String>,
+        #[serde(default, alias = "clientId")]
+        client_id: Option<String>,
+        #[serde(default, alias = "clientSecret")]
+        client_secret: Option<String>,
         #[serde(default, alias = "expiryDate")]
         expiry_date: Option<i64>,
         #[serde(default)]
@@ -735,11 +785,7 @@ async fn import_gemini_auth_profile_inner(
         )
     })?;
 
-    let access_token = parsed
-        .access_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let access_token = non_empty(parsed.access_token.as_deref())
         .map(ToString::to_string)
         .ok_or_else(|| {
             anyhow::Error::msg(format!(
@@ -747,12 +793,31 @@ async fn import_gemini_auth_profile_inner(
                 import_path.display()
             ))
         })?;
+    let refresh_token = non_empty(parsed.refresh_token.as_deref()).map(ToString::to_string);
+    let id_token = non_empty(parsed.id_token.as_deref()).map(ToString::to_string);
 
-    let dpop_private_key_pkcs8 = parsed
-        .dpop_private_key_pkcs8
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let oauth_client_id = non_empty(parsed.client_id.as_deref())
+        .map(ToString::to_string)
+        .or_else(|| {
+            id_token
+                .as_deref()
+                .and_then(extract_client_id_from_id_token)
+        });
+    let oauth_client_secret = non_empty(parsed.client_secret.as_deref()).map(ToString::to_string);
+
+    if refresh_token.is_some()
+        && oauth_client_id.is_none()
+        && non_empty(fallback_client_id).is_none()
+    {
+        anyhow::bail!(
+            "Gemini auth file {} includes a `refresh_token` but has no `client_id` (nor ID token `aud`/`azp`), \
+             and `[providers.models.gemini.{profile}]` has no `oauth_client_id` configured. \
+             Include `client_id` in the imported file or set `providers.models.gemini.{profile}.oauth_client_id` first.",
+            import_path.display()
+        );
+    }
+
+    let dpop_private_key_pkcs8 = non_empty(parsed.dpop_private_key_pkcs8.as_deref())
         .map(|pkcs8| {
             DpopKeyPair::from_pkcs8_b64(pkcs8)
                 .context("Invalid `dpop_private_key_pkcs8` in Gemini auth import file")?;
@@ -760,65 +825,66 @@ async fn import_gemini_auth_profile_inner(
         })
         .transpose()?;
 
-    let expires_at = parsed
-        .expiry_date
-        .and_then(chrono::DateTime::<Utc>::from_timestamp_millis)
-        .or_else(|| {
-            parsed
-                .expires_at
-                .as_deref()
-                .or(parsed.expiry.as_deref())
-                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-                .map(|dt| dt.with_timezone(&Utc))
-        });
+    let explicit_expires_at = if let Some(ms) = parsed.expiry_date {
+        Some(
+            chrono::DateTime::<Utc>::from_timestamp_millis(ms).ok_or_else(|| {
+                anyhow::Error::msg(format!(
+                    "Invalid `expiry_date` timestamp ({ms}) in Gemini auth import file {}",
+                    import_path.display()
+                ))
+            })?,
+        )
+    } else if let Some(raw_exp) =
+        non_empty(parsed.expires_at.as_deref()).or_else(|| non_empty(parsed.expiry.as_deref()))
+    {
+        Some(
+            chrono::DateTime::parse_from_rfc3339(raw_exp)
+                .with_context(|| {
+                    format!(
+                        "Invalid RFC 3339 expiry ({raw_exp:?}) in Gemini auth import file {}",
+                        import_path.display()
+                    )
+                })?
+                .with_timezone(&Utc),
+        )
+    } else {
+        None
+    };
+
+    // If the imported file omits expiry metadata but includes a refresh token,
+    // mark the token as expired so the next credential lookup refreshes it
+    // instead of treating `None` as never-expiring.
+    let expires_at = match explicit_expires_at {
+        Some(dt) => Some(dt),
+        None if refresh_token.is_some() => Some(chrono::DateTime::<Utc>::UNIX_EPOCH),
+        None => None,
+    };
 
     let default_token_type = if dpop_private_key_pkcs8.is_some() {
         "DPoP"
     } else {
         "Bearer"
     };
-    let account_id = parsed
-        .email
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let account_id = non_empty(parsed.email.as_deref())
         .map(ToString::to_string)
         .or_else(|| {
-            parsed
-                .id_token
+            id_token
                 .as_deref()
                 .and_then(extract_account_email_from_id_token)
         });
 
     let token_set = TokenSet {
         access_token,
-        refresh_token: parsed
-            .refresh_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
-        id_token: parsed
-            .id_token
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
+        refresh_token,
+        id_token,
         expires_at,
-        token_type: parsed
-            .token_type
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        token_type: non_empty(parsed.token_type.as_deref())
             .map(ToString::to_string)
             .or_else(|| Some(default_token_type.to_string())),
-        scope: parsed
-            .scope
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
+        scope: non_empty(parsed.scope.as_deref()).map(ToString::to_string),
         dpop_private_key_pkcs8,
+        oauth_client_id,
+        oauth_client_secret,
     };
 
     auth_service
@@ -1062,6 +1128,8 @@ mod tests {
                 "access_token": "test-imported-token",
                 "refresh_token": "test-imported-refresh-token",
                 "id_token": id_token,
+                "client_id": "imported-desktop-client",
+                "client_secret": "imported-client-secret",
                 "expiry_date": (Utc::now() + chrono::Duration::hours(1)).timestamp_millis(),
                 "scope": GEMINI_PER_USER_QUOTA_SCOPES,
                 "dpop_private_key_pkcs8": dpop.to_pkcs8_b64()
@@ -1091,5 +1159,81 @@ mod tests {
             .unwrap()
             .expect("profile should exist");
         assert_eq!(profile.account_id.as_deref(), Some("ultra@example.com"));
+        let stored_tokens = profile.token_set.expect("token set");
+        assert_eq!(
+            stored_tokens.oauth_client_id.as_deref(),
+            Some("imported-desktop-client")
+        );
+        assert_eq!(
+            stored_tokens.oauth_client_secret.as_deref(),
+            Some("imported-client-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn import_gemini_auth_profile_validates_expiry_and_client_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_service = super::super::AuthService::new(dir.path(), true);
+
+        // 1. Refresh token without client_id (file, id_token, or fallback) is rejected.
+        let missing_client_file = dir.path().join("missing_client.json");
+        std::fs::write(
+            &missing_client_file,
+            serde_json::json!({
+                "access_token": "test-token",
+                "refresh_token": "test-refresh",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = import_gemini_auth_profile(&auth_service, "default", &missing_client_file)
+            .await
+            .expect_err("missing client_id with refresh_token must fail");
+        assert!(err.to_string().contains("client_id"));
+
+        // 2. Invalid RFC 3339 expiry is rejected instead of silently saved as None.
+        let bad_expiry_file = dir.path().join("bad_expiry.json");
+        std::fs::write(
+            &bad_expiry_file,
+            serde_json::json!({
+                "access_token": "test-token",
+                "refresh_token": "test-refresh",
+                "client_id": "client-1",
+                "expires_at": "not-a-timestamp",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = import_gemini_auth_profile(&auth_service, "default", &bad_expiry_file)
+            .await
+            .expect_err("invalid expires_at must fail");
+        assert!(err.to_string().contains("Invalid RFC 3339 expiry"));
+
+        // 3. Unknown expiry with a refresh_token marks the token as expired so
+        // the next credential lookup refreshes instead of treating it as perpetual.
+        let unknown_expiry_file = dir.path().join("unknown_expiry.json");
+        std::fs::write(
+            &unknown_expiry_file,
+            serde_json::json!({
+                "access_token": "test-stale-token",
+                "refresh_token": "test-refresh",
+                "client_id": "client-1",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        import_gemini_auth_profile(&auth_service, "stale", &unknown_expiry_file)
+            .await
+            .expect("missing expiry with refresh_token should import as refresh-needed");
+        let profile = auth_service
+            .get_gemini_profile(Some("stale"))
+            .await
+            .unwrap()
+            .expect("stale profile stored");
+        let tokens = profile.token_set.expect("token set");
+        assert!(
+            tokens.is_expiring_within(Duration::from_secs(60)),
+            "imported token with unknown expiry and refresh_token must trigger refresh"
+        );
     }
 }

@@ -414,6 +414,24 @@ impl AuthService {
             .map(dpop::DpopKeyPair::from_pkcs8_b64)
             .transpose()?;
 
+        // Prefer the issuing client credentials persisted with the token set
+        // (for example, imported `~/.gemini/oauth_creds.json`) so refresh
+        // always targets the client that issued the refresh token.
+        let stored_client_id = latest_tokens
+            .oauth_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let effective_client_id = stored_client_id.unwrap_or(client_id);
+        let effective_client_secret = if stored_client_id.is_some() {
+            latest_tokens.oauth_client_secret.as_deref().unwrap_or("")
+        } else {
+            latest_tokens
+                .oauth_client_secret
+                .as_deref()
+                .unwrap_or(client_secret)
+        };
+
         if let Some(remaining) = refresh_backoff_remaining(&profile_id) {
             anyhow::bail!(
                 "Gemini token refresh is in backoff for {remaining}s due to previous failures"
@@ -422,8 +440,8 @@ impl AuthService {
 
         let mut refreshed = match refresh_gemini_access_token_with_retries(
             &self.client,
-            client_id,
-            client_secret,
+            effective_client_id,
+            effective_client_secret,
             &refresh_token,
             dpop_key.as_ref(),
         )
@@ -453,6 +471,16 @@ impl AuthService {
             refreshed
                 .dpop_private_key_pkcs8
                 .clone_from(&latest_tokens.dpop_private_key_pkcs8);
+        }
+        if refreshed.oauth_client_id.is_none() {
+            refreshed
+                .oauth_client_id
+                .clone_from(&latest_tokens.oauth_client_id);
+        }
+        if refreshed.oauth_client_secret.is_none() {
+            refreshed
+                .oauth_client_secret
+                .clone_from(&latest_tokens.oauth_client_secret);
         }
 
         let account_id = refreshed
@@ -831,11 +859,19 @@ async fn refresh_gemini_access_token_with_retries(
     dpop_key: Option<&dpop::DpopKeyPair>,
 ) -> Result<TokenSet> {
     let secret = (!client_secret.trim().is_empty()).then_some(client_secret);
+    #[cfg(test)]
+    let token_url_override = tests::TEST_GEMINI_TOKEN_URL.try_with(Clone::clone).ok();
+    #[cfg(test)]
+    let token_url = token_url_override
+        .as_deref()
+        .unwrap_or(gemini_oauth::GOOGLE_OAUTH_TOKEN_URL);
+    #[cfg(not(test))]
+    let token_url = gemini_oauth::GOOGLE_OAUTH_TOKEN_URL;
     refresh_oauth_access_token_with_retries(
         || {
             gemini_oauth::refresh_access_token_with_options(
                 client,
-                gemini_oauth::GOOGLE_OAUTH_TOKEN_URL,
+                token_url,
                 client_id,
                 secret,
                 refresh_token,
@@ -1685,10 +1721,13 @@ impl AuthProviderFlow for GeminiFlow {
         import: Option<&std::path::Path>,
     ) -> Result<()> {
         if let Some(import_path) = import {
-            crate::auth::gemini_oauth::import_gemini_auth_profile(
+            let fallback_client_id = Self::resolve_alias_entry(ctx.config, profile)
+                .and_then(|cfg| cfg.oauth_client_id.as_deref());
+            crate::auth::gemini_oauth::import_gemini_auth_profile_with_fallback(
                 ctx.auth_service,
                 profile,
                 import_path,
+                fallback_client_id,
             )
             .await?;
             println!(
@@ -1736,10 +1775,15 @@ impl AuthProviderFlow for GeminiFlow {
 
         if device_code && is_per_user_quota {
             anyhow::bail!(
-                "Gemini `per_user_quota` OAuth requires the browser PKCE + RFC 9449 DPoP flow \
-                 (Google's device-code grant does not support DPoP key binding). \
-                 Run `zeroclaw auth login --model-provider gemini --profile {profile}` without `--device-code`, \
-                 or use `zeroclaw auth paste-redirect --model-provider gemini --profile {profile}` on headless hosts."
+                "{}",
+                ctx.cli_text(
+                    "cli-auth-gemini-per-user-quota-no-device-code",
+                    &[("profile", profile)],
+                    "Gemini `per_user_quota` OAuth requires the browser PKCE + RFC 9449 DPoP flow \
+                     (Google's device-code grant does not support DPoP key binding). \
+                     Run `zeroclaw auth login --model-provider gemini` without `--device-code`, \
+                     or use `zeroclaw auth paste-redirect --model-provider gemini` on headless hosts."
+                )
             );
         }
 
@@ -2612,6 +2656,8 @@ mod tests {
                         token_type: None,
                         scope: None,
                         dpop_private_key_pkcs8: None,
+                        oauth_client_id: None,
+                        oauth_client_secret: None,
                     })
                 }
             },
@@ -2646,6 +2692,8 @@ mod tests {
             token_type: Some("Bearer".to_string()),
             scope: Some("offline_access".to_string()),
             dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
         }
     }
 
@@ -2721,6 +2769,98 @@ mod tests {
         assert_eq!(
             loaded.dpop_private_key_pkcs8.as_deref(),
             Some("dpop-pkcs8-secret-material")
+        );
+    }
+
+    tokio::task_local! {
+        pub(super) static TEST_GEMINI_TOKEN_URL: String;
+    }
+
+    #[tokio::test]
+    async fn imported_gemini_unknown_expiry_refreshes_with_stored_client_credentials_and_dpop() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        let server = MockServer::start().await;
+
+        struct ImportedRefreshResponder;
+        impl Respond for ImportedRefreshResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body = String::from_utf8_lossy(&request.body);
+                assert!(body.contains("grant_type=refresh_token"));
+                assert!(body.contains("refresh_token=test-imported-refresh"));
+                assert!(body.contains("client_id=imported-client-id"));
+                assert!(body.contains("client_secret=imported-client-secret"));
+                assert!(
+                    request.headers.get("dpop").is_some(),
+                    "DPoP proof header required when refreshing DPoP-bound imported credentials"
+                );
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "test-refreshed-token",
+                    "token_type": "DPoP",
+                    "expires_in": 3600,
+                }))
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ImportedRefreshResponder)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_service = AuthService::new(dir.path(), true);
+        let dpop = dpop::DpopKeyPair::generate().unwrap();
+        let import_file = dir.path().join("oauth_creds.json");
+        std::fs::write(
+            &import_file,
+            serde_json::json!({
+                "access_token": "test-stale-access",
+                "refresh_token": "test-imported-refresh",
+                "client_id": "imported-client-id",
+                "client_secret": "imported-client-secret",
+                "scope": gemini_oauth::GEMINI_PER_USER_QUOTA_SCOPES,
+                "dpop_private_key_pkcs8": dpop.to_pkcs8_b64()
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        gemini_oauth::import_gemini_auth_profile(&auth_service, "imported", &import_file)
+            .await
+            .expect("import should succeed");
+
+        // Even with empty alias client credentials, refresh uses the imported
+        // client_id/client_secret because expiry was omitted on import.
+        let creds = TEST_GEMINI_TOKEN_URL
+            .scope(
+                format!("{}/token", server.uri()),
+                auth_service.get_valid_gemini_credentials(Some("imported"), "", ""),
+            )
+            .await
+            .expect("refresh should succeed")
+            .expect("credentials should exist");
+        assert_eq!(creds.access_token, "test-refreshed-token");
+        assert!(creds.is_per_user_quota());
+        assert_eq!(
+            creds.dpop_private_key_pkcs8.as_deref(),
+            Some(dpop.to_pkcs8_b64().as_str())
+        );
+
+        let profile = auth_service
+            .get_gemini_profile(Some("imported"))
+            .await
+            .unwrap()
+            .expect("profile persisted");
+        let persisted = profile.token_set.expect("token set persisted");
+        assert_eq!(
+            persisted.oauth_client_id.as_deref(),
+            Some("imported-client-id")
+        );
+        assert_eq!(
+            persisted.oauth_client_secret.as_deref(),
+            Some("imported-client-secret")
         );
     }
 }
