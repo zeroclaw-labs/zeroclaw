@@ -4,9 +4,13 @@ use zeroclaw_api::runtime_traits::RuntimeAdapter;
 use zeroclaw_config::policy::{CommandShell, ShellTarget};
 use zeroclaw_config::schema::{Config, CronShellOutputFormat};
 
+mod port;
 mod schedule;
 mod store;
+pub mod tools;
 mod types;
+
+pub(crate) use port::default_cron_runtime_port;
 
 #[cfg(feature = "plugins-wasm")]
 pub mod outbox;
