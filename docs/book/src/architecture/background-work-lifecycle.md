@@ -433,6 +433,13 @@ turn asks the worker to state the outcome clearly in its visible reply or
 advance any remaining in-scope work. There is no separate exchange or new
 verifier decision.
 
+Pending work is not an external blocker when the worker has an authorized
+way to collect or wait for the result. The verifier chooses `Continue` and
+names that next action; it does not ask the operator to collect the result or
+tell the worker to start the work again. A prerequisite outside the worker's
+control that prevents further progress can still justify `Blocked`.
+Being able to check that prerequisite's status does not make it collectible.
+
 The agent's full response and ordinary visible events, including thinking,
 tool calls/results, drafts, text, and core errors, remain on their normal
 representation path.
