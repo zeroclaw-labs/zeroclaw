@@ -79,29 +79,44 @@ pub(crate) async fn evaluate(
         Err(_) => return fail("cron-pre-hook-runtime-failed"),
     };
     let mut tree = ProcessTreeGuard::new(child.id());
+    #[cfg(unix)]
+    let Some(child_pid) = tree.pid() else {
+        return fail("cron-pre-hook-runtime-failed");
+    };
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let deadline = time::Instant::now() + Duration::from_secs(hook.timeout_secs);
-    // Drain even after the retention cap; waiting on a full pipe deadlocks.
+    // Observe the shell's exit without reaping it. Its pid stays reserved
+    // until we have signalled the entire group, even if a descendant closes
+    // its inherited pipes and continues after the shell has exited.
+    #[cfg(unix)]
     let result = time::timeout_at(deadline, async {
-        // Keep the group leader unreaped while waiting for all output pipes.
-        // Otherwise its pid can be reused before a later killpg call.
-        tokio::join!(read_capped(stdout.as_mut()), read_capped(stderr.as_mut()))
+        let observe = async {
+            wait_for_exit_without_reaping(child_pid).await?;
+            tree.kill_checked()?;
+            child.wait().await
+        };
+        tokio::join!(
+            read_capped(stdout.as_mut()),
+            read_capped(stderr.as_mut()),
+            observe
+        )
     })
     .await;
-    let (out, err) = match result {
-        Ok((Ok(out), Ok(err))) => (out, err),
+    #[cfg(not(unix))]
+    let result = time::timeout_at(deadline, async {
+        tokio::join!(
+            read_capped(stdout.as_mut()),
+            read_capped(stderr.as_mut()),
+            child.wait()
+        )
+    })
+    .await;
+    let (out, err, status) = match result {
+        Ok((Ok(out), Ok(err), Ok(status))) => (out, err, status),
         Ok(_) => return fail("cron-pre-hook-runtime-failed"),
         Err(_) => return fail("cron-pre-hook-timeout"),
     };
-    let status = match time::timeout_at(deadline, child.wait()).await {
-        Ok(Ok(status)) => status,
-        Ok(Err(_)) => return fail("cron-pre-hook-runtime-failed"),
-        Err(_) => return fail("cron-pre-hook-timeout"),
-    };
-    // The child is reaped now; its process-group identifier can be reused.
-    // Disarm instead of signalling a potentially unrelated future group.
-    tree.disarm();
     match status.code() {
         Some(0) => PreconditionOutcome::Proceed,
         Some(10) => PreconditionOutcome::Skip(describe("cron-pre-hook-skip", out, err)),
@@ -145,6 +160,46 @@ fn describe(key: &str, stdout: (Vec<u8>, bool), stderr: (Vec<u8>, bool)) -> Stri
     result
 }
 
+/// Poll waitid without consuming the child's status. Tokio never polls its
+/// Child::wait until after this returns, so no other owner reaps this child.
+#[cfg(unix)]
+async fn wait_for_exit_without_reaping(pid: libc::pid_t) -> std::io::Result<()> {
+    loop {
+        if check_exit_without_reaping(pid)? {
+            return Ok(());
+        }
+        time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(unix)]
+fn check_exit_without_reaping(pid: libc::pid_t) -> std::io::Result<bool> {
+    // SAFETY: zeroed siginfo_t is a valid output buffer for waitid.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: pid is the still-owned child, and info is writable. WNOWAIT
+    // retains the child until our group cleanup is complete.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result == 0 {
+        // SAFETY: waitid initialized info; si_pid is zero when WNOHANG
+        // reports that the child has not exited.
+        Ok(unsafe { info.si_pid() } != 0)
+    } else {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    }
+}
+
 #[cfg(unix)]
 struct ProcessTreeGuard(Option<libc::pid_t>);
 #[cfg(unix)]
@@ -152,15 +207,25 @@ impl ProcessTreeGuard {
     fn new(pid: Option<u32>) -> Self {
         Self(pid.and_then(|id| libc::pid_t::try_from(id).ok()))
     }
-    fn disarm(&mut self) {
-        self.0 = None;
+    fn pid(&self) -> Option<libc::pid_t> {
+        self.0
     }
-    fn kill(&mut self) {
-        if let Some(pgid) = self.0.take() {
-            // SAFETY: on cancellation the unreaped child still reserves its
-            // pid, and `process_group(0)` made it the group leader.
-            unsafe {
-                libc::killpg(pgid, libc::SIGKILL);
+    fn kill_checked(&mut self) -> std::io::Result<()> {
+        let Some(pgid) = self.0 else {
+            return Err(std::io::Error::other("missing child process group"));
+        };
+        // SAFETY: the child has not been reaped and owns this process group.
+        let result = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        if result == 0 {
+            self.0 = None;
+            Ok(())
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                self.0 = None;
+                Ok(())
+            } else {
+                Err(error)
             }
         }
     }
@@ -168,7 +233,7 @@ impl ProcessTreeGuard {
 #[cfg(unix)]
 impl Drop for ProcessTreeGuard {
     fn drop(&mut self) {
-        self.kill();
+        let _ = self.kill_checked();
     }
 }
 
@@ -179,8 +244,6 @@ impl ProcessTreeGuard {
     fn new(_: Option<u32>) -> Self {
         Self
     }
-    fn kill(&mut self) {}
-    fn disarm(&mut self) {}
 }
 
 #[cfg(test)]
@@ -298,6 +361,22 @@ mod tests {
             evaluate(&config, &limited, &hook("true", 3)).await,
             PreconditionOutcome::Failed(_)
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn completed_shell_cannot_leave_closed_pipe_child_running() {
+        let tmp = TempDir::new().unwrap();
+        let (config, mut policy) = fixture(&tmp);
+        policy.workspace_dir = config.data_dir.clone();
+        let command = "sh -c '(sleep 1; echo leaked > late-marker) >/dev/null 2>&1 & exit 0'";
+        let result = evaluate(&config, &policy, &hook(command, 3)).await;
+        assert_eq!(result, PreconditionOutcome::Proceed);
+        time::sleep(Duration::from_millis(1400)).await;
+        assert!(
+            !config.data_dir.join("late-marker").exists(),
+            "same-group child escaped successful hook cleanup"
+        );
     }
 
     #[cfg(unix)]

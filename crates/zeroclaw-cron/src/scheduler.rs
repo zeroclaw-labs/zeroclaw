@@ -968,7 +968,10 @@ async fn execute_with_precondition(
             output: format!("cron target admission failed: {error}"),
         };
     }
+    // The synthesized backup declaration overrides a colliding config.cron
+    // entry, exactly as reconciliation and the receipt check do.
     if job.source == "declarative"
+        && !(job.id == "__builtin_backup" && config.backup.schedule_cron.is_some())
         && let Some(hook) = config
             .cron
             .get(&job.id)
@@ -3794,6 +3797,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn backup_synthesis_never_applies_a_colliding_declared_hook() {
+        use zeroclaw_config::schema::CronPreHookDecl;
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config.risk_profiles.get_mut(TEST_AGENT).unwrap().level =
+            crate::security::AutonomyLevel::Full;
+        config
+            .risk_profiles
+            .get_mut(TEST_AGENT)
+            .unwrap()
+            .allowed_commands = vec!["*".into()];
+        config.backup.schedule_cron = Some("0 2 * * *".into());
+        let mut job = test_job("echo unused");
+        job.id = "__builtin_backup".into();
+        job.source = "declarative".into();
+        config.cron.insert(
+            job.id.clone(),
+            CronJobDecl {
+                command: Some("echo unrelated".into()),
+                pre_hook: Some(CronPreHookDecl {
+                    command: "exit 10".into(),
+                    timeout_secs: 3,
+                }),
+                ..Default::default()
+            },
+        );
+        let outcome = execute_with_precondition(
+            &config,
+            &test_security(&config),
+            TEST_AGENT,
+            &job,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(outcome, CronExecutionOutcome::Executed { .. }),
+            "the derived backup declaration owns this id"
+        );
     }
 
     #[cfg(unix)]
