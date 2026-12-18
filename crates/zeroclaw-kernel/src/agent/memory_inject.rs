@@ -325,6 +325,9 @@ pub async fn render_memory_context(
         // more, then keep `recall_limit` injectable rows. A page with no
         // dropped rows leaves the request unchanged. The rerank arm already
         // over-fetches and filters before its trim.
+        // `page` holds the latest successful page and the limit it was
+        // fetched with, so a refill that fails still injects what the
+        // previous page found.
         let mut want = recall_limit;
         let mut page = None;
         for round in 0..=MAX_REFILL_ROUNDS {
@@ -342,11 +345,11 @@ pub async fn render_memory_context(
                         && recalled.len() >= want
                         && next > want
                         && round < MAX_REFILL_ROUNDS;
+                    page = Some((recalled, want));
                     if refill {
                         want = next;
                         continue;
                     }
-                    page = Some(recalled);
                 }
                 Err(_) => {
                     // Swallowed: memory failure must not fail the turn.
@@ -354,10 +357,10 @@ pub async fn render_memory_context(
             }
             break;
         }
-        let Some(recalled) = page else {
+        let Some((recalled, fetched_with)) = page else {
             continue;
         };
-        let refilled = want > recall_limit;
+        let refilled = fetched_with > recall_limit;
         let mut kept = 0usize;
         for entry in recalled {
             if refilled {
@@ -523,6 +526,8 @@ mod tests {
     struct FixtureMemory {
         by_session: HashMap<Option<String>, Vec<MemoryEntry>>,
         fail: bool,
+        /// Recalls from this 0-based call on fail; `usize::MAX` never does.
+        fail_from_call: usize,
         honor_limit: bool,
         recalls: std::sync::atomic::AtomicUsize,
         recorded_limits: Mutex<Vec<usize>>,
@@ -547,6 +552,7 @@ mod tests {
             Self {
                 by_session,
                 fail: false,
+                fail_from_call: usize::MAX,
                 honor_limit: false,
                 recalls: std::sync::atomic::AtomicUsize::new(0),
                 recorded_limits: Mutex::new(Vec::new()),
@@ -557,6 +563,7 @@ mod tests {
             Self {
                 by_session: HashMap::new(),
                 fail: true,
+                fail_from_call: usize::MAX,
                 honor_limit: false,
                 recalls: std::sync::atomic::AtomicUsize::new(0),
                 recorded_limits: Mutex::new(Vec::new()),
@@ -584,10 +591,11 @@ mod tests {
             _since: Option<&str>,
             _until: Option<&str>,
         ) -> anyhow::Result<Vec<MemoryEntry>> {
-            self.recalls
+            let call = self
+                .recalls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.recorded_limits.lock().push(limit);
-            if self.fail {
+            if self.fail || call >= self.fail_from_call {
                 anyhow::bail!("backend down");
             }
             let mut rows = self
@@ -1056,6 +1064,45 @@ mod tests {
             "{context}"
         );
         assert_eq!(mem.recorded_limits.lock().as_slice(), &[1, 2]);
+    }
+
+    #[tokio::test]
+    async fn failed_refill_keeps_the_rows_already_recalled() {
+        // The first page holds the autosaved input and four facts, so a
+        // refill is requested. When that refill fails, the facts the first
+        // page found are still injected instead of losing the whole scope.
+        let mem = FixtureMemory {
+            fail_from_call: 1,
+            ..FixtureMemory::ranked(vec![
+                autosaved_input("user_msg_1"),
+                entry("a", "alpha fact", MemoryCategory::Core, None),
+                entry("b", "bravo fact", MemoryCategory::Core, None),
+                entry("c", "charlie fact", MemoryCategory::Core, None),
+                entry("d", "delta fact", MemoryCategory::Core, None),
+                entry("e", "echo fact", MemoryCategory::Core, None),
+            ])
+        };
+        let cfg = MemoryInjectConfig {
+            limit: 5,
+            ..Default::default()
+        };
+
+        let context = render_memory_context(
+            &mem,
+            &RecordingObserver::default(),
+            "q",
+            &[],
+            &cfg,
+            false,
+            test_turn(),
+        )
+        .await;
+
+        for fact in ["alpha", "bravo", "charlie", "delta"] {
+            assert!(context.contains(&format!("{fact} fact")), "{context}");
+        }
+        assert!(!context.contains("echo fact"), "{context}");
+        assert_eq!(mem.recorded_limits.lock().as_slice(), &[5, 6]);
     }
 
     #[tokio::test]
