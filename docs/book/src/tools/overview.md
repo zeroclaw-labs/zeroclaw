@@ -137,13 +137,14 @@ The following built-in capabilities are available when compiled and selected, wh
 | Tool | What it does |
 |---|---|
 | `shell` | Execute a shell command in the workspace directory. Subject to command allow/deny lists |
-| `file_read` | Read a file with line numbers; supports partial reads and base64 encoding for binary files (path must be inside the workspace unless autonomy permits otherwise) |
+| `file_read` | Read a file with line numbers; supports partial reads and base64 encoding for binary files (path must be inside the workspace unless autonomy permits otherwise). Image files are rejected; use `read_image` to view them |
+| `read_image` | Load a png, jpeg, webp, gif, or tiff into visual context. png, jpeg, webp, and gif are attached directly. tiff is transcoded to png first, because the vision path does not accept it. The image is declared as an attachment on the tool result and sent to vision-capable models on the next call of this turn. Direct images and transcoded PNGs must fit the shared provider payload ceiling (7.5 MiB raw); TIFF input remains capped at 10 MiB. TIFF conversion stays in bounded turn-local memory and creates no scratch file. Use `image_info` for metadata only |
 | `file_write` | Write a file (same path constraint) |
 | `file_edit` | Replace an exact string match in a file with new content |
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, or Autom |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, Autom, or Sofya |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -228,6 +229,26 @@ engine. Selecting this provider sends search queries to a third-party
 service. It does not change the default provider and is not used as an
 automatic fallback.
 
+### Sofya provider
+
+Sofya is an explicit, opt-in backend for `web_search_tool`:
+
+```toml
+[web_search]
+search_provider = "sofya"
+sofya_api_key = "..."
+```
+
+Create a key at <https://sofya.co/dashboard>; the API is documented at
+<https://sofya.co/docs>. Search queries and the configured result limit are sent
+to `https://sofya.co/v1/search`. ZeroClaw sends the key only as a Bearer
+authorization header, and the request asks for snippets only, so each result is
+a title, URL, and short description like the other providers. Sofya uses the
+query to answer the request and does not keep it afterwards, except in request
+logs kept up to 30 days ([privacy policy](https://sofya.co/privacy)). Selecting
+this provider sends search queries to a third-party service. It does not change
+the default provider and is not used as an automatic fallback.
+
 Additional first-party built-ins, included in full but not in minimal:
 
 | Tool | Notes |
@@ -236,6 +257,8 @@ Additional first-party built-ins, included in full but not in minimal:
 | `schedule` | Shell-only one-shot/recurring scheduling |
 | `memory_export`, `memory_purge` | Long-term memory management |
 | `spawn_subagent`, `delegate` | Run a subtask in a child agent |
+
+When you supply both `namespace` and `session_id`, `memory_purge` deletes matching memories in the namespace first, then any remaining memories in the session. If the session purge fails, the first deletion still takes effect. The error includes the namespace, the number of memories already removed and the session failure.
 
 Selected tools also retain these prerequisites:
 

@@ -65,6 +65,7 @@ async fn assemble_context(
     exclude_memory: bool,
     acp_delivery: bool,
 ) -> ScopedAssembled {
+    zeroclaw_runtime::install_default_ports();
     let workspace = tmp.path().join("workspace");
     let security = Arc::new(SecurityPolicy {
         workspace_dir: workspace.clone(),
@@ -252,6 +253,7 @@ fn full_chat_fixture_names() -> BTreeSet<String> {
         "glob_search",
         "http_request",
         "image_info",
+        "read_image",
         "llm_task",
         "memory_export",
         "memory_forget",
