@@ -13,7 +13,7 @@ use ratatui::{
     layout::Rect,
     style::Modifier,
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{List, ListItem, ListState, Paragraph, Wrap},
 };
 
 use crate::config;
@@ -175,8 +175,10 @@ pub(crate) struct ZerocodePane {
     binding_query: String,
     binding_query_editing: bool,
     binding_query_anchor: Option<String>,
-    binding_list_area: Rect,
-    binding_list_offset: usize,
+    detail_list_area: Rect,
+    detail_list_offset: usize,
+    detail_list_view: Option<(Focus, bool)>,
+    focus_list_offset: usize,
     // Locale: registry from the daemon (locales/list), fed by config_manager.
     locales: Vec<crate::client::LocaleOption>,
     locale_cursor: usize,
@@ -193,7 +195,7 @@ pub(crate) struct ZerocodePane {
     last_area: Rect,
     focus_area: Rect,
     content_area: Rect,
-    double_click: crate::mouse::DoubleClickTracker,
+    double_click: crate::mouse::DoubleClickTracker<(Focus, bool, usize)>,
     conn: WssSection,
     conn_cursor: usize,
     conn_edit: Option<ConnEdit>,
@@ -318,8 +320,10 @@ impl ZerocodePane {
             binding_query: String::new(),
             binding_query_editing: false,
             binding_query_anchor: None,
-            binding_list_area: Rect::default(),
-            binding_list_offset: 0,
+            detail_list_area: Rect::default(),
+            detail_list_offset: 0,
+            detail_list_view: None,
+            focus_list_offset: 0,
             locales: Vec::new(),
             locale_cursor: 0,
             active_locale: config::ensure_and_load(config_dir)
@@ -509,6 +513,12 @@ impl ZerocodePane {
 
         self.focus_area = cols[0];
         self.content_area = cols[1];
+        self.detail_list_area = cols[1];
+        let view = (self.focus, self.assigning_theme());
+        if self.detail_list_view != Some(view) {
+            self.detail_list_view = Some(view);
+            self.detail_list_offset = 0;
+        }
         self.draw_focus_list(frame, cols[0]);
 
         match self.focus {
@@ -549,7 +559,7 @@ impl ZerocodePane {
         (theme::selection_highlight(focused, preserve_fg), symbol)
     }
 
-    fn draw_focus_list(&self, frame: &mut Frame, area: Rect) {
+    fn draw_focus_list(&mut self, frame: &mut Frame, area: Rect) {
         let items: Vec<ListItem> = FOCI
             .iter()
             .map(|f| {
@@ -559,20 +569,22 @@ impl ZerocodePane {
                 )))
             })
             .collect();
-        let mut state = ListState::default();
+        let mut state = ListState::default().with_offset(self.focus_list_offset);
         state.select(FOCI.iter().position(|f| *f == self.focus));
         // The section list is the active surface when the cursor lives in it;
         // a dimmed "you are here" highlight when the cursor has stepped into the
         // detail.
         let (style, symbol) = self.list_highlight(self.cursor == PaneCursor::Sections, false);
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
-                .block(theme::panel_block(" zerocode "))
+                .block(theme::drawer_block("zerocode"))
                 .highlight_style(style)
                 .highlight_symbol(symbol),
             area,
             &mut state,
         );
+        self.focus_list_offset = state.offset();
     }
 
     /// The cursor the theme list is currently driving: the agent-assign cursor
@@ -594,7 +606,7 @@ impl ZerocodePane {
         }
     }
 
-    fn draw_theme(&self, frame: &mut Frame, area: Rect) {
+    fn draw_theme(&mut self, frame: &mut Frame, area: Rect) {
         let selected = self
             .theme_list_cursor()
             .min(self.themes.len().saturating_sub(1));
@@ -614,18 +626,19 @@ impl ZerocodePane {
                 ListItem::new(Line::from(spans))
             })
             .collect();
-        let mut state = ListState::default();
+        let mut state = ListState::default().with_offset(self.detail_list_offset);
         if !items.is_empty() {
             state.select(Some(selected));
         }
         // In assign-to-agent mode the same list writes the agent's override; the
         // title makes the target unmistakable.
         let title = match &self.theme_target_agent {
-            Some(alias) => format!(" Theme → {alias} "),
-            None => " Theme ".to_string(),
+            Some(alias) => format!("Theme → {alias}"),
+            None => "Theme".to_string(),
         };
         let (hstyle, hsym) = self.list_highlight(self.cursor == PaneCursor::Detail, true);
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
                 .block(theme::panel_block(&title))
                 // A fg-less highlight so the per-swatch colours on the
@@ -636,21 +649,24 @@ impl ZerocodePane {
             area,
             &mut state,
         );
+        self.detail_list_offset = state.offset();
     }
 
-    fn draw_agent_theme(&self, frame: &mut Frame, area: Rect) {
+    fn draw_agent_theme(&mut self, frame: &mut Frame, area: Rect) {
         if let Some(err) = &self.agents_error {
+            self.detail_list_offset = 0;
             frame.render_widget(
                 ratatui::widgets::Paragraph::new(Line::from(Span::styled(
                     err.clone(),
                     theme::warn_style(),
                 )))
-                .block(theme::panel_block(" Agent Themes ")),
+                .block(theme::panel_block("Agent Themes")),
                 area,
             );
             return;
         }
         if self.agents.is_empty() {
+            self.detail_list_offset = 0;
             // Distinguish "still loading" from "loaded, none enabled": the
             // latter is terminal and must not read as a spinner.
             let (msg_key, style) = if self.agents_loaded {
@@ -663,11 +679,19 @@ impl ZerocodePane {
                     crate::i18n::t(msg_key),
                     style,
                 )))
-                .block(theme::panel_block(" Agent Themes ")),
+                .block(theme::panel_block("Agent Themes")),
                 area,
             );
             return;
         }
+        let alias_w = self
+            .agents
+            .iter()
+            .map(|alias| crate::display_width::display_width(alias))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(2)
+            .max(24);
         let items: Vec<ListItem> = self
             .agents
             .iter()
@@ -677,43 +701,48 @@ impl ZerocodePane {
                     .get(alias)
                     .map(String::as_str)
                     .unwrap_or("—");
+                let pad = alias_w.saturating_sub(crate::display_width::display_width(alias));
                 ListItem::new(Line::from(vec![
-                    Span::styled(format!("{alias:<24}"), theme::body_style()),
+                    Span::styled(format!("{alias}{}", " ".repeat(pad)), theme::body_style()),
                     Span::styled(over.to_string(), theme::accent_style()),
                 ]))
             })
             .collect();
-        let mut state = ListState::default();
+        let mut state = ListState::default().with_offset(self.detail_list_offset);
         state.select(Some(self.agent_cursor.min(items.len() - 1)));
 
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
-                .block(theme::panel_block(" Agent Themes "))
+                .block(theme::panel_block("Agent Themes"))
                 .highlight_style(self.detail_highlight().0)
                 .highlight_symbol(self.detail_highlight().1),
             area,
             &mut state,
         );
+        self.detail_list_offset = state.offset();
     }
 
-    fn draw_presets(&self, frame: &mut Frame, area: Rect) {
+    fn draw_presets(&mut self, frame: &mut Frame, area: Rect) {
         let items: Vec<ListItem> = self
             .presets
             .iter()
             .map(|n| ListItem::new(Line::from(Span::styled(n.clone(), theme::body_style()))))
             .collect();
-        let mut state = ListState::default();
+        let mut state = ListState::default().with_offset(self.detail_list_offset);
         if !items.is_empty() {
             state.select(Some(self.preset_cursor.min(items.len() - 1)));
         }
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
-                .block(theme::panel_block(" Keybinding Presets "))
+                .block(theme::panel_block("Keybinding Presets"))
                 .highlight_style(self.detail_highlight().0)
                 .highlight_symbol(self.detail_highlight().1),
             area,
             &mut state,
         );
+        self.detail_list_offset = state.offset();
     }
 
     fn draw_bindings(&mut self, frame: &mut Frame, area: Rect) {
@@ -765,7 +794,7 @@ impl ZerocodePane {
                 }
             })
             .collect();
-        // Borders and the selection gutter consume four cells. Reserve space
+        // Insets and the selection gutter consume four cells. Reserve space
         // for effective keys before sizing the descriptive columns.
         let chord_width = chord_texts
             .iter()
@@ -810,16 +839,16 @@ impl ZerocodePane {
                 ]))
             })
             .collect();
-        let mut state = ListState::default();
+        let mut state = ListState::default().with_offset(self.detail_list_offset);
         state.select(
             visible
                 .iter()
                 .position(|index| *index == self.binding_cursor),
         );
         let block = theme::panel_block(&crate::i18n::t("zc-zerocode-bindings-title"));
-        self.binding_list_area = rows[1];
+        self.detail_list_area = rows[1];
         if items.is_empty() {
-            self.binding_list_offset = 0;
+            self.detail_list_offset = 0;
             frame.render_widget(
                 Paragraph::new(crate::i18n::t("zc-zerocode-binding-no-results"))
                     .style(theme::dim_style())
@@ -827,7 +856,8 @@ impl ZerocodePane {
                 rows[1],
             );
         } else {
-            frame.render_stateful_widget(
+            crate::widgets::render_panel_list(
+                frame,
                 List::new(items)
                     .block(block)
                     .highlight_style(self.detail_highlight().0)
@@ -835,7 +865,7 @@ impl ZerocodePane {
                 rows[1],
                 &mut state,
             );
-            self.binding_list_offset = state.offset();
+            self.detail_list_offset = state.offset();
         }
     }
 
@@ -849,7 +879,7 @@ impl ZerocodePane {
         self.locales.len()
     }
 
-    fn draw_locale(&self, frame: &mut Frame, area: Rect) {
+    fn draw_locale(&mut self, frame: &mut Frame, area: Rect) {
         let active = self.active_locale.as_deref();
         let mut items: Vec<ListItem> = self
             .locales
@@ -889,9 +919,10 @@ impl ZerocodePane {
             theme::accent_style().add_modifier(Modifier::BOLD),
         ))));
 
-        let mut state = ListState::default();
+        let mut state = ListState::default().with_offset(self.detail_list_offset);
         state.select(Some(self.locale_cursor.min(items.len().saturating_sub(1))));
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
                 .block(theme::panel_block(&crate::i18n::t(
                     "zc-zerocode-locale-title",
@@ -901,6 +932,7 @@ impl ZerocodePane {
             area,
             &mut state,
         );
+        self.detail_list_offset = state.offset();
     }
 
     fn conn_field_value(&self, field: ConnField) -> String {
@@ -927,8 +959,9 @@ impl ZerocodePane {
         }
     }
 
-    fn draw_connection(&self, frame: &mut Frame, area: Rect) {
+    fn draw_connection(&mut self, frame: &mut Frame, area: Rect) {
         if let Some(edit) = &self.conn_edit {
+            self.detail_list_offset = 0;
             let original = match edit.field {
                 ConnField::Uri => self.conn.uri.clone().unwrap_or_default(),
                 ConnField::SkipVerifyRoutes => self.conn.tls.skip_verify_routes.join("\n"),
@@ -979,9 +1012,10 @@ impl ZerocodePane {
                 ]))
             })
             .collect();
-        let mut state = ListState::default();
+        let mut state = ListState::default().with_offset(self.detail_list_offset);
         state.select(Some(self.conn_cursor.min(CONN_FIELDS.len() - 1)));
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
                 .block(theme::panel_block(&crate::i18n::t(
                     "zc-zerocode-connection-panel-title",
@@ -991,6 +1025,7 @@ impl ZerocodePane {
             area,
             &mut state,
         );
+        self.detail_list_offset = state.offset();
     }
 
     // ── Todo tracker section ───────────────────────────────
@@ -1012,7 +1047,7 @@ impl ZerocodePane {
         }
     }
 
-    fn draw_todo_tracker(&self, frame: &mut Frame, area: Rect) {
+    fn draw_todo_tracker(&mut self, frame: &mut Frame, area: Rect) {
         let items: Vec<ListItem> = TRACKER_FIELDS
             .iter()
             .map(|f| {
@@ -1025,7 +1060,7 @@ impl ZerocodePane {
                 ]))
             })
             .collect();
-        let mut state = ListState::default();
+        let mut state = ListState::default().with_offset(self.detail_list_offset);
         state.select(Some(self.tracker_cursor.min(TRACKER_FIELDS.len() - 1)));
 
         // A malformed persisted section means the values above are defaults
@@ -1048,7 +1083,8 @@ impl ZerocodePane {
                 )),
                 rows[0],
             );
-            frame.render_stateful_widget(
+            crate::widgets::render_panel_list(
+                frame,
                 List::new(items)
                     .block(theme::panel_block(&crate::i18n::t(
                         "zc-zerocode-tracker-panel-title",
@@ -1058,10 +1094,13 @@ impl ZerocodePane {
                 rows[1],
                 &mut state,
             );
+            self.detail_list_area = rows[1];
+            self.detail_list_offset = state.offset();
             return;
         }
 
-        frame.render_stateful_widget(
+        crate::widgets::render_panel_list(
+            frame,
             List::new(items)
                 .block(theme::panel_block(&crate::i18n::t(
                     "zc-zerocode-tracker-panel-title",
@@ -1071,6 +1110,7 @@ impl ZerocodePane {
             area,
             &mut state,
         );
+        self.detail_list_offset = state.offset();
     }
 
     // ── RPC bridge (config_manager holds the RpcClient) ──────────
@@ -1251,15 +1291,11 @@ impl ZerocodePane {
 
         frame.render_widget(ratatui::widgets::Clear, modal);
         frame.render_widget(
-            Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(theme::approval_border_style())
-                    .title(Span::styled(
-                        format!(" {} ", crate::i18n::t("zc-zerocode-capture-modal-title")),
-                        theme::title_style(),
-                    )),
-            ),
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(theme::drawer_block(&crate::i18n::t(
+                    "zc-zerocode-capture-modal-title",
+                ))),
             modal,
         );
     }
@@ -2195,9 +2231,13 @@ impl ZerocodePane {
                 // Focus column click selects the section and parks the cursor on
                 // the left list.
                 if mouse::in_rect(mouse.column, mouse.row, self.focus_area) {
-                    if let Some(idx) =
-                        mouse::list_click_index(mouse.row, self.focus_area, 0, FOCI.len())
-                    {
+                    if let Some(idx) = mouse::panel_list_click_index(
+                        mouse.column,
+                        mouse.row,
+                        self.focus_area,
+                        self.focus_list_offset,
+                        FOCI.len(),
+                    ) {
                         // A section click ends any pending assignment so focus,
                         // the detail surface, and the cursor stay consistent.
                         self.theme_target_agent = None;
@@ -2217,15 +2257,20 @@ impl ZerocodePane {
                     }
                     self.finish_binding_query_edit();
                     let len = self.current_len();
-                    let (area, offset) = if self.focus == Focus::Bindings {
-                        (self.binding_list_area, self.binding_list_offset)
-                    } else {
-                        (self.content_area, 0)
-                    };
-                    if let Some(idx) = mouse::list_click_index(mouse.row, area, offset, len) {
+                    if let Some(idx) = mouse::panel_list_click_index(
+                        mouse.column,
+                        mouse.row,
+                        self.detail_list_area,
+                        self.detail_list_offset,
+                        len,
+                    ) {
                         self.cursor = PaneCursor::Detail;
                         self.set_current_cursor(idx);
-                        if self.double_click.click(mouse.column, mouse.row) {
+                        let target = (self.focus, self.assigning_theme(), idx);
+                        if self
+                            .double_click
+                            .click_target(mouse.column, mouse.row, target)
+                        {
                             self.activate();
                         }
                     }
@@ -2243,28 +2288,12 @@ impl ZerocodePane {
                 self.cycle_focus(-1);
             }
             MouseEventKind::ScrollDown
-                if mouse::in_rect(
-                    mouse.column,
-                    mouse.row,
-                    if self.focus == Focus::Bindings {
-                        self.binding_list_area
-                    } else {
-                        self.content_area
-                    },
-                ) =>
+                if mouse::in_rect(mouse.column, mouse.row, self.detail_list_area) =>
             {
                 self.move_cursor(1);
             }
             MouseEventKind::ScrollUp
-                if mouse::in_rect(
-                    mouse.column,
-                    mouse.row,
-                    if self.focus == Focus::Bindings {
-                        self.binding_list_area
-                    } else {
-                        self.content_area
-                    },
-                ) =>
+                if mouse::in_rect(mouse.column, mouse.row, self.detail_list_area) =>
             {
                 self.move_cursor(-1);
             }
@@ -2822,6 +2851,91 @@ mod tests {
     }
 
     #[test]
+    fn theme_picker_scrollbar_and_click_follow_visible_rows() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let _guard = crate::test_support::env_test_lock();
+        let _theme_guard = theme::set_active_for_test(theme::default_theme());
+        let dir = tempfile::tempdir().unwrap();
+        let mut pane = ZerocodePane::new(dir.path());
+        pane.cursor = PaneCursor::Detail;
+        pane.theme_cursor = pane.themes.len() - 1;
+        let rows = render_rows(&mut pane, 80, 8);
+        let area = pane.detail_list_area;
+        let offset = pane.detail_list_offset;
+        assert!(offset > 0);
+        let first_visible = pane.themes[offset].clone();
+        assert!(rows[1].contains(&first_visible));
+        assert!(rows[1].ends_with('░'));
+        assert!(rows[6].ends_with('█'));
+
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x + 3,
+            row: area.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        pane.handle_mouse(click);
+        assert_eq!(pane.theme_cursor, offset);
+
+        // Redrawing after selecting the first visible row must preserve the
+        // scroll offset so the same theme remains under the pointer for the
+        // second click of a double-click.
+        let redrawn = render_rows(&mut pane, 80, 8);
+        assert_eq!(pane.detail_list_offset, offset);
+        assert!(redrawn[1].contains(&first_visible));
+
+        pane.handle_mouse(click);
+        let saved = config::ensure_and_load(dir.path()).unwrap();
+        assert_eq!(saved.theme.name, first_visible);
+
+        // If another theme moves under the same coordinates between clicks,
+        // the second click must only select it and must not activate it.
+        let other_idx = offset.saturating_sub(1);
+        let other_theme = pane.themes[other_idx].clone();
+        pane.handle_mouse(click);
+        pane.detail_list_offset = other_idx;
+        pane.handle_mouse(click);
+        assert_eq!(pane.theme_cursor, other_idx);
+        let still_saved = config::ensure_and_load(dir.path()).unwrap();
+        assert_eq!(still_saved.theme.name, first_visible);
+        assert_ne!(still_saved.theme.name, other_theme);
+    }
+
+    #[test]
+    fn connection_scrollbar_track_double_click_does_not_toggle_tls() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let _guard = crate::test_support::env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let mut pane = ZerocodePane::new(dir.path());
+        pane.focus = Focus::Connection;
+        pane.cursor = PaneCursor::Detail;
+        pane.conn_cursor = 0;
+        pane.status = None;
+
+        // Height 4 gives 2 visible list rows for 3 connection fields, painting
+        // the scrollbar track in the right inset (`area.right() - 1`).
+        let rows = render_rows(&mut pane, 80, 4);
+        let area = pane.detail_list_area;
+        assert_eq!(pane.detail_list_offset, 0);
+        assert!(rows[1].ends_with('█'));
+        assert!(rows[2].ends_with('░'));
+        assert!(!pane.conn.tls.skip_verify);
+
+        let track_click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.right() - 1,
+            row: area.y + 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        pane.handle_mouse(track_click);
+        pane.handle_mouse(track_click);
+
+        assert_eq!(pane.conn_cursor, 0);
+        assert!(!pane.conn.tls.skip_verify);
+        assert!(pane.status.is_none());
+    }
+
+    #[test]
     fn binding_query_mouse_uses_filtered_rows_and_leaves_text_editing() {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
         let _g = overrides::TEST_GUARD
@@ -2851,7 +2965,7 @@ mod tests {
             "wheel on query header must not move results"
         );
         pane.handle_mouse(MouseEvent {
-            row: pane.binding_list_area.y + 1,
+            row: pane.detail_list_area.y + 1,
             ..wheel
         });
         assert_ne!(
@@ -2868,8 +2982,8 @@ mod tests {
             .unwrap();
         let click = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
-            column: pane.binding_list_area.x + 2,
-            row: pane.binding_list_area.y + 1,
+            column: pane.detail_list_area.x + 2,
+            row: pane.detail_list_area.y + 1,
             modifiers: KeyModifiers::NONE,
         };
         pane.handle_mouse(click);
@@ -3452,7 +3566,7 @@ mod tests {
                 );
             }
             // The widgets below must keep their rows: the section list starts
-            // at row 0 and the tracker panel border sits on row 1.
+            // at row 0 and the tracker heading sits on row 1.
             assert!(
                 rows[0].contains("zerocode"),
                 "the section list header must still be on row 0 at {width} cols"
