@@ -534,6 +534,24 @@ mod tests {
     }
 
     #[test]
+    fn goal_sop_unsupported_adapter_text_has_locale_fallback() {
+        let key = "cli-sop-llm-generate-goal-adapter-unsupported";
+        let english = "llm.generate is not available inside a Goal operation because this llm adapter cannot report its model usage to the Goal";
+        let source = load_cli_ftl_sources("en");
+        assert_eq!(
+            format_cli_string_with_args(&source, key, &[]).as_deref(),
+            Some(english)
+        );
+        for locale in available_locales() {
+            let source = load_cli_ftl_sources(locale.code.as_str());
+            let value = format_cli_string_with_args(&source, key, &[])
+                .unwrap_or_else(|| panic!("{key} should format in {}", locale.code));
+            assert!(!value.is_empty());
+            assert_ne!(value, format!("{{{key}}}"));
+        }
+    }
+
+    #[test]
     fn status_cli_strings_format_dynamic_entries() {
         let keys = [
             (
