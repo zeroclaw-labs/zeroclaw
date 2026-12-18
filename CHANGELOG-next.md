@@ -110,6 +110,7 @@ Plus trusted Telegram groups and topics, Antigravity CLI, eight new model and se
 
 ### Plugins
 
+- **Tool caller identity** — WASM tools can request `caller_identity` to receive the executing agent's alias in the host-reserved `__agent` field. Wake attribution uses the same call identity, rather than an inherited tool object's owner.
 - **`dispatch.wake`** — An operator-authorized tool plugin can start an asynchronous turn on a target agent, with rate limits, a target allowlist and at most two hops. Experimental, behind `@unstable` in `wit/v0` (#12440).
 - **The turn-completion WIT interface** is available for review. Delivery of these events remains pending (#12823).
 - **`plugin info` and `plugin list --verify`** report packages that strict signature mode refused (#13102, closes #11817).
