@@ -56402,6 +56402,10 @@ allowed_users = []
                 "egress policy for private network addresses",
             ),
             (
+                "allow_private_endpoint",
+                "a switch for sending memory text to a private network address",
+            ),
+            (
                 "trusted_publisher_keys",
                 "Ed25519 public keys that verify plugin signatures",
             ),
