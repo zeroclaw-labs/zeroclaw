@@ -1,5 +1,5 @@
 use crate::cron::{
-    CronJob, DeliveryConfig, JobType, Schedule, SessionTarget, all_overdue_jobs, clear_stale_locks,
+    CronJob, DeliveryConfig, JobType, Schedule, SessionTarget, clear_stale_locks,
     next_run_for_schedule, skip_missed_run, sync_declarative_jobs,
 };
 use crate::live_config_authority::{
@@ -705,7 +705,7 @@ async fn catch_up_overdue_jobs(
         .map(|selection| selection.config_handle().read().clone());
     let config = selection_config.as_ref().unwrap_or(config);
     let now = Utc::now();
-    let jobs = match all_overdue_jobs(config, now) {
+    let jobs = match crate::store::overdue_jobs_for_execution(config, now) {
         Ok(jobs) => jobs,
         Err(e) => {
             ::zeroclaw_log::record!(
@@ -754,7 +754,7 @@ async fn catch_up_overdue_jobs(
 
 async fn skip_missed_jobs_on_startup(config: &Config) {
     let now = Utc::now();
-    let jobs = match all_overdue_jobs(config, now) {
+    let jobs = match crate::store::overdue_jobs_for_execution(config, now) {
         Ok(jobs) => jobs,
         Err(e) => {
             ::zeroclaw_log::record!(
@@ -781,9 +781,6 @@ async fn skip_missed_jobs_on_startup(config: &Config) {
     let mut skipped_oneshot: u64 = 0;
 
     for job in &jobs {
-        if !crate::store::declarative_job_matches_config(config, job) {
-            continue;
-        }
         let is_oneshot = matches!(job.schedule, Schedule::At { .. });
         match skip_missed_run(config, job, now) {
             Ok(()) => {
