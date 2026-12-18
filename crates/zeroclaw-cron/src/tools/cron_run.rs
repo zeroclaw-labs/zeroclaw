@@ -269,6 +269,7 @@ impl Tool for CronRunTool {
                     approved,
                     &bound.capabilities,
                     selection,
+                    &claim.lock_token,
                 )
                 .await
             }
@@ -281,6 +282,7 @@ impl Tool for CronRunTool {
                     self.runtime.as_ref(),
                     approved,
                     selection,
+                    &claim.lock_token,
                 )
                 .await
             }
