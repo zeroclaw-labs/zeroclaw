@@ -252,26 +252,13 @@ impl<M: Memory> ScannedMemory<M> {
         key: &str,
         namespace: Option<&str>,
         category: &MemoryCategory,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<PolicyEnforcer> {
         let namespace = namespace.unwrap_or("default");
         let enforcer = PolicyEnforcer::new(&self.policy());
-        if let Err(error) =
-            crate::policy_gate::validate_store(&self.inner, &enforcer, namespace, category).await
-        {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({
-                        "key": key,
-                        "namespace": namespace,
-                        "error": error.to_string(),
-                    })),
-                "memory write denied by policy"
-            );
-            anyhow::bail!("memory write denied by policy: {error}");
-        }
-        Ok(())
+        crate::policy_gate::validate_store(&self.inner, &enforcer, namespace, category)
+            .await
+            .map_err(|e| e.store_error(key, namespace))?;
+        Ok(enforcer)
     }
 
     /// Re-scan one recalled entry; `true` means the entry passes.
@@ -419,8 +406,10 @@ impl<M: Memory> Memory for ScannedMemory<M> {
         session_id: Option<&str>,
     ) -> anyhow::Result<()> {
         let content = self.process_content(key, content, None)?;
-        self.enforce_policy(key, None, &category).await?;
-        self.inner.store(key, &content, category, session_id).await
+        self.enforce_policy(key, None, &category)
+            .await?
+            .run_store(self.inner.store(key, &content, category, session_id))
+            .await
     }
 
     async fn recall(
@@ -454,10 +443,14 @@ impl<M: Memory> Memory for ScannedMemory<M> {
     ) -> anyhow::Result<()> {
         // Private writes go through the same content scan and policy gate
         // as shared writes.
-        let content = self.process_content(key, content, None)?;
-        self.enforce_policy(key, None, &category).await?;
-        self.inner
-            .store_for_principal(scope, key, &content, category, session_id)
+        let namespace = scope.namespace.as_deref();
+        let content = self.process_content(key, content, namespace)?;
+        self.enforce_policy(key, namespace, &category)
+            .await?
+            .run_store(
+                self.inner
+                    .store_for_principal(scope, key, &content, category, session_id),
+            )
             .await
     }
 
@@ -705,9 +698,13 @@ impl<M: Memory> Memory for ScannedMemory<M> {
         importance: Option<f64>,
     ) -> anyhow::Result<()> {
         let content = self.process_content(key, content, namespace)?;
-        self.enforce_policy(key, namespace, &category).await?;
-        self.inner
-            .store_with_metadata(key, &content, category, session_id, namespace, importance)
+        self.enforce_policy(key, namespace, &category)
+            .await?
+            .run_store(
+                self.inner.store_with_metadata(
+                    key, &content, category, session_id, namespace, importance,
+                ),
+            )
             .await
     }
 
@@ -721,9 +718,11 @@ impl<M: Memory> Memory for ScannedMemory<M> {
     ) -> anyhow::Result<()> {
         let content = self.process_content(key, content, options.namespace.as_deref())?;
         self.enforce_policy(key, options.namespace.as_deref(), &category)
-            .await?;
-        self.inner
-            .store_with_options(key, &content, category, session_id, options)
+            .await?
+            .run_store(
+                self.inner
+                    .store_with_options(key, &content, category, session_id, options),
+            )
             .await
     }
 
@@ -738,9 +737,10 @@ impl<M: Memory> Memory for ScannedMemory<M> {
     ) -> anyhow::Result<()> {
         let content = self.process_content(key, content, options.namespace.as_deref())?;
         self.enforce_policy(key, options.namespace.as_deref(), &category)
-            .await?;
-        self.inner
-            .store_with_options_and_agent(key, &content, category, session_id, options, agent_id)
+            .await?
+            .run_store(self.inner.store_with_options_and_agent(
+                key, &content, category, session_id, options, agent_id,
+            ))
             .await
     }
 
@@ -755,11 +755,11 @@ impl<M: Memory> Memory for ScannedMemory<M> {
         agent_id: Option<&str>,
     ) -> anyhow::Result<()> {
         let content = self.process_content(key, content, namespace)?;
-        self.enforce_policy(key, namespace, &category).await?;
-        self.inner
-            .store_with_agent(
+        self.enforce_policy(key, namespace, &category)
+            .await?
+            .run_store(self.inner.store_with_agent(
                 key, &content, category, session_id, namespace, importance, agent_id,
-            )
+            ))
             .await
     }
 
