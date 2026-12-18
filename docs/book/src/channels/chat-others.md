@@ -24,7 +24,7 @@ The direct adapter is **macOS-only**. It sends through AppleScript automation an
 
 WeChat personal iLink Bot uses QR-code login against the iLink Bot API for personal WeChat conversations. If you configure several WeChat aliases before the first CLI login and leave `state_dir` unset, each alias gets its own directory. You can scan the QR codes in any order.
 
-The CLI keeps its default login in `~/.zeroclaw/wechat/`. A new login records its alias there. For older logins, ZeroClaw uses a unique alias-specific grant to identify the account when possible. If ownership is unclear, set `state_dir = "~/.zeroclaw/wechat"` on the original alias. Give each account a separate directory before clearing a shared login.
+A single configured WeChat account can keep using an older login in `~/.zeroclaw/wechat/`. With multiple accounts, ZeroClaw uses the saved alias or a unique alias-specific grant to identify the owner. Scanning for one account leaves an unclaimed login untouched. If ownership is unclear, set `state_dir = "~/.zeroclaw/wechat"` on the original alias. Give each account a separate directory before clearing a shared login.
 
 ## WeCom (企业微信 / WeChat Work)
 

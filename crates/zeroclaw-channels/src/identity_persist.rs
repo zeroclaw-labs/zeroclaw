@@ -241,13 +241,6 @@ pub(crate) fn merge_external_peer(
         return Ok(Some(key));
     }
 
-    #[cfg(feature = "channel-wechat")]
-    let conventional_key = if channel_type == "wechat" {
-        crate::wechat::WeChatChannel::new_group_key(cfg, alias, conventional_key)
-    } else {
-        conventional_key
-    };
-
     // No group carries this channel's dotted ref yet — create the
     // conventional shape.
     let key = match cfg.peer_groups.get(&conventional_key) {
@@ -258,7 +251,20 @@ pub(crate) fn merge_external_peer(
         // keeps access on every instance of the type; appending here would
         // admit the new peer on every instance too. The new peer gets a group
         // of its own, scoped to this instance, under a key no group uses.
-        Some(existing) if existing.channel.as_str() == channel_type => {
+        // A renamed WeChat alias also keeps its original group key.
+        // Only disambiguate a reference to another configured WeChat alias.
+        Some(existing)
+            if existing.channel.as_str() == channel_type
+                || (cfg!(feature = "channel-wechat")
+                    && channel_type == "wechat"
+                    && existing
+                        .channel
+                        .as_str()
+                        .strip_prefix("wechat.")
+                        .is_some_and(|owner| {
+                            owner != alias && cfg.channels.wechat.contains_key(owner)
+                        })) =>
+        {
             unused_group_key(cfg, &format!("paired_{conventional_key}"))
         }
         // Refuse to squat on a key that belongs to a different channel:

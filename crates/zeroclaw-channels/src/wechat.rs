@@ -1185,10 +1185,6 @@ impl WeChatChannel {
             return scoped;
         }
         let saved = Self::read_account_data(&legacy);
-        // The last pending scan must keep its directory as other listeners pin theirs.
-        if saved.is_none() && instances.len() > 1 {
-            return scoped;
-        }
         let tag = saved.as_ref().and_then(|a| a.login_alias.as_deref());
         if let Some(owner) = tag.filter(|name| instances.contains_key(*name)) {
             return if owner == alias { legacy } else { scoped };
@@ -1212,15 +1208,9 @@ impl WeChatChannel {
                 };
             }
         }
-        // Preserve the CLI default only for a single remaining implicit owner.
-        if tag.is_none()
-            && instances[alias].enabled
-            && !instances.iter().any(|(name, channel)| {
-                name != alias
-                    && channel.state_dir.is_none()
-                    && !wechat_alias_dir(config, name).join(ACCOUNT_FILE).is_file()
-            })
-        {
+        // Pinning another alias after a scan does not prove who owns an old login.
+        // Only a single-account installation can inherit it without evidence.
+        if instances.len() == 1 && tag.is_none() && instances[alias].enabled {
             legacy
         } else {
             scoped
@@ -1291,26 +1281,6 @@ impl WeChatChannel {
             ));
         }
         Ok(())
-    }
-
-    /// A rename keeps its peer-group key. Only disambiguate a known WeChat owner.
-    pub(crate) fn new_group_key(config: &Config, alias: &str, mut key: String) -> String {
-        if let Some(owner) = config
-            .peer_groups
-            .get(&key)
-            .and_then(|g| g.channel.as_str().strip_prefix("wechat."))
-            && owner != alias
-            && config.channels.wechat.contains_key(owner)
-        {
-            // Stay outside the conventional namespace for a future alias like office_2.
-            key = format!("paired_wechat_{alias}");
-            let mut suffix = 2;
-            while config.peer_groups.contains_key(&key) {
-                key = format!("paired_wechat_{alias}_{suffix}");
-                suffix += 1;
-            }
-        }
-        key
     }
 
     // The writer's preferred group need not be the source of a grant.
@@ -3809,7 +3779,9 @@ impl Channel for WeChatChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orchestrator::bind_channel_identity_into;
     use tempfile::tempdir;
+    use zeroclaw_config::alias_refs::{AliasKind, rename_with_cascade};
 
     fn cli_config(root: &Path, aliases: &[&str]) -> Config {
         let mut config = Config {
@@ -3824,20 +3796,34 @@ mod tests {
         config
     }
 
+    fn pin_first_cli_login(root: &Path, legacy: &Path) -> (Config, PathBuf) {
+        let mut cfg = cli_config(root, &["first", "second"]);
+        let dir = |cfg: &Config, alias: &str| {
+            WeChatChannel::implicit_state_dir(cfg, alias, legacy.to_owned())
+        };
+        let first = dir(&cfg, "first");
+        let second = dir(&cfg, "second");
+        assert_eq!(first, wechat_alias_dir(&cfg, "first"));
+        assert_eq!(second, wechat_alias_dir(&cfg, "second"));
+        WeChatChannel::pin_directory(&mut cfg, "first", &first).unwrap();
+        fixture_login("first").persist(&first).unwrap();
+        bind_channel_identity_into(&mut cfg, "wechat", "first", "first").unwrap();
+        assert_eq!(dir(&cfg, "second"), second);
+        (cfg, second)
+    }
+
     #[test]
     fn pinning_one_cli_login_keeps_the_other_pending_directory() {
-        let root = tempdir().unwrap();
-        let mut config = cli_config(root.path(), &["first", "second"]);
-        let dir = |cfg: &Config, alias: &str| {
-            WeChatChannel::implicit_state_dir(cfg, alias, root.path().join("legacy"))
-        };
-        let first = dir(&config, "first");
-        let second = dir(&config, "second");
-        assert_eq!(first, wechat_alias_dir(&config, "first"));
-        assert_eq!(second, wechat_alias_dir(&config, "second"));
-        WeChatChannel::pin_directory(&mut config, "first", &first).unwrap();
-        fixture_login("first").persist(&first).unwrap();
-        assert_eq!(dir(&config, "second"), second);
+        for has_legacy in [false, true] {
+            let root = tempdir().unwrap();
+            let legacy = root.path().join("legacy");
+            if has_legacy {
+                fixture_login("old").persist(&legacy).unwrap();
+                std::fs::write(legacy.join(SYNC_FILE), b"cursor").unwrap();
+            }
+            let (_, second) = pin_first_cli_login(root.path(), &legacy);
+            assert!(!WeChatChannel::has_persisted_login(&second));
+        }
     }
 
     #[test]
@@ -3871,8 +3857,7 @@ mod tests {
         let file = legacy.join(ACCOUNT_FILE);
         std::fs::write(&file, br#"{"token":"fixture","user_id":"original"}"#).unwrap();
         assert_eq!(dir(&config, "old"), legacy);
-        crate::orchestrator::bind_channel_identity_into(&mut config, "wechat", "old", "original")
-            .unwrap();
+        bind_channel_identity_into(&mut config, "wechat", "old", "original").unwrap();
         let wechat = &mut config.channels.wechat;
         wechat.entry("new".into()).or_default().enabled = true;
         assert_eq!(dir(&config, "old"), legacy);
@@ -3901,16 +3886,13 @@ mod tests {
         WeChatChannel::pin_directory(&mut cfg, "office", &root.path().join("web")).unwrap();
         let resolve =
             |cfg: &Config| WeChatChannel::implicit_state_dir(cfg, "personal", legacy.clone());
-        assert_eq!(resolve(&cfg), legacy);
+        assert_ne!(resolve(&cfg), legacy);
         // A stale owner tag after a rename still follows the only implicit grant.
         for name in ["office", "personal"] {
-            crate::orchestrator::bind_channel_identity_into(&mut cfg, "wechat", name, "owner")
-                .unwrap();
+            bind_channel_identity_into(&mut cfg, "wechat", name, "owner").unwrap();
         }
         login.persist_account(&legacy, Some("old".into())).unwrap();
         assert_eq!(resolve(&cfg), legacy);
-        cfg.peer_groups.clear();
-        login.persist(&legacy).unwrap();
         WeChatChannel::pin_directory(&mut cfg, "office", &legacy.join("../legacy")).unwrap();
         let other = resolve(&cfg);
         assert_ne!(other, legacy);
@@ -3925,8 +3907,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tilde_claim_protects_legacy_files_across_rename_and_relink() {
-        use zeroclaw_config::alias_refs::{AliasKind, rename_with_cascade};
-
         let Some(home) = std::env::var_os("ZEROCLAW_TEST_WECHAT_HOME") else {
             let root = tempdir().unwrap();
             let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -3966,6 +3946,19 @@ mod tests {
         assert!(!WeChatChannel::has_persisted_login(&other));
         let removed = WeChatChannel::prepare_relink(&cfg, "personal").unwrap();
         assert!(removed.is_empty());
+
+        // Neither pending alias owns the untagged token. Relink may only
+        // clear the second alias's own cursor, even after the first pins.
+        let (pending, second) = pin_first_cli_login(&home, &legacy);
+        assert_eq!(
+            WeChatChannel::instance_state_dir(&pending, "second"),
+            second
+        );
+        std::fs::write(&pending.config_path, toml::to_string(&pending).unwrap()).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join(SYNC_FILE), b"other").unwrap();
+        WeChatChannel::prepare_relink(&pending, "second").unwrap();
+        assert!(!second.join(SYNC_FILE).exists());
         let account = WeChatChannel::read_account_data(&legacy).unwrap();
         assert_eq!(account.token.as_deref(), Some("fixture-owner"));
         assert_eq!(std::fs::read(legacy.join(SYNC_FILE)).unwrap(), b"cursor");
@@ -3982,13 +3975,11 @@ mod tests {
 
     #[tokio::test]
     async fn reused_alias_pins_its_own_cli_login_and_never_edits_the_renamed_group() {
-        use zeroclaw_config::alias_refs::{AliasKind, rename_with_cascade, wechat_alias_dir};
         let root = tempdir().unwrap();
         let mut cfg = cli_config(root.path(), &["office"]);
         let original = wechat_alias_dir(&cfg, "office");
         fixture_login("first").persist(&original).unwrap();
-        crate::orchestrator::bind_channel_identity_into(&mut cfg, "wechat", "office", "first")
-            .unwrap();
+        bind_channel_identity_into(&mut cfg, "wechat", "office", "first").unwrap();
         let kind = AliasKind::Channel {
             channel_type: "wechat".into(),
         };
