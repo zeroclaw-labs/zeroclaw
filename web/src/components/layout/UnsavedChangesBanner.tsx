@@ -13,6 +13,8 @@ import { t } from '@/lib/i18n';
 import { ApiError, getSections, type ValidationWarning } from '@/lib/api';
 import { validationWarningMessage } from '@/lib/validationWarnings';
 import {
+  invalidNumberDraftMessage,
+  invalidNumberDraftPath,
   useConfigDirtyCount,
   useConfigDirtySections,
   useConfigDraft,
@@ -27,7 +29,8 @@ function humanize(key: string): string {
 export default function UnsavedChangesBanner() {
   const dirtyCount = useConfigDirtyCount();
   const dirtySections = useConfigDirtySections();
-  const { saveAll, discardAll } = useConfigDraft();
+  const { drafts, saveAll, discardAll } = useConfigDraft();
+  const invalidPath = invalidNumberDraftPath(drafts);
 
   const [labels, setLabels] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
@@ -113,16 +116,16 @@ export default function UnsavedChangesBanner() {
             size="sm"
             variant="primary"
             onClick={() => void onSave()}
-            disabled={saving}
+            disabled={saving || invalidPath !== undefined}
           >
             <Save className="h-3.5 w-3.5" />
             {saving ? t('unsaved_banner.saving') : t('unsaved_banner.save_all')}
           </Button>
         </div>
       </div>
-      {error && (
-        <p className="text-xs text-status-error">
-          {error}
+      {(invalidPath !== undefined || error) && (
+        <p className="text-xs text-status-error" role={invalidPath !== undefined ? 'alert' : undefined}>
+          {invalidPath !== undefined ? invalidNumberDraftMessage(invalidPath) : error}
         </p>
       )}
       {warnings.length > 0 && (
