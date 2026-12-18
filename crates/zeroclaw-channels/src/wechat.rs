@@ -4671,6 +4671,7 @@ mod tests {
         assert_eq!(texts, vec![input, "Title\nbold link"]);
     }
     #[test]
+
     fn build_base_info_includes_channel_version() {
         let base_info = build_base_info();
         let version = base_info
