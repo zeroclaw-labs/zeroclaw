@@ -118,9 +118,12 @@ still saves its own list, so the next ordinary launch reopens what it had open.
 
 Press `Ctrl+B` to show or hide the sidebar. Quickstart remains reachable from
 the keyboard mode bar and also appears as a sidebar launcher, including at
-narrow terminal widths. Selecting an existing agent from the sidebar starts a
-new Chat or Code session without replacing the other sessions already tracked
-by that pane.
+narrow terminal widths. When the dock's configured width would leave the
+conversation less than 40 columns, the dock folds itself for the frame instead
+of squeezing the pane; the preference is kept and it comes back when the
+terminal grows again. Selecting an existing agent from the
+sidebar starts a new Chat or Code session without replacing the other sessions
+already tracked by that pane.
 
 TodoWrite values are re-read at every session boundary, so an edit made in the
 Config pane applies to the next session you start, restart, or switch to, with

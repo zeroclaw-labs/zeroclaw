@@ -48,7 +48,7 @@ const MARKDOWN_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
 
 const POSTGRES_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
     key: "postgres",
-    label: "PostgreSQL — remote durable storage via [storage.model_provider.config]",
+    label: "PostgreSQL — remote durable storage via [storage.postgres.<alias>]",
     auto_save_default: true,
     uses_sqlite_hygiene: false,
     sqlite_based: false,
@@ -57,7 +57,7 @@ const POSTGRES_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
 
 const QDRANT_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
     key: "qdrant",
-    label: "Qdrant — vector database for semantic search via [memory.qdrant]",
+    label: "Qdrant — vector database for semantic search via [storage.qdrant.<alias>]",
     auto_save_default: true,
     uses_sqlite_hygiene: false,
     sqlite_based: false,
@@ -155,6 +155,25 @@ mod tests {
         assert_eq!(backends[2].key, "postgres");
         assert_eq!(backends[3].key, "markdown");
         assert_eq!(backends[4].key, "none");
+    }
+
+    #[test]
+    fn storage_labels_match_backend_table_for_postgres_picker_item() {
+        let postgres = selectable_memory_backends()
+            .iter()
+            .find(|backend| backend.key == "postgres")
+            .expect("PostgreSQL is selectable");
+        assert!(
+            postgres.label.contains("[storage.postgres.<alias>]"),
+            "{}",
+            postgres.label
+        );
+    }
+
+    #[test]
+    fn storage_labels_match_backend_table_for_qdrant_profile() {
+        let label = memory_backend_profile("qdrant").label;
+        assert!(label.contains("[storage.qdrant.<alias>]"), "{label}");
     }
 
     #[test]

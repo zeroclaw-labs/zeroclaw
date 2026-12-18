@@ -72,16 +72,10 @@ fn is_secret_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')
 }
 
-fn token_end(input: &str, from: usize) -> usize {
-    let mut end = from;
-    for (i, c) in input[from..].char_indices() {
-        if is_secret_char(c) {
-            end = from + i + c.len_utf8();
-        } else {
-            break;
-        }
-    }
-    end
+/// Byte length of the run of secret characters that starts `text`.
+fn secret_token_len(text: &str) -> usize {
+    text.find(|c: char| !is_secret_char(c))
+        .unwrap_or(text.len())
 }
 
 /// Remove credentials from HTTP(S) URLs embedded in error text.
@@ -98,9 +92,16 @@ fn scrub_url_credentials(input: &str) -> String {
     let mut scrubbed = String::with_capacity(input.len());
     let mut cursor = 0;
 
+    // Every split below is at an offset found in `input` or in its
+    // ASCII-lowercased copy, which has the same char boundaries, so none can
+    // fail. A failed split would stop without copying the rest of the text.
     while cursor < input.len() {
-        let remaining = &input[cursor..];
-        let remaining_lowercase = &lowercase[cursor..];
+        let (Some((_, remaining)), Some((_, remaining_lowercase))) = (
+            input.split_at_checked(cursor),
+            lowercase.split_at_checked(cursor),
+        ) else {
+            break;
+        };
         let next_http = remaining_lowercase.find("http://");
         let next_https = remaining_lowercase.find("https://");
         let Some(relative_url_start) = (match (next_http, next_https) {
@@ -112,33 +113,40 @@ fn scrub_url_credentials(input: &str) -> String {
             scrubbed.push_str(remaining);
             break;
         };
-        let url_start = cursor + relative_url_start;
-        scrubbed.push_str(&input[cursor..url_start]);
+        let Some((before_url, url_tail)) = remaining.split_at_checked(relative_url_start) else {
+            break;
+        };
+        scrubbed.push_str(before_url);
 
-        let url_tail = &input[url_start..];
-        let url_end = url_start + url_tail.find(char::is_whitespace).unwrap_or(url_tail.len());
-        let url_token = &input[url_start..url_end];
-        let sensitive_suffix_start = [url_token.find('?'), url_token.find('#')]
-            .into_iter()
-            .flatten()
-            .min();
-        let without_query_or_fragment =
-            sensitive_suffix_start.map_or(url_token, |suffix_start| &url_token[..suffix_start]);
-        let scheme_end = without_query_or_fragment
-            .find("://")
-            .map_or(0, |separator| separator + 3);
-        let authority_end = without_query_or_fragment[scheme_end..]
-            .find('/')
-            .map_or(without_query_or_fragment.len(), |end| scheme_end + end);
-        let authority = &without_query_or_fragment[scheme_end..authority_end];
-        if let Some(userinfo_end) = authority.rfind('@') {
-            scrubbed.push_str(&without_query_or_fragment[..scheme_end]);
+        let url_token = url_tail
+            .split_once(char::is_whitespace)
+            .map_or(url_tail, |(token, _)| token);
+        let without_query_or_fragment = url_token
+            .split_once(['?', '#'])
+            .map_or(url_token, |(head, _)| head);
+        let (scheme, after_scheme) = match without_query_or_fragment.split_once("://") {
+            Some((scheme, after_scheme)) => (Some(scheme), after_scheme),
+            None => (None, without_query_or_fragment),
+        };
+        let (authority, path) = match after_scheme.split_once('/') {
+            Some((authority, path)) => (authority, Some(path)),
+            None => (after_scheme, None),
+        };
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            if let Some(scheme) = scheme {
+                scrubbed.push_str(scheme);
+                scrubbed.push_str("://");
+            }
             scrubbed.push_str("[REDACTED]@");
-            scrubbed.push_str(&without_query_or_fragment[scheme_end + userinfo_end + 1..]);
+            scrubbed.push_str(host);
+            if let Some(path) = path {
+                scrubbed.push('/');
+                scrubbed.push_str(path);
+            }
         } else {
             scrubbed.push_str(without_query_or_fragment);
         }
-        cursor = url_end;
+        cursor += relative_url_start + url_token.len();
     }
 
     scrubbed
@@ -168,10 +176,15 @@ pub fn scrub_secret_patterns(input: &str) -> String {
         .chain(NON_PROVIDER_SECRET_PREFIXES.iter().copied())
     {
         let mut search_from = 0;
-        while let Some(rel) = scrubbed[search_from..].find(prefix) {
-            let start = search_from + rel;
+        // `search_from` is always the end of a matched prefix or of an inserted
+        // `[REDACTED]`, so `get` never misses.
+        while let Some((before, after_prefix)) = scrubbed
+            .get(search_from..)
+            .and_then(|rest| rest.split_once(prefix))
+        {
+            let start = search_from + before.len();
             let content_start = start + prefix.len();
-            let end = token_end(&scrubbed, content_start);
+            let end = content_start + secret_token_len(after_prefix);
 
             // Bare prefixes like "sk-" should not stop future scans.
             if end == content_start {
@@ -198,15 +211,12 @@ pub fn scrub_credentials(input: &str) -> String {
                 .or(caps.get(4))
                 .map_or("", |m| m.as_str());
 
-            // Preserve first 4 chars for context, then redact.
-            // Use char_indices to find the byte offset of the 4th character
-            // so we never slice in the middle of a multi-byte UTF-8 sequence.
-            let prefix = if val.len() > 4 {
-                val.char_indices()
-                    .nth(4)
-                    .map_or(val, |(byte_idx, _)| &val[..byte_idx])
+            // Preserve first 4 chars for context, then redact. Taking whole
+            // chars never splits a multi-byte UTF-8 sequence.
+            let prefix: String = if val.len() > 4 {
+                val.chars().take(4).collect()
             } else {
-                ""
+                String::new()
             };
 
             if full_match.contains(':') {

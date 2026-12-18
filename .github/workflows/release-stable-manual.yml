@@ -1439,3 +1439,26 @@ jobs:
       release_tag: ${{ needs.validate.outputs.tag }}
       release_url: https://github.com/zeroclaw-labs/zeroclaw/releases/tag/${{ needs.validate.outputs.tag }}
     secrets: inherit
+
+  reddit:
+    name: Reddit Release
+    needs: [validate, publish, redeploy-website]
+    if: >-
+      !cancelled() && needs.publish.result == 'success' &&
+      github.repository == 'zeroclaw-labs/zeroclaw' &&
+      (vars.REDDIT_ZEROCLAW_ENABLED == 'true' || vars.REDDIT_ZEROCLAWLABS_ENABLED == 'true')
+    strategy:
+      fail-fast: false
+      matrix:
+        community: [zeroclaw, zeroclawlabs]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reddit-release.yml
+    with:
+      release_tag: ${{ needs.validate.outputs.tag }}
+      community: ${{ matrix.community }}
+      dry_run: false
+    secrets:
+      REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
+      REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
+      REDDIT_REFRESH_TOKEN: ${{ secrets.REDDIT_REFRESH_TOKEN }}
