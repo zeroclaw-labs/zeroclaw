@@ -28,6 +28,11 @@ use zeroclaw_infra::net_guard::{
     Nat64Prefix, PrivateNetworkAccess, ResolvedDestination, normalize_host, parse_nat64_prefixes,
 };
 
+/// A rerank call behind a trait object, so the HTTP client's deep future
+/// stays out of the type of every turn future that awaits it.
+type BoxedRerank<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, RerankFailure>> + Send + 'a>>;
+
 /// Longest text sent for the query or for one candidate, in characters.
 pub const MAX_RERANK_TEXT_CHARS: usize = 1_500;
 
@@ -179,9 +184,7 @@ impl ExternalRerankSettings {
         // add its depth to every turn future that awaits this one, which
         // would otherwise push callers such as the gateway over the
         // compiler's recursion limit when it checks `Send`.
-        let call: std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Vec<usize>, RerankFailure>> + Send + '_>,
-        > = Box::pin(self.rerank(query, &documents));
+        let call: BoxedRerank<'_, Vec<usize>> = Box::pin(self.rerank(query, &documents));
         match call.await {
             Ok(order) => {
                 ::zeroclaw_log::record!(
