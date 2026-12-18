@@ -22,7 +22,6 @@ zc-sidebar-title = 智能体
 zc-dock-header = Dock { $side }
 zc-dock-side-left = 左
 zc-dock-side-right = 右
-zc-dock-switch-side = [↔]
 zc-dock-setting-sessions = 会话显示
 zc-dock-setting-side = Dock 位置
 zc-dock-setting-width = Dock 宽度
