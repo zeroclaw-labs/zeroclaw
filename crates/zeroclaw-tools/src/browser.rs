@@ -553,7 +553,7 @@ impl BrowserTool {
             .as_deref()
             .context("Browser catalog config missing")?;
         let contents = std::fs::read_to_string(path)?;
-        let config: zeroclaw_config::schema::Config = toml::from_str(&contents)?;
+        let config = crate::config_file::parse_for_section(&contents, "browser")?;
         anyhow::ensure!(
             config.browser.credential_submission_enabled,
             "Browser credential submission is disabled"
@@ -1770,7 +1770,7 @@ impl Tool for BrowserTool {
                         let url = reqwest::Url::parse(url)?;
                         anyhow::ensure!(url.scheme() == "https" && url.username().is_empty() && url.password().is_none(), "Credential URL must be HTTPS without userinfo");
                         let path = self.credential_config_path.as_deref().context("Browser catalog config missing")?;
-                        let config: zeroclaw_config::schema::Config = toml::from_str(&std::fs::read_to_string(path)?)?;
+                        let config = crate::config_file::parse_for_section(&std::fs::read_to_string(path)?, "browser")?;
                         if let Some(executable) = &config.browser.native_chrome_path {
                             anyhow::ensure!(std::path::Path::new(executable).is_absolute(), "Managed Chromium executable must be absolute");
                         }
@@ -3990,6 +3990,29 @@ mod tests {
             result.unwrap_err().to_string(),
             "Browser credential submission is disabled"
         );
+        for (section, expected) in [
+            ("web_search", true),
+            ("proxy", false),
+            ("secrets", false),
+            ("browser", false),
+        ] {
+            let mut config = Config::default();
+            config.browser.credential_submission_enabled = true;
+            let mut value = toml::Value::try_from(&config).unwrap();
+            let (field, invalid) = match section {
+                "web_search" => ("max_results", "bad"),
+                "proxy" => ("enabled", "bad"),
+                "secrets" => ("encrypt", "bad"),
+                _ => ("credential_submission_enabled", "bad"),
+            };
+            value[section][field] = toml::Value::String(invalid.into());
+            std::fs::write(&path, toml::to_string(&value).unwrap()).unwrap();
+            assert_eq!(
+                tool.check_credential_submission_enabled().is_ok(),
+                expected,
+                "{section}"
+            );
+        }
         for contents in ["", "[browser]\ncredential_submission_enabled = false\n"] {
             std::fs::write(&path, contents).unwrap();
             assert!(tool.check_credential_submission_enabled().is_err());
