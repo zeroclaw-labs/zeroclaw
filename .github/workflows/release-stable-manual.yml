@@ -338,8 +338,22 @@ jobs:
           # (2026-10-15 source 88f69013, matched variants B/C).
           BINARY_SIZE_HARD_LIMIT: "83886080"
 
+      # Signing runs on a fresh runner. Only final archives may match the
+      # zeroclaw-* download pattern used by publish.
+      - name: Stage macOS CLI binaries for signing
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: macos-input-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/zeroclaw
+            target/${{ matrix.target }}/release/zerocode
+            target/${{ matrix.target }}/release/zerorelay
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Package (Unix)
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         run: bash scripts/ci/package_release_archive.sh "${{ matrix.target }}" "${{ matrix.artifact }}" "${{ matrix.ext }}" "$RUNNER_OS"
 
       - name: Package (Windows)
@@ -348,6 +362,7 @@ jobs:
         run: bash scripts/ci/package_release_archive.sh "${{ matrix.target }}" "${{ matrix.artifact }}" "${{ matrix.ext }}" "$RUNNER_OS"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: runner.os != 'macOS'
         with:
           name: zeroclaw-${{ matrix.target }}
           path: zeroclaw-${{ matrix.target }}.${{ matrix.ext }}
@@ -805,9 +820,48 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  sign-macos-cli:
+    name: Sign and notarize ${{ matrix.target }} CLI
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: macos-input-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release
+      - name: Sign and notarize CLI binaries
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: python3 scripts/release/sign_macos_cli.py "target/${{ matrix.target }}/release"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: web-dist
+          path: web/dist/
+      - name: Package signed CLI
+        run: bash scripts/ci/package_release_archive.sh "${{ matrix.target }}" zeroclaw tar.gz "$RUNNER_OS"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zeroclaw-${{ matrix.target }}
+          path: zeroclaw-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
   plugin-smoke:
     name: Plugin Smoke ${{ matrix.target }}
-    needs: [build, plugin-smoke-packages]
+    needs: [build, sign-macos-cli, plugin-smoke-packages]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -888,7 +942,7 @@ jobs:
     # must fail before the GitHub Release makes the version public.
     # plugin-smoke is a hard gate too: an archive that cannot execute a plugin
     # on its own platform must not become the release.
-    needs: [validate, release-notes, build, build-desktop, build-desktop-linux, build-desktop-windows, sbom, crates-preflight, plugin-smoke]
+    needs: [validate, release-notes, build, sign-macos-cli, build-desktop, build-desktop-linux, build-desktop-windows, sbom, crates-preflight, plugin-smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write
