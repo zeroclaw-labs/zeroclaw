@@ -1,3 +1,4 @@
+use super::policy::PolicyEnforcer;
 use super::traits::{
     ExportFilter, Memory, MemoryCategory, MemoryEntry, MemoryStats, StoreOptions,
     is_recent_recall_query,
@@ -399,6 +400,64 @@ impl SqliteMemory {
         Ok(())
     }
 
+    fn scope_count(
+        conn: &Connection,
+        namespace: Option<&str>,
+        category: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        let count = match (namespace, category) {
+            (Some(ns), Some(cat)) => conn.query_row(
+                "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND category = ?2 AND superseded_by IS NULL",
+                params![ns, cat],
+                |row| row.get::<_, u64>(0),
+            )?,
+            (Some(ns), None) => conn.query_row(
+                "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND superseded_by IS NULL",
+                params![ns],
+                |row| row.get::<_, u64>(0),
+            )?,
+            (None, Some(cat)) => conn.query_row(
+                "SELECT COUNT(*) FROM memories WHERE category = ?1 AND superseded_by IS NULL",
+                params![cat],
+                |row| row.get::<_, u64>(0),
+            )?,
+            (None, None) => conn.query_row(
+                "SELECT COUNT(*) FROM memories WHERE superseded_by IS NULL",
+                [],
+                |row| row.get::<_, u64>(0),
+            )?,
+        };
+        Ok(count)
+    }
+
+    // Count the final scope inside the same transaction as the upsert.
+    // The limit checks expect the number of *other* active entries, so an
+    // in-place update does not consume a second slot.
+    fn commit_store(
+        tx: rusqlite::Transaction<'_>,
+        policy: &PolicyEnforcer,
+        key: &str,
+        namespace: &str,
+        category: &str,
+    ) -> anyhow::Result<()> {
+        let others = |ns, cat| -> anyhow::Result<usize> {
+            let count = Self::scope_count(&tx, ns, cat)?;
+            Ok(usize::try_from(count.saturating_sub(1))?)
+        };
+        if policy.limits_namespaces() {
+            policy
+                .check_namespace_limit(others(Some(namespace), None)?)
+                .map_err(|e| e.store_error(key, namespace))?;
+        }
+        if policy.limits_categories() {
+            policy
+                .check_category_limit(others(None, Some(category))?)
+                .map_err(|e| e.store_error(key, namespace))?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     async fn store_row_with_metadata(
         &self,
         key: &str,
@@ -441,6 +500,7 @@ impl SqliteMemory {
         let tenant_id = options.tenant_id;
         let aid = agent_id.map(String::from);
 
+        let policy = PolicyEnforcer::current_store();
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let conn = conn.lock();
             let now = Local::now().to_rfc3339();
@@ -458,6 +518,10 @@ impl SqliteMemory {
                     Self::PRIVATE_KEY_PREFIX
                 );
             }
+            let tx = policy
+                .as_ref()
+                .map(|_| conn.unchecked_transaction())
+                .transpose()?;
             let changed = conn.execute(
                 "INSERT INTO memories (
                     id, key, content, category, embedding, created_at, updated_at,
@@ -502,6 +566,9 @@ impl SqliteMemory {
                     "memory key {key:?} is held by a private-plane row; the shared plane \
                      cannot overwrite it"
                 );
+            }
+            if let (Some(tx), Some(policy)) = (tx, policy) {
+                Self::commit_store(tx, &policy, &key, &ns, &cat)?;
             }
             Ok(())
         })
@@ -691,10 +758,16 @@ impl SqliteMemory {
         let bytes = vector::vec_to_bytes(&embedding);
 
         // Store in cache + LRU eviction (offloaded to blocking thread)
+        let current = self.embedder.clone();
         let conn = self.conn.clone();
         let cache_max = self.cache_max as i64;
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let conn = conn.lock();
+            // Serialize with swap_embedder. A late result still belongs to its
+            // caller, but must never populate the new provider's cache.
+            if !Arc::ptr_eq(&current.read(), &embedder) {
+                return Ok(());
+            }
             conn.execute(
                 "INSERT OR REPLACE INTO embedding_cache (content_hash, embedding, created_at, accessed_at)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -1478,13 +1551,16 @@ impl SqliteMemory {
     /// holders observe the new embedder on their next embed without rebuilding
     /// the handle.
     pub(crate) fn swap_embedder(&self, embedder: Arc<dyn EmbeddingProvider>) {
+        // Publish the new provider and invalidate old entries under the same
+        // connection lock used by cache reads and writes.
+        let conn = self.conn.lock();
         *self.embedder.write() = embedder;
         // `embedding_cache` is keyed by content hash only, so every cached
         // vector belongs to the *previous* provider/model/dimensions. Drop the
         // cache on swap so the next embed goes through the new embedder instead
         // of returning a stale vector. Best-effort - a cache-clear failure must
         // not block the swap.
-        if let Err(e) = self.conn.lock().execute("DELETE FROM embedding_cache", []) {
+        if let Err(e) = conn.execute("DELETE FROM embedding_cache", []) {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -1783,16 +1859,12 @@ impl Memory for SqliteMemory {
         category: Option<&MemoryCategory>,
         session_id: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
-        const DEFAULT_LIST_LIMIT: i64 = 1000;
-
         let conn = self.conn.clone();
-        let category = category.cloned();
+        let category = category.map(Self::category_to_str);
         let sid = session_id.map(String::from);
 
         tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<MemoryEntry>> {
             let conn = conn.lock();
-            let session_ref = sid.as_deref();
-            let mut results = Vec::new();
 
             let row_mapper = |row: &rusqlite::Row| -> rusqlite::Result<MemoryEntry> {
                 Ok(MemoryEntry {
@@ -1815,40 +1887,26 @@ impl Memory for SqliteMemory {
                 })
             };
 
-            if let Some(ref cat) = category {
-                let cat_str = Self::category_to_str(cat);
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id
-                     FROM memories m LEFT JOIN agents a ON a.id = m.agent_id
-                     WHERE m.superseded_by IS NULL AND m.principal_id IS NULL AND m.category = ?1 ORDER BY m.updated_at DESC LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![cat_str, DEFAULT_LIST_LIMIT], row_mapper)?;
-                for row in rows {
-                    let entry = row?;
-                    if let Some(sid) = session_ref
-                        && entry.session_id.as_deref() != Some(sid) {
-                            continue;
-                        }
-                    results.push(entry);
-                }
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id
-                     FROM memories m LEFT JOIN agents a ON a.id = m.agent_id
-                     WHERE m.superseded_by IS NULL AND m.principal_id IS NULL ORDER BY m.updated_at DESC LIMIT ?1",
-                )?;
-                let rows = stmt.query_map(params![DEFAULT_LIST_LIMIT], row_mapper)?;
-                for row in rows {
-                    let entry = row?;
-                    if let Some(sid) = session_ref
-                        && entry.session_id.as_deref() != Some(sid) {
-                            continue;
-                        }
-                    results.push(entry);
-                }
+            // List callers page, export or delete from the complete matching set.
+            let mut sql = String::from(
+                "SELECT m.id, m.key, m.content, m.category, m.created_at, m.session_id, m.namespace, m.importance, m.superseded_by, m.kind, m.pinned, a.alias, m.agent_id, m.tenant_id
+                 FROM memories m LEFT JOIN agents a ON a.id = m.agent_id
+                 WHERE m.superseded_by IS NULL AND m.principal_id IS NULL",
+            );
+            let mut filters = Vec::new();
+            if let Some(cat) = category {
+                sql.push_str(" AND m.category = ?");
+                filters.push(cat);
             }
+            if let Some(sid) = sid {
+                sql.push_str(" AND m.session_id = ?");
+                filters.push(sid);
+            }
+            sql.push_str(" ORDER BY m.updated_at DESC");
 
-            Ok(results)
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(filters), row_mapper)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await?
     }
@@ -1902,6 +1960,7 @@ impl Memory for SqliteMemory {
         let content = content.to_string();
         let sid = session_id.map(String::from);
 
+        let policy = PolicyEnforcer::current_store();
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let conn = conn.lock();
             let now = Local::now().to_rfc3339();
@@ -1922,6 +1981,10 @@ impl Memory for SqliteMemory {
             // scope dimension: the guard fails the update to zero rows and the
             // write is refused rather than reported as stored. `IS` is used
             // throughout so a NULL tenant compares equal to a NULL tenant.
+            let tx = policy
+                .as_ref()
+                .map(|_| conn.unchecked_transaction())
+                .transpose()?;
             let changed = conn.execute(
                 "INSERT INTO memories (
                     id, key, content, category, created_at, updated_at,
@@ -1961,6 +2024,9 @@ impl Memory for SqliteMemory {
                     "memory key {visible_key:?} is held by another plane under agent \
                      {agent_alias:?}; the private plane cannot overwrite it"
                 );
+            }
+            if let (Some(tx), Some(policy)) = (tx, policy) {
+                Self::commit_store(tx, &policy, &visible_key, &namespace, &cat)?;
             }
             Ok(())
         })
@@ -2766,29 +2832,7 @@ impl Memory for SqliteMemory {
         let category = category.map(Self::category_to_str);
         tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
             let conn = conn.lock();
-            let count = match (namespace, category) {
-                (Some(ns), Some(cat)) => conn.query_row(
-                    "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND category = ?2 AND superseded_by IS NULL",
-                    params![ns, cat],
-                    |row| row.get::<_, u64>(0),
-                )?,
-                (Some(ns), None) => conn.query_row(
-                    "SELECT COUNT(*) FROM memories WHERE namespace = ?1 AND superseded_by IS NULL",
-                    params![ns],
-                    |row| row.get::<_, u64>(0),
-                )?,
-                (None, Some(cat)) => conn.query_row(
-                    "SELECT COUNT(*) FROM memories WHERE category = ?1 AND superseded_by IS NULL",
-                    params![cat],
-                    |row| row.get::<_, u64>(0),
-                )?,
-                (None, None) => conn.query_row(
-                    "SELECT COUNT(*) FROM memories WHERE superseded_by IS NULL",
-                    [],
-                    |row| row.get::<_, u64>(0),
-                )?,
-            };
-            Ok(count)
+            Self::scope_count(&conn, namespace.as_deref(), category.as_deref())
         })
         .await?
     }
@@ -2810,8 +2854,9 @@ impl Memory for SqliteMemory {
                 [],
                 |row| row.get::<_, u64>(0),
             )?;
+            // Match byte budgeting: SQLite length(TEXT) counts characters.
             let bytes = conn.query_row(
-                "SELECT COALESCE(SUM(LENGTH(content)), 0) FROM memories",
+                "SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) FROM memories",
                 [],
                 |row| row.get::<_, u64>(0),
             )?;
@@ -4335,6 +4380,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn swap_embedder_ignores_late_cache_writes() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let (_tmp, mem) = temp_sqlite();
+        let first = Arc::new(PausedKeyedEmbedding::default());
+        let next = Arc::new(StubEmbedding::new(4, 0.9));
+        mem.swap_embedder(first.clone());
+
+        let swap = async {
+            first.started.notified().await;
+            mem.swap_embedder(next.clone());
+            let fresh = mem.get_or_compute_embedding(OLD_TEXT).await;
+            first.resume.notify_one();
+            fresh
+        };
+        let (late, fresh) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(mem.get_or_compute_embedding(OLD_TEXT), swap)
+        })
+        .await?;
+        let fresh = fresh?;
+        assert_eq!(fresh, Some(vec![0.9; 4]));
+        assert_eq!(late?, Some(vec![1.0, 0.0, 0.0, 0.0]));
+
+        assert_eq!(mem.get_or_compute_embedding(OLD_TEXT).await?, fresh);
+        assert_eq!(next.calls.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
     #[test]
     fn refresh_embedder_rebuilds_from_resolved_settings() {
         let (_tmp, mem) = temp_sqlite(); // NoopEmbedding, dims 0
@@ -4885,6 +4959,111 @@ mod tests {
             }
             KeyedEmbedding.embed(texts).await
         }
+    }
+
+    #[tokio::test]
+    async fn quota_is_rechecked_after_embedding_across_sqlite_connections() {
+        for (namespace, category, expected) in
+            [(1, 0, "namespace"), (0, 1, "category"), (2, 0, "namespace")]
+        {
+            let (tmp, db) = temp_sqlite_keyed();
+            let other = SqliteMemory::new("test", tmp.path()).unwrap();
+            let paused = Arc::new(PausedKeyedEmbedding::default());
+            db.swap_embedder(paused.clone());
+            let policy = zeroclaw_config::schema::MemoryPolicyConfig {
+                max_entries_per_namespace: namespace,
+                max_entries_per_category: category,
+                ..Default::default()
+            };
+            let slow = crate::ScannedMemory::new(db, &policy);
+            let fast = crate::ScannedMemory::new(other, &policy);
+            let agent = slow.ensure_agent_uuid("default").await.unwrap();
+            let left = |key| {
+                fast.store_with_metadata(
+                    key,
+                    "entry",
+                    MemoryCategory::Core,
+                    None,
+                    Some("left"),
+                    None,
+                )
+            };
+            // With two slots the original update passes preflight. While it is
+            // embedding, move its key away and fill both slots with other keys.
+            let moving = namespace == 2;
+            if moving {
+                left("a").await.unwrap();
+            }
+            let first = slow.store_with_agent(
+                "a",
+                OLD_TEXT,
+                MemoryCategory::Core,
+                None,
+                Some("left"),
+                None,
+                Some(&agent),
+            );
+            let second = async {
+                paused.started.notified().await;
+                if moving {
+                    fast.store("a", "moved", MemoryCategory::Daily, None)
+                        .await
+                        .unwrap();
+                    left("c").await.unwrap();
+                }
+                left("b").await.unwrap();
+                paused.resume.notify_one();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::join!(first, second)
+            })
+            .await
+            .expect("embedding must not hold the writer lock");
+            let limit = namespace.max(category);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!(
+                    "memory write denied by policy: {expected} quota exceeded: {limit}/{limit} entries"
+                )
+            );
+            assert_eq!(
+                slow.count_in_scope(Some("left"), Some(&MemoryCategory::Core))
+                    .await
+                    .unwrap(),
+                limit as u64
+            );
+            let original = slow.get("a").await.unwrap();
+            if moving {
+                let entry = original.unwrap();
+                assert_eq!(entry.namespace, "default");
+                assert_eq!(entry.content, "moved");
+            } else {
+                assert!(original.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn private_store_counts_the_principals_namespace() {
+        let (_tmp, db) = temp_sqlite();
+        let policy = zeroclaw_config::schema::MemoryPolicyConfig {
+            max_entries_per_namespace: 1,
+            ..Default::default()
+        };
+        let mem = crate::ScannedMemory::new(db, &policy);
+        let scope = PrincipalScope::new("test-principal").with_namespace(Some("left".into()));
+        mem.store("default-key", "shared", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        mem.store_for_principal(&scope, "one", "first", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        let err = mem
+            .store_for_principal(&scope, "two", "second", MemoryCategory::Core, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("namespace quota exceeded"));
+        assert_eq!(mem.count_in_scope(Some("left"), None).await.unwrap(), 1);
     }
 
     async fn reindex_during_write(
@@ -5768,6 +5947,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_includes_older_sessions_beyond_the_first_thousand_rows() -> anyhow::Result<()> {
+        let (_tmp, mem) = temp_sqlite();
+        mem.store("first", "earlier note", MemoryCategory::Core, Some("early"))
+            .await?;
+        mem.conn.lock().execute(
+            "UPDATE memories SET updated_at = '2000-01-01T00:00:00Z' WHERE key = 'first'",
+            [],
+        )?;
+        for i in 0..1_000 {
+            mem.store(
+                &format!("recent-{i}"),
+                "recent note",
+                MemoryCategory::Core,
+                Some("late"),
+            )
+            .await?;
+        }
+
+        for category in [None, Some(&MemoryCategory::Core)] {
+            let early = mem.list(category, Some("early")).await?;
+            assert_eq!(early.len(), 1);
+            assert_eq!(early[0].key, "first");
+
+            let all = mem.list(category, None).await?;
+            assert_eq!(all.len(), 1_001);
+            assert_eq!(all[1_000].key, "first");
+        }
+        assert!(
+            mem.list(Some(&MemoryCategory::Daily), Some("early"))
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn list_with_session_filter() {
         let (_tmp, mem) = temp_sqlite();
         mem.store("k1", "a1", MemoryCategory::Core, Some("sess-a"))
@@ -5898,7 +6113,7 @@ mod tests {
 
         mem.store_with_options(
             "core_alpha",
-            "core alpha",
+            "core alpha 界🦀",
             MemoryCategory::Core,
             None,
             StoreOptions {
@@ -5928,7 +6143,7 @@ mod tests {
         assert_eq!(stats.pinned_rows, 1);
         assert_eq!(
             stats.bytes,
-            "core alpha".len() as u64 + "daily alpha".len() as u64 + "core beta".len() as u64
+            "core alpha 界🦀".len() as u64 + "daily alpha".len() as u64 + "core beta".len() as u64
         );
 
         let by_category: std::collections::HashMap<_, _> = stats.by_category.into_iter().collect();
