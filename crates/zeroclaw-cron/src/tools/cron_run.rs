@@ -26,6 +26,7 @@ struct ManualCronClaim {
     agent_alias: String,
     lock_token: String,
     released: bool,
+    execution_started: bool,
 }
 
 impl ManualCronClaim {
@@ -36,6 +37,7 @@ impl ManualCronClaim {
             agent_alias,
             lock_token,
             released: false,
+            execution_started: false,
         }
     }
 
@@ -58,8 +60,7 @@ impl ManualCronClaim {
                 "agent cron_run: failed to release in-flight lock"
             ),
         }
-        // Once the manual run has finished (or cancellation has dropped this
-        // guard), recovery must be allowed to clear the token even if both
+        // An unstarted or completed run is safe to recover even when both
         // release attempts fail.
         cron::finish_agent_claim(&self.config, &self.job_id, &self.lock_token);
     }
@@ -67,9 +68,19 @@ impl ManualCronClaim {
 
 impl Drop for ManualCronClaim {
     fn drop(&mut self) {
-        // Tool cancellation drops the execute future, so cleanup must live in
-        // this guard instead of only after the awaited manual run completes.
-        self.release();
+        if self.execution_started {
+            // Cancellation cannot prove spawned subprocesses or external
+            // effects stopped. Keep this token registered until process exit.
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"job_id": self.job_id, "agent_alias": self.agent_alias})),
+                "agent cron_run: interrupted execution retains claim until process restart"
+            );
+        } else {
+            self.release();
+        }
     }
 }
 
@@ -261,6 +272,7 @@ impl Tool for CronRunTool {
             self.agent_alias.clone(),
             lock_token,
         );
+        claim.execution_started = true;
         let result = match self.capabilities.get() {
             Some(bound) => {
                 cron::scheduler::run_manual_job_with_capabilities(
@@ -291,6 +303,7 @@ impl Tool for CronRunTool {
             }
         };
 
+        claim.execution_started = false;
         claim.release();
 
         Ok(ToolResult {
@@ -751,7 +764,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_run_releases_its_claim() {
+    async fn cancelled_run_retains_its_claim_until_process_restart() {
         let tmp = TempDir::new().unwrap();
         let mut config = Config {
             data_dir: tmp.path().join("data"),
@@ -787,10 +800,12 @@ mod tests {
         assert!(run.await.unwrap_err().is_cancelled());
 
         assert!(
-            cron::claim_job_for_agent(&cfg, &job.id, TEST_AGENT, chrono::Utc::now()).unwrap(),
-            "a cancelled manual run must not leave its job locked"
+            !cron::claim_job_for_agent(&cfg, &job.id, TEST_AGENT, chrono::Utc::now()).unwrap(),
+            "a cancelled run with uncertain effects must remain claimed"
         );
-        cron::release_job(&cfg, &job.id).unwrap();
+        assert_eq!(cron::clear_stale_locks(&cfg).unwrap(), 0);
+        // No forced release here: process exit is the conservative recovery
+        // boundary when an external effect's completion is not observable.
     }
 
     #[test]
