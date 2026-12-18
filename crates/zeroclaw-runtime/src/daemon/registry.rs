@@ -25,8 +25,6 @@ pub struct GatewayReloadControls {
     /// socket. `None` for a standalone gateway, which has no daemon to dial.
     pub inproc: Option<crate::rpc::inproc::InprocConnector>,
     pub(crate) channel_generation_control: Option<Arc<super::ChannelGenerationControl>>,
-    pub(crate) session_coordination:
-        Option<zeroclaw_infra::gateway_session::GatewaySessionCoordination>,
 }
 
 impl GatewayReloadControls {
@@ -35,7 +33,6 @@ impl GatewayReloadControls {
             shutdown_tx,
             reload_tx,
             inproc: None,
-            session_coordination: None,
             channel_generation_control: None,
         }
     }
@@ -50,18 +47,10 @@ impl GatewayReloadControls {
             shutdown_tx,
             reload_tx,
             inproc: None,
-            session_coordination: None,
             channel_generation_control: Some(Arc::new(super::ChannelGenerationControl::new(Some(
                 registry_clearer,
             )))),
         }
-    }
-
-    /// The session coordination shared by the gateway and RPC for this daemon generation.
-    pub fn session_coordination(
-        &self,
-    ) -> Option<&zeroclaw_infra::gateway_session::GatewaySessionCoordination> {
-        self.session_coordination.as_ref()
     }
 
     pub fn send(&self, value: bool) -> Result<(), watch::error::SendError<bool>> {
@@ -112,6 +101,9 @@ pub type GatewayStarter = Box<
             // pairing, revocation and policy changes act on both surfaces at
             // once. `None` only for standalone gateways.
             Option<DaemonInboundAuthority>,
+            // One daemon generation's gateway lifecycle authority, shared
+            // with RPC deletion. `None` only for standalone gateways.
+            Option<zeroclaw_infra::gateway_session::GatewaySessionCoordination>,
             Option<GatewayReadinessReporter>,
         ) -> StarterFuture
         + Send
@@ -311,7 +303,7 @@ mod tests {
     use super::*;
 
     fn gateway_starter() -> GatewayStarter {
-        Box::new(|_, _, _, _, _, _, _, _, _| Box::pin(async { Ok(()) }))
+        Box::new(|_, _, _, _, _, _, _, _, _gateway_sessions, _| Box::pin(async { Ok(()) }))
     }
 
     fn channels_starter() -> ChannelsStarter {
@@ -389,7 +381,7 @@ mod tests {
 
         let gateway: GatewayStarter = Box::new({
             let expected_handle = expected_handle.clone();
-            move |_, _, _, received_authority, _, _, _, _, _| {
+            move |_, _, _, received_authority, _, _, _, _, _gateway_sessions, _| {
                 assert!(
                     expected_handle.same_storage(&received_authority.live_handle()),
                     "gateway starter must receive the daemon generation's authority"
@@ -415,6 +407,7 @@ mod tests {
             0,
             Config::default(),
             authority.clone(),
+            None,
             None,
             None,
             None,

@@ -664,7 +664,7 @@ pub(crate) fn build_yesno_approval_prompt(
 /// Discord's plaintext fallback, Signal, WhatsApp, and Slack's polling-mode
 /// fallback all send this exact shape. The heading/labels/instruction come
 /// from the runtime Fluent catalogue; `token`/`tool_name`/`arguments_summary`
-/// are protocol-exact values echoed verbatim - never localized - so a locale
+/// are protocol-exact values echoed verbatim — never localized — so a locale
 /// switch cannot desync the prompt from [`parse_approval_reply`]. The
 /// daemon-owned policy marker is the only input that can suppress the
 /// persistent-action `always` reply.

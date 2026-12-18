@@ -5174,6 +5174,10 @@ fn poll_option_names(options: &[String], selected: &[Vec<u8>]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    #[cfg(feature = "whatsapp-web")]
+    use wacore_binary::jid::Jid;
+
     #[cfg(feature = "whatsapp-web")]
     #[tokio::test]
     async fn strict_approval_is_denied_before_registration() {
@@ -5212,10 +5216,6 @@ mod tests {
                 .any(|pending| pending.binding.alias == "strict-denial-test")
         );
     }
-
-    use super::*;
-    #[cfg(feature = "whatsapp-web")]
-    use wacore_binary::jid::Jid;
 
     // ── Outgoing image previews ──
 

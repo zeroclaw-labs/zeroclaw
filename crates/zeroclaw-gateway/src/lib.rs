@@ -850,6 +850,7 @@ impl AppState {
 
 /// Daemon-owned services whose lifecycle matches one supervised gateway run.
 pub struct GatewaySupervision {
+    session_coordination: Option<GatewaySessionCoordination>,
     readiness: Option<zeroclaw_runtime::daemon::GatewayReadinessReporter>,
     plugin_webhooks: Arc<zeroclaw_api::webhook::PluginWebhookRegistry>,
     authority: zeroclaw_runtime::LiveConfigAuthority,
@@ -877,7 +878,18 @@ impl GatewaySupervision {
             authority,
             sop_driver_handles,
             dashboard_ingress: None,
+            session_coordination: None,
         }
+    }
+
+    /// Carry the daemon generation's session coordination into the gateway.
+    #[must_use]
+    pub fn with_session_coordination(
+        mut self,
+        coordination: Option<GatewaySessionCoordination>,
+    ) -> Self {
+        self.session_coordination = coordination;
+        self
     }
 
     /// Serve the dashboard connections the relay bridge delivers to
@@ -1437,17 +1449,15 @@ pub async fn run_gateway_with_plugin_webhooks(
 ) -> Result<()> {
     zeroclaw_runtime::install_default_ports();
     let GatewaySupervision {
+        session_coordination,
         readiness,
         plugin_webhooks,
         authority,
         sop_driver_handles,
         dashboard_ingress,
     } = supervision;
-    let session_coordination = reload_controls
-        .as_ref()
-        .and_then(|controls| controls.session_coordination())
-        .cloned()
-        .unwrap_or_else(GatewaySessionCoordination::for_gateway);
+    let session_coordination =
+        session_coordination.unwrap_or_else(GatewaySessionCoordination::for_gateway);
     let (shared_pairing, shared_inbound_auth, shared_config, shared_cert_audit) =
         match daemon_authority {
             Some(authority) => (

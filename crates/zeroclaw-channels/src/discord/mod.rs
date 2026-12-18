@@ -4251,6 +4251,8 @@ impl Channel for DiscordChannel {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[tokio::test]
     async fn strict_approval_is_denied_before_registration() {
         let channel = Arc::new(DiscordChannel::new(
@@ -4292,8 +4294,6 @@ mod tests {
         );
         assert!(channel.pending_approvals.lock().await.is_empty());
     }
-
-    use super::*;
 
     #[test]
     fn effective_recipient_prefers_per_message_target() {

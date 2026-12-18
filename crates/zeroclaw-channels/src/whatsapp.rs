@@ -1148,6 +1148,8 @@ impl Channel for WhatsAppChannel {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[tokio::test]
     async fn strict_approval_is_denied_before_registration() {
         let channel = WhatsAppChannel::new(
@@ -1208,8 +1210,6 @@ mod tests {
         );
         assert!(!PENDING_APPROVALS.lock().await.contains_key(token));
     }
-
-    use super::*;
 
     fn make_channel() -> WhatsAppChannel {
         WhatsAppChannel::new(

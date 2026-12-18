@@ -4309,6 +4309,9 @@ fn should_respond_in_group(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use axum::{body::to_bytes, extract::State, http::StatusCode};
+
     #[tokio::test]
     async fn strict_approval_is_denied_before_registration() {
         let server = wiremock::MockServer::start().await;
@@ -4337,9 +4340,6 @@ mod tests {
                 .is_empty()
         );
     }
-
-    use super::*;
-    use axum::{body::to_bytes, extract::State, http::StatusCode};
 
     fn with_bot_open_id(ch: LarkChannel, bot_open_id: &str) -> LarkChannel {
         ch.set_resolved_bot_open_id(Some(bot_open_id.to_string()));

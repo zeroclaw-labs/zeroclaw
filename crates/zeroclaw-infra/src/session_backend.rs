@@ -60,12 +60,17 @@ impl SessionPromptBudget {
 
 /// Durable storage and admission evidence for one primary turn.
 pub struct SessionPromptTurn {
+    /// The host's canonical backend. Tools reuse it instead of opening their own store.
     pub backend: Arc<dyn SessionBackend>,
+    /// The durable owner captured at admission. Tools never reconstruct it.
     pub owner: Option<SessionPromptOwner>,
+    /// Best-effort admission budget derived from the host prompt.
     pub budget: Option<SessionPromptBudget>,
 }
 
 tokio::task_local! {
+    /// Auxiliary futures can inherit this context. Tool consumers must check
+    /// `TOOL_LOOP_SESSION_PROMPTS_ALLOWED` before reading it.
     pub static TOOL_LOOP_SESSION_PROMPT_TURN: Option<SessionPromptTurn>;
 }
 

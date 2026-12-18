@@ -2501,6 +2501,9 @@ fn normalize_mattermost_content(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use serde_json::json;
+
     #[tokio::test]
     async fn strict_approval_is_denied_before_registration() {
         let server = wiremock::MockServer::start().await;
@@ -2544,9 +2547,6 @@ mod tests {
                 .is_empty()
         );
     }
-
-    use super::*;
-    use serde_json::json;
 
     #[test]
     fn mattermost_url_trimming() {
