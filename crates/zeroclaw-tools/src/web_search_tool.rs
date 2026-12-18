@@ -8269,6 +8269,7 @@ searxng_instance_url = "https://searx.example"
 autom_api_key = "autom-from-disk"
 autom_engine = "bing"
 sofya_api_key = "sofya-from-disk"
+searchapi_api_key = "searchapi-from-disk"
 "#;
 
     /// Run every resolver that re-reads `config_path`, with no boot-time
@@ -8303,6 +8304,7 @@ sofya_api_key = "sofya-from-disk"
             ("searxng", required(tool.resolve_searxng_instance_url())),
             ("autom", required(tool.resolve_autom_engine_and_key())),
             ("sofya", required(tool.resolve_sofya_api_key())),
+            ("searchapi", required(tool.resolve_searchapi_api_key())),
         ]
     }
 
