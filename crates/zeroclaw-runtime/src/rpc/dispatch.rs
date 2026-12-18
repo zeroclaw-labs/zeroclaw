@@ -56146,7 +56146,7 @@ mod tests {
 
     #[cfg(feature = "session-messages")]
     #[tokio::test]
-    async fn peer_mail_from_a_deleted_sender_does_not_block_chat_or_later_mail() {
+    async fn peer_mail_survives_sender_deletion_and_key_reuse() {
         use zeroclaw_infra::session_backend::SessionBackend as _;
         let tmp = tempfile::TempDir::new().unwrap();
         let sid = "s-peer-inbox";
@@ -56161,27 +56161,14 @@ mod tests {
             false,
         )
         .await;
-        let discarded = seed_bound_peer_mail(&ctx, &backend, sid, "deleted-sender-delivery");
-        let mut valid = discarded.clone();
-        valid.delivery_id = "live-sender-delivery".into();
-        valid.source_session_key = "rpc_other-sender".into();
+        let deleted = seed_bound_peer_mail(&ctx, &backend, sid, "deleted-sender-delivery");
+        let mut valid = deleted.clone();
+        valid.delivery_id = "second-accepted-delivery".into();
+        // A second accepted event from the same original sender will be read
+        // after that sender's key is reused by another owner.
         valid.body = "the next build is green".into();
-        backend
-            .set_session_agent_alias(&valid.source_session_key, "test-agent")
-            .unwrap();
-        backend
-            .set_session_principal(&valid.source_session_key, "user:alice")
-            .unwrap();
-        valid.binding.as_mut().unwrap().source_created_at = backend
-            .get_session_metadata(&valid.source_session_key)
-            .unwrap()
-            .created_at;
         backend.store_session_message(&valid).unwrap();
-        assert!(
-            backend
-                .delete_session(&discarded.source_session_key)
-                .unwrap()
-        );
+        assert!(backend.delete_session(&deleted.source_session_key).unwrap());
         let (alice, _alice_rx) = roster_peer(&ctx, 4242).await;
 
         alice
@@ -56191,24 +56178,47 @@ mod tests {
         let calls = handles.calls().await;
         let (text, _) = calls.last().expect("the first turn reached the provider");
         assert!(text.contains("first prompt"), "{text}");
-        assert!(text.contains(&valid.delivery_id), "{text}");
-        assert!(!text.contains(&discarded.delivery_id), "{text}");
+        assert!(text.contains(&deleted.delivery_id), "{text}");
+        assert!(!text.contains(&valid.delivery_id), "{text}");
+        let original_created = deleted.binding.as_ref().unwrap().source_created_at;
+        let original_created_json = serde_json::to_string(&original_created).unwrap();
+        assert!(text.contains(&original_created_json), "{text}");
 
         backend
-            .set_session_agent_alias(&discarded.source_session_key, "test-agent")
+            .set_session_agent_alias(&deleted.source_session_key, "other-agent")
             .unwrap();
         backend
-            .set_session_principal(&discarded.source_session_key, "user:alice")
+            .set_session_principal(&deleted.source_session_key, "user:bob")
             .unwrap();
+        // Force a distinct incarnation even on platforms with coarse clocks.
+        let conn =
+            rusqlite::Connection::open(ctx.config.read().data_dir.join("sessions/sessions.db"))
+                .unwrap();
+        conn.execute(
+            "UPDATE session_metadata SET created_at = ?1 WHERE session_key = ?2",
+            rusqlite::params![
+                (original_created + chrono::Duration::seconds(1)).to_rfc3339(),
+                deleted.source_session_key
+            ],
+        )
+        .unwrap();
+        drop(conn);
         alice
             .handle_session_prompt(&json!({"session_id": sid, "prompt": "second prompt"}))
             .await
-            .expect("reusing a sender key does not revive its old mail");
+            .expect("accepted mail still arrives after sender key reuse");
         let calls = handles.calls().await;
         let (text, _) = calls.last().expect("the second turn reached the provider");
         assert!(text.contains("second prompt"), "{text}");
-        assert!(!text.contains(&discarded.delivery_id), "{text}");
-        assert!(!text.contains(&valid.delivery_id), "{text}");
+        assert!(!text.contains(&deleted.delivery_id), "{text}");
+        assert!(text.contains(&valid.delivery_id), "{text}");
+        assert!(text.contains(&original_created_json), "{text}");
+        assert!(
+            backend
+                .next_pending_session_message(&format!("rpc_{sid}"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// A turn cancelled while it waits for the Agent lock never reaches

@@ -13,8 +13,9 @@ pub const MAX_MESSAGE_BODY_BYTES: usize = 32 * 1024;
 
 /// The session identities authorized when a message was enqueued.
 ///
-/// This is historical provenance, not cached permission: delivery must resolve
-/// both sessions and live authorization again before consuming the body.
+/// This is historical provenance. Delivery rechecks the live recipient and
+/// authorization, plus the original sender's identity if that incarnation
+/// still exists. A deleted or replaced sender does not invalidate accepted mail.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionMessageBinding {
     pub source_owner: Option<String>,

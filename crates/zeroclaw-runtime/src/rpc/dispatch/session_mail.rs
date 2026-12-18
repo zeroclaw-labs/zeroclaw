@@ -201,6 +201,7 @@ impl RpcDispatcher {
                 "delivery_id": message.delivery_id,
                 "source_agent": message.source_agent_alias,
                 "source_session": message.source_session_key,
+                "source_created_at": message.binding.as_ref().map(|binding| binding.source_created_at),
                 "body": message.body,
             });
             Ok(Some(ChatMessage::user(payload.to_string())))

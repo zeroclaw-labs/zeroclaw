@@ -537,8 +537,9 @@ pub trait SessionBackend: Send + Sync {
         ))
     }
 
-    /// Recheck both session identities and acquire live authorization under the
-    /// storage lock, then retain the guard through the admission commit.
+    /// Recheck the recipient identity and the original sender if it still
+    /// exists, and acquire live authorization under the storage lock. Retain
+    /// the guard through the admission commit.
     fn mark_session_message_admitted_authorized(
         &self,
         _message: &zeroclaw_api::session_message::SessionMessage,
