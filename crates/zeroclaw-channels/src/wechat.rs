@@ -3618,8 +3618,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_text_reads_updated_text_format_from_live_resolver() {
-        use std::sync::RwLock as StdRwLock;
+    async fn send_text_reports_2xx_error_envelope() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -3627,60 +3626,32 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/ilink/bot/sendmessage"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "ret": 0,
-                "errcode": 0
+                "ret": -1,
+                "errcode": 301,
+                "errmsg": "context token expired"
             })))
-            .expect(2)
+            .expect(1)
             .mount(&server)
             .await;
 
-        let text_format = Arc::new(StdRwLock::new(WeChatTextFormat::Native));
-        let resolver = {
-            let text_format = Arc::clone(&text_format);
-            Arc::new(move || *text_format.read().unwrap())
-        };
         let state = tempdir().unwrap();
-        let mut channel = WeChatChannel::new_with_text_format_resolver(
-            "wechat_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            None,
-            None,
-            Some(state.path().to_path_buf()),
-            resolver,
-        )
-        .unwrap();
-        channel.api_base_url = server.uri();
-        *channel.bot_token.write().unwrap() = Some("test-token".into());
-
-        let input = "# Title\n**bold** [link](https://example.com)";
-        channel
-            .send_text("recipient", input, None)
+        let channel = test_wechat_channel_for_api(server.uri(), state.path());
+        let err = channel
+            .send_text("recipient", "hello", None)
             .await
-            .expect("native send should succeed");
-        *text_format.write().unwrap() = WeChatTextFormat::Plain;
-        channel
-            .send_text("recipient", input, None)
-            .await
-            .expect("plain send should succeed after live config update");
+            .expect_err("a 2xx iLink error envelope must fail the send");
 
-        let requests = server.received_requests().await.unwrap();
-        let texts: Vec<String> = requests
-            .iter()
-            .map(|request| {
-                serde_json::from_slice::<serde_json::Value>(&request.body)
-                    .unwrap()
-                    .get("msg")
-                    .and_then(|msg| msg.get("item_list"))
-                    .and_then(|items| items.get(0))
-                    .and_then(|item| item.get("text_item"))
-                    .and_then(|item| item.get("text"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap()
-                    .to_string()
-            })
-            .collect();
-        assert_eq!(texts, vec![input, "Title\nbold link"]);
-    }    #[test]
+        let message = err.to_string();
+        assert!(message.contains("sendMessage failed"), "{message}");
+        assert!(message.contains("errcode=301"), "{message}");
+        assert_eq!(
+            send_message_failure_disposition(&err),
+            SendMessageFailureDisposition::Permanent,
+            "an explicit iLink rejection cannot recover by replaying an identical response"
+        );
+    }
+
+    #[test]
     fn sendmessage_http_status_classification_separates_transient_and_permanent_failures() {
         use reqwest::StatusCode;
 
@@ -3710,69 +3681,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_text_reads_updated_text_format_from_live_resolver() {
-        use std::sync::RwLock as StdRwLock;
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+    async fn send_text_propagates_2xx_body_read_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/ilink/bot/sendmessage"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "ret": 0,
-                "errcode": 0
-            })))
-            .expect(2)
-            .mount(&server)
-            .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
 
-        let text_format = Arc::new(StdRwLock::new(WeChatTextFormat::Native));
-        let resolver = {
-            let text_format = Arc::clone(&text_format);
-            Arc::new(move || *text_format.read().unwrap())
-        };
         let state = tempdir().unwrap();
-        let mut channel = WeChatChannel::new_with_text_format_resolver(
-            "wechat_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            None,
-            None,
-            Some(state.path().to_path_buf()),
-            resolver,
+        let channel = test_wechat_channel_for_api(format!("http://{address}"), state.path());
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            channel.send_text("recipient", "hello", None),
         )
-        .unwrap();
-        channel.api_base_url = server.uri();
-        *channel.bot_token.write().unwrap() = Some("test-token".into());
-
-        let input = "# Title\n**bold** [link](https://example.com)";
-        channel
-            .send_text("recipient", input, None)
+        .await
+        .expect("the local truncated-body request must complete")
+        .expect_err("a truncated 2xx response body must fail the send");
+        tokio::time::timeout(Duration::from_secs(5), server)
             .await
-            .expect("native send should succeed");
-        *text_format.write().unwrap() = WeChatTextFormat::Plain;
-        channel
-            .send_text("recipient", input, None)
-            .await
-            .expect("plain send should succeed after live config update");
+            .expect("the local truncated-body server must complete")
+            .unwrap();
 
-        let requests = server.received_requests().await.unwrap();
-        let texts: Vec<String> = requests
-            .iter()
-            .map(|request| {
-                serde_json::from_slice::<serde_json::Value>(&request.body)
-                    .unwrap()
-                    .get("msg")
-                    .and_then(|msg| msg.get("item_list"))
-                    .and_then(|items| items.get(0))
-                    .and_then(|item| item.get("text_item"))
-                    .and_then(|item| item.get("text"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap()
-                    .to_string()
-            })
-            .collect();
-        assert_eq!(texts, vec![input, "Title\nbold link"]);
-    }    #[test]
+        assert!(
+            err.to_string()
+                .contains("failed to read sendMessage response body"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
     fn sendmessage_body_error_flags_nonzero_ret() {
         let err = sendmessage_body_error(r#"{"ret":-1,"errmsg":"context token expired"}"#)
             .expect("non-zero ret must be reported as an error");
@@ -4039,69 +3984,191 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_text_reads_updated_text_format_from_live_resolver() {
-        use std::sync::RwLock as StdRwLock;
-        use wiremock::matchers::{method, path};
+    async fn wechat_bind_keeps_the_one_time_code_when_an_ignore_denies_the_sender() {
+        use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::multi_agent::{PeerGroupConfig, PeerUsername};
+        use zeroclaw_config::providers::ChannelRef;
 
+        // `try_pair` consumes the code and mints a token before any deny is
+        // consulted; discovering the deny afterwards leaves the operator's only
+        // code spent on a pairing the admission matcher rejects.
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/ilink/bot/sendmessage"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "ret": 0,
-                "errcode": 0
-            })))
-            .expect(2)
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ret": 0})))
             .mount(&server)
             .await;
+        let state_dir = tempfile::tempdir().expect("temp state dir");
 
-        let text_format = Arc::new(StdRwLock::new(WeChatTextFormat::Native));
-        let resolver = {
-            let text_format = Arc::clone(&text_format);
-            Arc::new(move || *text_format.read().unwrap())
+        let build = |ignored: bool| {
+            // Isolated: `Config::default()` resolves `config_path` to the real
+            // `~/.zeroclaw/config.toml`, and a bind that persists would read and
+            // rewrite the operator's own file.
+            let cfg_dir = tempfile::tempdir().expect("tempdir");
+            let mut config = zeroclaw_config::schema::Config {
+                config_path: cfg_dir.path().join("config.toml"),
+                ..Default::default()
+            };
+            config.channels.wechat.insert(
+                "admin".to_string(),
+                zeroclaw_config::schema::WeChatConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+            );
+            config.peer_groups.insert(
+                "wechat_admin".to_string(),
+                PeerGroupConfig {
+                    channel: ChannelRef::new("wechat.admin".to_string()),
+                    ignore: if ignored {
+                        vec![PeerUsername::new("USER1@im.wechat".to_string())]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                },
+            );
+            // An empty resolver, so the guard is created and a code issued.
+            let mut channel = WeChatChannel::new(
+                "admin",
+                Arc::new(Vec::new),
+                None,
+                None,
+                Some(state_dir.path().to_path_buf()),
+            )
+            .expect("channel builds")
+            .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(config));
+            channel.api_base_url = server.uri();
+            *channel.bot_token.write().unwrap() = Some("test-token".into());
+            channel
         };
-        let state = tempdir().unwrap();
-        let mut channel = WeChatChannel::new_with_text_format_resolver(
+
+        let bind = |ignored: bool| async move {
+            let ch = build(ignored);
+            let code = ch
+                .pairing
+                .as_ref()
+                .expect("no configured peers, so pairing is offered")
+                .pairing_code()
+                .expect("a fresh guard issues a code");
+            ch.handle_unauthorized_message(
+                "cursor",
+                "USER1@im.wechat",
+                "message-1",
+                &format!("/bind {code}"),
+                None,
+            )
+            .await;
+            ch.pairing
+                .as_ref()
+                .expect("guard outlives the handler")
+                .pairing_code()
+        };
+
+        assert!(
+            bind(true).await.is_some(),
+            "a denied identity must not spend the operator's only pairing code"
+        );
+        // Control: without the deny the same handler consumes the code, so the
+        // assertion above is not vacuous.
+        assert!(
+            bind(false).await.is_none(),
+            "an admissible identity still pairs and consumes the code"
+        );
+    }
+
+    #[tokio::test]
+    async fn wechat_bind_rolls_back_when_the_writer_rejects_a_group_collision() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_config::multi_agent::PeerGroupConfig;
+        use zeroclaw_config::providers::ChannelRef;
+
+        // Nothing is denied, so the precheck passes; the writer refuses because
+        // the conventional key belongs to another instance. WeChat used to log
+        // that error and send its success reply anyway.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ret": 0})))
+            .mount(&server)
+            .await;
+        let state_dir = tempfile::tempdir().expect("temp state dir");
+
+        // Isolated: `Config::default()` resolves `config_path` to the real
+        // `~/.zeroclaw/config.toml`, and a bind that persists would read and
+        // rewrite the operator's own file.
+        let cfg_dir = tempfile::tempdir().expect("tempdir");
+        let mut config = zeroclaw_config::schema::Config {
+            config_path: cfg_dir.path().join("config.toml"),
+            ..Default::default()
+        };
+        config.channels.wechat.insert(
+            "admin".to_string(),
+            zeroclaw_config::schema::WeChatConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        config.peer_groups.insert(
+            "wechat_admin".to_string(),
+            PeerGroupConfig {
+                channel: ChannelRef::new("wechat.other".to_string()),
+                ..Default::default()
+            },
+        );
+        let authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
+
+        let mut ch = WeChatChannel::new(
+            "admin",
+            Arc::new(Vec::new),
+            None,
+            None,
+            Some(state_dir.path().to_path_buf()),
+        )
+        .expect("channel builds")
+        .with_persistence_authority(authority.clone());
+        ch.api_base_url = server.uri();
+        *ch.bot_token.write().unwrap() = Some("test-token".into());
+
+        let guard = ch.pairing.as_ref().expect("pairing offered");
+        let code = guard.pairing_code().expect("a fresh guard issues a code");
+
+        ch.handle_unauthorized_message(
+            "cursor",
+            "USER1@im.wechat",
+            "message-1",
+            &format!("/bind {code}"),
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            guard.pairing_code().as_deref(),
+            Some(code.as_str()),
+            "a bind that could not be persisted hands the code back"
+        );
+        assert!(
+            !guard.is_paired(),
+            "no runtime-only token survives a bind the writer rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn persist_allowed_identity_without_handle_warns_and_returns_ok() {
+        let ch = WeChatChannel::new(
             "wechat_test_alias",
-            Arc::new(|| vec!["*".into()]),
+            Arc::new(Vec::new),
             None,
             None,
-            Some(state.path().to_path_buf()),
-            resolver,
+            Some("/tmp/test-wechat".into()),
         )
         .unwrap();
-        channel.api_base_url = server.uri();
-        *channel.bot_token.write().unwrap() = Some("test-token".into());
+        // No `.with_persistence_authority(...)` wired — should not panic, returns Ok(()).
+        let result = ch.persist_allowed_identity("user_xyz@im.wechat").await;
+        assert!(result.is_ok());
+    }
 
-        let input = "# Title\n**bold** [link](https://example.com)";
-        channel
-            .send_text("recipient", input, None)
-            .await
-            .expect("native send should succeed");
-        *text_format.write().unwrap() = WeChatTextFormat::Plain;
-        channel
-            .send_text("recipient", input, None)
-            .await
-            .expect("plain send should succeed after live config update");
-
-        let requests = server.received_requests().await.unwrap();
-        let texts: Vec<String> = requests
-            .iter()
-            .map(|request| {
-                serde_json::from_slice::<serde_json::Value>(&request.body)
-                    .unwrap()
-                    .get("msg")
-                    .and_then(|msg| msg.get("item_list"))
-                    .and_then(|items| items.get(0))
-                    .and_then(|item| item.get("text_item"))
-                    .and_then(|item| item.get("text"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap()
-                    .to_string()
-            })
-            .collect();
-        assert_eq!(texts, vec![input, "Title\nbold link"]);
-    }    #[test]
+    #[test]
     fn random_wechat_uin_is_base64() {
         let uin = random_wechat_uin();
         assert!(!uin.is_empty());
@@ -4374,69 +4441,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_text_reads_updated_text_format_from_live_resolver() {
-        use std::sync::RwLock as StdRwLock;
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/ilink/bot/sendmessage"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "ret": 0,
-                "errcode": 0
-            })))
-            .expect(2)
-            .mount(&server)
-            .await;
-
-        let text_format = Arc::new(StdRwLock::new(WeChatTextFormat::Native));
-        let resolver = {
-            let text_format = Arc::clone(&text_format);
-            Arc::new(move || *text_format.read().unwrap())
+    async fn load_attachment_payload_rejects_path_traversal() {
+        let temp = tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ch = test_wechat_channel_with_workspace(&workspace);
+        let attachment = WeChatAttachment {
+            kind: WeChatAttachmentKind::Image,
+            target: "/workspace/../etc/passwd".to_string(),
         };
-        let state = tempdir().unwrap();
-        let mut channel = WeChatChannel::new_with_text_format_resolver(
-            "wechat_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            None,
-            None,
-            Some(state.path().to_path_buf()),
-            resolver,
-        )
-        .unwrap();
-        channel.api_base_url = server.uri();
-        *channel.bot_token.write().unwrap() = Some("test-token".into());
+        let err = ch.load_attachment_payload(&attachment).await.unwrap_err();
+        assert!(err.to_string().contains("escapes workspace"), "got: {err}");
+    }
 
-        let input = "# Title\n**bold** [link](https://example.com)";
-        channel
-            .send_text("recipient", input, None)
-            .await
-            .expect("native send should succeed");
-        *text_format.write().unwrap() = WeChatTextFormat::Plain;
-        channel
-            .send_text("recipient", input, None)
-            .await
-            .expect("plain send should succeed after live config update");
-
-        let requests = server.received_requests().await.unwrap();
-        let texts: Vec<String> = requests
-            .iter()
-            .map(|request| {
-                serde_json::from_slice::<serde_json::Value>(&request.body)
-                    .unwrap()
-                    .get("msg")
-                    .and_then(|msg| msg.get("item_list"))
-                    .and_then(|items| items.get(0))
-                    .and_then(|item| item.get("text_item"))
-                    .and_then(|item| item.get("text"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap()
-                    .to_string()
-            })
-            .collect();
-        assert_eq!(texts, vec![input, "Title\nbold link"]);
-    }    #[test]
+    #[test]
     fn parse_aes_key_accepts_hex_and_base64() {
         let raw: [u8; 16] = *b"0123456789abcdef";
         let hex_key = hex::encode(raw);
@@ -4509,6 +4527,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_text_uses_configured_text_format() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ret": 0,
+                "errcode": 0
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let input = concat!(
+            "# Title\n",
+            "**bold** [link](https://example.com)\n",
+            "| Item | Count |\n",
+            "| --- | --- |\n",
+            "| Alpha | 2 |\n",
+            "```text\n",
+            "code-sample\n",
+            "```\n",
+            "**中文** and *强调*\n",
+            "##### Level five\n",
+            "###### Level six\n",
+            "![Synthetic image](https://example.com/fixture.png)",
+        );
+        for text_format in [WeChatTextFormat::Plain, WeChatTextFormat::Native] {
+            let state = tempdir().unwrap();
+            let mut channel = WeChatChannel::new_with_text_format(
+                "wechat_test_alias",
+                Arc::new(|| vec!["*".into()]),
+                None,
+                None,
+                Some(state.path().to_path_buf()),
+                text_format,
+            )
+            .unwrap();
+            channel.api_base_url = server.uri();
+            *channel.bot_token.write().unwrap() = Some("test-token".into());
+
+            channel
+                .send_text("recipient", input, None)
+                .await
+                .expect("mock iLink send should succeed");
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        let texts: Vec<String> = requests
+            .iter()
+            .map(|request| {
+                serde_json::from_slice::<serde_json::Value>(&request.body)
+                    .unwrap()
+                    .get("msg")
+                    .and_then(|msg| msg.get("item_list"))
+                    .and_then(|items| items.get(0))
+                    .and_then(|item| item.get("text_item"))
+                    .and_then(|text_item| text_item.get("text"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+
+        let expected_plain = concat!(
+            "Title\n",
+            "bold link\n",
+            "Item  Count\n",
+            "Alpha  2\n",
+            "code-sample\n\n",
+            "中文 and 强调\n",
+            "Level five\n",
+            "Level six",
+        );
+        assert_eq!(texts, vec![expected_plain, input]);
+    }
+
+    #[tokio::test]
     async fn send_text_reads_updated_text_format_from_live_resolver() {
         use std::sync::RwLock as StdRwLock;
         use wiremock::matchers::{method, path};
@@ -4571,7 +4669,8 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, vec![input, "Title\nbold link"]);
-    }    #[test]
+    }
+    #[test]
     fn build_base_info_includes_channel_version() {
         let base_info = build_base_info();
         let version = base_info
@@ -4893,69 +4992,1498 @@ mod tests {
     /// once the bind is persisted, the following message is delivered in
     /// order before the cursor commits.
     #[tokio::test]
-    async fn send_text_reads_updated_text_format_from_live_resolver() {
-        use std::sync::RwLock as StdRwLock;
+    async fn listen_applies_bind_before_following_same_sender_message() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("workspace")).unwrap();
+        let mock_server = MockServer::start().await;
+        let (channel, config, pairing_code) =
+            pairing_wechat_channel_for_mock(temp.path(), mock_server.uri());
+
+        let batch = getupdates_batch(
+            "cursor_after_batch",
+            serde_json::json!([
+                {
+                    "from_user_id": "new_user",
+                    "message_id": 1,
+                    "create_time_ms": 1_700_000_000_000u64,
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": format!("/bind {pairing_code}")}
+                    }]
+                },
+                {
+                    "from_user_id": "new_user",
+                    "message_id": 2,
+                    "create_time_ms": 1_700_000_001_000u64,
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": "hello after bind"}
+                    }]
+                }
+            ]),
+        );
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "original_cursor"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(batch))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "cursor_after_batch"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([]),
+            )))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ret": 0})))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        *channel.cursor.lock() = "original_cursor".to_string();
+        channel.save_sync_data();
+        let channel = Arc::new(channel);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let listen_channel = channel.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_channel.listen(tx).await });
+
+        let delivered = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("timed out waiting for the post-bind message")
+            .expect("listener closed before the post-bind message");
+        assert_eq!(delivered.sender, "new_user");
+        assert_eq!(delivered.content, "hello after bind");
+        assert_eq!(
+            config
+                .read()
+                .channel_external_peers("wechat", "wechat_test_alias"),
+            vec!["new_user".to_string()],
+            "bind must update the canonical peer source before delivery"
+        );
+
+        let duplicate = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert!(duplicate.is_err(), "post-bind message must deliver once");
+        assert_eq!(*channel.cursor.lock(), "cursor_after_batch");
+
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    /// A syntactically valid `/bind` is only a staging hint, not authority.
+    /// An invalid code followed by an attachment from the same sender must
+    /// not trigger a CDN request or workspace write before canonical pairing
+    /// succeeds.
+    #[tokio::test]
+    async fn listen_does_not_fetch_attachment_after_invalid_staged_bind() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("workspace")).unwrap();
+        let mock_server = MockServer::start().await;
+        let (channel, config, valid_pairing_code) =
+            pairing_wechat_channel_for_mock(temp.path(), mock_server.uri());
+        let invalid_pairing_code = format!("{valid_pairing_code}x");
+
+        let batch = getupdates_batch(
+            "cursor_after_batch",
+            serde_json::json!([
+                {
+                    "from_user_id": "unpaired_user",
+                    "message_id": 1,
+                    "create_time_ms": 1_700_000_000_000u64,
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": format!("/bind {invalid_pairing_code}")}
+                    }]
+                },
+                {
+                    "from_user_id": "unpaired_user",
+                    "message_id": 2,
+                    "create_time_ms": 1_700_000_001_000u64,
+                    "item_list": [
+                        {"type": 1, "text_item": {"text": "unauthorized attachment"}},
+                        {
+                            "type": 2,
+                            "image_item": {
+                                "media": {"encrypt_query_param": "must_not_be_fetched"}
+                            }
+                        }
+                    ]
+                }
+            ]),
+        );
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "original_cursor"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(batch))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "cursor_after_batch"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([]),
+            )))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ret": 0})))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        *channel.cursor.lock() = "original_cursor".to_string();
+        channel.save_sync_data();
+        let channel = Arc::new(channel);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listen_channel = channel.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_channel.listen(tx).await });
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while *channel.cursor.lock() != "cursor_after_batch" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("invalid bind batch must advance without attachment I/O");
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), rx.recv())
+                .await
+                .is_err(),
+            "an invalid bind must not deliver its following attachment"
+        );
+        assert!(
+            config
+                .read()
+                .channel_external_peers("wechat", "wechat_test_alias")
+                .is_empty(),
+            "invalid pairing must not update the canonical peer source"
+        );
+        assert!(
+            !temp.path().join("workspace/wechat_files").exists(),
+            "unauthorized attachment staging must not create its workspace directory"
+        );
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.method.as_str() == "GET")
+                .count(),
+            0,
+            "invalid pairing must not authorize any CDN request"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path() == "/ilink/bot/sendmessage")
+                .count(),
+            1,
+            "the invalid-code reply should be sent once"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    /// A failed invalid-code response retains the batch cursor by itself.
+    /// Replay must retry the response from the recorded attempt disposition
+    /// without consuming another brute-force attempt for the same transport
+    /// message.
+    #[tokio::test]
+    async fn listen_retries_failed_invalid_bind_reply_without_repeating_attempt() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let mock_server = MockServer::start().await;
+        let (channel, config, valid_pairing_code) =
+            pairing_wechat_channel_for_mock(temp.path(), mock_server.uri());
+        let invalid_pairing_code = format!("{valid_pairing_code}x");
+
+        let batch = getupdates_batch(
+            "cursor_after_batch",
+            serde_json::json!([{
+                "from_user_id": "invalid_user",
+                "message_id": 1,
+                "create_time_ms": 1_700_000_000_000u64,
+                "item_list": [{
+                    "type": 1,
+                    "text_item": {"text": format!("/bind {invalid_pairing_code}")}
+                }]
+            }]),
+        );
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "original_cursor"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(batch))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "cursor_after_batch"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([]),
+            )))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ret": 0})))
+            .mount(&mock_server)
+            .await;
+        *channel.cursor.lock() = "original_cursor".to_string();
+        channel.save_sync_data();
+        let channel = Arc::new(channel);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listen_channel = channel.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_channel.listen(tx).await });
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let requests = mock_server.received_requests().await.unwrap();
+                let reply_attempts = requests
+                    .iter()
+                    .filter(|request| request.url.path() == "/ilink/bot/sendmessage")
+                    .count();
+                if reply_attempts == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed invalid-code response must become observable");
+        assert_eq!(*channel.cursor.lock(), "original_cursor");
+        assert_eq!(
+            channel.pending_pairing_effect("original_cursor", "invalid_user", "1"),
+            Some(PendingPairingEffect::ReplyPending(PendingPairingResponse {
+                reply: PendingPairingReply::InvalidCode,
+                context_token: None,
+            }))
+        );
+        assert!(
+            !config
+                .read()
+                .channel_external_peers("wechat", "wechat_test_alias")
+                .contains(&"invalid_user".to_string()),
+            "an invalid attempt must not become canonical"
+        );
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while *channel.cursor.lock() != "cursor_after_batch" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cursor must commit after the invalid-code response retry succeeds");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), rx.recv())
+                .await
+                .is_err(),
+            "the bind control must not reach the agent"
+        );
+        assert_eq!(*channel.cursor.lock(), "cursor_after_batch");
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path() == "/ilink/bot/sendmessage")
+                .count(),
+            2,
+            "replay must produce one eventual invalid-code response after the failed send"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn permanent_pairing_reply_failure_is_recorded_as_undeliverable() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let temp = tempdir().unwrap();
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let channel = test_wechat_channel_for_api(mock_server.uri(), temp.path());
+        assert_eq!(
+            channel.reserve_pending_pairing_attempt("cursor", "new_user", "message-1"),
+            None
+        );
+        channel.set_pending_pairing_effect(
+            "cursor",
+            "new_user",
+            "message-1",
+            PendingPairingEffect::ReplyPending(PendingPairingResponse {
+                reply: PendingPairingReply::BoundSuccess,
+                context_token: None,
+            }),
+        );
+
+        assert!(
+            channel
+                .retry_pending_pairing_reply("cursor", "new_user", "message-1")
+                .await,
+            "a permanent send failure must be terminal for this pairing control"
+        );
+        assert_eq!(
+            channel.pending_pairing_effect("cursor", "new_user", "message-1"),
+            Some(PendingPairingEffect::ReplyUndeliverable(
+                PendingPairingReply::BoundSuccess
+            ))
+        );
+    }
+
+    /// A deterministic sendmessage rejection must not retain the getUpdates
+    /// cursor forever. The bind remains canonical, its response is attempted
+    /// once, and a later inbound update from that user still reaches the
+    /// channel receiver.
+    #[tokio::test]
+    async fn listen_advances_after_permanent_pairing_reply_failure() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let mock_server = MockServer::start().await;
+        let (channel, config, pairing_code) =
+            pairing_wechat_channel_for_mock(temp.path(), mock_server.uri());
+
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "original_cursor"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_pairing",
+                serde_json::json!([{
+                    "from_user_id": "new_user",
+                    "message_id": 1,
+                    "create_time_ms": 1_700_000_000_000u64,
+                    "context_token": "pairing_context",
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": format!("/bind {pairing_code}")}
+                    }]
+                }]),
+            )))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "cursor_after_pairing"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_later_update",
+                serde_json::json!([{
+                    "from_user_id": "new_user",
+                    "message_id": 2,
+                    "create_time_ms": 1_700_000_001_000u64,
+                    "context_token": "fresh_context",
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": "later update"}
+                    }]
+                }]),
+            )))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "cursor_after_later_update"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_later_update",
+                serde_json::json!([]),
+            )))
+            .mount(&mock_server)
+            .await;
         Mock::given(method("POST"))
             .and(path("/ilink/bot/sendmessage"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "ret": 0,
-                "errcode": 0
+                "ret": -2,
+                "errcode": SESSION_EXPIRED_ERRCODE,
+                "errmsg": "session timeout"
             })))
-            .expect(2)
-            .mount(&server)
+            .expect(1)
+            .mount(&mock_server)
             .await;
 
-        let text_format = Arc::new(StdRwLock::new(WeChatTextFormat::Native));
-        let resolver = {
-            let text_format = Arc::clone(&text_format);
-            Arc::new(move || *text_format.read().unwrap())
-        };
-        let state = tempdir().unwrap();
-        let mut channel = WeChatChannel::new_with_text_format_resolver(
-            "wechat_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            None,
-            None,
-            Some(state.path().to_path_buf()),
-            resolver,
-        )
-        .unwrap();
-        channel.api_base_url = server.uri();
-        *channel.bot_token.write().unwrap() = Some("test-token".into());
+        *channel.cursor.lock() = "original_cursor".to_string();
+        channel.save_sync_data();
+        let channel = Arc::new(channel);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listen_channel = channel.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_channel.listen(tx).await });
 
-        let input = "# Title\n**bold** [link](https://example.com)";
-        channel
-            .send_text("recipient", input, None)
+        let delivered = tokio::time::timeout(Duration::from_secs(10), rx.recv())
             .await
-            .expect("native send should succeed");
-        *text_format.write().unwrap() = WeChatTextFormat::Plain;
-        channel
-            .send_text("recipient", input, None)
-            .await
-            .expect("plain send should succeed after live config update");
+            .expect("permanent pairing-response failure wedged the later update")
+            .expect("listener closed before delivering the later update");
+        assert_eq!(delivered.sender, "new_user");
+        assert_eq!(delivered.content, "later update");
+        assert_eq!(*channel.cursor.lock(), "cursor_after_later_update");
+        assert_eq!(
+            config
+                .read()
+                .channel_external_peers("wechat", "wechat_test_alias"),
+            vec!["new_user".to_string()],
+            "response delivery failure must not roll back canonical authorization"
+        );
 
-        let requests = server.received_requests().await.unwrap();
-        let texts: Vec<String> = requests
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path() == "/ilink/bot/sendmessage")
+                .count(),
+            1,
+            "a permanent rejection must not be replayed"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    /// A second `/bind` after a successful bind in the same batch remains a
+    /// control message. The authorization transition must not turn it into an
+    /// ordinary agent turn.
+    #[tokio::test]
+    async fn listen_keeps_later_same_batch_bind_out_of_agent_input() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let mock_server = MockServer::start().await;
+        let (channel, config, pairing_code) =
+            pairing_wechat_channel_for_mock(temp.path(), mock_server.uri());
+        let batch = getupdates_batch(
+            "cursor_after_batch",
+            serde_json::json!([
+                {
+                    "from_user_id": "new_user",
+                    "message_id": 1,
+                    "create_time_ms": 1_700_000_000_000u64,
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": format!("/bind {pairing_code}")}
+                    }]
+                },
+                {
+                    "from_user_id": "new_user",
+                    "message_id": 2,
+                    "create_time_ms": 1_700_000_001_000u64,
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": "/bind another-code"}
+                    }]
+                }
+            ]),
+        );
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "original_cursor"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(batch))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "cursor_after_batch"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([]),
+            )))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ret": 0})))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        *channel.cursor.lock() = "original_cursor".to_string();
+        channel.save_sync_data();
+        let channel = Arc::new(channel);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listen_channel = channel.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_channel.listen(tx).await });
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while *channel.cursor.lock() != "cursor_after_batch" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("same-batch controls must commit without producing an agent turn");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), rx.recv())
+                .await
+                .is_err(),
+            "the later bind control must not reach the agent"
+        );
+        assert_eq!(
+            config
+                .read()
+                .channel_external_peers("wechat", "wechat_test_alias"),
+            vec!["new_user".to_string()]
+        );
+
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    /// Attachment I/O for a staged-bind sender starts only after the bind
+    /// updates canonical authorization. If the first success response fails
+    /// and the newly authorized fetch retains the cursor, replay retries the
+    /// response without repeating the already-applied pairing attempt, while
+    /// the inbound message still waits for the attachment.
+    #[tokio::test]
+    async fn listen_replays_post_bind_attachment_failure_without_rebinding() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("workspace")).unwrap();
+        let mock_server = MockServer::start().await;
+        let (channel, config, pairing_code) =
+            pairing_wechat_channel_for_mock(temp.path(), mock_server.uri());
+
+        let batch = getupdates_batch(
+            "cursor_after_batch",
+            serde_json::json!([
+                {
+                    "from_user_id": "new_user",
+                    "message_id": 1,
+                    "create_time_ms": 1_700_000_000_000u64,
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": format!("/bind {pairing_code}")}
+                    }]
+                },
+                {
+                    "from_user_id": "new_user",
+                    "message_id": 2,
+                    "create_time_ms": 1_700_000_001_000u64,
+                    "item_list": [
+                        {"type": 1, "text_item": {"text": "caption after bind"}},
+                        {
+                            "type": 2,
+                            "image_item": {
+                                "media": {"encrypt_query_param": "enc_param_1"}
+                            }
+                        }
+                    ]
+                }
+            ]),
+        );
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "original_cursor"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(batch))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "cursor_after_batch"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([]),
+            )))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"fake-image-bytes".to_vec()))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ret": 0})))
+            .mount(&mock_server)
+            .await;
+
+        *channel.cursor.lock() = "original_cursor".to_string();
+        channel.save_sync_data();
+        let channel = Arc::new(channel);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let listen_channel = channel.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_channel.listen(tx).await });
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let requests = mock_server.received_requests().await.unwrap();
+                let bind_replies = requests
+                    .iter()
+                    .filter(|request| request.url.path() == "/ilink/bot/sendmessage")
+                    .count();
+                let attachment_attempts = requests
+                    .iter()
+                    .filter(|request| request.method.as_str() == "GET")
+                    .count();
+                if bind_replies == 1 && attachment_attempts == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first bind reply and failing attachment request must become observable");
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "held batch must publish no message"
+        );
+        assert_eq!(
+            *channel.cursor.lock(),
+            "original_cursor",
+            "the observable retryable failure must still hold the cursor"
+        );
+        assert_eq!(
+            config
+                .read()
+                .channel_external_peers("wechat", "wechat_test_alias"),
+            vec!["new_user".to_string()],
+            "the bind must establish canonical authorization before attachment I/O"
+        );
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path() == "/ilink/bot/sendmessage")
+                .count(),
+            1,
+            "the first pairing-response attempt must fail before the held replay"
+        );
+
+        let delivered = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("timed out waiting for attachment recovery")
+            .expect("listener closed before attachment recovery");
+        assert_eq!(delivered.sender, "new_user");
+        assert!(delivered.content.contains("[IMAGE:"), "{delivered:?}");
+        assert!(delivered.content.contains("caption after bind"));
+        assert_eq!(
+            config
+                .read()
+                .channel_external_peers("wechat", "wechat_test_alias"),
+            vec!["new_user".to_string()]
+        );
+
+        let duplicate = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert!(duplicate.is_err(), "recovered message must deliver once");
+        assert_eq!(*channel.cursor.lock(), "cursor_after_batch");
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path() == "/ilink/bot/sendmessage")
+                .count(),
+            2,
+            "replay must retry the failed response without repeating the successful bind attempt"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    /// A pairing response answers one specific staged `/bind`, so it must
+    /// carry that message's context token even after a later message from
+    /// the same sender has refreshed the per-user cache. The retained token
+    /// must also survive a held-batch replay of the response without
+    /// repeating the pairing attempt.
+    #[tokio::test]
+    async fn listen_pairing_reply_uses_triggering_bind_context_token() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let mock_server = MockServer::start().await;
+        let (channel, config, pairing_code) =
+            pairing_wechat_channel_for_mock(temp.path(), mock_server.uri());
+
+        let batch = getupdates_batch(
+            "cursor_after_batch",
+            serde_json::json!([
+                {
+                    "from_user_id": "new_user",
+                    "message_id": 1,
+                    "create_time_ms": 1_700_000_000_000u64,
+                    "context_token": "ctx_bind",
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": format!("/bind {pairing_code}")}
+                    }]
+                },
+                {
+                    "from_user_id": "new_user",
+                    "message_id": 2,
+                    "create_time_ms": 1_700_000_001_000u64,
+                    "context_token": "ctx_followup",
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": "hello after bind"}
+                    }]
+                }
+            ]),
+        );
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "original_cursor"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(batch))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "cursor_after_batch"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([]),
+            )))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ret": 0})))
+            .mount(&mock_server)
+            .await;
+
+        *channel.cursor.lock() = "original_cursor".to_string();
+        channel.save_sync_data();
+        let channel = Arc::new(channel);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let listen_channel = channel.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_channel.listen(tx).await });
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while sendmessage_context_tokens(&mock_server).await.len() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the failed pairing response must become observable");
+        assert_eq!(
+            sendmessage_context_tokens(&mock_server).await,
+            vec!["ctx_bind".to_string()],
+            "the initial pairing response must carry the bind message's token, not the later cached one"
+        );
+        assert_eq!(
+            channel.pending_pairing_effect("original_cursor", "new_user", "1"),
+            Some(PendingPairingEffect::ReplyPending(PendingPairingResponse {
+                reply: PendingPairingReply::BoundSuccess,
+                context_token: Some("ctx_bind".to_string()),
+            })),
+            "the pending response must retain the triggering token for replay"
+        );
+        assert_eq!(*channel.cursor.lock(), "original_cursor");
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "held batch must publish no message"
+        );
+
+        let delivered = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("timed out waiting for the post-bind message after the response retry")
+            .expect("listener closed before the post-bind message");
+        assert_eq!(delivered.sender, "new_user");
+        assert_eq!(delivered.content, "hello after bind");
+        assert_eq!(*channel.cursor.lock(), "cursor_after_batch");
+        assert_eq!(
+            config
+                .read()
+                .channel_external_peers("wechat", "wechat_test_alias"),
+            vec!["new_user".to_string()]
+        );
+        assert_eq!(
+            sendmessage_context_tokens(&mock_server).await,
+            vec!["ctx_bind".to_string(), "ctx_bind".to_string()],
+            "replay must retry the response with the retained bind token without repeating the pairing attempt"
+        );
+        assert_eq!(
+            channel.get_context_token("new_user").as_deref(),
+            Some("ctx_followup"),
+            "the per-user cache still tracks the latest token for ordinary outbound sends"
+        );
+
+        let duplicate = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert!(duplicate.is_err(), "post-bind message must deliver once");
+
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    /// Pairing is a non-idempotent control-plane action: an invalid attempt
+    /// advances brute-force accounting and every accepted attempt emits a
+    /// reply. If a later message retains the batch cursor, replay must not
+    /// apply either side effect again.
+    #[tokio::test]
+    async fn listen_pairing_side_effects_are_idempotent_across_held_batch_replay() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("workspace")).unwrap();
+        let mock_server = MockServer::start().await;
+        let (channel, config, pairing_code) =
+            pairing_wechat_channel_for_mock(temp.path(), mock_server.uri());
+        let invalid_pairing_code = format!("{pairing_code}x");
+
+        let batch = getupdates_batch(
+            "cursor_after_batch",
+            serde_json::json!([
+                {
+                    "from_user_id": "invalid_user",
+                    "message_id": 1,
+                    "create_time_ms": 1_700_000_000_000u64,
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": format!("/bind {invalid_pairing_code}")}
+                    }]
+                },
+                {
+                    "from_user_id": "new_user",
+                    "message_id": 2,
+                    "create_time_ms": 1_700_000_001_000u64,
+                    "item_list": [{
+                        "type": 1,
+                        "text_item": {"text": format!("/bind {pairing_code}")}
+                    }]
+                },
+                {
+                    "from_user_id": "new_user",
+                    "message_id": 3,
+                    "create_time_ms": 1_700_000_002_000u64,
+                    "item_list": [
+                        {"type": 1, "text_item": {"text": "caption after bind"}},
+                        {
+                            "type": 2,
+                            "image_item": {
+                                "media": {"encrypt_query_param": "enc_param_1"}
+                            }
+                        }
+                    ]
+                }
+            ]),
+        );
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "original_cursor"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(batch))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "cursor_after_batch"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([]),
+            )))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"fake-image-bytes".to_vec()))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ret": 0})))
+            .mount(&mock_server)
+            .await;
+
+        *channel.cursor.lock() = "original_cursor".to_string();
+        channel.save_sync_data();
+        let channel = Arc::new(channel);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let listen_channel = channel.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_channel.listen(tx).await });
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let requests = mock_server.received_requests().await.unwrap();
+                let pairing_replies = requests
+                    .iter()
+                    .filter(|request| request.url.path() == "/ilink/bot/sendmessage")
+                    .count();
+                let attachment_attempts = requests
+                    .iter()
+                    .filter(|request| request.method.as_str() == "GET")
+                    .count();
+                if pairing_replies == 2 && attachment_attempts == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both pairing replies and the first attachment failure must be observable");
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ),
+            "the held batch must not publish an inbound turn"
+        );
+        assert_eq!(*channel.cursor.lock(), "original_cursor");
+
+        let delivered = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("timed out waiting for attachment recovery")
+            .expect("listener closed before attachment recovery");
+        assert_eq!(delivered.sender, "new_user");
+        assert!(delivered.content.contains("[IMAGE:"), "{delivered:?}");
+        assert!(delivered.content.contains("caption after bind"));
+
+        let duplicate = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert!(duplicate.is_err(), "recovered message must deliver once");
+        assert_eq!(*channel.cursor.lock(), "cursor_after_batch");
+        assert_eq!(
+            config
+                .read()
+                .channel_external_peers("wechat", "wechat_test_alias"),
+            vec!["new_user".to_string()],
+            "only the valid sender may become canonical"
+        );
+
+        let requests = mock_server.received_requests().await.unwrap();
+        let send_requests: Vec<_> = requests
+            .iter()
+            .filter(|request| request.url.path() == "/ilink/bot/sendmessage")
+            .collect();
+        assert_eq!(
+            send_requests.len(),
+            2,
+            "one invalid bind and one valid bind must consume one attempt/reply each across replay"
+        );
+        let recipients: Vec<_> = send_requests
             .iter()
             .map(|request| {
                 serde_json::from_slice::<serde_json::Value>(&request.body)
                     .unwrap()
-                    .get("msg")
-                    .and_then(|msg| msg.get("item_list"))
-                    .and_then(|items| items.get(0))
-                    .and_then(|item| item.get("text_item"))
-                    .and_then(|item| item.get("text"))
+                    .pointer("/msg/to_user_id")
                     .and_then(serde_json::Value::as_str)
                     .unwrap()
                     .to_string()
             })
             .collect();
-        assert_eq!(texts, vec![input, "Title\nbold link"]);
-    }    #[test]
+        assert_eq!(
+            recipients
+                .iter()
+                .filter(|recipient| recipient.as_str() == "invalid_user")
+                .count(),
+            1,
+            "the invalid bind must not advance brute-force accounting twice"
+        );
+        assert_eq!(
+            recipients
+                .iter()
+                .filter(|recipient| recipient.as_str() == "new_user")
+                .count(),
+            1,
+            "the successful bind reply must not repeat"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    /// Regression test for lost inbound batches: if the very first
+    /// `tx.send` in a batch fails (receiver gone), `listen()` must return without ever
+    /// committing the cursor the response carried — otherwise a crash
+    /// between cursor persistence and enqueue completion would
+    /// permanently skip the un-enqueued messages on restart.
+    #[tokio::test]
+    async fn listen_does_not_commit_cursor_when_first_enqueue_fails() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().to_path_buf();
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([
+                    {
+                        "from_user_id": "user_a",
+                        "message_id": 1,
+                        "create_time_ms": 1_700_000_000_000u64,
+                        "item_list": [{"type": 1, "text_item": {"text": "hello"}}]
+                    },
+                    {
+                        "from_user_id": "user_b",
+                        "message_id": 2,
+                        "create_time_ms": 1_700_000_001_000u64,
+                        "item_list": [{"type": 1, "text_item": {"text": "world"}}]
+                    }
+                ]),
+            )))
+            .mount(&mock_server)
+            .await;
+
+        let ch = wechat_channel_for_mock(state_dir.clone(), mock_server.uri());
+        *ch.cursor.lock() = "original_cursor".to_string();
+        ch.save_sync_data();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx); // first tx.send in the batch will fail immediately
+
+        let result = tokio::time::timeout(Duration::from_secs(5), ch.listen(tx))
+            .await
+            .expect("listen() should return promptly once the receiver is gone");
+        assert!(result.is_ok());
+
+        // Probe through the production reload path (`load_persisted_state`
+        // via the constructor) — exactly what a supervised restart runs.
+        let probe = WeChatChannel::new(
+            "test",
+            Arc::new(|| vec!["*".to_string()]),
+            None,
+            None,
+            Some(state_dir.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            *probe.cursor.lock(),
+            "original_cursor",
+            "cursor must not advance when the batch was never enqueued"
+        );
+    }
+
+    /// Happy path for the deferred cursor commit: once a batch is fully
+    /// enqueued, its cursor commits. A second batch whose enqueue fails (receiver
+    /// dropped mid-flight) must NOT move the cursor further.
+    #[tokio::test]
+    async fn listen_commits_cursor_only_after_batch_fully_enqueued() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().to_path_buf();
+        let mock_server = MockServer::start().await;
+
+        // First batch: fully drained by the test below, so its cursor
+        // must be committed.
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_batch_1",
+                serde_json::json!([
+                    {
+                        "from_user_id": "user_a",
+                        "message_id": 1,
+                        "create_time_ms": 1_700_000_000_000u64,
+                        "item_list": [{"type": 1, "text_item": {"text": "hello"}}]
+                    },
+                    {
+                        "from_user_id": "user_b",
+                        "message_id": 2,
+                        "create_time_ms": 1_700_000_001_000u64,
+                        "item_list": [{"type": 1, "text_item": {"text": "world"}}]
+                    }
+                ]),
+            )))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+
+        // Second batch: the receiver is dropped as soon as batch 1 has
+        // been fully drained, before this response's message is
+        // enqueued, so this cursor must never be committed.
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_batch_2",
+                serde_json::json!([
+                    {
+                        "from_user_id": "user_c",
+                        "message_id": 3,
+                        "create_time_ms": 1_700_000_002_000u64,
+                        "item_list": [{"type": 1, "text_item": {"text": "third"}}]
+                    }
+                ]),
+            )))
+            .mount(&mock_server)
+            .await;
+
+        let ch = wechat_channel_for_mock(state_dir.clone(), mock_server.uri());
+        *ch.cursor.lock() = "original_cursor".to_string();
+        ch.save_sync_data();
+        let ch = Arc::new(ch);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listen_ch = ch.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for first message")
+            .expect("channel closed before first message");
+        assert_eq!(first.sender, "user_a");
+
+        let second = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for second message")
+            .expect("channel closed before second message");
+        assert_eq!(second.sender, "user_b");
+
+        // Batch 1 is fully drained now (both sends returned Ok). Drop the
+        // receiver synchronously, before yielding back to the executor, so
+        // batch 2's send is guaranteed to observe a closed channel.
+        drop(rx);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("listen() task timed out")
+            .expect("listen() task panicked");
+        assert!(result.is_ok());
+
+        // Probe through the production reload path (`load_persisted_state`
+        // via the constructor) — exactly what a supervised restart runs.
+        let probe = WeChatChannel::new(
+            "test",
+            Arc::new(|| vec!["*".to_string()]),
+            None,
+            None,
+            Some(state_dir.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            *probe.cursor.lock(),
+            "cursor_batch_1",
+            "cursor should advance to batch 1's cursor, not batch 2's"
+        );
+    }
+
+    /// Covers the subtlety the fix hinges on: `set_context_token` (called
+    /// mid-batch, for the first message) itself calls `save_sync_data()`.
+    /// Because cursor commitment is deferred until the whole batch is
+    /// enqueued, that mid-batch save must still see (and persist) the OLD
+    /// cursor — even though the getupdates response already carried a new
+    /// one — while still recording the new context token.
+    #[tokio::test]
+    async fn listen_mid_batch_context_token_save_keeps_old_cursor() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().to_path_buf();
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([
+                    {
+                        "from_user_id": "user_a",
+                        "message_id": 1,
+                        "create_time_ms": 1_700_000_000_000u64,
+                        "context_token": "ctx_abc123",
+                        "item_list": [{"type": 1, "text_item": {"text": "hello"}}]
+                    },
+                    {
+                        "from_user_id": "user_b",
+                        "message_id": 2,
+                        "create_time_ms": 1_700_000_001_000u64,
+                        "item_list": [{"type": 1, "text_item": {"text": "world"}}]
+                    }
+                ]),
+            )))
+            .mount(&mock_server)
+            .await;
+
+        let ch = wechat_channel_for_mock(state_dir.clone(), mock_server.uri());
+        *ch.cursor.lock() = "original_cursor".to_string();
+        ch.save_sync_data();
+        let ch = Arc::new(ch);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listen_ch = ch.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for first message")
+            .expect("channel closed before first message");
+        assert_eq!(first.sender, "user_a");
+
+        // Drop synchronously (no intervening await) so message 2's send
+        // observes a closed channel and the batch never completes.
+        drop(rx);
+
+        let result = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("listen() task timed out")
+            .expect("listen() task panicked");
+        assert!(result.is_ok());
+
+        // Probe through the production reload path (`load_persisted_state`
+        // via the constructor) — exactly what a supervised restart runs.
+        let probe = WeChatChannel::new(
+            "test",
+            Arc::new(|| vec!["*".to_string()]),
+            None,
+            None,
+            Some(state_dir.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            probe.get_context_token("user_a"),
+            Some("ctx_abc123".to_string()),
+            "mid-batch set_context_token must still persist the new token"
+        );
+        assert_eq!(
+            *probe.cursor.lock(),
+            "original_cursor",
+            "mid-batch save must not have leaked the uncommitted new cursor"
+        );
+    }
+
+    /// Invariant: a batch carrying a text-plus-attachment message whose
+    /// attachment download fails retryably (a transient CDN 503) must not
+    /// let `next_cursor` commit, and must publish nothing while held.
+    /// Delivering the bare text and moving the cursor on would permanently
+    /// drop the attachment, since a redelivered message never happens
+    /// without inbound dedup.
+    ///
+    /// Scope: SAME-PROCESS recovery. One long-lived listener stays up
+    /// across the failure and the CDN's recovery, so this covers the
+    /// held-then-recovered path plus the post-commit persistence a later
+    /// restart would read. It deliberately does NOT cover restart *while*
+    /// the cursor is still pending — that is
+    /// `listen_recovers_held_batch_after_restart_while_cursor_pending`.
+    #[tokio::test]
+    async fn listen_holds_cursor_on_retryable_attachment_failure_and_recovers_on_same_listener() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let workspace_dir = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        let mock_server = MockServer::start().await;
+
+        let attachment_batch = || {
+            getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([
+                    {
+                        "from_user_id": "user_a",
+                        "message_id": 1,
+                        "create_time_ms": 1_700_000_000_000u64,
+                        "item_list": [
+                            {"type": 1, "text_item": {"text": "hello"}},
+                            {
+                                "type": 2,
+                                "image_item": {
+                                    "media": {"encrypt_query_param": "enc_param_1"}
+                                }
+                            }
+                        ]
+                    }
+                ]),
+            )
+        };
+
+        // getupdates: the batch is served while the listener still polls
+        // with the pre-batch cursor. Once the batch commits and the
+        // listener polls with `cursor_after_batch`, the server has nothing
+        // left — mirroring a real server, which only replays a batch the
+        // client has not acknowledged.
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "original_cursor"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(attachment_batch()))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "cursor_after_batch"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([]),
+            )))
+            .mount(&mock_server)
+            .await;
+
+        // CDN: retryable failure (503) on the first download attempt,
+        // then succeeds on every attempt after.
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"fake-image-bytes".to_vec()))
+            .mount(&mock_server)
+            .await;
+
+        let ch = wechat_channel_for_mock_with_workspace(
+            state_dir.clone(),
+            workspace_dir.clone(),
+            mock_server.uri(),
+        );
+        *ch.cursor.lock() = "original_cursor".to_string();
+        ch.save_sync_data();
+        let ch = Arc::new(ch);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listen_ch = ch.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        // The first pass hits the 503 and holds the batch, so nothing is
+        // delivered yet — in particular the bare "hello" text must NOT be
+        // enqueued, or it would repeat on every re-poll.
+        let held = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            held.is_err(),
+            "a retryable attachment failure must defer the batch, not deliver degraded content"
+        );
+
+        // Keep the SAME listener running across the failure and into
+        // recovery — this is the production path a restart-only test skips.
+        // The CDN mock succeeds after the first attempt, so the backed-off
+        // re-poll re-fetches the same batch and delivers it complete, exactly
+        // once.
+        let first = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("timed out waiting for the recovered delivery")
+            .expect("channel closed before the recovered delivery");
+        assert_eq!(first.sender, "user_a");
+        assert!(
+            first.content.contains("[IMAGE:"),
+            "the recovered pass must carry the attachment, got: {}",
+            first.content
+        );
+        assert!(
+            first.content.contains("hello"),
+            "the recovered pass must still carry the text, got: {}",
+            first.content
+        );
+
+        // And the batch must not be delivered a second time once its
+        // cursor commits.
+        let duplicate = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            duplicate.is_err(),
+            "a recovered batch must deliver exactly once, not redeliver on the next poll"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+
+        // The batch committed in-process once the CDN recovered, so a
+        // supervised restart must not re-poll it.
+        let probe = WeChatChannel::new(
+            "test",
+            Arc::new(|| vec!["*".to_string()]),
+            None,
+            None,
+            Some(state_dir.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            *probe.cursor.lock(),
+            "cursor_after_batch",
+            "cursor must advance once the held batch finally delivers in full"
+        );
+    }
+
+    /// Unit-level companion to the listener regression below: the
+    /// classification split itself. Conditions only an operator can clear
+    /// are `Permanent`; genuinely transient ones stay `Retryable`.
+    #[test]
     fn classify_workspace_io_splits_operator_action_from_transient() {
         use std::io::{Error, ErrorKind};
         for kind in [
@@ -4999,66 +6527,758 @@ mod tests {
     /// text still delivers, and the cursor commits so the next batch can
     /// flow.
     #[tokio::test]
-    async fn send_text_reads_updated_text_format_from_live_resolver() {
-        use std::sync::RwLock as StdRwLock;
+    #[cfg(unix)]
+    async fn listen_does_not_hold_batch_forever_on_unwritable_workspace() {
+        use std::os::unix::fs::PermissionsExt;
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let workspace_dir = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        // Read-only workspace: creating `wechat_files/` inside it is
+        // EACCES, and no amount of CDN retrying changes that.
+        let mut perms = std::fs::metadata(&workspace_dir).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&workspace_dir, perms).unwrap();
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "original_cursor"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([
+                    {
+                        "from_user_id": "user_a",
+                        "message_id": 1,
+                        "create_time_ms": 1_700_000_000_000u64,
+                        "item_list": [
+                            {"type": 1, "text_item": {"text": "hello"}},
+                            {
+                                "type": 2,
+                                "image_item": {
+                                    "media": {"encrypt_query_param": "enc_param_1"}
+                                }
+                            }
+                        ]
+                    }
+                ]),
+            )))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "cursor_after_batch"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([]),
+            )))
+            .mount(&mock_server)
+            .await;
+        // The CDN is healthy throughout: the only failure is local.
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"fake-image-bytes".to_vec()))
+            .mount(&mock_server)
+            .await;
+
+        let ch = wechat_channel_for_mock_with_workspace(
+            state_dir.clone(),
+            workspace_dir.clone(),
+            mock_server.uri(),
+        );
+        *ch.cursor.lock() = "original_cursor".to_string();
+        ch.save_sync_data();
+        let ch = Arc::new(ch);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let listen_ch = ch.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        // Delivery must not be wedged: the text arrives promptly, well
+        // inside the first backoff step, instead of being held.
+        let msg = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("an unwritable workspace must not hold inbound delivery")
+            .expect("channel closed before delivery");
+        assert_eq!(msg.sender, "user_a");
+        assert!(
+            msg.content.contains("hello"),
+            "the text must still be delivered, got: {}",
+            msg.content
+        );
+        assert!(
+            !msg.content.contains("[IMAGE:"),
+            "the attachment is unsaveable, so no marker may be claimed, got: {}",
+            msg.content
+        );
+
+        // And the cursor must move on, or the next batch never arrives.
+        let mut committed = false;
+        for _ in 0..100 {
+            if *ch.cursor.lock() == "cursor_after_batch" {
+                committed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            committed,
+            "an unclearable local I/O failure must not retain the cursor: still at {:?}",
+            *ch.cursor.lock()
+        );
+
+        handle.abort();
+        let _ = handle.await;
+
+        // Restore write permission so the tempdir can be cleaned up.
+        let mut perms = std::fs::metadata(&workspace_dir).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&workspace_dir, perms).unwrap();
+    }
+
+    /// Same invariant as the read-only-workspace regression above, for
+    /// the collision that needs no permission trick and so reproduces on
+    /// every platform: `workspace/wechat_files` already exists as a
+    /// regular file.
+    ///
+    /// `create_dir_all` then returns EEXIST (`ErrorKind::AlreadyExists`).
+    /// Retrying the CDN cannot turn a file into a directory, so if this
+    /// were classified `Retryable` the listener would retain the cursor
+    /// and re-poll the same batch forever, wedging every later inbound
+    /// message. It must be `Permanent`: the attachment is dropped, the
+    /// text still delivers, and the cursor commits.
+    #[tokio::test]
+    async fn listen_does_not_hold_batch_when_attachment_dir_path_is_a_file() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let workspace_dir = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        // The collision: the attachment directory path is occupied by a
+        // regular file, so `create_dir_all` fails with EEXIST forever.
+        std::fs::write(workspace_dir.join("wechat_files"), b"not a directory").unwrap();
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "original_cursor"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([
+                    {
+                        "from_user_id": "user_a",
+                        "message_id": 1,
+                        "create_time_ms": 1_700_000_000_000u64,
+                        "item_list": [
+                            {"type": 1, "text_item": {"text": "hello"}},
+                            {
+                                "type": 2,
+                                "image_item": {
+                                    "media": {"encrypt_query_param": "enc_param_1"}
+                                }
+                            }
+                        ]
+                    }
+                ]),
+            )))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "cursor_after_batch"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([]),
+            )))
+            .mount(&mock_server)
+            .await;
+        // The CDN is healthy throughout: the only failure is local.
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"fake-image-bytes".to_vec()))
+            .mount(&mock_server)
+            .await;
+
+        let ch = wechat_channel_for_mock_with_workspace(
+            state_dir.clone(),
+            workspace_dir.clone(),
+            mock_server.uri(),
+        );
+        *ch.cursor.lock() = "original_cursor".to_string();
+        ch.save_sync_data();
+        let ch = Arc::new(ch);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let listen_ch = ch.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        let msg = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("an occupied attachment dir path must not hold inbound delivery")
+            .expect("channel closed before delivery");
+        assert_eq!(msg.sender, "user_a");
+        assert!(
+            msg.content.contains("hello"),
+            "the text must still be delivered, got: {}",
+            msg.content
+        );
+        assert!(
+            !msg.content.contains("[IMAGE:"),
+            "the attachment is unsaveable, so no marker may be claimed, got: {}",
+            msg.content
+        );
+
+        let mut committed = false;
+        for _ in 0..100 {
+            if *ch.cursor.lock() == "cursor_after_batch" {
+                committed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            committed,
+            "an EEXIST attachment-dir collision must not retain the cursor: still at {:?}",
+            *ch.cursor.lock()
+        );
+
+        // The colliding file is untouched: nothing tried to write through it.
+        assert_eq!(
+            std::fs::read(workspace_dir.join("wechat_files")).unwrap(),
+            b"not a directory",
+            "the colliding file must not be overwritten"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    /// The restart-while-cursor-pending regression, and the gap the
+    /// same-process test above does NOT cover: the process must be able
+    /// to die *while the batch is still held* and have a freshly
+    /// constructed channel — built through `WeChatChannel::new` from the
+    /// persisted state dir, exactly like a supervised restart — re-poll
+    /// that batch and deliver it once.
+    ///
+    /// Pass 1 holds the batch (CDN 503) and the listener is aborted
+    /// before the cursor ever commits, so `sync.json` still carries the
+    /// pre-batch cursor. Pass 2 rebuilds from that file with a healthy
+    /// CDN and must re-fetch the identical batch, deliver it complete
+    /// exactly once, and only then commit. A regression in
+    /// `save_sync_data()` ordering, or in the reload constructor, breaks
+    /// this even though every same-process test stays green.
+    #[tokio::test]
+    async fn listen_recovers_held_batch_after_restart_while_cursor_pending() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let workspace_dir = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        let mock_server = MockServer::start().await;
+
+        let attachment_batch = || {
+            getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([
+                    {
+                        "from_user_id": "user_a",
+                        "message_id": 1,
+                        "create_time_ms": 1_700_000_000_000u64,
+                        "item_list": [
+                            {"type": 1, "text_item": {"text": "hello"}},
+                            {
+                                "type": 2,
+                                "image_item": {
+                                    "media": {"encrypt_query_param": "enc_param_1"}
+                                }
+                            }
+                        ]
+                    }
+                ]),
+            )
+        };
+
+        // The server only replays a batch the client has not acknowledged:
+        // polling with the pre-batch cursor yields the batch, polling with
+        // the committed cursor yields nothing. That matcher is what makes
+        // "delivered exactly once" meaningful below.
+        async fn mount_getupdates(server: &MockServer, batch: serde_json::Value) {
+            Mock::given(method("POST"))
+                .and(path("/ilink/bot/getupdates"))
+                .and(body_partial_json(
+                    serde_json::json!({"get_updates_buf": "original_cursor"}),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(batch))
+                .mount(server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/ilink/bot/getupdates"))
+                .and(body_partial_json(
+                    serde_json::json!({"get_updates_buf": "cursor_after_batch"}),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                    "cursor_after_batch",
+                    serde_json::json!([]),
+                )))
+                .mount(server)
+                .await;
+        }
+
+        // ---- pass 1: CDN down, batch held, killed before commit ----
+        mount_getupdates(&mock_server, attachment_batch()).await;
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&mock_server)
+            .await;
+
+        let ch = wechat_channel_for_mock_with_workspace(
+            state_dir.clone(),
+            workspace_dir.clone(),
+            mock_server.uri(),
+        );
+        *ch.cursor.lock() = "original_cursor".to_string();
+        ch.save_sync_data();
+        let ch = Arc::new(ch);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let listen_ch = ch.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        let held = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+        assert!(
+            held.is_err(),
+            "nothing may be delivered while the batch is held on a failing CDN"
+        );
+
+        // Kill the listener mid-hold — the crash/restart this test exists
+        // for. The cursor has NOT committed at this point.
+        handle.abort();
+        let _ = handle.await;
+        drop(rx);
+        drop(ch);
+
+        let pending = WeChatChannel::new(
+            "test",
+            Arc::new(|| vec!["*".to_string()]),
+            None,
+            None,
+            Some(state_dir.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            *pending.cursor.lock(),
+            "original_cursor",
+            "the held batch must leave the pre-batch cursor on disk, or a restart skips it"
+        );
+        drop(pending);
+
+        // ---- pass 2: restart from persisted state with a healthy CDN ----
+        mock_server.reset().await;
+        mount_getupdates(&mock_server, attachment_batch()).await;
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"fake-image-bytes".to_vec()))
+            .mount(&mock_server)
+            .await;
+
+        // Built through the production constructor, which reloads the
+        // cursor from `sync.json`; the test never sets it by hand.
+        let restarted = Arc::new(wechat_channel_for_mock_with_workspace(
+            state_dir.clone(),
+            workspace_dir.clone(),
+            mock_server.uri(),
+        ));
+        assert_eq!(
+            *restarted.cursor.lock(),
+            "original_cursor",
+            "the restarted channel must resume from the persisted pending cursor"
+        );
+
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(8);
+        let restart_ch = restarted.clone();
+        let handle2 = zeroclaw_spawn::spawn!(async move { restart_ch.listen(tx2).await });
+
+        let msg = tokio::time::timeout(Duration::from_secs(20), rx2.recv())
+            .await
+            .expect("timed out waiting for the held batch to be redelivered after restart")
+            .expect("channel closed before the held batch was redelivered");
+        assert_eq!(msg.sender, "user_a");
+        assert!(
+            msg.content.contains("[IMAGE:"),
+            "the restarted pass must carry the attachment, got: {}",
+            msg.content
+        );
+        assert!(
+            msg.content.contains("hello"),
+            "the restarted pass must still carry the text, got: {}",
+            msg.content
+        );
+
+        let duplicate = tokio::time::timeout(Duration::from_secs(3), rx2.recv()).await;
+        assert!(
+            duplicate.is_err(),
+            "a batch recovered after restart must deliver exactly once"
+        );
+
+        handle2.abort();
+        let _ = handle2.await;
+        drop(rx2);
+        drop(restarted);
+
+        let committed = WeChatChannel::new(
+            "test",
+            Arc::new(|| vec!["*".to_string()]),
+            None,
+            None,
+            Some(state_dir.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            *committed.cursor.lock(),
+            "cursor_after_batch",
+            "the cursor must commit once the restarted pass delivers the batch in full"
+        );
+    }
+
+    /// Invariant: while a batch is held for a retryable attachment
+    /// failure, NOTHING may be delivered — in particular an ordinary text
+    /// message A that precedes the failing message B must not cross
+    /// `tx.send`, or it would start a fresh agent turn on every held
+    /// re-poll. Once the CDN recovers, A and B arrive exactly once, in
+    /// order, with no duplicates afterward.
+    #[tokio::test]
+    async fn listen_stages_whole_batch_before_publishing_any_message() {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let workspace_dir = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        let mock_server = MockServer::start().await;
+
+        let two_message_batch = || {
+            getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([
+                    {
+                        "from_user_id": "user_a",
+                        "message_id": 1,
+                        "create_time_ms": 1_700_000_000_000u64,
+                        "item_list": [{"type": 1, "text_item": {"text": "plain text A"}}]
+                    },
+                    {
+                        "from_user_id": "user_b",
+                        "message_id": 2,
+                        "create_time_ms": 1_700_000_001_000u64,
+                        "item_list": [
+                            {"type": 1, "text_item": {"text": "caption B"}},
+                            {
+                                "type": 2,
+                                "image_item": {
+                                    "media": {"encrypt_query_param": "enc_param_1"}
+                                }
+                            }
+                        ]
+                    }
+                ]),
+            )
+        };
+
+        // The server replays the batch for as long as the client polls
+        // with the pre-batch cursor, and has nothing once it acknowledges.
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "original_cursor"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(two_message_batch()))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .and(body_partial_json(
+                serde_json::json!({"get_updates_buf": "cursor_after_batch"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([]),
+            )))
+            .mount(&mock_server)
+            .await;
+
+        // CDN: retryable failure (503) on the first attempt, success after.
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"fake-image-bytes".to_vec()))
+            .mount(&mock_server)
+            .await;
+
+        let ch = wechat_channel_for_mock_with_workspace(
+            state_dir.clone(),
+            workspace_dir.clone(),
+            mock_server.uri(),
+        );
+        *ch.cursor.lock() = "original_cursor".to_string();
+        ch.save_sync_data();
+        let ch = Arc::new(ch);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listen_ch = ch.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        // While the batch is held by B's 503, NOTHING is delivered — not
+        // even A, whose own preparation succeeded. Publishing A here would
+        // redeliver it on every held re-poll.
+        let held = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            held.is_err(),
+            "message A must not be published while a later message holds the batch"
+        );
+
+        // After the backed-off re-poll the CDN succeeds: A then B arrive,
+        // in order, on the same listener.
+        let first = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("timed out waiting for message A after recovery")
+            .expect("channel closed before message A");
+        assert_eq!(first.sender, "user_a");
+        assert_eq!(first.content, "plain text A");
+
+        let second = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("timed out waiting for message B after recovery")
+            .expect("channel closed before message B");
+        assert_eq!(second.sender, "user_b");
+        assert!(
+            second.content.contains("[IMAGE:"),
+            "message B must carry its recovered attachment, got: {}",
+            second.content
+        );
+        assert!(
+            second.content.contains("caption B"),
+            "message B must still carry its text, got: {}",
+            second.content
+        );
+
+        // Exactly once: the committed cursor means the next poll returns
+        // an empty batch, so no duplicate of A or B may appear.
+        let duplicate = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            duplicate.is_err(),
+            "a recovered batch must deliver exactly once, got a duplicate"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+
+        let probe = WeChatChannel::new(
+            "test",
+            Arc::new(|| vec!["*".to_string()]),
+            None,
+            None,
+            Some(state_dir.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            *probe.cursor.lock(),
+            "cursor_after_batch",
+            "cursor must advance once the held batch delivers in full"
+        );
+    }
+
+    /// Companion to the retryable-failure regression above: a permanent
+    /// attachment failure (CDN 404, object gone) must NOT hold the
+    /// cursor. Holding it forever for an attachment that will never
+    /// succeed would wedge the listener on that batch.
+    #[tokio::test]
+    async fn listen_advances_cursor_when_attachment_fails_permanently() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        let server = MockServer::start().await;
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let workspace_dir = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        let mock_server = MockServer::start().await;
+
         Mock::given(method("POST"))
-            .and(path("/ilink/bot/sendmessage"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "ret": 0,
-                "errcode": 0
-            })))
-            .expect(2)
-            .mount(&server)
+            .and(path("/ilink/bot/getupdates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([
+                    {
+                        "from_user_id": "user_a",
+                        "message_id": 1,
+                        "create_time_ms": 1_700_000_000_000u64,
+                        "item_list": [
+                            {"type": 1, "text_item": {"text": "hello"}},
+                            {
+                                "type": 2,
+                                "image_item": {
+                                    "media": {"encrypt_query_param": "enc_param_1"}
+                                }
+                            }
+                        ]
+                    }
+                ]),
+            )))
+            .mount(&mock_server)
             .await;
 
-        let text_format = Arc::new(StdRwLock::new(WeChatTextFormat::Native));
-        let resolver = {
-            let text_format = Arc::clone(&text_format);
-            Arc::new(move || *text_format.read().unwrap())
-        };
-        let state = tempdir().unwrap();
-        let mut channel = WeChatChannel::new_with_text_format_resolver(
-            "wechat_test_alias",
-            Arc::new(|| vec!["*".into()]),
+        // CDN: the object is gone (404) on every attempt.
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&mock_server)
+            .await;
+
+        let ch = wechat_channel_for_mock_with_workspace(
+            state_dir.clone(),
+            workspace_dir.clone(),
+            mock_server.uri(),
+        );
+        *ch.cursor.lock() = "original_cursor".to_string();
+        ch.save_sync_data();
+        let ch = Arc::new(ch);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listen_ch = ch.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for message")
+            .expect("channel closed before message");
+        assert_eq!(first.sender, "user_a");
+        assert_eq!(
+            first.content, "hello",
+            "a permanent attachment failure delivers the text without the attachment"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+
+        let probe = WeChatChannel::new(
+            "test",
+            Arc::new(|| vec!["*".to_string()]),
             None,
             None,
-            Some(state.path().to_path_buf()),
-            resolver,
+            Some(state_dir.clone()),
         )
         .unwrap();
-        channel.api_base_url = server.uri();
-        *channel.bot_token.write().unwrap() = Some("test-token".into());
-
-        let input = "# Title\n**bold** [link](https://example.com)";
-        channel
-            .send_text("recipient", input, None)
-            .await
-            .expect("native send should succeed");
-        *text_format.write().unwrap() = WeChatTextFormat::Plain;
-        channel
-            .send_text("recipient", input, None)
-            .await
-            .expect("plain send should succeed after live config update");
-
-        let requests = server.received_requests().await.unwrap();
-        let texts: Vec<String> = requests
-            .iter()
-            .map(|request| {
-                serde_json::from_slice::<serde_json::Value>(&request.body)
-                    .unwrap()
-                    .get("msg")
-                    .and_then(|msg| msg.get("item_list"))
-                    .and_then(|items| items.get(0))
-                    .and_then(|item| item.get("text_item"))
-                    .and_then(|item| item.get("text"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap()
-                    .to_string()
-            })
-            .collect();
-        assert_eq!(texts, vec![input, "Title\nbold link"]);
+        assert_eq!(
+            *probe.cursor.lock(),
+            "cursor_after_batch",
+            "a permanent attachment failure must not wedge the listener by holding the cursor"
+        );
     }
+
+    /// A CDN `408 Request Timeout` is a transient delivery failure, not a
+    /// missing object, so it must hold the cursor like a 5xx/429 rather
+    /// than advancing past the attachment and losing it forever.
+    #[tokio::test]
+    async fn listen_holds_cursor_when_attachment_download_times_out() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let temp = tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let workspace_dir = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace_dir).unwrap();
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/getupdates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(getupdates_batch(
+                "cursor_after_batch",
+                serde_json::json!([
+                    {
+                        "from_user_id": "user_a",
+                        "message_id": 1,
+                        "create_time_ms": 1_700_000_000_000u64,
+                        "item_list": [
+                            {"type": 1, "text_item": {"text": "hello"}},
+                            {
+                                "type": 2,
+                                "image_item": {
+                                    "media": {"encrypt_query_param": "enc_param_1"}
+                                }
+                            }
+                        ]
+                    }
+                ]),
+            )))
+            .mount(&mock_server)
+            .await;
+
+        // CDN: transient timeout on every attempt.
+        Mock::given(method("GET"))
+            .and(path("/download"))
+            .respond_with(ResponseTemplate::new(408))
+            .mount(&mock_server)
+            .await;
+
+        let ch = wechat_channel_for_mock_with_workspace(
+            state_dir.clone(),
+            workspace_dir.clone(),
+            mock_server.uri(),
+        );
+        *ch.cursor.lock() = "original_cursor".to_string();
+        ch.save_sync_data();
+        let ch = Arc::new(ch);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let listen_ch = ch.clone();
+        let handle = zeroclaw_spawn::spawn!(async move { listen_ch.listen(tx).await });
+
+        // A held batch must not deliver anything: the message carries an
+        // attachment that never arrives, so enqueueing its bare text would
+        // redeliver that text on every re-poll for as long as the 408
+        // persists. Nothing should come through.
+        let delivered = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert!(
+            delivered.is_err(),
+            "a retryable attachment failure must defer the batch, not deliver degraded content"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+
+        let probe = WeChatChannel::new(
+            "test",
+            Arc::new(|| vec!["*".to_string()]),
+            None,
+            None,
+            Some(state_dir.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            *probe.cursor.lock(),
+            "original_cursor",
+            "a 408 is transient: the cursor must stay pending so the attachment is re-fetched"
+        );
+    }
+}
