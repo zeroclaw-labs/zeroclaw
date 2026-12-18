@@ -50,8 +50,66 @@ pub async fn maybe_run_skill_review(
     // the same source.
     capability_binding: Option<&crate::composition::BoundCapabilities>,
 ) {
+    let result = try_run_skill_review(
+        full_config,
+        workspace_dir,
+        config,
+        allow_scripts,
+        history,
+        failed_slugs,
+        provider,
+        provider_name,
+        model_name,
+        temperature,
+        observer,
+        multimodal,
+        pacing,
+        max_tool_result_chars,
+        context_token_budget,
+        cancellation_token,
+        agent_alias,
+        capability_binding,
+    )
+    .await;
+    log_optional_review_failure(result);
+}
+
+pub(super) fn log_optional_review_failure(result: anyhow::Result<()>) {
+    if let Err(e) = result {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"error": format!("{e}")})),
+            "Skill review fork failed"
+        );
+    }
+}
+
+/// Run the existing review fork while retaining its original failure for Goal children.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn try_run_skill_review(
+    full_config: Option<&zeroclaw_config::schema::Config>,
+    workspace_dir: PathBuf,
+    config: SkillImprovementConfig,
+    allow_scripts: bool,
+    history: Vec<ChatMessage>,
+    failed_slugs: Vec<String>,
+    provider: &dyn ModelProvider,
+    provider_name: &str,
+    model_name: &str,
+    temperature: Option<f64>,
+    observer: &dyn Observer,
+    multimodal: &MultimodalConfig,
+    pacing: &PacingConfig,
+    max_tool_result_chars: usize,
+    context_token_budget: usize,
+    cancellation_token: Option<&CancellationToken>,
+    agent_alias: Option<&str>,
+    capability_binding: Option<&crate::composition::BoundCapabilities>,
+) -> anyhow::Result<()> {
     if !config.enabled {
-        return;
+        return Ok(());
     }
     if SKILL_REVIEW_ACTIVE.try_with(|()| ()).is_ok() {
         ::zeroclaw_log::record!(
@@ -59,7 +117,7 @@ pub async fn maybe_run_skill_review(
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
             "Skill review: recursion guard tripped, skipping nested review"
         );
-        return;
+        return Ok(());
     }
     if !should_trigger(&history, config.nudge_interval_iterations) {
         ::zeroclaw_log::record!(
@@ -72,7 +130,7 @@ pub async fn maybe_run_skill_review(
             ),
             "Skill review: iteration budget not reached, skipping"
         );
-        return;
+        return Ok(());
     }
 
     let review_tools = build_review_tools(workspace_dir.clone(), config.clone(), allow_scripts);
@@ -234,16 +292,9 @@ pub async fn maybe_run_skill_review(
                 );
             }
         }
-        Err(e) => {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"error": format!("{e}")})),
-                "Skill review fork failed"
-            );
-        }
+        Err(e) => return Err(e),
     }
+    Ok(())
 }
 
 fn build_review_tools(
