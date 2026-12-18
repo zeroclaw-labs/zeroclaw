@@ -12,9 +12,12 @@ use std::sync::Arc;
 use zeroclaw_api::tool::Tool;
 
 /// Tools that start work a task-carried restriction cannot follow: work that
-/// runs later (cron, schedule, SOP steps), as another agent (peer, A2A,
+/// runs later (cron, schedule, SOP steps), or that changes what later work
+/// runs (`sop_workshop` for SOP definitions, `skill_manage` for skills,
+/// `model_routing_config` for agent profiles), as another agent (peer, A2A,
 /// external agent CLIs), or through another tool runner that checks only its
-/// own policy (`execute_pipeline`). A restricted channel refuses them unless
+/// own policy (`execute_pipeline`). Reading SOPs and skills stays available
+/// through `sop_list`, `sop_status`, `skills_list` and `skill_view`. A restricted channel refuses them unless
 /// the operator allows it with
 /// `channels.restricted_channels_allow_detached_work`.
 pub const DETACHED_WORK_TOOLS: &[&str] = &[
@@ -28,12 +31,15 @@ pub const DETACHED_WORK_TOOLS: &[&str] = &[
     "cron_update",
     "execute_pipeline",
     "gemini_cli",
+    "model_routing_config",
     "opencode_cli",
     "schedule",
     "send_message_to_peer",
+    "skill_manage",
     "sop_advance",
     "sop_approve",
     "sop_execute",
+    "sop_workshop",
 ];
 
 tokio::task_local! {

@@ -17479,9 +17479,9 @@ pub struct ChannelsConfig {
     pub debounce_ms: u64,
     /// When false (the default), a channel instance that sets `excluded_tools`
     /// also refuses the tools that start work its restriction cannot follow:
-    /// scheduled and cron jobs, SOP steps, peer and A2A messages, external
-    /// agent CLIs and `execute_pipeline`. Set true to allow them on restricted
-    /// channels.
+    /// scheduled and cron jobs, SOP steps, changes to what later work runs
+    /// (`sop_workshop`, `skill_manage`, `model_routing_config`), peer and A2A
+    /// messages, external agent CLIs and `execute_pipeline`. Set true to allow them on restricted channels.
     #[serde(default)]
     pub restricted_channels_allow_detached_work: bool,
 }

@@ -3993,12 +3993,14 @@ fn refresh_channel_history_skills(
 /// unless `channels.restricted_channels_allow_detached_work` allows them.
 /// Empty when the instance excludes nothing. It applies at every autonomy
 /// level: it is an explicit restriction on that channel, not part of the risk
-/// profile.
+/// profile. Both settings come from one read of the live config at turn
+/// admission, so an operator who tightens either reaches the next turn.
 fn channel_tool_restriction(
     ctx: &ChannelRuntimeContext,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> Vec<String> {
-    let channels = &ctx.prompt_config.channels;
+    let live = ctx.live_config.read();
+    let channels = &live.channels;
     let mut restriction = channels
         .excluded_tools_for(msg.channel.as_str(), msg.channel_alias.as_deref())
         .unwrap_or_default();
@@ -45568,6 +45570,7 @@ api_key = "other-key"
             "openrouter.default",
             "config-default-model",
         );
+        ctx.live_config = zeroclaw_config::live::LiveConfig::new(prompt_config.clone()).handle();
         ctx.prompt_config = Arc::new(prompt_config);
         ctx.non_cli_excluded_tools =
             Arc::new(profile_excluded.iter().map(|t| t.to_string()).collect());
@@ -45644,9 +45647,9 @@ api_key = "other-key"
     fn a_restricted_channel_refuses_detached_work_unless_allowed() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut ctx = excluded_tools_ctx(tmp.path(), &["shell"], &[], AutonomyLevel::Supervised);
-        let mut config = (*ctx.prompt_config).clone();
+        let mut config = ctx.live_config.snapshot();
         config.channels.restricted_channels_allow_detached_work = false;
-        ctx.prompt_config = Arc::new(config);
+        ctx.live_config = zeroclaw_config::live::LiveConfig::new(config).handle();
 
         let restricted = turn_excluded(&ctx, &turn_from("email", Some("assistant")));
         for tool in [
@@ -45655,10 +45658,20 @@ api_key = "other-key"
             "schedule",
             "send_message_to_peer",
             "execute_pipeline",
+            "sop_workshop",
+            "skill_manage",
+            "model_routing_config",
         ] {
             assert!(
                 restricted.iter().any(|t| t == tool),
                 "{tool} missing: {restricted:?}"
+            );
+        }
+        // Reading SOPs and skills stays available.
+        for tool in ["sop_list", "sop_status", "skills_list", "skill_view"] {
+            assert!(
+                !restricted.iter().any(|t| t == tool),
+                "{tool} refused: {restricted:?}"
             );
         }
         // Delegation is carried, not refused: the restriction follows it.
@@ -45669,6 +45682,41 @@ api_key = "other-key"
         );
         // An instance that restricts nothing keeps every tool.
         assert!(turn_excluded(&ctx, &turn_from("email", Some("other"))).is_empty());
+    }
+
+    /// The restriction follows the live config, not the copy the context was
+    /// built with: tightening a channel's list, or turning detached work off,
+    /// reaches the next turn without a restart.
+    #[test]
+    fn a_tightened_live_config_reaches_the_next_turn() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut ctx = excluded_tools_ctx(tmp.path(), &["shell"], &[], AutonomyLevel::Supervised);
+        let live = zeroclaw_config::live::LiveConfig::new(ctx.live_config.snapshot());
+        ctx.live_config = live.handle();
+        let msg = turn_from("email", Some("assistant"));
+        assert_eq!(turn_excluded(&ctx, &msg), vec!["shell"]);
+
+        let mut tightened = live.snapshot();
+        if let Some(email) = tightened.channels.email.get_mut("assistant") {
+            email.excluded_tools.push("http_request".into());
+        }
+        tightened.channels.restricted_channels_allow_detached_work = false;
+        live.publish(live.next_revision().unwrap(), tightened)
+            .unwrap();
+
+        let excluded = turn_excluded(&ctx, &msg);
+        for tool in ["shell", "http_request", "cron_add"] {
+            assert!(
+                excluded.iter().any(|t| t == tool),
+                "{tool} missing: {excluded:?}"
+            );
+        }
+        // The startup copy still says otherwise; the turn does not read it.
+        assert!(
+            ctx.prompt_config
+                .channels
+                .restricted_channels_allow_detached_work
+        );
     }
 
     #[test]
