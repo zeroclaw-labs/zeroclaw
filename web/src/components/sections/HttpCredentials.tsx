@@ -1,6 +1,6 @@
 import { type FormEvent, useEffect, useState } from "react";
 import { Button, Select } from "@/components/ui";
-import { changeHttpCredential, listHttpCredentials, type HttpCredentialKind, type HttpCredentialRow, type HttpCredentialSource } from "@/lib/api";
+import { ApiError, HttpError, changeHttpCredential, listHttpCredentials, type HttpCredentialKind, type HttpCredentialRow, type HttpCredentialSource } from "@/lib/api";
 import { t } from "@/lib/i18n";
 
 type Catalog = Awaited<ReturnType<typeof listHttpCredentials>>;
@@ -61,8 +61,20 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
         setCatalog(undefined);
         setMessage(t("http_credentials.saved_refresh_failed"));
       }
-    } catch {
-      setMessage(t("plugin_tls.failed"));
+    } catch (error) {
+      if ((error instanceof ApiError || error instanceof HttpError) && error.status === 409) {
+        setEditing(null);
+        setRemoving(null);
+        try {
+          setCatalog(await listHttpCredentials());
+          setMessage(t("http_credentials.conflict"));
+        } catch {
+          setCatalog(undefined);
+          setMessage(t("http_credentials.load_failed"));
+        }
+      } else {
+        setMessage(t("plugin_tls.failed"));
+      }
     } finally {
       setBusy(false);
     }
