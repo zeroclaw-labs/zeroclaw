@@ -13,10 +13,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{
-        Block, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
-        ScrollbarOrientation, ScrollbarState, Wrap,
-    },
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, ScrollbarState, Wrap},
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -69,6 +66,11 @@ const APPROVAL_OVERLAY_HEIGHT: u16 = 7;
 const GIT_BRANCH_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const CANCEL_WATCHDOG: Duration = Duration::from_secs(30);
 const COPY_FEEDBACK_TTL: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const LOCAL_FILE_DIFF_TTL: Duration = crate::client::LOCAL_FILE_DIFF_TTL;
+// Eight sessions per pane and two panes bound the raw pair cache to 1 MiB.
+const LOCAL_FILE_DIFF_SESSION_BYTES: usize = 64 * 1024;
+const LOCAL_FILE_DIFF_SESSION_COUNT: usize = 16;
 const SESSION_RECOVERY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const SESSION_RECOVERY_TERMINAL_TIMEOUT: Duration = Duration::from_secs(35);
 const SESSION_RECOVERY_MAX_ATTEMPTS: u8 = 4;
@@ -1921,6 +1923,7 @@ impl Chat {
     /// The Sessions-header `-` closes the focused session; a row `✕` closes
     /// that row's session without requiring it to be focused first.
     pub(crate) async fn close_session(&mut self, session_id: &str) -> bool {
+        self.rpc.clear_local_file_diffs(session_id);
         let was_focused = matches!(
             &self.phase,
             ChatPhase::Active(state) if state.session_id == session_id
@@ -3425,7 +3428,27 @@ impl Chat {
                 }
                 Ok(notif) if self.hold_session_notification_for_resync(&notif) => {}
                 Ok(notif) if notif.method == "session/update" => {
-                    if let Some(update) = parse_session_update(&notif.params) {
+                    let update = if notif.params.get("type").and_then(serde_json::Value::as_str)
+                        == Some("local_file_diff_ready")
+                    {
+                        let sid = notif
+                            .params
+                            .get("session_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default();
+                        if self.state_for_session_mut(sid).is_some() {
+                            notif
+                                .params
+                                .get("token")
+                                .and_then(serde_json::Value::as_u64)
+                                .and_then(|token| self.rpc.take_local_file_diff(token, sid))
+                        } else {
+                            None
+                        }
+                    } else {
+                        parse_session_update(&notif.params)
+                    };
+                    if let Some(update) = update {
                         // Route by session id: background sessions receive
                         // their stream too, so transcripts and status dots
                         // stay current while unfocused.
@@ -3844,6 +3867,7 @@ impl Chat {
     }
 
     fn begin_session_resync(&mut self, session_id: String, mode: SessionResyncMode) {
+        self.rpc.clear_local_file_diffs(&session_id);
         if let Some(attempt) = self.session_refresh.as_mut()
             && attempt.session_id == session_id
         {
@@ -4970,6 +4994,17 @@ impl Chat {
         self.maybe_refresh_git_branch();
         self.refresh_resolved_path_links();
         self.drain_path_open_notices();
+        let connected = matches!(
+            self.rpc.connection_state(),
+            crate::client::ConnectionState::Connected
+        );
+        let now = Instant::now();
+        if let ChatPhase::Active(state) = &mut self.phase {
+            state.expire_local_file_diffs(now, connected);
+        }
+        for state in &mut self.background {
+            state.expire_local_file_diffs(now, connected);
+        }
     }
 
     fn refresh_resolved_path_links(&mut self) {
@@ -5159,9 +5194,10 @@ impl Chat {
                         crate::keymap::action_key_labels(crate::keymap::ChatTabAction::NewSession)
                             .join(" / ");
                     let hint = crate::i18n::t_args("zc-chat-restore-start-new", &[("key", &keys)]);
-                    let block = Block::default()
-                        .title(self.pane_kind.name())
-                        .borders(Borders::ALL);
+                    let block = theme::workspace_block(Span::styled(
+                        format!(" {}", self.pane_kind.name()),
+                        theme::title_style(),
+                    ));
                     frame.render_widget(
                         Paragraph::new(format!("{msg}\n\n{hint}"))
                             .block(block)
@@ -6147,7 +6183,9 @@ impl Chat {
                 }
 
                 let item_count = state.model_picker.item_count();
-                if let Some(idx) = mouse::list_click_index(row, modal_rect, 0, item_count) {
+                if let Some(idx) =
+                    mouse::panel_list_click_index(col, row, modal_rect, 0, item_count)
+                {
                     if let Some(picker) = state.model_picker.picker_mut() {
                         picker.cursor = idx;
                     }
@@ -6721,7 +6759,8 @@ impl Chat {
                     MouseEventKind::Down(MouseButton::Left)
                         if mouse::in_rect(mouse.column, mouse.row, overlay_area) =>
                     {
-                        if let Some(idx) = mouse::list_click_index(
+                        if let Some(idx) = mouse::panel_list_click_index(
+                            mouse.column,
                             mouse.row,
                             click_area,
                             list_state.offset(),
@@ -6853,7 +6892,8 @@ impl Chat {
                             state.session_overlay = SessionOverlay::None;
                         } else {
                             let count = sessions.len();
-                            if let Some(idx) = mouse::list_click_index(
+                            if let Some(idx) = mouse::panel_list_click_index(
+                                col,
                                 row,
                                 overlay_area,
                                 list_state.offset(),
@@ -7707,6 +7747,21 @@ fn picker_nav_keys() -> String {
     parts.join("/")
 }
 
+/// Width at which the picker's question and its key hint share one line.
+fn picker_header_inline_min_width() -> u16 {
+    crate::display_width::display_width(&format!(
+        "{}  {}",
+        crate::i18n::t("zc-chat-picker-header"),
+        crate::i18n::t_args(
+            "zc-chat-picker-header-hint",
+            &[("keys", &picker_nav_keys())]
+        )
+    )) as u16
+}
+
+/// Marker column shared by every agent-picker row.
+const PICKER_SELECTED_MARK: &str = "\u{258c} ";
+
 fn draw_agent_picker(
     frame: &mut Frame,
     area: Rect,
@@ -7716,12 +7771,9 @@ fn draw_agent_picker(
     tab_title: &str,
     acp_memory_note: Option<String>,
 ) -> Rect {
-    let block = Block::default()
-        .title(Span::styled(format!(" {tab_title} "), theme::title_style()))
-        .borders(Borders::ALL)
-        .border_style(theme::dim_style());
-
+    let block = theme::workspace_block(Span::styled(format!(" {tab_title}"), theme::title_style()));
     let inner = block.inner(area);
+    frame.render_widget(Clear, area);
     frame.render_widget(block, area);
 
     if loading {
@@ -7753,27 +7805,51 @@ fn draw_agent_picker(
         ])
         .split(inner);
 
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            format!("{} ", crate::i18n::t("zc-chat-picker-header")),
-            theme::body_style(),
+    let hint = Span::styled(
+        crate::i18n::t_args(
+            "zc-chat-picker-header-hint",
+            &[("keys", &picker_nav_keys())],
         ),
-        Span::styled(
-            crate::i18n::t_args(
-                "zc-chat-picker-header-hint",
-                &[("keys", &picker_nav_keys())],
+        theme::dim_style(),
+    );
+    // Two `Line` values in the compact branch: a `Span::raw("\n")` would stay
+    // inside one `Line` and the hint would never move to its own row.
+    let header_lines: Vec<Line> = if chunks[0].width >= picker_header_inline_min_width() {
+        // One line when it fits: the hint rides beside the question instead of
+        // borrowing a row from the answer list.
+        vec![Line::from(vec![
+            Span::styled(
+                format!("{}  ", crate::i18n::t("zc-chat-picker-header")),
+                theme::heading_style(),
             ),
-            theme::dim_style(),
-        ),
-    ]));
-    frame.render_widget(header, chunks[0]);
+            hint,
+        ])]
+    } else {
+        vec![
+            Line::from(vec![Span::styled(
+                crate::i18n::t("zc-chat-picker-header"),
+                theme::heading_style(),
+            )]),
+            Line::from(vec![hint]),
+        ]
+    };
+    frame.render_widget(Paragraph::new(header_lines), chunks[0]);
 
+    // A selection mark in the marker column keeps every row aligned; the text
+    // of the focused row is painted over the theme's surface fill.
     let items: Vec<ListItem> = agents
         .iter()
-        .map(|a| ListItem::new(Span::styled(a.as_str(), theme::body_style())))
+        .map(|a| ListItem::new(Line::from(Span::styled(a.as_str(), theme::body_style()))))
         .collect();
-    let list = List::new(items).highlight_style(theme::list_highlight_style());
-    frame.render_stateful_widget(list, chunks[1], list_state);
+    let list = List::new(items)
+        .highlight_symbol(PICKER_SELECTED_MARK)
+        .highlight_style(theme::selected_style());
+    let mut state = ListState::default().with_offset(list_state.offset());
+    state.select(list_state.selected());
+    frame.render_stateful_widget(list, chunks[1], &mut state);
+    // Keep the offset this frame computed so clicks after a scroll resolve to
+    // the row the user sees.
+    *list_state = state;
 
     // On the ACP no-saved-session path (a fresh Code start with nothing to
     // resume) the resume picker never appears, so surface the same
@@ -7800,11 +7876,7 @@ fn draw_agent_picker(
 // ── Error rendering ──────────────────────────────────────────────
 
 fn draw_error(frame: &mut Frame, area: Rect, msg: &str, tab_title: &str) {
-    let block = Block::default()
-        .title(Span::styled(format!(" {tab_title} "), theme::title_style()))
-        .borders(Borders::ALL)
-        .border_style(theme::dim_style());
-
+    let block = theme::workspace_block(Span::styled(format!(" {tab_title}"), theme::title_style()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -8191,11 +8263,7 @@ fn chord_label_pair(
 
 fn render_queue_shell(f: &mut Frame, area: Rect, count: usize) -> Rect {
     let title = crate::i18n::t_args("zc-queue-title", &[("count", &count.to_string())]);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::dim_style())
-        .title(Span::styled(format!(" {title} "), theme::title_style()))
-        .style(theme::fill_style());
+    let block = theme::drawer_block(&title);
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
@@ -8293,7 +8361,7 @@ fn render_queue_sidebar(f: &mut Frame, state: &mut ChatState, area: Rect) {
     // and pushed the queue out of alignment; the preview is already clipped to
     // the inner width above, and ratatui truncates anything still too wide.
     let para = Paragraph::new(rows)
-        .style(theme::fill_style())
+        .style(theme::panel_surface_style())
         .scroll((scroll, 0));
     f.render_widget(para, inner);
 }
@@ -8532,6 +8600,88 @@ fn bounded_tool_output(raw_output: String) -> String {
     }
 }
 
+struct RecordedWriteEvidence {
+    bytes: u64,
+    previous_bytes: Option<u64>,
+}
+
+/// Whether `diff` belongs on `entry`: a `file_write` row with recorded write
+/// evidence whose UTF-8 content is exactly the diff's written text.
+fn local_diff_fits_entry(
+    entry: &ChatEntry,
+    diff: &zeroclaw_api::local_file_diff::LocalFileDiff,
+) -> bool {
+    let ChatEntry::Tool {
+        name,
+        input_json,
+        result,
+        ..
+    } = entry
+    else {
+        return false;
+    };
+    if name.as_ref() != "file_write"
+        || result
+            .as_deref()
+            .and_then(|value| recorded_write_evidence(value, input_json))
+            .is_none()
+    {
+        return false;
+    }
+    let Ok(input) = serde_json::from_str::<serde_json::Value>(input_json) else {
+        return false;
+    };
+    input.get("content").and_then(|v| v.as_str()) == Some(diff.written())
+        && !input
+            .get("encoding")
+            .is_some_and(|value| value.as_str() != Some("utf8"))
+}
+
+fn recorded_write_evidence(result: &str, input_json: &str) -> Option<RecordedWriteEvidence> {
+    // Consume the exact recorded path before recognizing the result suffix.
+    let (bytes, rest) = result.strip_prefix("Written ")?.split_once(" bytes to ")?;
+    let input = serde_json::from_str::<serde_json::Value>(input_json).ok()?;
+    let path = input.get("path")?.as_str()?;
+    let observation = rest.strip_prefix(path)?.strip_prefix(". Before write: ")?;
+    let observation = observation
+        .strip_suffix(". Previous contents are omitted from this result.")
+        .or_else(|| {
+            observation
+                .strip_suffix(". Content diff unavailable; previous contents were not retained.")
+        })?;
+    let previous_bytes = if observation == "file absent" {
+        None
+    } else {
+        Some(
+            observation
+                .strip_prefix("existing file, ")?
+                .strip_suffix(" bytes")?
+                .parse()
+                .ok()?,
+        )
+    };
+    Some(RecordedWriteEvidence {
+        bytes: bytes.parse().ok()?,
+        previous_bytes,
+    })
+}
+
+fn file_write_result_summary(result: &str, input_json: &str) -> Option<String> {
+    let evidence = recorded_write_evidence(result, input_json)?;
+    let bytes = evidence.bytes.to_string();
+    Some(match evidence.previous_bytes {
+        None => crate::i18n::t_args("zc-chat-tool-write-result-absent", &[("bytes", &bytes)]),
+        Some(previous_bytes) => crate::i18n::t_args(
+            "zc-chat-tool-write-result-existing",
+            &[
+                ("bytes", &bytes),
+                ("previous_bytes", &previous_bytes.to_string()),
+            ],
+        ),
+    })
+}
+
+#[cfg(test)]
 fn render_tool_entry(
     lines: &mut Vec<Line<'static>>,
     name: &str,
@@ -8540,6 +8690,28 @@ fn render_tool_entry(
     waiting: bool,
     is_selected: bool,
     disclosure: ToolDisclosure,
+) -> Option<usize> {
+    render_tool_entry_with_diff(
+        lines,
+        name,
+        input_json,
+        result,
+        waiting,
+        is_selected,
+        disclosure,
+        None,
+    )
+}
+
+fn render_tool_entry_with_diff(
+    lines: &mut Vec<Line<'static>>,
+    name: &str,
+    input_json: &str,
+    result: Option<&str>,
+    waiting: bool,
+    is_selected: bool,
+    disclosure: ToolDisclosure,
+    local_diff: Option<&zeroclaw_api::local_file_diff::LocalFileDiff>,
 ) -> Option<usize> {
     let sel_mod = if is_selected {
         Modifier::REVERSED
@@ -8589,6 +8761,12 @@ fn render_tool_entry(
     )]));
 
     let push_text = |lines: &mut Vec<Line<'static>>, label: &str, text: &str| {
+        let style = if name == "file_write" && label == "result" {
+            theme::body_style()
+        } else {
+            theme::dim_style()
+        }
+        .add_modifier(sel_mod);
         for (line_idx, text_line) in text.split('\n').enumerate() {
             let prefix = if line_idx == 0 {
                 format!("  {label}: ")
@@ -8597,7 +8775,7 @@ fn render_tool_entry(
             };
             lines.push(Line::from(Span::styled(
                 format!("{prefix}{text_line}"),
-                theme::dim_style().add_modifier(sel_mod),
+                style,
             )));
         }
     };
@@ -8690,24 +8868,49 @@ fn render_tool_entry(
         "file_write" => {
             if disclosure.is_open() {
                 let parsed = serde_json::from_str::<serde_json::Value>(input_json).ok();
-                let content = parsed
+                let file_input = parsed
                     .as_ref()
                     .filter(|input| valid_specialized_file_input(name, input))
-                    .and_then(|input| input.get("content"))
-                    .and_then(|value| value.as_str());
-                if let (Some(input), Some(content)) = (parsed.as_ref(), content) {
+                    .and_then(|input| {
+                        Some((
+                            input.get("path")?.as_str()?,
+                            input.get("content")?.as_str()?,
+                        ))
+                    });
+                if let (Some(input), Some((path, content))) = (parsed.as_ref(), file_input) {
+                    let (path, path_limited) =
+                        terminal_safe_tool_text_limited(path, TOOL_EXPANDED_MAX_BYTES, 1);
+                    display_limited |= path_limited;
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(path, theme::body_style().add_modifier(sel_mod)),
+                    ]));
+                    let observation =
+                        result.and_then(|res| recorded_write_evidence(res, input_json));
+                    let overwrite = observation
+                        .as_ref()
+                        .is_some_and(|value| value.previous_bytes.is_some());
+                    if overwrite {
+                        lines.push(Line::from(Span::styled(
+                            format!("  {}", crate::i18n::t("zc-chat-tool-write-overwrite")),
+                            theme::body_style().add_modifier(Modifier::BOLD | sel_mod),
+                        )));
+                    }
                     let (metadata, metadata_limited) = terminal_safe_tool_text_limited(
-                        &semantic_tool_metadata(input, &["content"]),
+                        &semantic_tool_metadata(input, &["path", "content", "encoding"]),
                         TOOL_EXPANDED_MAX_BYTES,
                         TOOL_EXPANDED_MAX_LINES,
                     );
                     display_limited |= metadata_limited;
-                    push_text(lines, "input", &metadata);
+                    if metadata != "{}" {
+                        push_text(lines, "input", &metadata);
+                    }
                     let encoding = input
                         .get("encoding")
                         .and_then(|value| value.as_str())
                         .unwrap_or("utf8");
                     if encoding == "base64" {
+                        push_text(lines, &crate::i18n::t("zc-chat-tool-encoding"), encoding);
                         push_text(
                             lines,
                             "content",
@@ -8717,21 +8920,70 @@ fn render_tool_entry(
                             ),
                         );
                     } else {
-                        let (content, limited) = terminal_safe_tool_text_limited(
-                            content,
-                            TOOL_EXPANDED_MAX_BYTES,
-                            TOOL_EXPANDED_MAX_LINES,
-                        );
+                        let (content, limited) = if local_diff.is_some() {
+                            (String::new(), false)
+                        } else {
+                            terminal_safe_tool_text_limited(
+                                content,
+                                TOOL_EXPANDED_MAX_BYTES,
+                                TOOL_EXPANDED_MAX_LINES,
+                            )
+                        };
                         display_limited |= limited;
-                        let rendered = diff::write_lines_limited(
-                            &content,
-                            file_ext(input),
-                            matches!(disclosure, ToolDisclosure::Preview)
-                                .then_some(FILE_TOOL_PREVIEW_LINES),
-                        );
+                        // Only transient execution evidence supplies removed lines.
+                        let caption = if local_diff.is_some() {
+                            "zc-chat-tool-write-diff"
+                        } else if overwrite {
+                            "zc-chat-tool-write-preview-unavailable"
+                        } else {
+                            "zc-chat-tool-write-preview"
+                        };
+                        lines.push(Line::from(Span::styled(
+                            format!("  {}", crate::i18n::t(caption)),
+                            theme::dim_style().add_modifier(sel_mod),
+                        )));
+                        let limit = matches!(disclosure, ToolDisclosure::Preview)
+                            .then_some(FILE_TOOL_PREVIEW_LINES);
+                        let rendered = if let Some(local_diff) = local_diff
+                            && local_diff.previous() == local_diff.written()
+                        {
+                            diff::RenderedLines {
+                                lines: vec![Line::from(Span::styled(
+                                    crate::i18n::t("zc-chat-tool-write-unchanged"),
+                                    theme::dim_style(),
+                                ))],
+                                omitted: 0,
+                                total: 1,
+                            }
+                        } else if let Some(local_diff) = local_diff {
+                            diff::diff_lines_limited(
+                                local_diff.previous(),
+                                local_diff.written(),
+                                file_ext(input),
+                                None,
+                                limit,
+                            )
+                        } else {
+                            diff::content_lines_limited(&content, file_ext(input), limit)
+                        };
                         footer =
                             (rendered.total > FILE_TOOL_PREVIEW_LINES).then_some(rendered.omitted);
-                        lines.extend(rendered.lines);
+                        lines.extend(rendered.lines.into_iter().map(|mut line| {
+                            if local_diff.is_some() {
+                                // Compare original bytes first, then escape terminal controls.
+                                for span in &mut line.spans {
+                                    let (safe, limited) = terminal_safe_tool_text_limited(
+                                        span.content.as_ref(),
+                                        zeroclaw_api::local_file_diff::MAX_FILE_DIFF_BYTES * 4,
+                                        1,
+                                    );
+                                    span.content = safe.into();
+                                    display_limited |= limited;
+                                }
+                            }
+                            line.spans.insert(0, Span::raw("  "));
+                            line
+                        }));
                     }
                 } else {
                     display_limited |= render_generic_input(lines);
@@ -8922,6 +9174,15 @@ fn render_tool_entry(
             ]));
         }
     } else if let Some(res) = result {
+        let summary = if name == "file_write" {
+            file_write_result_summary(res, input_json)
+        } else {
+            None
+        };
+        let res = summary.as_deref().unwrap_or(res);
+        if name == "file_write" && disclosure.is_open() {
+            lines.push(Line::default());
+        }
         display_limited |= render_field(lines, "result", res, 200);
     }
 
@@ -8945,8 +9206,6 @@ fn render_tool_entry(
     footer_line
 }
 
-/// Render a single committed entry into `lines`.
-/// The transcript layout owner uses this renderer in every rebuild mode.
 /// The child tool calls under a delegate card: one summary line, and the
 /// call list when the card is open.
 fn render_delegate_activity(
@@ -9008,6 +9267,8 @@ fn render_delegate_activity(
     }
 }
 
+/// Render a single committed entry into `lines`.
+/// The transcript layout owner uses this renderer in every rebuild mode.
 fn render_entry_into(
     entry: &ChatEntry,
     is_selected: bool,
@@ -9015,7 +9276,9 @@ fn render_entry_into(
     tool_disclosure: ToolDisclosure,
     width: u16,
     waiting: bool,
+    local_diff: Option<&zeroclaw_api::local_file_diff::LocalFileDiff>,
     lines: &mut Vec<Line<'static>>,
+    fences: &mut Vec<CachedCodeBlock>,
 ) -> Option<usize> {
     let sel_mod = if is_selected {
         Modifier::REVERSED
@@ -9059,10 +9322,10 @@ fn render_entry_into(
             }
         }
         ChatEntry::AgentMessage(text) => {
-            render_agent_message_into(text, is_selected, width, lines);
+            render_agent_message_into(text, is_selected, width, lines, fences);
         }
         ChatEntry::AgentMessageContinuation(text) => {
-            render_agent_message_into(text, is_selected, width, lines);
+            render_agent_message_into(text, is_selected, width, lines, fences);
         }
         ChatEntry::AgentThought(text) => {
             if show_thoughts {
@@ -9087,7 +9350,7 @@ fn render_entry_into(
             delegate_activity,
             ..
         } => {
-            let footer = render_tool_entry(
+            let footer = render_tool_entry_with_diff(
                 lines,
                 name.as_ref(),
                 input_json.as_ref(),
@@ -9095,6 +9358,7 @@ fn render_entry_into(
                 waiting && result.is_none(),
                 is_selected,
                 tool_disclosure,
+                local_diff,
             );
             if let Some(log) = delegate_activity.as_deref() {
                 render_delegate_activity(
@@ -9116,6 +9380,7 @@ fn render_agent_message_into(
     is_selected: bool,
     width: u16,
     lines: &mut Vec<Line<'static>>,
+    fences: &mut Vec<CachedCodeBlock>,
 ) {
     let sel_mod = if is_selected {
         Modifier::REVERSED
@@ -9126,36 +9391,29 @@ fn render_agent_message_into(
         format!("{} ", crate::i18n::t("zc-chat-label-agent")),
         theme::agent_label_style().add_modifier(sel_mod),
     )]));
-    let md_lines = markdown_to_lines(text, width);
+    let offset = lines.len();
+    let md_lines = markdown_with_fences(text, width, |header, footer, body| {
+        fences.push(CachedCodeBlock {
+            header: offset + header,
+            footer: offset + footer,
+            text: Arc::from(body),
+        });
+    });
     for mut line in md_lines {
         if is_selected {
-            line = Line::from(
-                line.spans
-                    .into_iter()
-                    .map(|s| s.patch_style(Style::default().add_modifier(Modifier::REVERSED)))
-                    .collect::<Vec<_>>(),
-            );
+            for span in &mut line.spans {
+                span.style = span.style.add_modifier(Modifier::REVERSED);
+            }
         }
         lines.push(line);
     }
 }
 
-/// Locate the `[Copy]` label within a code-fence bar line. Returns the label's
-/// starting column (display cells from line start) and its trimmed width in
-/// cells, or `None` if the line has no copy label.
-fn label_cells(line: &Line<'static>, copy_lbl: &str) -> Option<(u16, u16)> {
-    use unicode_width::UnicodeWidthStr;
-    let mut col = 0u16;
-    for span in &line.spans {
-        let content = span.content.as_ref();
-        if content == copy_lbl {
-            let lead = copy_lbl.len() - copy_lbl.trim_start().len();
-            let trimmed = copy_lbl.trim();
-            return Some((col + lead as u16, UnicodeWidthStr::width(trimmed) as u16));
-        }
-        col += UnicodeWidthStr::width(content) as u16;
-    }
-    None
+/// Both actions use the same display-cell measurements, including when
+/// localized. A clipped label must not create a hit target in the dock.
+fn fence_action(width: u16, copy: &str) -> Option<(u16, u16)> {
+    let cells = u16::try_from(crate::display_width::display_width(copy)).ok()?;
+    (cells > 0 && cells <= width).then(|| ((width - cells) / 2, cells))
 }
 
 fn message_copy_label() -> String {
@@ -9258,28 +9516,6 @@ fn context_menu_rect(
         width,
         height,
     ))
-}
-
-/// Recover the fence language token from a code-fence header bar line. The
-/// header's first span is `┌─ lang ─────`; the ` code ` fallback label and an
-/// empty info string both yield `None` so the rebuilt fence stays unlabelled.
-fn header_fence_lang(line: &Line<'static>) -> Option<String> {
-    let first = line.spans.first().map(|s| s.content.as_ref()).unwrap_or("");
-    let token = first
-        .trim_start_matches('\u{250c}')
-        .trim_matches('\u{2500}')
-        .trim();
-    if token.is_empty() || token == "code" {
-        None
-    } else {
-        Some(token.to_string())
-    }
-}
-
-/// Return the code body for clipboard copy without markdown fences.
-/// Users pasting into a terminal expect raw commands, not fenced blocks.
-fn fenced_text(_lang: Option<&str>, body: &str) -> String {
-    body.to_string()
 }
 
 #[cfg(test)]
@@ -9468,7 +9704,10 @@ fn copy_region(
     text: &Arc<str>,
     group: usize,
 ) -> Option<CopyHitRegion> {
-    if global_row < scroll || global_row >= scroll + body.height {
+    if global_row < scroll
+        || global_row >= scroll.saturating_add(body.height)
+        || col.saturating_add(cells) > body.width
+    {
         return None;
     }
     Some(CopyHitRegion {
@@ -9651,6 +9890,27 @@ type ConversationRenderResult = ConversationRenderWork;
 #[cfg(not(test))]
 type ConversationRenderResult = ();
 
+/// Centred placeholder for a session that has not exchanged a message yet.
+fn empty_transcript_lines(height: u16) -> Vec<Line<'static>> {
+    let blank = usize::from(height.saturating_sub(3) / 2);
+    let mut lines = vec![Line::from(""); blank];
+    lines.push(
+        Line::from(Span::styled(
+            crate::i18n::t("zc-chat-transcript-empty"),
+            theme::heading_style(),
+        ))
+        .centered(),
+    );
+    lines.push(
+        Line::from(Span::styled(
+            crate::i18n::t("zc-chat-transcript-empty-hint"),
+            theme::dim_style(),
+        ))
+        .centered(),
+    );
+    lines
+}
+
 #[cfg(test)]
 fn render_conversation(
     f: &mut Frame,
@@ -9666,16 +9926,17 @@ fn render_conversation_with_path_links(
     area: Rect,
     path_links: bool,
 ) -> ConversationRenderResult {
-    state.refresh_title_hit_rects(area);
     state.expire_copy_feedback();
-
-    // Width must be computed before cache rebuild — table column budgets
-    // depend on it, and a width change invalidates cached layouts.
-    let inner_width = area.width.saturating_sub(2);
+    // One geometry for wrapping, streaming, selection and hit testing. The
+    // left inset aligns with the prompt; the right is reserved for the track.
+    let block = theme::workspace_block(state.layout_title(area));
+    let inner = block.inner(area);
+    let inner_width = inner.width;
 
     state.refresh_labels_day(chrono::Local::now().date_naive());
 
     // ── Rebuild cached lines only when entries changed ────────
+    state.transcript_layout.check_palette();
     let width_changed = state.transcript_layout.view().cached_render_width != inner_width;
     let path_links_changed = state.transcript_layout.view().cached_path_links != path_links;
     if state.transcript_layout.view().dirty != LinesDirty::Clean
@@ -9683,9 +9944,8 @@ fn render_conversation_with_path_links(
         || path_links_changed
     {
         // Selection endpoints belong to one stable rendered-content geometry.
-        // Viewport movement preserves them, but a cache rebuild does not. A
-        // link restyle keeps text and geometry, so it keeps them too; the
-        // snapshot comparison below still clears them if the text moved.
+        // Link and palette restyles keep text and geometry. The snapshot
+        // comparison below still clears a selection if the text moved.
         let restyle_only = state.transcript_layout.view().dirty == LinesDirty::Restyle
             && !width_changed
             && !path_links_changed;
@@ -9707,38 +9967,6 @@ fn render_conversation_with_path_links(
         state.clear_transcript_selection();
     }
 
-    // Reserve a pinned top row inside the panel for the session's first user
-    // message — a recovery reminder that stays put across scroll and reload.
-    let show_first = state
-        .first_message
-        .as_deref()
-        .is_some_and(|m| !m.is_empty());
-    let first_row_h: u16 = if show_first && area.height > 2 { 1 } else { 0 };
-
-    let inner_height = area.height.saturating_sub(2).saturating_sub(first_row_h);
-
-    let block = theme::panel_block(&format!(" {} ", state.title()));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    if first_row_h == 1 {
-        let first_row = Rect::new(inner.x, inner.y, inner.width, 1);
-        let msg = state.first_message.as_deref().unwrap_or_default();
-        let line = Line::from(Span::styled(
-            pinned_preview_source(msg, first_row.width),
-            theme::dim_style(),
-        ));
-        f.render_widget(Paragraph::new(line).wrap(Wrap { trim: true }), first_row);
-    }
-
-    // Conversation paragraph fills the inner area below the pinned row.
-    let body_area = Rect::new(
-        inner.x,
-        inner.y + first_row_h,
-        inner.width,
-        inner.height.saturating_sub(first_row_h),
-    );
-
     // Build the overlay-only line buffer (streaming text / thinking /
     // approval padding) on transient frames. History is never cloned here —
     // `visible_transient_slice` slices the cached history the same bounded
@@ -9749,12 +9977,18 @@ fn render_conversation_with_path_links(
     } else {
         Vec::new()
     };
-    let transient_row_breaks = if transient {
+    // A fresh session has nothing to read yet; say so where the reply will
+    // appear instead of leaving a dark expanse under the title.
+    if !transient && state.entries.is_empty() && state.first_message.is_none() {
+        overlay_lines.extend(empty_transcript_lines(inner.height));
+    }
+    let overlay_present = transient || !overlay_lines.is_empty();
+    let transient_row_breaks = if overlay_present {
         row_breaks_for_lines(&overlay_lines, inner_width)
     } else {
         Vec::new()
     };
-    let transient_url_regions = if transient {
+    let transient_url_regions = if overlay_present {
         let mut regions = finalize_url_line_regions(&mut overlay_lines, inner_width, path_links);
         offset_url_line_regions(
             &mut regions,
@@ -9765,7 +9999,7 @@ fn render_conversation_with_path_links(
         Vec::new()
     };
 
-    let total_rows = if transient {
+    let total_rows = if overlay_present {
         let overlay_rows = Paragraph::new(overlay_lines.iter().map(borrow_line).collect::<Vec<_>>())
             .wrap(Wrap { trim: false })
             .line_count(inner_width) as u16;
@@ -9777,6 +10011,47 @@ fn render_conversation_with_path_links(
     } else {
         state.transcript_layout.view().cached_total_rows
     };
+
+    // Reserve a pinned top row inside the panel for the session's first user
+    // message — a recovery reminder that stays put across scroll and reload.
+    // It only earns that row when the transcript actually overflows: on a
+    // short conversation the pin would repeat the message sitting right
+    // beneath it.
+    let first_row_h: u16 = if state
+        .first_message
+        .as_deref()
+        .is_some_and(|m| !m.is_empty())
+        && total_rows > inner.height
+        && inner.height > 1
+    {
+        1
+    } else {
+        0
+    };
+    let inner_height = inner.height.saturating_sub(first_row_h);
+
+    // Clear resets the terminal background. Paint the whole canvas, even
+    // past the ends of short lines and below the last message.
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+
+    if first_row_h == 1 {
+        let first_row = Rect::new(inner.x, inner.y, inner_width, 1);
+        let msg = state.first_message.as_deref().unwrap_or_default();
+        let line = Line::from(Span::styled(
+            pinned_preview_source(msg, first_row.width),
+            theme::title_style().add_modifier(Modifier::DIM),
+        ));
+        f.render_widget(Paragraph::new(line).wrap(Wrap { trim: true }), first_row);
+    }
+
+    // Conversation paragraph fills the inner area below the pinned row.
+    let body_area = Rect {
+        y: inner.y + first_row_h,
+        height: inner_height,
+        ..inner
+    };
+
     let max_scroll = total_rows.saturating_sub(inner_height);
     let scroll = if state.pinned_to_bottom {
         max_scroll
@@ -9794,7 +10069,7 @@ fn render_conversation_with_path_links(
     // work stays O(log history + visible) instead of O(history), including
     // on transient frames (live streaming, approval overlay) where only the
     // small overlay buffer above is materialized in full.
-    let (render_lines, render_scroll) = if transient {
+    let (render_lines, render_scroll) = if overlay_present {
         state.visible_transient_slice(scroll, inner_height, &visible_cached_window, overlay_lines)
     } else {
         state.visible_line_slice(scroll, &visible_cached_window)
@@ -9823,25 +10098,20 @@ fn render_conversation_with_path_links(
         scroll,
         body_area,
     );
-    if transient {
+    if overlay_present {
         state.url_hit_regions.extend(project_url_hit_regions(
             &transient_url_regions,
             scroll,
             body_area,
         ));
     }
-    render_transcript_selection(f, state);
-
     state.last_total_rows = total_rows;
     state.last_inner_height = inner_height;
     state.scroll_offset = scroll;
 
     // Project each entry's line range into screen coords. Off-viewport
     // ranges get no rect.
-    let body_x = body_area.x;
-    let body_y = body_area.y;
-    let body_w = inner_width;
-    let body_h = inner_height;
+    let user_background = theme::surface_style().bg.map(|bg| Style::default().bg(bg));
     state.entry_rects.clear();
     state.tool_header_rects.clear();
     state.tool_footer_rects.clear();
@@ -9849,19 +10119,35 @@ fn render_conversation_with_path_links(
         let (entry_idx, screen_lo, screen_hi, content_width) =
             state.transcript_layout.view().cached_screen_ranges[range_idx];
         let visible_lo = screen_lo.max(scroll);
-        let visible_hi = screen_hi.min(scroll.saturating_add(body_h));
+        let visible_hi = screen_hi.min(scroll.saturating_add(body_area.height));
         debug_assert!(visible_hi > visible_lo);
         // Width follows the entry's rendered text, not the full panel, so a
         // click in the blank margin beside a short message misses every rect
         // and clears the highlight.
         let rect = Rect::new(
-            body_x,
-            body_y + (visible_lo - scroll),
-            content_width.min(body_w),
+            body_area.x,
+            body_area.y + (visible_lo - scroll),
+            content_width.min(body_area.width),
             visible_hi - visible_lo,
         );
         state.entry_rects.push((entry_idx, rect));
 
+        // Paint only the visible rows. The band is not a prefix or padding:
+        // it must never shift text or enter the selection and copy mappings.
+        if let Some(style) = user_background
+            && matches!(
+                state.entries.get(entry_idx),
+                Some(ChatEntry::UserMessage { .. })
+            )
+        {
+            f.buffer_mut().set_style(
+                Rect {
+                    width: body_area.width,
+                    ..rect
+                },
+                style,
+            );
+        }
         if matches!(state.entries.get(entry_idx), Some(ChatEntry::Tool { .. })) {
             let (_, line_lo, line_hi) =
                 state.transcript_layout.view().cached_line_ranges[range_idx];
@@ -9896,33 +10182,27 @@ fn render_conversation_with_path_links(
         }
     }
 
-    let body_rect = Rect::new(body_x, body_y, body_w, body_h);
-    let copy_cached_blocks = state.rebuild_copy_regions(scroll, body_rect);
+    render_transcript_selection(f, state);
+    let copy_cached_blocks = state.rebuild_copy_regions(scroll, body_area);
     if state.in_browse_mode() {
-        state.rebuild_message_copy_region(body_rect);
+        state.rebuild_message_copy_region(body_area);
     } else {
         render_transcript_copy_overlay(f, state);
     }
     render_copy_feedback(f, state);
-    render_message_copy_overlay(f, state, body_rect);
-    if area.height > 2 {
-        let track = Rect::new(
-            area.x + area.width.saturating_sub(1),
-            area.y + 1,
-            1,
-            area.height - 2,
-        );
-        let mut scrollbar_state = state.scrollbar_state();
+    render_message_copy_overlay(f, state, body_area);
+    // The cached window can fit while older entries remain seekable.
+    // Keep the mouse geometry even when a short history needs no thumb.
+    state.scrollbar_track_rect = (area.width > 0 && inner.height > 0)
+        .then(|| Rect::new(area.right() - 1, inner.y, 1, inner.height));
+    if let Some(track) = state.scrollbar_track_rect
+        && (total_rows > inner_height || state.entries.len() > MAX_RENDERED_ENTRIES)
+    {
         f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None),
+            crate::widgets::vertical_scrollbar(),
             track,
-            &mut scrollbar_state,
+            &mut state.scrollbar_state(),
         );
-        state.scrollbar_track_rect = Some(track);
-    } else {
-        state.scrollbar_track_rect = None;
     }
 
     #[cfg(test)]
@@ -10017,8 +10297,8 @@ fn render_transcript_copy_overlay(f: &mut Frame, state: &mut ChatState) {
             .alignment(Alignment::Center)
             .block(
                 Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(theme::accent_style()),
+                    .padding(ratatui::widgets::Padding::uniform(1))
+                    .style(theme::surface_style()),
             ),
             rect,
         );
@@ -10035,7 +10315,8 @@ fn render_message_copy_overlay(f: &mut Frame, state: &ChatState, body: Rect) {
             message_copy_label(),
             theme::accent_style().add_modifier(Modifier::BOLD),
         )))
-        .alignment(Alignment::Center),
+        .alignment(Alignment::Center)
+        .style(theme::surface_style()),
         region.rect,
     );
 }
@@ -10089,8 +10370,8 @@ fn render_context_menu(f: &mut Frame, state: &ChatState) {
     f.render_widget(
         Paragraph::new(lines).alignment(Alignment::Center).block(
             Block::default()
-                .borders(Borders::ALL)
-                .border_style(theme::accent_style()),
+                .padding(ratatui::widgets::Padding::uniform(1))
+                .style(theme::surface_style()),
         ),
         menu.rect,
     );
@@ -10103,7 +10384,8 @@ fn render_copied_label(f: &mut Frame, label: &str, rect: Rect) {
             label.to_string(),
             theme::success_style().add_modifier(Modifier::BOLD),
         )))
-        .alignment(Alignment::Center),
+        .alignment(Alignment::Center)
+        .style(theme::surface_style()),
         rect,
     );
 }
@@ -10144,8 +10426,8 @@ fn render_approval_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
         format!("Enter={allow}  a={always}  Ctrl+D={reject}")
     };
 
-    // For file_edit/file_write, strip the bulk content fields — the diff
-    // preview in the conversation already shows old/new content.
+    // For file_edit/file_write, strip bulk content fields already shown by
+    // the conversation's edit diff or supplied-content preview.
     let summary = if is_edit_tool {
         strip_content_fields(&pa.arguments_summary)
     } else {
@@ -10379,12 +10661,7 @@ fn render_session_list_overlay(
 
     f.render_widget(Clear, overlay_area);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(Span::styled(title, theme::overlay_border_style()))
-        .border_style(theme::overlay_border_style())
-        .style(theme::fill_style());
-
+    let block = theme::outlined_popup_block(&title);
     let inner = block.inner(overlay_area);
     f.render_widget(block, overlay_area);
 
@@ -10426,6 +10703,7 @@ fn render_session_list_overlay(
     // reserved note rows, so the offset stays consistent with the rows the
     // user can actually see.
     f.render_stateful_widget(list, list_area, list_state);
+    crate::widgets::render_scroll_track(f, list_area, sessions.len(), list_state.offset());
 
     if let (Some(text), Some(note_area)) = (note, note_area) {
         let note_line =
@@ -10434,8 +10712,7 @@ fn render_session_list_overlay(
     }
 }
 
-fn emit_code_block_body(lines: &mut Vec<Line<'static>>, text: &str, lang: Option<&str>) {
-    let body = text.strip_suffix('\n').unwrap_or(text);
+fn emit_code_block_body(lines: &mut Vec<Line<'static>>, body: &str, lang: Option<&str>) {
     if body.is_empty() {
         return;
     }
@@ -10460,40 +10737,42 @@ fn emit_code_block_body(lines: &mut Vec<Line<'static>>, text: &str, lang: Option
     }
 }
 
-/// Builds one full-width code-block border bar: `corner_l`, an optional left
-/// label (the language), then dashes wrapping a centered `[Copy]`, then
-/// `corner_r`. Header and footer share this so their geometry can never drift.
-fn code_block_bar(
-    width: u16,
-    corner_l: char,
-    corner_r: char,
-    label: Option<&str>,
-) -> Line<'static> {
-    let label = label.unwrap_or("");
-    let copy_lbl = " [Copy] ";
-    let label_len = label.chars().count();
-    let copy_len = copy_lbl.chars().count();
-    let inner = (width as usize).saturating_sub(2);
-    let left_total = inner.saturating_sub(copy_len) / 2;
-    let right = inner.saturating_sub(copy_len).saturating_sub(left_total);
-    let left_dashes = left_total.saturating_sub(label_len);
+/// Keep both copy actions centered. Reserve the label's space before
+/// truncating long language identifiers so they never push the button out.
+fn code_block_bar(width: u16, language: Option<&str>) -> Line<'static> {
+    let copy = message_copy_label();
+    let Some((col, cells)) = fence_action(width, &copy) else {
+        return Line::from(crate::widgets::truncate_to_width(
+            language.unwrap_or_default(),
+            width.into(),
+        ))
+        .style(theme::panel_surface_style());
+    };
+    let left = usize::from(col);
+    let label = language
+        .map(|lang| crate::widgets::truncate_to_width(&format!("  {lang}"), left.saturating_sub(1)))
+        .unwrap_or_default();
+    let padding = left.saturating_sub(crate::display_width::display_width(&label));
     Line::from(vec![
         Span::styled(
-            format!("{corner_l}{label}{}", "\u{2500}".repeat(left_dashes)),
-            theme::dim_style(),
+            format!("{label}{}", " ".repeat(padding)),
+            theme::heading_style(),
         ),
-        Span::styled(
-            copy_lbl.to_string(),
-            theme::accent_style().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("{}{corner_r}", "\u{2500}".repeat(right)),
-            theme::dim_style(),
-        ),
+        Span::styled(copy, theme::accent_style()),
+        Span::raw(" ".repeat(usize::from(width - cells - col))),
     ])
+    .style(theme::panel_surface_style())
 }
 
 fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
+    markdown_with_fences(text, width, |_, _, _| {})
+}
+
+fn markdown_with_fences(
+    text: &str,
+    width: u16,
+    mut on_fence: impl FnMut(usize, usize, &str),
+) -> Vec<Line<'static>> {
     use pulldown_cmark::{Alignment as MdAlign, HeadingLevel};
 
     let mut opts = MdOptions::empty();
@@ -10507,7 +10786,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
     let mut in_bold = false;
     let mut in_italic = false;
     let mut in_strike = false;
-    let mut in_code_block = false;
+    let mut code_header = None;
     let mut code_block_text: String = String::new();
     let mut code_block_lang: Option<String> = None;
     let mut heading_level: Option<HeadingLevel> = None;
@@ -10538,7 +10817,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
 
     let blockquote_gutter = |depth: u32| -> Vec<Span<'static>> {
         (0..depth)
-            .map(|_| Span::styled("\u{2502} ", theme::dim_style()))
+            .map(|_| Span::styled("▌ ", theme::dim_style()))
             .collect()
     };
 
@@ -10602,7 +10881,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
             }
             MdEvent::Start(Tag::CodeBlock(kind)) => {
                 push_line(&mut lines, &mut current_spans);
-                in_code_block = true;
+                code_header = Some(lines.len());
                 code_block_text.clear();
                 code_block_lang = match kind {
                     pulldown_cmark::CodeBlockKind::Fenced(info) => info
@@ -10613,31 +10892,21 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
                     pulldown_cmark::CodeBlockKind::Indented => None,
                 };
 
-                // Header bar: ┌─ lang ──── [Copy] ────┐
-                let lang_display = code_block_lang.clone().unwrap_or_default();
-                let label = if lang_display.is_empty() {
-                    " code ".to_string()
-                } else {
-                    format!(" {} ", lang_display.as_str())
-                };
                 lines.push(code_block_bar(
                     width,
-                    '\u{250c}',
-                    '\u{2510}',
-                    Some(&format!("\u{2500}{label}")),
+                    Some(code_block_lang.as_deref().unwrap_or("code")),
                 ));
             }
             MdEvent::End(TagEnd::CodeBlock) => {
                 push_line(&mut lines, &mut current_spans);
-                in_code_block = false;
-
-                emit_code_block_body(&mut lines, &code_block_text, code_block_lang.as_deref());
-
-                // Footer bar: └──── [Copy] ────┘
-                lines.push(code_block_bar(width, '\u{2514}', '\u{2518}', None));
-
-                // Accumulated code text is ready for clipboard copy;
-                // the Copy action is handled by the chat pane.
+                let body = code_block_text
+                    .strip_suffix('\n')
+                    .unwrap_or(&code_block_text);
+                emit_code_block_body(&mut lines, body, code_block_lang.as_deref());
+                if let Some(header) = code_header.take() {
+                    on_fence(header, lines.len(), body);
+                }
+                lines.push(code_block_bar(width, None));
                 code_block_text.clear();
                 code_block_lang = None;
             }
@@ -10732,7 +11001,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
             }
             MdEvent::Text(t) => {
                 let owned = t.to_string();
-                if in_code_block {
+                if code_header.is_some() {
                     code_block_text.push_str(&owned);
                 } else {
                     let mut style = theme::body_style();
@@ -11198,20 +11467,20 @@ fn render_table(
 
     // Keep the normal one-cell padding on both sides when possible. Under
     // pressure, shed that optional padding before reducing a column below its
-    // widest grapheme. Only a grid whose borders plus graphemes cannot fit may
+    // widest grapheme. Only a grid whose gaps plus graphemes cannot fit may
     // still exceed the viewport.
-    let border_width = cols + 1;
+    let gap_width = cols + 1;
     let minimum_total: usize = minimum.iter().sum();
-    let padding_per_cell: usize = if border_width + cols * 2 + minimum_total <= width as usize {
+    let padding_per_cell: usize = if gap_width + cols * 2 + minimum_total <= width as usize {
         2
-    } else if border_width + cols + minimum_total <= width as usize {
+    } else if gap_width + cols + minimum_total <= width as usize {
         1
     } else {
         0
     };
     let outer_left_padding = usize::from(padding_per_cell > 0);
     let outer_right_padding = padding_per_cell.saturating_sub(outer_left_padding);
-    let frame = border_width + cols * padding_per_cell;
+    let frame = gap_width + cols * padding_per_cell;
     let avail = (width as usize).saturating_sub(frame);
     let total_natural: usize = natural.iter().sum();
 
@@ -11268,18 +11537,6 @@ fn render_table(
         }
     }
 
-    let border = |left: &str, mid: &str, right: &str| -> Line<'static> {
-        let mut s = String::from(left);
-        for (i, w) in widths.iter().enumerate() {
-            s.push_str(&"\u{2500}".repeat(w + padding_per_cell));
-            if i + 1 < widths.len() {
-                s.push_str(mid);
-            }
-        }
-        s.push_str(right);
-        Line::from(Span::styled(s, theme::dim_style()))
-    };
-
     let render_row = |cells: &[String]| -> Vec<Line<'static>> {
         let wrapped_cells = cells
             .iter()
@@ -11291,7 +11548,7 @@ fn render_table(
         (0..row_height)
             .map(|line_index| {
                 let mut spans: Vec<Span<'static>> = Vec::new();
-                spans.push(Span::styled("\u{2502}".to_string(), theme::dim_style()));
+                spans.push(Span::raw(" "));
                 for (index, cell_lines) in wrapped_cells.iter().enumerate() {
                     let align = alignments.get(index).copied().unwrap_or(MdAlign::None);
                     if let Some(fragment) = cell_lines.get(line_index) {
@@ -11325,24 +11582,24 @@ fn render_table(
                             " ".repeat(outer_left_padding + widths[index] + outer_right_padding),
                         ));
                     }
-                    spans.push(Span::styled("\u{2502}".to_string(), theme::dim_style()));
+                    spans.push(Span::raw(" "));
                 }
                 Line::from(spans)
             })
             .collect()
     };
 
-    let mut out: Vec<Line<'static>> = Vec::new();
-    out.push(border("\u{250C}", "\u{252C}", "\u{2510}"));
-    let mut iter = grid.into_iter();
-    if let Some(header) = iter.next() {
-        out.extend(render_row(&header));
-        out.push(border("\u{251C}", "\u{253C}", "\u{2524}"));
+    let mut out = Vec::new();
+    for (index, row) in grid.iter().enumerate() {
+        let mut lines = render_row(row);
+        if index == 0 {
+            let heading = theme::panel_surface_style().patch(theme::heading_style());
+            for line in &mut lines {
+                line.style = heading;
+            }
+        }
+        out.extend(lines);
     }
-    for row in iter {
-        out.extend(render_row(&row));
-    }
-    out.push(border("\u{2514}", "\u{2534}", "\u{2518}"));
     out
 }
 
@@ -11808,13 +12065,11 @@ enum UrlPointerAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedCodeBlock {
-    header_row: u16,
-    block_end: u16,
-    header_label: (u16, u16),
-    footer_row: u16,
-    footer_label: Option<(u16, u16)>,
+    // Logical line indices. The transcript's wrapped-row index owns the
+    // projection to screen coordinates for both the header and footer.
+    header: usize,
+    footer: usize,
     text: Arc<str>,
-    group: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11860,6 +12115,11 @@ impl GoalJoinState {
 }
 
 #[derive(Debug)]
+struct CachedLocalFileDiff {
+    diff: zeroclaw_api::local_file_diff::LocalFileDiff,
+    expires: Instant,
+}
+
 pub struct ChatState {
     pub session_id: String,
     resync_incarnation: Arc<()>,
@@ -11991,6 +12251,9 @@ pub struct ChatState {
     /// Tool calls this pane saw start in the turn still running. Only these
     /// may claim to be waiting; restored or abandoned calls stay neutral.
     live_tool_calls: HashSet<Arc<str>>,
+    /// Indexed by live card occurrence, since provider IDs can recur in history.
+    local_file_diffs: BTreeMap<usize, CachedLocalFileDiff>,
+    local_diff_live_start: usize,
     /// Clickable `[Copy]` labels from the last draw.
     copy_hit_regions: Vec<CopyHitRegion>,
     /// URL hit segments projected from the complete wrapped transcript into
@@ -12126,6 +12389,8 @@ impl ChatState {
             tool_footer_rects: Vec::new(),
             tool_disclosures: BTreeMap::new(),
             live_tool_calls: HashSet::new(),
+            local_file_diffs: BTreeMap::new(),
+            local_diff_live_start: 0,
             copy_hit_regions: Vec::new(),
             url_hit_regions: Vec::new(),
             pending_url_activation: None,
@@ -12157,6 +12422,76 @@ impl ChatState {
             todo_close_hit_rect: None,
             todo_tracker: crate::todo_tracker::TodoTracker::from_settings(todo_settings),
         }
+    }
+
+    fn invalidate_local_diff_rendering(&mut self) {
+        self.clear_transcript_selection_for_render_change();
+        self.transcript_snapshot = None;
+        self.transcript_layout.reset();
+        self.url_hit_regions.clear();
+        self.mark_dirty_full();
+    }
+
+    fn clear_local_file_diffs(&mut self) {
+        if !self.local_file_diffs.is_empty() {
+            self.local_file_diffs.clear();
+            self.invalidate_local_diff_rendering();
+        }
+    }
+
+    fn expire_local_file_diffs(&mut self, now: Instant, connected: bool) {
+        let before = self.local_file_diffs.len();
+        self.local_file_diffs.retain(|index, cached| {
+            connected && cached.expires > now && *index < self.entries.len()
+        });
+        if self.local_file_diffs.len() != before {
+            self.invalidate_local_diff_rendering();
+        }
+    }
+
+    #[cfg(test)]
+    fn retain_local_file_diff(
+        &mut self,
+        tool_call_id: &str,
+        diff: zeroclaw_api::local_file_diff::LocalFileDiff,
+    ) {
+        self.retain_local_file_diff_until(tool_call_id, diff, Instant::now() + LOCAL_FILE_DIFF_TTL);
+    }
+
+    fn retain_local_file_diff_until(
+        &mut self,
+        tool_call_id: &str,
+        diff: zeroclaw_api::local_file_diff::LocalFileDiff,
+        expires: Instant,
+    ) {
+        if expires <= Instant::now() {
+            return;
+        }
+        // Only the newest ID occurrence can receive this ordered notification.
+        // A history reload makes every loaded occurrence ineligible.
+        let Some(index) = self.entries.iter().rposition(|entry| {
+            matches!(entry,
+            ChatEntry::Tool { tool_call_id: id, .. } if id.as_ref() == tool_call_id)
+        }) else {
+            return;
+        };
+        if index < self.local_diff_live_start || !local_diff_fits_entry(&self.entries[index], &diff)
+        {
+            return;
+        }
+        self.local_file_diffs
+            .insert(index, CachedLocalFileDiff { diff, expires });
+        while self
+            .local_file_diffs
+            .values()
+            .map(|cached| cached.diff.previous().len() + cached.diff.written().len())
+            .sum::<usize>()
+            > LOCAL_FILE_DIFF_SESSION_BYTES
+            || self.local_file_diffs.len() > LOCAL_FILE_DIFF_SESSION_COUNT
+        {
+            self.local_file_diffs.pop_first();
+        }
+        self.invalidate_local_diff_rendering();
     }
 
     /// Append a transcript entry stamped with the local receive time.
@@ -13158,6 +13493,7 @@ impl ChatState {
         let browse_cursor = self.browse_cursor;
         let browse_multi = &self.browse_multi;
         let tool_disclosures = &self.tool_disclosures;
+        let local_file_diffs = &self.local_file_diffs;
         let live_tool_calls = &self.live_tool_calls;
         let entries = &self.entries;
         let marks = entry_time::time_marks_in(
@@ -13200,6 +13536,7 @@ impl ChatState {
                     highlighted,
                     disclosure,
                     waiting,
+                    local_file_diff: local_file_diffs.get(&index).map(|cached| &cached.diff),
                 }
             },
         );
@@ -13343,50 +13680,36 @@ impl ChatState {
         let mut regions: Vec<CopyHitRegion> = Vec::new();
         let mut context_regions: Vec<CopyHitRegion> = Vec::new();
         let view_end = scroll.saturating_add(body.height);
-        let first = self
-            .transcript_layout
-            .view()
+        let view = self.transcript_layout.view();
+        let rows = &view.cached_line_screen_ranges;
+        let first = view
             .cached_code_blocks
-            .partition_point(|block| block.block_end <= scroll);
-        let visible_blocks = self.transcript_layout.view().cached_code_blocks[first..]
-            .iter()
-            .take_while(|block| block.header_row < view_end);
+            .partition_point(|block| rows[block.footer].1 <= scroll);
+        let action = view
+            .cached_code_blocks
+            .get(first)
+            .and_then(|_| fence_action(view.cached_render_width, &message_copy_label()));
         let mut visited_blocks = 0;
-        for block in visible_blocks {
+        for block in &view.cached_code_blocks[first..] {
+            let header = rows[block.header].0;
+            if header >= view_end {
+                break;
+            }
             visited_blocks += 1;
-            if let Some(region) = code_context_region(
-                block.header_row,
-                block.block_end,
-                scroll,
-                body,
-                &block.text,
-                block.group,
-            ) {
+            let (footer, end) = rows[block.footer];
+            let group = usize::from(header);
+            if let Some(region) = code_context_region(header, end, scroll, body, &block.text, group)
+            {
                 context_regions.push(region);
             }
-            if let Some(region) = copy_region(
-                block.header_row,
-                block.header_label.0,
-                block.header_label.1,
-                scroll,
-                body,
-                &block.text,
-                block.group,
-            ) {
-                regions.push(region);
-            }
-            if let Some((footer_col, footer_cells)) = block.footer_label
-                && let Some(region) = copy_region(
-                    block.footer_row,
-                    footer_col,
-                    footer_cells,
-                    scroll,
-                    body,
-                    &block.text,
-                    block.group,
-                )
-            {
-                regions.push(region);
+            if let Some((col, cells)) = action {
+                for row in [header, footer] {
+                    if let Some(region) =
+                        copy_region(row, col, cells, scroll, body, &block.text, group)
+                    {
+                        regions.push(region);
+                    }
+                }
             }
         }
         self.copy_hit_regions = regions;
@@ -13636,14 +13959,6 @@ impl ChatState {
         self.sync_transcript_selection_viewport();
     }
 
-    pub fn title(&self) -> String {
-        self.title_parts()
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect::<Vec<_>>()
-            .join("  ")
-    }
-
     fn title_parts(&self) -> Vec<(Option<TitleHitTarget>, String)> {
         let short = self.session_id.get(..7).unwrap_or(self.session_id.as_str());
         let mut parts: Vec<(Option<TitleHitTarget>, String)> = Vec::with_capacity(5);
@@ -13661,26 +13976,40 @@ impl ChatState {
         parts
     }
 
-    fn refresh_title_hit_rects(&mut self, area: Rect) {
+    /// Derive the clickable spans from the exact line we paint, including
+    /// the leading identification mark and the gaps between fields.
+    fn layout_title(&mut self, area: Rect) -> Line<'static> {
         self.title_hit_rects.clear();
-        let mut x = area.x.saturating_add(2);
-        let right = area.x.saturating_add(area.width);
+        let mut line = Line::from(Span::styled("◆ ", theme::title_style()));
+        let mut x = area.x.saturating_add(line.width() as u16);
         for (idx, (target, text)) in self.title_parts().into_iter().enumerate() {
             if idx > 0 {
+                line.push_span("  ");
                 x = x.saturating_add(2);
             }
-            let width = crate::display_width::display_width(text.as_str()) as u16;
+            let style = match target {
+                Some(TitleHitTarget::Agent) => theme::title_style(),
+                Some(TitleHitTarget::Model) => theme::heading_style(),
+                Some(TitleHitTarget::ModelProvider) => theme::body_style(),
+                None => theme::dim_style(),
+            };
+            let span = Span::styled(text, style);
+            let width = span
+                .width()
+                .min(usize::from(area.right().saturating_sub(x))) as u16;
             if let Some(target) = target
                 && width > 0
-                && x < right
+                && area.height > 0
             {
                 self.title_hit_rects.push(TitleHitRect {
                     target,
-                    rect: Rect::new(x, area.y, width.min(right.saturating_sub(x)), 1),
+                    rect: Rect::new(x, area.y, width, 1),
                 });
             }
+            line.push_span(span);
             x = x.saturating_add(width);
         }
+        line
     }
 
     fn title_hit_target_at(&self, col: u16, row: u16) -> Option<TitleHitTarget> {
@@ -13921,6 +14250,7 @@ impl ChatState {
             | SessionUpdate::AgentThoughtChunk { session_id, .. }
             | SessionUpdate::ToolCall { session_id, .. }
             | SessionUpdate::ToolResult { session_id, .. }
+            | SessionUpdate::LocalFileDiff { session_id, .. }
             | SessionUpdate::ApprovalRequest { session_id, .. }
             | SessionUpdate::ContextUsage { session_id, .. }
             | SessionUpdate::HistoryTrimmed { session_id, .. }
@@ -14064,6 +14394,14 @@ impl ChatState {
                         break;
                     }
                 }
+            }
+            SessionUpdate::LocalFileDiff {
+                tool_call_id,
+                diff,
+                expires,
+                ..
+            } => {
+                self.retain_local_file_diff_until(&tool_call_id, diff, expires);
             }
             SessionUpdate::ApprovalRequest {
                 request_id,
@@ -14638,6 +14976,7 @@ impl ChatState {
             return None;
         };
         let removed = text.as_deref().unwrap_or_default().to_string();
+        self.clear_local_file_diffs();
         self.remove_entry(entry_index);
         self.first_message = self.entries.iter().find_map(|entry| {
             let ChatEntry::UserMessage {
@@ -15192,6 +15531,7 @@ impl ChatState {
         prompt_error: Option<String>,
         steer_ended_early: bool,
     ) {
+        self.clear_local_file_diffs();
         self.clear_entries();
         self.first_message = None;
         self.transcript_layout.reset();
@@ -15285,6 +15625,7 @@ impl ChatState {
         messages: Vec<crate::client::MessageEntry>,
         strip_runtime_enrichment: bool,
     ) {
+        self.clear_local_file_diffs();
         let mut entries = std::mem::take(&mut self.entries);
         let mut entry_times = std::mem::take(&mut self.entry_times);
         Self::append_history(
@@ -15296,6 +15637,7 @@ impl ChatState {
         self.seed_first_message(&entries, strip_runtime_enrichment);
         self.entries = entries;
         self.entry_times = entry_times;
+        self.local_diff_live_start = self.entries.len();
         self.mark_dirty_full();
     }
 
@@ -15458,6 +15800,19 @@ impl ChatState {
         self.entries = entries;
         self.installed_reply_occurrences.clear();
         self.entry_times = entry_times;
+        // File-write diffs are keyed by row: move each to its row's new index,
+        // and drop one whose row is gone or no longer carries that write.
+        // Rows loaded by the refresh stay ineligible for late diffs, as after
+        // a history load.
+        self.local_file_diffs = std::mem::take(&mut self.local_file_diffs)
+            .into_iter()
+            .filter_map(|(old_index, cached)| {
+                let index = mapped.get(old_index).copied().flatten()?;
+                local_diff_fits_entry(self.entries.get(index)?, &cached.diff)
+                    .then_some((index, cached))
+            })
+            .collect();
+        self.local_diff_live_start = self.entries.len();
         self.first_message = None;
         let entries = std::mem::take(&mut self.entries);
         self.seed_first_message(&entries, strip_runtime_enrichment);
@@ -15704,6 +16059,7 @@ impl ChatState {
         name: Option<String>,
         todo_settings: crate::todo_tracker::TodoTrackerSettings,
     ) {
+        self.local_diff_live_start = 0;
         self.session_id = session_id;
         self.resync_incarnation = Arc::new(());
         self.reattach_journal = None;
@@ -15713,6 +16069,7 @@ impl ChatState {
         self.model = None;
         self.input_bar.reset();
         let mut cleanup_report = self.input_bar.take_cleanup_report();
+        self.clear_local_file_diffs();
         self.clear_entries();
         self.streaming_text.clear();
         self.streaming_thought.clear();
@@ -16723,7 +17080,9 @@ mod tests {
             ToolDisclosure::Collapsed,
             80,
             false,
+            None,
             &mut lines,
+            &mut Vec::new(),
         );
         let url_span = lines[0]
             .spans
@@ -19607,7 +19966,7 @@ mod tests {
         assert!(regions.iter().all(|region| region.rect.height == 3));
         assert_eq!(
             terminal.backend().buffer()[(regions[0].rect.x, regions[0].rect.y)].symbol(),
-            "┌"
+            " "
         );
         assert_eq!(
             terminal.backend().buffer()[(regions[0].rect.x + 1, regions[0].rect.y + 1)].symbol(),
@@ -21692,19 +22051,22 @@ mod tests {
         );
         s.set_model_identity(Some("anthropic.personal_code"), Some("claude-opus-4-8"));
         assert_eq!(
-            s.title(),
-            "personal_code  9caf2a1  anthropic.personal_code  claude-opus-4-8"
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ personal_code  9caf2a1  anthropic.personal_code  claude-opus-4-8"
         );
     }
 
     #[test]
     fn title_falls_back_before_identity_resolved() {
-        let s = ChatState::new(
+        let mut s = ChatState::new(
             "abcdef1234".to_string(),
             "myagent".to_string(),
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
-        assert_eq!(s.title(), "myagent  abcdef1");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ myagent  abcdef1"
+        );
     }
 
     #[test]
@@ -21715,13 +22077,19 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
         s.set_model_identity(Some("openai.work"), Some("gpt-5"));
-        assert_eq!(s.title(), "ag  abcdef1  openai.work  gpt-5");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ ag  abcdef1  openai.work  gpt-5"
+        );
         s.set_model_identity(None, Some("gpt-5-mini"));
-        assert_eq!(s.title(), "ag  abcdef1  openai.work  gpt-5-mini");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ ag  abcdef1  openai.work  gpt-5-mini"
+        );
         s.set_model_identity(Some("anthropic.personal_code"), Some("claude-opus-4-8"));
         assert_eq!(
-            s.title(),
-            "ag  abcdef1  anthropic.personal_code  claude-opus-4-8"
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ ag  abcdef1  anthropic.personal_code  claude-opus-4-8"
         );
     }
 
@@ -21735,7 +22103,7 @@ mod tests {
         s.set_model_identity(Some("openai.work"), Some("gpt-5"));
         let area = Rect::new(10, 4, 80, 20);
 
-        s.refresh_title_hit_rects(area);
+        s.layout_title(area);
 
         assert_eq!(
             s.title_hit_target_at(25, 4),
@@ -21754,7 +22122,7 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
 
-        s.refresh_title_hit_rects(Rect::new(10, 4, 80, 20));
+        s.layout_title(Rect::new(10, 4, 80, 20));
 
         assert_eq!(s.title_hit_rects.len(), 1);
         assert_eq!(s.title_hit_target_at(12, 4), Some(TitleHitTarget::Agent));
@@ -21770,7 +22138,7 @@ mod tests {
         );
         s.set_model_identity(Some("openai.work"), Some("gpt-5"));
 
-        s.refresh_title_hit_rects(Rect::new(10, 4, 25, 20));
+        s.layout_title(Rect::new(10, 4, 25, 20));
 
         assert_eq!(
             s.title_hit_target_at(33, 4),
@@ -31261,7 +31629,7 @@ mod tests {
             "beta".to_string(),
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
-        state.refresh_title_hit_rects(area);
+        state.layout_title(area);
         chat.phase = ChatPhase::Active(Box::new(state));
 
         let click = MouseEvent {
@@ -31323,7 +31691,7 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
         state.turn_in_flight = true;
-        state.refresh_title_hit_rects(area);
+        state.layout_title(area);
         chat.phase = ChatPhase::Active(Box::new(state));
 
         let click = MouseEvent {
@@ -33375,6 +33743,9 @@ mod tests {
             code_regions[0].group, code_regions[1].group,
             "top and bottom copy targets for one fence should share feedback"
         );
+        for region in &code_regions {
+            assert_eq!(overlay_text(&terminal, region.rect), message_copy_label());
+        }
         let copy_rect = code_regions[0].rect;
         let copy_group = code_regions[0].group;
         assert_eq!(state.transcript_layout.view().dirty, LinesDirty::Clean);
@@ -34898,7 +35269,7 @@ mod tests {
             "emergency threshold cannot move the canonical marker"
         );
         assert!(
-            after.contains('│'),
+            after.contains('◆'),
             "canonical trim marker remains visible: {after}"
         );
 
@@ -35255,7 +35626,9 @@ mod tests {
                 disclosure,
                 120,
                 true,
+                None,
                 &mut lines,
+                &mut Vec::new(),
             );
             rendered_text(&lines)
         };
@@ -35476,7 +35849,9 @@ mod tests {
                     ToolDisclosure::Full,
                     80,
                     false,
+                    None,
                     &mut lines,
+                    &mut Vec::new(),
                 );
                 rendered_text(&lines)
             })
@@ -35519,7 +35894,9 @@ mod tests {
             ToolDisclosure::Full,
             80,
             false,
+            None,
             &mut lines,
+            &mut Vec::new(),
         );
         let text = rendered_text(&lines);
         assert!(text.contains("[Delegation → reviewer]"));
@@ -35861,9 +36238,13 @@ mod tests {
         let preview_text = rendered_text(&preview_lines);
         let footer_line = footer_line.expect("long preview has a disclosure footer");
         assert!(preview_text.starts_with("▼ [tool: file_write]"));
-        assert!(preview_text.contains(r#"input: {"path":"/tmp/example.txt"}"#));
+        assert!(preview_text.contains("  /tmp/example.txt"));
+        assert!(!preview_text.contains("input:"));
         assert!(preview_text.contains("line 0"));
         assert!(preview_text.contains("line 5"));
+        assert!(preview_text.contains("Content preview · not a diff"));
+        assert!(preview_text.contains("  1 + line 0"));
+        assert!(!preview_text.contains("1 | "));
         assert!(!preview_text.contains("line 6"));
         assert!(preview_text.contains("4 more lines"));
         assert!(!preview_text.contains(&write_input));
@@ -35891,12 +36272,483 @@ mod tests {
         );
         let full_text = rendered_text(&full_lines);
         assert!(full_text.contains("line 9"));
+        assert!(full_text.contains("  10 + line 9"));
+        assert!(full_text.contains("Content preview · not a diff"));
         assert!(full_text.contains("first"));
         assert!(full_text.contains(&"result".repeat(60)));
         assert!(full_text.contains("[Show less]"));
         assert!(!full_text.contains(&write_input));
         assert!(full_text.find("line 9").unwrap() < full_text.find("[Show less]").unwrap());
         assert!(full_text.find("[Show less]").unwrap() < full_text.find("result: first").unwrap());
+    }
+
+    #[test]
+    fn recorded_file_write_results_are_compact_without_rewriting_history() {
+        let path = "demo. Before write: file absent.txt";
+        let input = serde_json::json!({"path": path, "content": "new"}).to_string();
+        for (evidence, expected) in [
+            ("file absent", "Wrote 56 bytes · file previously absent."),
+            (
+                "existing file, 22 bytes",
+                "Wrote 56 bytes · file previously 22 bytes.",
+            ),
+            (
+                "existing file, 0 bytes",
+                "Wrote 56 bytes · file previously 0 bytes.",
+            ),
+        ] {
+            // A path can itself contain status-like text; only the final evidence counts.
+            let result = format!(
+                "Written 56 bytes to {path}. Before write: {evidence}. Content diff unavailable; previous contents were not retained."
+            );
+            for disclosure in [
+                ToolDisclosure::Collapsed,
+                ToolDisclosure::Preview,
+                ToolDisclosure::Full,
+            ] {
+                let mut lines = Vec::new();
+                render_tool_entry(
+                    &mut lines,
+                    "file_write",
+                    &input,
+                    Some(&result),
+                    false,
+                    false,
+                    disclosure,
+                );
+                let rendered = rendered_text(&lines);
+                assert!(rendered.contains(expected));
+                assert!(!rendered.contains("previous contents were not retained"));
+            }
+            let entry = ChatEntry::Tool {
+                tool_call_id: Arc::from("tc-summary"),
+                name: Arc::from("file_write"),
+                input_json: Arc::from(input.clone()),
+                result: Some(Arc::from(result.clone())),
+                delegate_activity: None,
+            };
+            assert!(clipboard_text(&entry).contains(&result));
+        }
+        for result in ["Written 56 bytes to demo.txt", "Error: write failed"] {
+            let mut lines = Vec::new();
+            render_tool_entry(
+                &mut lines,
+                "file_write",
+                &input,
+                Some(result),
+                false,
+                false,
+                ToolDisclosure::Preview,
+            );
+            let rendered = rendered_text(&lines);
+            assert!(rendered.contains(result));
+            assert!(!rendered.contains("file previously"));
+        }
+        let path = "demo.txt. Before write: existing file, 22 bytes. Content diff unavailable; previous contents were not retained.";
+        let input = serde_json::json!({"path": path, "content": "new"}).to_string();
+        let result = format!("Written 56 bytes to {path}");
+        let mut lines = Vec::new();
+        render_tool_entry(
+            &mut lines,
+            "file_write",
+            &input,
+            Some(&result),
+            false,
+            false,
+            ToolDisclosure::Full,
+        );
+        let rendered = rendered_text(&lines);
+        assert!(rendered.contains(&result));
+        assert!(!rendered.contains("file previously"));
+    }
+
+    fn local_diff_entry(id: &str, written: &str) -> ChatEntry {
+        ChatEntry::Tool {
+            tool_call_id: Arc::from(id),
+            name: Arc::from("file_write"),
+            input_json: Arc::from(
+                serde_json::json!({"path":"demo.txt", "content":written}).to_string(),
+            ),
+            result: Some(Arc::from(format!(
+                "Written {} bytes to demo.txt. Before write: existing file, 8 bytes. Previous contents are omitted from this result.",
+                written.len()
+            ))),
+            delegate_activity: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn local_file_diff_tokens_route_to_owning_pane_with_original_deadline() {
+        let (tx, _rx) = mpsc::channel(16);
+        let rpc = Arc::new(RpcClient::with_rpc(Arc::new(RpcOutbound::new(tx))));
+        let mut chat = Chat::new(rpc.clone(), PaneKind::Chat);
+        let mut code = Chat::new(rpc.clone(), PaneKind::Acp);
+        let mut chat_state = state();
+        chat_state
+            .entries
+            .push(local_diff_entry("reused", "chat new"));
+        chat.phase = ChatPhase::Active(Box::new(chat_state));
+        code.phase = ChatPhase::Active(Box::new(state_for("code-active", "agent")));
+        let mut background = state_for("code-background", "agent");
+        background
+            .entries
+            .push(local_diff_entry("reused", "code new"));
+        code.background.push(background);
+        let (code_token, code_deadline) = rpc
+            .push_local_file_diff_for_test(serde_json::json!({
+                "type":"local_file_diff", "session_id":"code-background", "tool_call_id":"reused",
+                "previous":"code private", "written":"code new"
+            }))
+            .unwrap();
+        let (chat_token, chat_deadline) = rpc
+            .push_local_file_diff_for_test(serde_json::json!({
+                "type":"local_file_diff", "session_id":"sess-1", "tool_call_id":"reused",
+                "previous":"chat private", "written":"chat new"
+            }))
+            .unwrap();
+        assert!(rpc.take_local_file_diff(code_token, "sess-1").is_none());
+        chat.drain_notifications();
+        code.drain_notifications();
+        let chat_pair = &active_state(&mut chat).local_file_diffs[&0];
+        assert_eq!(chat_pair.diff.previous(), "chat private");
+        assert_eq!(chat_pair.expires, chat_deadline);
+        let code_pair = &code.background[0].local_file_diffs[&0];
+        assert_eq!(code_pair.diff.previous(), "code private");
+        assert_eq!(code_pair.expires, code_deadline);
+        assert!(active_state(&mut code).local_file_diffs.is_empty());
+        assert!(
+            rpc.take_local_file_diff(code_token, "code-background")
+                .is_none()
+        );
+        assert!(rpc.take_local_file_diff(chat_token, "sess-1").is_none());
+    }
+
+    #[test]
+    fn local_file_diff_renders_removals_additions_and_disclosure() {
+        use zeroclaw_api::local_file_diff::LocalFileDiff;
+        let previous = (0..8).map(|i| format!("old {i}\n")).collect::<String>();
+        let written = (0..8).map(|i| format!("new {i}\n")).collect::<String>();
+        let diff = LocalFileDiff::new(previous, written.clone()).unwrap();
+        let ChatEntry::Tool {
+            input_json, result, ..
+        } = local_diff_entry("id", &written)
+        else {
+            unreachable!()
+        };
+        for disclosure in [ToolDisclosure::Preview, ToolDisclosure::Full] {
+            let mut lines = Vec::new();
+            let footer = render_tool_entry_with_diff(
+                &mut lines,
+                "file_write",
+                &input_json,
+                result.as_deref(),
+                false,
+                false,
+                disclosure,
+                Some(&diff),
+            );
+            let text = rendered_text(&lines);
+            assert!(text.contains("Overwrote existing file"));
+            assert!(text.contains("Changes · temporary local view"));
+            assert!(
+                lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .any(|span| span.content.ends_with("- ")
+                        && span.style.fg == Some(theme::SyntaxScope::DiffMinus.color()))
+            );
+            assert!(footer.is_some());
+            if disclosure == ToolDisclosure::Preview {
+                assert!(!text.contains("old 6"));
+                assert!(text.contains("10 more lines"));
+            } else {
+                assert!(text.contains("new 7"));
+                assert!(text.contains("[Show less]"));
+                assert!(
+                    lines
+                        .iter()
+                        .flat_map(|line| &line.spans)
+                        .any(|span| span.content.ends_with("+ ")
+                            && span.style.fg == Some(theme::SyntaxScope::DiffPlus.color()))
+                );
+            }
+        }
+        let mut unchanged_lines = Vec::new();
+        let unchanged = LocalFileDiff::new(written.clone(), written.clone()).unwrap();
+        let unchanged_footer = render_tool_entry_with_diff(
+            &mut unchanged_lines,
+            "file_write",
+            &input_json,
+            result.as_deref(),
+            false,
+            false,
+            ToolDisclosure::Preview,
+            Some(&unchanged),
+        );
+        assert!(rendered_text(&unchanged_lines).contains("Content unchanged"));
+        assert!(unchanged_footer.is_none());
+        let mut lines = Vec::new();
+        render_tool_entry(
+            &mut lines,
+            "file_write",
+            &input_json,
+            result.as_deref(),
+            false,
+            false,
+            ToolDisclosure::Preview,
+        );
+        let text = rendered_text(&lines);
+        assert!(text.find("Overwrote existing file").unwrap() < text.find("new 0").unwrap());
+        assert!(text.contains("Content preview · diff unavailable"));
+        assert!(!text.contains("old 0"));
+    }
+
+    #[test]
+    fn local_file_diff_matches_session_content_and_completed_occurrence() {
+        use zeroclaw_api::local_file_diff::LocalFileDiff;
+        let mut s = state();
+        for (old, new) in [("private first", "first"), ("private second", "second")] {
+            s.entries.push(local_diff_entry("repeated", new));
+            s.apply_update(SessionUpdate::LocalFileDiff {
+                session_id: "sess-1".into(),
+                tool_call_id: "repeated".into(),
+                diff: LocalFileDiff::new(old.into(), new.into()).unwrap(),
+                expires: Instant::now() + LOCAL_FILE_DIFF_TTL,
+            });
+        }
+        assert_eq!(s.local_file_diffs[&0].diff.previous(), "private first");
+        assert_eq!(s.local_file_diffs[&1].diff.previous(), "private second");
+        for (session, id, content) in [
+            ("other", "repeated", "second"),
+            ("sess-1", "missing", "second"),
+            ("sess-1", "repeated", "mismatch"),
+        ] {
+            s.apply_update(SessionUpdate::LocalFileDiff {
+                session_id: session.into(),
+                tool_call_id: id.into(),
+                diff: LocalFileDiff::new("foreign".into(), content.into()).unwrap(),
+                expires: Instant::now() + LOCAL_FILE_DIFF_TTL,
+            });
+        }
+        assert_eq!(s.local_file_diffs.len(), 2);
+        assert_eq!(s.local_file_diffs[&1].diff.previous(), "private second");
+        let ChatEntry::Tool { result, .. } = &mut s.entries[1] else {
+            unreachable!()
+        };
+        *result = Some(Arc::from("Error: write failed"));
+        s.retain_local_file_diff(
+            "repeated",
+            LocalFileDiff::new("failed".into(), "second".into()).unwrap(),
+        );
+        assert_eq!(s.local_file_diffs[&1].diff.previous(), "private second");
+        assert!(!clipboard_text(&s.entries[0]).contains("private first"));
+        // Delayed private events cannot fall back to an older reused ID.
+        s.entries.push(local_diff_entry("repeated", "third"));
+        s.retain_local_file_diff(
+            "repeated",
+            LocalFileDiff::new("stale".into(), "first".into()).unwrap(),
+        );
+        assert_eq!(s.local_file_diffs[&0].diff.previous(), "private first");
+        for encoding in [
+            serde_json::json!("base64"),
+            serde_json::json!("hex"),
+            serde_json::json!(3),
+        ] {
+            let ChatEntry::Tool { input_json, .. } = &mut s.entries[2] else {
+                unreachable!()
+            };
+            *input_json =
+                serde_json::json!({"path":"demo.txt", "content":"third", "encoding":encoding})
+                    .to_string()
+                    .into();
+            s.retain_local_file_diff(
+                "repeated",
+                LocalFileDiff::new("invalid encoding".into(), "third".into()).unwrap(),
+            );
+            assert!(!s.local_file_diffs.contains_key(&2));
+        }
+        s.entries[2] = local_diff_entry("repeated", "third");
+        s.load_history(Vec::new(), false);
+        s.retain_local_file_diff(
+            "repeated",
+            LocalFileDiff::new("stale".into(), "third".into()).unwrap(),
+        );
+        assert!(s.local_file_diffs.is_empty());
+    }
+
+    /// A refresh that inserts rows moves each file-write diff to its row's
+    /// new index, drops a diff whose row is gone, and leaves refreshed rows
+    /// ineligible for a late diff.
+    #[test]
+    fn refresh_moves_local_file_diffs_to_their_new_rows() {
+        use zeroclaw_api::local_file_diff::LocalFileDiff;
+        fn history(entry: &ChatEntry) -> crate::client::MessageEntry {
+            match entry {
+                ChatEntry::UserMessage { text, .. } => crate::client::MessageEntry {
+                    role: "user".into(),
+                    content: text.as_deref().unwrap_or_default().into(),
+                    ..Default::default()
+                },
+                ChatEntry::AgentMessage(text) => crate::client::MessageEntry {
+                    role: "assistant".into(),
+                    content: text.to_string(),
+                    ..Default::default()
+                },
+                ChatEntry::Tool {
+                    tool_call_id,
+                    name,
+                    input_json,
+                    result,
+                    ..
+                } => crate::client::MessageEntry {
+                    role: "assistant".into(),
+                    kind: crate::client::MessageEntryKind::ToolCall,
+                    tool_call_id: Some(tool_call_id.to_string()),
+                    tool_name: Some(name.to_string()),
+                    tool_input: serde_json::from_str(input_json).ok(),
+                    tool_output: result.as_deref().map(str::to_string),
+                    ..Default::default()
+                },
+                _ => unreachable!(),
+            }
+        }
+        let user = |text: &str| ChatEntry::UserMessage {
+            text: Some(Arc::from(text)),
+            attachments: vec![],
+        };
+        let mut s = state();
+        s.entries = vec![
+            user("write one"),
+            local_diff_entry("w1", "first"),
+            user("write two"),
+            local_diff_entry("w2", "second"),
+        ];
+        s.retain_local_file_diff(
+            "w1",
+            LocalFileDiff::new("old one".into(), "first".into()).unwrap(),
+        );
+        s.retain_local_file_diff(
+            "w2",
+            LocalFileDiff::new("old two".into(), "second".into()).unwrap(),
+        );
+        assert_eq!(
+            s.local_file_diffs.keys().copied().collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+
+        // Another client's turn lands before each write.
+        let refreshed = [
+            user("write one"),
+            ChatEntry::AgentMessage(Arc::from("elsewhere")),
+            local_diff_entry("w1", "first"),
+            user("write two"),
+            ChatEntry::AgentMessage(Arc::from("elsewhere too")),
+            local_diff_entry("w2", "second"),
+        ];
+        s.refresh_history(refreshed.iter().map(history).collect(), false)
+            .unwrap();
+        assert_eq!(
+            s.local_file_diffs.keys().copied().collect::<Vec<_>>(),
+            vec![2, 5]
+        );
+        assert_eq!(s.local_file_diffs[&2].diff.previous(), "old one");
+        assert_eq!(s.local_file_diffs[&5].diff.previous(), "old two");
+
+        // A refreshed row is history: a late diff does not attach to it.
+        s.local_file_diffs.remove(&5);
+        s.retain_local_file_diff(
+            "w2",
+            LocalFileDiff::new("late".into(), "second".into()).unwrap(),
+        );
+        assert!(!s.local_file_diffs.contains_key(&5));
+
+        // The second write's row is gone from the store; only its diff goes.
+        let without_second = [
+            user("write one"),
+            ChatEntry::AgentMessage(Arc::from("elsewhere")),
+            local_diff_entry("w1", "first"),
+            user("write two"),
+            ChatEntry::AgentMessage(Arc::from("elsewhere too")),
+        ];
+        s.refresh_history(without_second.iter().map(history).collect(), false)
+            .unwrap();
+        assert_eq!(
+            s.local_file_diffs.keys().copied().collect::<Vec<_>>(),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn local_file_diff_expiry_disconnect_and_history_clear_derived_text() {
+        use zeroclaw_api::local_file_diff::LocalFileDiff;
+        for action in 0..3 {
+            let mut s = state();
+            s.entries = vec![local_diff_entry("id", "new")];
+            s.retain_local_file_diff(
+                "id",
+                LocalFileDiff::new(
+                    "private old https://example.invalid/retired".into(),
+                    "new".into(),
+                )
+                .unwrap(),
+            );
+            s.rebuild_lines(80);
+            assert!(
+                rendered_text(&s.transcript_layout.view().cached_lines).contains("private old")
+            );
+            assert!(!s.transcript_layout.view().cached_url_regions.is_empty());
+            s.copy_hit_regions.push(CopyHitRegion {
+                rect: Rect::new(0, 0, 1, 1),
+                text: Arc::from("private old"),
+                kind: CopyHitKind::Code,
+                group: 0,
+                action: CopyHitAction::Copy,
+            });
+            match action {
+                0 => s.expire_local_file_diffs(Instant::now() + LOCAL_FILE_DIFF_TTL, true),
+                1 => s.expire_local_file_diffs(Instant::now(), false),
+                _ => s.load_history(Vec::new(), false),
+            }
+            assert!(s.local_file_diffs.is_empty());
+            assert!(s.transcript_layout.view().cached_lines.is_empty());
+            assert!(s.transcript_layout.view().cached_code_blocks.is_empty());
+            assert!(s.transcript_layout.view().cached_url_regions.is_empty());
+            assert!(s.copy_hit_regions.is_empty());
+            assert!(s.context_copy_regions.is_empty());
+            assert!(s.transcript_snapshot.is_none());
+            s.rebuild_lines(80);
+            assert!(
+                !rendered_text(&s.transcript_layout.view().cached_lines).contains("private old")
+            );
+            assert!(
+                rendered_text(&s.transcript_layout.view().cached_lines)
+                    .contains("diff unavailable")
+            );
+        }
+    }
+
+    #[test]
+    fn local_file_diff_caps_pair_count_and_bytes() {
+        use zeroclaw_api::local_file_diff::{LocalFileDiff, MAX_FILE_DIFF_BYTES};
+        let mut s = state();
+        for i in 0..=LOCAL_FILE_DIFF_SESSION_COUNT {
+            let id = i.to_string();
+            s.entries.push(local_diff_entry(&id, ""));
+            s.retain_local_file_diff(
+                &id,
+                LocalFileDiff::new(String::new(), String::new()).unwrap(),
+            );
+        }
+        assert_eq!(s.local_file_diffs.len(), LOCAL_FILE_DIFF_SESSION_COUNT);
+        assert!(!s.local_file_diffs.contains_key(&0));
+        s.clear_local_file_diffs();
+        let text = "x".repeat(MAX_FILE_DIFF_BYTES);
+        for i in 0..3 {
+            let id = format!("big-{i}");
+            s.entries.push(local_diff_entry(&id, &text));
+            s.retain_local_file_diff(&id, LocalFileDiff::new(text.clone(), text.clone()).unwrap());
+        }
+        assert_eq!(s.local_file_diffs.len(), 2);
     }
 
     #[test]
@@ -35919,7 +36771,7 @@ mod tests {
         );
         let base64_text = rendered_text(&base64_lines);
         assert!(footer_line.is_none());
-        assert!(base64_text.contains(r#""encoding":"base64""#));
+        assert!(base64_text.contains("Encoding: base64"));
         assert!(base64_text.contains("content: 4000 encoded characters"));
         assert!(!base64_text.contains(&"A".repeat(200)));
 
@@ -36158,11 +37010,13 @@ mod tests {
         use ratatui::{Terminal, backend::TestBackend};
 
         let _theme_guard = theme::set_active_for_test(theme::default_theme());
-        let expected_bg = theme::background();
+        let expected_bg = theme::panel_surface_style()
+            .bg
+            .expect("the selected theme has a concrete panel surface");
         assert_ne!(
             expected_bg,
             ratatui::style::Color::Reset,
-            "default ZeroCode theme should provide a concrete sidebar background"
+            "default ZeroCode theme should provide a concrete sidebar surface"
         );
 
         let mut s = state();
@@ -36185,7 +37039,7 @@ mod tests {
         assert_eq!(
             cell.style().bg,
             Some(expected_bg),
-            "queue sidebar interior must use the active ZeroCode theme background"
+            "queue sidebar interior must use the active ZeroCode panel surface"
         );
 
         let unselected_text_cell = &terminal.backend().buffer()[(6, 2)];
@@ -36197,7 +37051,7 @@ mod tests {
         assert_eq!(
             unselected_text_cell.style().bg,
             Some(expected_bg),
-            "unselected queue text must keep the themed fill background"
+            "unselected queue text must keep the panel surface"
         );
     }
 
@@ -36699,6 +37553,14 @@ mod tests {
             })
             .expect("draw session list overlay");
 
+        let border_cell = &terminal.backend().buffer()[(overlay_area.x, overlay_area.y)];
+        assert_eq!(border_cell.symbol(), "┌");
+        assert_eq!(
+            border_cell.style().fg,
+            theme::input_border_style().fg,
+            "session list overlay outline must match the composer border"
+        );
+
         let cell = &terminal.backend().buffer()[(overlay_area.x + 4, overlay_area.y + 6)];
         assert_eq!(
             cell.style().bg,
@@ -37128,6 +37990,194 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn workspace_uses_prompt_width_and_reflows_link_hits_after_resize() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut chat = chat_with_active_input(PaneKind::Acp);
+        let state = active_state(&mut chat);
+        let url = "https://example.org/docs";
+        let message = format!("{} {url}", "x".repeat(130));
+        state
+            .entries
+            .push(ChatEntry::AgentMessage(Arc::from(message.as_str())));
+        state.streaming_text = message;
+        state.set_model_identity(Some("provider.test"), Some("model"));
+        let mut terminal = Terminal::new(TestBackend::new(208, 22)).unwrap();
+        for width in [180, 54, 180] {
+            let pane = Rect::new(24, 1, width, 20);
+            terminal
+                .draw(|frame| chat.draw_with_dock(frame, pane, None, None))
+                .unwrap();
+            let state = active_state(&mut chat);
+            let body = state.transcript_snapshot.as_ref().unwrap().area;
+            assert_eq!((body.x, body.width), (pane.x + 1, width - 2));
+            assert_eq!(
+                state.transcript_layout.view().cached_render_width,
+                body.width
+            );
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(body.x, pane.bottom() - 2)].symbol(), "a");
+            assert_eq!(buffer[(pane.x, pane.bottom() - 3)].symbol(), "┌");
+            assert_eq!(buffer[(body.x, body.y + 1)].symbol(), "x");
+            assert_eq!(state.url_hit_regions.len(), 2, "history and stream");
+            for hit in &state.url_hit_regions {
+                assert_eq!(hit.url, url);
+                assert_eq!(buffer[(hit.rect.x, hit.rect.y)].symbol(), "h");
+                assert!(hit.rect.right() <= body.right());
+                if width == 180 {
+                    assert_eq!(hit.rect.x, body.x + 131);
+                }
+            }
+            for hit in &state.title_hit_rects {
+                let glyph = match hit.target {
+                    TitleHitTarget::Agent | TitleHitTarget::Model => "m",
+                    TitleHitTarget::ModelProvider => "p",
+                };
+                assert_eq!(buffer[(hit.rect.x, hit.rect.y)].symbol(), glyph);
+            }
+            assert_eq!(state.title_hit_rects.len(), 3);
+        }
+    }
+
+    #[test]
+    fn workspace_repaints_text_and_blank_cells_when_switching_themes() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let _guard = theme::set_active_for_test(theme::default_theme());
+        let mut state = state();
+        state
+            .entries
+            .push(ChatEntry::AgentMessage(Arc::from("Visible text")));
+        let mut terminal = Terminal::new(TestBackend::new(192, 14)).unwrap();
+        for name in ["operator_dark", "operator_light", "terminal"] {
+            theme::set_active(theme::theme_by_name(name).unwrap());
+            terminal
+                .draw(|frame| {
+                    render_conversation(frame, &mut state, frame.area());
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let palette = theme::active();
+            assert_eq!(buf[(1, 2)].symbol(), "V");
+            assert_eq!(buf[(1, 2)].fg, palette.body, "stale foreground: {name}");
+            assert!(
+                buf.content()
+                    .iter()
+                    .all(|cell| cell.bg == palette.background),
+                "{name} should cover the header, text, unused rows and both margins"
+            );
+            assert!(!overlay_text(&terminal, buf.area).contains(['─', '│', '╭', '╯', '█']));
+        }
+    }
+
+    #[test]
+    fn workspace_scrollbar_hatches_the_track_and_keeps_the_thumb_draggable() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut state = state();
+        state.entries.push(ChatEntry::AgentMessage(Arc::from(
+            "scroll me  \n".repeat(60),
+        )));
+        let pane = Rect::new(24, 2, 64, 14);
+        let mut terminal = Terminal::new(TestBackend::new(88, 16)).unwrap();
+        for at_bottom in [true, false] {
+            terminal
+                .draw(|frame| {
+                    render_conversation(frame, &mut state, pane);
+                })
+                .unwrap();
+            let track = state.scrollbar_track_rect.unwrap();
+            assert_eq!(track.x, pane.right() - 1);
+            let rail = overlay_text(&terminal, track);
+            assert!(rail.contains('░') && rail.contains('█'), "{rail}");
+            assert!(rail.lines().all(|cell| matches!(cell, "█" | "░")));
+            assert_eq!(rail.ends_with('█'), at_bottom);
+            state.seek_scrollbar(track.y);
+        }
+    }
+
+    #[test]
+    fn empty_session_renders_a_centred_placeholder() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        // A fresh session used to paint an empty panel; the placeholder marks
+        // where the conversation will appear without showing a scrollbar.
+        let _theme_guard = theme::set_active_for_test(theme::default_theme());
+        let mut state = state();
+        let area = Rect::new(0, 0, 80, 20);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                render_conversation(frame, &mut state, area);
+            })
+            .expect("draw empty session");
+
+        let text = overlay_text(&terminal, area);
+        assert!(
+            text.contains(&crate::i18n::t("zc-chat-transcript-empty")),
+            "an empty transcript must explain itself: {text:?}"
+        );
+        assert!(
+            text.contains(&crate::i18n::t("zc-chat-transcript-empty-hint")),
+            "the placeholder keeps its hint under the headline: {text:?}"
+        );
+        // The track rect stays available for seek/drag; nothing scrolls yet,
+        // so its state reports no overflow to paint.
+        let track = state.scrollbar_track_rect.expect("track rect for seek");
+        assert!(overlay_text(&terminal, track).trim().is_empty());
+    }
+
+    #[test]
+    fn agent_picker_compact_header_moves_hint_to_its_own_row() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        // Narrow pane: the one-line question+hint header cannot fit its
+        // minimum width, so the hint must move down onto its own row instead
+        // of being clipped onto the question's line.
+        let _theme_guard = theme::set_active_for_test(theme::default_theme());
+        let agents = vec!["agent-a".to_string()];
+        let mut list_state = ListState::default();
+        list_state.select(Some(0));
+        let area = Rect::new(0, 0, 20, 10);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                draw_agent_picker(
+                    frame,
+                    area,
+                    &agents,
+                    &mut list_state,
+                    false,
+                    &PaneKind::Chat.name(),
+                    None,
+                );
+            })
+            .expect("draw compact agent picker");
+
+        let text = overlay_text(&terminal, area);
+        let question = crate::i18n::t("zc-chat-picker-header");
+        let hint = crate::i18n::t_args(
+            "zc-chat-picker-header-hint",
+            &[("keys", &picker_nav_keys())],
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        let question_row = lines
+            .iter()
+            .position(|l| l.contains(&question))
+            .expect("compact header renders the question");
+        let hint_row = lines
+            .iter()
+            .position(|l| l.contains(&hint))
+            .expect("compact header renders the hint");
+        assert!(
+            hint_row > question_row,
+            "hint must move onto its own second header row: {text:?}"
+        );
+    }
+
     #[test]
     fn agent_picker_renders_memory_isolation_note_on_acp_pane() {
         use ratatui::{Terminal, backend::TestBackend};
@@ -37203,6 +38253,58 @@ mod tests {
         assert!(
             crate::mouse::list_click_index(footer_row, list_area, 0, agents.len()).is_none(),
             "the disclosure footer must remain outside agent-list hit testing"
+        );
+    }
+
+    #[test]
+    fn agent_picker_marks_the_selection_in_its_own_column() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        // Every row is painted on the theme fill, and the focus mark lives in a
+        // dedicated marker column so a selected row never reflows.
+        let _theme_guard = theme::set_active_for_test(theme::default_theme());
+        let agents = vec!["alpha".to_string(), "beta".to_string()];
+        let mut list_state = ListState::default();
+        list_state.select(Some(1));
+        let area = Rect::new(0, 0, 60, 20);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut list_area = Rect::default();
+        terminal
+            .draw(|frame| {
+                list_area = draw_agent_picker(
+                    frame,
+                    area,
+                    &agents,
+                    &mut list_state,
+                    false,
+                    &PaneKind::Chat.name(),
+                    None,
+                );
+            })
+            .expect("draw agent picker");
+
+        let text = overlay_text(&terminal, area);
+        let marker_row = text
+            .lines()
+            .find(|line| line.contains("beta"))
+            .expect("selected agent rendered");
+        assert!(
+            marker_row.contains(PICKER_SELECTED_MARK.trim_end()),
+            "the focused row carries the selection mark: {marker_row:?}"
+        );
+        let first_row = text
+            .lines()
+            .find(|line| line.contains("alpha"))
+            .expect("first agent rendered");
+        assert!(
+            !first_row.contains(PICKER_SELECTED_MARK.trim_end()),
+            "unfocused rows keep the marker column blank: {first_row:?}"
+        );
+        assert_eq!(list_state.selected(), Some(1));
+        assert!(
+            !list_area.is_empty(),
+            "the returned list rect keeps click mapping: {list_area:?}"
         );
     }
 
@@ -37917,8 +39019,10 @@ mod tests {
     fn md_code_block_bars_span_full_width() {
         let width: u16 = 50;
         let out = rendered("```rust\nlet x = 1;\n```\n", width);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
-        let footer = out.lines().find(|l| l.starts_with('\u{2514}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
+        let footer = out.lines().rfind(|l| l.contains("[Copy]")).unwrap();
+        assert_eq!(out.matches("[Copy]").count(), 2);
+        assert!(!out.contains(['┌', '─', '└']));
         assert_eq!(header.chars().count(), width as usize, "header: {header:?}");
         assert_eq!(
             header.chars().count(),
@@ -37936,7 +39040,7 @@ mod tests {
     #[test]
     fn md_code_block_header_shows_language() {
         let out = rendered("```python\nx = 1\n```\n", 50);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
         assert!(
             header.contains(" python "),
             "header must show the fence language: {header:?}"
@@ -37950,7 +39054,7 @@ mod tests {
     #[test]
     fn md_code_block_header_strips_info_extras() {
         let out = rendered("```python title=\"x\"\nx = 1\n```\n", 50);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
         assert!(
             header.contains(" python "),
             "only the language token is used as the label: {header:?}"
@@ -37964,7 +39068,7 @@ mod tests {
     #[test]
     fn md_code_block_unlabeled_fence_falls_back() {
         let out = rendered("```\nx = 1\n```\n", 50);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
         assert!(
             header.contains(" code "),
             "unlabeled fence keeps the ` code ` fallback: {header:?}"
@@ -38041,16 +39145,8 @@ mod tests {
     #[test]
     fn copy_label_cells_locate_copy_on_header_bar() {
         let lines = markdown_to_lines("```rust\nlet x = 1;\n```\n", 50);
-        let header = lines
-            .iter()
-            .find(|l| {
-                l.spans
-                    .first()
-                    .map(|s| s.content.starts_with('\u{250c}'))
-                    .unwrap_or(false)
-            })
-            .expect("header bar");
-        let (col, cells) = label_cells(header, " [Copy] ").expect("copy label present");
+        let header = &lines[0];
+        let (col, cells) = fence_action(50, &message_copy_label()).expect("copy label present");
         assert_eq!(cells, "[Copy]".chars().count() as u16);
         // The cell at `col` on the rendered header must be the '[' of [Copy].
         let rendered: String = header
@@ -38061,7 +39157,7 @@ mod tests {
         assert_eq!(
             rendered.chars().nth(col as usize),
             Some('['),
-            "label_cells column must point at '[' of [Copy]: {rendered:?}"
+            "copy column must point at '[' of [Copy]: {rendered:?}"
         );
     }
 
@@ -38158,22 +39254,33 @@ mod tests {
     }
 
     #[test]
-    fn fenced_text_returns_body_without_markdown_fences() {
-        assert_eq!(fenced_text(Some("python"), "x = 1"), "x = 1");
-        assert_eq!(fenced_text(None, "x = 1"), "x = 1");
+    fn fence_copy_ignores_literal_ui_text_and_preserves_raw_code() {
+        let mut chat = state();
+        chat.entries.push(ChatEntry::AgentMessage(Arc::from(
+            "```text\n┌ literal\n[Copy]\n└ literal\n```",
+        )));
+        chat.rebuild_lines(48);
+        let blocks = &chat.transcript_layout.view().cached_code_blocks;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text.as_ref(), "┌ literal\n[Copy]\n└ literal");
+        chat.rebuild_lines(4);
+        chat.rebuild_copy_regions(0, Rect::new(0, 0, 4, 40));
+        assert!(chat.copy_hit_regions.is_empty(), "no off-pane action");
+        assert_eq!(
+            chat.context_copy_regions.len(),
+            1,
+            "right-click still works"
+        );
     }
 
     #[test]
-    fn md_table_renders_box_drawing_borders() {
-        let out = rendered("| A | B |\n|---|---|\n| 1 | 2 |\n", 40);
-        assert!(out.contains('\u{250C}'), "missing top-left corner: {out}");
-        assert!(
-            out.contains('\u{2514}'),
-            "missing bottom-left corner: {out}"
-        );
-        assert!(out.contains('\u{2502}'), "missing vertical: {out}");
-        assert!(out.contains('A'));
-        assert!(out.contains('1'));
+    fn md_table_aligns_columns_without_rules() {
+        let table = "| A | B |\n|---|---|\n| 1 | 2 |\n";
+        let out = rendered(table, 40);
+        assert_eq!(out.lines().collect::<Vec<_>>(), ["  A   B  ", "  1   2  "]);
+        let lines = markdown_to_lines(table, 40);
+        assert!(lines[0].style.add_modifier.contains(Modifier::BOLD));
+        assert!(!lines[1].style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -38220,8 +39327,10 @@ mod tests {
         assert!(
             data_lines
                 .iter()
-                .all(|line| line.starts_with('\u{2502}') && line.ends_with('\u{2502}')),
-            "every wrapped line must retain table borders: {out}"
+                .all(|line| line.len() == data_lines[0].len()
+                    && line.starts_with(' ')
+                    && line.ends_with(' ')),
+            "every wrapped line must retain the column grid: {out}"
         );
         assert!(
             lines.iter().all(|line| {
@@ -38354,13 +39463,7 @@ mod tests {
             .flat_map(|line| &line.spans)
             .map(|span| span.content.as_ref())
             .collect::<String>()
-            .replace(
-                [
-                    ' ', '\u{2502}', '\u{250C}', '\u{2500}', '\u{2510}', '\u{251C}', '\u{253C}',
-                    '\u{2524}', '\u{2514}', '\u{2534}', '\u{2518}',
-                ],
-                "",
-            );
+            .replace(' ', "");
         assert!(reconstructed.contains(split_url));
         assert!(reconstructed.contains(fitting_url));
     }
@@ -38408,11 +39511,10 @@ mod tests {
                         .map(|span| span.content.as_ref())
                         .collect::<String>()
                 })
-                .filter(|line| line.starts_with('\u{2502}'))
                 .collect::<Vec<_>>();
             assert_eq!(rows.len(), expected.len());
             for (row, text) in rows.iter().zip(expected) {
-                assert_eq!(row, &format!("\u{2502} {text:<budget$} \u{2502}"));
+                assert_eq!(row, &format!("  {text:<budget$}  "));
                 assert!(crate::display_width::display_width(row) <= budget + 4);
             }
         }
@@ -38595,16 +39697,11 @@ mod tests {
                 "wide graphemes must remain visible at width {width}: {rendered:?}"
             );
             assert!(
-                rendered.iter().all(|line| {
-                    matches!(
-                        line.chars().next(),
-                        Some('\u{250C}' | '\u{251C}' | '\u{2514}' | '\u{2502}')
-                    ) && matches!(
-                        line.chars().last(),
-                        Some('\u{2510}' | '\u{2524}' | '\u{2518}' | '\u{2502}')
-                    )
-                }),
-                "compacted table must retain its border at width {width}: {rendered:?}"
+                rendered.iter().all(|line| line.starts_with(' ')
+                    && line.ends_with(' ')
+                    && crate::display_width::display_width(line)
+                        == crate::display_width::display_width(&rendered[0])),
+                "compacted table must retain its column widths at {width}: {rendered:?}"
             );
         }
     }
@@ -38625,7 +39722,7 @@ mod tests {
         // the emoji there is no content pad — only the trailing cell space
         // before the border.
         assert!(
-            after.starts_with(" \u{2502}"),
+            after.starts_with("   xx"),
             "emoji column natural width is 2 cells: {data:?}"
         );
         // And the header cell for A is padded to that same 2-cell budget.
@@ -38655,10 +39752,7 @@ mod tests {
     #[test]
     fn md_blockquote_prefixes_each_line() {
         let out = rendered("> quoted text\n", 80);
-        assert!(
-            out.contains('\u{2502}'),
-            "expected blockquote gutter: {out}"
-        );
+        assert!(out.contains('▌'), "expected blockquote gutter: {out}");
         assert!(out.contains("quoted text"));
     }
 
@@ -40338,12 +41432,15 @@ mod tests {
 
     #[test]
     fn title_includes_short_session_hash() {
-        let s = ChatState::new(
+        let mut s = ChatState::new(
             "40be7731122334455".to_string(),
             "personal_code".to_string(),
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
-        assert_eq!(s.title(), "personal_code  40be773");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ personal_code  40be773"
+        );
     }
 
     #[test]
@@ -40354,7 +41451,10 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
         s.session_name = Some("my work".to_string());
-        assert_eq!(s.title(), "personal_code  — my work  40be773");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ personal_code  — my work  40be773"
+        );
     }
 
     fn pinned_preview_buffer(message: &str, width: u16) -> ratatui::buffer::Buffer {

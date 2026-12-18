@@ -48,6 +48,7 @@ jobs:
     outputs: &slice-outputs
       artifact: ${{ steps.upload.outputs.artifact-id }}
       receipt: ${{ steps.stage.outputs.receipt }}
+      timings: ${{ steps.stage.outputs.timings }}
     steps: &build
       - *checkout
       - name: Require a specific dashboard artifact
@@ -77,6 +78,15 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
+      - name: Save phase measurements and Cargo reports
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sidecar-timings-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/sidecar-timings/timings.json
+            ${{ runner.temp }}/sidecar-timings/*.html
+          if-no-files-found: error
+          retention-days: 1
 
   intel:
     name: Intel slice
@@ -91,6 +101,8 @@ jobs:
     runs-on: macos-15
     needs: web
     timeout-minutes: 240
+    outputs:
+      timings: ${{ steps.stage.outputs.timings }}
     steps: *build
 
   join:
@@ -126,7 +138,7 @@ jobs:
 
   report:
     name: Compare elapsed and runner time
-    needs: [web, serial, join]
+    needs: [web, arm, intel, serial, join]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -142,4 +154,7 @@ jobs:
       - name: Verify the dashboard attempt and compare the timings
         env:
           WEB_RECEIPT: ${{ needs.web.outputs.receipt }}
+          SERIAL_TIMINGS: ${{ needs.serial.outputs.timings }}
+          ARM_TIMINGS: ${{ needs.arm.outputs.timings }}
+          INTEL_TIMINGS: ${{ needs.intel.outputs.timings }}
         run: python3 -I scripts/github/macos_sidecar.py report < "$RUNNER_TEMP/jobs.json" >> "$GITHUB_STEP_SUMMARY"

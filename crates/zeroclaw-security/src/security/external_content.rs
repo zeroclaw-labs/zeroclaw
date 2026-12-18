@@ -112,10 +112,10 @@ pub fn cap_untrusted(content: &str, max_bytes: usize) -> (String, bool) {
     }
 
     let omitted = content.len().saturating_sub(cut);
-    (
-        format!("{}...[truncated {omitted} bytes]", &content[..cut]),
-        true,
-    )
+    // `cut` is the end of a whole character, so the split always succeeds;
+    // were it ever to fail, no untrusted text is kept.
+    let kept = content.split_at_checked(cut).map_or("", |(kept, _)| kept);
+    (format!("{kept}...[truncated {omitted} bytes]"), true)
 }
 
 pub fn frame_untrusted(
