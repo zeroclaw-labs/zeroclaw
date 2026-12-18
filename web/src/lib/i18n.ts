@@ -452,6 +452,7 @@ const translations: Record<Locale, Record<string, string>> = {
 
     'http_credentials.load_failed': 'Could not load HTTP credentials. Refresh and check operator access.',
     'http_credentials.saved_refresh_failed': 'The change was saved, but the list could not be refreshed. Refresh before making another change.',
+    'http_credentials.conflict': 'The configuration changed. The list was refreshed; review the current permissions and try again.',
     'http_credentials.grant': "Grant HTTP Request access",
     'http_credentials.revoke': "Revoke HTTP Request access",
     'http_credentials.unavailable': "This credential cannot be read. Delete it and create it again to restore access.",
@@ -8216,6 +8217,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'plugin_tls.title': "Credenciais TLS de plugins",
     'http_credentials.user_password': "Credenciais de usuário e senha",
     'http_credentials.api_key': "Credenciais de token de API",
+    'http_credentials.conflict': 'A configuração mudou. A lista foi atualizada; revise as permissões atuais e tente novamente.',
     'http_credentials.name': "Nome da referência",
     'http_credentials.origin': "Origem HTTPS",
     'http_credentials.username': "Usuário",
