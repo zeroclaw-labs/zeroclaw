@@ -866,8 +866,8 @@ impl Dashboard {
         } else {
             avail
         };
-        let (agent_w, name_w, msgs_w) =
-            budget_three_columns(core_avail, gap, agent_nat, name_nat, msgs_nat.max(1));
+        let (name_w, agent_w, msgs_w) =
+            budget_three_columns(core_avail, gap, name_nat, agent_nat, msgs_nat.max(1));
 
         let items: Vec<ListItem> = rows
             .iter()
@@ -1266,8 +1266,8 @@ impl Dashboard {
             .max()
             .unwrap_or(0)
             .max(1);
-        let (cat_w, key_w, content_w) =
-            budget_three_columns(avail, 2, cat_nat, key_nat, content_nat);
+        let (key_w, cat_w, content_w) =
+            budget_three_columns(avail, 2, key_nat, cat_nat, content_nat);
 
         let items: Vec<ListItem> = filtered
             .iter()
@@ -3054,34 +3054,31 @@ fn fit_column(text: &str, width: usize) -> String {
 }
 
 /// Allocate display-cell widths across three tabular columns separated by `gap`
-/// spaces. When all three natural widths fit, each keeps its full width; when
-/// constrained, widths shrink proportionally without dropping any gap.
+/// spaces. The first column is the main, identifying one (job name, session
+/// name, agent alias, memory key): it always keeps its full natural width when
+/// the budget allows, and shrinks only after the secondary columns have been
+/// squeezed. When the budget is too tight to hold all three, the secondary
+/// columns drop out first so the main column stays visible.
 fn budget_three_columns(
     avail: usize,
     gap: usize,
-    nat_a: usize,
+    nat_main: usize,
     nat_b: usize,
     nat_c: usize,
 ) -> (usize, usize, usize) {
     let budget = avail.saturating_sub(gap.saturating_mul(2));
-    if nat_a + nat_b + nat_c <= budget {
-        return (nat_a, nat_b, nat_c);
+    if nat_main + nat_b + nat_c <= budget {
+        return (nat_main, nat_b, nat_c);
     }
-    let mut b = nat_b.min((budget / 4).max(8.min(nat_b))).min(budget);
-    let mut c = nat_c
-        .min((budget / 3).max(9.min(nat_c)))
-        .min(budget.saturating_sub(b));
-    let mut a = budget.saturating_sub(b + c);
-    if a > nat_a {
-        let mut spare = a - nat_a;
-        a = nat_a;
-        let give_c = spare.min(nat_c.saturating_sub(c));
-        c += give_c;
-        spare -= give_c;
-        let give_b = spare.min(nat_b.saturating_sub(b));
-        b += give_b;
-    }
-    (a, b, c)
+    // Keep the main column at its full natural width, truncated only to the
+    // budget. The secondary columns split whatever is left and are allowed to
+    // drop to zero, never starving the main column.
+    let main = nat_main.min(budget);
+    let mut remaining = budget - main;
+    let b = nat_b.min(remaining);
+    remaining = remaining.saturating_sub(b);
+    let c = nat_c.min(remaining);
+    (main, b, c)
 }
 
 fn cron_run_status_style(status: &str) -> Style {
@@ -4885,6 +4882,36 @@ mod tests {
         assert_eq!(format_duration_ms(Some(90_000)), "1.5m");
     }
 
+    #[test]
+    fn budget_three_columns_keeps_full_width_when_everything_fits() {
+        assert_eq!(budget_three_columns(60, 2, 20, 14, 12), (20, 14, 12));
+    }
+
+    #[test]
+    fn budget_three_columns_shrinks_secondary_columns_first() {
+        // 24 avail minus two 2-cell gaps leaves a 20-cell budget. The main
+        // column keeps its full budget while the secondary columns drop out.
+        assert_eq!(budget_three_columns(24, 2, 24, 14, 12), (20, 0, 0));
+        // The main column wins even when it is the one that exceeds the budget.
+        assert_eq!(
+            budget_three_columns(18, 2, 20, 8, 4),
+            (14, 0, 0),
+            "main column stays visible; secondary columns drop first"
+        );
+    }
+
+    #[test]
+    fn budget_three_columns_keeps_main_column_space_on_micro_budgets() {
+        // The 40-column-detail case: 12 cells left after the insets, marker
+        // and gaps. The main column must not be erased even though every
+        // secondary column has a natural width.
+        assert_eq!(budget_three_columns(16, 2, 12, 8, 4), (12, 0, 0));
+        // Truly tiny budgets keep a truncated main column rather than
+        // starving it to zero.
+        assert_eq!(budget_three_columns(6, 2, 6, 4, 4).0, 2);
+        assert_eq!(budget_three_columns(0, 2, 5, 4, 3), (0, 0, 0));
+    }
+
     #[tokio::test]
     async fn cron_list_uses_wide_terminal_with_aligned_columns_and_no_collisions() {
         use ratatui::{Terminal, backend::TestBackend};
@@ -4972,7 +4999,13 @@ mod tests {
         };
         let nrow0 = nrow_str(1);
         let nrow1 = nrow_str(2);
-        assert_eq!(col_of(&nrow0, "0 2 * * *"), col_of(&nrow1, "every 300s"));
+        // Narrow terminal keeps the main (name) column visible and drops the
+        // optional tail columns first: both rows still name their job and keep
+        // the agent column vertically aligned.
+        assert!(nrow0.contains("nightly-workspace-cleanup-audit"));
+        assert!(nrow1.contains("alerts"));
+        let leading_col = col_of(&nrow0, "ops-").expect("narrow agent column rendered");
+        assert_eq!(Some(leading_col), col_of(&nrow1, "default"));
         assert!(!nrow0.contains("next "));
     }
 }

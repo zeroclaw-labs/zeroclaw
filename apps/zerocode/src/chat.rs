@@ -7164,39 +7164,35 @@ fn draw_agent_picker(
         ])
         .split(inner);
 
-    let header_line = if chunks[0].width >= picker_header_inline_min_width() {
+    let hint = Span::styled(
+        crate::i18n::t_args(
+            "zc-chat-picker-header-hint",
+            &[("keys", &picker_nav_keys())],
+        ),
+        theme::dim_style(),
+    );
+    // Two `Line` values in the compact branch: a `Span::raw("\n")` would stay
+    // inside one `Line` and the hint would never move to its own row.
+    let header_lines: Vec<Line> = if chunks[0].width >= picker_header_inline_min_width() {
         // One line when it fits: the hint rides beside the question instead of
         // borrowing a row from the answer list.
-        vec![
+        vec![Line::from(vec![
             Span::styled(
                 format!("{}  ", crate::i18n::t("zc-chat-picker-header")),
                 theme::heading_style(),
             ),
-            Span::styled(
-                crate::i18n::t_args(
-                    "zc-chat-picker-header-hint",
-                    &[("keys", &picker_nav_keys())],
-                ),
-                theme::dim_style(),
-            ),
-        ]
+            hint,
+        ])]
     } else {
         vec![
-            Span::styled(
+            Line::from(vec![Span::styled(
                 crate::i18n::t("zc-chat-picker-header"),
                 theme::heading_style(),
-            ),
-            Span::raw("\n"),
-            Span::styled(
-                crate::i18n::t_args(
-                    "zc-chat-picker-header-hint",
-                    &[("keys", &picker_nav_keys())],
-                ),
-                theme::dim_style(),
-            ),
+            )]),
+            Line::from(vec![hint]),
         ]
     };
-    frame.render_widget(Paragraph::new(Line::from(header_line)), chunks[0]);
+    frame.render_widget(Paragraph::new(header_lines), chunks[0]);
 
     // A selection mark in the marker column keeps every row aligned; the text
     // of the focused row is painted over the theme's surface fill.
@@ -35145,6 +35141,55 @@ mod tests {
         // so its state reports no overflow to paint.
         let track = state.scrollbar_track_rect.expect("track rect for seek");
         assert!(overlay_text(&terminal, track).trim().is_empty());
+    }
+
+    #[test]
+    fn agent_picker_compact_header_moves_hint_to_its_own_row() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        // Narrow pane: the one-line question+hint header cannot fit its
+        // minimum width, so the hint must move down onto its own row instead
+        // of being clipped onto the question's line.
+        let _theme_guard = theme::set_active_for_test(theme::default_theme());
+        let agents = vec!["agent-a".to_string()];
+        let mut list_state = ListState::default();
+        list_state.select(Some(0));
+        let area = Rect::new(0, 0, 20, 10);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                draw_agent_picker(
+                    frame,
+                    area,
+                    &agents,
+                    &mut list_state,
+                    false,
+                    &PaneKind::Chat.name(),
+                    None,
+                );
+            })
+            .expect("draw compact agent picker");
+
+        let text = overlay_text(&terminal, area);
+        let question = crate::i18n::t("zc-chat-picker-header");
+        let hint = crate::i18n::t_args(
+            "zc-chat-picker-header-hint",
+            &[("keys", &picker_nav_keys())],
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        let question_row = lines
+            .iter()
+            .position(|l| l.contains(&question))
+            .expect("compact header renders the question");
+        let hint_row = lines
+            .iter()
+            .position(|l| l.contains(&hint))
+            .expect("compact header renders the hint");
+        assert!(
+            hint_row > question_row,
+            "hint must move onto its own second header row: {text:?}"
+        );
     }
 
     #[test]
