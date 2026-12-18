@@ -2164,7 +2164,7 @@ async fn process_chat_message(
                 zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                     cost_tracking_context.clone(),
                     agent
-                        .turn_streamed_with_steering_state(
+                        .turn_streamed_for_bridge(
                             &content_owned,
                             event_tx,
                             Some(cancel_token.as_ref().clone()),
