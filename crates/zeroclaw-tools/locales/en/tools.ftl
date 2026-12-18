@@ -354,6 +354,7 @@ tool-outbound-attachment-error-policy = attachment '{ $path }' is not allowed by
 tool-outbound-attachment-error-resolve = attachment '{ $path }' cannot be resolved: { $err }
 tool-outbound-attachment-error-outside-readable = attachment '{ $path }' is outside the readable workspace
 tool-outbound-attachment-error-runtime-config = attachment '{ $path }' is a runtime configuration file and cannot be sent
+tool-outbound-attachment-error-pattern-not-allowed = attachment '{ $path }' is not allowed by the file_read allowed patterns
 tool-outbound-attachment-error-inspect = attachment '{ $path }' cannot be inspected: { $err }
 tool-outbound-attachment-error-not-regular = attachment '{ $path }' is not a regular file
 tool-outbound-attachment-error-too-large = attachment '{ $path }' is too large: { $len } bytes (limit: { $limit } bytes per file)
