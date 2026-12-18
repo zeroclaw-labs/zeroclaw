@@ -99,20 +99,28 @@ fn redact_response_body(
                 if !closed {
                     // No later quote can close a JSON string in this suffix.
                     // Copy it once; never rescan every escaped quote inside it.
-                    if body[start..].contains('\\') {
+                    let Some(suffix) = body.get(start..) else {
+                        return "[REDACTED]".to_owned();
+                    };
+                    if suffix.contains('\\') {
                         output.push_str("[REDACTED]");
                     } else {
-                        output.push_str(&body[start..]);
+                        output.push_str(suffix);
                     }
                     break;
                 }
-                let token = &body[start..cursor];
+                let Some(token) = body.get(start..cursor) else {
+                    return "[REDACTED]".to_owned();
+                };
                 if let Ok(decoded) = serde_json::from_str::<String>(token) {
                     let redacted = redact(&decoded);
                     if redacted == decoded && !is_json {
                         // Reconsider the closing quote as an opening boundary,
                         // but never rewind through the already decoded string.
-                        output.push_str(&body[start..cursor - 1]);
+                        let Some(prefix) = body.get(start..cursor - 1) else {
+                            return "[REDACTED]".to_owned();
+                        };
+                        output.push_str(prefix);
                         cursor -= 1;
                     } else if redacted == decoded {
                         output.push_str(token);
@@ -140,7 +148,9 @@ fn redact_response_body(
                 {
                     cursor += 1;
                 }
-                let token = &body[start..cursor];
+                let Some(token) = body.get(start..cursor) else {
+                    return "[REDACTED]".to_owned();
+                };
                 let redacted = redact(token);
                 if redacted == token {
                     output.push_str(token);
@@ -151,7 +161,10 @@ fn redact_response_body(
                 }
             }
             _ => {
-                let character = body[cursor..].chars().next().expect("cursor is in bounds");
+                let Some(character) = body.get(cursor..).and_then(|suffix| suffix.chars().next())
+                else {
+                    return "[REDACTED]".to_owned();
+                };
                 output.push(character);
                 cursor += character.len_utf8();
             }
@@ -478,7 +491,7 @@ impl HttpRequestTool {
     ) -> anyhow::Result<Vec<String>> {
         use base64::Engine as _;
         use zeroclaw_config::{
-            schema::{Config, ScopedApiKeyHeader, ScopedHttpAuth, ScopedHttpCredential},
+            schema::{ScopedApiKeyHeader, ScopedHttpAuth, ScopedHttpCredential},
             secrets::SecretStore,
         };
 
@@ -496,7 +509,7 @@ impl HttpRequestTool {
         let contents = tokio::fs::read_to_string(path).await.map_err(|_| {
             anyhow::Error::msg(scoped_credential_message("tool-http-credential-store"))
         })?;
-        let config: Config = toml::from_str(&contents).map_err(|_| {
+        let config = crate::config_file::parse_for_credentials(&contents).map_err(|_| {
             anyhow::Error::msg(scoped_credential_message("tool-http-credential-store"))
         })?;
         let stored = config
@@ -1417,6 +1430,64 @@ mod tests {
             secrets_encrypt,
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scoped_credential_matches_effective_encryption_with_unrelated_broken_section() {
+        const CHILD: &str = "CBT_HTTP_CREDENTIAL_OVERRIDE_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let enabled = mode == "true";
+            let directory = tempfile::tempdir().unwrap();
+            let mut tool =
+                test_tool_with_auth_config(directory.path().join("config.toml"), enabled);
+            let credential = serde_json::from_value(serde_json::json!({
+                "origin": "https://example.com", "http_use_allowed": true,
+                "auth": {"kind": "api_key", "value": "fixture-token", "header": "bearer"}
+            }))
+            .unwrap();
+            tool.scoped_credential_fixture(directory.path(), credential);
+            let path = tool.config_path.as_ref().unwrap();
+            let mut disk: toml::Value =
+                toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            disk["secrets"]["encrypt"] = toml::Value::Boolean(!enabled);
+            disk["web_search"]["max_results"] = toml::Value::String("ten".into());
+            let persisted = toml::to_string(&disk).unwrap();
+            std::fs::write(path, &persisted).unwrap();
+            let target = ValidatedHttpRequestTarget {
+                url: "https://example.com/".into(),
+                host: String::new(),
+                resolved_addrs: Vec::new(),
+            };
+            let mut headers = HeaderMap::new();
+            let result = tool
+                .apply_scoped_credential(&mut headers, "TEST", &target)
+                .await;
+            if enabled {
+                result.unwrap();
+                assert_eq!(headers[AUTHORIZATION], "Bearer fixture-token");
+                assert!(headers[AUTHORIZATION].is_sensitive());
+            } else {
+                assert!(result.is_err());
+                assert!(
+                    headers.is_empty(),
+                    "disabled effective encryption must refuse credential use"
+                );
+            }
+            assert_eq!(std::fs::read_to_string(path).unwrap(), persisted);
+            return;
+        }
+        for mode in ["true", "false"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "http_request::tests::scoped_credential_matches_effective_encryption_with_unrelated_broken_section", "--nocapture"])
+                .env(CHILD, mode).env("ZEROCLAW_secrets__encrypt", mode).output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
     }
 
     #[test]
@@ -2889,6 +2960,24 @@ api_token = "Bearer from-secret"
             .collect();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row["message"] == "[REDACTED]"));
+    }
+
+    #[test]
+    fn authenticated_redaction_preserves_unicode_boundaries_in_malformed_text() {
+        for body in [
+            "á🦀 \"fixture-secret\"",
+            "\"🦀\\",
+            "\"á",
+            "🦀callback(\"fixture-secret\")",
+        ] {
+            let redacted = redact_response_body(
+                body.to_owned(),
+                &|text| text.replace("fixture-secret", "[REDACTED]"),
+                true,
+                false,
+            );
+            assert!(!redacted.contains("fixture-secret"));
+        }
     }
 
     #[test]
