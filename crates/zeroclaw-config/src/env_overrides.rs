@@ -232,7 +232,7 @@ fn resolve_path(tail: &str, config: &mut Config) -> Result<String> {
                     .with_attrs(::serde_json::json!({
                         "section": section.path,
                         "alias": alias,
-                        "error": format!("{}", e),
+                        "error": e,
                     })),
                 "env override alias rejected by validator"
             );
@@ -751,6 +751,20 @@ mod tests {
                 .all(|notice| !notice.changes_file()),
             "an ignored variable is not a change to write"
         );
+    }
+
+    #[tokio::test]
+    async fn an_env_override_for_a_retired_voice_duplex_channel_is_ignored() {
+        let _lock = env_test_lock().await;
+        let _var = EnvVarGuard::set("ZEROCLAW_channels__voice_duplex__default__enabled", "true");
+        let mut config = Config::default();
+        let applied = apply_env_overrides(&mut config).expect("a retired key does not fail");
+        assert!(applied.paths.is_empty());
+        assert!(config.migration_notices.iter().any(|notice| matches!(
+            notice,
+            crate::migration::MigrationNotice::IgnoredEnvOverride { variable, .. }
+                if variable == "ZEROCLAW_channels__voice_duplex__default__enabled"
+        )));
     }
 
     #[tokio::test]

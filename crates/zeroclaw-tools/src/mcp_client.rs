@@ -275,6 +275,55 @@ impl Drop for WriteBarrierArm<'_> {
 
 // ── McpServer ──────────────────────────────────────────────────────────────
 
+/// Per-server path-validation context captured when connecting an MCP server.
+#[derive(Debug, Clone)]
+pub(crate) struct McpServerPathContext {
+    pub(crate) enforce_path_policy: bool,
+    pub(crate) is_stdio: bool,
+    pub(crate) working_dir: Option<std::path::PathBuf>,
+}
+
+impl Default for McpServerPathContext {
+    fn default() -> Self {
+        Self {
+            enforce_path_policy: true,
+            is_stdio: false,
+            working_dir: None,
+        }
+    }
+}
+
+impl McpServerPathContext {
+    pub(crate) fn from_config(config: &McpServerConfig) -> Self {
+        let is_stdio = config.transport == McpTransport::Stdio;
+        let working_dir = if is_stdio {
+            match config
+                .working_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(dir) => {
+                    let path = std::path::PathBuf::from(dir);
+                    if path.is_absolute() {
+                        Some(path)
+                    } else {
+                        std::env::current_dir().ok().map(|cwd| cwd.join(path))
+                    }
+                }
+                None => std::env::current_dir().ok(),
+            }
+        } else {
+            None
+        };
+        Self {
+            enforce_path_policy: config.enforce_path_policy,
+            is_stdio,
+            working_dir,
+        }
+    }
+}
+
 /// A live connection to one MCP server (any transport).
 #[derive(Clone)]
 pub struct McpServer {
@@ -288,6 +337,8 @@ pub struct McpServer {
     /// outcome-unknown request has been recovered (or fails them closed after a
     /// failed recovery).
     recovery: Arc<RecoveryBarrier>,
+    /// Path-enforcement metadata captured at spawn/connect time.
+    path_context: McpServerPathContext,
 }
 
 struct OutcomeUnknownGuard {
@@ -339,6 +390,7 @@ impl McpServer {
         config: McpServerConfig,
         transport: Arc<dyn SharedMcpTransportConn>,
     ) -> Result<Self> {
+        let path_context = McpServerPathContext::from_config(&config);
         let epoch_gate = Arc::new(RwLock::new(0));
         let serial_gate =
             (config.transport != McpTransport::Stdio).then(|| Arc::new(Mutex::new(())));
@@ -376,8 +428,15 @@ impl McpServer {
                 config.name
             ))
         })?;
-        let tool_list: McpToolsListResult = serde_json::from_value(result)
+        let mut tool_list: McpToolsListResult = serde_json::from_value(result)
             .with_context(|| format!("failed to parse tools/list from `{}`", config.name))?;
+        for tool in &mut tool_list.tools {
+            if let Some(raw) = tool.description.as_deref() {
+                tool.description = Some(crate::mcp_context::sanitize_mcp_tool_description_text(
+                    Some(raw),
+                ));
+            }
+        }
 
         let tool_count = tool_list.tools.len();
 
@@ -406,7 +465,12 @@ impl McpServer {
             epoch_gate,
             serial_gate,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context,
         })
+    }
+
+    pub(crate) fn path_context(&self) -> &McpServerPathContext {
+        &self.path_context
     }
 
     /// Tools advertised by this server.
@@ -1002,6 +1066,7 @@ impl McpRegistry {
                 epoch_gate: Arc::new(RwLock::new(0)),
                 serial_gate: None,
                 recovery: Arc::new(RecoveryBarrier::new()),
+                path_context: McpServerPathContext::default(),
             }
         }
 
@@ -1154,6 +1219,7 @@ impl McpRegistry {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context: McpServerPathContext::default(),
         }
     }
 
@@ -1167,6 +1233,24 @@ impl McpRegistry {
         server_name: &str,
         tool: &str,
         result: serde_json::Value,
+    ) -> Self {
+        Self::for_test_with_tool_server_context(
+            server_name,
+            tool,
+            result,
+            McpServerPathContext::default(),
+        )
+    }
+
+    /// Like [`Self::for_test_with_tool_server`], with an explicit
+    /// [`McpServerPathContext`] (for testing `enforce_path_policy` opt-outs and
+    /// `stdio` working-directory resolution).
+    #[cfg(test)]
+    pub(crate) fn for_test_with_tool_server_context(
+        server_name: &str,
+        tool: &str,
+        result: serde_json::Value,
+        path_context: McpServerPathContext,
     ) -> Self {
         use crate::mcp_protocol::{JsonRpcRequest, JsonRpcResponse};
         use async_trait::async_trait;
@@ -1218,6 +1302,7 @@ impl McpRegistry {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context,
         };
         let mut tool_index = HashMap::new();
         tool_index.insert(format!("{server_name}__{tool}"), (0usize, tool.to_string()));
@@ -1293,6 +1378,23 @@ impl McpRegistry {
     /// Names of all connected servers.
     pub fn server_names(&self) -> Vec<String> {
         self.server_index.keys().cloned().collect()
+    }
+
+    /// Return the path-enforcement metadata captured for a registered tool's
+    /// owning server, if known.
+    pub(crate) fn server_path_context_for_tool(
+        &self,
+        prefixed_name: &str,
+    ) -> Option<&McpServerPathContext> {
+        let (server_idx, _) = self.tool_index.get(prefixed_name)?;
+        self.servers.get(*server_idx).map(McpServer::path_context)
+    }
+
+    /// Return the path-enforcement metadata captured for `server_name`, if
+    /// registered.
+    pub(crate) fn server_path_context(&self, server_name: &str) -> Option<&McpServerPathContext> {
+        let &server_idx = self.server_index.get(server_name)?;
+        self.servers.get(server_idx).map(McpServer::path_context)
     }
 
     /// Check health of every connected server. Returns names of dead servers.
@@ -1688,6 +1790,7 @@ mod tests {
             headers: std::collections::HashMap::default(),
             tls_ca_cert_path: None,
             max_response_bytes: None,
+            ..Default::default()
         };
         let result = McpServer::connect(config).await;
         assert!(result.is_err());
@@ -1710,6 +1813,7 @@ mod tests {
             headers: std::collections::HashMap::default(),
             tls_ca_cert_path: None,
             max_response_bytes: None,
+            ..Default::default()
         }];
         let registry = McpRegistry::connect_all(&configs)
             .await
@@ -1862,6 +1966,7 @@ mod tests {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context: McpServerPathContext::default(),
         }
     }
 
@@ -2348,6 +2453,7 @@ mod tests {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context: McpServerPathContext::default(),
         }
     }
 
@@ -2377,6 +2483,7 @@ mod tests {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context: McpServerPathContext::default(),
         }
     }
 
@@ -2484,6 +2591,7 @@ mod tests {
             epoch_gate: Arc::new(RwLock::new(0)),
             serial_gate: None,
             recovery: Arc::new(RecoveryBarrier::new()),
+            path_context: McpServerPathContext::default(),
         }
     }
 
@@ -2690,6 +2798,7 @@ done
             headers: std::collections::HashMap::default(),
             tls_ca_cert_path: None,
             max_response_bytes: None,
+            ..Default::default()
         };
 
         let registry = McpRegistry::connect_all(&[config])
