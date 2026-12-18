@@ -415,7 +415,7 @@ fn truncate_card_markdown(text: &str, max_bytes: usize) -> String {
         end = next;
     }
     let mut out = String::with_capacity(end + suffix.len());
-    out.push_str(&text[..end]);
+    out.push_str(text.get(..end).unwrap_or_default());
     out.push_str(suffix);
     out
 }
@@ -430,15 +430,17 @@ fn split_markdown_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
     let mut chunks = Vec::new();
     let mut start = 0;
 
-    while start < text.len() {
+    // `start` stays on a char boundary: it only ever takes a value checked
+    // with `is_char_boundary` below, or one whole character past the last.
+    while let Some(rest) = text.get(start..).filter(|rest| !rest.is_empty()) {
         if text.len() - start <= max_bytes {
-            chunks.push(&text[start..]);
+            chunks.push(rest);
             break;
         }
 
-        // Never slice at `start + max_bytes` directly: that byte may fall inside
-        // a multi-byte UTF-8 character and panic. Walk back to the nearest
-        // character boundary first, then prefer a newline within the safe region.
+        // Never cut at `start + max_bytes` directly: that byte may fall inside
+        // a multi-byte UTF-8 character. Walk back to the nearest character
+        // boundary first, then prefer a newline within the safe region.
         let requested_end = start + max_bytes;
         let end = (start..=requested_end)
             .rev()
@@ -448,23 +450,23 @@ fn split_markdown_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
         if end <= start {
             // `max_bytes` is smaller than the next character. Emit one whole
             // character so the loop always makes progress.
-            let next = start + text[start..].chars().next().map_or(0, char::len_utf8);
-            chunks.push(&text[start..next]);
+            let next = start + rest.chars().next().map_or(0, char::len_utf8);
+            chunks.push(text.get(start..next).unwrap_or_default());
             start = next;
             continue;
         }
 
-        let search_region = &text[start..end];
+        let search_region = text.get(start..end).unwrap_or_default();
         let split_at = search_region
             .rfind('\n')
             .map(|pos| start + pos + 1)
             .unwrap_or(end);
 
         if split_at <= start {
-            chunks.push(&text[start..end]);
+            chunks.push(text.get(start..end).unwrap_or_default());
             start = end;
         } else {
-            chunks.push(&text[start..split_at]);
+            chunks.push(text.get(start..split_at).unwrap_or_default());
             start = split_at;
         }
     }
@@ -4064,7 +4066,7 @@ fn lark_is_text_filename(name: &str) -> bool {
 fn lark_inline_text_file_preview(text: Cow<'_, str>) -> String {
     if text.len() > 50_000 {
         let end = text.floor_char_boundary(50_000);
-        format!("{}...\n[truncated]", &text[..end])
+        format!("{}...\n[truncated]", text.get(..end).unwrap_or_default())
     } else {
         text.into_owned()
     }
@@ -5872,6 +5874,24 @@ mod tests {
         let text = "abc";
         let chunks = split_markdown_chunks(text, 3);
         assert_eq!(chunks, vec!["abc"]);
+    }
+
+    #[test]
+    fn split_markdown_chunks_cuts_multibyte_text_on_char_boundaries() {
+        // The card limit is a byte budget and 28_000 is not a multiple of 3,
+        // so a long CJK reply puts the cut inside a character.
+        let text = "中".repeat(10_000);
+        let chunks = split_markdown_chunks(&text, LARK_CARD_MARKDOWN_MAX_BYTES);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].chars().count(), 9_333);
+        assert_eq!(chunks.concat(), text);
+
+        // A newline inside the budget is still preferred over the byte cut.
+        let text = format!("日本語\n{}", "語".repeat(5));
+        assert_eq!(
+            split_markdown_chunks(&text, 8),
+            vec!["日本", "語\n", "語語", "語語", "語"]
+        );
     }
 
     #[test]
