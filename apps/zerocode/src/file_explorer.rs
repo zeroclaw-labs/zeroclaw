@@ -10,7 +10,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Style},
     text::{Line, Span},
     widgets::{Clear, List, ListItem, ListState, Paragraph},
 };
@@ -568,13 +567,13 @@ impl FileExplorerState {
         // Budget terminal cells for the path after the borders and title padding.
         let title = path_title(&self.cwd.display().to_string(), overlay_area.width);
 
-        let block = theme::modal_block(&title);
+        let block = theme::outlined_popup_block(&title);
 
         let inner = block.inner(overlay_area);
         f.render_widget(block, overlay_area);
 
         if let Some(err) = &self.error {
-            let p = Paragraph::new(Span::styled(err.as_str(), Style::default().fg(Color::Red)));
+            let p = Paragraph::new(Span::styled(err.as_str(), theme::status_error_style()));
             f.render_widget(p, inner);
             return;
         }
@@ -609,21 +608,20 @@ impl FileExplorerState {
             })
             .collect();
 
-        let list = List::new(items)
-            .style(theme::fill_style())
-            .highlight_style(theme::selected_style());
+        let list = List::new(items).highlight_style(theme::selected_style());
         self.last_list_area = chunks[0];
         f.render_stateful_widget(list, chunks[0], &mut self.list_state);
+        crate::widgets::render_scroll_track(f, chunks[0], visible.len(), self.list_state.offset());
 
         // Footer: selected count + search + key hints.
         let mut footer_spans: Vec<Span> = Vec::new();
 
         if !self.selected.is_empty() {
             footer_spans.push(Span::styled(
-                format!(" {} selected ", self.selected.len()),
+                format!("{} selected", self.selected.len()),
                 theme::accent_style(),
             ));
-            footer_spans.push(Span::styled("| ", theme::dim_style()));
+            footer_spans.push(Span::raw("  "));
         }
 
         if self.searching {
@@ -632,17 +630,17 @@ impl FileExplorerState {
             footer_spans.push(Span::styled("\u{2588}", theme::body_style()));
         } else if self.dir_picker {
             footer_spans.push(Span::styled(
-                " j/k=move  l/h=in/out dir  c=choose dir  Enter=open  /=search  .=hidden  Esc=cancel",
+                "j/k=move  l/h=in/out dir  c=choose dir  Enter=open  /=search  .=hidden  Esc=cancel",
                 theme::dim_style(),
             ));
         } else {
             footer_spans.push(Span::styled(
-                " j/k=move  l/h=in/out dir  Space=select  Enter=confirm  /=search  .=hidden  Esc=cancel",
+                "j/k=move  l/h=in/out dir  Space=select  Enter=confirm  /=search  .=hidden  Esc=cancel",
                 theme::dim_style(),
             ));
         }
 
-        let footer = Paragraph::new(Line::from(footer_spans)).style(theme::fill_style());
+        let footer = Paragraph::new(Line::from(footer_spans));
         f.render_widget(footer, chunks[1]);
     }
 }
