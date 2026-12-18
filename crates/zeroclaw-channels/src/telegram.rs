@@ -30651,7 +30651,7 @@ mod tests {
         };
 
         let requester = Arc::clone(&ch);
-        let request_task = tokio::spawn(async move {
+        let request_task = zeroclaw_spawn::spawn!(async move {
             let _ = requester.request_approval("12345", &request).await;
         });
 

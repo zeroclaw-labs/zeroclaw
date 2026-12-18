@@ -857,10 +857,10 @@ pub(crate) async fn resolve_pending_approval_with_tool(
         return (PendingApprovalResolution::Rejected, None);
     }
 
-    if let Some(offered) = &pending.offered_actions {
-        if !offered.contains(&response) {
-            return (PendingApprovalResolution::Rejected, None);
-        }
+    if let Some(offered) = &pending.offered_actions
+        && !offered.contains(&response)
+    {
+        return (PendingApprovalResolution::Rejected, None);
     }
 
     let Some(pending) = pending_approvals.remove(token) else {
