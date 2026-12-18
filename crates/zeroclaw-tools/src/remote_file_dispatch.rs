@@ -454,9 +454,11 @@ impl zeroclaw_api::tool::Tool for RemoteFilesTool {
         let request = serde_json::from_value::<RemoteFilesRequest>(args)
             .map_err(|_| ReadDispatchError::InvalidRequest)?;
         let load_config = || -> anyhow::Result<zeroclaw_config::schema::Config> {
-            Ok(toml::from_str(&std::fs::read_to_string(
+            // This reader depends on the catalog and security policy together;
+            // reject any failed migration instead of salvaging policy defaults.
+            zeroclaw_config::migration::migrate_to_current(&std::fs::read_to_string(
                 &self.config_path,
-            )?)?)
+            )?)
         };
         let config = load_config().map_err(|_| ReadDispatchError::Denied)?;
         let catalog = config

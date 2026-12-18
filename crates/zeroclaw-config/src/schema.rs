@@ -56531,6 +56531,10 @@ allowed_users = []
         /// every section; an entry with dots is a full path in which `*`
         /// matches one map key or list element.
         const CREDENTIAL_SHAPED_NOT_SECRET: &[(&str, &str)] = &[
+            (
+                "remote_files.webdav.*.credential_alias",
+                "an operator-selected catalog alias, never a credential value",
+            ),
             ("max_tokens", "a token count"),
             ("max_context_tokens", "a token count"),
             ("chunk_max_tokens", "a token count"),
