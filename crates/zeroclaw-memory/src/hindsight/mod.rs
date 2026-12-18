@@ -34,8 +34,9 @@ const IDENTITY_END: &str = "\n</zeroclaw-identity-reference>";
 fn identity_mission(current: &str, briefing: &str) -> anyhow::Result<String> {
     let mut mission = current.to_owned();
     if let Some(start) = mission.find(IDENTITY_BEGIN) {
-        let end = mission[start..]
-            .find(IDENTITY_END)
+        let end = mission
+            .get(start..)
+            .and_then(|rest| rest.find(IDENTITY_END))
             .ok_or_else(|| anyhow::Error::msg("hindsight_identity_reference_malformed"))?;
         mission.replace_range(start..start + end + IDENTITY_END.len(), "");
     }
