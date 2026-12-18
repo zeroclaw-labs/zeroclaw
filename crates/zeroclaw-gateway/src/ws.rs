@@ -895,8 +895,8 @@ async fn handle_socket(
             false,
             // The gateway WebSocket turn does not transport ACP file attachments.
             false,
-            state.sop_engine.clone(),
-            state.sop_audit.clone(),
+            state.sop_engine.clone().map(Into::into),
+            state.sop_audit.clone().map(Into::into),
             Some(state.canvas_store.clone()),
             Some(execution_capability),
         )

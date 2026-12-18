@@ -16,13 +16,14 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
   let encryptionEnabled = true;
   let healthy = true;
   let revision = 'revision-1';
+  let revisionCounter = 1;
   let allowed = false;
   let conflict: 'plain' | 'structured' | undefined;
   globalThis.fetch = async (_input, init) => {
     if (init?.method === 'POST') {
       mutations.push(JSON.parse(String(init.body)));
       if (conflict) {
-        revision = 'revision-2';
+        revision = `revision-${++revisionCounter}`;
         const body = conflict === 'structured'
           ? { code: 'config_changed_externally', message: 'synthetic conflict' }
           : { error: 'synthetic conflict' };
@@ -64,16 +65,18 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
     assert.doesNotMatch(container.textContent ?? '', /BROKEN/);
     assert.match(container.textContent ?? '', /HEALTHY/);
     for (const response of ['plain', 'structured'] as const) {
-      revision = 'revision-1';
       conflict = response;
       const before: number = mutations.length;
       const targetAllowed: boolean = !allowed;
+      const staleRevision: string = revision;
       const toggle = () => Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes(allowed ? 'Revoke HTTP' : 'Grant HTTP'))!;
       await act(async () => { toggle().click(); });
       assert.equal(mutations.length, before + 1, 'a conflict must not retry the mutation automatically');
+      assert.deepEqual(mutations[mutations.length - 1], { name: 'HEALTHY', operation: 'replace', permissions: { expected_revision: staleRevision, http_use_allowed: targetAllowed } });
+      assert.notEqual(revision, staleRevision, 'both grant and revoke must observe a changed revision');
       assert.match(container.textContent ?? '', /configuration changed.*review the current permissions/i);
       await act(async () => { toggle().click(); });
-      assert.deepEqual(mutations[mutations.length - 1], { name: 'HEALTHY', operation: 'replace', permissions: { expected_revision: 'revision-2', http_use_allowed: targetAllowed } });
+      assert.deepEqual(mutations[mutations.length - 1], { name: 'HEALTHY', operation: 'replace', permissions: { expected_revision: revision, http_use_allowed: targetAllowed } });
     }
     // A conflict whose refresh fails must also discard the stale catalog.
     failRefresh = true;

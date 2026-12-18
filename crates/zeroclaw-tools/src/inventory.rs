@@ -459,6 +459,11 @@ pub const BUILTIN_TOOLS: &[BuiltinToolSpec] = &[
         tier: ToolTier::Optional,
         compilation: BuiltinToolCompilation::Always,
     },
+    BuiltinToolSpec {
+        name: "read_image",
+        tier: ToolTier::Optional,
+        compilation: BuiltinToolCompilation::Always,
+    },
     // Browser.
     BuiltinToolSpec {
         name: "browser_open",
