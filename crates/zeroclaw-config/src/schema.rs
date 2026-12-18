@@ -5388,7 +5388,7 @@ impl Config {
     /// model_provider runtime options via explicit `<type>.<alias>`
     /// resolution — there is no concept of a "first" or "default"
     /// provider. The matching split logic lives in
-    /// `crates/zeroclaw-runtime/src/tools/delegate.rs::resolve_brain` for
+    /// `crates/zeroclaw-kernel/src/tools/delegate.rs::resolve_brain` for
     /// the delegation path; this helper exposes the same contract for the
     /// channel-server startup path.
     #[must_use]
@@ -14767,6 +14767,7 @@ pub fn default_auto_approve() -> Vec<String> {
         "glob_search".into(),
         "content_search".into(),
         "image_info".into(),
+        "read_image".into(),
         "weather".into(),
         "tool_search".into(),
         // `browser_open` only hands a URL to the system browser — no
@@ -52109,7 +52110,7 @@ allow_public_bind = true
 
 [risk_profiles.default]
 level = "supervised"
-auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "image_info", "weather", "git_operations"]
+auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "image_info", "read_image", "weather", "git_operations"]
 "#;
 
     #[test]
@@ -52134,6 +52135,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             "glob_search",
             "content_search",
             "image_info",
+            "read_image",
             "weather",
             "git_operations",
         ] {

@@ -22,7 +22,6 @@ zc-sidebar-title = エージェント
 zc-dock-header = ドック { $side }
 zc-dock-side-left = 左
 zc-dock-side-right = 右
-zc-dock-switch-side = [↔]
 zc-dock-setting-sessions = セッション表示
 zc-dock-setting-side = ドックの位置
 zc-dock-setting-width = ドックの幅

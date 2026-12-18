@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [dev-dependencies]
-zeroclaw-runtime.workspace = true
+zeroclaw-kernel.workspace = true
 zeroclaw-api.workspace = true
 zeroclaw-config.workspace = true
 anyhow = "1.0"
