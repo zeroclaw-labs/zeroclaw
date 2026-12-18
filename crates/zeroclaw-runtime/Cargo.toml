@@ -18,6 +18,7 @@ zeroclaw-security.workspace = true
 zeroclaw-service.workspace = true
 zeroclaw-tunnel.workspace = true
 zeroclaw-config.workspace = true
+zeroclaw-goal.workspace = true
 zeroclaw-tls.workspace = true
 zeroclaw-relay-proto.workspace = true
 zeroclaw-rpc-proto.workspace = true
