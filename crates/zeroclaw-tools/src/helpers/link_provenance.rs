@@ -71,6 +71,12 @@ static ABSOLUTE_LINK: LazyLock<Regex> = LazyLock::new(|| {
         .expect("absolute link regex must compile")
 });
 
+/// Where a link starts; finds the next link inside one [`ABSOLUTE_LINK`]
+/// match without matching the rest of that match again.
+static LINK_START: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:https?://|www\.)").expect("link start regex must compile")
+});
+
 /// Byte length of the link at the start of `candidate`: up to the first `)`
 /// that closes no `(` opened inside the link. That `)` ends the surrounding
 /// text, as in `(see https://a.example/x)` or Markdown `[text](https://a.example/x)**`;
@@ -127,15 +133,23 @@ fn parse_absolute(candidate: &str) -> Option<Url> {
 /// a protocol-relative reference, which the page wrote whole.
 pub fn extract_links(text: &str, base: Option<&Url>) -> Vec<Url> {
     let mut links: Vec<Url> = Vec::new();
-    let mut start = 0;
-    while let Some(found) = ABSOLUTE_LINK.find_at(text, start) {
-        let len = link_len(found.as_str());
-        if let Some(link) = found.as_str().get(..len).and_then(parse_absolute) {
-            links.push(link);
+    for run in ABSOLUTE_LINK.find_iter(text) {
+        let run = run.as_str();
+        // One match can hold several links cut at a stray `)`, as in
+        // `(https://a.example/x),(https://b.example/y)`. Each is split off here
+        // and the next one found from the cut, so a long run of adjacent links
+        // is read once instead of matched again from every cut.
+        let mut at = 0;
+        while let Some(candidate) = run.get(at..) {
+            let len = link_len(candidate);
+            if let Some(link) = candidate.get(..len).and_then(parse_absolute) {
+                links.push(link);
+            }
+            match LINK_START.find_at(run, at + len.max(1)) {
+                Some(next) => at = next.start(),
+                None => break,
+            }
         }
-        // A link cut at `)` may be followed by another in the same run, as in
-        // `(https://a.example/x),(https://b.example/y)`: search on from the cut.
-        start = found.start() + len.max(1);
     }
     if let Some(base) = base {
         links.extend(
@@ -619,6 +633,24 @@ mod tests {
             )
             .is_some(),
             "the full search result opens"
+        );
+    }
+
+    /// A page-sized run of adjacent links in parentheses, with no space to end
+    /// the match, yields every link; each run is read once, not once per link.
+    #[test]
+    fn a_long_run_of_adjacent_links_yields_each_one() {
+        let count = 20_000;
+        let text: String = (0..count)
+            .map(|n| format!("(https://a.example/{n}),"))
+            .collect();
+        assert!(text.len() > 400_000);
+        let links = extract_links(&text, None);
+        assert_eq!(links.len(), count);
+        assert_eq!(link_key(&links[0]).as_deref(), Some("a.example/0"));
+        assert_eq!(
+            link_key(&links[count - 1]).as_deref(),
+            Some("a.example/19999")
         );
     }
 
