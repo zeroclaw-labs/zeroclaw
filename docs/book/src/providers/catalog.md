@@ -658,6 +658,30 @@ Set the key through the typed profile's environment override:
 export ZEROCLAW_providers__models__lowrefusal__default__api_key="$LOWREFUSAL_API_KEY"
 ```
 
+**Hopscotch** uses the `hopscotch` slot for OpenAI Chat Completions. It is an
+OpenAI-compatible LLM router; model ids are pinned as `provider/model` (for
+example `z-ai/glm-5.3` or `google-aistudio/gemini-4-neon`), and the keyed
+`GET /v1/models` endpoint lists them. Create an
+[API key](https://platform.hopscotchlabs.ai/keys) first. The default API base is
+`https://api.hopscotchlabs.ai/v1`. Hopscotch has no embeddings endpoint, so use
+another provider for embeddings.
+
+```toml
+schema_version = 4
+
+[providers.models.hopscotch.default]
+model = "z-ai/glm-5.3"
+
+[agents.main]
+model_provider = "hopscotch.default"
+```
+
+Set the key through the typed profile's environment override:
+
+```sh
+export ZEROCLAW_providers__models__hopscotch__default__api_key="$HOPSCOTCH_API_KEY"
+```
+
 **Cheaper Inference**: slot `cheaperinference`. An OpenAI-compatible LLM
 gateway with one endpoint for models from several labs. Current models and
 prices are on [cheaperinference.com](https://cheaperinference.com/#models). The
