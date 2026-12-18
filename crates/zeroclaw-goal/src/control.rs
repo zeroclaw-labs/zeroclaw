@@ -813,6 +813,8 @@ Choose exactly one decision:
   direct the worker to ask. Missing verifier context is not a user blocker.
   An external dependency must actually prevent further progress and be outside
   the worker's control. Pending work the worker can collect is not a blocker.
+  Checking the status of an unmet external dependency is not the same as
+  being able to obtain its result. Do not continue just to repeat that check.
   A request for authorization to reconcile a locked plan with changed
   requirements is a blocker if further work needs it. Unfinished work does
   not imply permission to proceed. An optional expansion is not a blocker.
@@ -3706,6 +3708,7 @@ mod tests {
         assert!(normalized_prompt.contains("through an existing authorized action"));
         assert!(normalized_prompt.contains("Pending work the worker can collect is not a blocker"));
         assert!(normalized_prompt.contains("be outside the worker's control"));
+        assert!(normalized_prompt.contains("Do not continue just to repeat that check"));
         assert!(normalized_prompt.contains("1 to 16 blockers"));
         assert!(normalized_prompt.contains("payload must be a JSON object"));
         assert!(normalized_prompt.contains(&format!(
