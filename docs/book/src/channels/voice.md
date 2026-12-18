@@ -20,6 +20,13 @@ Traditional carrier voice: the agent picks up, transcribes the caller, replies w
 
 {{#config-fields channels.voice_call}}
 
+`auth_token` is a secret. A value that begins with `enc2:` or `enc:` is read as
+stored ciphertext, so a provider token that happens to begin that way is not used as written and
+normally stops the config from loading; store it in 1Password and set `auth_token` to its
+`op://vault/item/field` reference instead.
+
+{{#secret-config channels.voice_call.<alias>.auth_token}}
+
 ## Voice Wake (local wake-word)
 
 Runs locally, listens on the mic, triggers agent interaction when it hears the wake phrase. Useful for:

@@ -258,10 +258,12 @@ impl OllamaModelProvider {
         let mut result = String::with_capacity(s.len());
         let mut rest = s;
         loop {
-            if let Some(start) = rest.find("<think>") {
-                result.push_str(&rest[..start]);
-                if let Some(end) = rest[start..].find("</think>") {
-                    rest = &rest[start + end + "</think>".len()..];
+            if let Some((before, after_open)) = rest.split_once("<think>") {
+                result.push_str(before);
+                // `</think>` cannot begin inside `<think>`, so searching after
+                // the opening tag finds the same closing tag.
+                if let Some((_, after_close)) = after_open.split_once("</think>") {
+                    rest = after_close;
                 } else {
                     // Unclosed tag: drop the rest to avoid leaking partial reasoning.
                     break;
