@@ -70,7 +70,7 @@ done
 ln -s "$(command -v git)" "$fixture/tools/git"
 cat >"$fixture/tools/uname" <<'EOF'
 #!/bin/sh
-case "$1" in -s) echo Linux ;; -m) echo x86_64 ;; *) exit 1 ;; esac
+case "$1" in -s) echo Linux ;; -m) echo "${FIXTURE_ARCH:-x86_64}" ;; *) exit 1 ;; esac
 EOF
 cat >"$fixture/tools/ldd" <<'EOF'
 #!/bin/sh
@@ -103,8 +103,11 @@ cp "$FIXTURE_ROOT/archive/zeroclaw" "$CARGO_HOME/bin/zeroclaw"
 EOF
 cat >"$fixture/tools/curl" <<'EOF'
 #!/bin/sh
+[ "$1 $2 $3 $4" = "--retry 2 --connect-timeout 10" ] || exit 1
+shift 4
 case "$*" in
   '-fsSL https://api.github.com/repos/zeroclaw-labs/zeroclaw/releases/latest')
+    [ "${FIXTURE_FALLBACK:-}" != missing-release ] || exit 22
     echo '{"tag_name": "v0.8.7"}' ;;
   '-fsSL https://github.com/zeroclaw-labs/zeroclaw/releases/download/v0.8.7/SHA256SUMS -o '*)
     case "${FIXTURE_FALLBACK:-}" in
@@ -133,44 +136,63 @@ tar -czf "$fixture/release.tar.gz" -C "$fixture/archive" zeroclaw
 printf '%s  zeroclaw-x86_64-unknown-linux-gnu.tar.gz\n' \
   "$(sha256sum "$fixture/release.tar.gz" | awk '{print $1}')" >"$fixture/SHA256SUMS"
 
-mkdir -p "$fixture/fallback-tools"
-cat >"$fixture/fallback-tools/cargo" <<'EOF'
-#!/bin/sh
-[ "$*" = 'install --path . --locked --force' ] || exit 1
-mkdir -p "$CARGO_HOME/bin"
-cp "$FIXTURE_ROOT/archive/zeroclaw" "$CARGO_HOME/bin/zeroclaw"
-EOF
-chmod +x "$fixture/fallback-tools/cargo"
+# The website command pipes the script to Bash without arguments.
+home="$fixture/home-website"
+mkdir -p "$home"
+(
+  cd "$fixture/source"
+  cat "$INSTALL_SH" | env -i HOME="$home" SHELL=/bin/sh LC_ALL=C TMPDIR="$fixture/temp" \
+    PATH="$fixture/tools" FIXTURE_ROOT="$fixture" FIXTURE_VERSION='zeroclaw 0.8.7' /bin/bash
+) >"$fixture/website.log" 2>&1 || { cat "$fixture/website.log" >&2; exit 1; }
+[[ -x "$home/.cargo/bin/zeroclaw" ]]
+grep -Fq 'Checksum verified' "$fixture/website.log"
+echo "PASS: website pipe installed the verified binary"
 
-assert_source_fallback() {
-  local fallback="$1" expected="$2"
-  local prefix="$fixture/fallback-$fallback" output="$fixture/fallback-$fallback.log"
-  local code=0
-  (
-    cd "$fixture/source"
-    env -i HOME="$prefix" SHELL=/bin/sh LC_ALL=C TMPDIR="$fixture/temp" \
-      PATH="$fixture/fallback-tools:$fixture/tools" FIXTURE_ROOT="$fixture" FIXTURE_FALLBACK="$fallback" \
-      FIXTURE_VERSION='zeroclaw 0.8.7' \
-      /bin/sh "$INSTALL_SH" --prebuilt --no-modify-path --skip-quickstart </dev/null
-  ) >"$output" 2>&1 || code=$?
-  if [[ "$code" -ne 0 || ! -x "$prefix/.cargo/bin/zeroclaw" ]] ||
-    ! grep -Fq "$expected" "$output" || ! grep -Fq 'source install' "$output" ||
-    [[ -n $(ls -A "$fixture/temp") ]]; then
-    cat "$output" >&2
-    echo "FAIL: $fallback source fallback (exit $code)" >&2
-    return 1
-  fi
-  echo "PASS: $fallback source fallback installed the executable and exited 0"
+if env -i HOME="$home" PATH="$fixture/tools" /bin/sh "$INSTALL_SH" \
+  --prebuilt --features channel-wechat --dry-run >"$fixture/conflict.log" 2>&1; then
+  echo "FAIL: --prebuilt accepted a source-only feature" >&2
+  exit 1
+fi
+grep -Fq -- '--prebuilt cannot customize' "$fixture/conflict.log"
+
+# Exercise the website pipe as well as explicit --prebuilt. A failed
+# download must not install Rust, create a checkout or modify the profile.
+assert_download_failure() {
+  local failure="$1" expected="$2" arch="${3:-x86_64}" mode prefix output code
+  for mode in default prebuilt; do
+    prefix="$fixture/$failure-$mode"
+    output="$prefix.log"
+    code=0
+    (
+      cd "$fixture/source"
+      if [[ "$mode" = default ]]; then
+        set -- /bin/bash -s
+      else
+        set -- /bin/sh -s -- --prebuilt
+      fi
+      cat "$INSTALL_SH" | env -i HOME="$prefix" SHELL=/bin/sh LC_ALL=C TMPDIR="$fixture/temp" \
+        PATH="$fixture/tools" FIXTURE_ROOT="$fixture" FIXTURE_ARCH="$arch" \
+        FIXTURE_FALLBACK="$failure" "$@"
+    ) >"$output" 2>&1 || code=$?
+    if [[ "$code" -eq 0 || -e "$prefix" || -n $(ls -A "$fixture/temp") ]] ||
+      ! grep -Fq "$expected" "$output" || ! grep -Fq -- '--source' "$output" ||
+      grep -Eq 'source install|Installing Rust|Cloning into|Building ZeroClaw' "$output"; then
+      cat "$output" >&2
+      echo "FAIL: $failure in $mode mode (exit $code)" >&2
+      exit 1
+    fi
+  done
+  echo "PASS: $failure stops both download routes before any source build"
 }
 
-fallback_status=0
-assert_source_fallback missing-manifest 'Could not fetch SHA256SUMS' || fallback_status=1
-assert_source_fallback missing-target 'No valid pre-built checksum entry published' || fallback_status=1
-assert_source_fallback failed-download 'Download failed' || fallback_status=1
+assert_download_failure unsupported 'No pre-built binary' riscv64
+assert_download_failure missing-release 'Could not resolve latest release'
+assert_download_failure missing-manifest 'Could not fetch SHA256SUMS'
+assert_download_failure missing-target 'No valid pre-built checksum entry published'
+assert_download_failure failed-download 'Download failed'
 rm "$fixture/tools/sha256sum"
-assert_source_fallback missing-tool 'No checksum tool available' || fallback_status=1
+assert_download_failure missing-tool 'No checksum tool available'
 ln -s "$(command -v sha256sum)" "$fixture/tools/sha256sum"
-[[ "$fallback_status" -eq 0 ]]
 
 assert_output() {
   if ! grep -F -- "$2" "$1"; then
@@ -372,7 +394,7 @@ echo "PASS: SHA256SUMS exact asset matching (decoy rejection + exact binary-mode
 # The checksum lookup runs under whatever awk the host has. The mawk that
 # Ubuntu 22.04 and Debian 12 ship as awk has no interval expressions and reads
 # a pattern such as /^[0-9a-f]{64}$/ as literal text, so no digest would match
-# and every prebuilt install there would fall back to a source build.
+# and every prebuilt install there would fail.
 for script in "$INSTALL_SH" "$ROOT/dev/test-termux-release.sh"; do
   if grep -nE '~ */[^/]*\{[0-9]' "$script"; then
     echo "FAIL: $script matches with an awk interval expression, which that mawk cannot read" >&2

@@ -238,10 +238,12 @@ pub fn strip_think_tags(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut remaining = text;
     loop {
-        if let Some(start) = remaining.find("<think>") {
-            result.push_str(&remaining[..start]);
-            if let Some(end) = remaining[start..].find("</think>") {
-                remaining = &remaining[start + end + "</think>".len()..];
+        if let Some((before, after_open)) = remaining.split_once("<think>") {
+            result.push_str(before);
+            // `</think>` cannot begin inside `<think>`, so searching after the
+            // opening tag finds the same close tag as searching from it.
+            if let Some((_, after_close)) = after_open.split_once("</think>") {
+                remaining = after_close;
             } else {
                 break;
             }
