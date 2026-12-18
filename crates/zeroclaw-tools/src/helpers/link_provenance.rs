@@ -65,24 +65,27 @@ pub fn link_key(url: &Url) -> Option<String> {
 const TRAILING_PUNCTUATION: &[char] = &['.', ',', ';', ':', '!', '?', '\'', '"'];
 
 /// Parentheses may be part of a path (`/wiki/Rust_(programming_language)`);
-/// [`trim_link_end`] drops a closing one that only ends the surrounding text.
+/// [`link_len`] ends a link at a closing one that only ends the surrounding text.
 static ABSOLUTE_LINK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(?:https?://|www\.)[^\s<>"'`\[\]{}]+"#)
         .expect("absolute link regex must compile")
 });
 
-/// Drop trailing punctuation, and a closing parenthesis with no opening one
-/// in the link, as in `(see https://a.example/x)` or a Markdown
-/// `[text](https://a.example/x)`. Balanced pairs stay.
-fn trim_link_end(mut candidate: &str) -> &str {
-    loop {
-        candidate = candidate.trim_end_matches(TRAILING_PUNCTUATION);
-        let unbalanced = candidate.matches(')').count() > candidate.matches('(').count();
-        match candidate.strip_suffix(')') {
-            Some(shorter) if unbalanced => candidate = shorter,
-            _ => return candidate,
+/// Byte length of the link at the start of `candidate`: up to the first `)`
+/// that closes no `(` opened inside the link. That `)` ends the surrounding
+/// text, as in `(see https://a.example/x)` or Markdown `[text](https://a.example/x)**`;
+/// balanced pairs such as `/wiki/Rust_(programming_language)` stay.
+fn link_len(candidate: &str) -> usize {
+    let mut open = 0usize;
+    for (index, ch) in candidate.char_indices() {
+        match ch {
+            '(' => open += 1,
+            ')' if open == 0 => return index,
+            ')' => open -= 1,
+            _ => {}
         }
     }
+    candidate.len()
 }
 
 /// A relative reference. After `]` any target counts, as in a Markdown link
@@ -108,7 +111,7 @@ static BARE_DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn parse_absolute(candidate: &str) -> Option<Url> {
-    let candidate = trim_link_end(candidate);
+    let candidate = candidate.trim_end_matches(TRAILING_PUNCTUATION);
     if candidate
         .get(..4)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."))
@@ -123,10 +126,17 @@ fn parse_absolute(candidate: &str) -> Option<Url> {
 /// resolved against it too; resolution never leaves the base host except for
 /// a protocol-relative reference, which the page wrote whole.
 pub fn extract_links(text: &str, base: Option<&Url>) -> Vec<Url> {
-    let mut links: Vec<Url> = ABSOLUTE_LINK
-        .find_iter(text)
-        .filter_map(|m| parse_absolute(m.as_str()))
-        .collect();
+    let mut links: Vec<Url> = Vec::new();
+    let mut start = 0;
+    while let Some(found) = ABSOLUTE_LINK.find_at(text, start) {
+        let len = link_len(found.as_str());
+        if let Some(link) = found.as_str().get(..len).and_then(parse_absolute) {
+            links.push(link);
+        }
+        // A link cut at `)` may be followed by another in the same run, as in
+        // `(https://a.example/x),(https://b.example/y)`: search on from the cut.
+        start = found.start() + len.max(1);
+    }
     if let Some(base) = base {
         links.extend(
             RELATIVE_LINK
@@ -571,10 +581,13 @@ mod tests {
     }
 
     #[test]
-    fn absolute_links_keep_balanced_parentheses() {
+    fn absolute_links_keep_balanced_parentheses_and_end_at_a_stray_one() {
         let text = "1. https://en.wikipedia.org/wiki/Rust_(programming_language)\n\
                     2. (see https://a.example/x) and [docs](https://b.example/y).\n\
-                    3. (https://c.example/wiki/Lang_(computing))";
+                    3. (https://c.example/wiki/Lang_(computing))\n\
+                    4. **[Title](https://d.example/p)** and *[a](https://e.example)*\n\
+                    | [t](https://f.example/q)|[u](https://g.example/r)|\n\
+                    5. [docs](https://h.example/s)and (https://i.example/x),(https://j.example/y)";
         let keys: Vec<String> = extract_links(text, None)
             .iter()
             .filter_map(link_key)
@@ -586,6 +599,13 @@ mod tests {
                 "a.example/x".to_string(),
                 "b.example/y".to_string(),
                 "c.example/wiki/Lang_(computing)".to_string(),
+                "d.example/p".to_string(),
+                "e.example".to_string(),
+                "f.example/q".to_string(),
+                "g.example/r".to_string(),
+                "h.example/s".to_string(),
+                "i.example/x".to_string(),
+                "j.example/y".to_string(),
             ]
         );
 
