@@ -53,11 +53,10 @@ fn current_session_prompt_key() -> Result<String, ToolResult> {
 }
 
 fn current_session_backend() -> Result<Arc<dyn SessionBackend>, ToolResult> {
-    zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_BACKEND
-        .try_with(Clone::clone)
+    zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_TURN
+        .try_with(|turn| turn.as_ref().map(|turn| turn.backend.clone()))
         .ok()
         .flatten()
-        .map(|scoped| scoped.0)
         .ok_or_else(|| ToolResult {
             success: false,
             output: ToolOutput::default(),
@@ -68,8 +67,8 @@ fn current_session_backend() -> Result<Arc<dyn SessionBackend>, ToolResult> {
 }
 
 fn current_session_prompt_budget() -> Option<zeroclaw_infra::session_backend::SessionPromptBudget> {
-    zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_BUDGET
-        .try_with(Clone::clone)
+    zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_TURN
+        .try_with(|turn| turn.as_ref().and_then(|turn| turn.budget))
         .ok()
         .flatten()
 }
@@ -77,8 +76,8 @@ fn current_session_prompt_budget() -> Option<zeroclaw_infra::session_backend::Se
 fn current_session_prompt_owner(
     key: &str,
 ) -> Result<zeroclaw_infra::session_backend::SessionPromptOwner, ToolResult> {
-    zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_OWNER
-        .try_with(Clone::clone)
+    zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_TURN
+        .try_with(|turn| turn.as_ref().and_then(|turn| turn.owner.clone()))
         .ok()
         .flatten()
         .filter(|owner| owner.belongs_to(key))
@@ -1986,6 +1985,26 @@ mod tests {
         assert!(result.error.unwrap().contains("No active session context"));
     }
 
+    async fn scope_prompt_test<T>(
+        backend: &Arc<dyn SessionBackend>,
+        key: &str,
+        owner: Option<zeroclaw_infra::session_backend::SessionPromptOwner>,
+        budget: Option<zeroclaw_infra::session_backend::SessionPromptBudget>,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        use zeroclaw_infra::session_backend::SessionPromptTurn;
+        SessionPromptTurn::scope(
+            true,
+            Some(SessionPromptTurn {
+                backend: backend.clone(),
+                owner,
+                budget,
+            }),
+            zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(Some(key.to_owned()), future),
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn session_prompt_tools_are_scoped_to_the_current_session() {
         let tmp = TempDir::new().unwrap();
@@ -2000,68 +2019,41 @@ mod tests {
             .unwrap();
 
         let set = SessionPromptSetTool::new(test_security());
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
-            .scope(
-                true,
-                zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_BACKEND.scope(
-                    Some(zeroclaw_infra::session_backend::ScopedSessionBackend(
-                        backend.clone(),
-                    )),
-                    zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
-                        Some("first".to_string()),
-                        zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_OWNER.scope(
-                            Some(backend.admit_session_prompt_owner("first").unwrap()),
-                            set.execute(json!({"id": "task", "content": "keep first"})),
-                        ),
-                    ),
-                ),
-            )
-            .await
-            .unwrap();
+        let result = scope_prompt_test(
+            &backend,
+            "first",
+            Some(backend.admit_session_prompt_owner("first").unwrap()),
+            None,
+            set.execute(json!({"id": "task", "content": "keep first"})),
+        )
+        .await
+        .unwrap();
         assert!(result.success);
         assert_eq!(backend.list_session_prompts("second").unwrap().len(), 0);
 
         let list = SessionPromptListTool::new(test_security());
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
-            .scope(
-                true,
-                zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_BACKEND.scope(
-                    Some(zeroclaw_infra::session_backend::ScopedSessionBackend(
-                        backend.clone(),
-                    )),
-                    zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
-                        Some("first".to_string()),
-                        zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_OWNER.scope(
-                            Some(backend.admit_session_prompt_owner("first").unwrap()),
-                            list.execute(json!({})),
-                        ),
-                    ),
-                ),
-            )
-            .await
-            .unwrap();
+        let result = scope_prompt_test(
+            &backend,
+            "first",
+            Some(backend.admit_session_prompt_owner("first").unwrap()),
+            None,
+            list.execute(json!({})),
+        )
+        .await
+        .unwrap();
         assert!(result.success);
         assert!(result.output.contains("keep first"));
 
         let delete = SessionPromptDeleteTool::new(test_security());
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
-            .scope(
-                true,
-                zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_BACKEND.scope(
-                    Some(zeroclaw_infra::session_backend::ScopedSessionBackend(
-                        backend.clone(),
-                    )),
-                    zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
-                        Some("first".to_string()),
-                        zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_OWNER.scope(
-                            Some(backend.admit_session_prompt_owner("first").unwrap()),
-                            delete.execute(json!({"id": "task"})),
-                        ),
-                    ),
-                ),
-            )
-            .await
-            .unwrap();
+        let result = scope_prompt_test(
+            &backend,
+            "first",
+            Some(backend.admit_session_prompt_owner("first").unwrap()),
+            None,
+            delete.execute(json!({"id": "task"})),
+        )
+        .await
+        .unwrap();
         assert!(result.success);
         assert!(backend.list_session_prompts("first").unwrap().is_empty());
     }
@@ -2077,34 +2069,25 @@ mod tests {
             .unwrap();
         let set = SessionPromptSetTool::new(test_security());
 
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
-            .scope(
-                true,
-                zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_BACKEND.scope(
-                    Some(zeroclaw_infra::session_backend::ScopedSessionBackend(
-                        backend.clone(),
-                    )),
-                    zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
-                        Some("channel-session".to_string()),
-                        zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_OWNER.scope(
-                            Some(
-                                backend
-                                    .admit_session_prompt_owner("channel-session")
-                                    .unwrap(),
-                            ),
-                            async {
-                                // Deletion wins after turn admission but before a
-                                // late model-selected mutation reaches storage.
-                                backend.delete_session("channel-session").unwrap();
-                                set.execute(json!({"id": "task", "content": "obsolete task"}))
-                                    .await
-                            },
-                        ),
-                    ),
-                ),
-            )
-            .await
-            .unwrap();
+        let result = scope_prompt_test(
+            &backend,
+            "channel-session",
+            Some(
+                backend
+                    .admit_session_prompt_owner("channel-session")
+                    .unwrap(),
+            ),
+            None,
+            async {
+                // Deletion wins after turn admission but before a
+                // late model-selected mutation reaches storage.
+                backend.delete_session("channel-session").unwrap();
+                set.execute(json!({"id": "task", "content": "obsolete task"}))
+                    .await
+            },
+        )
+        .await
+        .unwrap();
 
         assert!(
             !result.success,
@@ -2136,27 +2119,15 @@ mod tests {
         );
 
         let set = SessionPromptSetTool::new(test_security());
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
-            .scope(
-                true,
-                zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_BACKEND.scope(
-                    Some(zeroclaw_infra::session_backend::ScopedSessionBackend(
-                        backend.clone(),
-                    )),
-                    zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_BUDGET.scope(
-                        Some(budget),
-                        zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
-                            Some("first".to_string()),
-                            zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_OWNER.scope(
-                                Some(backend.admit_session_prompt_owner("first").unwrap()),
-                                set.execute(json!({"id": "task", "content": "would make the collection too large"})),
-                            ),
-                        ),
-                    ),
-                ),
-            )
-            .await
-            .unwrap();
+        let result = scope_prompt_test(
+            &backend,
+            "first",
+            Some(backend.admit_session_prompt_owner("first").unwrap()),
+            Some(budget),
+            set.execute(json!({"id": "task", "content": "would make the collection too large"})),
+        )
+        .await
+        .unwrap();
 
         assert!(!result.success);
         assert!(result.error.is_some(), "rejection must report a tool error");
@@ -2167,7 +2138,6 @@ mod tests {
 
     #[tokio::test]
     async fn session_prompt_tools_cannot_access_a_same_key_successor() {
-        use zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_OWNER;
         let tmp = TempDir::new().unwrap();
         let backend: Arc<dyn SessionBackend> = Arc::new(
             zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
@@ -2181,42 +2151,30 @@ mod tests {
         backend
             .set_session_prompt_for_owner(&successor, "task", "replacement", None)
             .unwrap();
-        zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
-            .scope(
-                true,
-                zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_BACKEND.scope(
-                    Some(zeroclaw_infra::session_backend::ScopedSessionBackend(
-                        backend.clone(),
-                    )),
-                    zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
-                        Some("chat".to_owned()),
-                        TOOL_LOOP_SESSION_PROMPT_OWNER.scope(Some(owner), async {
-                            assert!(
-                                !SessionPromptListTool::new(test_security())
-                                    .execute(json!({}))
-                                    .await
-                                    .unwrap()
-                                    .success
-                            );
-                            assert!(
-                                !SessionPromptSetTool::new(test_security())
-                                    .execute(json!({"id":"task","content":"stale"}))
-                                    .await
-                                    .unwrap()
-                                    .success
-                            );
-                            assert!(
-                                !SessionPromptDeleteTool::new(test_security())
-                                    .execute(json!({"id":"task"}))
-                                    .await
-                                    .unwrap()
-                                    .success
-                            );
-                        }),
-                    ),
-                ),
-            )
-            .await;
+        scope_prompt_test(&backend, "chat", Some(owner), None, async {
+            assert!(
+                !SessionPromptListTool::new(test_security())
+                    .execute(json!({}))
+                    .await
+                    .unwrap()
+                    .success
+            );
+            assert!(
+                !SessionPromptSetTool::new(test_security())
+                    .execute(json!({"id":"task","content":"stale"}))
+                    .await
+                    .unwrap()
+                    .success
+            );
+            assert!(
+                !SessionPromptDeleteTool::new(test_security())
+                    .execute(json!({"id":"task"}))
+                    .await
+                    .unwrap()
+                    .success
+            );
+        })
+        .await;
         assert_eq!(
             backend.list_session_prompts("chat").unwrap()[0].content,
             "replacement"
@@ -2240,22 +2198,15 @@ mod tests {
                 .contains("No active chat-session context")
         );
 
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
-            .scope(
-                true,
-                zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_BACKEND.scope(
-                    Some(zeroclaw_infra::session_backend::ScopedSessionBackend(
-                        backend,
-                    )),
-                    zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
-                        Some("parent-chat".to_string()),
-                        zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
-                            .scope(false, tool.execute(json!({}))),
-                    ),
-                ),
-            )
-            .await
-            .unwrap();
+        let result = scope_prompt_test(
+            &backend,
+            "parent-chat",
+            None,
+            None,
+            zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(false, tool.execute(json!({}))),
+        )
+        .await
+        .unwrap();
         assert!(!result.success);
         assert!(
             result

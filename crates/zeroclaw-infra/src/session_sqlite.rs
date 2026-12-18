@@ -1356,23 +1356,8 @@ impl SqliteSessionBackend {
             ));
         }
         if let Some(budget) = budget {
-            let mut statement = transaction
-                .prepare(
-                    "SELECT prompt_id, content, updated_at FROM session_prompts \
-                     WHERE session_key = ?1 AND prompt_incarnation = ?2 ORDER BY prompt_id ASC",
-                )
-                .map_err(std::io::Error::other)?;
-            let mut proposed = statement
-                .query_map(params![session_key, incarnation], |row| {
-                    Ok(SessionPrompt {
-                        id: row.get(0)?,
-                        content: row.get(1)?,
-                        updated_at: row.get(2)?,
-                    })
-                })
-                .map_err(std::io::Error::other)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(std::io::Error::other)?;
+            let mut proposed =
+                Self::list_session_prompts_on(&transaction, session_key, &incarnation)?;
             match proposed.iter_mut().find(|prompt| prompt.id == id) {
                 Some(prompt) => prompt.content.clone_from(&content),
                 None => proposed.push(SessionPrompt {

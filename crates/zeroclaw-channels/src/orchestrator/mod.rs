@@ -11047,20 +11047,17 @@ async fn process_channel_message_body(
                 required_session_prompt_section.clone(),
                 tool_loop,
             );
-            let tool_loop = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(
-                ctx.prompt_config.channels.session_prompts_enabled && ctx.session_store.is_some(),
+            use zeroclaw_infra::session_backend::SessionPromptTurn;
+            let context = ctx.session_store.clone().map(|backend| SessionPromptTurn {
+                backend,
+                owner: session_prompt_owner.clone(),
+                budget: Some(session_prompt_budget),
+            });
+            let tool_loop = SessionPromptTurn::scope(
+                ctx.prompt_config.channels.session_prompts_enabled && context.is_some(),
+                context,
                 tool_loop,
             );
-            let tool_loop = zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_BACKEND.scope(
-                ctx.session_store
-                    .clone()
-                    .map(zeroclaw_infra::session_backend::ScopedSessionBackend),
-                tool_loop,
-            );
-            let tool_loop = zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_BUDGET
-                .scope(Some(session_prompt_budget), tool_loop);
-            let tool_loop = zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_OWNER
-                .scope(session_prompt_owner.clone(), tool_loop);
             let tool_loop = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION.scope(
                 Some(zeroclaw_api::conversation_binding::ActiveConversation {
                     surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,

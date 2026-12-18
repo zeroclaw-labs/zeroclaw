@@ -643,9 +643,14 @@ pub fn parse_approval_reply(
     Some((token, response))
 }
 
-/// Compatibility wrapper for ordinary approval tests; strict callers pass the
-/// daemon-owned marker through [`build_yesno_approval_prompt_with_policy`].
-#[cfg(test)]
+/// Ordinary approval prompt used by adapters that refuse strict requests.
+#[cfg(any(
+    test,
+    feature = "channel-discord",
+    feature = "channel-mattermost",
+    feature = "channel-whatsapp-cloud",
+    feature = "whatsapp-web"
+))]
 pub(crate) fn build_yesno_approval_prompt(
     token: &str,
     tool_name: &str,

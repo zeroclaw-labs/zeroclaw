@@ -878,14 +878,11 @@ impl DiscordChannel {
         token: &str,
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<()> {
-        let strict_session_prompt_approval =
-            zeroclaw_api::is_strict_session_prompt_approval(request);
-        let text = crate::util::build_yesno_approval_prompt_with_policy(
+        let text = crate::util::build_yesno_approval_prompt(
             token,
             &request.tool_name,
             &request.arguments_summary,
             request.position_counter(),
-            strict_session_prompt_approval,
         );
         self.send(&SendMessage::new(text, channel_id)).await
     }
@@ -896,9 +893,7 @@ impl DiscordChannel {
         token: &str,
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<()> {
-        let strict_session_prompt_approval =
-            zeroclaw_api::is_strict_session_prompt_approval(request);
-        let (row, bindings) = approval::build_approval_row(token, strict_session_prompt_approval);
+        let (row, bindings) = approval::build_approval_row(token);
         // Register every button's intent first. Single-use is enforced by the
         // registry's `take`; the per-click `interaction_gate` is enforced by the
         // type-3 dispatch before any `take`.
@@ -911,7 +906,6 @@ impl DiscordChannel {
                         ComponentIntent::Approval {
                             token: token.to_string(),
                             decision: *decision,
-                            strict_session_prompt_approval,
                         },
                     );
                 }
@@ -2956,7 +2950,7 @@ impl Channel for DiscordChannel {
                                             &interaction_channel,
                                         ).await;
                                         let prompt = match intent {
-                                            Some(ComponentIntent::Approval { token, decision, .. }) => {
+                                            Some(ComponentIntent::Approval { token, decision }) => {
                                                 let resolution = crate::util::resolve_pending_approval(
                                                     &pending_approvals,
                                                     &token,
@@ -4051,17 +4045,15 @@ impl Channel for DiscordChannel {
             return Ok(None);
         }
         let token = crate::util::new_approval_token();
-        let strict_session_prompt_approval =
-            zeroclaw_api::is_strict_session_prompt_approval(request);
 
         let (tx, rx) = oneshot::channel();
         self.pending_approvals.lock().await.insert(
             token.clone(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: Self::canonical_approval_destination(recipient),
                 tool_name: request.tool_name.clone(),
-                strict_session_prompt_approval,
             },
         );
         let mut guard = crate::util::PendingApprovalGuard::new(
@@ -4259,8 +4251,6 @@ impl Channel for DiscordChannel {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[tokio::test]
     async fn strict_approval_is_denied_before_registration() {
         let channel = Arc::new(DiscordChannel::new(
@@ -4302,6 +4292,8 @@ mod tests {
         );
         assert!(channel.pending_approvals.lock().await.is_empty());
     }
+
+    use super::*;
 
     #[test]
     fn effective_recipient_prefers_per_message_target() {
@@ -8018,10 +8010,10 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "abc123".to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
-                strict_session_prompt_approval: false,
             },
         );
         let resolution = crate::util::resolve_pending_approval(
@@ -8058,9 +8050,7 @@ mod tests {
         )
         .await;
         match intent {
-            Some(ComponentIntent::Approval {
-                token, decision, ..
-            }) => {
+            Some(ComponentIntent::Approval { token, decision }) => {
                 let resolution = crate::util::resolve_pending_approval(
                     pending_approvals,
                     &token,
@@ -8088,7 +8078,6 @@ mod tests {
             ComponentIntent::Approval {
                 token: token.to_string(),
                 decision,
-                strict_session_prompt_approval: false,
             },
         );
         let approvals = AsyncMutex::new(HashMap::new());
@@ -8096,10 +8085,10 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
-                strict_session_prompt_approval: false,
             },
         );
 
@@ -8123,7 +8112,6 @@ mod tests {
             ComponentIntent::Approval {
                 token: token.to_string(),
                 decision,
-                strict_session_prompt_approval: false,
             },
         );
         let approvals = AsyncMutex::new(HashMap::new());
@@ -8131,10 +8119,10 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
-                strict_session_prompt_approval: false,
             },
         );
 
@@ -8178,10 +8166,10 @@ mod tests {
         ch.pending_approvals.lock().await.insert(
             "tok123".to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
-                strict_session_prompt_approval: false,
             },
         );
 
@@ -8278,7 +8266,6 @@ mod tests {
             ComponentIntent::Approval {
                 token: token.to_string(),
                 decision,
-                strict_session_prompt_approval: false,
             },
         );
         let approvals = AsyncMutex::new(HashMap::new());
@@ -8286,10 +8273,10 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
-                strict_session_prompt_approval: false,
             },
         );
 
@@ -8325,7 +8312,6 @@ mod tests {
             ComponentIntent::Approval {
                 token: token.to_string(),
                 decision,
-                strict_session_prompt_approval: false,
             },
         );
         let approvals = AsyncMutex::new(HashMap::new());
@@ -8333,10 +8319,10 @@ mod tests {
         approvals.lock().await.insert(
             token.to_string(),
             crate::util::PendingApproval {
+                strict_session_prompt_approval: false,
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
-                strict_session_prompt_approval: false,
             },
         );
 
@@ -8369,7 +8355,7 @@ mod tests {
         // Register exactly what send_buttoned_approval registers, then confirm
         // every button id resolves to its bound decision (and only its own).
         let token = "abc123";
-        let (_, bindings) = approval::build_approval_row(token, false);
+        let (_, bindings) = approval::build_approval_row(token);
         {
             let mut reg = ch.pending_components.lock();
             for (cid, decision) in &bindings {
@@ -8378,7 +8364,6 @@ mod tests {
                     ComponentIntent::Approval {
                         token: token.to_string(),
                         decision: *decision,
-                        strict_session_prompt_approval: false,
                     },
                 );
             }
@@ -8390,7 +8375,6 @@ mod tests {
                 Some(ComponentIntent::Approval {
                     token: token.to_string(),
                     decision: *decision,
-                    strict_session_prompt_approval: false,
                 }),
                 "each button resolves to its server-bound decision"
             );

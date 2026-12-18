@@ -5,10 +5,6 @@ use chrono::{DateTime, Utc};
 use std::sync::Arc;
 use zeroclaw_api::model_provider::ChatMessage;
 
-/// Task-local transport wrapper for the canonical session backend.
-#[derive(Clone)]
-pub struct ScopedSessionBackend(pub Arc<dyn SessionBackend>);
-
 /// Opaque identity of the durable owner admitted for one primary turn.
 ///
 /// The SQLite metadata row creates this fact. A reset rotates it, and deletion
@@ -24,17 +20,6 @@ impl SessionPromptOwner {
     pub fn belongs_to(&self, session_key: &str) -> bool {
         self.session_key == session_key
     }
-}
-
-tokio::task_local! {
-    /// Durable owner captured at admission, never reconstructed by a tool.
-    pub static TOOL_LOOP_SESSION_PROMPT_OWNER: Option<SessionPromptOwner>;
-}
-
-tokio::task_local! {
-    /// Canonical durable chat backend for the active primary turn. Session
-    /// prompt tools use this instead of opening an independent SQLite handle.
-    pub static TOOL_LOOP_SESSION_BACKEND: Option<ScopedSessionBackend>;
 }
 
 /// Ephemeral prompt-budget snapshot for the active primary turn.
@@ -73,11 +58,31 @@ impl SessionPromptBudget {
     }
 }
 
+/// Durable storage and admission evidence for one primary turn.
+pub struct SessionPromptTurn {
+    pub backend: Arc<dyn SessionBackend>,
+    pub owner: Option<SessionPromptOwner>,
+    pub budget: Option<SessionPromptBudget>,
+}
+
 tokio::task_local! {
-    /// Best-effort admission snapshot for session-prompt mutations in the
-    /// active primary turn. It is intentionally absent from unsupported and
-    /// auxiliary calls.
-    pub static TOOL_LOOP_SESSION_PROMPT_BUDGET: Option<SessionPromptBudget>;
+    pub static TOOL_LOOP_SESSION_PROMPT_TURN: Option<SessionPromptTurn>;
+}
+
+impl SessionPromptTurn {
+    /// Install the turn's context and the independent host capability gate.
+    pub async fn scope<T>(
+        allowed: bool,
+        context: Option<Self>,
+        future: impl std::future::Future<Output = T>,
+    ) -> T {
+        TOOL_LOOP_SESSION_PROMPT_TURN
+            .scope(
+                context,
+                zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(allowed, future),
+            )
+            .await
+    }
 }
 
 /// Metadata about a persisted session.

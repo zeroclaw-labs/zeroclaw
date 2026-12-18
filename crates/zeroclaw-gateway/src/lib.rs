@@ -850,7 +850,6 @@ impl AppState {
 
 /// Daemon-owned services whose lifecycle matches one supervised gateway run.
 pub struct GatewaySupervision {
-    session_coordination: Option<GatewaySessionCoordination>,
     readiness: Option<zeroclaw_runtime::daemon::GatewayReadinessReporter>,
     plugin_webhooks: Arc<zeroclaw_api::webhook::PluginWebhookRegistry>,
     authority: zeroclaw_runtime::LiveConfigAuthority,
@@ -871,14 +870,12 @@ impl GatewaySupervision {
         plugin_webhooks: Arc<zeroclaw_api::webhook::PluginWebhookRegistry>,
         authority: zeroclaw_runtime::LiveConfigAuthority,
         sop_driver_handles: Option<zeroclaw_runtime::sop::SopDriverHandles>,
-        session_coordination: Option<GatewaySessionCoordination>,
     ) -> Self {
         Self {
             readiness,
             plugin_webhooks,
             authority,
             sop_driver_handles,
-            session_coordination,
             dashboard_ingress: None,
         }
     }
@@ -1398,7 +1395,6 @@ pub async fn run_gateway_with_authority(
             Arc::new(zeroclaw_api::webhook::PluginWebhookRegistry::new()),
             authority,
             sop_driver_handles,
-            None,
         ),
     ))
     .await
@@ -1441,15 +1437,17 @@ pub async fn run_gateway_with_plugin_webhooks(
 ) -> Result<()> {
     zeroclaw_runtime::install_default_ports();
     let GatewaySupervision {
-        session_coordination,
         readiness,
         plugin_webhooks,
         authority,
         sop_driver_handles,
         dashboard_ingress,
     } = supervision;
-    let session_coordination =
-        session_coordination.unwrap_or_else(GatewaySessionCoordination::for_gateway);
+    let session_coordination = reload_controls
+        .as_ref()
+        .and_then(|controls| controls.session_coordination())
+        .cloned()
+        .unwrap_or_else(GatewaySessionCoordination::for_gateway);
     let (shared_pairing, shared_inbound_auth, shared_config, shared_cert_audit) =
         match daemon_authority {
             Some(authority) => (

@@ -23057,8 +23057,7 @@ This is an example, not an invocation."#;
             SessionPromptApproval,
         };
         use zeroclaw_infra::session_backend::{
-            ScopedSessionBackend, SessionBackend, SessionPromptBudget, TOOL_LOOP_SESSION_BACKEND,
-            TOOL_LOOP_SESSION_PROMPT_BUDGET, TOOL_LOOP_SESSION_PROMPT_OWNER,
+            SessionBackend, SessionPromptBudget, SessionPromptTurn,
         };
 
         let requests = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
@@ -23136,47 +23135,38 @@ This is an example, not an invocation."#;
             .unwrap();
         let owner = backend.admit_session_prompt_owner("parent").unwrap();
         let before = backend.list_session_prompts("parent").unwrap();
-        let result = zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
-            .scope(
-                true,
-                zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(
-                    Some("parent".into()),
-                    TOOL_LOOP_SESSION_BACKEND.scope(
-                        Some(ScopedSessionBackend(backend.clone())),
-                        TOOL_LOOP_SESSION_PROMPT_OWNER.scope(
-                            Some(owner),
-                            TOOL_LOOP_SESSION_PROMPT_BUDGET.scope(
-                                Some(SessionPromptBudget::new(100, 100_000)),
-                                async {
-                                    // This is the same inline run entry used by cron_run's scheduler.
-                                    let result = Box::pin(super::run(
-                                        config,
-                                        "cron-scope-test",
-                                        Some("run job".into()),
-                                        None,
-                                        None,
-                                        None,
-                                        Vec::new(),
-                                        false,
-                                        Some(tmp.path().join("cron-state.json")),
-                                        None,
-                                        TurnOrigin::Cron,
-                                        super::AgentRunOverrides::default(),
-                                    ))
-                                    .await;
-                                    assert!(
-                                        zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
-                                            .with(|allowed| *allowed),
-                                        "nested refusal must restore the parent chat capability"
-                                    );
-                                    result
-                                },
-                            ),
-                        ),
-                    ),
-                ),
-            )
-            .await;
+        let result = SessionPromptTurn::scope(
+            true,
+            Some(SessionPromptTurn {
+                backend: backend.clone(),
+                owner: Some(owner),
+                budget: Some(SessionPromptBudget::new(100, 100_000)),
+            }),
+            zeroclaw_api::TOOL_LOOP_SESSION_KEY.scope(Some("parent".into()), async {
+                // This is the same inline run entry used by cron_run's scheduler.
+                let result = Box::pin(super::run(
+                    config,
+                    "cron-scope-test",
+                    Some("run job".into()),
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    false,
+                    Some(tmp.path().join("cron-state.json")),
+                    None,
+                    TurnOrigin::Cron,
+                    super::AgentRunOverrides::default(),
+                ))
+                .await;
+                assert!(
+                    zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.with(|allowed| *allowed),
+                    "nested refusal must restore the parent chat capability"
+                );
+                result
+            }),
+        )
+        .await;
         server.abort();
         assert_eq!(result.unwrap(), "done");
         let requests = requests.lock().unwrap();

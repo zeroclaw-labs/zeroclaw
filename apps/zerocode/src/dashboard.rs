@@ -984,7 +984,7 @@ impl Dashboard {
                 DashboardMessageLevel::Warn | DashboardMessageLevel::Error => theme::warn_style(),
             };
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(&message.text, style)));
+            lines.push(Line::from(Span::styled(message.text.clone(), style)));
         }
 
         // Show message history if loaded

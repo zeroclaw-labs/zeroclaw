@@ -73,21 +73,18 @@ async fn scope_websocket_session_prompt_context<T>(
     session_key: Option<String>,
     future: impl Future<Output = T>,
 ) -> T {
-    zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_OWNER
-        .scope(
-            session_prompt_owner,
-            zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(
-                session_prompt_tools_allowed,
-                zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_BACKEND.scope(
-                    session_backend.map(zeroclaw_infra::session_backend::ScopedSessionBackend),
-                    zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_BUDGET.scope(
-                        session_prompt_budget,
-                        zeroclaw_runtime::agent::loop_::scope_session_key(session_key, future),
-                    ),
-                ),
-            ),
-        )
-        .await
+    use zeroclaw_infra::session_backend::SessionPromptTurn;
+    let context = session_backend.map(|backend| SessionPromptTurn {
+        backend,
+        owner: session_prompt_owner,
+        budget: session_prompt_budget,
+    });
+    SessionPromptTurn::scope(
+        session_prompt_tools_allowed,
+        context,
+        zeroclaw_runtime::agent::loop_::scope_session_key(session_key, future),
+    )
+    .await
 }
 
 /// Derive WebSocket admission evidence under the same capability scope the

@@ -8,10 +8,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::model_provider::ConversationMessage;
-use zeroclaw_infra::session_backend::{
-    ScopedSessionBackend, SessionBackend, TOOL_LOOP_SESSION_BACKEND,
-    TOOL_LOOP_SESSION_PROMPT_BUDGET,
-};
+use zeroclaw_infra::session_backend::{SessionBackend, SessionPromptTurn};
 use zeroclaw_providers::turn_accounting::UsageFold;
 
 pub enum TurnOutcome {
@@ -177,10 +174,6 @@ where
             "invalid session prompt admission".to_owned(),
         ));
     }
-    let (session_prompt_backend, session_prompt_owner) = match session_prompts {
-        Some(admitted) => (Some(admitted.backend), Some(admitted.owner)),
-        None => (None, None),
-    };
     let local_file_diffs = attribution.local_file_diffs;
 
     let turn_handle = zeroclaw_spawn::spawn!(async move {
@@ -204,7 +197,7 @@ where
             });
         }
         let sk = attribution.session_key.clone();
-        let session_prompt_tools_allowed = session_prompt_backend.is_some();
+        let session_prompt_tools_allowed = session_prompts.is_some();
         let session_prompt_budget = if session_prompt_tools_allowed {
             Some(
                 zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED
@@ -218,54 +211,43 @@ where
         } else {
             None
         };
-        zeroclaw_infra::session_backend::TOOL_LOOP_SESSION_PROMPT_OWNER
-            .scope(
-                session_prompt_owner,
-                zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
-                    session_id,
-                    zeroclaw_api::TOOL_LOOP_SESSION_PROMPTS_ALLOWED.scope(
-                        session_prompt_tools_allowed,
-                        TOOL_LOOP_SESSION_BACKEND.scope(
-                            session_prompt_backend.map(ScopedSessionBackend),
-                            TOOL_LOOP_SESSION_PROMPT_BUDGET.scope(
-                                session_prompt_budget,
-                                crate::agent::loop_::scope_session_key(
-                                    attribution.session_key,
-                                    async move {
-                                        use ::zeroclaw_log::Instrument as _;
-                                        let span = ::zeroclaw_log::info_span!(
-                                            target: "zeroclaw_log_internal_scope",
-                                            "zeroclaw_scope",
-                                            session_key = %sk.as_deref().unwrap_or(""),
-                                            agent_alias = %attribution.agent_alias,
-                                            model_provider = %attribution.model_provider,
-                                            model = %attribution.model,
-                                            channel = %attribution.channel,
-                                        );
-                                        zeroclaw_api::local_file_diff::LOCAL_FILE_DIFFS_ALLOWED
-                                            .scope(
-                                                local_file_diffs,
-                                                TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
-                                                    cost_context,
-                                                    guard
-                                                        .turn_streamed_with_steering_state(
-                                                            &prompt,
-                                                            event_tx,
-                                                            Some(cancel_clone),
-                                                            steering_rx.as_mut(),
-                                                        )
-                                                        .instrument(span),
-                                                ),
-                                            )
-                                            .await
-                                    },
-                                ),
-                            ),
+        let context = session_prompts.map(|admitted| SessionPromptTurn {
+            backend: admitted.backend,
+            owner: Some(admitted.owner),
+            budget: session_prompt_budget,
+        });
+        let turn = zeroclaw_api::TOOL_LOOP_SESSION_ID.scope(
+            session_id,
+            crate::agent::loop_::scope_session_key(attribution.session_key, async move {
+                use ::zeroclaw_log::Instrument as _;
+                let span = ::zeroclaw_log::info_span!(
+                    target: "zeroclaw_log_internal_scope",
+                    "zeroclaw_scope",
+                    session_key = %sk.as_deref().unwrap_or(""),
+                    agent_alias = %attribution.agent_alias,
+                    model_provider = %attribution.model_provider,
+                    model = %attribution.model,
+                    channel = %attribution.channel,
+                );
+                zeroclaw_api::local_file_diff::LOCAL_FILE_DIFFS_ALLOWED
+                    .scope(
+                        local_file_diffs,
+                        TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                            cost_context,
+                            guard
+                                .turn_streamed_with_steering_state(
+                                    &prompt,
+                                    event_tx,
+                                    Some(cancel_clone),
+                                    steering_rx.as_mut(),
+                                )
+                                .instrument(span),
                         ),
-                    ),
-                ),
-            )
-            .await
+                    )
+                    .await
+            }),
+        );
+        SessionPromptTurn::scope(session_prompt_tools_allowed, context, turn).await
     });
 
     let mut turn_handle_guard = TurnHandleGuard(Some(turn_handle));
