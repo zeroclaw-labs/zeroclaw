@@ -6832,7 +6832,7 @@ async fn run_draft_updater_with_leak_detection(
                     }
                 });
                 if outbound_hooks.is_none() {
-                    let phase = &accumulated[speech_phase_start..];
+                    let phase = accumulated.get(speech_phase_start..).unwrap_or_default();
                     let mut speech = if voice_override != Some(false) {
                         redact_channel_outbound_leaks(
                             &sanitize_streaming_draft_text(phase, &known_tool_names),
@@ -6849,7 +6849,7 @@ async fn run_draft_updater_with_leak_detection(
                     // any stripped or redacted content.
                     if !speech.is_empty() {
                         speech.truncate(speech.trim_end().len());
-                        speech.push_str(&phase[phase.trim_end().len()..]);
+                        speech.push_str(phase.strip_prefix(phase.trim_end()).unwrap_or_default());
                     }
                     if let Err(error) = channel
                         .prepare_voice_draft(
