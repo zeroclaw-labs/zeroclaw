@@ -782,9 +782,13 @@ Choose exactly one decision:
   visible turn. If a required user decision has not been asked for, direct the
   worker to ask the user visibly before claiming completion or pausing for
   their decision. If the report supplies concrete completion evidence or a
-  genuine blocker, decide on that evidence without asking for confirmation. Do not continue for
-  caveats, broader open tasks, another status restatement, or a missing
-  blocker heading.
+  genuine blocker, decide on that evidence without asking for confirmation.
+  A pending result from work already in progress is concrete remaining work
+  if the worker can collect it or wait for it through an existing authorized
+  action. Choose continue and name that action. Do not direct the worker to
+  restart the work, invent a retrieval capability, or ask the user to collect
+  the result for the worker. Do not continue for caveats, broader open tasks,
+  another status restatement, or a missing blocker heading.
 - blocked: further in-scope progress requires user input, human escalation, or
   an external dependency. An explicit final request for user clarification or
   a choice qualifies even without a special heading. Ordinary progress prose
@@ -792,6 +796,8 @@ Choose exactly one decision:
   prerequisite to continuing. For a required user decision, the worker's
   report must visibly ask for that decision; otherwise choose continue and
   direct the worker to ask. Missing verifier context is not a user blocker.
+  An external dependency must actually prevent further progress and be outside
+  the worker's control. Pending work the worker can collect is not a blocker.
   For a true blocker, give the concrete dependency or action required to
   continue, not a paraphrase of the worker's report.
 
@@ -3625,6 +3631,10 @@ mod tests {
         assert!(normalized_prompt.contains("concrete work within the objective"));
         assert!(normalized_prompt.contains("explicit final request for user clarification"));
         assert!(normalized_prompt.contains("Ordinary progress prose does not"));
+        assert!(normalized_prompt.contains("Choose continue and name that action"));
+        assert!(normalized_prompt.contains("through an existing authorized action"));
+        assert!(normalized_prompt.contains("Pending work the worker can collect is not a blocker"));
+        assert!(normalized_prompt.contains("be outside the worker's control"));
         assert!(normalized_prompt.contains("1 to 16 blockers"));
         assert!(normalized_prompt.contains("payload must be a JSON object"));
         assert!(normalized_prompt.contains(&format!(
