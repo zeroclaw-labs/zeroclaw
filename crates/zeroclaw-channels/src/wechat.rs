@@ -4592,6 +4592,8 @@ mod tests {
                     .to_string()
             })
             .collect();
+        assert_eq!(texts, vec![input, "Title\nbold link"]);
+    }
 
         let expected_plain = concat!(
             "Title\n",
@@ -4668,6 +4670,8 @@ mod tests {
                     .to_string()
             })
             .collect();
+        assert_eq!(texts, vec![input, "Title\nbold link"]);
+    }
 
     #[test]
     fn build_base_info_includes_channel_version() {
@@ -6031,6 +6035,8 @@ mod tests {
             .iter()
             .filter(|request| request.url.path() == "/ilink/bot/sendmessage")
             .collect();
+        assert_eq!(texts, vec![input, "Title\nbold link"]);
+    }
         assert_eq!(
             send_requests.len(),
             2,
@@ -6047,6 +6053,8 @@ mod tests {
                     .to_string()
             })
             .collect();
+        assert_eq!(texts, vec![input, "Title\nbold link"]);
+    }
         assert_eq!(
             recipients
                 .iter()
