@@ -32,8 +32,8 @@ pub fn directory(config: &Config) -> PathBuf {
 }
 fn profile(config: &Config) -> String {
     format!(
-        "zeroclaw-{}",
-        &hash(directory(config).as_os_str().as_encoded_bytes())[..24]
+        "zeroclaw-{:.24}",
+        hash(directory(config).as_os_str().as_encoded_bytes())
     )
 }
 fn llm_env(
