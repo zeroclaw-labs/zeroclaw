@@ -1996,6 +1996,11 @@ impl Agent {
         )
     }
 
+    fn native_thinking_level(&self) -> Option<zeroclaw_api::model_provider::ThinkingLevel> {
+        let thinking = &self.config.resolved.thinking;
+        thinking.native_thinking.then_some(thinking.default_level)
+    }
+
     fn response_cache_key_for_messages(
         &self,
         messages: &[ChatMessage],
@@ -2012,6 +2017,7 @@ impl Agent {
         if self.temperature != Some(0.0)
             || self.response_cache.is_none()
             || self.memory_injection_active()
+            || self.native_thinking_level().is_some()
             || zeroclaw_api::NATIVE_THINKING_OVERRIDE
                 .try_with(Option::is_some)
                 .unwrap_or(false)
@@ -4845,6 +4851,7 @@ impl Agent {
         let sop_memory_owner = self.sop_step_memory_owner();
         let execution_tree_budget =
             ExecutionTreeBudget::from_limit(self.config.resolved.max_execution_tree_iterations);
+        let native_level = self.native_thinking_level();
         let turn_loop = crate::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
             Some(cost_context.clone()),
             crate::agent::tool_receipts::scope_receipts(
@@ -4962,6 +4969,7 @@ impl Agent {
         // entering either task-local scope: boxing inside a nested async block
         // still captures the large turn-loop future on the worker stack.
         let turn_loop = Box::pin(turn_loop);
+        let turn_loop = zeroclaw_api::NATIVE_THINKING_LEVEL.scope(native_level, turn_loop);
         let (
             loop_result,
             turn_provider_recovery,
@@ -5169,6 +5177,42 @@ impl Agent {
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        self.turn_streamed_with_steering_policy(
+            user_message,
+            event_tx,
+            cancel_token,
+            steering_rx,
+            false,
+        )
+        .await
+    }
+
+    /// Run an RPC or gateway WebSocket turn with bridge profile controls.
+    pub async fn turn_streamed_for_bridge(
+        &mut self,
+        user_message: &str,
+        event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+        steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
+    ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        self.turn_streamed_with_steering_policy(
+            user_message,
+            event_tx,
+            cancel_token,
+            steering_rx,
+            true,
+        )
+        .await
+    }
+
+    async fn turn_streamed_with_steering_policy(
+        &mut self,
+        user_message: &str,
+        event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+        steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
+        bridge_profile_effort: bool,
+    ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
         let mut steering = CloseSteeringOnExit(steering_rx);
         zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(
             self.turn_streamed_with_steering_body(
@@ -5176,6 +5220,7 @@ impl Agent {
                 event_tx,
                 cancel_token,
                 steering.0.as_deref_mut(),
+                bridge_profile_effort,
             ),
         ))
         .await
@@ -5190,6 +5235,7 @@ impl Agent {
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         mut steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
+        bridge_profile_effort: bool,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
         // See `Agent::turn` for the rationale. Same guard: blank input would
         // push a timestamp-only user message into history and the model would
@@ -5440,6 +5486,8 @@ impl Agent {
         let execution_tree_budget =
             ExecutionTreeBudget::from_limit(self.config.resolved.max_execution_tree_iterations);
 
+        let native_level = self.native_thinking_level();
+
         // ── Round loop: one tool-call-loop run per steering round ──────────
         // Sink the loop writes the final serving route into each round, so the
         // terminal `StreamedTurnSuccess` carries the route/limits that actually
@@ -5631,6 +5679,7 @@ impl Agent {
                         initial_ingress_subject,
                         carried_reported_usage.take(),
                         Some(&repetition_guard),
+                        bridge_profile_effort,
                     )),
                 ),
             );
@@ -5640,6 +5689,7 @@ impl Agent {
             // the nested task-locals do not capture the full round future on
             // the worker stack in debug builds.
             let round_loop = Box::pin(round_loop);
+            let round_loop = zeroclaw_api::NATIVE_THINKING_LEVEL.scope(native_level, round_loop);
             let (loop_result, round_fallback, round_context_truncated, round_safeguard) =
                 zeroclaw_providers::scope_safeguard_fallback(async {
                     let (result, fallback, context_truncated) =
@@ -17289,6 +17339,305 @@ mod tests {
         );
         assert_eq!(seen_c.lock().len(), 1);
         assert_eq!(seen_d.lock().len(), 1);
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct NativeThinkingObservation {
+        level: Option<zeroclaw_api::model_provider::ThinkingLevel>,
+        budget: Option<u32>,
+        streaming: bool,
+    }
+
+    struct NativeThinkingProbeProvider {
+        seen: Arc<Mutex<Vec<NativeThinkingObservation>>>,
+    }
+
+    impl NativeThinkingProbeProvider {
+        fn record(&self, request: ChatRequest<'_>, streaming: bool) {
+            self.seen.lock().push(NativeThinkingObservation {
+                level: request.thinking_level,
+                budget: request.thinking.map(|thinking| thinking.budget_tokens),
+                streaming,
+            });
+        }
+    }
+
+    impl zeroclaw_api::attribution::Attributable for NativeThinkingProbeProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "native-thinking-probe"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for NativeThinkingProbeProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> Result<String> {
+            anyhow::bail!("Agent must use the explicit request path")
+        }
+
+        async fn chat(
+            &self,
+            request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> Result<zeroclaw_providers::ChatResponse> {
+            self.record(request, false);
+            Ok(zeroclaw_providers::ChatResponse {
+                text: Some("native context complete".into()),
+                tool_calls: vec![],
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+
+        fn has_stable_request_identity(&self, _model: &str) -> bool {
+            true
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn stream_chat(
+            &self,
+            request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+            _options: zeroclaw_providers::traits::StreamOptions,
+        ) -> futures_util::stream::BoxStream<
+            'static,
+            zeroclaw_providers::traits::StreamResult<zeroclaw_providers::traits::StreamEvent>,
+        > {
+            self.record(request, true);
+            Box::pin(futures_util::stream::iter([
+                Ok(zeroclaw_providers::traits::StreamEvent::TextDelta(
+                    zeroclaw_providers::traits::StreamChunk::delta("native context complete"),
+                )),
+                Ok(zeroclaw_providers::traits::StreamEvent::Final),
+            ]))
+        }
+    }
+
+    #[tokio::test]
+    async fn native_thinking_agent_defaults_and_opt_out_reach_chat_and_stream() {
+        use zeroclaw_api::model_provider::ThinkingLevel;
+        for native in [true, false] {
+            for level in [ThinkingLevel::Minimal, ThinkingLevel::Low] {
+                let seen = Arc::new(Mutex::new(Vec::new()));
+                let mut agent = blank_input_agent(Box::new(NativeThinkingProbeProvider {
+                    seen: Arc::clone(&seen),
+                }));
+                agent.config.resolved.thinking.native_thinking = native;
+                agent.config.resolved.thinking.default_level = level;
+                zeroclaw_api::NATIVE_THINKING_LEVEL
+                    .scope(Some(ThinkingLevel::High), async {
+                        assert_eq!(
+                            agent.turn("inspect").await.unwrap(),
+                            "native context complete"
+                        );
+                        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+                        assert_eq!(
+                            agent
+                                .turn_streamed("inspect again", tx, None)
+                                .await
+                                .unwrap()
+                                .0,
+                            "native context complete"
+                        );
+                        assert_eq!(
+                            zeroclaw_api::current_native_thinking_level(),
+                            Some(ThinkingLevel::High)
+                        );
+                    })
+                    .await;
+                let expected = native.then_some(level);
+                assert_eq!(
+                    *seen.lock(),
+                    vec![
+                        NativeThinkingObservation {
+                            level: expected,
+                            budget: None,
+                            streaming: false
+                        },
+                        NativeThinkingObservation {
+                            level: expected,
+                            budget: None,
+                            streaming: true
+                        },
+                    ]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_turn_sends_profile_effort_without_changing_other_turns() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use zeroclaw_api::model_provider::ThinkingLevel;
+        use zeroclaw_config::schema::{ModelProviderConfig, OpenAIModelProviderConfig, WireApi};
+
+        for anthropic in [true, false] {
+            let server = MockServer::start().await;
+            let stream = if anthropic {
+                concat!(
+                    "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-5-5\",\"usage\":{\"input_tokens\":10}}}\n\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n",
+                )
+            } else {
+                concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"output_text\":\"ok\"}}\n\n",
+                )
+            };
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream"))
+                .expect(3)
+                .mount(&server)
+                .await;
+
+            let (provider, model): (Box<dyn ModelProvider>, &str) = if anthropic {
+                (
+                    Box::new(
+                        zeroclaw_providers::anthropic::AnthropicModelProvider::builder("fixture")
+                            .credential(Some("fixture-key"))
+                            .base_url(&server.uri())
+                            .build(),
+                    ),
+                    "claude-sonnet-5-5",
+                )
+            } else {
+                let mut config = zeroclaw_config::schema::Config::default();
+                config.runtime.reasoning_effort = Some("low".into());
+                config.providers.models.openai.insert(
+                    "fixture".into(),
+                    OpenAIModelProviderConfig {
+                        base: ModelProviderConfig {
+                            api_key: Some("fixture-key".into()),
+                            uri: Some(server.uri()),
+                            wire_api: Some(WireApi::Responses),
+                            ..Default::default()
+                        },
+                    },
+                );
+                (
+                    zeroclaw_providers::create_model_provider_from_ref(&config, "openai.fixture")
+                        .expect("OpenAI provider"),
+                    "gpt-5.4",
+                )
+            };
+
+            let mut agent = blank_input_agent(provider);
+            agent.model_name = model.into();
+            agent.config.resolved.thinking.native_thinking = true;
+            agent.config.resolved.thinking.default_level = ThinkingLevel::Medium;
+            agent.turn_datetime = Some(Arc::new(fixed_response_cache_turn_datetime));
+
+            for (bridge, native) in [(false, true), (true, true), (true, false)] {
+                agent.config.resolved.thinking.native_thinking = native;
+                let (event_tx, _event_rx) = tokio::sync::mpsc::channel(64);
+                let outcome = if bridge {
+                    agent
+                        .turn_streamed_for_bridge("hello", event_tx, None, None)
+                        .await
+                } else {
+                    agent
+                        .turn_streamed_with_steering_state("hello", event_tx, None, None)
+                        .await
+                };
+                assert_eq!(outcome.unwrap().response, "ok");
+            }
+
+            let requests = server.received_requests().await.unwrap();
+            let bodies: Vec<serde_json::Value> = requests
+                .iter()
+                .map(|req| serde_json::from_slice(&req.body).unwrap())
+                .collect();
+            assert_eq!(bodies.len(), 3);
+            if anthropic {
+                assert!(bodies[0].get("output_config").is_none());
+                assert_eq!(bodies[1]["output_config"]["effort"], "medium");
+                assert!(bodies[2].get("output_config").is_none());
+                assert_eq!(bodies[0]["system"], bodies[1]["system"]);
+                assert_eq!(bodies[0]["temperature"], bodies[1]["temperature"]);
+                assert_eq!(bodies[0]["thinking"], bodies[1]["thinking"]);
+            } else {
+                assert_eq!(bodies[0]["reasoning"]["effort"], "medium");
+                assert_eq!(bodies[1]["reasoning"]["effort"], "medium");
+                assert_eq!(bodies[2]["reasoning"]["effort"], "low");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn response_cache_bypasses_every_native_profile_level_and_retains_opt_out_hits() {
+        use zeroclaw_api::model_provider::ThinkingLevel;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            zeroclaw_memory::response_cache::ResponseCache::new(tmp.path(), 60, 100).unwrap(),
+        );
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let build = |level, native| {
+            let mut agent = blank_input_agent(Box::new(NativeThinkingProbeProvider {
+                seen: Arc::clone(&seen),
+            }));
+            agent.config.resolved.thinking.native_thinking = native;
+            agent.config.resolved.thinking.default_level = level;
+            agent.response_cache = Some(Arc::clone(&cache));
+            agent.temperature = Some(0.0);
+            agent.turn_datetime = Some(Arc::new(fixed_response_cache_turn_datetime));
+            agent
+        };
+        for level in [
+            ThinkingLevel::Off,
+            ThinkingLevel::Minimal,
+            ThinkingLevel::Low,
+            ThinkingLevel::Medium,
+            ThinkingLevel::High,
+            ThinkingLevel::Max,
+        ] {
+            let before = seen.lock().len();
+            for _ in 0..2 {
+                let mut agent = build(level, true);
+                assert_eq!(
+                    agent.turn("same request").await.unwrap(),
+                    "native context complete"
+                );
+            }
+            assert_eq!(
+                seen.lock().len(),
+                before + 2,
+                "native level {level:?} must bypass the shared cache"
+            );
+        }
+        let before = seen.lock().len();
+        for _ in 0..2 {
+            let mut agent = build(ThinkingLevel::Low, false);
+            assert_eq!(
+                agent.turn("same request").await.unwrap(),
+                "native context complete"
+            );
+        }
+        assert_eq!(
+            seen.lock().len(),
+            before + 1,
+            "opt-out must preserve ordinary response-cache hits"
+        );
     }
 
     #[tokio::test]
