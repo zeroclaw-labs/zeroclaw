@@ -4,16 +4,27 @@ use zeroclaw_api::runtime_traits::RuntimeAdapter;
 use zeroclaw_config::policy::{CommandShell, ShellTarget};
 use zeroclaw_config::schema::{Config, CronShellOutputFormat};
 
-mod port;
-use zeroclaw_cron::store;
-pub mod tools;
+use crate::store;
+pub use crate::tools;
 
-pub(crate) use port::default_cron_runtime_port;
+#[doc(hidden)]
+pub use crate::port::default_cron_runtime_port;
 
 #[cfg(feature = "plugins-wasm")]
-pub use zeroclaw_cron::outbox;
-pub mod scheduler;
+pub use crate::outbox;
+pub use crate::scheduler;
 
+pub use crate::validate_delivery_config;
+pub use crate::{
+    CronJob, CronJobPatch, CronRun, DeliveryConfig, JobType, Schedule, SessionTarget,
+    deserialize_maybe_stringified,
+};
+pub use crate::{
+    next_run_for_schedule, normalize_expression, schedule_cron_expression, validate_schedule,
+};
+pub(crate) use store::finish_agent_claim;
+#[doc(hidden)]
+pub use store::update_job_authorized;
 pub use store::{
     RunOutcomes, RunProvenance, add_agent_job, all_overdue_jobs, claim_job, claim_job_for_agent,
     claim_job_for_agent_with_token, clear_stale_locks, due_jobs, get_job, get_job_for_agent,
@@ -23,19 +34,10 @@ pub use store::{
     reschedule_after_run_with_status, resolve_job_id_or_name, skip_missed_run,
     sync_declarative_jobs, update_job, update_job_for_agent, update_job_reassigning_owner,
 };
-pub(crate) use store::{finish_agent_claim, update_job_authorized};
-#[cfg(test)]
-pub(crate) use store::{
+#[cfg(any(test, feature = "test-util"))]
+pub use store::{
     force_release_failure_for_tests, notify_patch_writer_wait_for_test,
     reset_write_connection_count_for_tests, write_connection_count_for_tests,
-};
-pub use zeroclaw_cron::validate_delivery_config;
-pub use zeroclaw_cron::{
-    CronJob, CronJobPatch, CronRun, DeliveryConfig, JobType, Schedule, SessionTarget,
-    deserialize_maybe_stringified,
-};
-pub use zeroclaw_cron::{
-    next_run_for_schedule, normalize_expression, schedule_cron_expression, validate_schedule,
 };
 
 /// Channel names exposed by the cron tool schemas. Actual runtime delivery is
@@ -206,7 +208,8 @@ pub fn add_shell_job_with_approval_and_format(
 
 /// Check the shell policy before opening storage and acquire the caller's
 /// authority after SQLite grants the writer. The guard spans the insert and commit.
-pub(crate) fn add_shell_job_authorized<G>(
+#[doc(hidden)]
+pub fn add_shell_job_authorized<G>(
     config: &Config,
     agent_alias: &str,
     name: Option<String>,
@@ -454,7 +457,6 @@ pub fn add_job(
     add_shell_job(config, agent_alias, None, schedule, command)
 }
 
-#[allow(clippy::needless_pass_by_value)]
 pub fn add_once(
     config: &Config,
     agent_alias: &str,
@@ -854,4 +856,5 @@ mod remap_agent_command_tests {
 }
 
 #[cfg(test)]
+#[path = "operator_update_test.rs"]
 mod operator_update_test;

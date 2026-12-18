@@ -1,8 +1,8 @@
-//! Keep the first cron extraction independent of the execution host.
+//! Keep cron independent of the transitional holding crate.
 use std::process::Command;
 
 #[test]
-fn cron_does_not_depend_on_kernel_or_runtime() {
+fn cron_does_not_depend_on_runtime() {
     let output = Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
@@ -26,12 +26,10 @@ fn cron_does_not_depend_on_kernel_or_runtime() {
         String::from_utf8_lossy(&output.stderr)
     );
     let tree = String::from_utf8(output.stdout).unwrap();
-    for name in ["zeroclaw-runtime", "zeroclaw-kernel"] {
-        assert!(
-            !tree
-                .lines()
-                .any(|line| line.starts_with(&format!("{name} "))),
-            "cron dependency closure must not include {name}"
-        );
-    }
+    assert!(
+        !tree
+            .lines()
+            .any(|line| line.starts_with("zeroclaw-runtime ")),
+        "cron dependency closure must not include zeroclaw-runtime"
+    );
 }

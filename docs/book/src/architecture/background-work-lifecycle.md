@@ -17,7 +17,7 @@ Durable metadata is not the same as durable execution. A result file or task row
 
 ## Cron jobs
 
-Cron combines declarative membership with a SQLite execution store. Schedule computation, job types, and the SQLite store live in `zeroclaw-cron`; the scheduler remains in `zeroclaw-runtime` during extraction. Runtime-created jobs and reconciled config jobs both carry an owning `agent_alias`; execution resolves that agent's security policy instead of running under an ambient daemon identity.
+Cron combines declarative membership with a SQLite execution store. Schedule computation, job types, the SQLite store, and the scheduler live in `zeroclaw-cron`; execution admission remains owned by the kernel. Runtime-created jobs and reconciled config jobs both carry an owning `agent_alias`; execution resolves that agent's security policy instead of running under an ambient daemon identity.
 
 The scheduler polls for due, enabled, unclaimed rows. Claiming a row prevents duplicate selection while it is in flight. Completion records bounded output, then reschedules a recurring job, deletes a successful auto-delete one-shot, or disables another one-shot. If the process exits before releasing a claim, the next scheduler startup clears the stale lock.
 
@@ -77,7 +77,7 @@ For background-work changes, answer these before reviewer sign-off:
 
 ## Source pointers
 
-- Cron scheduler and persistence: `crates/zeroclaw-runtime/src/cron/scheduler.rs`, `crates/zeroclaw-runtime/src/cron/store.rs`
+- Cron scheduler and persistence: `crates/zeroclaw-cron/src/scheduler.rs`, `crates/zeroclaw-cron/src/store.rs`
 - SOP engine and run stores: `crates/zeroclaw-runtime/src/sop/engine.rs`, `crates/zeroclaw-runtime/src/sop/store/`
 - Delegation and subagent behavior: [Delegation & SubAgents](../agents/delegation.md), `crates/zeroclaw-runtime/src/tools/delegate.rs`, `crates/zeroclaw-runtime/src/tools/spawn_subagent.rs`, `crates/zeroclaw-runtime/src/subagent/mod.rs`
 - Durable task control plane and recovery: `crates/zeroclaw-runtime/src/control_plane/`

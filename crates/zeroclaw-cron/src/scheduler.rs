@@ -1,7 +1,3 @@
-use crate::cron::store::{
-    RunCompletionAction, persist_manual_run_result, persist_run_completion_state,
-    persist_run_result,
-};
 use crate::cron::{
     CronJob, DeliveryConfig, JobType, Schedule, SessionTarget, all_overdue_jobs, claim_job,
     clear_stale_locks, due_jobs, next_run_for_schedule, release_job, skip_missed_run,
@@ -11,6 +7,10 @@ use crate::live_config_authority::{
     AgentExecutionAdmission, AgentExecutionCapability, AgentExecutionSelection,
 };
 use crate::security::SecurityPolicy;
+use crate::store::{
+    RunCompletionAction, persist_manual_run_result, persist_run_completion_state,
+    persist_run_result,
+};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, stream};
@@ -421,7 +421,7 @@ async fn run_manual_job_inner(
         started_at,
         finished_at,
         &outcome.status,
-        crate::cron::store::RunOutcomes {
+        crate::store::RunOutcomes {
             execution: outcome.execution,
             delivery: outcome.delivery.as_str(),
             // No conversation binding exists yet; every run records the
@@ -430,7 +430,7 @@ async fn run_manual_job_inner(
         },
         // Immutable provenance from the same job snapshot the run was
         // dispatched with: what a later rename can no longer rewrite.
-        crate::cron::store::RunProvenance {
+        crate::store::RunProvenance {
             principal: Some(&run_principal),
             executing_agent: executing_agent.as_deref(),
             job_source: Some(&job.source),
@@ -1418,7 +1418,7 @@ async fn persist_job_result(
         finished_at,
         job_state_at,
         &outcome.status,
-        crate::cron::store::RunOutcomes {
+        crate::store::RunOutcomes {
             execution: outcome.execution,
             delivery: outcome.delivery.as_str(),
             // No conversation binding exists yet; every run records the
@@ -1427,7 +1427,7 @@ async fn persist_job_result(
         },
         // Immutable provenance from the same job snapshot the run was
         // dispatched with: what a later rename can no longer rewrite.
-        crate::cron::store::RunProvenance {
+        crate::store::RunProvenance {
             principal: Some(&run_principal),
             // The RESOLVED alias the run executed under — a migrated row's
             // empty `agent_alias` falls back to config ownership at
@@ -1681,8 +1681,8 @@ async fn run_job_command_with_runtime_and_timeout(
 
     match time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(output)) => {
-            let stdout = crate::tools::shell_output::decode_shell_output(&output.stdout);
-            let stderr = crate::tools::shell_output::decode_shell_output(&output.stderr);
+            let stdout = zeroclaw_infra::shell_output::decode_shell_output(&output.stdout);
+            let stderr = zeroclaw_infra::shell_output::decode_shell_output(&output.stderr);
             let combined = match output_format {
                 // Raw mode on success returns bare stdout, by design — the
                 // point is to hand back exactly what a direct shell run
@@ -2002,7 +2002,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cron_recheck_runs_a_bash_read_only_in_bash() {
-        use crate::tools::shell::shell_grammar_test_support::{
+        use zeroclaw_kernel::tools::shell::shell_grammar_test_support::{
             BASH_ONLY_HEREDOC, MispredictingRuntime, RAN_OUTSIDE_BASH, host_bash,
             host_shell_other_than_bash, wildcard_policy,
         };
@@ -2037,7 +2037,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cron_jobs_are_written_in_the_portable_grammar() {
-        use crate::tools::shell::shell_grammar_test_support::{
+        use zeroclaw_kernel::tools::shell::shell_grammar_test_support::{
             BASH_ONLY_HEREDOC, MispredictingRuntime, host_bash, wildcard_policy,
         };
         let Some(bash) = host_bash() else {
@@ -2835,7 +2835,7 @@ mod tests {
         const CHILD_ENV: &str = "ZEROCLAW_CRON_CONTEXT_DELIVERY_TEST_CHILD";
         if std::env::var_os(CHILD_ENV).is_none() {
             let status = tokio::process::Command::new(std::env::current_exe().unwrap())
-                .arg("cron::scheduler::tests::cron_context_window_failure_delivers_safe_text_without_provider_dispatch")
+                .arg("scheduler::tests::cron_context_window_failure_delivers_safe_text_without_provider_dispatch")
                 .arg("--exact")
                 .arg("--test-threads=1")
                 .env(CHILD_ENV, "1")
@@ -3036,7 +3036,7 @@ mod tests {
         job.allowed_tools = Some(vec!["shell".into()]);
         job.uses_memory = false;
 
-        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let authority = zeroclaw_kernel::LiveConfigAuthority::new(config.clone());
         let admission = Some(authority.execution_capability().admit(TEST_AGENT).unwrap());
         let (success, output) = Box::pin(execute_job_with_retry(
             &config,
@@ -3268,7 +3268,7 @@ mod tests {
             let tmp = TempDir::new().unwrap();
             let config = test_config(&tmp).await;
             let job = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo stale").unwrap();
-            let authority = crate::LiveConfigAuthority::new(config.clone());
+            let authority = zeroclaw_kernel::LiveConfigAuthority::new(config.clone());
             let selection = authority.execution_capability().capture_selection();
             let selected_job = cron::get_job(&config, &job.id).unwrap();
             let (old_alias, mut delete) = {
@@ -3338,7 +3338,7 @@ mod tests {
             .cron_jobs
             .push(job.id.clone());
         config.agents.insert("other".into(), Default::default());
-        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let authority = zeroclaw_kernel::LiveConfigAuthority::new(config.clone());
         let selection = authority.execution_capability().capture_selection();
         let selected_config = authority.snapshot_config();
         let selected_job = cron::get_job(&selected_config, &job.id).unwrap();
@@ -3389,7 +3389,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp).await;
         let job = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo stale").unwrap();
-        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let authority = zeroclaw_kernel::LiveConfigAuthority::new(config.clone());
         let admission = authority.execution_capability().admit(TEST_AGENT).unwrap();
         assert!(claim_job(&config, &job.id, Utc::now()).unwrap());
         authority.close_agent_lifecycle();
@@ -3458,7 +3458,7 @@ mod tests {
         let started = Utc::now();
         let finished = started + ChronoDuration::milliseconds(10);
 
-        crate::cron::store::reset_write_connection_count_for_tests(&config);
+        crate::store::reset_write_connection_count_for_tests(&config);
         let success = persist_job_result(
             &config,
             &job,
@@ -3471,10 +3471,7 @@ mod tests {
         .await;
 
         assert!(success);
-        assert_eq!(
-            crate::cron::store::write_connection_count_for_tests(&config),
-            1
-        );
+        assert_eq!(crate::store::write_connection_count_for_tests(&config), 1);
     }
 
     #[tokio::test]
@@ -3703,7 +3700,7 @@ mod tests {
         let started = Utc::now();
         let finished = started + ChronoDuration::milliseconds(10);
 
-        crate::cron::store::reset_write_connection_count_for_tests(&config);
+        crate::store::reset_write_connection_count_for_tests(&config);
         let success = persist_job_result(
             &config,
             &job,
@@ -3716,10 +3713,7 @@ mod tests {
         .await;
 
         assert!(!success);
-        assert_eq!(
-            crate::cron::store::write_connection_count_for_tests(&config),
-            1
-        );
+        assert_eq!(crate::store::write_connection_count_for_tests(&config), 1);
     }
 
     #[tokio::test]
@@ -4277,7 +4271,7 @@ mod tests {
                 thread_id: None,
                 best_effort: false,
             };
-            let authority = crate::LiveConfigAuthority::new(config.clone());
+            let authority = zeroclaw_kernel::LiveConfigAuthority::new(config.clone());
             let lifecycle = authority.agent_lifecycle();
             let selection = authority.execution_capability().capture_selection();
             let run_config = config.clone();
@@ -4766,7 +4760,7 @@ mod tests {
     /// Claim `ids` for an enabled agent that is fully executable (risk and
     /// runtime profiles present), so a refusal can only come from ownership.
     fn claim_with_profiles(config: &mut Config, alias: &str, ids: &[&str]) {
-        crate::cron::store::claim_job_in_config(config, alias, true, ids);
+        crate::store::claim_job_in_config(config, alias, true, ids);
         config
             .risk_profiles
             .entry(alias.to_string())
@@ -4800,7 +4794,7 @@ mod tests {
         );
 
         // Selection: make the stored row legacy-shaped and overdue.
-        crate::cron::store::with_initialized_connection_for_test(&config, |conn| {
+        crate::store::with_initialized_connection_for_test(&config, |conn| {
             conn.execute(
                 "UPDATE cron_jobs SET agent_alias = '', next_run = '2000-01-01T00:00:00Z' WHERE id = ?1",
                 [&job.id],
