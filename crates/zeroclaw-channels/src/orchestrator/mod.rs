@@ -17485,6 +17485,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
 ) -> Result<()> {
+    zeroclaw_runtime::install_default_ports();
     let plugin_webhook_registry_lease = plugin_webhooks
         .as_ref()
         .map(|registry| registry.start_generation());
@@ -17665,8 +17666,8 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             canvas_store.clone(),
             false,
             None,
-            sop_engine.clone(),
-            sop_audit.clone(),
+            sop_engine.clone().map(Into::into),
+            sop_audit.clone().map(Into::into),
             Some(config_arc.clone()),
             Some(authority.execution_capability()),
         )?;
@@ -22020,6 +22021,7 @@ pub(crate) mod tests {
             .collect();
         expected_absent_required_tools.sort_unstable();
 
+        zeroclaw_runtime::install_default_ports();
         let config = Arc::new(config);
         let security = Arc::new(SecurityPolicy::default());
         let registry = tools::all_tools(
@@ -22835,6 +22837,7 @@ temperature = 0.3
     use zeroclaw_runtime::tools::{Tool, ToolOutput, ToolResult};
 
     fn make_workspace() -> TempDir {
+        zeroclaw_runtime::install_default_ports();
         let tmp = TempDir::new().unwrap();
         // Create minimal workspace files
         std::fs::write(tmp.path().join("SOUL.md"), "# Soul\nBe helpful.").unwrap();
@@ -31412,6 +31415,7 @@ BTC is currently around $65,000 based on latest tool output."#
     /// runtime (not a default) drove construction.
     #[tokio::test]
     async fn assemble_channel_agent_tools_threads_the_given_runtime_to_skill_tools() {
+        zeroclaw_runtime::install_default_ports();
         let config = Config::default();
         let built = channel_all_tools_result(Vec::new());
         let security = Arc::new(SecurityPolicy::default());
@@ -49120,6 +49124,22 @@ api_key = "other-key"
         config.skills.open_skills_enabled = false;
         config.skills.prompt_injection_mode =
             zeroclaw_config::schema::SkillsPromptInjectionMode::Compact;
+        // The guide's on-demand and inline forms are checked below, so this
+        // agent's runtime profile turns the built-in skills on.
+        config.runtime_profiles.insert(
+            "docs".into(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                builtin_skills: Some(true),
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "test-agent".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                runtime_profile: "docs".into(),
+                ..Default::default()
+            },
+        );
 
         let initial_skills =
             zeroclaw_runtime::skills::load_skills_with_config(workspace.path(), &config);
@@ -56126,10 +56146,11 @@ This is an example JSON object for profile settings."#;
 
     /// The bare-type variant: a group keyed `telegram_alerts` carrying
     /// `channel = "telegram"` reads for every alias, so appending there would
-    /// broaden the grant across all of them.
+    /// broaden the grant across all of them. The bind gets a group of its own,
+    /// scoped to the alias, and the type-wide group is left as it is.
     #[cfg(feature = "channel-telegram")]
     #[test]
-    fn bind_channel_into_refuses_a_bare_type_key_collision() {
+    fn bind_channel_into_scopes_a_new_grant_beside_a_bare_type_key_collision() {
         use zeroclaw_config::multi_agent::PeerGroupConfig;
         use zeroclaw_config::providers::ChannelRef;
 
@@ -56142,14 +56163,23 @@ This is an example JSON object for profile settings."#;
             },
         );
 
-        assert!(
-            bind_channel_identity_into(&mut config, "telegram", "alerts", "123456789").is_err()
+        assert_eq!(
+            bind_channel_identity_into(&mut config, "telegram", "alerts", "123456789")
+                .unwrap()
+                .as_deref(),
+            Some("paired_telegram_alerts")
         );
         assert!(
             config.peer_groups["telegram_alerts"]
                 .external_peers
                 .is_empty(),
             "a type-wide group must not be widened by an alias-scoped bind"
+        );
+        assert_eq!(
+            config.peer_groups["paired_telegram_alerts"]
+                .channel
+                .as_str(),
+            "telegram.alerts"
         );
     }
 

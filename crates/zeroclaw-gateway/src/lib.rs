@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 #[cfg(feature = "a2a")]
 pub mod a2a;
 pub mod acp;
@@ -34,7 +36,6 @@ pub mod dashboard_core;
 pub mod dashboard_session;
 pub mod node_tool;
 pub mod nodes;
-#[cfg(test)]
 mod oidc_refresh_handoff;
 pub mod openapi;
 #[cfg(feature = "plugins-wasm")]
@@ -43,6 +44,7 @@ pub mod principal_gate;
 mod relay_ingress;
 pub mod security_headers;
 pub mod session_queue;
+mod session_title;
 pub mod sse;
 mod startup_health;
 pub mod static_files;
@@ -1418,6 +1420,18 @@ pub async fn run_gateway_with_authority(
     .await
 }
 
+fn oidc_enrollment_routes(
+    inbound: &Arc<principal_gate::GatewayInboundAuth>,
+    audit: Option<Arc<zeroclaw_security::security::audit::AuditLogger>>,
+    handoff: Option<Arc<oidc_refresh_handoff::RefreshHandoff>>,
+) -> Router<AppState> {
+    api_oidc::routes_for_handoff(handoff.clone()).merge(api_oidc_enroll::routes(
+        Arc::clone(inbound),
+        audit,
+        handoff,
+    ))
+}
+
 /// Run the supervised gateway with the daemon generation's channel-plugin
 /// webhook registry and live-config authority.
 #[expect(
@@ -1441,6 +1455,7 @@ pub async fn run_gateway_with_plugin_webhooks(
     daemon_authority: Option<zeroclaw_runtime::daemon::DaemonInboundAuthority>,
     supervision: GatewaySupervision,
 ) -> Result<()> {
+    zeroclaw_runtime::install_default_ports();
     let GatewaySupervision {
         readiness,
         plugin_webhooks,
@@ -1766,8 +1781,8 @@ pub async fn run_gateway_with_plugin_webhooks(
                 Some(canvas_store.clone()),
                 false,
                 None,
-                sop_engine.clone(),
-                sop_audit.clone(),
+                sop_engine.clone().map(Into::into),
+                sop_audit.clone().map(Into::into),
                 None,
             ) {
                 Ok(all_tools_result) => {
@@ -1917,8 +1932,8 @@ pub async fn run_gateway_with_plugin_webhooks(
             Some(canvas_store.clone()),
             false,
             None,
-            sop_engine.clone(),
-            sop_audit.clone(),
+            sop_engine.clone().map(Into::into),
+            sop_audit.clone().map(Into::into),
             None,
         ) {
             Ok(result) => result,
@@ -2643,14 +2658,20 @@ pub async fn run_gateway_with_plugin_webhooks(
     // relay-served dashboard, where the relay would see the code.
     let no_relayed_pairing = axum::middleware::from_fn(relay_ingress::no_pairing_through_a_relay);
 
+    // A standalone gateway has no device issuance authority and holds no grants.
+    let oidc_handoff = shared_cert_audit.as_ref().map(|_| {
+        Arc::new(oidc_refresh_handoff::RefreshHandoff::new(Arc::clone(
+            &inbound_auth,
+        )))
+    });
+
     // Build router with middleware
     let inner = Router::new()
         .merge(config_admin_router(principal_gate::ConfigRouteAuth::new(
             &inbound_auth,
             &state.config,
         )))
-        .merge(api_oidc::routes())
-        .merge(api_oidc_enroll::routes(Arc::clone(&inbound_auth), shared_cert_audit))
+        .merge(oidc_enrollment_routes(&inbound_auth, shared_cert_audit, oidc_handoff.clone()))
         // ── Admin routes (for CLI management) ──
         .route("/admin/shutdown", post(handle_admin_shutdown))
         .route("/admin/reload", post(handle_admin_reload))
@@ -3057,6 +3078,10 @@ pub async fn run_gateway_with_plugin_webhooks(
     );
     let tasks = ServeTasks::default();
     let _cancel_on_drop = ServeTasksGuard::new(tasks.clone());
+    if let Some(handoff) = oidc_handoff {
+        let stopping = shutdown_rx.clone();
+        tasks.spawn(async move { handoff.sweep_while_serving(stopping).await });
+    }
     let admission = Admission {
         stopping: shutdown_rx.clone(),
         tasks: tasks.clone(),
@@ -4976,8 +5001,8 @@ async fn dispatch_gateway_turn_streaming_with_agent(
             true,
             false,
             false,
-            state.sop_engine.clone(),
-            state.sop_audit.clone(),
+            state.sop_engine.clone().map(Into::into),
+            state.sop_audit.clone().map(Into::into),
             Some(state.canvas_store.clone()),
             Some(execution_capability),
         )

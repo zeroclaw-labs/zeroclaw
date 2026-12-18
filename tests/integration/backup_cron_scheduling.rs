@@ -1,8 +1,9 @@
-use std::collections::HashMap;
 use tempfile::TempDir;
 use zeroclaw::config::Config;
 use zeroclaw::config::schema::{AliasedAgentConfig, CronJobDecl, CronScheduleDecl};
-use zeroclaw::cron::{JobType, Schedule, get_job, list_jobs, sync_declarative_jobs};
+use zeroclaw::cron::{JobType, Schedule, get_job, list_jobs};
+
+const CONTROL_JOB: &str = "control-job";
 
 fn test_config(tmp: &TempDir, schedule_cron: Option<String>) -> Config {
     let mut config = Config {
@@ -10,12 +11,25 @@ fn test_config(tmp: &TempDir, schedule_cron: Option<String>) -> Config {
         config_path: tmp.path().join("config.toml"),
         ..Config::default()
     };
+    config.scheduler.catch_up_on_startup = false;
     config.backup.schedule_cron = schedule_cron;
+    config.cron.insert(
+        CONTROL_JOB.into(),
+        CronJobDecl {
+            schedule: CronScheduleDecl::Cron {
+                expr: "0 12 * * *".into(),
+                tz: None,
+            },
+            command: Some("echo control".into()),
+            enabled: false,
+            ..Default::default()
+        },
+    );
     config.agents.insert(
         "backup-agent".to_string(),
         AliasedAgentConfig {
             enabled: true,
-            cron_jobs: vec!["__builtin_backup".to_string()],
+            cron_jobs: vec!["__builtin_backup".to_string(), CONTROL_JOB.into()],
             ..Default::default()
         },
     );
@@ -23,32 +37,34 @@ fn test_config(tmp: &TempDir, schedule_cron: Option<String>) -> Config {
     config
 }
 
-fn jobs_with_backup(config: &Config) -> HashMap<String, CronJobDecl> {
-    let mut jobs = config.cron.clone();
-    if let Some(schedule_cron) = &config.backup.schedule_cron {
-        jobs.insert(
-            "__builtin_backup".to_string(),
-            CronJobDecl {
-                name: Some("Scheduled backup".to_string()),
-                job_type: "shell".to_string(),
-                schedule: CronScheduleDecl::Cron {
-                    expr: schedule_cron.clone(),
-                    tz: None,
-                },
-                command: Some("backup create".to_string()),
-                ..Default::default()
-            },
-        );
-    }
-    jobs
+async fn start_scheduler(config: &Config) {
+    // Startup reconciles jobs before entering the polling loop.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    zeroclaw_runtime::cron::scheduler::run(config.clone(), None, cancel)
+        .await
+        .unwrap();
 }
 
-#[test]
-fn backup_cron_job_synced_when_schedule_set() {
+fn assert_backup_absent(config: &Config) {
+    let jobs = list_jobs(config).expect("scheduler job store must be readable");
+    // A missing store can yield an empty list. The control proves this is the initialized store.
+    assert!(
+        jobs.iter().any(|job| job.id == CONTROL_JOB),
+        "control job missing"
+    );
+    assert!(
+        jobs.iter().all(|job| job.id != "__builtin_backup"),
+        "backup job still present"
+    );
+}
+
+#[tokio::test]
+async fn backup_cron_job_synced_when_schedule_set() {
     let tmp = TempDir::new().unwrap();
     let config = test_config(&tmp, Some("0 3 * * *".to_string()));
 
-    sync_declarative_jobs(&config, &jobs_with_backup(&config)).unwrap();
+    start_scheduler(&config).await;
 
     let job = get_job(&config, "__builtin_backup").unwrap();
     assert_eq!(job.id, "__builtin_backup");
@@ -57,58 +73,42 @@ fn backup_cron_job_synced_when_schedule_set() {
     assert!(matches!(job.schedule, Schedule::Cron { ref expr, .. } if expr == "0 3 * * *"));
 }
 
-#[test]
-fn backup_cron_job_not_synced_when_schedule_none() {
+#[tokio::test]
+async fn backup_cron_job_not_synced_when_schedule_none() {
     let tmp = TempDir::new().unwrap();
     let config = test_config(&tmp, None);
 
-    sync_declarative_jobs(&config, &jobs_with_backup(&config)).unwrap();
+    start_scheduler(&config).await;
 
-    let result = get_job(&config, "__builtin_backup");
-    assert!(
-        result.is_err(),
-        "builtin backup job should not exist when schedule_cron is None"
-    );
+    assert_backup_absent(&config);
 }
 
-#[test]
-fn backup_cron_job_removed_when_schedule_cleared() {
+#[tokio::test]
+async fn backup_cron_job_removed_when_schedule_cleared() {
     let tmp = TempDir::new().unwrap();
     let config_with_schedule = test_config(&tmp, Some("0 3 * * *".to_string()));
 
-    sync_declarative_jobs(
-        &config_with_schedule,
-        &jobs_with_backup(&config_with_schedule),
-    )
-    .unwrap();
+    start_scheduler(&config_with_schedule).await;
     assert!(get_job(&config_with_schedule, "__builtin_backup").is_ok());
 
     let config_without_schedule = test_config(&tmp, None);
-    sync_declarative_jobs(
-        &config_without_schedule,
-        &jobs_with_backup(&config_without_schedule),
-    )
-    .unwrap();
+    start_scheduler(&config_without_schedule).await;
 
-    let result = get_job(&config_without_schedule, "__builtin_backup");
-    assert!(
-        result.is_err(),
-        "builtin backup job should be removed when schedule_cron is cleared"
-    );
+    assert_backup_absent(&config_without_schedule);
 }
 
-#[test]
-fn backup_cron_job_schedule_updated() {
+#[tokio::test]
+async fn backup_cron_job_schedule_updated() {
     let tmp = TempDir::new().unwrap();
     let config_v1 = test_config(&tmp, Some("0 3 * * *".to_string()));
 
-    sync_declarative_jobs(&config_v1, &jobs_with_backup(&config_v1)).unwrap();
+    start_scheduler(&config_v1).await;
 
     let job_v1 = get_job(&config_v1, "__builtin_backup").unwrap();
     let next_run_v1 = job_v1.next_run;
 
     let config_v2 = test_config(&tmp, Some("0 2 * * *".to_string()));
-    sync_declarative_jobs(&config_v2, &jobs_with_backup(&config_v2)).unwrap();
+    start_scheduler(&config_v2).await;
 
     let job_v2 = get_job(&config_v2, "__builtin_backup").unwrap();
     assert!(matches!(job_v2.schedule, Schedule::Cron { ref expr, .. } if expr == "0 2 * * *"));
@@ -118,13 +118,13 @@ fn backup_cron_job_schedule_updated() {
     );
 }
 
-#[test]
-fn backup_cron_job_id_is_stable() {
+#[tokio::test]
+async fn backup_cron_job_id_is_stable() {
     let tmp = TempDir::new().unwrap();
     let config = test_config(&tmp, Some("0 3 * * *".to_string()));
 
     for _ in 0..2 {
-        sync_declarative_jobs(&config, &jobs_with_backup(&config)).unwrap();
+        start_scheduler(&config).await;
     }
 
     let job = get_job(&config, "__builtin_backup").unwrap();
@@ -142,34 +142,34 @@ fn backup_cron_job_id_is_stable() {
     );
 }
 
-#[test]
-fn backup_cron_job_command_is_backup_create() {
+#[tokio::test]
+async fn backup_cron_job_command_is_backup_create() {
     let tmp = TempDir::new().unwrap();
     let config = test_config(&tmp, Some("0 3 * * *".to_string()));
 
-    sync_declarative_jobs(&config, &jobs_with_backup(&config)).unwrap();
+    start_scheduler(&config).await;
 
     let job = get_job(&config, "__builtin_backup").unwrap();
     assert_eq!(job.command, "backup create");
 }
 
-#[test]
-fn backup_cron_job_type_is_shell() {
+#[tokio::test]
+async fn backup_cron_job_type_is_shell() {
     let tmp = TempDir::new().unwrap();
     let config = test_config(&tmp, Some("0 3 * * *".to_string()));
 
-    sync_declarative_jobs(&config, &jobs_with_backup(&config)).unwrap();
+    start_scheduler(&config).await;
 
     let job = get_job(&config, "__builtin_backup").unwrap();
     assert_eq!(job.job_type, JobType::Shell);
 }
 
-#[test]
-fn backup_cron_job_source_is_declarative() {
+#[tokio::test]
+async fn backup_cron_job_source_is_declarative() {
     let tmp = TempDir::new().unwrap();
     let config = test_config(&tmp, Some("0 3 * * *".to_string()));
 
-    sync_declarative_jobs(&config, &jobs_with_backup(&config)).unwrap();
+    start_scheduler(&config).await;
 
     let job = get_job(&config, "__builtin_backup").unwrap();
     assert_eq!(job.source, "declarative");

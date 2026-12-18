@@ -3,43 +3,7 @@ use super::*;
 use zeroclaw_api::session_message::SessionMessage;
 use zeroclaw_tools::sessions::SessionMessageSender;
 
-pub(crate) type Delivery = Box<dyn FnMut(bool) -> anyhow::Result<Option<ChatMessage>> + Send>;
-
-pub(crate) struct SessionMailContext {
-    pub sender: SessionMessageSender,
-    pub delivery: std::sync::Mutex<Delivery>,
-}
-
-tokio::task_local! {
-    pub(crate) static SESSION_MAIL: Option<SessionMailContext>;
-}
-
-/// Stage provider-only untrusted context after asynchronous preparation and
-/// hooks. This does not acknowledge the pending message.
-pub(crate) fn context() -> anyhow::Result<Option<ChatMessage>> {
-    access(false)
-}
-
-/// Record dispatch under the store's mutation boundary and fresh authority.
-/// The caller must poll the provider immediately after this synchronous call.
-#[derive(Debug, thiserror::Error)]
-#[error("Session message dispatch admission failed: {0}")]
-pub(crate) struct AdmissionError(#[source] anyhow::Error);
-
-pub(crate) fn admit() -> anyhow::Result<()> {
-    access(true)
-        .map(|_| ())
-        .map_err(|error| AdmissionError(error).into())
-}
-
-fn access(commit: bool) -> anyhow::Result<Option<ChatMessage>> {
-    SESSION_MAIL
-        .try_with(|context| match context {
-            Some(context) => (context.delivery.lock().unwrap_or_else(|e| e.into_inner()))(commit),
-            None => Ok(None),
-        })
-        .unwrap_or(Ok(None))
-}
+use zeroclaw_kernel::agent::session_mail::SessionMailContext;
 
 impl RpcDispatcher {
     /// Mail deliberately supports only the same owner and alias (including the

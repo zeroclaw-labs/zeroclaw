@@ -73,7 +73,7 @@ RUN test -f /usr/lib/libunwind.so && ln -s libunwind.so /usr/lib/libgcc_s.so.1 |
 # Install npm dependencies (cached layer: only invalidated when package files change)
 # Also explicitly install the musl platform variant of lightningcss — npm's
 # optional-dependency resolver misdetects musl as glibc in StageX and skips it.
-RUN npm ci --prefix web && npm install --prefix web lightningcss-linux-$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/')-musl
+RUN npm ci --ignore-scripts --prefix web && npm install --ignore-scripts --prefix web lightningcss-linux-$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/')-musl
 
 # Fetch cargo dependencies (network allowed)
 RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \

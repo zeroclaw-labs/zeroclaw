@@ -1,5 +1,7 @@
 //! ZeroClaw API layer — trait definitions and shared types.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 pub mod a2a_wire;
 pub mod agent;
 pub mod asr;
@@ -14,6 +16,7 @@ pub mod hook;
 pub mod ingress;
 pub mod jsonrpc;
 pub mod lifecycle;
+pub mod local_file_diff;
 pub mod media;
 pub mod memory_traits;
 pub mod model_provider;
