@@ -1892,6 +1892,18 @@ fn extract_json_from_sse_text(resp_text: &str) -> Cow<'_, str> {
     Cow::Owned(joined.trim().to_string())
 }
 
+/// A JSON-RPC 2.0 response never carries a `method` field: a message with one
+/// is a notification or a server-initiated request. On HTTP/SSE streams such
+/// messages share the wire with replies, and because `JsonRpcResponse` keeps
+/// `id`/`result`/`error` optional they still deserialize into an id-less
+/// response that would steal the reply slot and fail the id check in
+/// `finish_response`. The response-reading paths must skip them, mirroring
+/// the stdio reader, which already drops them when it fails to match a
+/// pending request id.
+fn jsonrpc_message_has_method(value: &serde_json::Value) -> bool {
+    value.get("method").is_some()
+}
+
 fn parse_jsonrpc_response_text(resp_text: &str) -> Result<JsonRpcResponse> {
     let trimmed = resp_text.trim();
     if trimmed.is_empty() {
@@ -1904,7 +1916,14 @@ fn parse_jsonrpc_response_text(resp_text: &str) -> Result<JsonRpcResponse> {
         Cow::Borrowed(trimmed)
     };
 
-    let mcp_resp: JsonRpcResponse = serde_json::from_str(json_text.as_ref())
+    let value: serde_json::Value = serde_json::from_str(json_text.as_ref())
+        .with_context(|| format!("invalid JSON-RPC response: {}", resp_text))?;
+    if jsonrpc_message_has_method(&value) {
+        // A single-JSON body carrying a `method` is a notification or a
+        // server-initiated request; there is no reply to find behind it.
+        bail!("MCP server returned a JSON-RPC notification instead of a response");
+    }
+    let mcp_resp: JsonRpcResponse = serde_json::from_value(value)
         .with_context(|| format!("invalid JSON-RPC response: {}", resp_text))?;
     Ok(mcp_resp)
 }
@@ -1988,7 +2007,17 @@ async fn read_first_jsonrpc_from_sse_response(
                 continue;
             }
             let json_str = extract_json_from_sse_text(trimmed);
-            if let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(json_str.as_ref()) {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str.as_ref()) else {
+                continue;
+            };
+            // Notifications and server-initiated requests are not the reply to
+            // this request: skip them and keep scanning, without disturbing
+            // the byte and time budgets that keep running while reading. If
+            // no response follows, the usual no-reply error still surfaces.
+            if jsonrpc_message_has_method(&value) {
+                continue;
+            }
+            if let Ok(resp) = serde_json::from_value::<JsonRpcResponse>(value) {
                 return Ok(Some(resp));
             }
             continue;
@@ -2149,8 +2178,14 @@ impl SharedMcpTransportConn for SseTransport {
                             } else {
                                 Cow::Borrowed(trimmed)
                             };
-                        if let Ok(mcp_resp) =
-                            serde_json::from_str::<JsonRpcResponse>(json_str.as_ref())
+                        // A `method` body is not the reply to this request:
+                        // leave `got_direct` unset so the response is awaited
+                        // on the persistent SSE stream, like every other
+                        // non-response message.
+                        if let Ok(value) =
+                            serde_json::from_str::<serde_json::Value>(json_str.as_ref())
+                            && !jsonrpc_message_has_method(&value)
+                            && let Ok(mcp_resp) = serde_json::from_value::<JsonRpcResponse>(value)
                         {
                             got_direct = Some(mcp_resp);
                         }
@@ -3791,6 +3826,22 @@ mod tests {
         assert_eq!(resp.error.unwrap().code, -32601);
     }
 
+    #[test]
+    fn parse_jsonrpc_response_text_rejects_notification_body() {
+        // A JSON-RPC notification carries `method` and no `id`; it must never
+        // come back as the parsed reply. Regression for the reported bug: the
+        // notification deserialized into an all-None `JsonRpcResponse` and was
+        // returned, so the caller failed with an id mismatch instead of a
+        // clear no-response error.
+        let json = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{}}"#;
+        let err = parse_jsonrpc_response_text(json)
+            .expect_err("a notification body is not a response and must not parse as one");
+        assert!(
+            err.to_string().to_lowercase().contains("notification"),
+            "expected a notification-instead-of-response rejection, got: {err}"
+        );
+    }
+
     // ── create_transport factory ──────────────────────────────────────────────
 
     #[test]
@@ -3950,6 +4001,122 @@ mod tests {
         // known, so the request is back in the retryable pre-write phase.
         assert_eq!(lifecycle.outcome_unknown_epoch(), None);
         assert_eq!(lifecycle.pre_write_epoch(), Some(7));
+    }
+
+    // ── notification handling on HTTP/SSE response paths ─────────────────────
+
+    #[tokio::test]
+    async fn http_transport_sse_skips_notification_before_the_response() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // A compliant Streamable HTTP server may emit `notifications/*` events
+        // on the reply stream before the response. Regression for the reported
+        // bug: the notification deserialized into an id-less `JsonRpcResponse`
+        // and was returned as the answer, so `finish_response` rejected the
+        // call with an id mismatch instead of reading the real response.
+        let body = concat!(
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n",
+            "\n",
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n",
+            "\n",
+        );
+        let server = MockServer::start().await;
+        // `set_body_raw` keeps the event-stream Content-Type; `set_body_string`
+        // would overwrite it with `application/json` and send the request down
+        // the plain-JSON path instead of the SSE reader.
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .mount(&server)
+            .await;
+
+        let config = McpServerConfig {
+            name: "test-http".into(),
+            transport: McpTransport::Http,
+            url: Some(server.uri()),
+            ..Default::default()
+        };
+        let transport = HttpTransport::new(&config).expect("build transport");
+        let req = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+        let lifecycle = McpRequestLifecycle::uncoordinated(0);
+        let response = transport
+            .send_and_recv(&req, &lifecycle)
+            .await
+            .expect("the notification must be skipped and the real response returned");
+        assert_eq!(response.id, req.id);
+        assert_eq!(response.result, Some(serde_json::json!({"ok": true})));
+    }
+
+    #[tokio::test]
+    async fn http_transport_plain_notification_body_is_not_the_reply() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // A single-JSON reply body that carries a `method` is a notification,
+        // not the response to this request. It must be rejected as such
+        // instead of deserializing into an id-less response and failing the
+        // id check downstream.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{}}"#,
+            ))
+            .mount(&server)
+            .await;
+
+        let config = McpServerConfig {
+            name: "test-http".into(),
+            transport: McpTransport::Http,
+            url: Some(server.uri()),
+            ..Default::default()
+        };
+        let transport = HttpTransport::new(&config).expect("build transport");
+        let req = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+        let lifecycle = McpRequestLifecycle::uncoordinated(0);
+        let err = transport
+            .send_and_recv(&req, &lifecycle)
+            .await
+            .expect_err("a notification-only body must not pass for the reply");
+        assert!(
+            err.to_string().to_lowercase().contains("notification"),
+            "expected the notification-instead-of-response rejection, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_transport_sse_notification_only_stream_yields_no_response() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // A stream that carries only a notification has no reply in it: the
+        // notification is skipped and the transport reports the usual
+        // no-response error instead of an id mismatch.
+        let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .mount(&server)
+            .await;
+
+        let config = McpServerConfig {
+            name: "test-http".into(),
+            transport: McpTransport::Http,
+            url: Some(server.uri()),
+            ..Default::default()
+        };
+        let transport = HttpTransport::new(&config).expect("build transport");
+        let req = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+        let lifecycle = McpRequestLifecycle::uncoordinated(0);
+        let err = transport
+            .send_and_recv(&req, &lifecycle)
+            .await
+            .expect_err("a notification-only stream carries no reply");
+        assert!(
+            err.to_string().to_lowercase().contains("no response"),
+            "expected the no-response-in-stream error, got: {err}"
+        );
     }
 
     #[tokio::test]
