@@ -1,6 +1,7 @@
 //! Default [`SopRuntimePort`] implementation backed by `crate::sop`.
 
 use std::any::Any;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -16,7 +17,7 @@ use crate::ports::sop::{
 };
 
 use super::audit::SopAuditLogger;
-use super::engine::SopEngine;
+use super::engine::{OrphanedRunSettlement, SopEngine};
 use super::executor::QueuedSopAction;
 use super::types::{SopRunAction, SopStep, SopStepResult, SopStepStatus};
 
@@ -93,6 +94,49 @@ struct LiveStepContinuation {
     run_id: String,
     step_number: u32,
     started_at: String,
+    goal_settlement: Option<OrphanedRunSettlement>,
+}
+
+pub(super) fn settle_stopped_sop_work(
+    current: Option<(&Arc<Mutex<SopEngine>>, &str, OrphanedRunSettlement)>,
+    pending: &VecDeque<BoxedLiveSopAction>,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut diagnostics = Vec::new();
+    if let Some((engine, run_id, settlement)) = current {
+        seen.insert((Arc::as_ptr(engine) as usize, run_id.to_owned()));
+        let mut guard = engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(error) = guard.settle_orphaned_run(run_id, settlement) {
+            diagnostics.push(format!("Goal SOP cleanup for {run_id}: {error:#}"));
+        }
+    }
+    for action in pending {
+        let Some(queued) = action.downcast_ref::<QueuedSopAction>() else {
+            diagnostics.push("unexpected queued Goal SOP action payload".to_owned());
+            continue;
+        };
+        let (run_id, step) = match &queued.action {
+            SopRunAction::ExecuteStep { run_id, step, .. }
+            | SopRunAction::DeterministicStep { run_id, step, .. } => (run_id, step.number),
+            _ => continue,
+        };
+        if !seen.insert((Arc::as_ptr(&queued.engine) as usize, run_id.clone())) {
+            continue;
+        }
+        let mut guard = queued
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cleanup = guard
+            .goal_operation_stop_settlement(run_id, step, false)
+            .and_then(|kind| guard.settle_orphaned_run(run_id, kind));
+        if let Err(error) = cleanup {
+            diagnostics.push(format!("Goal SOP queued cleanup for {run_id}: {error:#}"));
+        }
+    }
+    diagnostics
 }
 
 struct DefaultSopRuntimePort;
@@ -224,6 +268,37 @@ impl SopRuntimePort for DefaultSopRuntimePort {
                 context,
                 execution_witness,
             } => {
+                let goal_settlement =
+                    if crate::goal_accounting::GoalForegroundContext::is_participating() {
+                        use zeroclaw_kernel::agent::turn::GoalToolPhaseIntegrityError;
+
+                        let mut guard = engine
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let settlement = guard
+                            .goal_operation_stop_settlement(&run_id, step.number, false)
+                            .map_err(|error| {
+                                error.context(GoalToolPhaseIntegrityError(
+                                    "live SOP action has no exact held cleanup binding",
+                                ))
+                            })?;
+                        if let Err(error) = guard.validate_goal_live_step(&run_id) {
+                            let mut error = error.context(GoalToolPhaseIntegrityError(
+                                "live SOP action lost its admitted revision",
+                            ));
+                            if let Err(cleanup_error) =
+                                guard.settle_orphaned_run(&run_id, settlement)
+                            {
+                                error = error.context(format!(
+                                    "Goal SOP cleanup for {run_id}: {cleanup_error:#}"
+                                ));
+                            }
+                            return Err(error);
+                        }
+                        Some(guard.goal_operation_stop_settlement(&run_id, step.number, true)?)
+                    } else {
+                        None
+                    };
                 let managed = match engine.lock() {
                     Ok(guard) => guard.has_execution_capability(),
                     Err(poisoned) => poisoned.into_inner().has_execution_capability(),
@@ -285,6 +360,7 @@ impl SopRuntimePort for DefaultSopRuntimePort {
                     run_id: run_id.clone(),
                     step_number,
                     started_at,
+                    goal_settlement,
                 });
 
                 Ok(LiveSopDirective::ExecuteStep(Box::new(
@@ -426,6 +502,7 @@ impl SopRuntimePort for DefaultSopRuntimePort {
             run_id,
             step_number,
             started_at,
+            goal_settlement: _,
         } = *cont;
 
         let completed_at = super::engine::now_iso8601();
@@ -458,6 +535,50 @@ impl SopRuntimePort for DefaultSopRuntimePort {
             audit,
             action: next_action,
         }))
+    }
+
+    fn stop_live_goal_queue(&self, pending: &VecDeque<BoxedLiveSopAction>) -> Vec<String> {
+        settle_stopped_sop_work(None, pending)
+    }
+
+    async fn stop_live_goal_step(
+        &self,
+        continuation: BoxedLiveSopAction,
+        outcome: LiveStepOutcome,
+        pending: VecDeque<BoxedLiveSopAction>,
+    ) -> Vec<String> {
+        let Ok(cont) = continuation.downcast::<LiveStepContinuation>() else {
+            let mut diagnostics = vec!["unexpected live Goal SOP step continuation".to_owned()];
+            diagnostics.extend(settle_stopped_sop_work(None, &pending));
+            return diagnostics;
+        };
+        let LiveStepContinuation {
+            engine,
+            run_audit,
+            run_id,
+            step_number,
+            started_at,
+            goal_settlement,
+            ..
+        } = *cont;
+        let diagnostics = if let Some(settlement) = goal_settlement {
+            settle_stopped_sop_work(Some((&engine, &run_id, settlement)), &pending)
+        } else {
+            let mut diagnostics = vec!["active Goal SOP step has no cleanup binding".to_owned()];
+            diagnostics.extend(settle_stopped_sop_work(None, &pending));
+            diagnostics
+        };
+        let step_result = SopStepResult {
+            step_number,
+            status: SopStepStatus::Failed,
+            output: outcome.output,
+            started_at,
+            completed_at: Some(super::engine::now_iso8601()),
+            effective_agent: outcome.effective_agent,
+            tool_calls: outcome.tool_calls,
+        };
+        super::executor::audit_sop_step(run_audit.as_deref(), &run_id, &step_result, None).await;
+        diagnostics
     }
 }
 
