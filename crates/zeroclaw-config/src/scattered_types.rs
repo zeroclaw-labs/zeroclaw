@@ -597,10 +597,12 @@ pub struct EmailConfig {
     #[serde(default)]
     pub smtp_username: Option<String>,
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     #[serde(default)]
     pub smtp_password: Option<String>,
     pub username: String,
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub password: String,
     /// From identity for outbound mail. Optional for the same reason as
     /// `smtp_host`: outbound sending requires both, and inbound-only channels
@@ -760,10 +762,13 @@ pub struct GmailPushConfig {
     pub label_filter: Vec<String>,
     #[serde(default)]
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_token: String,
     #[serde(default)]
     pub webhook_url: String,
     #[serde(default)]
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub webhook_secret: String,
 
     /// Tools excluded from this channel's tool spec. When set, these tools
@@ -806,6 +811,7 @@ pub struct ClawdTalkConfig {
     #[serde(default)]
     pub enabled: bool,
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub api_key: String,
     pub connection_id: String,
     pub from_number: String,
@@ -813,6 +819,7 @@ pub struct ClawdTalkConfig {
     pub allowed_destinations: Vec<String>,
     #[serde(default)]
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub webhook_secret: Option<String>,
 
     /// Tools excluded from this channel's tool spec. When set, these tools
@@ -875,6 +882,8 @@ pub struct VoiceCallConfig {
     #[serde(default)]
     pub model_provider: VoiceProvider,
     pub account_id: String,
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub auth_token: String,
     pub from_number: String,
     #[serde(default = "default_webhook_port")]
@@ -1114,5 +1123,24 @@ mod tests {
     #[test]
     fn thinking_level_default_is_medium() {
         assert_eq!(ThinkingLevel::default(), ThinkingLevel::Medium);
+    }
+
+    /// The exported schema marks these `#[secret]` fields `x-secret`, which the
+    /// generated config reference reads to show them as secrets.
+    #[cfg(feature = "schema-export")]
+    #[test]
+    fn voice_call_and_gmail_push_credentials_are_x_secret_in_the_schema() {
+        let voice = schemars::schema_for!(VoiceCallConfig).to_value();
+        assert_eq!(
+            voice["properties"]["auth_token"]["x-secret"],
+            serde_json::json!(true),
+            "channels.voice_call.<alias>.auth_token"
+        );
+        let gmail = schemars::schema_for!(GmailPushConfig).to_value();
+        assert_eq!(
+            gmail["properties"]["webhook_secret"]["x-secret"],
+            serde_json::json!(true),
+            "channels.gmail_push.<alias>.webhook_secret"
+        );
     }
 }

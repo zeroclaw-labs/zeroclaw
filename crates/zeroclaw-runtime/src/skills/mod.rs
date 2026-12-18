@@ -28,6 +28,17 @@ pub mod service;
 mod suggestions;
 pub mod testing;
 
+#[cfg(test)]
+mod agent_integration_tests;
+#[cfg(test)]
+mod delegate_integration_tests;
+#[cfg(test)]
+mod loop_integration_tests;
+#[cfg(test)]
+mod prompt_integration_tests;
+#[cfg(test)]
+mod scoped_integration_tests;
+
 pub use crate::ports::skills::{
     Skill, SkillSlashChoice, SkillSlashOption, SkillTool, SlashOptionKind,
     SlashOptionKindDescriptor, skills_prompt_mode_with_loader_fallback, slash_option_kinds,
@@ -515,22 +526,6 @@ pub fn load_skills_for_agent_from_config_audited(
         config,
         agent_alias,
     )
-}
-
-/// Load skills using explicit open-skills settings.
-pub fn load_skills_with_open_skills_settings(
-    workspace_dir: &Path,
-    open_skills_enabled: bool,
-    open_skills_dir: Option<&str>,
-    allow_scripts: bool,
-) -> Vec<Skill> {
-    load_skills_with_open_skills_config(
-        workspace_dir,
-        Some(open_skills_enabled),
-        open_skills_dir,
-        Some(allow_scripts),
-    )
-    .0
 }
 
 fn load_skills_with_open_skills_config(
