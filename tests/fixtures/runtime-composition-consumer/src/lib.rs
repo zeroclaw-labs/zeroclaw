@@ -470,7 +470,7 @@ mod tests {
             .nth(3)
             .unwrap()
             .to_path_buf();
-        let composition = root.join("crates/zeroclaw-runtime/src/composition.rs");
+        let composition = root.join("crates/zeroclaw-kernel/src/composition.rs");
         let source = std::fs::read_to_string(&composition).unwrap();
         for constructor in ["zeroclaw_providers::create_", "zeroclaw_memory::create_"] {
             assert!(
@@ -478,8 +478,7 @@ mod tests {
                 "composition.rs still constructs concrete capabilities via {constructor}"
             );
         }
-        for entry in
-            std::fs::read_dir(root.join("crates/zeroclaw-runtime/src/composition")).unwrap()
+        for entry in std::fs::read_dir(root.join("crates/zeroclaw-kernel/src/composition")).unwrap()
         {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_string_lossy();

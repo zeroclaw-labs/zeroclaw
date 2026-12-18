@@ -724,22 +724,6 @@ impl SessionStore {
 
     /// Publish a rehydrated session and bind the admitted prompt's cancel
     /// token to the new incarnation before the session becomes observable.
-    pub async fn insert_for_prompt(
-        &self,
-        id: String,
-        session: RpcSession,
-        cancel_generation: u64,
-    ) -> Result<(), &'static str> {
-        self.insert_for_prompt_authorized(
-            id,
-            session,
-            cancel_generation,
-            |_| Ok(()),
-            |message| message,
-        )
-        .await
-    }
-
     pub async fn insert_for_prompt_authorized<G, E>(
         &self,
         id: String,
