@@ -1378,6 +1378,7 @@ mod tests {
 
     #[test]
     fn elevation_wrapper_survives_policy_filter_that_blocks_raw_target() {
+        crate::install_default_ports();
         // The trust-boundary contract a SecurityPolicy blocking the
         // raw tool by name must keep it out of the model-visible registry,
         // while the skill's scoped wrapper — registered under the prefixed

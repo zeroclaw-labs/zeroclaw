@@ -1723,6 +1723,7 @@ tool-runtime-command-wait-failed = Failed to wait for runtime command: {$error}
 tool-runtime-command-docker-workspace-path = Failed to build runtime command: Failed to canonicalize Docker workspace path {$path}: {$cause}
 tool-runtime-command-docker-allowed-root = Failed to build runtime command: Failed to canonicalize Docker workspace root {$path}: {$cause}
 tool-file-read-error-pattern-not-allowed = Path not allowed by file_read allowed patterns: '{ $path }'
+tool-file-read-error-image = Binary image file detected ({ $kind }): { $path }. Use the read_image tool to view png, jpeg, webp, gif, and tiff, or image_info for metadata. Use encoding="base64" to read the raw bytes.
 
 # ── Shell tool failure labels (user-facing ToolComplete.error) ──
 tool-shell-exit-status = exit status { $code }

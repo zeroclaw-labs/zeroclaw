@@ -8,13 +8,17 @@
 pub use zeroclaw_i18n as i18n;
 pub use zeroclaw_infra::cli_input;
 
-pub mod identity;
-pub mod live_config_authority;
 pub use zeroclaw_infra::util;
+pub use zeroclaw_kernel::identity;
+pub use zeroclaw_kernel::live_config_authority;
 
-pub mod agent;
+// Re-export kernel modules from zeroclaw-kernel crate.
+// These modules now live in `crates/zeroclaw-kernel`; re-exports here preserve
+// existing `zeroclaw_runtime::*` paths so downstream crates and open PRs don't
+// churn on move days.
+pub use zeroclaw_kernel::agent;
 pub mod agent_lifecycle;
-pub mod announcement;
+pub use zeroclaw_kernel::announcement;
 // Re-export approval and security from zeroclaw-security crate.
 // The `approval` and `security` modules now live in `crates/zeroclaw-security`;
 // re-exports here preserve existing `crate::approval::*` / `crate::security::*`
@@ -24,7 +28,7 @@ pub use zeroclaw_security::approval;
 
 pub mod calendar;
 pub mod composition;
-pub mod control_plane;
+pub use zeroclaw_kernel::control_plane;
 // Re-export observability from zeroclaw-observability crate.
 // The `observability`, `process_stats`, and `cost` modules now live in
 // `crates/zeroclaw-observability`; re-exports here preserve the existing
@@ -39,14 +43,12 @@ pub mod doctor;
 pub mod enroll;
 pub use zeroclaw_infra::health;
 pub mod heartbeat;
-pub mod hooks;
+pub use zeroclaw_kernel::hooks;
+pub use zeroclaw_kernel::peers;
+pub use zeroclaw_kernel::platform;
+pub use zeroclaw_kernel::plugin_runtime;
+pub use zeroclaw_kernel::ports;
 pub use zeroclaw_providers::integrations;
-pub mod peers;
-pub mod platform;
-pub mod plugin_runtime;
-#[cfg(feature = "plugins-wasm")]
-pub(crate) mod plugin_state;
-pub mod ports;
 pub mod quickstart;
 pub use zeroclaw_memory::rag;
 pub mod relay;
@@ -57,11 +59,22 @@ pub use zeroclaw_security::security;
 pub use zeroclaw_service as service;
 pub mod skills;
 pub mod sop;
-pub mod subagent;
+pub use zeroclaw_kernel::subagent;
 pub mod tools;
 pub use zeroclaw_tools::verifiable_intent;
 pub use zeroclaw_tunnel as tunnel;
 
-pub use live_config_authority::{AgentExecutionCapability, LiveConfigAuthority};
+pub use zeroclaw_kernel::config_application;
+pub use zeroclaw_kernel::{AgentExecutionCapability, LiveConfigAuthority};
 
-pub mod config_application;
+/// Register the default `cron`, `skills`, and `sop` runtime ports with `zeroclaw-kernel`.
+///
+/// Registration is first-wins per port and is intended to be called once during
+/// process startup by the composition root (`zeroclaw::composition::install`),
+/// or by integration tests exercising full subsystem wiring through `zeroclaw-kernel`.
+pub fn install_default_ports() {
+    let _ = zeroclaw_kernel::ports::cron::register_cron_port(cron::default_cron_runtime_port());
+    let _ =
+        zeroclaw_kernel::ports::skills::register_skill_port(skills::default_skill_runtime_port());
+    let _ = zeroclaw_kernel::ports::sop::register_sop_port(sop::default_sop_runtime_port());
+}
