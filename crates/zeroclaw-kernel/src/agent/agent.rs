@@ -1853,7 +1853,8 @@ impl Agent {
     /// rebuilding (`try_apply_model_switch`, via `provider_switch_config`) and
     /// limit resolution (`context_limits_for_route`, via `config_generation`)
     /// then read one identical `Arc<Config>`, so dispatch, route identity, and
-    /// reported limits cannot straddle a mid-session `config/set`. Within a turn
+    /// reported limits cannot straddle a mid-session `config/set`. Memory
+    /// injection settings are rebuilt from the same generation. Within a turn
     /// the generation is stable. Direct ACP/WS agents intentionally have no
     /// live model source here: they remain wholly on their construction
     /// generation until reconnect instead of partially adopting a reload.
@@ -1867,6 +1868,16 @@ impl Agent {
             return;
         };
         let latest = Arc::new(live.read().clone());
+        // Memory injection is rebuilt from the same generation, the way the
+        // builder made it, so a reload that removes the external rerank
+        // endpoint or tightens its guard (`allow_private_endpoint`,
+        // `security.nat64_prefixes`) reaches this session's next turn.
+        self.memory_inject_cfg =
+            crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
+                &latest.memory,
+                latest.effective_memory_recall_limit(&self.agent_alias),
+                &latest.security.nat64_prefixes,
+            );
         if let Some(generation) = self.config_generation.as_ref() {
             *generation.write() = Arc::clone(&latest);
         }
@@ -21480,6 +21491,56 @@ model_provider = "custom.only"
                 rebuilt_limits.context_token_budget
             ),
             (8_000, 4_000)
+        );
+    }
+
+    /// A `config/set` that removes the external rerank endpoint reaches the
+    /// session's next turn: the memory settings are rebuilt at the turn
+    /// boundary, not kept from construction.
+    #[test]
+    fn config_set_removing_the_rerank_endpoint_reaches_the_next_turn() {
+        let mut startup = generation_config(200_000, "large-v1");
+        startup.memory.rerank_enabled = true;
+        startup.memory.rerank_strategy = "external".into();
+        startup.memory.external_rerank.endpoint = "https://rerank.example.test/v1/rerank".into();
+        startup.memory.external_rerank.allow_private_endpoint = true;
+        let live = zeroclaw_config::live::LiveConfig::new(startup.clone());
+
+        let mut agent = build_test_agent(
+            "custom.large",
+            "large-v1",
+            Some(ProviderSwitchConfig {
+                config: Some(Arc::new(live.snapshot())),
+                live_config: None,
+                live: Some(live.handle()),
+            }),
+        );
+        agent.memory_inject_cfg =
+            crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
+                &startup.memory,
+                startup.effective_memory_recall_limit(""),
+                &startup.security.nat64_prefixes,
+            );
+        let settings = agent
+            .memory_inject_cfg
+            .external_rerank
+            .clone()
+            .expect("the startup config sets an endpoint");
+        assert!(settings.allow_private_endpoint);
+
+        let mut reloaded = startup;
+        reloaded.memory.external_rerank.endpoint = String::new();
+        live.publish(live.next_revision().unwrap(), reloaded)
+            .unwrap();
+        assert!(
+            agent.memory_inject_cfg.external_rerank.is_some(),
+            "a turn already in flight keeps its generation"
+        );
+
+        agent.sync_config_generation();
+        assert!(
+            agent.memory_inject_cfg.external_rerank.is_none(),
+            "the next turn must not call the removed endpoint"
         );
     }
 
