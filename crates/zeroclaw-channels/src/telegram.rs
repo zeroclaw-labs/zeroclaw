@@ -183,55 +183,57 @@ fn telegram_retry_after(status: reqwest::StatusCode, body: &str) -> Option<Durat
     Some(Duration::from_secs(secs))
 }
 
-/// Whether a media request was rejected for its caption. Only a `Bad Request`
-/// whose description names the caption or its HTML entities qualifies; file
-/// and URL errors are left to the existing media/text fallbacks.
-fn telegram_caption_rejected(status: reqwest::StatusCode, body: &str) -> bool {
-    if status != reqwest::StatusCode::BAD_REQUEST {
-        return false;
+/// Classify a failed Bot API media send from the error its sender returned.
+///
+/// The public media senders keep their generic error contract, so the media
+/// dispatcher reads the embedded Bot API JSON to tell a flood wait and a
+/// caption rejection from other failures. Caption interpretation applies only
+/// when the request actually carried one.
+fn classify_telegram_media_error(error: anyhow::Error, captioned: bool) -> anyhow::Error {
+    let message = format!("{error:#}");
+    let parsed = message
+        .find('{')
+        .and_then(|start| serde_json::from_str::<serde_json::Value>(&message[start..]).ok());
+    if let Some(value) = parsed {
+        let error_code = value.get("error_code").and_then(serde_json::Value::as_u64);
+        let description = value
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let retry_after = value
+            .get("parameters")
+            .and_then(|parameters| parameters.get("retry_after"))
+            .and_then(serde_json::Value::as_u64)
+            .map(Duration::from_secs);
+        if error_code == Some(429)
+            || retry_after.is_some()
+            || description.contains("too many requests")
+        {
+            return anyhow::Error::new(TelegramRateLimited {
+                message,
+                retry_after,
+            });
+        }
+        if captioned
+            && matches!(error_code, None | Some(400))
+            && (description.contains("caption") || description.contains("entities"))
+        {
+            return anyhow::Error::new(TelegramCaptionRejected { message });
+        }
+        return error;
     }
-    let lower = body.to_ascii_lowercase();
-    lower.contains("caption") || lower.contains("entities")
-}
-
-/// Classify a failed media request into a caption rejection, a flood wait, or
-/// a generic failure, keeping the sender's original message for logs/tests.
-fn telegram_media_error(
-    status: reqwest::StatusCode,
-    body: &str,
-    message: String,
-    captioned: bool,
-) -> anyhow::Error {
-    if let Some(retry_after) = telegram_retry_after(status, body) {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("too many requests")
+        || lower.contains("retry_after")
+        || message.contains("\"error_code\":429")
+    {
         return anyhow::Error::new(TelegramRateLimited {
             message,
-            retry_after: Some(retry_after),
+            retry_after: None,
         });
     }
-    if captioned && telegram_caption_rejected(status, body) {
-        return anyhow::Error::new(TelegramCaptionRejected { message });
-    }
-    anyhow::Error::msg(message)
-}
-
-/// Turn a non-success Bot API media response into the typed failure callers
-/// need to decide between a caption retry, a flood-wait stop, and a fallback.
-async fn check_telegram_media_response(
-    resp: reqwest::Response,
-    message_prefix: &str,
-    captioned: bool,
-) -> anyhow::Result<()> {
-    if resp.status().is_success() {
-        return Ok(());
-    }
-    let status = resp.status();
-    let body = resp.text().await?;
-    Err(telegram_media_error(
-        status,
-        &body,
-        format!("{message_prefix}: {body}"),
-        captioned,
-    ))
+    error
 }
 
 /// Result of one logical `sendMessage` call after rate-limit handling.
@@ -8220,8 +8222,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .send()
             .await?;
 
-        check_telegram_media_response(resp, &format!("{method} by URL failed"), caption.is_some())
-            .await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await?;
+            anyhow::bail!("{method} by URL failed: {err}");
+        }
 
         ::zeroclaw_log::record!(
             INFO,
@@ -8265,6 +8269,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                         .await
                 }
             };
+            let result =
+                result.map_err(|err| classify_telegram_media_error(err, caption.is_some()));
 
             // If sending media by URL failed (e.g. Telegram can't fetch the URL,
             // wrong content type, etc.), fall back to sending the URL as a text link
@@ -8330,7 +8336,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         .await
         .map_err(|e| anyhow::Error::msg(format!("attachment read task failed: {e}")))??;
 
-        match attachment.kind {
+        let result = match attachment.kind {
             TelegramAttachmentKind::Image => {
                 self.send_photo_bytes(chat_id, thread_id, opened.bytes, &opened.file_name, caption)
                     .await
@@ -8381,7 +8387,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 )
                 .await
             }
-        }
+        };
+        result.map_err(|err| classify_telegram_media_error(err, caption.is_some()))
     }
 
     async fn send_media_bytes(
@@ -8414,12 +8421,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .send()
             .await?;
 
-        check_telegram_media_response(
-            resp,
-            &format!("Telegram {api_method} failed"),
-            caption.is_some(),
-        )
-        .await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await?;
+            anyhow::bail!("Telegram {api_method} failed: {err}");
+        }
 
         ::zeroclaw_log::record!(
             INFO,
@@ -8647,8 +8652,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .send()
             .await?;
 
-        check_telegram_media_response(resp, "Telegram sendDocument failed", caption.is_some())
-            .await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await?;
+            anyhow::bail!("Telegram sendDocument failed: {err}");
+        }
 
         ::zeroclaw_log::record!(
             INFO,
@@ -8690,8 +8697,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .send()
             .await?;
 
-        check_telegram_media_response(resp, "Telegram sendDocument failed", caption.is_some())
-            .await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await?;
+            anyhow::bail!("Telegram sendDocument failed: {err}");
+        }
 
         ::zeroclaw_log::record!(
             INFO,
@@ -8738,7 +8747,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .send()
             .await?;
 
-        check_telegram_media_response(resp, "Telegram sendPhoto failed", caption.is_some()).await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await?;
+            anyhow::bail!("Telegram sendPhoto failed: {err}");
+        }
 
         ::zeroclaw_log::record!(
             INFO,
@@ -8780,7 +8792,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .send()
             .await?;
 
-        check_telegram_media_response(resp, "Telegram sendPhoto failed", caption.is_some()).await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await?;
+            anyhow::bail!("Telegram sendPhoto failed: {err}");
+        }
 
         ::zeroclaw_log::record!(
             INFO,
@@ -8827,7 +8842,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .send()
             .await?;
 
-        check_telegram_media_response(resp, "Telegram sendVideo failed", caption.is_some()).await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await?;
+            anyhow::bail!("Telegram sendVideo failed: {err}");
+        }
 
         ::zeroclaw_log::record!(
             INFO,
@@ -8874,7 +8892,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .send()
             .await?;
 
-        check_telegram_media_response(resp, "Telegram sendAudio failed", caption.is_some()).await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await?;
+            anyhow::bail!("Telegram sendAudio failed: {err}");
+        }
 
         ::zeroclaw_log::record!(
             INFO,
@@ -8921,7 +8942,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .send()
             .await?;
 
-        check_telegram_media_response(resp, "Telegram sendVoice failed", caption.is_some()).await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await?;
+            anyhow::bail!("Telegram sendVoice failed: {err}");
+        }
 
         ::zeroclaw_log::record!(
             INFO,
@@ -8961,12 +8985,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .send()
             .await?;
 
-        check_telegram_media_response(
-            resp,
-            "Telegram sendDocument by URL failed",
-            caption.is_some(),
-        )
-        .await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await?;
+            anyhow::bail!("Telegram sendDocument by URL failed: {err}");
+        }
 
         ::zeroclaw_log::record!(
             INFO,
@@ -9006,8 +9028,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .send()
             .await?;
 
-        check_telegram_media_response(resp, "Telegram sendPhoto by URL failed", caption.is_some())
-            .await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await?;
+            anyhow::bail!("Telegram sendPhoto by URL failed: {err}");
+        }
 
         ::zeroclaw_log::record!(
             INFO,
