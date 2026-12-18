@@ -452,8 +452,26 @@ pub trait SkillRuntimePort: Send + Sync {
     /// Post-turn automatic skill creation from execution history.
     async fn maybe_create_skill_from_turn(&self, request: SkillCreationRequest<'_>);
 
+    /// Create a skill while preserving an owned execution error, if supported.
+    async fn try_create_skill_from_turn(
+        &self,
+        request: SkillCreationRequest<'_>,
+    ) -> anyhow::Result<()> {
+        self.maybe_create_skill_from_turn(request).await;
+        Ok(())
+    }
+
     /// Post-turn automatic skill review/improvement.
     async fn maybe_review_skills_after_turn(&self, request: SkillReviewRequest<'_>);
+
+    /// Review skills while preserving an owned execution error, if supported.
+    async fn try_review_skills_after_turn(
+        &self,
+        request: SkillReviewRequest<'_>,
+    ) -> anyhow::Result<()> {
+        self.maybe_review_skills_after_turn(request).await;
+        Ok(())
+    }
 }
 
 /// Fail-closed no-op implementation used when no skills subsystem is installed.

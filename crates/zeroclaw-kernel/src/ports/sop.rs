@@ -304,6 +304,9 @@ pub fn drain_step_calls(sink: &StepCallSink) -> Vec<StepToolCall> {
 /// Type-erased live SOP action queued by SOP tools during a turn.
 pub type BoxedLiveSopAction = Box<dyn Any + Send>;
 
+/// An owner-bound stop settlement for a live step; only its port can consume it.
+pub type LiveSopStopTicket = Box<dyn Any + Send>;
+
 /// Per-turn queue capturing live SOP actions emitted by SOP tools.
 pub type LiveActionQueue = Arc<Mutex<VecDeque<BoxedLiveSopAction>>>;
 
@@ -428,6 +431,39 @@ pub trait SopRuntimePort: Send + Sync {
         continuation: BoxedLiveSopAction,
         outcome: LiveStepOutcome,
     ) -> Result<BoxedLiveSopAction>;
+
+    /// Bind Goal cleanup before polling an action. On rejection, the port must
+    /// settle any bound unstarted step and the remaining queue before returning.
+    fn prepare_goal_live_action(
+        &self,
+        _action: &BoxedLiveSopAction,
+        _pending: &VecDeque<BoxedLiveSopAction>,
+    ) -> Result<Option<LiveSopStopTicket>> {
+        anyhow::bail!("SOP port does not support Goal-owned live actions")
+    }
+
+    /// Discharge Goal-owned actions without invoking ordinary retry or Goto.
+    /// Report every failed settlement; an empty diagnostic list certifies cleanup.
+    fn settle_goal_live_actions(
+        &self,
+        current: Option<(LiveSopStopTicket, bool)>,
+        pending: &VecDeque<BoxedLiveSopAction>,
+    ) -> Vec<String> {
+        if current.is_none() && pending.is_empty() {
+            Vec::new()
+        } else {
+            vec!["SOP port does not support Goal stop settlement".into()]
+        }
+    }
+
+    /// Audit a failed step after settlement without advancing its run.
+    async fn audit_goal_live_stop(
+        &self,
+        _continuation: BoxedLiveSopAction,
+        _outcome: LiveStepOutcome,
+    ) -> Result<()> {
+        anyhow::bail!("SOP port does not support Goal stop audit")
+    }
 }
 
 /// First-party SOP tool names always owned by [`SopRuntimePort`].
