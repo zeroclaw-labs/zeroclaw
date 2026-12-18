@@ -1455,6 +1455,7 @@ pub async fn run_gateway_with_plugin_webhooks(
     daemon_authority: Option<zeroclaw_runtime::daemon::DaemonInboundAuthority>,
     supervision: GatewaySupervision,
 ) -> Result<()> {
+    zeroclaw_runtime::install_default_ports();
     let GatewaySupervision {
         readiness,
         plugin_webhooks,

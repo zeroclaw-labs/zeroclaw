@@ -48,7 +48,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/agent/**"
-          - "crates/zeroclaw-runtime/src/agent/**"
+          - "crates/zeroclaw-kernel/src/agent/**"
 
 "channel":
   - changed-files:
@@ -333,6 +333,7 @@
 "runtime":
   - changed-files:
       - any-glob-to-any-file:
+          - "crates/zeroclaw-kernel/src/**"
           - "crates/zeroclaw-runtime/src/**"
 
 "runtime:wasm":
@@ -497,13 +498,13 @@
 "tool:delegate":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/tools/delegate.rs"
+          - "crates/zeroclaw-kernel/src/tools/delegate.rs"
 
 "tool:file":
   - changed-files:
       - any-glob-to-any-file:
           - "crates/zeroclaw-tools/src/file_edit.rs"
-          - "crates/zeroclaw-runtime/src/tools/file_read.rs"
+          - "crates/zeroclaw-kernel/src/tools/file_read.rs"
           - "crates/zeroclaw-tools/src/file_write.rs"
           - "crates/zeroclaw-tools/src/glob_search.rs"
           - "crates/zeroclaw-tools/src/content_search.rs"
@@ -542,7 +543,7 @@
 "tool:shell":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/tools/shell.rs"
+          - "crates/zeroclaw-kernel/src/tools/shell.rs"
           - "crates/zeroclaw-gateway/src/node_tool.rs"
           - "crates/zeroclaw-tools/src/cli_discovery.rs"
 
@@ -567,7 +568,7 @@
 "tool:security":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/zeroclaw-runtime/src/tools/security_ops.rs"
+          - "crates/zeroclaw-kernel/src/tools/security_ops.rs"
           - "crates/zeroclaw-tools/src/verifiable_intent_tool.rs"
           - "crates/zeroclaw-tools/src/verifiable_intent/**"
 

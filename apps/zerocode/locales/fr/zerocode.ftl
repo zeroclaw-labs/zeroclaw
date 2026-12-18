@@ -22,7 +22,6 @@ zc-sidebar-title = Agents
 zc-dock-header = Dock { $side }
 zc-dock-side-left = gauche
 zc-dock-side-right = droite
-zc-dock-switch-side = [↔]
 zc-dock-setting-sessions = Visibilité des sessions
 zc-dock-setting-side = Côté du dock
 zc-dock-setting-width = Largeur du dock

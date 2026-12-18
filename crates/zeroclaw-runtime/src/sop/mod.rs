@@ -25,6 +25,13 @@ pub mod trigger_source;
 pub mod types;
 pub mod wire;
 
+#[cfg(test)]
+mod agent_integration_tests;
+#[cfg(test)]
+mod loop_integration_tests;
+#[cfg(test)]
+mod turn_reassembly_tests;
+
 pub(crate) use port::default_sop_runtime_port;
 pub use tools::{sop_advance, sop_approve, sop_execute, sop_list, sop_status, sop_workshop};
 
@@ -368,7 +375,7 @@ struct AuthoringLock {
     _file: std::fs::File,
 }
 
-/// Serialize every write to a SOP root: create, save, delete, and rename.
+/// Serialize creation, saves, deletions, renames, and proposal application in a SOP root.
 ///
 /// Each of those is a multi-step read-modify-write over a SOP directory, and
 /// the daemon runs them concurrently. Independent RPC connections each get
