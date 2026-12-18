@@ -120,6 +120,7 @@ pub use zeroclaw_tools::proxy_config::ProxyConfigTool;
 #[cfg(feature = "tools-external")]
 pub use zeroclaw_tools::pushover::PushoverTool;
 pub use zeroclaw_tools::reaction::ReactionTool;
+pub use zeroclaw_tools::read_image::ReadImageTool;
 #[cfg(feature = "tool-project-intel")]
 pub use zeroclaw_tools::report_template_tool::ReportTemplateTool;
 #[cfg(feature = "tools-external")]
@@ -3050,6 +3051,14 @@ fn all_tools_with_runtime_on_thread(
         "image_info",
         Arc::new(RateLimitedTool::new(
             PathGuardedTool::new(ImageInfoTool::new(security.clone()), security.clone()),
+            security.clone(),
+        ))
+    );
+
+    register_tool!(
+        "read_image",
+        Arc::new(RateLimitedTool::new(
+            PathGuardedTool::new(ReadImageTool::new(security.clone()), security.clone()),
             security.clone(),
         ))
     );

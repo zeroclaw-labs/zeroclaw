@@ -59,7 +59,7 @@ fn dependency_boundary() {
     let package = |name: &str| packages.iter().find(|p| p["name"] == name).unwrap();
     let consumer = package("runtime-composition-consumer");
     let permitted: BTreeSet<&str> = [
-        "zeroclaw-runtime",
+        "zeroclaw-kernel",
         "zeroclaw-api",
         "zeroclaw-config",
         "anyhow",
@@ -84,18 +84,50 @@ fn dependency_boundary() {
                 .any(|v| v == "test-util"),
             "consumer enabled private test-util"
         );
-        if name == "zeroclaw-runtime" {
+        if name == "zeroclaw-kernel" {
             assert_eq!(
                 dependency["uses_default_features"], false,
-                "consumer must prove the public runtime contract alone"
+                "consumer must prove the public kernel contract alone"
             );
         }
     }
+    // The direct-edge policy below is not enough: a new intermediate crate must
+    // not pull the transitional holding crate back into the kernel either.
+    let tree = Command::new(env!("CARGO"))
+        .current_dir(&root)
+        .args([
+            "tree",
+            "--offline",
+            "--locked",
+            "-p",
+            "zeroclaw-kernel",
+            "--edges",
+            "normal,build",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+        ])
+        .output()
+        .expect("Cargo dependency tree must run");
+    assert!(
+        tree.status.success(),
+        "Cargo tree failed: {}",
+        String::from_utf8_lossy(&tree.stderr)
+    );
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    assert!(
+        !tree
+            .lines()
+            .any(|line| line.starts_with("zeroclaw-runtime ")),
+        "kernel dependency closure includes the transitional holding crate"
+    );
+
     let policy: Value =
         serde_json::from_str(include_str!("../retained-dependencies.json")).unwrap();
-    let runtime = package("zeroclaw-runtime");
+    let kernel = package("zeroclaw-kernel");
     let mut observed = BTreeMap::<String, BTreeSet<String>>::new();
-    for dependency in runtime["dependencies"].as_array().unwrap() {
+    for dependency in kernel["dependencies"].as_array().unwrap() {
         let name = dependency["name"].as_str().unwrap();
         if !name.starts_with("zeroclaw-") || dependency["kind"] == "dev" {
             continue;
@@ -104,7 +136,7 @@ fn dependency_boundary() {
         let retained = &policy[kind][name];
         assert!(
             retained.is_object(),
-            "unapproved runtime {kind} dependency {name}"
+            "unapproved kernel {kind} dependency {name}"
         );
         let owner = retained["owner"].as_str().unwrap();
         assert!(
@@ -193,7 +225,7 @@ fn dependency_boundary() {
     );
 
     // Concrete provider and memory construction moved to the application crate.
-    // The runtime composition module may register a factory; it must not build
+    // The kernel composition module may register a factory; it must not build
     // those capabilities itself. The test-only historical recipe is excluded.
     let composition =
         std::fs::read_to_string(root.join("crates/zeroclaw-kernel/src/composition.rs")).unwrap();

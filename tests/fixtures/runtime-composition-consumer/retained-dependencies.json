@@ -17,21 +17,9 @@
       "owner": "crates/zeroclaw-kernel/src/agent/agent.rs",
       "reason": "Existing ACP session persistence and key-free filesystem/HTTP support; the session lifecycle owns those handles."
     },
-    "zeroclaw-tls": {
-      "owner": "crates/zeroclaw-runtime/src/lib.rs",
-      "reason": "Existing runtime network clients use the shared TLS provider; no adapter selection authority is supplied by this edge."
-    },
-    "zeroclaw-relay-proto": {
-      "owner": "crates/zeroclaw-runtime/src/relay.rs",
-      "reason": "Existing daemon relay bridge imports control/data framing, connection-window and rate-limit types at crates/zeroclaw-runtime/src/relay.rs:34. The relay bridge and its connection/cancellation lifecycle remain runtime-owned."
-    },
     "zeroclaw-rpc-proto": {
-      "owner": "crates/zeroclaw-runtime/src/rpc/types.rs",
-      "reason": "The daemon RPC wire contract moved out of the runtime: rpc/types.rs:12 re-exports its request, response and notification types, and rpc/dispatch.rs:42 re-exports Method, RPC_PROTOCOL_VERSION and the notification names, so runtime::rpc paths keep resolving. The crate is serde data with no runtime dependency; dispatch, method authorization, transports and session state stay runtime-owned, and the edge supplies no adapter selection authority."
-    },
-    "zeroclaw-commands": {
-      "owner": "crates/zeroclaw-runtime/src/rpc/dispatch.rs",
-      "reason": "Existing RPC command catalogue imports CommandSurface and commands_for_surface at crates/zeroclaw-runtime/src/rpc/dispatch.rs:34 and projects the TUI catalogue into InitializeResult at :3707. This catalogue owner is distinct from provider/memory/tool selection."
+      "owner": "crates/zeroclaw-kernel/src/config_application.rs",
+      "reason": "Config application results use the shared RPC protocol data types for revision and status projection; transport and session orchestration remain outside the kernel."
     },
     "zeroclaw-log": {
       "owner": "crates/zeroclaw-kernel/src/agent/turn/mod.rs",
@@ -39,19 +27,15 @@
     },
     "zeroclaw-providers": {
       "owner": "crates/zeroclaw-kernel/src/agent/agent.rs",
-      "reason": "The application owns default provider selection. This edge remains for the config-snapshot switch recipe, doctor and quickstart probes, and vision-route fallback for turns not built from a provider source. Generic capability entries must never invoke these constructors."
+      "reason": "The kernel uses provider integration metadata, routing and multimodal helpers and retains legacy provider construction paths; supplied-capability entry points must not select concrete providers."
     },
     "zeroclaw-memory": {
-      "owner": "crates/zeroclaw-runtime/src/daemon/mod.rs",
-      "reason": "The application owns default memory selection. This edge remains for daemon heartbeat stores, SOP engine memory, and legacy adapters that still open a store directly. Generic supplied-memory requests must use MemorySource."
+      "owner": "crates/zeroclaw-kernel/src/tools/mod.rs",
+      "reason": "The native registry uses memory backends and knowledge-graph integration; supplied-memory requests must use MemorySource and cannot fall back to a concrete constructor."
     },
     "zeroclaw-tools": {
       "owner": "crates/zeroclaw-kernel/src/tools/mod.rs",
       "reason": "The compatibility native registry owns host-coupled tool handles and the existing tier1/tier2 tools; ScopedToolRegistry owns policy/MCP/skill filtering. Generic supplied-tool requests must not invoke the native factory. Application composition owns default adapter selection; retention cannot justify constructing native tools on the consumer path."
-    },
-    "zeroclaw-sop-graph": {
-      "owner": "crates/zeroclaw-runtime/src/sop/mod.rs",
-      "reason": "Existing SOP graph/state definitions owned by the SOP engine; no additional composition capability."
     },
     "zeroclaw-plugins": {
       "owner": "crates/zeroclaw-kernel/src/tools/mod.rs",
@@ -61,33 +45,21 @@
       "owner": "crates/zeroclaw-kernel/src/agent/turn/mod.rs",
       "reason": "Canonical native/text tool-call parser used by the real engine."
     },
-    "zeroclaw-macros": {
-      "owner": "crates/zeroclaw-runtime/src/lib.rs",
-      "reason": "Existing compile-time attribution/registration helpers used by runtime-owned agent and tools; no concrete adapter selection or runtime policy cache."
-    },
     "zeroclaw-i18n": {
       "owner": "crates/zeroclaw-i18n/src/lib.rs",
-      "reason": "Extracted i18n module (Fluent locale table, CLI/tool catalog loading, localization helpers) moved from zeroclaw-runtime; the runtime re-exports it as i18n for backward compatibility and channels/gateway depend on it directly for forward decoupling."
+      "reason": "The kernel re-exports the extracted Fluent catalogs and localization helpers for its user-facing agent and tool messages."
     },
     "zeroclaw-observability": {
       "owner": "crates/zeroclaw-observability/src/observability/mod.rs",
-      "reason": "Extracted observability module (observer traits, event bus, Prometheus/OTel/log backends, cost tracking, process-stats sampling) moved from zeroclaw-runtime; the runtime re-exports it for backward compatibility and channels/gateway depend on it directly for forward decoupling."
+      "reason": "The kernel re-exports the extracted observability and cost modules used by agent turns, event projection, and accounting."
     },
     "zeroclaw-security": {
       "owner": "crates/zeroclaw-security/src/security/mod.rs",
-      "reason": "Extracted security and approval modules (OS sandboxes, audit logging, inbound auth providers, certificate ledger, leak/prompt-injection defense, ingress policy, OTP/estop, tool approval) moved from zeroclaw-runtime; the runtime re-exports them for backward compatibility and channels/gateway depend on them directly for forward decoupling."
+      "reason": "The kernel re-exports extracted security and approval modules for execution policy, audit, and operator approval."
     },
     "zeroclaw-service": {
       "owner": "crates/zeroclaw-service/src/lib.rs",
-      "reason": "Extracted OS service management module (systemd, launchd, OpenRC, Windows Task Scheduler, and Windows spawn-failure guard) moved from zeroclaw-runtime; the runtime re-exports it as service for backward compatibility."
-    },
-    "zeroclaw-tunnel": {
-      "owner": "crates/zeroclaw-tunnel/src/lib.rs",
-      "reason": "Extracted tunnel providers (Cloudflare, Tailscale, ngrok, Pinggy, OpenVPN, custom, and raw TCP passthrough publication) moved from zeroclaw-runtime; the runtime re-exports it as tunnel for backward compatibility and zeroclaw-gateway depends on it directly."
-    },
-    "zeroclaw-kernel": {
-      "owner": "crates/zeroclaw-kernel/src/lib.rs",
-      "reason": "Extracted execution kernel (agent, turn engine, composition, control plane, hooks, live config authority, platform, plugin runtime, ports, subagent, and core tools) moved from zeroclaw-runtime; the runtime re-exports it for backward compatibility while subsystem crates are extracted."
+      "reason": "The kernel re-exports service process helpers used by the native tool and subprocess execution paths."
     }
   },
   "build": {}
