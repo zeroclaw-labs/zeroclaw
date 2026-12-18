@@ -1188,6 +1188,26 @@ impl SessionStore {
         effect(sessions.get_mut(id))
     }
 
+    /// Judge the source and target under the same session-map lock before an
+    /// injected prompt can mutate the target; ordinary prompts have no source.
+    pub(crate) async fn with_prompt_session_effect<R>(
+        &self,
+        target: &str,
+        source: Option<&str>,
+        effect: impl FnOnce(Option<&RpcSession>, Option<&mut RpcSession>) -> R,
+    ) -> R {
+        let mut sessions = self.sessions.lock().await;
+        if let Some(source) = source {
+            if source == target {
+                return effect(None, None);
+            }
+            let [origin, receiver] = sessions.get_disjoint_mut([source, target]);
+            effect(origin.map(|session| &*session), receiver)
+        } else {
+            effect(None, sessions.get_mut(target))
+        }
+    }
+
     pub async fn get_generation(&self, id: &str) -> Option<u64> {
         self.sessions.lock().await.get(id).map(|s| s.generation)
     }

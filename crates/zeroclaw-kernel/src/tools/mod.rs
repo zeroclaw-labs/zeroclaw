@@ -2323,7 +2323,7 @@ fn all_tools_with_runtime_on_thread(
         capability_slots.push(tool.capabilities_slot());
         Arc::new(tool)
     });
-    if session_prompts {
+    if session_prompts && root_config.has_session_prompt_grant(agent_alias) {
         register_tool!(
             "sessions_prompt",
             Arc::new(zeroclaw_tools::sessions_prompt::SessionsPromptTool::new(

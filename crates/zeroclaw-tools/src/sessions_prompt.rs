@@ -248,10 +248,8 @@ pub async fn run_sessions_prompt(
         )));
     };
 
-    // Inside an injected turn, the session that sent the prompt is blocked
-    // on this turn's result: that result is the reply path, and the origin
-    // cannot become idle before this turn ends.
-    if current_injected_from_session().as_deref() == Some(session_id.as_str()) {
+    // Injected turns cannot start another prompt, including in a third session.
+    if let Some(origin) = current_injected_from_session() {
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
@@ -259,13 +257,13 @@ pub async fn run_sessions_prompt(
                 .with_attrs(::serde_json::json!({
                     "session_id": session_id,
                     "caller_alias": caller_alias,
-                    "reason": "target is the injecting session of the current turn",
+                    "reason": "an injected turn cannot prompt another session",
                 })),
             "sessions_prompt refused: reply by finishing the turn"
         );
         return Ok(failure(tool_msg_with_args(
             "tool-sessions-prompt-error-origin",
-            &[("session_id", &session_id)],
+            &[("session_id", &origin)],
         )));
     }
 
@@ -462,7 +460,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn other_sessions_are_still_reachable_from_an_injected_turn() {
+    async fn third_session_is_also_refused_from_an_injected_turn() {
         let captured = Arc::new(Mutex::new(None));
         let hook = capture_hook(
             Arc::clone(&captured),
@@ -481,9 +479,8 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(result.success, "{:?}", result.error);
-        let (session_id, _, _) = captured.lock().unwrap().take().expect("hook must run");
-        assert_eq!(session_id, "third-sess");
+        assert!(!result.success);
+        assert!(captured.lock().unwrap().is_none());
     }
 
     #[tokio::test]

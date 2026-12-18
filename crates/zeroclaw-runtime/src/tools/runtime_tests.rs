@@ -661,14 +661,15 @@ async fn registered_sop_tools_persist_audit_trail() {
 /// placeholder credentials, and the MCP registry is a test stub whose one
 /// server is never contacted.
 async fn maximal_registry_names(tmp: &TempDir) -> std::collections::BTreeSet<String> {
-    maximal_registry_names_for(tmp, true).await
+    maximal_registry_names_for(tmp, true, true).await
 }
 
-/// The maximal registry, built for an RPC session agent when
-/// `session_prompts` is set and for any other entry point otherwise.
+/// The maximal registry for an RPC or non-RPC entry point, with or without
+/// an explicit per-agent session-prompt grant.
 async fn maximal_registry_names_for(
     tmp: &TempDir,
     session_prompts: bool,
+    prompt_granted: bool,
 ) -> std::collections::BTreeSet<String> {
     use zeroclaw_config::schema::{
         DiscordConfig, McpBundleConfig, McpServerConfig, McpTransport, Microsoft365Config,
@@ -787,6 +788,11 @@ async fn maximal_registry_names_for(
             enabled: true,
             model_provider: "openai.inventory".into(),
             mcp_bundles: vec!["inventory".into()],
+            session_prompt_targets: if prompt_granted {
+                vec!["test-agent".into()]
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         },
     );
@@ -868,18 +874,20 @@ async fn maximal_registry_names_for(
         .collect()
 }
 
-/// `sessions_prompt` needs the session prompt runner that only RPC turns
-/// carry, so only an RPC session agent's registry offers it.
+/// Both the RPC entry point and an explicit grant are necessary for offering the tool.
 #[tokio::test]
-async fn only_rpc_session_registries_offer_sessions_prompt() {
+async fn only_granted_rpc_session_registries_offer_sessions_prompt() {
     let tmp = TempDir::new().unwrap();
     assert!(
-        maximal_registry_names_for(&tmp, true)
+        maximal_registry_names_for(&tmp, true, true)
             .await
             .contains("sessions_prompt")
     );
     let tmp = TempDir::new().unwrap();
-    let other = maximal_registry_names_for(&tmp, false).await;
+    let default_off = maximal_registry_names_for(&tmp, true, false).await;
+    assert!(!default_off.contains("sessions_prompt"), "{default_off:?}");
+    let tmp = TempDir::new().unwrap();
+    let other = maximal_registry_names_for(&tmp, false, true).await;
     assert!(
         other.contains("sessions_send"),
         "positive control: {other:?}"
