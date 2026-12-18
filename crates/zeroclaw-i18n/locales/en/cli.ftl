@@ -657,7 +657,10 @@ cli-sop-steps = {"  "}Steps:
 cli-sop-step-tools = Tools: {$tools}
 
 # ── memory (zeroclaw memory) ──
+cli-memory-reindex-about = Rebuild memory indexes and fill missing embeddings
+cli-memory-reindex-long-about = Rebuild memory indexes and fill missing embeddings. The count includes only successful updates. Check warnings for failed requests and retry when the provider is available.
 cli-memory-reindexing = Reindexing memory backend...
+cli-memory-reindex-zero = FTS rebuilt. Re-embedded 0 entries.
 cli-memory-none = No memory entries found.
 cli-memory-none-at-offset = No entries at offset {$offset} (total: {$total}).
 cli-memory-next-page = Use --offset {$offset} to see the next page.
