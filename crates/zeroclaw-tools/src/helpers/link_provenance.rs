@@ -64,10 +64,26 @@ pub fn link_key(url: &Url) -> Option<String> {
 
 const TRAILING_PUNCTUATION: &[char] = &['.', ',', ';', ':', '!', '?', '\'', '"'];
 
+/// Parentheses may be part of a path (`/wiki/Rust_(programming_language)`);
+/// [`trim_link_end`] drops a closing one that only ends the surrounding text.
 static ABSOLUTE_LINK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(?:https?://|www\.)[^\s<>"'`()\[\]{}]+"#)
+    Regex::new(r#"(?i)\b(?:https?://|www\.)[^\s<>"'`\[\]{}]+"#)
         .expect("absolute link regex must compile")
 });
+
+/// Drop trailing punctuation, and a closing parenthesis with no opening one
+/// in the link, as in `(see https://a.example/x)` or a Markdown
+/// `[text](https://a.example/x)`. Balanced pairs stay.
+fn trim_link_end(mut candidate: &str) -> &str {
+    loop {
+        candidate = candidate.trim_end_matches(TRAILING_PUNCTUATION);
+        let unbalanced = candidate.matches(')').count() > candidate.matches('(').count();
+        match candidate.strip_suffix(')') {
+            Some(shorter) if unbalanced => candidate = shorter,
+            _ => return candidate,
+        }
+    }
+}
 
 /// A relative reference. After `]` any target counts, as in a Markdown link
 /// (`[text](chapter "title")`). In bare parentheses, where `nanohtml2text`
@@ -92,7 +108,7 @@ static BARE_DOMAIN: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 fn parse_absolute(candidate: &str) -> Option<Url> {
-    let candidate = candidate.trim_end_matches(TRAILING_PUNCTUATION);
+    let candidate = trim_link_end(candidate);
     if candidate
         .get(..4)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."))
@@ -552,6 +568,38 @@ mod tests {
         assert!(keys.contains(&"court.example/cases/2025".to_string()));
         assert!(keys.contains(&"court.example/cases/index.html".to_string()));
         assert_eq!(keys.len(), 4);
+    }
+
+    #[test]
+    fn absolute_links_keep_balanced_parentheses() {
+        let text = "1. https://en.wikipedia.org/wiki/Rust_(programming_language)\n\
+                    2. (see https://a.example/x) and [docs](https://b.example/y).\n\
+                    3. (https://c.example/wiki/Lang_(computing))";
+        let keys: Vec<String> = extract_links(text, None)
+            .iter()
+            .filter_map(link_key)
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                "en.wikipedia.org/wiki/Rust_(programming_language)".to_string(),
+                "a.example/x".to_string(),
+                "b.example/y".to_string(),
+                "c.example/wiki/Lang_(computing)".to_string(),
+            ]
+        );
+
+        let store = LinkProvenance::new();
+        record_search_results(&store, "rust language", text);
+        assert!(
+            check(
+                &url("https://en.wikipedia.org/wiki/Rust_(programming_language)"),
+                Some(&store),
+                &[]
+            )
+            .is_some(),
+            "the full search result opens"
+        );
     }
 
     #[test]
