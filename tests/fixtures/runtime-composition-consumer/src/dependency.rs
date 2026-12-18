@@ -143,23 +143,23 @@ fn dependency_boundary() {
     const ADAPTER: &str = "letcapabilities=capabilities.unwrap_or_else(||RuntimeCapabilities::config_backed(&config));";
     let boundaries = [
         (
-            "crates/zeroclaw-runtime/src/agent/loop_.rs",
+            "crates/zeroclaw-kernel/src/agent/loop_.rs",
             "run_with_capability_source",
         ),
         (
-            "crates/zeroclaw-runtime/src/agent/loop_.rs",
+            "crates/zeroclaw-kernel/src/agent/loop_.rs",
             "process_message_inner",
         ),
         (
-            "crates/zeroclaw-runtime/src/agent/agent.rs",
+            "crates/zeroclaw-kernel/src/agent/agent.rs",
             "build_with_capabilities",
         ),
         (
-            "crates/zeroclaw-runtime/src/agent/turn/mod.rs",
+            "crates/zeroclaw-kernel/src/agent/turn/mod.rs",
             "assemble_owned_execution_with_capabilities",
         ),
         (
-            "crates/zeroclaw-runtime/src/tools/delegate.rs",
+            "crates/zeroclaw-kernel/src/tools/delegate.rs",
             "independent_agentic_tools_for_target_from_config",
         ),
     ];
@@ -196,14 +196,14 @@ fn dependency_boundary() {
     // The runtime composition module may register a factory; it must not build
     // those capabilities itself. The test-only historical recipe is excluded.
     let composition =
-        std::fs::read_to_string(root.join("crates/zeroclaw-runtime/src/composition.rs")).unwrap();
+        std::fs::read_to_string(root.join("crates/zeroclaw-kernel/src/composition.rs")).unwrap();
     for constructor in ["zeroclaw_providers::create_", "zeroclaw_memory::create_"] {
         assert!(
             !composition.contains(constructor),
             "composition.rs constructs concrete capabilities via {constructor}"
         );
     }
-    for entry in std::fs::read_dir(root.join("crates/zeroclaw-runtime/src/composition")).unwrap() {
+    for entry in std::fs::read_dir(root.join("crates/zeroclaw-kernel/src/composition")).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy();
         if path.extension().and_then(|ext| ext.to_str()) != Some("rs")

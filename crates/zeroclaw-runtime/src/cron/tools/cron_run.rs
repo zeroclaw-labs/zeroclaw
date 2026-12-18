@@ -460,6 +460,8 @@ mod tests {
         use crate::composition::ToolRequest;
         use zeroclaw_api::memory_traits::Memory;
 
+        crate::install_default_ports();
+
         let security = test_security(config);
         let runtime: Arc<dyn RuntimeAdapter> =
             Arc::from(crate::platform::create_runtime(&config.runtime).unwrap());

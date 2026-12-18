@@ -28,6 +28,17 @@ pub mod service;
 mod suggestions;
 pub mod testing;
 
+#[cfg(test)]
+mod agent_integration_tests;
+#[cfg(test)]
+mod delegate_integration_tests;
+#[cfg(test)]
+mod loop_integration_tests;
+#[cfg(test)]
+mod prompt_integration_tests;
+#[cfg(test)]
+mod scoped_integration_tests;
+
 pub use crate::ports::skills::{
     Skill, SkillSlashChoice, SkillSlashOption, SkillTool, SlashOptionKind,
     SlashOptionKindDescriptor, skills_prompt_mode_with_loader_fallback, slash_option_kinds,
