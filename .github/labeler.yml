@@ -236,7 +236,6 @@
   - changed-files:
       - any-glob-to-any-file:
           - "src/cron/**"
-          - "crates/zeroclaw-runtime/src/cron/**"
           - "crates/zeroclaw-cron/**"
 
 "daemon":
