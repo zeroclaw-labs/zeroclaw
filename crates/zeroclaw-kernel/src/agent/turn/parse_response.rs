@@ -347,6 +347,7 @@ pub(crate) async fn record_accepted_chat_response(
     parsed_tool_calls: usize,
     usage: Option<&zeroclaw_providers::traits::TokenUsage>,
     history: &[ChatMessage],
+    transient_input_tokens: usize,
     llm_started_at: Instant,
     iteration: usize,
     accepted_route: Option<&AcceptedRoute>,
@@ -422,7 +423,8 @@ pub(crate) async fn record_accepted_chat_response(
     if let Some(tx) = ctx.event_tx {
         let cached_input_tokens = usage.and_then(|u| u.cached_input_tokens);
         let estimated_input_tokens = if input_tokens.is_none() {
-            let history_estimate = crate::agent::history::estimate_history_tokens(history) as u64;
+            let history_estimate = crate::agent::history::estimate_history_tokens(history)
+                .saturating_add(transient_input_tokens) as u64;
             let floored = history_estimate.max(cached_input_tokens.unwrap_or(0));
             (floored > 0).then_some(floored)
         } else {
@@ -1063,6 +1065,7 @@ mod cost_usd_regression_tests {
                     interpreted.tool_calls.len(),
                     interpreted.usage.as_ref(),
                     &[],
+                    0,
                     now,
                     0,
                     None,
@@ -1265,6 +1268,7 @@ mod cost_usd_regression_tests {
             0,
             None,
             &history,
+            0,
             std::time::Instant::now(),
             0,
             None,
@@ -1333,6 +1337,7 @@ mod cost_usd_regression_tests {
             0,
             Some(&usage),
             &history,
+            0,
             std::time::Instant::now(),
             0,
             None,
@@ -1391,6 +1396,7 @@ mod cost_usd_regression_tests {
             0,
             Some(&usage),
             &history,
+            0,
             std::time::Instant::now(),
             0,
             None,
@@ -1435,6 +1441,7 @@ mod cost_usd_regression_tests {
             0,
             Some(&usage),
             &history,
+            0,
             std::time::Instant::now(),
             0,
             None,

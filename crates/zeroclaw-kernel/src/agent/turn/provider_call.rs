@@ -311,30 +311,26 @@ pub(crate) async fn call_provider(
     policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     iteration: usize,
     guard_tools: Option<&[ToolSpec]>,
+    #[cfg(feature = "session-messages")] mail_context: Option<&ChatMessage>,
 ) -> Result<ProviderCallOutcome> {
-    // Stage provider-only context after hooks; staging is not delivery.
-    // The receipt is written on first dispatch poll, after cancellation checks.
-    #[cfg(feature = "session-messages")]
-    let mail_context = crate::agent::session_mail::context()?;
+    // The caller stages and fits this exact provider-only context before
+    // dispatch. The receipt is written on first poll, after cancellation checks.
     #[cfg(feature = "session-messages")]
     let mail_messages;
     #[cfg(feature = "session-messages")]
     let recovery_mail_messages;
     #[cfg(feature = "session-messages")]
     let image_recovery_messages =
-        if let (Some(messages), Some(context)) = (image_recovery_messages, mail_context.as_ref()) {
-            let mut messages = messages.to_vec();
-            messages.push(context.clone());
-            recovery_mail_messages = messages;
+        if let (Some(messages), Some(context)) = (image_recovery_messages, mail_context) {
+            recovery_mail_messages = crate::agent::session_mail::with_context(messages, context);
             Some(recovery_mail_messages.as_slice())
         } else {
             image_recovery_messages
         };
     #[cfg(feature = "session-messages")]
-    let original_request = if let Some(context) = mail_context.as_ref() {
-        let mut messages = original_request.messages.to_vec();
-        messages.push(context.clone());
-        mail_messages = messages;
+    let original_request = if let Some(context) = mail_context {
+        mail_messages =
+            crate::agent::session_mail::with_context(original_request.messages, context);
         ChatRequest {
             messages: &mail_messages,
             ..original_request
@@ -1408,8 +1404,8 @@ mod streaming_fallback_tests {
         ctx.cancellation_token = Some(&token);
         let messages = [ChatMessage::user("the user prompt")];
         let result = SESSION_MAIL
-            .scope(
-                Some(mail),
+            .scope(Some(mail), async {
+                let staged = crate::agent::session_mail::context().unwrap();
                 call_provider(
                     &ctx,
                     &provider,
@@ -1426,8 +1422,10 @@ mod streaming_fallback_tests {
                     ToolRoundPolicy::Batch,
                     0,
                     None,
-                ),
-            )
+                    staged.as_ref(),
+                )
+                .await
+            })
             .await;
         if behavior == "cancel-after-receipt" {
             assert_eq!(receipts.load(Ordering::SeqCst), 1);
@@ -1556,6 +1554,8 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                #[cfg(feature = "session-messages")]
+                None,
             );
             let cancel = async {
                 provider.recovery_started.notified().await;
@@ -1608,6 +1608,8 @@ mod streaming_fallback_tests {
                 false,
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
+                None,
+                #[cfg(feature = "session-messages")]
                 None,
             ),
         )
@@ -2180,6 +2182,8 @@ mod streaming_fallback_tests {
                         policy,
                         0,
                         None,
+                        #[cfg(feature = "session-messages")]
+                        None,
                     ),
                 ),
             )
@@ -2291,6 +2295,8 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            #[cfg(feature = "session-messages")]
+            None,
         )
         .await
         .expect("stream fallback remains a provider-call outcome");
@@ -2353,6 +2359,8 @@ mod streaming_fallback_tests {
             true,
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
+            None,
+            #[cfg(feature = "session-messages")]
             None,
         )
         .await
@@ -2498,6 +2506,8 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                #[cfg(feature = "session-messages")]
+                None,
             )
             .await
             .expect("stream failure is returned as a provider-call outcome");
@@ -2629,6 +2639,8 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            #[cfg(feature = "session-messages")]
+            None,
         )
         .await
         .expect("provider call returns its outcome");
@@ -2718,6 +2730,8 @@ mod streaming_fallback_tests {
                 true,
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
+                None,
+                #[cfg(feature = "session-messages")]
                 None,
             )
             .await
@@ -2831,6 +2845,8 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            #[cfg(feature = "session-messages")]
+            None,
         )
         .await
         .expect("dispatch returns the provider outcome")
@@ -2909,6 +2925,8 @@ mod streaming_fallback_tests {
             false,
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
+            None,
+            #[cfg(feature = "session-messages")]
             None,
         )
         .await
@@ -2989,6 +3007,8 @@ mod streaming_fallback_tests {
             false,
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
+            None,
+            #[cfg(feature = "session-messages")]
             None,
         )
         .await
@@ -3123,6 +3143,8 @@ mod streaming_fallback_tests {
                     streaming,
                     policy,
                     0,
+                    None,
+                    #[cfg(feature = "session-messages")]
                     None,
                 )
                 .await
@@ -3329,6 +3351,8 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            #[cfg(feature = "session-messages")]
+            None,
         );
         let cancel = async {
             provider.recovery_started.notified().await;
@@ -3388,6 +3412,8 @@ mod streaming_fallback_tests {
             zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
             0,
             None,
+            #[cfg(feature = "session-messages")]
+            None,
         )
         .await
         .expect("provider call completes");
@@ -3441,6 +3467,8 @@ mod streaming_fallback_tests {
                 true,
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
+                None,
+                #[cfg(feature = "session-messages")]
                 None,
             )
             .await
@@ -3563,6 +3591,8 @@ mod streaming_fallback_tests {
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
                 None,
+                #[cfg(feature = "session-messages")]
+                None,
             )
             .await
             .expect("provider call completes");
@@ -3620,6 +3650,8 @@ mod streaming_fallback_tests {
                 true,
                 zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                 0,
+                None,
+                #[cfg(feature = "session-messages")]
                 None,
             )
             .await
@@ -3786,6 +3818,8 @@ mod streaming_fallback_tests {
                         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                         0,
                         None,
+                        #[cfg(feature = "session-messages")]
+                        None,
                     ),
                 ),
             )
@@ -3899,6 +3933,8 @@ mod streaming_fallback_tests {
                         true,
                         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                         0,
+                        None,
+                        #[cfg(feature = "session-messages")]
                         None,
                     ),
                 ),
@@ -4167,6 +4203,8 @@ mod streaming_fallback_tests {
                         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                         0,
                         None,
+                        #[cfg(feature = "session-messages")]
+                        None,
                     ),
                 ),
             )
@@ -4251,6 +4289,8 @@ mod streaming_fallback_tests {
                         true,
                         zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
                         0,
+                        None,
+                        #[cfg(feature = "session-messages")]
                         None,
                     ),
                 ),
