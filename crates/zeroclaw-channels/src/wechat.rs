@@ -4592,8 +4592,6 @@ mod tests {
                     .to_string()
             })
             .collect();
-        assert_eq!(texts, vec![input, "Title\nbold link"]);
-    }
 
         let expected_plain = concat!(
             "Title\n",
@@ -4646,15 +4644,9 @@ mod tests {
         let input = "# Title\n**bold** [link](https://example.com)";
         channel
             .send_text("recipient", input, None)
-            .await
-            .expect("native send should succeed");
-        *text_format.write().unwrap() = WeChatTextFormat::Plain;
         channel
             .send_text("recipient", input, None)
             .await
-            .expect("plain send should succeed after live config update");
-
-        let requests = server.received_requests().await.unwrap();
         let texts: Vec<String> = requests
             .iter()
             .map(|request| {
@@ -4670,6 +4662,12 @@ mod tests {
                     .to_string()
             })
             .collect();
+        let texts: Vec<String> = requests.iter().map(|request| {
+            serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()
+                .get("msg").and_then(|msg| msg.get("item_list")).and_then(|items| items.get(0))
+                .and_then(|item| item.get("text_item")).and_then(|item| item.get("text"))
+                .and_then(serde_json::Value::as_str).unwrap().to_string()
+        }).collect();
         assert_eq!(texts, vec![input, "Title\nbold link"]);
     }
 
@@ -6035,8 +6033,6 @@ mod tests {
             .iter()
             .filter(|request| request.url.path() == "/ilink/bot/sendmessage")
             .collect();
-        assert_eq!(texts, vec![input, "Title\nbold link"]);
-    }
         assert_eq!(
             send_requests.len(),
             2,
@@ -6053,8 +6049,6 @@ mod tests {
                     .to_string()
             })
             .collect();
-        assert_eq!(texts, vec![input, "Title\nbold link"]);
-    }
         assert_eq!(
             recipients
                 .iter()
