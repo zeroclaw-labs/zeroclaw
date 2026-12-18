@@ -519,7 +519,11 @@ fn sanitize_telegram_command_name(raw: &str) -> String {
     if trimmed.len() <= TELEGRAM_COMMAND_NAME_MAX_LEN {
         trimmed.to_string()
     } else {
-        trimmed[..TELEGRAM_COMMAND_NAME_MAX_LEN]
+        // `result` holds only ASCII, so the first 32 chars are the first 32 bytes.
+        trimmed
+            .chars()
+            .take(TELEGRAM_COMMAND_NAME_MAX_LEN)
+            .collect::<String>()
             .trim_end_matches('_')
             .to_string()
     }
@@ -719,13 +723,18 @@ fn wrap_markdown_tables(text: &str, max_columns: usize) -> String {
     let mut out = String::with_capacity(text.len() + spans.len() * 8);
     let mut cursor = 0usize;
     for span in spans {
-        out.push_str(&text[cursor..span.start]);
+        // Spans are whole lines of `text`, in order.
+        let (Some(before), Some(raw)) =
+            (text.get(cursor..span.start), text.get(span.start..span.end))
+        else {
+            return text.to_string();
+        };
+        out.push_str(before);
         if max_columns > 0 && span.columns <= max_columns {
-            out.push_str(&text[span.start..span.end]);
+            out.push_str(raw);
         } else {
-            let raw = &text[span.start..span.end];
             let body = raw.trim_end_matches(['\n', '\r']);
-            let trailing = &raw[body.len()..];
+            let trailing = raw.strip_prefix(body).unwrap_or_default();
             out.push_str("```\n");
             out.push_str(body);
             out.push('\n');
@@ -734,7 +743,7 @@ fn wrap_markdown_tables(text: &str, max_columns: usize) -> String {
         }
         cursor = span.end;
     }
-    out.push_str(&text[cursor..]);
+    out.push_str(text.get(cursor..).unwrap_or_default());
     out
 }
 
@@ -770,23 +779,31 @@ fn split_plain_keeping_fences(message: &str, limit: usize) -> Vec<String> {
             .max(1);
         let hard = byte_index_after_chars(remaining, room.min(remaining.chars().count()));
         let mut end = hard;
-        if let Some(pos) = remaining[..hard].rfind('\n') {
-            let candidate = pos + '\n'.len_utf8();
-            if remaining[..pos].chars().count() >= room / 2 && candidate > 0 {
+        if let Some((before_newline, _)) = remaining
+            .get(..hard)
+            .and_then(|area| area.rsplit_once('\n'))
+        {
+            let candidate = before_newline.len() + '\n'.len_utf8();
+            if before_newline.chars().count() >= room / 2 && candidate > 0 {
                 end = candidate;
             }
         }
         if end == 0 {
             end = remaining.chars().next().map_or(1, char::len_utf8);
         }
-        let raw = &remaining[..end];
+        // `end` is a char boundary: from `byte_index_after_chars`, just past
+        // an ASCII `\n`, or the length of the first char.
+        let Some((raw, rest)) = remaining.split_at_checked(end) else {
+            chunks.push(build_telegram_chunk(remaining, starts_in_code_block, false));
+            break;
+        };
         in_code_block = code_block_state_after(raw, starts_in_code_block);
         chunks.push(build_telegram_chunk(
             raw,
             starts_in_code_block,
             in_code_block,
         ));
-        remaining = &remaining[end..];
+        remaining = rest;
     }
     chunks
 }
@@ -805,17 +822,24 @@ fn split_plain_for_limit(text: &str, limit: usize) -> Vec<String> {
         }
         let hard = byte_index_after_chars(rest, limit);
         let mut end = hard;
-        if let Some(pos) = rest[..hard].rfind('\n') {
-            let candidate = pos + '\n'.len_utf8();
-            if rest[..pos].chars().count() >= limit / 2 && candidate > 0 {
+        if let Some((before_newline, _)) = rest.get(..hard).and_then(|area| area.rsplit_once('\n'))
+        {
+            let candidate = before_newline.len() + '\n'.len_utf8();
+            if before_newline.chars().count() >= limit / 2 && candidate > 0 {
                 end = candidate;
             }
         }
         if end == 0 {
             end = rest.chars().next().map_or(1, char::len_utf8);
         }
-        chunks.push(rest[..end].to_string());
-        rest = &rest[end..];
+        // `end` is a char boundary: from `byte_index_after_chars`, just past
+        // an ASCII `\n`, or the length of the first char.
+        let Some((chunk, after)) = rest.split_at_checked(end) else {
+            chunks.push(rest.to_string());
+            break;
+        };
+        chunks.push(chunk.to_string());
+        rest = after;
     }
     chunks
 }
@@ -855,17 +879,23 @@ fn split_message_protecting(
         if range.start < cursor || range.end > message.len() || range.start > range.end {
             continue;
         }
-        if range.start > cursor {
-            let mut parts = split_plain_keeping_fences(&message[cursor..range.start], limit);
+        // A range off a char boundary is skipped like the malformed ones above.
+        let (Some(before), Some(piece)) = (
+            message.get(cursor..range.start),
+            message.get(range.start..range.end),
+        ) else {
+            continue;
+        };
+        if !before.is_empty() {
+            let mut parts = split_plain_keeping_fences(before, limit);
             merge_into_last(&mut chunks, &mut parts, limit);
             chunks.extend(parts);
         }
-        let piece = &message[range.start..range.end];
         append_limited_pieces(&mut chunks, piece, limit);
         cursor = range.end;
     }
-    if cursor < message.len() {
-        let mut parts = split_plain_keeping_fences(&message[cursor..], limit);
+    if let Some(tail) = message.get(cursor..).filter(|tail| !tail.is_empty()) {
+        let mut parts = split_plain_keeping_fences(tail, limit);
         merge_into_last(&mut chunks, &mut parts, limit);
         chunks.extend(parts);
     }
@@ -999,14 +1029,21 @@ fn split_message_for_telegram_keeping_tables(message: &str) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut cursor = 0usize;
     for span in spans {
-        if span.start > cursor {
-            append_plain_telegram_chunks(&mut chunks, &message[cursor..span.start]);
+        // Spans are whole lines of `message`, in order.
+        let (Some(before), Some(table)) = (
+            message.get(cursor..span.start),
+            message.get(span.start..span.end),
+        ) else {
+            return split_message_for_telegram(message);
+        };
+        if !before.is_empty() {
+            append_plain_telegram_chunks(&mut chunks, before);
         }
-        append_protected_piece(&mut chunks, &message[span.start..span.end]);
+        append_protected_piece(&mut chunks, table);
         cursor = span.end;
     }
-    if cursor < message.len() {
-        append_plain_telegram_chunks(&mut chunks, &message[cursor..]);
+    if let Some(tail) = message.get(cursor..).filter(|tail| !tail.is_empty()) {
+        append_plain_telegram_chunks(&mut chunks, tail);
     }
     if chunks.is_empty() {
         vec![String::new()]
@@ -1021,7 +1058,7 @@ fn neutralize_rich_markdown(text: &str) -> String {
     let mut math_block: Option<String> = None;
     for line in text.split_inclusive('\n') {
         let content = line.trim_end_matches(['\r', '\n']);
-        let newline = &line[content.len()..];
+        let newline = line.strip_prefix(content).unwrap_or_default();
         if math_block.is_some() {
             if content.trim() == "$$" {
                 let rendered = math_block.take().unwrap_or_default();
@@ -1056,44 +1093,53 @@ fn neutralize_rich_markdown(text: &str) -> String {
     out
 }
 
+/// The char that starts at byte `index` of `text`; `None` at the end or off a
+/// char boundary. The byte scanners below only step by whole chars or past
+/// ASCII delimiters, so their `index` is always a boundary.
+fn char_at(text: &str, index: usize) -> Option<char> {
+    text.get(index..)?.chars().next()
+}
+
 fn neutralize_rich_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
     let mut index = 0usize;
     while index < line.len() {
         if bytes[index] == b'\\' {
-            let ch = line[index..].chars().next().unwrap_or('\\');
+            let ch = char_at(line, index).unwrap_or('\\');
             out.push(ch);
             index += ch.len_utf8();
             if index < line.len() {
-                let next = line[index..].chars().next().unwrap_or('\0');
+                let next = char_at(line, index).unwrap_or('\0');
                 out.push(next);
                 index += next.len_utf8();
             }
             continue;
         }
         if bytes[index] == b'`'
-            && let Some(end) = matching_backtick_span(&line[index..])
+            && let Some(span) = line
+                .get(index..)
+                .and_then(|rest| rest.get(..matching_backtick_span(rest)?))
         {
-            out.push_str(&line[index..index + end]);
-            index += end;
+            out.push_str(span);
+            index += span.len();
             continue;
         }
         if bytes[index] == b'!'
-            && let Some((len, replacement)) = rewrite_markdown_image(&line[index..])
+            && let Some((len, replacement)) = line.get(index..).and_then(rewrite_markdown_image)
         {
             out.push_str(&replacement);
             index += len;
             continue;
         }
         if bytes[index] == b'$'
-            && let Some((len, inner)) = take_math_span(&line[index..])
+            && let Some((len, inner)) = line.get(index..).and_then(take_math_span)
         {
             out.push_str(inner);
             index += len;
             continue;
         }
-        let Some(ch) = line[index..].chars().next() else {
+        let Some(ch) = char_at(line, index) else {
             break;
         };
         out.push(ch);
@@ -1134,19 +1180,23 @@ fn take_math_span(line: &str) -> Option<(usize, &str)> {
         if end == 0 {
             return None;
         }
-        Some((end + 4, &rest[..end]))
+        Some((end + 4, rest.get(..end)?))
     } else if let Some(rest) = line.strip_prefix('$') {
         let end = find_unescaped(rest, "$")?;
         if end == 0 {
             return None;
         }
-        let inner = &rest[..end];
+        // `end` is the offset of the closing ASCII `$`.
+        let (inner, closing) = rest.split_at_checked(end)?;
         // `$400 and $x^2$` must not become one span. A real inline span does not
         // start or end with whitespace, and it does not close in front of a digit.
         if inner.starts_with(char::is_whitespace) || inner.ends_with(char::is_whitespace) {
             return None;
         }
-        if rest[end + 1..].starts_with(|ch: char| ch.is_ascii_digit()) {
+        if closing
+            .strip_prefix('$')?
+            .starts_with(|ch: char| ch.is_ascii_digit())
+        {
             return None;
         }
         Some((end + 2, inner))
@@ -1165,15 +1215,18 @@ fn find_unescaped(text: &str, delimiter: &str) -> Option<usize> {
         if bytes[index] == b'\\' {
             index += 1;
             if index < bytes.len() {
-                let next = text[index..].chars().next().unwrap_or('\0');
+                let next = char_at(text, index).unwrap_or('\0');
                 index += next.len_utf8();
             }
             continue;
         }
-        if text[index..].starts_with(delimiter) {
+        if text
+            .get(index..)
+            .is_some_and(|rest| rest.starts_with(delimiter))
+        {
             return Some(index);
         }
-        let ch = text[index..].chars().next().unwrap_or('\0');
+        let ch = char_at(text, index).unwrap_or('\0');
         index += ch.len_utf8();
     }
     None
@@ -1181,12 +1234,10 @@ fn find_unescaped(text: &str, delimiter: &str) -> Option<usize> {
 
 fn rewrite_markdown_image(text: &str) -> Option<(usize, String)> {
     let rest = text.strip_prefix("![")?;
-    let bracket_end = rest.find(']')?;
-    let alt = &rest[..bracket_end];
-    let after_bracket = rest.get(bracket_end + 1..)?;
+    let (alt, after_bracket) = rest.split_once(']')?;
     let url_body = after_bracket.strip_prefix('(')?;
     let paren_end = matching_paren_end(url_body)?;
-    let url = &url_body[..paren_end];
+    let url = url_body.get(..paren_end)?;
     if url.is_empty() {
         return None;
     }
@@ -1195,7 +1246,7 @@ fn rewrite_markdown_image(text: &str) -> Option<(usize, String)> {
     } else {
         format!("[{alt}]({url})")
     };
-    let len = 2 + bracket_end + 1 + 1 + paren_end + 1;
+    let len = 2 + alt.len() + 1 + 1 + paren_end + 1;
     Some((len, replacement))
 }
 
@@ -1211,7 +1262,7 @@ fn matching_paren_end(body: &str) -> Option<usize> {
         if bytes[index] == b'\\' {
             index += 1;
             if index < bytes.len() {
-                let next = body[index..].chars().next().unwrap_or('\0');
+                let next = char_at(body, index).unwrap_or('\0');
                 index += next.len_utf8();
             }
             continue;
@@ -1226,7 +1277,7 @@ fn matching_paren_end(body: &str) -> Option<usize> {
             }
             _ => {}
         }
-        let ch = body[index..].chars().next().unwrap_or('\0');
+        let ch = char_at(body, index).unwrap_or('\0');
         index += ch.len_utf8();
     }
     None
@@ -1554,11 +1605,16 @@ fn split_message_for_telegram(message: &str) -> Vec<String> {
             has_previous,
         );
 
-        let raw_chunk = &remaining[..chunk_end];
+        // `chunk_end` is a char boundary: from `byte_index_after_chars` or
+        // just past an ASCII `\n` or ` `.
+        let Some((raw_chunk, rest)) = remaining.split_at_checked(chunk_end) else {
+            chunks.push(build_telegram_chunk(remaining, in_code_block, false));
+            break;
+        };
         let starts_in_code_block = in_code_block;
         in_code_block = code_block_state_after(raw_chunk, in_code_block);
         chunks.push(build_telegram_chunk(raw_chunk, starts_in_code_block, true));
-        remaining = &remaining[chunk_end..];
+        remaining = rest;
     }
 
     chunks
@@ -1728,9 +1784,10 @@ fn max_nonfinal_telegram_raw_chars(
 
     for take in (1..=upper).rev() {
         let end = byte_index_after_chars(remaining, take);
-        if telegram_chunk_send_len(&remaining[..end], starts_in_code_block, has_previous, true)
-            <= TELEGRAM_MAX_MESSAGE_LENGTH
-        {
+        if remaining.get(..end).is_some_and(|prefix| {
+            telegram_chunk_send_len(prefix, starts_in_code_block, has_previous, true)
+                <= TELEGRAM_MAX_MESSAGE_LENGTH
+        }) {
             return take;
         }
     }
@@ -1754,17 +1811,21 @@ fn preferred_telegram_split_end(
     starts_in_code_block: bool,
     has_previous: bool,
 ) -> usize {
-    let search_area = &remaining[..hard_split];
+    // `hard_split` comes from `byte_index_after_chars`; a miss finds no
+    // newline or space and keeps the hard split.
+    let search_area = remaining.get(..hard_split).unwrap_or_default();
     let candidate_fits = |end: usize| {
         end > 0
             && end < remaining.len()
-            && telegram_chunk_send_len(&remaining[..end], starts_in_code_block, has_previous, true)
-                <= TELEGRAM_MAX_MESSAGE_LENGTH
+            && remaining.get(..end).is_some_and(|prefix| {
+                telegram_chunk_send_len(prefix, starts_in_code_block, has_previous, true)
+                    <= TELEGRAM_MAX_MESSAGE_LENGTH
+            })
     };
 
-    if let Some(pos) = search_area.rfind('\n') {
-        let end = pos + '\n'.len_utf8();
-        if search_area[..pos].chars().count() >= max_take / 2 && candidate_fits(end) {
+    if let Some((before_newline, _)) = search_area.rsplit_once('\n') {
+        let end = before_newline.len() + '\n'.len_utf8();
+        if before_newline.chars().count() >= max_take / 2 && candidate_fits(end) {
             return end;
         }
     }
@@ -1832,6 +1893,110 @@ fn build_telegram_clear_reaction_request(chat_id: &str, message_id: i64) -> serd
     })
 }
 
+/// Sends a Bot API request and strips the URL from any error it returns.
+///
+/// Every Telegram request URL carries the bot token in its path
+/// (`/bot<token>/<method>`, `/file/bot<token>/<path>`), and a reqwest transport
+/// error (refused connection, DNS failure, timeout, redirect) repeats that URL
+/// in its `Display` and `Debug` output. Those errors are returned to the
+/// orchestrator, which logs them, and to tools that hand them to the model.
+/// Every request in this file is sent through this method, as the Discord
+/// channel does with `without_url`; the test
+/// `every_bot_api_request_is_sent_without_its_url` rejects a direct `send` call.
+trait SendWithoutUrl {
+    fn send_without_url(
+        self,
+    ) -> impl std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send;
+}
+
+impl SendWithoutUrl for reqwest::RequestBuilder {
+    async fn send_without_url(self) -> reqwest::Result<reqwest::Response> {
+        reqwest::RequestBuilder::send(self)
+            .await
+            .map_err(reqwest::Error::without_url)
+    }
+}
+
+/// What replaces the bot token in text read from a Bot API response.
+const REDACTED_BOT_TOKEN: &str = "[REDACTED_BOT_TOKEN]";
+
+/// Reads a Bot API response body with the bot token removed.
+///
+/// A rejected request's body is logged and returned in errors, and tools hand
+/// those errors to the model. The Bot API itself does not repeat the request
+/// URL, but anything between this process and it can: a filtering proxy's
+/// block page, a reverse proxy in front of a self-hosted Bot API server, a
+/// captive portal. The URL they quote holds the token. Every body this file
+/// reads as text or JSON goes through these methods; the test
+/// `every_bot_api_response_body_is_read_without_the_token` rejects a direct
+/// `text` or `json` read. File contents read with `bytes` are left alone.
+trait BodyWithoutToken {
+    fn text_without_token(
+        self,
+        bot_token: &str,
+    ) -> impl std::future::Future<Output = reqwest::Result<String>> + Send;
+
+    fn json_without_token(
+        self,
+        bot_token: &str,
+    ) -> impl std::future::Future<Output = reqwest::Result<serde_json::Value>> + Send;
+}
+
+impl BodyWithoutToken for reqwest::Response {
+    async fn text_without_token(self, bot_token: &str) -> reqwest::Result<String> {
+        let text = reqwest::Response::text(self).await?;
+        Ok(redact_bot_token(text, bot_token))
+    }
+
+    async fn json_without_token(self, bot_token: &str) -> reqwest::Result<serde_json::Value> {
+        let mut value = reqwest::Response::json::<serde_json::Value>(self).await?;
+        redact_bot_token_in_json(&mut value, bot_token);
+        Ok(value)
+    }
+}
+
+/// Replace the bot token in `text`, as written and with its colon
+/// percent-encoded the way a quoted URL may carry it. Text without the token
+/// is returned as it was.
+fn redact_bot_token(text: String, bot_token: &str) -> String {
+    if bot_token.is_empty() {
+        return text;
+    }
+    let mut text = text;
+    if text.contains(bot_token) {
+        text = text.replace(bot_token, REDACTED_BOT_TOKEN);
+    }
+    if bot_token.contains(':') {
+        for colon in ["%3A", "%3a"] {
+            let encoded = bot_token.replace(':', colon);
+            if text.contains(&encoded) {
+                text = text.replace(&encoded, REDACTED_BOT_TOKEN);
+            }
+        }
+    }
+    text
+}
+
+/// Apply [`redact_bot_token`] to every string value in a parsed response.
+fn redact_bot_token_in_json(value: &mut serde_json::Value, bot_token: &str) {
+    match value {
+        serde_json::Value::String(text) => {
+            *text = redact_bot_token(std::mem::take(text), bot_token);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_bot_token_in_json(item, bot_token);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for (_, field) in fields.iter_mut() {
+                redact_bot_token_in_json(field, bot_token);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
 /// Scrub Telegram credentials from a clear-path error before it reaches a log
 /// or a tool result. The shared leak detector redacts the `/bot<token>/` URL
 /// form; the literal token is also removed because a failed response body may
@@ -1841,7 +2006,7 @@ fn scrub_clear_error(text: &str, bot_token: &str) -> String {
     if bot_token.is_empty() {
         return scrubbed;
     }
-    scrubbed.replace(bot_token, "[REDACTED_BOT_TOKEN]")
+    scrubbed.replace(bot_token, REDACTED_BOT_TOKEN)
 }
 
 /// Send the `setMessageReaction` clear that withdraws the bot's reaction.
@@ -1863,19 +2028,27 @@ async fn clear_telegram_reaction(
         // `api_url` embeds the bot token, and reqwest puts the URL in transport
         // errors. Neither those errors nor a reflected error body may reach a
         // log or a tool result unscrubbed: the token grants control of the bot.
-        let response = client.post(url).json(&body).send().await.map_err(|err| {
-            anyhow::Error::msg(format!(
-                "Telegram setMessageReaction (clear) failed: {}",
-                scrub_clear_error(&err.without_url().to_string(), bot_token)
-            ))
-        })?;
+        let response = client
+            .post(url)
+            .json(&body)
+            .send_without_url()
+            .await
+            .map_err(|err| {
+                anyhow::Error::msg(format!(
+                    "Telegram setMessageReaction (clear) failed: {}",
+                    scrub_clear_error(&err.without_url().to_string(), bot_token)
+                ))
+            })?;
         let status = response.status();
-        let body = response.text().await.map_err(|err| {
-            anyhow::Error::msg(format!(
-                "Telegram setMessageReaction (clear) response read failed: {}",
-                scrub_clear_error(&err.without_url().to_string(), bot_token)
-            ))
-        })?;
+        let body = response
+            .text_without_token(bot_token)
+            .await
+            .map_err(|err| {
+                anyhow::Error::msg(format!(
+                    "Telegram setMessageReaction (clear) response read failed: {}",
+                    scrub_clear_error(&err.without_url().to_string(), bot_token)
+                ))
+            })?;
         if !status.is_success() {
             anyhow::bail!(
                 "Telegram setMessageReaction (clear) failed ({status}): {}",
@@ -2118,7 +2291,9 @@ fn strip_tool_call_tags(message: &str) -> String {
     crate::orchestrator::strip_tool_call_tags(message)
 }
 
-fn find_matching_close(s: &str) -> Option<usize> {
+/// Split `s`, the text after an opening `[`, at the `]` that closes it:
+/// `(marker, text after the ])`.
+fn split_at_matching_close(s: &str) -> Option<(&str, &str)> {
     let mut depth = 1usize;
     for (i, ch) in s.char_indices() {
         match ch {
@@ -2126,7 +2301,9 @@ fn find_matching_close(s: &str) -> Option<usize> {
             ']' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(i);
+                    // `i` is the offset of an ASCII `]` from `char_indices`.
+                    let (marker, at_close) = s.split_at_checked(i)?;
+                    return Some((marker, at_close.strip_prefix(']')?));
                 }
             }
             _ => {}
@@ -2138,24 +2315,21 @@ fn find_matching_close(s: &str) -> Option<usize> {
 fn parse_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0;
+    let mut rest = message;
 
-    while cursor < message.len() {
-        let Some(open_rel) = message[cursor..].find('[') else {
-            cleaned.push_str(&message[cursor..]);
+    while !rest.is_empty() {
+        let Some((before, after_open)) = rest.split_once('[') else {
+            cleaned.push_str(rest);
             break;
         };
 
-        let open = cursor + open_rel;
-        cleaned.push_str(&message[cursor..open]);
+        cleaned.push_str(before);
 
-        let Some(close_rel) = find_matching_close(&message[open + 1..]) else {
-            cleaned.push_str(&message[open..]);
+        let Some((marker, after_close)) = split_at_matching_close(after_open) else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
             break;
         };
-
-        let close = open + 1 + close_rel;
-        let marker = &message[open + 1..close];
 
         let parsed = marker.split_once(':').and_then(|(kind, target)| {
             let kind = TelegramAttachmentKind::from_marker(kind)?;
@@ -2172,10 +2346,12 @@ fn parse_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) 
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&message[open..=close]);
+            cleaned.push('[');
+            cleaned.push_str(marker);
+            cleaned.push(']');
         }
 
-        cursor = close + 1;
+        rest = after_close;
     }
 
     (cleaned.trim().to_string(), attachments)
@@ -3443,13 +3619,13 @@ impl TelegramChannel {
             .http_client()
             .post(self.api_url("answerCallbackQuery"))
             .json(&body)
-            .send()
+            .send_without_url()
             .await
         {
             Ok(response) => {
                 let status = response.status();
                 let envelope_ok = response
-                    .json::<serde_json::Value>()
+                    .json_without_token(&self.bot_token)
                     .await
                     .ok()
                     .as_ref()
@@ -3505,13 +3681,13 @@ impl TelegramChannel {
                 "message_id": message_id,
                 "reply_markup": { "inline_keyboard": [] },
             }))
-            .send()
+            .send_without_url()
             .await
         {
             Ok(response) => {
                 let status = response.status();
                 let envelope_ok = response
-                    .json::<serde_json::Value>()
+                    .json_without_token(&self.bot_token)
                     .await
                     .ok()
                     .as_ref()
@@ -3581,13 +3757,13 @@ impl TelegramChannel {
                 "text": text,
                 "reply_markup": reply_markup,
             }))
-            .send()
+            .send_without_url()
             .await
         {
             Ok(response) => {
                 let status = response.status();
                 let envelope_ok = response
-                    .json::<serde_json::Value>()
+                    .json_without_token(&self.bot_token)
                     .await
                     .ok()
                     .as_ref()
@@ -4982,11 +5158,14 @@ impl TelegramChannel {
         let task_state = Arc::clone(&state);
 
         let handle = zeroclaw_spawn::spawn!(async move {
-            match client.post(&url).json(&body).send().await {
+            match client.post(&url).json(&body).send_without_url().await {
                 Ok(response) => {
                     if !response.status().is_success() {
                         let status = response.status();
-                        let err_body = response.text().await.unwrap_or_default();
+                        let err_body = response
+                            .text_without_token(&bot_token)
+                            .await
+                            .unwrap_or_default();
                         ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"chat_id": chat_id, "message_id": message_id, "status": status.to_string(), "err_body": err_body})), "add ACK reaction failed for chat_id=, message_id=: status=, body=");
                     }
                 }
@@ -5373,7 +5552,13 @@ impl TelegramChannel {
         let url = self.api_url("setMyCommands");
         let body = serde_json::json!({ "commands": commands });
 
-        match self.http_client().post(&url).json(&body).send().await {
+        match self
+            .http_client()
+            .post(&url)
+            .json(&body)
+            .send_without_url()
+            .await
+        {
             Ok(resp) if resp.status().is_success() => {
                 ::zeroclaw_log::record!(
                     INFO,
@@ -5386,7 +5571,10 @@ impl TelegramChannel {
             }
             Ok(resp) => {
                 let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
+                let text = resp
+                    .text_without_token(&self.bot_token)
+                    .await
+                    .unwrap_or_default();
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -5621,16 +5809,19 @@ impl TelegramChannel {
             form = form.text("message_thread_id", tid.to_string());
         }
 
-        let resp = client.post(&url).multipart(form).send().await?;
+        let resp = client.post(&url).multipart(form).send_without_url().await?;
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = resp.text_without_token(bot_token).await.unwrap_or_default();
             anyhow::bail!("{method} failed: status={status}, body={body}");
         }
         Ok(audio_len)
     }
 
-    async fn classify_edit_message_response(resp: reqwest::Response) -> EditMessageResult {
+    async fn classify_edit_message_response(
+        resp: reqwest::Response,
+        bot_token: &str,
+    ) -> EditMessageResult {
         let status = resp.status();
         if status.is_success() {
             // the Bot API envelope is the outcome: only an explicit boolean
@@ -5660,7 +5851,7 @@ impl TelegramChannel {
             }
         }
 
-        let body = resp.text().await.unwrap_or_default();
+        let body = resp.text_without_token(bot_token).await.unwrap_or_default();
         if body.contains("message is not modified") {
             return EditMessageResult::NotModified;
         }
@@ -5707,13 +5898,17 @@ impl TelegramChannel {
     }
 
     async fn fetch_bot_username(&self) -> anyhow::Result<String> {
-        let resp = self.http_client().get(self.api_url("getMe")).send().await?;
+        let resp = self
+            .http_client()
+            .get(self.api_url("getMe"))
+            .send_without_url()
+            .await?;
 
         if !resp.status().is_success() {
             anyhow::bail!("Failed to fetch bot info: {}", resp.status());
         }
 
-        let data: serde_json::Value = resp.json().await?;
+        let data: serde_json::Value = resp.json_without_token(&self.bot_token).await?;
         let result = data
             .get("result")
             .context("missing result in getMe response")?;
@@ -5785,8 +5980,13 @@ impl TelegramChannel {
                 continue;
             }
 
+            // `at_idx` comes from `char_indices` and `@` is one byte, so both
+            // `at_idx` and `username_start` are char boundaries.
             if at_idx > 0 {
-                let prev = text[..at_idx].chars().next_back().unwrap_or(' ');
+                let prev = text
+                    .get(..at_idx)
+                    .and_then(|before| before.chars().next_back())
+                    .unwrap_or(' ');
                 if Self::is_telegram_username_char(prev) {
                     continue;
                 }
@@ -5795,7 +5995,11 @@ impl TelegramChannel {
             let username_start = at_idx + 1;
             let mut username_end = username_start;
 
-            for (rel_idx, candidate_ch) in text[username_start..].char_indices() {
+            for (rel_idx, candidate_ch) in text
+                .get(username_start..)
+                .unwrap_or_default()
+                .char_indices()
+            {
                 if Self::is_telegram_username_char(candidate_ch) {
                     username_end = username_start + rel_idx + candidate_ch.len_utf8();
                 } else {
@@ -5807,7 +6011,7 @@ impl TelegramChannel {
                 continue;
             }
 
-            let mention_username = &text[username_start..username_end];
+            let mention_username = text.get(username_start..username_end).unwrap_or_default();
             if mention_username.eq_ignore_ascii_case(bot_username) {
                 spans.push((at_idx, username_end));
             }
@@ -6431,7 +6635,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .get(&url)
             .query(&[("file_id", file_id)])
-            .send()
+            .send_without_url()
             .await
         {
             Ok(r) => r,
@@ -6444,7 +6648,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         };
 
         let status = resp.status();
-        let body: Option<serde_json::Value> = resp.json().await.ok();
+        let body: Option<serde_json::Value> = resp.json_without_token(&self.bot_token).await.ok();
 
         // The happy path: a usable file_path regardless of envelope noise.
         if let Some(path) = body
@@ -6465,7 +6669,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let resp = self
             .http_client()
             .get(&url)
-            .send()
+            .send_without_url()
             .await
             .context("Failed to download Telegram file")?;
 
@@ -7573,82 +7777,85 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             let mut i = 0;
             let bytes = line.as_bytes();
             let len = bytes.len();
+            // `i` only steps by whole chars or past ASCII markers, so it is
+            // always a char boundary of `line`.
             while i < len {
                 // Bold: **text** or __text__
                 if i + 1 < len
                     && bytes[i] == b'*'
                     && bytes[i + 1] == b'*'
-                    && let Some(end) = line[i + 2..].find("**")
+                    && let Some((inner, _)) =
+                        line.get(i + 2..).and_then(|rest| rest.split_once("**"))
                 {
-                    let inner = Self::escape_html(&line[i + 2..i + 2 + end]);
+                    i += 4 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<b>{inner}</b>");
-                    i += 4 + end;
                     continue;
                 }
                 if i + 1 < len
                     && bytes[i] == b'_'
                     && bytes[i + 1] == b'_'
-                    && let Some(end) = line[i + 2..].find("__")
+                    && let Some((inner, _)) =
+                        line.get(i + 2..).and_then(|rest| rest.split_once("__"))
                 {
-                    let inner = Self::escape_html(&line[i + 2..i + 2 + end]);
+                    i += 4 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<b>{inner}</b>");
-                    i += 4 + end;
                     continue;
                 }
                 // Italic: *text* or _text_ (single)
                 if bytes[i] == b'*'
                     && (i == 0 || bytes[i - 1] != b'*')
-                    && let Some(end) = line[i + 1..].find('*')
-                    && end > 0
+                    && let Some((inner, _)) =
+                        line.get(i + 1..).and_then(|rest| rest.split_once('*'))
+                    && !inner.is_empty()
                 {
-                    let inner = Self::escape_html(&line[i + 1..i + 1 + end]);
+                    i += 2 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<i>{inner}</i>");
-                    i += 2 + end;
                     continue;
                 }
                 // Inline code: `code`
                 if bytes[i] == b'`'
                     && (i == 0 || bytes[i - 1] != b'`')
-                    && let Some(end) = line[i + 1..].find('`')
+                    && let Some((inner, _)) =
+                        line.get(i + 1..).and_then(|rest| rest.split_once('`'))
                 {
-                    let inner = Self::escape_html(&line[i + 1..i + 1 + end]);
+                    i += 2 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<code>{inner}</code>");
-                    i += 2 + end;
                     continue;
                 }
                 // Markdown link: [text](url)
                 if bytes[i] == b'['
-                    && let Some(bracket_end) = line[i + 1..].find(']')
+                    && let Some((text_part, after_bracket)) =
+                        line.get(i + 1..).and_then(|rest| rest.split_once(']'))
+                    && let Some((url, _)) = after_bracket
+                        .strip_prefix('(')
+                        .and_then(|rest| rest.split_once(')'))
+                    && (url.starts_with("http://") || url.starts_with("https://"))
                 {
-                    let text_part = &line[i + 1..i + 1 + bracket_end];
-                    let after_bracket = i + 1 + bracket_end + 1; // position after ']'
-                    if after_bracket < len
-                        && bytes[after_bracket] == b'('
-                        && let Some(paren_end) = line[after_bracket + 1..].find(')')
-                    {
-                        let url = &line[after_bracket + 1..after_bracket + 1 + paren_end];
-                        if url.starts_with("http://") || url.starts_with("https://") {
-                            let text_html = Self::escape_html(text_part);
-                            let url_html = Self::escape_html(url);
-                            let _ = write!(line_out, "<a href=\"{url_html}\">{text_html}</a>");
-                            i = after_bracket + 1 + paren_end + 1;
-                            continue;
-                        }
-                    }
+                    let text_html = Self::escape_html(text_part);
+                    let url_html = Self::escape_html(url);
+                    let _ = write!(line_out, "<a href=\"{url_html}\">{text_html}</a>");
+                    // `[` text `](` url `)`
+                    i += 1 + text_part.len() + 2 + url.len() + 1;
+                    continue;
                 }
                 // Strikethrough: ~~text~~
                 if i + 1 < len
                     && bytes[i] == b'~'
                     && bytes[i + 1] == b'~'
-                    && let Some(end) = line[i + 2..].find("~~")
+                    && let Some((inner, _)) =
+                        line.get(i + 2..).and_then(|rest| rest.split_once("~~"))
                 {
-                    let inner = Self::escape_html(&line[i + 2..i + 2 + end]);
+                    i += 4 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<s>{inner}</s>");
-                    i += 4 + end;
                     continue;
                 }
                 // Default: escape HTML entities
-                let Some(ch) = line[i..].chars().next() else {
+                let Some(ch) = char_at(line, i) else {
                     break;
                 };
                 match ch {
@@ -7982,13 +8189,16 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 .http_client()
                 .post(self.api_url(method))
                 .json(body)
-                .send()
+                .send_without_url()
                 .await?;
             let status = resp.status();
             if status.is_success() {
                 return Ok(SendMessageAttempt::Sent);
             }
-            let text = resp.text().await.unwrap_or_default();
+            let text = resp
+                .text_without_token(&self.bot_token)
+                .await
+                .unwrap_or_default();
             let Some(wait) = telegram_retry_after(status, &text) else {
                 return Ok(SendMessageAttempt::Failed { status, body: text });
             };
@@ -8136,11 +8346,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url(method))
             .json(&body)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("{method} by URL failed: {err}");
         }
 
@@ -8302,11 +8512,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url(api_method))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram {api_method} failed: {err}");
         }
 
@@ -8352,11 +8562,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendDocument"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendDocument failed: {err}");
         }
 
@@ -8396,11 +8606,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendDocument"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendDocument failed: {err}");
         }
 
@@ -8445,11 +8655,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendPhoto"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendPhoto failed: {err}");
         }
 
@@ -8489,11 +8699,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendPhoto"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendPhoto failed: {err}");
         }
 
@@ -8538,11 +8748,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendVideo"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendVideo failed: {err}");
         }
 
@@ -8587,11 +8797,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendAudio"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendAudio failed: {err}");
         }
 
@@ -8636,11 +8846,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendVoice"))
             .multipart(form)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendVoice failed: {err}");
         }
 
@@ -8678,11 +8888,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendDocument"))
             .json(&body)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendDocument by URL failed: {err}");
         }
 
@@ -8720,11 +8930,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("sendPhoto"))
             .json(&body)
-            .send()
+            .send_without_url()
             .await?;
 
         if !resp.status().is_success() {
-            let err = resp.text().await?;
+            let err = resp.text_without_token(&self.bot_token).await?;
             anyhow::bail!("Telegram sendPhoto by URL failed: {err}");
         }
 
@@ -8886,7 +9096,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .http_client()
             .post(self.api_url("answerCallbackQuery"))
             .json(&answer_body)
-            .send()
+            .send_without_url()
             .await
         {
             ::zeroclaw_log::record!(
@@ -8929,12 +9139,12 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     .http_client()
                     .post(self.api_url("editMessageText"))
                     .json(&edit_body)
-                    .send()
+                    .send_without_url()
                     .await
                 {
                     Ok(resp) => {
                         if let EditMessageResult::Failed(status) =
-                            Self::classify_edit_message_response(resp).await
+                            Self::classify_edit_message_response(resp, &self.bot_token).await
                         {
                             ::zeroclaw_log::record!(
                                 WARN,
@@ -9124,7 +9334,7 @@ impl TelegramChannel {
                 .http_client()
                 .post(self.api_url("sendChatAction"))
                 .json(&typing_body)
-                .send()
+                .send_without_url()
                 .await;
         }
 
@@ -9528,7 +9738,7 @@ impl Channel for TelegramChannel {
             .http_client()
             .post(self.api_url("sendMessage"))
             .json(&body)
-            .send()
+            .send_without_url()
             .await?;
         if !response.status().is_success() {
             anyhow::bail!(
@@ -9536,7 +9746,7 @@ impl Channel for TelegramChannel {
                 response.status()
             );
         }
-        let response_body: serde_json::Value = response.json().await?;
+        let response_body: serde_json::Value = response.json_without_token(&self.bot_token).await?;
         if !Self::telegram_api_envelope_ok(&response_body) {
             anyhow::bail!("Telegram sendMessage (model picker) returned a non-ok envelope");
         }
@@ -9637,15 +9847,18 @@ impl Channel for TelegramChannel {
                     .http_client()
                     .post(self.api_url("sendMessage"))
                     .json(&body)
-                    .send()
+                    .send_without_url()
                     .await?;
 
                 if !resp.status().is_success() {
-                    let err = resp.text().await.unwrap_or_default();
+                    let err = resp
+                        .text_without_token(&self.bot_token)
+                        .await
+                        .unwrap_or_default();
                     anyhow::bail!("Telegram sendMessage (draft) failed: {err}");
                 }
 
-                let resp_json: serde_json::Value = resp.json().await?;
+                let resp_json: serde_json::Value = resp.json_without_token(&self.bot_token).await?;
                 let message_id = resp_json
                     .get("result")
                     .and_then(|r| r.get("message_id"))
@@ -9730,7 +9943,8 @@ impl Channel for TelegramChannel {
                         }
                         end = next;
                     }
-                    &text[..end]
+                    // `end` is just past a whole char from `char_indices`.
+                    text.get(..end).unwrap_or_default()
                 } else {
                     text
                 };
@@ -9761,7 +9975,7 @@ impl Channel for TelegramChannel {
                     .http_client()
                     .post(self.api_url("editMessageText"))
                     .json(&body)
-                    .send()
+                    .send_without_url()
                     .await?;
 
                 if resp.status().is_success() {
@@ -9770,7 +9984,10 @@ impl Channel for TelegramChannel {
                         .insert(chat_id.clone(), std::time::Instant::now());
                 } else {
                     let status = resp.status();
-                    let err = resp.text().await.unwrap_or_default();
+                    let err = resp
+                        .text_without_token(&self.bot_token)
+                        .await
+                        .unwrap_or_default();
                     ::zeroclaw_log::record!(
                         DEBUG,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -9916,7 +10133,7 @@ impl Channel for TelegramChannel {
                         "chat_id": chat_id,
                         "message_id": id,
                     }))
-                    .send()
+                    .send_without_url()
                     .await;
             }
             return Ok(());
@@ -9954,7 +10171,7 @@ impl Channel for TelegramChannel {
                         "chat_id": chat_id,
                         "message_id": id,
                     }))
-                    .send()
+                    .send_without_url()
                     .await;
             }
 
@@ -9987,10 +10204,10 @@ impl Channel for TelegramChannel {
                     .http_client()
                     .post(self.api_url("editMessageText"))
                     .json(&body)
-                    .send()
+                    .send_without_url()
                     .await
                 {
-                    match Self::classify_edit_message_response(resp).await {
+                    match Self::classify_edit_message_response(resp, &self.bot_token).await {
                         EditMessageResult::Success | EditMessageResult::NotModified => {
                             return Ok(());
                         }
@@ -10020,7 +10237,7 @@ impl Channel for TelegramChannel {
                         "chat_id": chat_id,
                         "message_id": id,
                     }))
-                    .send()
+                    .send_without_url()
                     .await;
             }
 
@@ -10048,10 +10265,10 @@ impl Channel for TelegramChannel {
             .http_client()
             .post(self.api_url("editMessageText"))
             .json(&body)
-            .send()
+            .send_without_url()
             .await?;
 
-        match Self::classify_edit_message_response(resp).await {
+        match Self::classify_edit_message_response(resp, &self.bot_token).await {
             EditMessageResult::Success | EditMessageResult::NotModified => return Ok(()),
             EditMessageResult::Failed(status) => {
                 ::zeroclaw_log::record!(
@@ -10074,10 +10291,10 @@ impl Channel for TelegramChannel {
             .http_client()
             .post(self.api_url("editMessageText"))
             .json(&plain_body)
-            .send()
+            .send_without_url()
             .await?;
 
-        match Self::classify_edit_message_response(resp).await {
+        match Self::classify_edit_message_response(resp, &self.bot_token).await {
             EditMessageResult::Success | EditMessageResult::NotModified => return Ok(()),
             EditMessageResult::Failed(status) => {
                 ::zeroclaw_log::record!(
@@ -10097,7 +10314,7 @@ impl Channel for TelegramChannel {
                 "chat_id": chat_id,
                 "message_id": id,
             }))
-            .send()
+            .send_without_url()
             .await;
 
         match delete_resp {
@@ -10188,12 +10405,15 @@ impl Channel for TelegramChannel {
                 "chat_id": chat_id,
                 "message_id": message_id,
             }))
-            .send()
+            .send_without_url()
             .await?;
 
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let body = response
+                .text_without_token(&self.bot_token)
+                .await
+                .unwrap_or_default();
             ::zeroclaw_log::record!(
                 DEBUG,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -10297,7 +10517,13 @@ impl Channel for TelegramChannel {
                 "timeout": 0,
                 "allowed_updates": ["message", "callback_query"]
             });
-            match self.http_client().post(&url).json(&probe).send().await {
+            match self
+                .http_client()
+                .post(&url)
+                .json(&probe)
+                .send_without_url()
+                .await
+            {
                 Err(e) => {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -10312,7 +10538,7 @@ impl Channel for TelegramChannel {
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 }
                 Ok(resp) => {
-                    match resp.json::<serde_json::Value>().await {
+                    match resp.json_without_token(&self.bot_token).await {
                         Err(e) => {
                             ::zeroclaw_log::record!(
                                 WARN,
@@ -10426,7 +10652,13 @@ impl Channel for TelegramChannel {
                 "allowed_updates": ["message", "callback_query"]
             });
 
-            let resp = match self.http_client().post(&url).json(&body).send().await {
+            let resp = match self
+                .http_client()
+                .post(&url)
+                .json(&body)
+                .send_without_url()
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     ::zeroclaw_log::record!(
@@ -10444,7 +10676,7 @@ impl Channel for TelegramChannel {
                 }
             };
 
-            let data: serde_json::Value = match resp.json().await {
+            let data: serde_json::Value = match resp.json_without_token(&self.bot_token).await {
                 Ok(d) => d,
                 Err(e) => {
                     ::zeroclaw_log::record!(
@@ -10556,7 +10788,9 @@ Ensure only one `zeroclaw` process is using this bot token."
 
         match tokio::time::timeout(
             timeout_duration,
-            self.http_client().get(self.api_url("getMe")).send(),
+            self.http_client()
+                .get(self.api_url("getMe"))
+                .send_without_url(),
         )
         .await
         {
@@ -10594,7 +10828,7 @@ Ensure only one `zeroclaw` process is using this bot token."
                     "chat_id": &chat_id,
                     "action": "typing"
                 });
-                let _ = client.post(&url).json(&body).send().await;
+                let _ = client.post(&url).json(&body).send_without_url().await;
                 // Telegram typing indicator expires after 5s; refresh at 4s
                 tokio::time::sleep(Duration::from_secs(4)).await;
             }
@@ -10825,14 +11059,17 @@ impl TelegramChannel {
                 .http_client()
                 .post(self.api_url("sendMessage"))
                 .json(&body)
-                .send()
+                .send_without_url()
                 .await;
 
             match resp {
                 Ok(r) if r.status().is_success() => Ok(()),
                 Ok(r) => {
                     let status = r.status();
-                    let err = r.text().await.unwrap_or_default();
+                    let err = r
+                        .text_without_token(&self.bot_token)
+                        .await
+                        .unwrap_or_default();
                     ::zeroclaw_log::record!(
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -10866,14 +11103,17 @@ impl TelegramChannel {
                         .http_client()
                         .post(self.api_url("sendMessage"))
                         .json(&plain_body)
-                        .send()
+                        .send_without_url()
                         .await;
 
                     match plain_resp {
                         Ok(r) if r.status().is_success() => Ok(()),
                         Ok(r) => {
                             let status = r.status();
-                            let err = r.text().await.unwrap_or_default();
+                            let err = r
+                                .text_without_token(&self.bot_token)
+                                .await
+                                .unwrap_or_default();
                             anyhow::bail!(
                                 "Telegram sendMessage (approval) failed ({status}): {err}"
                             );
@@ -12111,6 +12351,433 @@ mod tests {
         .expect_err("an error response must surface")
         .to_string();
         assert!(!err.contains(TOKEN), "error leaked the bot token: {err}");
+    }
+
+    const UNREACHABLE_API_TEST_TOKEN: &str = "424242:UNREACHABLE-API-TEST-TOKEN";
+
+    /// A loopback server that closes every connection as soon as it is made,
+    /// so each request to it fails at the transport level. It keeps its port
+    /// for the whole test, where a listener that is bound and then dropped can
+    /// lose the port to another test's server before the request is made, and
+    /// it fails the same way on every platform, where a refused connection
+    /// does not.
+    async fn connection_closing_server() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        let addr = listener.local_addr().expect("the bound address");
+        zeroclaw_spawn::spawn!(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        addr
+    }
+
+    /// A channel whose Bot API base closes every connection, so every request
+    /// fails at the transport level: the same error class as a DNS failure,
+    /// refused connection or timeout against api.telegram.org.
+    async fn unreachable_bot_api_channel() -> TelegramChannel {
+        let addr = connection_closing_server().await;
+        TelegramChannel::new(
+            UNREACHABLE_API_TEST_TOKEN.into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(format!("http://{addr}"))
+    }
+
+    /// Record `site` in `leaks` when its transport error shows the bot token
+    /// in `{}`, `{:#}` (the full source chain) or `{:?}`.
+    fn record_token_leak<T: std::fmt::Debug, E: std::fmt::Display + std::fmt::Debug>(
+        leaks: &mut Vec<String>,
+        site: &str,
+        result: Result<T, E>,
+    ) {
+        let err = match result {
+            Ok(value) => {
+                panic!("{site}: the API server closes every connection, got Ok({value:?})")
+            }
+            Err(err) => err,
+        };
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("error sending request"),
+            "{site}: expected a transport error, got {chain}"
+        );
+        for rendered in [format!("{err}"), chain, format!("{err:?}")] {
+            if rendered.contains(UNREACHABLE_API_TEST_TOKEN) {
+                leaks.push(format!("{site}: {rendered}"));
+                return;
+            }
+        }
+    }
+
+    /// The Bot API URL carries the bot token, and a reqwest transport error
+    /// repeats the URL. The orchestrator logs these errors and `send_via`
+    /// returns them to the model, so none may carry the token. One site per
+    /// way this file turns a transport error into the error it returns.
+    #[tokio::test]
+    async fn bot_api_transport_errors_do_not_carry_the_bot_token() {
+        let ch = unreachable_bot_api_channel().await;
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "shell".to_string(),
+            arguments_summary: "ls -la".to_string(),
+            raw_arguments: None,
+            position: None,
+        };
+        let mut leaks = Vec::new();
+
+        // `reqwest::Error` returned by the rate-limit helper, wrapped by the
+        // chunked sender.
+        record_token_leak(
+            &mut leaks,
+            "Channel::send (sendMessage)",
+            ch.send(&SendMessage::new("hello", "123")).await,
+        );
+        // `?` straight into `anyhow`: GET, JSON POST, multipart upload, and a
+        // trait method.
+        record_token_leak(&mut leaks, "getMe", ch.fetch_bot_username().await);
+        record_token_leak(
+            &mut leaks,
+            "sendDocument by URL",
+            ch.send_document_by_url("123", None, "https://example.com/a.pdf", None)
+                .await,
+        );
+        record_token_leak(
+            &mut leaks,
+            "sendDocument upload",
+            ch.send_document_bytes("123", None, b"bytes".to_vec(), "a.txt", None)
+                .await,
+        );
+        record_token_leak(
+            &mut leaks,
+            "Channel::cancel_draft (deleteMessage)",
+            ch.cancel_draft("123", "42").await,
+        );
+        // `.context(..)?` on the `/file/bot<TOKEN>/..` download URL.
+        record_token_leak(
+            &mut leaks,
+            "file download",
+            ch.download_file("documents/file_1.pdf").await,
+        );
+        // Formatted into a `FileLookupError` message.
+        record_token_leak(&mut leaks, "getFile", ch.get_file_path("file-id").await);
+        // `Err(e.into())` from the approval prompt.
+        record_token_leak(
+            &mut leaks,
+            "Channel::request_approval (sendMessage)",
+            ch.request_approval("123", &request).await,
+        );
+
+        assert!(
+            leaks.is_empty(),
+            "transport errors carry the bot token:\n{}",
+            leaks.join("\n")
+        );
+    }
+
+    /// The acknowledgement reaction runs in a detached task that only logs its
+    /// failure; that log record must not carry the bot token either.
+    #[tokio::test]
+    async fn ack_reaction_transport_failure_log_does_not_carry_the_bot_token() {
+        const CHAT_ID: &str = "-100424242";
+        let deadline = Instant::now() + TELEGRAM_MOCK_TEST_TIMEOUT;
+        let channel = unreachable_bot_api_channel().await;
+        let _writer_guard = zeroclaw_log::__private_test_try_writer_lock_until(deadline)
+            .expect("ACK reaction log writer lock acquisition timed out");
+        let _hook_guard = zeroclaw_log::__private_test_try_hook_lock_until(deadline)
+            .expect("ACK reaction log hook lock acquisition timed out");
+        let _hook_cleanup = BroadcastHookGuard;
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+
+        channel.try_add_ack_reaction_nonblocking(CHAT_ID.to_string(), 42);
+        let (_, handle) = channel
+            .ack_reactions_in_flight
+            .lock()
+            .remove(&(CHAT_ID.to_string(), 42))
+            .expect("the ACK reaction task is tracked");
+        await_telegram_mock(deadline, "ACK reaction task", handle)
+            .await
+            .expect("the ACK reaction task completes");
+
+        let events: Vec<serde_json::Value> = (0..rx.len())
+            .map(|_| rx.try_recv().expect("read queued ACK reaction diagnostic"))
+            .filter(|event| {
+                event["message"] == "failed to add ACK reaction to chat_id=, message_id="
+                    && event["attributes"]["chat_id"] == CHAT_ID
+            })
+            .collect();
+        assert!(
+            !events.is_empty(),
+            "expected the ACK reaction transport failure to be logged"
+        );
+        let serialized = serde_json::to_string(&events).unwrap();
+        assert!(
+            !serialized.contains(UNREACHABLE_API_TEST_TOKEN),
+            "ACK reaction failure log carries the bot token: {serialized}"
+        );
+    }
+
+    /// Every request this file makes has the bot token in its URL, so each one
+    /// must go through `send_without_url`. A bare `.send()` in production code
+    /// would put the token back into transport errors, logs and tool results.
+    #[test]
+    fn every_bot_api_request_is_sent_without_its_url() {
+        const SRC: &str = include_str!("telegram.rs");
+        // Production code ends at the first top-level `#[cfg(test)]`, the same
+        // boundary `scripts/ci/rust_quality_gate.sh` uses.
+        let boundary = SRC
+            .find("\n#[cfg(test)]")
+            .expect("top-level #[cfg(test)] boundary not found");
+        // Whitespace is dropped so a call split across lines is still seen.
+        let production: String = SRC[..boundary]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert_eq!(
+            production.matches(".send()").count(),
+            0,
+            "bare `.send()` in telegram.rs: use `.send_without_url()` so a transport error \
+             cannot carry the bot token"
+        );
+        assert!(
+            production.matches(".send_without_url()").count() >= 40,
+            "expected to find the Bot API request sites; the scan is likely broken"
+        );
+    }
+
+    /// A rejected response's body is logged and returned in errors, and whatever
+    /// answered may have quoted the request URL in it. Every body this file reads
+    /// as text or JSON must go through `BodyWithoutToken`.
+    #[test]
+    fn every_bot_api_response_body_is_read_without_the_token() {
+        const SRC: &str = include_str!("telegram.rs");
+        let boundary = SRC
+            .find("\n#[cfg(test)]")
+            .expect("top-level #[cfg(test)] boundary not found");
+        let production: String = SRC[..boundary]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        // The two readers call reqwest's methods by path, so a dotted call here
+        // is a body read that skips them.
+        for direct in [".text()", ".json()", ".json::<"] {
+            assert_eq!(
+                production.matches(direct).count(),
+                0,
+                "direct `{direct}` body read in telegram.rs: use `text_without_token` or \
+                 `json_without_token` so a quoted request URL cannot carry the bot token"
+            );
+        }
+        assert!(
+            production.matches("_without_token(").count() >= 25,
+            "expected to find the Bot API body reads; the scan is likely broken"
+        );
+    }
+
+    #[test]
+    fn redact_bot_token_removes_plain_and_percent_encoded_forms() {
+        const TOKEN: &str = "123456:TEST-TOKEN";
+        let quoted = format!(
+            "blocked https://api.telegram.org/bot{TOKEN}/sendMessage, \
+             /bot123456%3ATEST-TOKEN/getMe and /bot123456%3aTEST-TOKEN/getMe"
+        );
+        let redacted = redact_bot_token(quoted, TOKEN);
+        assert!(!redacted.contains("TEST-TOKEN"), "{redacted}");
+        assert_eq!(
+            redacted.matches(REDACTED_BOT_TOKEN).count(),
+            3,
+            "{redacted}"
+        );
+
+        // Text without the token, and an empty token, change nothing.
+        let untouched = "Bad Request: message is not modified (bot 123456)";
+        assert_eq!(redact_bot_token(untouched.to_string(), TOKEN), untouched);
+        assert_eq!(redact_bot_token("abc".to_string(), ""), "abc");
+    }
+
+    #[test]
+    fn redact_bot_token_in_json_reaches_nested_strings_and_keeps_other_values() {
+        const TOKEN: &str = "123456:TEST-TOKEN";
+        let mut value = serde_json::json!({
+            "ok": false,
+            "error_code": 429,
+            "description": format!("no route for /bot{TOKEN}/sendMessage"),
+            "parameters": {"retry_after": 61, "trace": [TOKEN, 7, null, {"url": format!("x/{TOKEN}")}]}
+        });
+        redact_bot_token_in_json(&mut value, TOKEN);
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "no route for /bot[REDACTED_BOT_TOKEN]/sendMessage",
+                "parameters": {
+                    "retry_after": 61,
+                    "trace": ["[REDACTED_BOT_TOKEN]", 7, null, {"url": "x/[REDACTED_BOT_TOKEN]"}]
+                }
+            })
+        );
+    }
+
+    const QUOTED_URL_TEST_TOKEN: &str = "424242:QUOTED-URL-TEST-TOKEN";
+
+    /// A Bot API stand-in that refuses every request the way a filtering proxy
+    /// or a reverse proxy does: with a body that quotes the URL it was asked
+    /// for, as plain text or inside a Bot API error envelope.
+    async fn url_quoting_bot_api(status: u16, envelope: bool) -> wiremock::MockServer {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(move |request: &Request| {
+                let quoted = format!("the request to {} was refused", request.url);
+                assert!(
+                    quoted.contains(QUOTED_URL_TEST_TOKEN),
+                    "the stand-in must quote the token: {quoted}"
+                );
+                if envelope {
+                    ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                        "ok": false,
+                        "error_code": status,
+                        "description": quoted,
+                    }))
+                } else {
+                    ResponseTemplate::new(status).set_body_string(quoted)
+                }
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Record `site` in `leaks` when its result shows the bot token in `{}`,
+    /// `{:#}` or `{:?}`. A site that reports the refusal only in the log
+    /// returns `Ok`; the log is checked separately.
+    fn record_token_in_result<T: std::fmt::Debug, E: std::fmt::Display + std::fmt::Debug>(
+        leaks: &mut Vec<String>,
+        site: &str,
+        result: Result<T, E>,
+    ) {
+        let rendered = match &result {
+            Ok(value) => vec![format!("{value:?}")],
+            Err(err) => vec![format!("{err}"), format!("{err:#}"), format!("{err:?}")],
+        };
+        if let Some(leak) = rendered
+            .iter()
+            .find(|text| text.contains(QUOTED_URL_TEST_TOKEN))
+        {
+            leaks.push(format!("{site}: {leak}"));
+        }
+    }
+
+    /// The Bot API does not repeat the request URL in its errors, but a proxy
+    /// between this process and it can, and the URL holds the bot token. The
+    /// body of a refused request is returned in errors and written to the log,
+    /// so neither may carry the token, whichever shape the body has.
+    #[tokio::test]
+    async fn refused_bot_api_responses_do_not_carry_the_bot_token() {
+        let deadline = Instant::now() + TELEGRAM_MOCK_TEST_TIMEOUT;
+        let _writer_guard = zeroclaw_log::__private_test_try_writer_lock_until(deadline)
+            .expect("log writer lock acquisition timed out");
+        let _hook_guard = zeroclaw_log::__private_test_try_hook_lock_until(deadline)
+            .expect("log hook lock acquisition timed out");
+        let _hook_cleanup = BroadcastHookGuard;
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "shell".to_string(),
+            arguments_summary: "ls -la".to_string(),
+            raw_arguments: None,
+            position: None,
+        };
+        let mut leaks = Vec::new();
+        let mut redacted_results = 0usize;
+
+        for (status, envelope) in [(403u16, false), (400u16, true)] {
+            let server = url_quoting_bot_api(status, envelope).await;
+            let ch = TelegramChannel::new(
+                QUOTED_URL_TEST_TOKEN.into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["*".into()]),
+                false,
+            )
+            .with_mock_api_base(server.uri());
+            let shape = if envelope { "envelope" } else { "text" };
+
+            let sent = ch.send(&SendMessage::new("hello", "123")).await;
+            if let Err(err) = &sent {
+                redacted_results += usize::from(format!("{err:#}").contains(REDACTED_BOT_TOKEN));
+            }
+            record_token_in_result(&mut leaks, &format!("{shape}: Channel::send"), sent);
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: getMe"),
+                ch.fetch_bot_username().await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: sendDocument by URL"),
+                ch.send_document_by_url("123", None, "https://example.com/a.pdf", None)
+                    .await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: sendDocument upload"),
+                ch.send_document_bytes("123", None, b"bytes".to_vec(), "a.txt", None)
+                    .await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: Channel::cancel_draft"),
+                ch.cancel_draft("123", "42").await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: file download"),
+                ch.download_file("documents/file_1.pdf").await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: getFile"),
+                ch.get_file_path("file-id").await,
+            );
+            record_token_in_result(
+                &mut leaks,
+                &format!("{shape}: Channel::request_approval"),
+                ch.request_approval("123", &request).await,
+            );
+            // Reports its refusal only in the log.
+            ch.register_bot_commands().await;
+        }
+
+        assert!(
+            leaks.is_empty(),
+            "refused responses carry the bot token:\n{}",
+            leaks.join("\n")
+        );
+        assert!(
+            redacted_results >= 2,
+            "expected Channel::send to return the refused body with the token replaced, \
+             for both body shapes"
+        );
+
+        let events: Vec<serde_json::Value> =
+            (0..rx.len()).filter_map(|_| rx.try_recv().ok()).collect();
+        let serialized = serde_json::to_string(&events).unwrap();
+        assert!(
+            serialized.contains(REDACTED_BOT_TOKEN),
+            "expected a logged refusal with the token replaced; the log capture saw none"
+        );
+        assert!(
+            !serialized.contains(QUOTED_URL_TEST_TOKEN),
+            "a log record carries the bot token: {serialized}"
+        );
     }
 
     #[test]
@@ -16182,6 +16849,18 @@ mod tests {
                 .iter()
                 .any(|chunk| chunk.contains(&format!("| row{} |", index - 1)))
         );
+    }
+
+    #[test]
+    fn split_message_protecting_skips_a_range_off_a_char_boundary() {
+        // Byte 1 is inside `日`. Such a range is skipped like the other
+        // malformed ranges the splitter already ignores, and the text is
+        // split as plain text.
+        let message = "日本語 text";
+        let inside_first_char = 1..4;
+        let chunks =
+            split_message_protecting(message, 100, std::slice::from_ref(&inside_first_char));
+        assert_eq!(chunks, vec![message.to_string()]);
     }
 
     #[test]
@@ -29236,7 +29915,8 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let classified = TelegramChannel::classify_edit_message_response(resp).await;
+        let classified =
+            TelegramChannel::classify_edit_message_response(resp, "123456:TEST-TOKEN").await;
         assert_eq!(
             classified,
             EditMessageResult::Failed(reqwest::StatusCode::OK)
@@ -29275,7 +29955,8 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let classified = TelegramChannel::classify_edit_message_response(resp).await;
+        let classified =
+            TelegramChannel::classify_edit_message_response(resp, "123456:TEST-TOKEN").await;
         assert_eq!(classified, EditMessageResult::NotModified);
     }
 
@@ -29310,7 +29991,8 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let classified = TelegramChannel::classify_edit_message_response(resp).await;
+        let classified =
+            TelegramChannel::classify_edit_message_response(resp, "123456:TEST-TOKEN").await;
         assert_eq!(classified, EditMessageResult::Success);
     }
 
@@ -29344,7 +30026,8 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let classified = TelegramChannel::classify_edit_message_response(resp).await;
+        let classified =
+            TelegramChannel::classify_edit_message_response(resp, "123456:TEST-TOKEN").await;
         assert_eq!(
             classified,
             EditMessageResult::Failed(reqwest::StatusCode::OK)
@@ -29381,7 +30064,8 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let classified = TelegramChannel::classify_edit_message_response(resp).await;
+        let classified =
+            TelegramChannel::classify_edit_message_response(resp, "123456:TEST-TOKEN").await;
         assert_eq!(
             classified,
             EditMessageResult::Failed(reqwest::StatusCode::OK)
