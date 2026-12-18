@@ -1,7 +1,5 @@
 //! Live SOP action executor.
 
-use std::collections::VecDeque;
-use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -9,16 +7,23 @@ use anyhow::{Context, Result};
 use super::approval::{BrokerOutcome, ResolveOutcome};
 use super::audit::SopAuditLogger;
 use super::engine::SopEngine;
-use super::types::{
-    SopExecutionWitness, SopRun, SopRunAction, SopStep, SopStepResult, StepToolCall,
-};
+use super::types::{SopExecutionWitness, SopRun, SopRunAction, SopStep, SopStepResult};
 
 use crate::live_config_authority::AgentExecutionCapability;
-use zeroclaw_infra::redact::{scrub_credentials, scrub_credentials_value};
-use zeroclaw_infra::truncate::truncate_tool_result;
 
-const MAX_STEP_TOOL_CALLS: usize = 256;
-const MAX_STEP_TOOL_OUTPUT_CHARS: usize = 4096;
+#[cfg(test)]
+pub(crate) use crate::ports::sop::{
+    LiveActionQueue, new_live_action_queue, record_step_tool_call, scope_live_action_queue,
+};
+pub(crate) use crate::ports::sop::{drain_step_calls, new_step_call_sink, scope_step_call_sink};
+
+#[cfg(test)]
+pub(crate) fn drain_live_actions(queue: &LiveActionQueue) -> Vec<QueuedSopAction> {
+    crate::ports::sop::drain_live_actions(queue)
+        .into_iter()
+        .filter_map(|action| action.downcast::<QueuedSopAction>().ok().map(|b| *b))
+        .collect()
+}
 
 /// Live SOP action captured by SOP tools while they run inside an agent turn.
 #[derive(Clone)]
@@ -26,94 +31,6 @@ pub(crate) struct QueuedSopAction {
     pub engine: Arc<Mutex<SopEngine>>,
     pub audit: Option<Arc<SopAuditLogger>>,
     pub action: SopRunAction,
-}
-
-pub(crate) type LiveActionQueue = Arc<Mutex<VecDeque<QueuedSopAction>>>;
-
-/// Ordered tool invocations captured while a live SOP step's nested tool
-/// loop runs. Scoped per step so concurrent runs never interleave.
-pub(crate) type StepCallSink = Arc<Mutex<Vec<StepToolCall>>>;
-
-tokio::task_local! {
-    static LIVE_SOP_ACTION_QUEUE: Option<LiveActionQueue>;
-    static LIVE_STEP_CALL_SINK: Option<StepCallSink>;
-}
-
-pub(crate) fn new_live_action_queue() -> LiveActionQueue {
-    Arc::new(Mutex::new(VecDeque::new()))
-}
-
-pub(crate) async fn scope_live_action_queue<T>(
-    queue: LiveActionQueue,
-    future: impl Future<Output = T>,
-) -> T {
-    LIVE_SOP_ACTION_QUEUE.scope(Some(queue), future).await
-}
-
-pub(crate) fn new_step_call_sink() -> StepCallSink {
-    Arc::new(Mutex::new(Vec::new()))
-}
-
-pub(crate) async fn scope_step_call_sink<T>(
-    sink: StepCallSink,
-    future: impl Future<Output = T>,
-) -> T {
-    LIVE_STEP_CALL_SINK.scope(Some(sink), future).await
-}
-
-/// Record one executed tool call into the innermost active step sink.
-/// No-op outside a live SOP step scope, so the turn loop can call this
-/// unconditionally.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn record_step_tool_call(
-    tool: &str,
-    args: &serde_json::Value,
-    success: bool,
-    output: String,
-    output_data: Option<serde_json::Value>,
-    error: Option<&str>,
-    duration_ms: u64,
-) {
-    let _ = LIVE_STEP_CALL_SINK.try_with(|sink| {
-        if let Some(sink) = sink
-            && let Ok(mut calls) = sink.lock()
-        {
-            if calls.len() >= MAX_STEP_TOOL_CALLS {
-                return;
-            }
-            let index = u32::try_from(calls.len()).unwrap_or(u32::MAX);
-            let scrubbed_args = scrub_credentials(&args.to_string());
-            let args = serde_json::from_str(&scrubbed_args).unwrap_or(serde_json::Value::Null);
-            let output =
-                truncate_tool_result(&scrub_credentials(&output), MAX_STEP_TOOL_OUTPUT_CHARS);
-            let output_data = output_data.map(scrub_credentials_value);
-            calls.push(StepToolCall {
-                index,
-                tool: tool.to_string(),
-                args,
-                success,
-                output,
-                output_data,
-                error: error.map(scrub_credentials),
-                duration_ms,
-            });
-        }
-    });
-}
-
-/// True when a live SOP step scope is active on this task, so the turn loop
-/// can skip the argument/output clones the capture would otherwise consume.
-pub(crate) fn step_capture_active() -> bool {
-    LIVE_STEP_CALL_SINK
-        .try_with(|sink| sink.is_some())
-        .unwrap_or(false)
-}
-
-pub(crate) fn drain_step_calls(sink: &StepCallSink) -> Vec<StepToolCall> {
-    match sink.lock() {
-        Ok(mut calls) => std::mem::take(&mut *calls),
-        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-    }
 }
 
 /// Queue a live action when the current tool call is running inside an agent
@@ -136,20 +53,7 @@ pub(crate) fn enqueue_live_action(
         audit,
         action: action.clone(),
     };
-    let _ = LIVE_SOP_ACTION_QUEUE.try_with(|queue| {
-        if let Some(queue) = queue
-            && let Ok(mut queue) = queue.lock()
-        {
-            queue.push_back(queued);
-        }
-    });
-}
-
-pub(crate) fn drain_live_actions(queue: &LiveActionQueue) -> Vec<QueuedSopAction> {
-    match queue.lock() {
-        Ok(mut queue) => queue.drain(..).collect(),
-        Err(poisoned) => poisoned.into_inner().drain(..).collect(),
-    }
+    crate::ports::sop::enqueue_live_action_boxed(Box::new(queued));
 }
 
 fn validate_managed_execution_witness(
@@ -1149,7 +1053,7 @@ async fn drive_headless_run(
                                 // before.
                                 memory: step_memory,
                                 execution_admission: execution_admission.clone(),
-                                sop_step_scope: Some(scope),
+                                sop_step_scope: Some(Arc::new(scope)),
                                 // Runtime-owned step identifier, matching the
                                 // engine's nested-SOP turn-id shape.
                                 internal_principal: Some(

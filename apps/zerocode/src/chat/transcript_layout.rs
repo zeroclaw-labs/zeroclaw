@@ -1,13 +1,12 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::Arc;
 
 use ratatui::text::Line;
 
 use super::{
     CachedCodeBlock, ChatEntry, MAX_RENDERED_ENTRIES, ToolDisclosure, TranscriptRowBreak,
-    UrlLineRegion, fenced_text, finalize_url_line_regions, header_fence_lang, label_cells,
-    offset_url_line_regions, render_entry_into, row_breaks_for_lines, wrapped_rows,
+    UrlLineRegion, finalize_url_line_regions, offset_url_line_regions, render_entry_into,
+    row_breaks_for_lines, wrapped_rows,
 };
 
 /// Tracks which committed entries need to be rendered again.
@@ -21,7 +20,7 @@ pub(super) enum LinesDirty {
     TailChanged(usize),
     /// Entry mutation, presentation change, width change, or reset requires all indexes.
     Full,
-    /// Same entries and text; only which paths are links changed. Rebuilds
+    /// Only path links or the active palette changed. Rebuilds
     /// like `Full`, but the rendered geometry is unchanged, so the draw keeps
     /// the transcript selection and pointer state.
     Restyle,
@@ -31,10 +30,15 @@ pub(super) enum LinesDirty {
 pub(super) struct EntryLayoutInput<'a> {
     pub index: usize,
     pub entry: &'a ChatEntry,
+    /// Gap divider drawn above the entry (outside its line range).
+    pub divider: Option<String>,
+    /// Turn footer drawn below the entry (outside its line range).
+    pub footer: Option<String>,
     pub highlighted: bool,
     pub disclosure: ToolDisclosure,
     /// A tool card whose call started in the running turn and has no result.
     pub waiting: bool,
+    pub local_file_diff: Option<&'a zeroclaw_api::local_file_diff::LocalFileDiff>,
 }
 
 /// Coupled committed layout indexes. Production consumers only borrow this view.
@@ -64,6 +68,8 @@ pub(super) struct TranscriptLayoutView {
     pub cached_render_width: u16,
     /// Cache input, compared with the live transport policy on every draw.
     pub cached_path_links: bool,
+    /// Palette that produced the cached spans, not the live theme setting.
+    cached_theme: crate::theme::Theme,
     pub cached_total_rows: u16,
 }
 
@@ -90,6 +96,7 @@ impl TranscriptLayoutCache {
                 cached_render_start: 0,
                 cached_render_width: 0,
                 cached_path_links: false,
+                cached_theme: crate::theme::active_raw(),
                 cached_total_rows: 0,
             },
         }
@@ -137,12 +144,21 @@ impl TranscriptLayoutCache {
         }
     }
 
+    /// Cached spans include palette-specific foregrounds and surface tints.
+    /// Both drawing and off-screen rebuilds can run after a theme change.
+    pub(super) fn check_palette(&mut self) {
+        let palette = crate::theme::active_raw();
+        if self.layout.cached_theme != palette {
+            self.invalidate_restyle();
+            self.layout.cached_theme = palette;
+        }
+    }
+
     pub(super) fn invalidate_full(&mut self) {
         self.layout.dirty = LinesDirty::Full;
     }
 
-    /// Link targets changed but the text did not. Promote incremental rebuilds
-    /// to full so pending path styling reaches already-cached lines.
+    /// Promote incremental rebuilds so new styling reaches already-cached lines.
     pub(super) fn invalidate_restyle(&mut self) {
         match self.layout.dirty {
             LinesDirty::Clean => self.layout.dirty = LinesDirty::Restyle,
@@ -208,6 +224,7 @@ impl TranscriptLayoutCache {
         path_links: bool,
         mut inputs: impl Iterator<Item = EntryLayoutInput<'a>>,
     ) {
+        self.check_palette();
         if self.layout.cached_render_width != width || self.layout.cached_path_links != path_links {
             self.invalidate_full();
             self.layout.cached_render_width = width;
@@ -231,11 +248,22 @@ impl TranscriptLayoutCache {
             // Sanitized prefix lines cannot be used to rediscover split URLs.
             && row_start != u16::MAX
         {
-            let line_start = self.layout.cached_line_ranges[range_pos].1;
+            let input = inputs.nth(entry_index - range.start);
+            // A divider above the entry is outside its line range; drop it
+            // too so the re-render does not draw it twice.
+            let line_start =
+                self.layout.cached_line_ranges[range_pos]
+                    .1
+                    .saturating_sub(usize::from(
+                        input.as_ref().is_some_and(|i| i.divider.is_some()),
+                    ));
             self.layout.cached_lines.truncate(line_start);
+            self.layout
+                .cached_code_blocks
+                .retain(|block| block.header < line_start);
             self.layout.cached_line_ranges.truncate(range_pos);
             self.layout.cached_tool_footer_lines.remove(&entry_index);
-            if let Some(input) = inputs.nth(entry_index - range.start) {
+            if let Some(input) = input {
                 self.append_entry(input, show_thoughts, width);
             }
             self.layout.cached_row_breaks = row_breaks_for_lines(&self.layout.cached_lines, width);
@@ -265,6 +293,7 @@ impl TranscriptLayoutCache {
             self.layout.cached_url_regions.extend(regions);
         } else {
             self.layout.cached_lines.clear();
+            self.layout.cached_code_blocks.clear();
             self.layout.cached_line_ranges.clear();
             self.layout.cached_tool_footer_lines.clear();
             for input in inputs {
@@ -284,6 +313,11 @@ impl TranscriptLayoutCache {
     /// Every rebuild mode publishes identical absolute line/footer offsets and
     /// omits entries that render no lines, such as hidden thoughts.
     fn append_entry(&mut self, input: EntryLayoutInput<'_>, show_thoughts: bool, width: u16) {
+        if let Some(label) = input.divider.as_deref() {
+            self.layout
+                .cached_lines
+                .push(super::entry_time::divider_line(label, width));
+        }
         let before = self.layout.cached_lines.len();
         let footer_line = render_entry_into(
             input.entry,
@@ -292,13 +326,20 @@ impl TranscriptLayoutCache {
             input.disclosure,
             width,
             input.waiting,
+            input.local_file_diff,
             &mut self.layout.cached_lines,
+            &mut self.layout.cached_code_blocks,
         );
         let after = self.layout.cached_lines.len();
         if after > before {
             self.layout
                 .cached_line_ranges
                 .push((input.index, before, after));
+        }
+        if let Some(label) = input.footer.as_deref() {
+            self.layout
+                .cached_lines
+                .push(super::entry_time::footer_line(label));
         }
         if let Some(footer_line) = footer_line {
             self.layout
@@ -307,13 +348,11 @@ impl TranscriptLayoutCache {
         }
     }
 
-    /// Recompute all screen and copy indexes together after committed lines change.
+    /// Project logical lines to wrapped rows for entry and copy targets.
     fn rebuild_screen_ranges(&mut self, width: u16) {
         self.layout.cached_line_screen_ranges.clear();
         self.layout.cached_screen_ranges.clear();
-        self.layout.cached_code_blocks.clear();
         let mut screen_cursor = 0u16;
-        let mut pending_fence: Option<(u16, u16, u16, usize, Option<String>, String)> = None;
 
         for line in &self.layout.cached_lines {
             let line_start = screen_cursor;
@@ -321,42 +360,6 @@ impl TranscriptLayoutCache {
             self.layout
                 .cached_line_screen_ranges
                 .push((line_start, screen_cursor));
-
-            let first = line.spans.first().map(|s| s.content.as_ref()).unwrap_or("");
-            if first.starts_with('\u{250c}') {
-                let lang = header_fence_lang(line);
-                pending_fence = label_cells(line, " [Copy] ").map(|(col, cells)| {
-                    (
-                        line_start,
-                        col,
-                        cells,
-                        line_start as usize,
-                        lang,
-                        String::new(),
-                    )
-                });
-            } else if first.starts_with('\u{2514}') {
-                if let Some((header_row, header_col, header_cells, group, lang, body)) =
-                    pending_fence.take()
-                {
-                    self.layout.cached_code_blocks.push(CachedCodeBlock {
-                        header_row,
-                        block_end: screen_cursor,
-                        header_label: (header_col, header_cells),
-                        footer_row: line_start,
-                        footer_label: label_cells(line, " [Copy] "),
-                        text: Arc::<str>::from(fenced_text(lang.as_deref(), &body)),
-                        group,
-                    });
-                }
-            } else if let Some((_, _, _, _, _, body)) = pending_fence.as_mut() {
-                let full: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-                let body_text = full.strip_prefix("  ").unwrap_or(&full);
-                if !body.is_empty() {
-                    body.push('\n');
-                }
-                body.push_str(body_text);
-            }
         }
 
         self.layout.cached_total_rows = screen_cursor;

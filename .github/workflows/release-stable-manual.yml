@@ -313,7 +313,7 @@ jobs:
       - name: Prepare bounded Linux ARM64 build memory
         id: dist_memory
         timeout-minutes: 5
-        if: runner.os == 'Linux' && (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl')
+        if: runner.os == 'Linux' && (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'aarch64-linux-android')
         shell: bash
         run: bash scripts/ci/dist_runner_memory.sh prepare
 
@@ -325,7 +325,7 @@ jobs:
           linker: ${{ matrix.linker || '' }}
           use_cross: ${{ matrix.use_cross || 'false' }}
           emit_features: 'false'
-          cargo-jobs: ${{ (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl') && '2' || '' }}
+          cargo-jobs: ${{ (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'aarch64-linux-android') && '2' || '' }}
 
       - name: Check binary size
         shell: bash
@@ -355,7 +355,7 @@ jobs:
 
       - name: Report and release owned Linux ARM64 build memory
         timeout-minutes: 5
-        if: always() && runner.os == 'Linux' && (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl')
+        if: always() && runner.os == 'Linux' && (matrix.target == 'aarch64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'aarch64-linux-android')
         shell: bash
         env:
           ZC_DIST_SWAP_FILE: ${{ steps.dist_memory.outputs.swap_file }}
@@ -1439,3 +1439,26 @@ jobs:
       release_tag: ${{ needs.validate.outputs.tag }}
       release_url: https://github.com/zeroclaw-labs/zeroclaw/releases/tag/${{ needs.validate.outputs.tag }}
     secrets: inherit
+
+  reddit:
+    name: Reddit Release
+    needs: [validate, publish, redeploy-website]
+    if: >-
+      !cancelled() && needs.publish.result == 'success' &&
+      github.repository == 'zeroclaw-labs/zeroclaw' &&
+      (vars.REDDIT_ZEROCLAW_ENABLED == 'true' || vars.REDDIT_ZEROCLAWLABS_ENABLED == 'true')
+    strategy:
+      fail-fast: false
+      matrix:
+        community: [zeroclaw, zeroclawlabs]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reddit-release.yml
+    with:
+      release_tag: ${{ needs.validate.outputs.tag }}
+      community: ${{ matrix.community }}
+      dry_run: false
+    secrets:
+      REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
+      REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
+      REDDIT_REFRESH_TOKEN: ${{ secrets.REDDIT_REFRESH_TOKEN }}
