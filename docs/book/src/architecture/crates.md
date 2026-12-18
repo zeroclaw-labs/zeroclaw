@@ -21,7 +21,7 @@ Notable submodules:
 
 ### `zeroclaw-cron`
 
-Cron job data types and schedule validation and next-run computation. The runtime re-exports these types and functions for compatibility. The scheduler, execution admission, tools, and SQLite store remain in `zeroclaw-runtime` during the staged extraction.
+Cron job data types, schedule computation, the SQLite job/run store, and the plugin outbox. The runtime re-exports existing public paths for compatibility. The scheduler, execution admission, and tools remain in `zeroclaw-runtime` during the staged extraction.
 
 ### `zeroclaw-config`
 
