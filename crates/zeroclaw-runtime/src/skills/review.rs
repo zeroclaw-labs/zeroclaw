@@ -50,7 +50,7 @@ pub async fn maybe_run_skill_review(
     // the same source.
     capability_binding: Option<&crate::composition::BoundCapabilities>,
 ) {
-    if let Err(e) = try_run_skill_review(
+    let result = try_run_skill_review(
         full_config,
         workspace_dir,
         config,
@@ -70,8 +70,12 @@ pub async fn maybe_run_skill_review(
         agent_alias,
         capability_binding,
     )
-    .await
-    {
+    .await;
+    log_optional_review_failure(result);
+}
+
+pub(super) fn log_optional_review_failure(result: anyhow::Result<()>) {
+    if let Err(e) = result {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
