@@ -1715,7 +1715,12 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
     reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
 ) -> impl std::future::Future<Output = Result<String>> + 'a {
-    run_tool_call_loop_impl(p, Some(subject), reported_usage, repetition_guard)
+    zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(run_tool_call_loop_impl(
+        p,
+        Some(subject),
+        reported_usage,
+        repetition_guard,
+    )))
 }
 
 /// Non-streamed Agent turns own the guard without steering ingress.
@@ -1724,13 +1729,20 @@ pub(crate) fn run_tool_call_loop_with_guard<'a>(
     p: ToolLoop<'a>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
 ) -> impl std::future::Future<Output = Result<String>> + 'a {
-    run_tool_call_loop_impl(p, None, None, repetition_guard)
+    zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(run_tool_call_loop_impl(
+        p,
+        None,
+        None,
+        repetition_guard,
+    )))
 }
 
 pub fn run_tool_call_loop(
     p: ToolLoop<'_>,
-) -> impl std::future::Future<Output = Result<String>> + '_ {
-    run_tool_call_loop_impl(p, None, None, None)
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + '_>> {
+    Box::pin(zeroclaw_providers::multimodal::scope_ephemeral_images(
+        Box::pin(run_tool_call_loop_impl(p, None, None, None)),
+    ))
 }
 
 async fn run_tool_call_loop_impl<'a>(
@@ -10018,6 +10030,333 @@ mod tool_lifecycle_abandonment_tests {
         assert!(
             retained.lock().unwrap().is_empty(),
             "the cooperative dispatch releases exactly the retained entry"
+        );
+    }
+
+    /// Minimal little-endian, uncompressed 1x1 RGB TIFF. Keeping the fixture
+    /// local avoids adding a runtime test dependency just to encode one image.
+    fn one_pixel_tiff() -> Vec<u8> {
+        fn entry(bytes: &mut Vec<u8>, tag: u16, field_type: u16, count: u32, value: u32) {
+            bytes.extend_from_slice(&tag.to_le_bytes());
+            bytes.extend_from_slice(&field_type.to_le_bytes());
+            bytes.extend_from_slice(&count.to_le_bytes());
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+
+        let mut bytes = b"II*\0\x08\0\0\0".to_vec();
+        let entries = [
+            (256, 4, 1, 1),   // ImageWidth
+            (257, 4, 1, 1),   // ImageLength
+            (258, 3, 3, 134), // BitsPerSample (out-of-line)
+            (259, 3, 1, 1),   // Compression = none
+            (262, 3, 1, 2),   // PhotometricInterpretation = RGB
+            (273, 4, 1, 140), // StripOffsets
+            (277, 3, 1, 3),   // SamplesPerPixel
+            (278, 4, 1, 1),   // RowsPerStrip
+            (279, 4, 1, 3),   // StripByteCounts
+            (284, 3, 1, 1),   // PlanarConfiguration = chunky
+        ];
+        bytes.extend_from_slice(&10_u16.to_le_bytes());
+        for (tag, field_type, count, value) in entries {
+            entry(&mut bytes, tag, field_type, count, value);
+        }
+        bytes.extend_from_slice(&0_u32.to_le_bytes()); // no next IFD
+        assert_eq!(bytes.len(), 134);
+        for _ in 0..3 {
+            bytes.extend_from_slice(&8_u16.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0xF0, 0x20, 0x10]);
+        bytes
+    }
+
+    struct TiffTurnProvider {
+        calls: Mutex<usize>,
+        source_path: String,
+        observed_png: Mutex<Option<Vec<u8>>>,
+    }
+
+    impl zeroclaw_api::attribution::Attributable for TiffTurnProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "tiff-turn-provider"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for TiffTurnProvider {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
+        fn supports_vision(&self) -> bool {
+            true
+        }
+
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("done".into())
+        }
+
+        async fn chat(
+            &self,
+            request: zeroclaw_api::model_provider::ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            use base64::Engine as _;
+
+            let call_number = {
+                let mut calls = self.calls.lock().expect("provider call counter lock");
+                *calls += 1;
+                *calls
+            };
+            let carrier = request.messages.iter().find_map(|message| {
+                zeroclaw_api::tool_carrier::parse_native_tool_carrier(&message.content)
+                    .filter(|parts| parts.declared && !parts.attachments.is_empty())
+            });
+            if let Some(carrier) = carrier {
+                let attachment = carrier
+                    .attachments
+                    .iter()
+                    .find(|marker| marker.kind == zeroclaw_api::media::MarkerKind::Image)
+                    .ok_or_else(|| {
+                        anyhow::Error::msg("provider request omitted its image attachment")
+                    })?;
+                let (mime, encoded) = attachment
+                    .target
+                    .strip_prefix("data:")
+                    .and_then(|uri| uri.split_once(','))
+                    .ok_or_else(|| {
+                        anyhow::Error::msg("image attachment was not normalized to a data URI")
+                    })?;
+                anyhow::ensure!(
+                    mime == "image/png;base64",
+                    "unexpected attachment MIME: {mime}"
+                );
+                let png = base64::engine::general_purpose::STANDARD.decode(encoded)?;
+                anyhow::ensure!(
+                    png.starts_with(b"\x89PNG\r\n\x1a\n"),
+                    "attachment is not a PNG"
+                );
+
+                *self.observed_png.lock().expect("observed image lock") = Some(png);
+                return Ok(text_response());
+            }
+
+            anyhow::ensure!(call_number == 1, "provider call omitted the declared image");
+            Ok(ChatResponse {
+                text: None,
+                tool_calls: vec![tool_call(
+                    "read-tiff",
+                    "read_image",
+                    serde_json::json!({"path": self.source_path}),
+                )],
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn run_tool_call_loop_delivers_turn_scoped_tiff_without_disk_or_history_bytes() {
+        let workspace = tempfile::TempDir::new().expect("temporary workspace");
+        let source_path = workspace.path().join("scan.tiff");
+        std::fs::write(&source_path, one_pixel_tiff()).expect("write TIFF fixture");
+        let security = Arc::new(zeroclaw_config::policy::SecurityPolicy {
+            autonomy: zeroclaw_config::autonomy::AutonomyLevel::Full,
+            workspace_dir: workspace.path().to_path_buf(),
+            workspace_only: true,
+            ..zeroclaw_config::policy::SecurityPolicy::default()
+        });
+        let registry = registry_with(vec![Box::new(
+            zeroclaw_tools::read_image::ReadImageTool::new(security),
+        )]);
+        let provider = TiffTurnProvider {
+            calls: Mutex::new(0),
+            source_path: source_path.display().to_string(),
+            observed_png: Mutex::new(None),
+        };
+        let mut history = vec![ChatMessage::user("inspect scan.tiff")];
+
+        let result = run_scripted_loop_with_budget(
+            &provider,
+            &registry,
+            &NoopObserver,
+            None,
+            &zeroclaw_config::schema::PacingConfig::default(),
+            "read-image-tiff-lifetime",
+            false,
+            None,
+            &mut history,
+            0,
+            None,
+        )
+        .await
+        .expect("mocked tool-call turn completes");
+
+        assert_eq!(result, "done");
+        assert_eq!(
+            *provider.calls.lock().expect("provider call counter lock"),
+            2
+        );
+        assert!(
+            source_path.exists(),
+            "the source TIFF is user-owned and remains"
+        );
+        let png = provider
+            .observed_png
+            .lock()
+            .expect("observed image lock")
+            .take()
+            .expect("the second provider request received the image");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(!workspace.path().join(".zeroclaw").exists());
+        assert!(history.iter().any(|message| {
+            zeroclaw_api::tool_carrier::parse_native_tool_carrier(&message.content).is_some_and(
+                |carrier| {
+                    carrier
+                        .attachments
+                        .iter()
+                        .any(|attachment| attachment.target.starts_with("zeroclaw-ephemeral-png:"))
+                },
+            )
+        }));
+        assert!(
+            history
+                .iter()
+                .all(|message| !message.content.contains("data:image/png;base64,"))
+        );
+    }
+
+    #[tokio::test]
+    async fn run_tool_call_loop_tiff_attachment_survives_reentry_and_expires_after_scope() {
+        let workspace = tempfile::TempDir::new().expect("temporary workspace");
+        let source_path = workspace.path().join("scan.tiff");
+        std::fs::write(&source_path, one_pixel_tiff()).expect("write TIFF fixture");
+        let security = Arc::new(zeroclaw_config::policy::SecurityPolicy {
+            autonomy: zeroclaw_config::autonomy::AutonomyLevel::Full,
+            workspace_dir: workspace.path().to_path_buf(),
+            workspace_only: true,
+            ..zeroclaw_config::policy::SecurityPolicy::default()
+        });
+        let registry = registry_with(vec![Box::new(
+            zeroclaw_tools::read_image::ReadImageTool::new(security),
+        )]);
+        let provider = TiffTurnProvider {
+            calls: Mutex::new(0),
+            source_path: source_path.display().to_string(),
+            observed_png: Mutex::new(None),
+        };
+        let mut history = vec![ChatMessage::user("inspect scan.tiff")];
+        let observer = NoopObserver;
+        let pacing = zeroclaw_config::schema::PacingConfig::default();
+
+        let reference = zeroclaw_providers::multimodal::scope_ephemeral_images(async {
+            let first_result = run_scripted_loop_with_budget(
+                &provider,
+                &registry,
+                &observer,
+                None,
+                &pacing,
+                "read-image-tiff-reentry-1",
+                false,
+                None,
+                &mut history,
+                0,
+                None,
+            )
+            .await?;
+            anyhow::ensure!(first_result == "done", "first turn did not complete");
+
+            let reference = history
+                .iter()
+                .find_map(|message| {
+                    zeroclaw_api::tool_carrier::parse_native_tool_carrier(&message.content)
+                        .and_then(|carrier| {
+                            carrier.attachments.into_iter().find(|attachment| {
+                                attachment.kind == zeroclaw_api::media::MarkerKind::Image
+                                    && attachment.target.starts_with("zeroclaw-ephemeral-png:")
+                            })
+                        })
+                        .map(|attachment| attachment.target)
+                })
+                .ok_or_else(|| anyhow::Error::msg("turn history omitted the TIFF attachment"))?;
+
+            let second_result = run_scripted_loop_with_budget(
+                &provider,
+                &registry,
+                &observer,
+                None,
+                &pacing,
+                "read-image-tiff-reentry-2",
+                false,
+                None,
+                &mut history,
+                0,
+                None,
+            )
+            .await?;
+            anyhow::ensure!(second_result == "done", "re-entered turn did not complete");
+
+            anyhow::ensure!(
+                *provider.calls.lock().expect("provider call counter lock") == 3,
+                "both loop invocations must reach the provider with the image"
+            );
+            Ok::<_, anyhow::Error>(reference)
+        })
+        .await
+        .expect("both loop invocations share the outer attachment scope");
+
+        assert!(reference.starts_with("zeroclaw-ephemeral-png:"));
+        assert!(
+            source_path.exists(),
+            "the source TIFF is user-owned and remains"
+        );
+        assert!(!workspace.path().join(".zeroclaw").exists());
+        assert!(
+            provider
+                .observed_png
+                .lock()
+                .expect("observed image lock")
+                .as_ref()
+                .is_some_and(|png| png.starts_with(b"\x89PNG\r\n\x1a\n"))
+        );
+
+        let expired_result = run_scripted_loop_with_budget(
+            &provider,
+            &registry,
+            &observer,
+            None,
+            &pacing,
+            "read-image-tiff-after-scope",
+            false,
+            None,
+            &mut history,
+            0,
+            None,
+        )
+        .await;
+        let error = expired_result.expect_err("the attachment must expire with its outer scope");
+        assert!(
+            format!("{error:#}").contains("provider call omitted the declared image"),
+            "the expired attachment should be stripped before dispatch: {error:#}"
+        );
+        assert_eq!(
+            *provider.calls.lock().expect("provider call counter lock"),
+            4,
+            "the provider received the request without the expired image"
         );
     }
 }

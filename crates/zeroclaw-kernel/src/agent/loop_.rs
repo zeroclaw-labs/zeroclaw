@@ -2093,7 +2093,7 @@ pub async fn run_with_capability_source(
             ),
             (
                 "file_read",
-                "Read file contents. Use when: inspecting project files, configs, logs. Don't use when: a targeted search is enough.",
+                "Read file contents. Use when: inspecting project files, configs, logs. Don't use when: a targeted search is enough, or the file is an image (use read_image to view png, jpeg, webp, gif, and tiff).",
             ),
             (
                 "file_write",
@@ -2148,6 +2148,12 @@ pub async fn run_with_capability_source(
         "image_info",
         "Read image file metadata (format, dimensions, size) and optionally base64-encode it. Use when: inspecting images, preparing visual data for analysis.",
     ));
+        tool_descs.push((
+            "read_image",
+            crate::i18n::get_tool_description("read_image").unwrap_or(
+                "Load a png, jpeg, webp, gif, or tiff into visual context so you can see it. tiff is transcoded to png. Use when: you need to look at an image file. Don't use when: you only need metadata (image_info) or raw bytes (file_read encoding=base64).",
+            ),
+        ));
         if config.browser.enabled {
             tool_descs.push((
                 "browser_open",
@@ -2473,6 +2479,7 @@ pub async fn run_with_capability_source(
 
             #[allow(unused_assignments)]
             let mut response = String::new();
+            zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(async {
             loop {
                 if let Some(sys_msg) = history.first_mut()
                     && sys_msg.role == "system"
@@ -2647,6 +2654,9 @@ pub async fn run_with_capability_source(
                     }
                 }
             }
+
+            Ok::<(), anyhow::Error>(())
+            })).await?;
 
             // After successful multi-step execution, attempt autonomous skill creation.
             // Skills are native work: a supplied-only registry never writes them.
@@ -3071,6 +3081,7 @@ pub async fn run_with_capability_source(
                     }
                 });
 
+                let response = zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(async {
                 let response = loop {
                     if let Some(sys_msg) = history.first_mut()
                         && sys_msg.role == "system"
@@ -3375,6 +3386,9 @@ pub async fn run_with_capability_source(
                         }
                     }
                 };
+
+                Ok::<String, anyhow::Error>(response)
+                })).await?;
 
                 // Clean up: stop the Ctrl+C listener and flush streaming events.
                 ctrlc_handle.abort();
@@ -4119,6 +4133,11 @@ async fn process_message_inner(
             ),
             ("screenshot", "Capture a screenshot."),
             ("image_info", "Read image metadata."),
+            (
+                "read_image",
+                crate::i18n::get_tool_description("read_image")
+                    .unwrap_or("Load a png, jpeg, webp, gif, or tiff into visual context."),
+            ),
         ];
         if crate::ports::skills::skill_port()
             .skills_require_read_tool(&skills, eff_prompt_injection_mode)
