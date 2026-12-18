@@ -14,9 +14,8 @@ name: Docker Publish
 # as a dry run of the release legs. To rebuild one variant of a published
 # release with this workflow, dispatch from master with `release_ref` set to the
 # tag and `stems` naming the variant; other pinned tags are left untouched.
-# Floating tags (`<stem>` and the relay's `latest`) move on a tag push and on
-# the release call. A dispatch leaves them alone unless `floating` is set, so a
-# rebuild of an older release cannot move them back to that release.
+# A manual push requires an existing stable release tag. Only the current
+# GitHub Latest release can also update floating tags during a manual repair.
 
 on:
   push:
@@ -41,7 +40,7 @@ on:
   workflow_dispatch:
     inputs:
       release_ref:
-        description: "Release tag to build (vX.Y.Z); empty builds the dispatch ref"
+        description: "Existing vX.Y.Z tag required to push. Dry runs accept any ref and default to the dispatch ref."
         required: false
         type: string
       stems:
@@ -82,15 +81,77 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       include: ${{ steps.read.outputs.include }}
+      source_sha: ${{ steps.read.outputs.source_sha }}
+      floating: ${{ steps.resolve.outputs.floating }}
     steps:
+      - name: Resolve the release source before checkout
+        id: resolve
+        shell: bash
+        env:
+          RELEASE_REF: ${{ inputs.release_ref }}
+          PUSH: ${{ inputs.push }}
+          FLOATING: ${{ inputs.floating }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          refuse() {
+            echo "::error::Publishing requires an existing vX.Y.Z release tag in this repository." >&2
+            exit 1
+          }
+          floating=none
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            # A direct tag event already identifies the exact source commit.
+            [[ "$GITHUB_REF" == refs/tags/v* && -z "$RELEASE_REF" ]] || refuse
+            source_ref="$GITHUB_SHA"
+            floating=build
+          elif [[ "$PUSH" == true ]]; then
+            [[ "$RELEASE_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || refuse
+            tag="refs/tags/$RELEASE_REF"
+            # Match only the tag and prefer its peeled commit for annotated tags.
+            source_ref="$(git ls-remote --exit-code --tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
+              "$tag" "$tag^{}" 2>/dev/null | awk -v tag="$tag" '
+                $2 == tag { object = $1 }
+                $2 == tag "^{}" { peeled = $1 }
+                END { if (!object) exit 1; print peeled ? peeled : object }
+              ')" || refuse
+            [[ "$source_ref" =~ ^[0-9a-f]{40}$ ]] || refuse
+            # A reusable workflow sees the caller's event, also workflow_dispatch.
+            if [[ "$FLOATING" == true ]]; then
+              stable="$GITHUB_REPOSITORY/.github/workflows/release-stable-manual.yml"
+              if [[ "$GITHUB_WORKFLOW_REF" == "$stable@"* ]]; then
+                # Stable just created this tag with --target set to the dispatch SHA.
+                [[ "$GITHUB_WORKFLOW_REF" == "$stable@refs/heads/master" &&
+                   "$GITHUB_REF" == refs/heads/master && "$GITHUB_REF_PROTECTED" == true ]] || refuse
+                [[ "$source_ref" == "$GITHUB_SHA" ]] || refuse
+                floating=build
+              else
+                latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+                if [[ "$latest" != "$RELEASE_REF" ]]; then
+                  echo "::error::Only GitHub Latest can move floating tags. Rebuild older releases with floating disabled." >&2
+                  exit 1
+                fi
+                floating=promote
+              fi
+            fi
+          else
+            source_ref="${RELEASE_REF:-$GITHUB_REF}"
+            [[ "$source_ref" != *$'\n'* && "$source_ref" != *$'\r'* ]] || refuse
+          fi
+          printf 'source_ref=%s\nfloating=%s\n' "$source_ref" "$floating" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ inputs.release_ref || github.ref }}
+          ref: ${{ steps.resolve.outputs.source_ref }}
+          persist-credentials: false
       - name: Read generated docker-tags.toml into a build matrix
         id: read
         env:
           STEMS: ${{ inputs.stems }}
+          RELEASE_REF: ${{ inputs.release_ref }}
+          PUSH: ${{ inputs.push }}
+          SOURCE_REF: ${{ steps.resolve.outputs.source_ref }}
         run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
           # Convert the canonical TOML matrix to the JSON the Actions matrix
           # consumes. yq ships on ubuntu-latest runners.
           include="$(yq -o=json -I=0 '.tags' dev/ci/docker-tags.toml)"
@@ -115,7 +176,15 @@ jobs:
               exit 1
             fi
           fi
-          echo "include=${include}" >> "$GITHUB_OUTPUT"
+          if [[ "$PUSH" == true ]]; then
+            [[ "$sha" == "$SOURCE_REF" ]]
+            jq -e --arg tag "$RELEASE_REF" 'length > 0 and all(.[];
+              .pinned_tag == (.stem + "-" + $tag) and .floating_tag == .stem)' <<< "$include" >/dev/null || {
+              echo "::error::Image tag metadata does not match the requested release." >&2
+              exit 1
+            }
+          fi
+          printf 'include=%s\nsource_sha=%s\n' "$include" "$sha" >> "$GITHUB_OUTPUT"
 
   publish:
     name: Build & push ${{ matrix.stem }}
@@ -137,14 +206,17 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ inputs.release_ref || github.ref }}
+          ref: ${{ needs.matrix.outputs.source_sha }}
 
-      # The image must report the commit it was built from, not the caller's
-      # ambient sha: on the workflow_call release path the two differ.
+      # A manual repair can build a release older than the dispatch commit.
       - name: Resolve the commit being built
         id: srcsha
         shell: bash
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        env:
+          SOURCE_SHA: ${{ needs.matrix.outputs.source_sha }}
+        run: &verify-source |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          echo "sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
         uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
@@ -206,11 +278,10 @@ jobs:
           build-args: |
             ZEROCLAW_CARGO_FLAGS=${{ matrix.flags }}
             ZEROCLAW_BUILD_ID=${{ steps.srcsha.outputs.sha }}
-          # The floating tag moves only on a tag push, the release call, or a
-          # dispatch with `floating` set; an empty line adds no tag.
+          # Manual repairs promote the signed digest separately after a fresh check.
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ matrix.pinned_tag }}
-            ${{ (inputs.floating || github.event_name == 'push') && format('{0}/{1}:{2}', env.REGISTRY, env.IMAGE, matrix.floating_tag) || '' }}
+            ${{ needs.matrix.outputs.floating == 'build' && format('{0}/{1}:{2}', env.REGISTRY, env.IMAGE, matrix.floating_tag) || '' }}
 
       - name: Sign container image (keyless / Rekor)
         if: ${{ inputs.push || github.event_name == 'push' }}
@@ -224,6 +295,25 @@ jobs:
         run: |
           cosign sign --yes \
             "${{ env.REGISTRY }}/${{ env.IMAGE }}@${DIGEST}"
+
+      - name: Promote the signed image only while the release is Latest
+        if: needs.matrix.outputs.floating == 'promote'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REF: ${{ inputs.release_ref }}
+          DIGEST: ${{ steps.build-push.outputs.digest }}
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.IMAGE }}
+          FLOATING_TAG: ${{ matrix.floating_tag }}
+        run: &promote-latest |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+          if [[ "$latest" != "$RELEASE_REF" ]]; then
+            echo "::error::GitHub Latest changed. Leaving the floating image tag alone." >&2
+            exit 1
+          fi
+          docker buildx imagetools create --prefer-index=false --tag "$IMAGE_NAME:$FLOATING_TAG" "$IMAGE_NAME@$DIGEST"
 
       - name: Report and release owned build memory
         if: always() && contains(matrix.platforms, 'linux/arm64') && steps.memory_helper.outcome == 'success'
@@ -240,6 +330,7 @@ jobs:
   # dedicated job: a version-pinned tag on a release and a floating `latest`.
   publish-relay:
     name: Build & push zerorelay
+    needs: [matrix]
     # A dispatch that names stems rebuilds only those image variants.
     if: github.repository == 'zeroclaw-labs/zeroclaw' && !inputs.stems
     runs-on: ubuntu-latest
@@ -257,12 +348,14 @@ jobs:
           # Build the relay image from the SAME immutable ref as the main image
           # matrix, so a workflow_call release publishes the requested source ref
           # rather than the caller/default ref.
-          ref: ${{ inputs.release_ref || github.ref }}
+          ref: ${{ needs.matrix.outputs.source_sha }}
 
       - name: Resolve the commit being built
         id: srcsha
         shell: bash
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        env:
+          SOURCE_SHA: ${{ needs.matrix.outputs.source_sha }}
+        run: *verify-source
 
       - name: Install cosign
         uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
@@ -304,7 +397,7 @@ jobs:
             ZEROCLAW_BUILD_ID=${{ steps.srcsha.outputs.sha }}
           tags: |
             ${{ steps.tags.outputs.pinned }}
-            ${{ (inputs.floating || github.event_name == 'push') && steps.tags.outputs.floating || '' }}
+            ${{ needs.matrix.outputs.floating == 'build' && steps.tags.outputs.floating || '' }}
 
       - name: Sign relay container image (keyless / Rekor)
         if: ${{ inputs.push || github.event_name == 'push' }}
@@ -313,6 +406,17 @@ jobs:
         run: |
           cosign sign --yes \
             "${{ steps.tags.outputs.image }}@${DIGEST}"
+
+      - name: Promote the signed relay only while the release is Latest
+        if: needs.matrix.outputs.floating == 'promote'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REF: ${{ inputs.release_ref }}
+          DIGEST: ${{ steps.build-push.outputs.digest }}
+          IMAGE_NAME: ${{ steps.tags.outputs.image }}
+          FLOATING_TAG: latest
+        run: *promote-latest
 
   scan:
     name: Scan ${{ matrix.stem }}

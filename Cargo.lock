@@ -3306,6 +3306,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f1f227452a390804cdb637b74a86990f2a7d7ba4b7d5693aac9b4dd6defd8d6"
 
 [[package]]
+name = "fax"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4687,6 +4693,7 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png",
+ "tiff",
  "zune-core",
  "zune-jpeg",
 ]
@@ -8837,7 +8844,7 @@ dependencies = [
  "tokio",
  "zeroclaw-api",
  "zeroclaw-config",
- "zeroclaw-runtime",
+ "zeroclaw-kernel",
 ]
 
 [[package]]
@@ -10625,6 +10632,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f60246a4944f24f6e018aa17cdeffb7818b76356965d03b07d6a9886e8962185"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "tiff"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
+dependencies = [
+ "fax",
+ "flate2",
+ "half",
+ "quick-error",
+ "weezl",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -14029,6 +14050,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-channel-open-request-plugin-fixture"
+version = "0.0.0"
+dependencies = [
+ "wasi 0.14.7+wasi-0.2.4",
+ "wit-bindgen 0.51.0",
+]
+
+[[package]]
 name = "zeroclaw-channel-plugin-fixture"
 version = "0.0.0"
 dependencies = [
@@ -14375,6 +14404,68 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-kernel"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "cap-std",
+ "chrono",
+ "directories",
+ "futures-util",
+ "glob",
+ "hex",
+ "hmac 0.12.1",
+ "hostname",
+ "libc",
+ "mime_guess",
+ "parking_lot",
+ "process-wrap",
+ "rand 0.10.4",
+ "rcgen",
+ "regex",
+ "reqwest 0.12.28",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "rustls-pemfile",
+ "schemars 1.2.3",
+ "scopeguard",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
+ "uuid",
+ "which",
+ "windows 0.61.3",
+ "wiremock",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-i18n",
+ "zeroclaw-infra",
+ "zeroclaw-log",
+ "zeroclaw-memory",
+ "zeroclaw-observability",
+ "zeroclaw-plugins",
+ "zeroclaw-providers",
+ "zeroclaw-rpc-proto",
+ "zeroclaw-security",
+ "zeroclaw-service",
+ "zeroclaw-spawn",
+ "zeroclaw-tool-call-parser",
+ "zeroclaw-tools",
+ "zeroize",
+]
+
+[[package]]
 name = "zeroclaw-log"
 version = "0.9.1"
 dependencies = [
@@ -14678,6 +14769,7 @@ dependencies = [
  "zeroclaw-config",
  "zeroclaw-i18n",
  "zeroclaw-infra",
+ "zeroclaw-kernel",
  "zeroclaw-log",
  "zeroclaw-macros",
  "zeroclaw-memory",
@@ -14892,6 +14984,7 @@ dependencies = [
  "futures-util",
  "glob",
  "hex",
+ "image",
  "infer 0.19.0",
  "libc",
  "mail-parser",
