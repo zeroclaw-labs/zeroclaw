@@ -1,9 +1,18 @@
-//! Cron schedule computation, job data, and the SQLite job/run store.
+//! Cron scheduling, job lifecycle, execution, and agent-facing tools.
 //!
-//! Scheduling execution remains in the runtime until its admission and
-//! claim-lifecycle boundaries are extracted.
+//! Agent admission and capability construction remain owned by the kernel.
 
+pub(crate) use zeroclaw_i18n as i18n;
+pub(crate) use zeroclaw_infra::health;
+pub(crate) use zeroclaw_kernel::agent;
+pub(crate) use zeroclaw_kernel::{
+    announcement, composition, live_config_authority, platform, ports, security,
+};
+pub mod cron;
+mod port;
 mod schedule;
+pub mod scheduler;
+pub mod tools;
 mod types;
 
 #[cfg(feature = "plugins-wasm")]

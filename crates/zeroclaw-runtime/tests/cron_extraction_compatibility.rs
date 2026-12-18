@@ -15,3 +15,13 @@ fn runtime_schedule_reexport_is_the_cron_crate_type() {
     );
     let _: zeroclaw_cron::JobType = cron::JobType::Agent;
 }
+
+#[test]
+fn runtime_scheduler_and_tool_paths_reexport_cron_implementations() {
+    let decision: cron::scheduler::AnnounceDecision =
+        zeroclaw_cron::scheduler::announce_delivery_decision("NO_REPLY");
+    assert!(!decision.should_deliver());
+    let config = std::sync::Arc::new(zeroclaw_config::schema::Config::default());
+    let _: cron::tools::CronListTool =
+        zeroclaw_cron::tools::CronListTool::new(config, "test-agent");
+}
