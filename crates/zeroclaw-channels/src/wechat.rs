@@ -1164,11 +1164,8 @@ impl WeChatChannel {
     }
 
     fn pin_directory(config: &mut Config, alias: &str, dir: &Path) -> anyhow::Result<()> {
-        let channel = config
-            .channels
-            .wechat
-            .get_mut(alias)
-            .context("Missing WeChat alias")?;
+        let instances = &mut config.channels.wechat;
+        let channel = instances.get_mut(alias).context("Missing WeChat alias")?;
         let path = dir.to_str().context("Invalid WeChat state path")?;
         channel.state_dir = Some(path.to_owned());
         config.mark_dirty(&format!("channels.wechat.{alias}.state_dir"));
@@ -1241,7 +1238,9 @@ impl WeChatChannel {
         Self::verify_login_dir(config, alias, &dir)?;
         if config.loaded_from.is_some() || config.config_path.try_exists()? {
             let raw = std::fs::read_to_string(&config.config_path)?;
-            let saved = Self::parse_login_config(config, &raw)?;
+            let mut saved = Self::parse_login_config(config, &raw)?;
+            Self::apply_login_overrides(config, &mut saved, alias)
+                .map_err(std::io::Error::other)?;
             Self::verify_login_dir(&saved, alias, &dir)?;
         }
         Self::clear_persisted_login(&dir)
@@ -2580,17 +2579,20 @@ impl WeChatChannel {
         Ok(())
     }
 
-    fn check_cli_target(&self, live: &Config, saved: &mut Config) -> anyhow::Result<()> {
-        // Replay only this alias's startup overrides on the comparison copy.
-        // set_prop requires an existing alias, so deletion still cancels a late scan.
-        let prefix = format!("channels.wechat.{}.", self.alias);
-        for key in live
-            .env_overridden_paths
-            .iter()
-            .filter(|k| k.starts_with(&prefix))
-        {
-            saved.set_prop(key, &live.get_prop(key)?)?;
+    // Replay only the selected alias's startup overrides on the comparison
+    // copy. set_prop cannot recreate an alias deleted since startup.
+    fn apply_login_overrides(live: &Config, saved: &mut Config, alias: &str) -> anyhow::Result<()> {
+        let prefix = format!("channels.wechat.{alias}.");
+        for key in &live.env_overridden_paths {
+            if key.starts_with(&prefix) {
+                saved.set_prop(key, &live.get_prop(key)?)?;
+            }
         }
+        Ok(())
+    }
+
+    fn check_cli_target(&self, live: &Config, saved: &mut Config) -> anyhow::Result<()> {
+        Self::apply_login_overrides(live, saved, &self.alias)?;
         Self::verify_login_dir(saved, &self.alias, &self.state_dir)?;
         let expected = live.channels.wechat.get(&self.alias);
         anyhow::ensure!(
@@ -3782,6 +3784,7 @@ mod tests {
     use crate::orchestrator::bind_channel_identity_into;
     use tempfile::tempdir;
     use zeroclaw_config::alias_refs::{AliasKind, rename_with_cascade};
+    use zeroclaw_runtime::LiveConfigAuthority;
 
     fn cli_config(root: &Path, aliases: &[&str]) -> Config {
         let mut config = Config {
@@ -3927,18 +3930,14 @@ mod tests {
         let kind = AliasKind::Channel {
             channel_type: "wechat".into(),
         };
-        fixture_login("owner")
-            .persist_account(&legacy, Some("old".into()))
-            .unwrap();
+        let login = fixture_login("owner");
+        login.persist_account(&legacy, Some("old".into())).unwrap();
         rename_with_cascade(&mut cfg, &kind, "old", "office").unwrap();
-        assert_eq!(
-            cfg.channels.wechat["office"].state_dir.as_deref(),
-            legacy.to_str()
-        );
+        let office = cfg.channels.wechat.get_mut("office").unwrap();
+        assert_eq!(office.state_dir.as_deref(), legacy.to_str());
 
-        cfg.channels.wechat.get_mut("office").unwrap().state_dir =
-            Some("~/.zeroclaw/wechat".into());
-        fixture_login("owner").persist(&legacy).unwrap();
+        office.state_dir = Some("~/.zeroclaw/wechat".into());
+        login.persist(&legacy).unwrap();
         std::fs::write(legacy.join(SYNC_FILE), b"cursor").unwrap();
         assert_eq!(WeChatChannel::instance_state_dir(&cfg, "office"), legacy);
         let other = WeChatChannel::instance_state_dir(&cfg, "personal");
@@ -3950,10 +3949,8 @@ mod tests {
         // Neither pending alias owns the untagged token. Relink may only
         // clear the second alias's own cursor, even after the first pins.
         let (pending, second) = pin_first_cli_login(&home, &legacy);
-        assert_eq!(
-            WeChatChannel::instance_state_dir(&pending, "second"),
-            second
-        );
+        let selected = WeChatChannel::instance_state_dir(&pending, "second");
+        assert_eq!(selected, second);
         std::fs::write(&pending.config_path, toml::to_string(&pending).unwrap()).unwrap();
         std::fs::create_dir_all(&second).unwrap();
         std::fs::write(second.join(SYNC_FILE), b"other").unwrap();
@@ -3962,6 +3959,14 @@ mod tests {
         let account = WeChatChannel::read_account_data(&legacy).unwrap();
         assert_eq!(account.token.as_deref(), Some("fixture-owner"));
         assert_eq!(std::fs::read(legacy.join(SYNC_FILE)).unwrap(), b"cursor");
+    }
+
+    fn office_cli(cfg: Config, dir: &Path) -> (WeChatChannel, LiveConfigAuthority) {
+        let authority = LiveConfigAuthority::new(cfg);
+        let cli = WeChatChannel::new("office", Arc::new(Vec::new), None, None, Some(dir.into()))
+            .unwrap()
+            .with_persistence_authority(authority.clone());
+        (cli, authority)
     }
 
     fn fixture_login(user: &str) -> WeChatLogin {
@@ -3998,11 +4003,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join(ACCOUNT_FILE), b"{}").unwrap();
         assert_eq!(WeChatChannel::instance_state_dir(&cfg, "office"), dir);
-        let authority = zeroclaw_runtime::LiveConfigAuthority::new(cfg);
-        let channel =
-            WeChatChannel::new("office", Arc::new(Vec::new), None, None, Some(dir.clone()))
-                .unwrap()
-                .with_persistence_authority(authority.clone());
+        let (channel, authority) = office_cli(cfg, &dir);
         let login = fixture_login("second");
         channel.accept_cli_login(login).await.unwrap();
         let mut saved = authority.snapshot_config();
@@ -4027,26 +4028,34 @@ mod tests {
         let dir = root.path().join("login");
         fixture_login("old").persist(&dir).unwrap();
         std::fs::write(dir.join(SYNC_FILE), b"cursor").unwrap();
-        let path = root.path().join("config.toml");
-        let quote = toml::Value::String(dir.to_string_lossy().into_owned());
-        let raw = format!("[channels.wechat.office]\nstate_dir = {quote}\n");
-        let mut config: Config = toml::from_str(&raw).unwrap();
-        config.config_path = path.clone();
-        config.loaded_from = Some(path.clone());
+        let mut config = cli_config(root.path(), &["office"]);
+        let disk = root.path().join("disk");
+        fixture_login("disk").persist(&disk).unwrap();
+        let quote = |p: &Path| toml::Value::String(p.to_string_lossy().into_owned());
+        let raw = format!("[channels.wechat.office]\nstate_dir = {}\n", quote(&disk));
+        let key = "channels.wechat.office.state_dir";
+        config.set_prop(key, dir.to_str().unwrap()).unwrap();
+        std::fs::write(&config.config_path, &raw).unwrap();
+        assert!(WeChatChannel::prepare_relink(&config, "office").is_err());
+        config.env_overridden_paths.insert(key.into());
         for changed in [
-            format!("{raw}[channels.wechat.other]\nstate_dir = {quote}\n"),
-            "[channels.wechat.office]\nstate_dir = 'different'".into(),
+            format!(
+                "{raw}[channels.wechat.other]\nstate_dir = {}\n",
+                quote(&dir)
+            ),
             String::new(),
             "[".into(),
         ] {
-            std::fs::write(&path, changed).unwrap();
+            std::fs::write(&config.config_path, changed).unwrap();
             assert!(WeChatChannel::prepare_relink(&config, "office").is_err());
             assert!(WeChatChannel::has_persisted_login(&dir));
             assert_eq!(std::fs::read(dir.join(SYNC_FILE)).unwrap(), b"cursor");
         }
-        std::fs::write(path, raw).unwrap();
+        std::fs::write(&config.config_path, &raw).unwrap();
         let removed = WeChatChannel::prepare_relink(&config, "office").unwrap();
         assert_eq!(removed.len(), 2);
+        assert!(WeChatChannel::has_persisted_login(&disk));
+        assert_eq!(std::fs::read_to_string(&config.config_path).unwrap(), raw);
     }
 
     #[tokio::test]
@@ -4063,9 +4072,7 @@ mod tests {
             config.set_prop(&key, value).unwrap();
             config.env_overridden_paths.insert(key);
         }
-        let cli = WeChatChannel::new("office", Arc::new(Vec::new), None, None, Some(dir.clone()))
-            .unwrap()
-            .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(config));
+        let (cli, _) = office_cli(config, &dir);
         for changed in [
             String::new(),
             format!("{raw}api_base_url = 'https://changed.invalid'\n"),
@@ -4113,25 +4120,17 @@ mod tests {
         let raw = format!("[channels.wechat.office]\nenabled = true\nstate_dir = {quote}\n");
         let mut config: Config = toml::from_str(&raw).unwrap();
         config.config_path = path.clone();
-        let authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
-        let channel =
-            WeChatChannel::new("office", Arc::new(Vec::new), None, None, Some(dir.clone()))
-                .unwrap()
-                .with_persistence_authority(authority.clone());
+        let (channel, authority) = office_cli(config, &dir);
         std::fs::write(&path, "invalid = [").unwrap();
-        channel
-            .accept_cli_login(fixture_login("first"))
-            .await
-            .unwrap();
+        let login = fixture_login("first");
+        channel.accept_cli_login(login).await.unwrap();
         assert_eq!(channel.get_token().as_deref(), Some("fixture-first"));
         assert!(WeChatChannel::has_persisted_login(&dir));
         std::fs::write(&path, raw).unwrap();
         std::fs::remove_file(dir.join(ACCOUNT_FILE)).unwrap();
         std::fs::create_dir(dir.join(ACCOUNT_FILE)).unwrap();
-        channel
-            .accept_cli_login(fixture_login("second"))
-            .await
-            .unwrap();
+        let login = fixture_login("second");
+        channel.accept_cli_login(login).await.unwrap();
         assert_eq!(channel.get_token().as_deref(), Some("fixture-second"));
         assert!(authority.snapshot_config().peer_groups.is_empty());
         assert!(!std::fs::read_to_string(path).unwrap().contains("second"));
