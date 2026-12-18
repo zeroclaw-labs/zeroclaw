@@ -57528,6 +57528,17 @@ api_key = "op://zeroclaw/provider/openai-api-key"
     #[cfg(unix)]
     #[test]
     async fn model_edit_guard_keeps_loaded_route_references_and_encrypted_oauth() {
+        check_loaded_route_references("op://test/route/key", "resolved-route-fixture").await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    async fn model_edit_guard_distinguishes_overlapping_route_references() {
+        check_loaded_route_references("op://test/route/code", "resolved-code-fixture").await;
+    }
+
+    #[cfg(unix)]
+    async fn check_loaded_route_references(code_ref: &str, code_value: &str) {
         let _env_guard = env_override_lock().await;
         let dir = TempDir::new().unwrap();
         let bin = dir.path().join("bin");
@@ -57535,9 +57546,13 @@ api_key = "op://zeroclaw/provider/openai-api-key"
         let op = write_fake_op(
             &bin,
             r#"#!/bin/sh
-test "$1" = read && test "$2" = op://test/route/key || exit 65
-echo read >> "$0.log"
-echo resolved-route-fixture
+test "$1" = read || exit 65
+case "$2" in
+    op://test/route/key) echo resolved-route-fixture ;;
+    op://test/route/code) echo resolved-code-fixture ;;
+    *) exit 65 ;;
+esac
+echo "$2" >> "$0.log"
 "#,
         );
         let existing = std::env::var_os("PATH").unwrap_or_default();
@@ -57572,15 +57587,16 @@ api_key = "op://test/route/key"
 hint = "fast.code"
 model_provider = "qwen.selected"
 model = "new"
-api_key = "op://test/route/key"
+api_key = "{code_ref}"
 "#
         );
         std::fs::write(&path, &input).unwrap();
         let mut config = Config::load_or_init().await.unwrap();
         assert_eq!(
-            config.model_routes[1].api_key.as_deref(),
+            config.model_routes[0].api_key.as_deref(),
             Some("resolved-route-fixture")
         );
+        assert_eq!(config.model_routes[1].api_key.as_deref(), Some(code_value));
         assert_eq!(
             config.providers.models.qwen["selected"]
                 .oauth_refresh_token
@@ -57594,7 +57610,8 @@ api_key = "op://test/route/key"
 
         for (changed, expected) in [
             (
-                input.replace("op://test/route/key", "op://test/route/other"),
+                // In the distinct case, only the longer hint changes.
+                input.replace(code_ref, "op://test/route/other"),
                 "model routes changed on disk, reload before editing",
             ),
             (
@@ -57628,12 +57645,18 @@ api_key = "op://test/route/key"
             .unwrap();
         config.save().await.unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(saved.matches("op://test/route/key").count(), 1);
+        let parsed: toml::Value = toml::from_str(&saved).unwrap();
+        let routes = parsed["model_routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0]["hint"].as_str(), Some("fast.code"));
+        assert_eq!(routes[0]["api_key"].as_str(), Some(code_ref));
+        assert!(!saved.contains(code_value));
         assert!(!saved.contains("resolved-route-fixture"));
-        assert_eq!(
-            std::fs::read_to_string(op.with_extension("log")).unwrap(),
-            "read\nread\n"
-        );
+        // No additional reads during comparison, drift rejection, or either save.
+        let log = std::fs::read_to_string(op.with_extension("log")).unwrap();
+        let mut reads: Vec<_> = log.lines().collect();
+        reads.sort_unstable();
+        assert_eq!(reads, [code_ref, "op://test/route/key"]);
     }
 
     #[cfg(unix)]
