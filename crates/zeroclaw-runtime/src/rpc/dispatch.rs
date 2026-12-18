@@ -35921,6 +35921,11 @@ mod tests {
         // The shared fixture selects a minimal built-in set; select
         // spawn_subagent so the operator control arm constructs it.
         config.tools.optional.push("spawn_subagent".into());
+        config
+            .agents
+            .get_mut("test-agent")
+            .unwrap()
+            .session_prompt_targets = vec!["test-agent".into()];
         // Hold the coarse `tools:execute` grant so the wildcard tool selector
         // is in force instead of narrowing every tool away.
         config
@@ -35981,32 +35986,38 @@ mod tests {
             "bob's transcript must be unchanged"
         );
 
-        // The shared operator keeps the tools, and its delegate withholds
-        // nothing from its children.
-        operator
-            .handle_session_new_for_test(&json!({
-                "agent_alias": "test-agent",
-                "session_id": "operator-acp",
-                "chat_mode": "acp",
-            }))
-            .await
-            .expect("the operator creates a session");
-        let operator_agent = sessions.get_agent("operator-acp").await.unwrap();
-        let operator_agent = operator_agent.lock().await;
-        let names = operator_agent.tool_names();
-        for name in crate::tools::SESSION_DATA_TOOL_NAMES
-            .iter()
-            .chain(&["sessions_current", "spawn_subagent"])
-        {
-            assert!(names.contains(name), "the operator keeps {name}: {names:?}");
+        // The shared operator keeps the legacy session tools in both modes;
+        // the explicitly granted prompt tool is available only in Chat.
+        for (sid, chat_mode) in [("operator-acp", "acp"), ("operator-chat", "chat")] {
+            operator
+                .handle_session_new_for_test(&json!({
+                    "agent_alias": "test-agent",
+                    "session_id": sid,
+                    "chat_mode": chat_mode,
+                }))
+                .await
+                .expect("the operator creates a session");
+            let operator_agent = sessions.get_agent(sid).await.unwrap();
+            let operator_agent = operator_agent.lock().await;
+            let names = operator_agent.tool_names();
+            for name in crate::tools::SESSION_DATA_TOOL_NAMES
+                .iter()
+                .chain(&["sessions_current", "spawn_subagent"])
+            {
+                assert_eq!(
+                    names.contains(name),
+                    *name != "sessions_prompt" || chat_mode == "chat",
+                    "unexpected {name} availability in {chat_mode}: {names:?}"
+                );
+            }
+            assert!(
+                !operator_agent
+                    .delegate_tool
+                    .as_ref()
+                    .expect("the registry built a delegate")
+                    .withholds_unrestricted_tools()
+            );
         }
-        assert!(
-            !operator_agent
-                .delegate_tool
-                .as_ref()
-                .expect("the registry built a delegate")
-                .withholds_unrestricted_tools()
-        );
     }
 
     /// Withholding follows the principal's current grants: an administrator's
@@ -36019,6 +36030,11 @@ mod tests {
         // The shared fixture selects a minimal built-in set; select
         // spawn_subagent so the administrator control arm constructs it.
         config.tools.optional.push("spawn_subagent".into());
+        config
+            .agents
+            .get_mut("test-agent")
+            .unwrap()
+            .session_prompt_targets = vec!["test-agent".into()];
         config
             .risk_profiles
             .get_mut("test-profile")
