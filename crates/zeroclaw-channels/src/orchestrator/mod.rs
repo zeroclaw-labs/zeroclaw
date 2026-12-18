@@ -10872,18 +10872,20 @@ async fn process_channel_message_body(
                     query: msg.content.clone(),
                     sessions: memory_sessions.clone(),
                     suppress: false,
-                    // The relevance floor stays the context's resolved copy, and
-                    // the rerank stage settings come from the startup config. The
-                    // recall limit comes from this turn's config snapshot, which
-                    // includes an accepted reload.
+                    // The relevance floor stays the context's resolved copy.
+                    // Everything else comes from this turn's config snapshot,
+                    // which includes an accepted reload: the recall limit, the
+                    // rerank stage, and the external rerank endpoint with its
+                    // guard settings, so removing the endpoint or tightening the
+                    // guard reaches the next turn without a restart.
                     cfg: zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig {
                         min_relevance_score: ctx.min_relevance_score,
                         ..zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
-                            &ctx.prompt_config.memory,
+                            &runtime_defaults.config.memory,
                             runtime_defaults
                                 .config
                                 .effective_memory_recall_limit(&ctx.agent_alias),
-                            &ctx.prompt_config.security.nat64_prefixes,
+                            &runtime_defaults.config.security.nat64_prefixes,
                         )
                     },
                 }),
@@ -24878,6 +24880,60 @@ temperature = 0.3
             security: Arc::new(SecurityPolicy::default()),
             sop_driver_sink: None,
         }
+    }
+
+    /// The external rerank endpoint and its guard follow an accepted reload, as
+    /// the channel turn reads them: once the operator removes the endpoint, the
+    /// next turn has no external call to make, and the startup copy is not
+    /// read.
+    #[test]
+    fn a_reload_reaches_the_external_rerank_settings_of_the_next_turn() {
+        let turn_cfg = |ctx: &ChannelRuntimeContext| {
+            let snapshot = runtime_defaults_snapshot(ctx);
+            zeroclaw_runtime::agent::memory_inject::MemoryInjectConfig::from_memory_config(
+                &snapshot.config.memory,
+                snapshot
+                    .config
+                    .effective_memory_recall_limit(&ctx.agent_alias),
+                &snapshot.config.security.nat64_prefixes,
+            )
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut ctx = channel_runtime_context_for_defaults_test(
+            tmp.path(),
+            "agent_a",
+            "openrouter.default",
+            "startup-a",
+        );
+        let mut startup = (*ctx.prompt_config).clone();
+        startup.memory.rerank_enabled = true;
+        startup.memory.rerank_strategy = "external".into();
+        startup.memory.external_rerank.endpoint = "https://rerank.example.test/v1/rerank".into();
+        startup.memory.external_rerank.allow_private_endpoint = true;
+        ctx.prompt_config = Arc::new(startup.clone());
+
+        let settings = turn_cfg(&ctx)
+            .external_rerank
+            .expect("the startup config sets an endpoint");
+        assert!(settings.allow_private_endpoint);
+
+        let mut reloaded = startup;
+        reloaded.memory.external_rerank.endpoint = String::new();
+        let defaults = runtime_defaults_snapshot(&ctx).defaults;
+        *ctx.runtime_defaults_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(ChannelRuntimeOverride {
+            config: Arc::new(reloaded),
+            defaults,
+            generation: 1,
+        }));
+
+        assert!(
+            turn_cfg(&ctx).external_rerank.is_none(),
+            "the reloaded config removed the endpoint"
+        );
+        // The startup copy still names it; the turn does not read it.
+        assert!(!ctx.prompt_config.memory.external_rerank.endpoint.is_empty());
     }
 
     #[test]
