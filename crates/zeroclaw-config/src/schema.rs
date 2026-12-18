@@ -196,6 +196,14 @@ pub struct Config {
     /// section is impossible to miss.
     #[serde(skip)]
     pub degraded_sections: Vec<String>,
+    /// The key segments of each section in `degraded_security` and
+    /// `degraded_sections` the loader dropped, as the file spells them; each
+    /// entry there is one of these joined with `.`. A dotted name cannot tell
+    /// an alias named `work.team` from a `team` table under an alias `work`,
+    /// so a full save finds the file's copy of an unread section by these.
+    /// Never serialized — a load-time signal.
+    #[serde(skip)]
+    pub degraded_section_keys: Vec<Vec<String>>,
     /// What migrating this config to the current schema changed or assumed
     /// (retired keys removed, a missing `schema_version` read as V1 or V3).
     /// Never serialized; the CLI surfaces each on stderr, since the matching
@@ -1517,6 +1525,7 @@ pub struct QwenModelProviderConfig {
     /// the file-cache integration takes over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[secret(category = "model_provider")]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_refresh_token: Option<String>,
     /// Override of Qwen's published OAuth client_id. Most operators
     /// should leave this unset.
@@ -3039,6 +3048,7 @@ pub struct MinimaxModelProviderConfig {
     /// unset and populate `api_key` directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[secret(category = "model_provider")]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_refresh_token: Option<String>,
     /// Override of MiniMax's published OAuth client_id. Most operators
     /// should leave this unset; the runtime defaults to the
@@ -3249,10 +3259,12 @@ pub struct GeminiModelProviderConfig {
     /// its own client_id / client_secret into `~/.gemini/oauth_creds.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[secret(category = "model_provider")]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_client_id: Option<String>,
     /// Google OAuth app `client_secret`. Set alongside `oauth_client_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[secret(category = "model_provider")]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_client_secret: Option<String>,
     /// Pin a specific GCP project ID for the OAuth `loadCodeAssist`
     /// discovery call. When unset, the discovery probes for an
@@ -4571,11 +4583,13 @@ pub struct AliasedAgentConfig {
     /// listed bundle.
     #[tab(Bundles)]
     #[serde(default)]
+    #[alias_source(SkillBundles)]
     pub skill_bundles: Vec<String>,
     /// Knowledge bundle aliases. Additive: the agent loads every listed
     /// bundle.
     #[tab(Bundles)]
     #[serde(default)]
+    #[alias_source(KnowledgeBundles)]
     pub knowledge_bundles: Vec<String>,
     /// MCP bundle aliases. Each entry references `mcp_bundles[key]`, a named
     /// group of MCP servers. Secure by default: an agent is granted only the
@@ -4584,6 +4598,7 @@ pub struct AliasedAgentConfig {
     /// `Config::mcp_servers_for_agent`.
     #[tab(Bundles)]
     #[serde(default)]
+    #[alias_source(McpBundles)]
     pub mcp_bundles: Vec<String>,
     /// Initialize this agent's `mcp_bundles` tools when it serves an ACP
     /// (`session/new`) session.
@@ -4803,7 +4818,8 @@ impl Config {
     /// Resolve the configured alias values valid for an [`crate::traits::AliasSource`].
     /// Two-tier sources return dotted `<type>.<alias>` keys; flat sources
     /// return bare alias keys. The single resolver every surface uses for
-    /// `PropKind::AliasRef` pickers and validation.
+    /// reference scalar/array pickers and validation. MCP server IDs come
+    /// from the natural `name` keys of `mcp.servers`.
     #[must_use]
     pub fn resolve_alias_source(&self, source: crate::traits::AliasSource) -> Vec<String> {
         let section = source.section_path();
@@ -5372,7 +5388,7 @@ impl Config {
     /// model_provider runtime options via explicit `<type>.<alias>`
     /// resolution — there is no concept of a "first" or "default"
     /// provider. The matching split logic lives in
-    /// `crates/zeroclaw-runtime/src/tools/delegate.rs::resolve_brain` for
+    /// `crates/zeroclaw-kernel/src/tools/delegate.rs::resolve_brain` for
     /// the delegation path; this helper exposes the same contract for the
     /// channel-server startup path.
     #[must_use]
@@ -8983,6 +8999,7 @@ pub struct RelayConfig {
     #[serde(default)]
     #[secret]
     #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub token: String,
     /// PEM CA to trust for the relay's OWN (outer) TLS certificate. When set,
     /// this explicit CA takes precedence over remembered/TOFU relay pins. Empty
@@ -12021,7 +12038,7 @@ impl ProxyConfig {
                     builder = builder.proxy(apply_no_proxy(proxy, no_proxy.clone()));
                 }
                 Err(error) => {
-                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": url, "service_key": service_key, "error": format!("{}", error)})), "Ignoring invalid all_proxy URL: ");
+                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": proxy_url_for_log(&url), "service_key": service_key, "error": proxy_error_for_log(error)})), "Ignoring invalid all_proxy URL: ");
                 }
             }
         }
@@ -12032,7 +12049,7 @@ impl ProxyConfig {
                     builder = builder.proxy(apply_no_proxy(proxy, no_proxy.clone()));
                 }
                 Err(error) => {
-                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": url, "service_key": service_key, "error": format!("{}", error)})), "Ignoring invalid http_proxy URL: ");
+                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": proxy_url_for_log(&url), "service_key": service_key, "error": proxy_error_for_log(error)})), "Ignoring invalid http_proxy URL: ");
                 }
             }
         }
@@ -12043,7 +12060,7 @@ impl ProxyConfig {
                     builder = builder.proxy(apply_no_proxy(proxy, no_proxy));
                 }
                 Err(error) => {
-                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": url, "service_key": service_key, "error": format!("{}", error)})), "Ignoring invalid https_proxy URL: ");
+                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": proxy_url_for_log(&url), "service_key": service_key, "error": proxy_error_for_log(error)})), "Ignoring invalid https_proxy URL: ");
                 }
             }
         }
@@ -12102,6 +12119,31 @@ fn apply_no_proxy(proxy: reqwest::Proxy, no_proxy: Option<reqwest::NoProxy>) -> 
 fn normalize_proxy_url_option(raw: Option<&str>) -> Option<String> {
     let value = raw?.trim();
     (!value.is_empty()).then(|| value.to_string())
+}
+
+/// What [`proxy_url_for_log`] gives for a proxy URL it cannot parse.
+const PROXY_URL_NOT_SHOWN: &str = "<proxy URL not shown: it does not parse>";
+
+/// How a log line, error or `Debug` output names a proxy URL. A proxy URL
+/// can carry a username and password, so only its scheme, host and port are
+/// shown, or [`PROXY_URL_NOT_SHOWN`] when it does not parse; never its
+/// userinfo, path or query. The log lines and errors in this file that name
+/// a proxy URL go through here, as does `GitConfig`'s `Debug`.
+fn proxy_url_for_log(raw: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return PROXY_URL_NOT_SHOWN.to_string();
+    };
+    match (url.host_str(), url.port_or_known_default()) {
+        (Some(host), Some(port)) => format!("{}://{host}:{port}", url.scheme()),
+        (Some(host), None) => format!("{}://{host}", url.scheme()),
+        (None, _) => PROXY_URL_NOT_SHOWN.to_string(),
+    }
+}
+
+/// A proxy or client construction error for a log line, without the URL a
+/// `reqwest` error can carry.
+fn proxy_error_for_log(error: reqwest::Error) -> String {
+    error.without_url().to_string()
 }
 
 fn normalize_no_proxy_list(values: Vec<String>) -> Vec<String> {
@@ -12901,7 +12943,7 @@ fn build_explicit_proxy_client(
     }
     builder = apply_explicit_proxy_to_builder(builder, service_key, proxy_url);
     let client = builder.build().unwrap_or_else(|error| {
-        ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"service_key": service_key, "proxy_url": proxy_url, "error": format!("{}", error)})), "Failed to build channel proxy client: ");
+        ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"service_key": service_key, "proxy_url": proxy_url_for_log(proxy_url), "error": proxy_error_for_log(error)})), "Failed to build channel proxy client: ");
         reqwest::Client::new()
     });
     set_runtime_proxy_cached_client(cache_key, generation, client.clone());
@@ -12919,7 +12961,7 @@ fn apply_explicit_proxy_to_builder(
             builder = builder.proxy(proxy);
         }
         Err(error) => {
-            ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": proxy_url, "service_key": service_key, "error": format!("{}", error)})), "Ignoring invalid channel proxy_url: ");
+            ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"proxy_url": proxy_url_for_log(proxy_url), "service_key": service_key, "error": proxy_error_for_log(error)})), "Ignoring invalid channel proxy_url: ");
         }
     }
     builder
@@ -13200,7 +13242,7 @@ async fn ws_connect_via_proxy(
         .unwrap_or(if target.scheme() == "wss" { 443 } else { 80 });
 
     let proxy = reqwest::Url::parse(proxy_url)
-        .with_context(|| format!("Invalid proxy URL: {proxy_url}"))?;
+        .with_context(|| format!("Invalid proxy URL: {}", proxy_url_for_log(proxy_url)))?;
 
     let stream: BoxedIo = match proxy.scheme() {
         "socks5" | "socks5h" | "socks" => {
@@ -14725,6 +14767,7 @@ pub fn default_auto_approve() -> Vec<String> {
         "glob_search".into(),
         "content_search".into(),
         "image_info".into(),
+        "read_image".into(),
         "weather".into(),
         "tool_search".into(),
         // `browser_open` only hands a URL to the system browser — no
@@ -16225,9 +16268,11 @@ pub struct KnowledgeBundleConfig {
 #[serde(default)]
 pub struct McpBundleConfig {
     /// MCP server IDs (`[mcp.servers].name`) granted by this bundle.
+    #[alias_source(McpServers)]
     pub servers: Vec<String>,
     /// MCP server IDs removed from the grant. Deny wins: a name listed here is
     /// excluded even if another referenced bundle includes it.
+    #[alias_source(McpServers)]
     pub exclude: Vec<String>,
 }
 
@@ -22083,7 +22128,10 @@ impl std::fmt::Debug for GitConfig {
             .field("poll_interval_secs", &self.poll_interval_secs)
             .field("mention_only", &self.mention_only)
             .field("listen_to_bots", &self.listen_to_bots)
-            .field("proxy_url", &self.proxy_url)
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_deref().map(proxy_url_for_log),
+            )
             .field("events", &self.events)
             .field("events_backbone", &self.events_backbone)
             .field("excluded_tools", &self.excluded_tools)
@@ -22697,6 +22745,7 @@ impl Default for Config {
             dirty_paths: std::collections::HashSet::new(),
             degraded_security: Vec::new(),
             degraded_sections: Vec::new(),
+            degraded_section_keys: Vec::new(),
             migration_notices: Vec::new(),
             loaded_from: None,
             schema_version: crate::migration::CURRENT_SCHEMA_VERSION,
@@ -23366,19 +23415,386 @@ const SAVE_PRESERVE_KEYS: &[&str] = &["schema_version"];
 /// instead of running every section header directly after the
 /// previous line (`toml::to_string_pretty` doesn't gap between a
 /// trailing scalar and the next section header).
+///
+/// A line that begins inside a multi-line string is part of that string's
+/// value, however much it looks like a header, so it gets no gap, and a line
+/// break inside such a string keeps its `\r\n` if it has one. Every other
+/// line ends in `\n`.
 pub(crate) fn ensure_blank_line_before_sections(toml: &str) -> String {
     let mut out = String::with_capacity(toml.len() + 64);
     let mut prev_line_blank = true; // start of file counts as blank
-    for line in toml.lines() {
-        let is_section_header = line.starts_with('[');
+    let mut open = None;
+    // The lines `str::lines` yields, each with the line break it had.
+    for piece in toml.split_inclusive('\n') {
+        let (line, crlf) = match piece.strip_suffix('\n') {
+            Some(rest) => match rest.strip_suffix('\r') {
+                Some(line) => (line, true),
+                None => (rest, false),
+            },
+            None => (piece, false),
+        };
+        let is_section_header = open.is_none() && line.starts_with('[');
         if is_section_header && !prev_line_blank {
             out.push('\n');
         }
         out.push_str(line);
-        out.push('\n');
+        open = multi_line_string_open_after(line, open);
+        out.push_str(if open.is_some() && crlf { "\r\n" } else { "\n" });
         prev_line_blank = line.trim().is_empty();
     }
     out
+}
+
+/// The kind of a TOML multi-line string by its delimiter: `"""` (basic, with
+/// escapes) or `'''` (literal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultiLineString {
+    Basic,
+    Literal,
+}
+
+/// Which multi-line string is still open at the end of `line`, given the one
+/// open at its start. Outside a string, `#` starts a comment and a quote
+/// starts a string; a single-line string ends on its line. Inside a
+/// multi-line string, a run of three or more of its quotes closes it (TOML
+/// lets up to two more belong to the value), and in a basic one a backslash
+/// escapes the character after it.
+fn multi_line_string_open_after(
+    line: &str,
+    mut open: Option<MultiLineString>,
+) -> Option<MultiLineString> {
+    // Every delimiter is ASCII, and no byte of a multi-byte UTF-8 character
+    // is, so scanning bytes cannot split a character that matters.
+    let bytes = line.as_bytes();
+    let quote_run = |at: usize, quote: u8| bytes[at..].iter().take_while(|b| **b == quote).count();
+    let mut at = 0;
+    while at < bytes.len() {
+        match (open, bytes[at]) {
+            (Some(MultiLineString::Basic), b'\\') => at += 2,
+            (Some(MultiLineString::Basic), b'"') | (Some(MultiLineString::Literal), b'\'') => {
+                let run = quote_run(at, bytes[at]);
+                if run >= 3 {
+                    open = None;
+                }
+                at += run;
+            }
+            (Some(_), _) => at += 1,
+            (None, b'#') => break,
+            (None, quote @ (b'"' | b'\'')) => {
+                if bytes[at..].starts_with(&[quote; 3]) {
+                    open = Some(if quote == b'"' {
+                        MultiLineString::Basic
+                    } else {
+                        MultiLineString::Literal
+                    });
+                    at += 3;
+                } else {
+                    // A single-line string: to its closing quote, past any
+                    // escaped character in a basic one.
+                    at += 1;
+                    while at < bytes.len() && bytes[at] != quote {
+                        at += if quote == b'"' && bytes[at] == b'\\' {
+                            2
+                        } else {
+                            1
+                        };
+                    }
+                    at += 1;
+                }
+            }
+            (None, _) => at += 1,
+        }
+    }
+    open
+}
+
+#[cfg(test)]
+mod blank_line_formatter_tests {
+    use super::ensure_blank_line_before_sections;
+    use proptest::prelude::*;
+
+    /// A multi-line string whose lines read as headers, comments or keys
+    /// outside a string is written back unchanged, while headers outside
+    /// strings still get their gap.
+    #[test]
+    fn ensure_blank_line_before_sections_leaves_multi_line_strings_alone() {
+        for raw in [
+            "[gateway]\nport = 'bad'\nhost = '''one\n[two]\nthree'''\n",
+            "[future]\nnotes = \"\"\"\none\n[two]\n# three\nkey = 1\n[[four]]\n\"\"\"\n",
+            "a = [ '''x\n[y]\n''', 1 ]\nb = { s = \"\"\"\n[z]\n\"\"\" }\n",
+            "q = \"\"\"\\\"\"\"\n[still.inside]\n\"\"\"\"\"\n",
+            "c = \"has ''' and # inside\" # and ''' here\n\n[t]\nk = 1\n",
+        ] {
+            assert_eq!(ensure_blank_line_before_sections(raw), raw, "{raw:?}");
+        }
+        assert_eq!(
+            ensure_blank_line_before_sections("a = '''x\n'''\n[t]\nk = 1\n[u]\n"),
+            "a = '''x\n'''\n\n[t]\nk = 1\n\n[u]\n"
+        );
+        // A line break inside a string is part of its value, so a CRLF one
+        // stays CRLF; the rest of the file is written with LF, as before.
+        assert_eq!(
+            ensure_blank_line_before_sections("a = '''x\r\n[y]\r\n'''\r\n[t]\r\n"),
+            "a = '''x\r\n[y]\r\n'''\n\n[t]\n"
+        );
+    }
+
+    /// Lines a multi-line basic string may hold as written. Most would read
+    /// as TOML structure outside a string; the rest exercise its quoting.
+    const BASIC_LINES: &[&str] = &[
+        "[two]",
+        "[[three]]",
+        "[t0]",
+        "  [indented]",
+        "# not a comment",
+        "key = \"v\"",
+        "",
+        "\"",
+        "\"\"",
+        "'''",
+        "\\\"\"\"",
+        "a\\\\b",
+        "[x] # y",
+        "tail \\",
+    ];
+    /// Lines a multi-line literal string may hold as written.
+    const LITERAL_LINES: &[&str] = &[
+        "[two]",
+        "[[three]]",
+        "[t0]",
+        "  [indented]",
+        "# not a comment",
+        "key = 'v'",
+        "",
+        "'",
+        "''",
+        "\"\"\"",
+        "\\",
+        "[x] # y",
+    ];
+    /// Single-line basic and literal string contents and comments holding
+    /// the other kind of delimiter.
+    const SINGLE_BASIC: &[&str] = &[
+        "'''",
+        "\\\"\\\"\\\"",
+        "# not a comment",
+        "[two]",
+        "it's",
+        "a\\\\b",
+        "\\\"",
+    ];
+    const SINGLE_LITERAL: &[&str] = &["\"\"\"", "# not a comment", "[two]", "\\", "a\"b"];
+    const COMMENTS: &[&str] = &[
+        "# has ''' in it",
+        "# has \"\"\" in it",
+        "# [not] a header",
+        "# '",
+    ];
+
+    #[derive(Debug, Clone)]
+    enum Value {
+        Int(u8),
+        SingleBasic(usize),
+        SingleLiteral(usize),
+        /// A multi-line string: basic or literal, an optional first line on
+        /// the opening line, further lines, whether the closing delimiter
+        /// has a line of its own, and where it sits (0 a plain value, 1 in
+        /// an array, 2 in an inline table).
+        Multi {
+            basic: bool,
+            first: Option<usize>,
+            lines: Vec<usize>,
+            close_own_line: bool,
+            place: u8,
+        },
+    }
+
+    #[derive(Debug, Clone)]
+    struct Entry {
+        key_style: u8,
+        value: Value,
+        comment: Option<usize>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct Block {
+        header: u8,
+        gap: u8,
+        entries: Vec<Entry>,
+    }
+
+    fn value() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            1 => any::<u8>().prop_map(Value::Int),
+            1 => (0usize..16).prop_map(Value::SingleBasic),
+            1 => (0usize..16).prop_map(Value::SingleLiteral),
+            4 => (
+                any::<bool>(),
+                proptest::option::of(0usize..16),
+                proptest::collection::vec(0usize..16, 0..5),
+                any::<bool>(),
+                0u8..3,
+            )
+                .prop_map(|(basic, first, lines, close_own_line, place)| Value::Multi {
+                    basic,
+                    first,
+                    lines,
+                    close_own_line,
+                    place,
+                }),
+        ]
+    }
+
+    fn entry() -> impl Strategy<Value = Entry> {
+        (0u8..3, value(), proptest::option::of(0usize..16)).prop_map(
+            |(key_style, value, comment)| Entry {
+                key_style,
+                value,
+                comment,
+            },
+        )
+    }
+
+    fn block() -> impl Strategy<Value = Block> {
+        (0u8..4, 0u8..3, proptest::collection::vec(entry(), 0..4)).prop_map(
+            |(header, gap, entries)| Block {
+                header,
+                gap,
+                entries,
+            },
+        )
+    }
+
+    fn pick<'a>(pool: &[&'a str], index: usize) -> &'a str {
+        pool[index % pool.len()]
+    }
+
+    /// The text of a multi-line string as written.
+    fn multi_line_text(
+        basic: bool,
+        first: Option<usize>,
+        lines: &[usize],
+        close_own_line: bool,
+    ) -> String {
+        let (delimiter, pool) = if basic {
+            ("\"\"\"", BASIC_LINES)
+        } else {
+            ("'''", LITERAL_LINES)
+        };
+        let mut text = delimiter.to_string();
+        if let Some(first) = first {
+            text.push_str(pick(pool, first));
+        }
+        for line in lines {
+            text.push('\n');
+            text.push_str(pick(pool, *line));
+        }
+        // A basic string's backslash would escape a delimiter right after it.
+        if close_own_line || (basic && text.ends_with('\\')) {
+            text.push('\n');
+        }
+        text.push_str(delimiter);
+        text
+    }
+
+    /// Each line of the entries in `blocks`, and whether it begins inside a
+    /// multi-line string. Every table name is unique, so the document is
+    /// valid TOML.
+    fn document_lines(root: &[Entry], blocks: &[Block]) -> Vec<(String, bool)> {
+        fn push_entries(out: &mut Vec<(String, bool)>, entries: &[Entry]) {
+            for (index, entry) in entries.iter().enumerate() {
+                let key = match entry.key_style {
+                    0 => format!("k{index}"),
+                    1 => format!("\"k.{index}\""),
+                    _ => format!("'k {index}'"),
+                };
+                let value = match &entry.value {
+                    Value::Int(n) => n.to_string(),
+                    Value::SingleBasic(i) => format!("\"{}\"", pick(SINGLE_BASIC, *i)),
+                    Value::SingleLiteral(i) => format!("'{}'", pick(SINGLE_LITERAL, *i)),
+                    Value::Multi {
+                        basic,
+                        first,
+                        lines,
+                        close_own_line,
+                        place,
+                    } => {
+                        let text = multi_line_text(*basic, *first, lines, *close_own_line);
+                        match place {
+                            0 => text,
+                            1 => format!("[ {text}, 1 ]"),
+                            _ => format!("{{ s = {text} }}"),
+                        }
+                    }
+                };
+                let comment = entry
+                    .comment
+                    .map(|i| format!(" {}", pick(COMMENTS, i)))
+                    .unwrap_or_default();
+                let text = format!("{key} = {value}{comment}");
+                for (n, line) in text.split('\n').enumerate() {
+                    out.push((line.to_string(), n > 0));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        push_entries(&mut out, root);
+        for (index, block) in blocks.iter().enumerate() {
+            match block.gap {
+                0 => {}
+                1 => out.push((String::new(), false)),
+                _ => out.push((pick(COMMENTS, index).to_string(), false)),
+            }
+            let header = match block.header {
+                0 => format!("[t{index}]"),
+                1 => format!("[\"h'''{index}\"]"),
+                2 => format!("['h\"\"\"{index}']"),
+                _ => "[[arr]]".to_string(),
+            };
+            out.push((header, false));
+            push_entries(&mut out, &block.entries);
+        }
+        out
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// Over generated documents: the formatter adds a blank line before
+        /// each header line outside a string that does not follow one, as it
+        /// always has, adds nothing inside a multi-line string, keeps each
+        /// line break inside one as written, and so leaves every value as it
+        /// was.
+        #[test]
+        fn ensure_blank_line_before_sections_spaces_tables_and_keeps_strings(
+            root in proptest::collection::vec(entry(), 0..3),
+            blocks in proptest::collection::vec(block(), 0..5),
+            crlf in any::<bool>(),
+        ) {
+            let lines = document_lines(&root, &blocks);
+            let ending = if crlf { "\r\n" } else { "\n" };
+            let mut raw = String::new();
+            let mut expected = String::new();
+            let mut prev_blank = true;
+            for (index, (line, inside)) in lines.iter().enumerate() {
+                raw.push_str(line);
+                raw.push_str(ending);
+                if !inside && line.starts_with('[') && !prev_blank {
+                    expected.push('\n');
+                }
+                expected.push_str(line);
+                let next_inside = lines.get(index + 1).is_some_and(|(_, inside)| *inside);
+                expected.push_str(if next_inside { ending } else { "\n" });
+                prev_blank = line.trim().is_empty();
+            }
+            let before: toml::Table = toml::from_str(&raw)
+                .unwrap_or_else(|e| panic!("generated an invalid document {raw:?}: {e}"));
+            let formatted = ensure_blank_line_before_sections(&raw);
+            prop_assert_eq!(&formatted, &expected, "input {:?}", raw);
+            let after: toml::Table = toml::from_str(&formatted).unwrap();
+            prop_assert_eq!(after, before);
+        }
+    }
 }
 
 /// Walk `actual` and drop every key whose value matches the same
@@ -23589,8 +24005,15 @@ pub fn peer_deny_marker(identity: &str) -> String {
     )
 }
 
-/// The `peer_groups` table as it is on disk right now, or `None` when the file
-/// does not exist yet and the in-memory copy is all there is.
+/// The `peer_groups` table the load reads from the file right now, or `None`
+/// when the file does not exist yet and the in-memory copy is all there is.
+///
+/// A V1 or V2 file has no `[peer_groups]` of the current shape: the load
+/// derives the groups from the channels' old allowlists through the migration
+/// chain, and the daemon leaves the file as it is. Such a file is read through
+/// that chain, as `save_dirty` reads it before editing it, so a writer that
+/// refreshes its groups from here gets the groups the load holds rather than
+/// none. A current file is read as written.
 ///
 /// Only the policy table is taken. Reloading the whole `Config` would pull the
 /// secret, env-override and 1Password snapshot state that `save` depends on
@@ -23613,9 +24036,29 @@ pub async fn persisted_peer_groups(
     let raw = tokio::fs::read_to_string(config_path)
         .await
         .with_context(|| format!("Failed to read {}", config_path.display()))?;
-    let doc: toml::Table = raw
-        .parse()
-        .with_context(|| format!("Failed to parse {}", config_path.display()))?;
+    let mut doc = toml::Value::Table(
+        raw.parse()
+            .with_context(|| format!("Failed to parse {}", config_path.display()))?,
+    );
+    let version = crate::migration::detect_version(&doc).with_context(|| {
+        format!(
+            "Failed to read the schema version of {}",
+            config_path.display()
+        )
+    })?;
+    if version < crate::migration::FIRST_RETIREMENT_ONLY_VERSION
+        && let Some(migrated) = crate::migration::migrate_file(&raw).with_context(|| {
+            format!(
+                "Failed to migrate {} to read its peer groups",
+                config_path.display()
+            )
+        })?
+    {
+        let migrated: toml::Table = migrated
+            .parse()
+            .with_context(|| format!("Failed to parse the migrated {}", config_path.display()))?;
+        doc = toml::Value::Table(migrated);
+    }
     let Some(table) = doc.get("peer_groups") else {
         // The file exists and declares no groups, which is a policy of "none"
         // and must not be confused with "could not read it".
@@ -24397,6 +24840,18 @@ impl Config {
         self.env_overridden_paths.contains(path)
     }
 
+    /// The config a resilient load read, carrying what it could not read:
+    /// the sections it reset to their defaults, by name and by key, and its
+    /// migration notices.
+    fn from_resilient_load(load: crate::migration::ResilientLoad) -> Self {
+        let mut config = load.config;
+        config.degraded_security = load.dropped_security;
+        config.degraded_sections = load.dropped;
+        config.degraded_section_keys = load.dropped_keys;
+        config.migration_notices = load.notices;
+        config
+    }
+
     pub async fn load_or_init() -> Result<Self> {
         let (default_zeroclaw_dir, default_workspace_dir) = default_config_and_data_dirs()?;
 
@@ -24560,10 +25015,7 @@ impl Config {
             // drops are recorded on `degraded_security` for exposure gating.
             // Strict validation lives in `zeroclaw config migrate`.
             let salvage = crate::migration::migrate_to_current_salvaged(&contents);
-            let mut config: Config = salvage.config;
-            config.degraded_security = salvage.dropped_security;
-            config.degraded_sections = salvage.dropped;
-            config.migration_notices = salvage.notices;
+            let mut config = Config::from_resilient_load(salvage);
             if let Some(from_version) = stale_version {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -27904,8 +28356,14 @@ impl Config {
         )
     }
 
+    /// Set a property and mark it for the next `save_dirty`. A secret
+    /// property refuses the text a read shows in its place, so a value sent
+    /// back unchanged from a read cannot replace the secret.
     pub fn set_prop_persistent(&mut self, name: &str, value_str: &str) -> Result<()> {
         self.reject_ambiguous_persistent_map_key_path(name)?;
+        if Self::prop_is_secret(name) {
+            crate::helpers::refuse_secret_placeholder(name, value_str)?;
+        }
         self.set_prop(name, value_str)?;
         self.mark_dirty(name);
         Ok(())
@@ -27913,6 +28371,7 @@ impl Config {
 
     pub fn set_secret_persistent(&mut self, name: &str, value: String) -> Result<()> {
         self.reject_ambiguous_persistent_map_key_path(name)?;
+        crate::helpers::refuse_secret_placeholder(name, &value)?;
         self.set_secret(name, value)?;
         self.mark_dirty(name);
         Ok(())
@@ -27960,7 +28419,7 @@ impl Config {
     /// a file gets exactly one create and must then reload or use
     /// `force_save()`; `force_save()` is the explicit overwrite path.
     pub async fn save(&self) -> Result<()> {
-        self.save_impl(false).await.map(|_| ())
+        self.save_impl(false, &[]).await.map(|_| ())
     }
 
     /// Same as `save()`, but skips the loaded-provenance guard. Only for
@@ -27972,10 +28431,12 @@ impl Config {
     /// A bare filename such as `config.toml` is refused if its runtime-resolved
     /// destination already exists.
     pub async fn force_save(&self) -> Result<()> {
-        self.save_impl(true).await.map(|_| ())
+        self.save_impl(true, &[]).await.map(|_| ())
     }
 
-    async fn save_impl(&self, force: bool) -> Result<PathBuf> {
+    /// `annotations` are comments to write with the save; see
+    /// [`Self::save_dirty_with_comments`].
+    async fn save_impl(&self, force: bool, annotations: &[(String, String)]) -> Result<PathBuf> {
         // Encrypt secrets before serialization
         let mut config_to_save = self.clone();
         // Stamp the current schema version on every write. The in-memory
@@ -28013,11 +28474,32 @@ impl Config {
                 config_path.display()
             );
         }
+        // An existing file that cannot be read, or does not hold UTF-8 text,
+        // is an error: read as empty, it would be written over whole as if
+        // it were new.
         let existing = if target_exists {
-            fs::read_to_string(&config_path).await.unwrap_or_default()
+            Some(fs::read_to_string(&config_path).await.with_context(|| {
+                format!(
+                    "Failed to read existing config {} before saving over it",
+                    config_path.display()
+                )
+            })?)
         } else {
-            String::new()
+            None
         };
+        // A missing or empty file holds no copy of a section the load could
+        // not read, so writing the snapshot as a new file would delete it.
+        if existing.as_deref().is_none_or(str::is_empty)
+            && let Some(section) = unread_sections(self).next()
+        {
+            return Err(unread_section_refusal(
+                &config_path,
+                section,
+                "the file is now missing or empty, so it holds no copy of it to keep",
+            ));
+        }
+        let existing = existing.unwrap_or_default();
+        let unread = unread_section_keys(&config_path, self)?;
         let on_disk = prepare_on_disk_config_for_save(&config_path, &existing).await?;
         let zeroclaw_dir = config_path
             .parent()
@@ -28038,6 +28520,8 @@ impl Config {
             &self.onepassword_reference_snapshots,
             &self.dirty_paths,
         )?;
+        // Checked before encryption, which makes equal secrets compare unequal.
+        refuse_changes_to_unread_sections(&config_path, &config_to_save, &unread)?;
         let store = crate::secrets::SecretStore::new(zeroclaw_dir, config_to_save.secrets.encrypt);
 
         // Encrypt all #[secret]-annotated fields via Configurable derive
@@ -28075,7 +28559,7 @@ impl Config {
 
         // If an existing config file is present, sync the new values onto it
         // to preserve comments and formatting. Otherwise, use the fresh serialization.
-        let (doc, retired) = if existing.is_empty() {
+        let (mut doc, retired) = if existing.is_empty() {
             let doc: toml_edit::DocumentMut = new_toml
                 .parse()
                 .context("Failed to parse serialized config for retirement")?;
@@ -28084,6 +28568,12 @@ impl Config {
             let mut doc: toml_edit::DocumentMut = existing
                 .parse()
                 .context("Failed to parse existing config for comment preservation")?;
+            // The snapshot holds a section its load could not read only as
+            // its default, so the sync would delete the file's copy of it.
+            // Take that copy as the file holds it, before any policy below
+            // edits the document, to put it back after the sync as written,
+            // as `save_dirty` keeps every section it does not edit.
+            let kept = take_unread_sections(&config_path, &unread, &on_disk, &doc, &mut new_table)?;
             // Apply the `RETIRED_KEYS` policy to the file on disk before
             // syncing, as the load path and `save_dirty` do. The sync would
             // drop a retired key anyway, since the typed config has no field
@@ -28106,9 +28596,13 @@ impl Config {
             } else {
                 crate::migration::use_written_spellings(doc.as_table_mut())?;
             }
+            // A policy that changed a kept section is refused, not undone.
+            refuse_policy_changes_to_unread_sections(&config_path, &doc, &kept)?;
             crate::migration::sync_table(doc.as_table_mut(), &new_table);
+            restore_unread_sections(doc.as_table_mut(), kept)?;
             (doc, retired)
         };
+        crate::comment_writer::decorate_keys(doc.as_table_mut(), annotations);
 
         // sync_table preserves existing decor verbatim, so newly inserted
         // sections lack the blank-line gap before their header until the
@@ -28130,13 +28624,32 @@ impl Config {
     /// written. Falls back to a full `save()` when the file doesn't
     /// exist yet. Clears the dirty set on success.
     pub async fn save_dirty(&mut self) -> Result<()> {
+        self.save_dirty_with_comments(&[]).await
+    }
+
+    /// [`Self::save_dirty`], also giving each `(dotted path, comment)` of
+    /// `annotations` a leading `# comment` line, as
+    /// [`crate::comment_writer::apply_comments`] does, in the same write.
+    ///
+    /// Written after the save, by a second read-modify-write, the comment
+    /// re-reads the file and writes that copy back, so a save another writer
+    /// makes in between is lost unless the caller holds a lock that writer
+    /// also takes. `zeroclaw config set --comment` holds none. Written here,
+    /// the comment is serialized exactly as the value save is. With no dirty
+    /// path the comment is the only edit, and `apply_comments` writes it.
+    pub async fn save_dirty_with_comments(
+        &mut self,
+        annotations: &[(String, String)],
+    ) -> Result<()> {
         if self.dirty_paths.is_empty() {
-            return Ok(());
+            return crate::comment_writer::apply_comments(&self.config_path, annotations)
+                .await
+                .context("failed to write comment annotation");
         }
 
         let config_path = self.resolve_config_path_for_save().await?;
         if !config_path.exists() {
-            return match self.save_impl(false).await {
+            return match self.save_impl(false, annotations).await {
                 Ok(written) => {
                     // This value just created the file; `written` is the
                     // path the full save actually wrote.
@@ -28263,6 +28776,7 @@ impl Config {
             "schema_version",
             toml_edit::value(i64::from(crate::migration::CURRENT_SCHEMA_VERSION)),
         );
+        crate::comment_writer::decorate_keys(doc.as_table_mut(), annotations);
 
         let toml_str = ensure_blank_line_before_sections(&doc.to_string());
 
@@ -28360,6 +28874,277 @@ pub async fn keep_pre_upgrade_backup(config_path: &Path, version: u32) -> Result
         );
     }
     Ok(())
+}
+
+/// Each section the load of `config` could not read and reset to its default
+/// (`degraded_security`, then `degraded_sections`), as a dotted path.
+fn unread_sections(config: &Config) -> impl Iterator<Item = &str> {
+    config
+        .degraded_security
+        .iter()
+        .chain(&config.degraded_sections)
+        .map(String::as_str)
+}
+
+/// The refusal of a full save that cannot keep the file's copy of `section`,
+/// a section the load could not read, for `reason`.
+fn unread_section_refusal(config_path: &Path, section: &str, reason: &str) -> anyhow::Error {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({
+                "error_key": "config.save_refused_unread_section",
+                "path": config_path.display().to_string(),
+                "section": section,
+            })),
+        "refusing a full save that cannot keep a config section the load could not read"
+    );
+    anyhow::Error::msg(format!(
+        "refusing to save over {}: the load could not read `{section}` and holds only its \
+         default, and {reason}. Repair `{section}` in the file (`zeroclaw config migrate` \
+         shows the exact error), then retry",
+        config_path.display()
+    ))
+}
+
+/// A section the load could not read: the dotted name the load reports it
+/// by, and the keys the file holds it under.
+struct UnreadSectionKey<'a> {
+    name: &'a str,
+    key: Vec<&'a str>,
+}
+
+/// Where the file holds each section the load of `config` could not read,
+/// by the keys the load recorded in `degraded_section_keys`.
+///
+/// Refused when the load could not read the file at all, when it recorded no
+/// keys for a name (one added by other code), or two different sets of keys
+/// that both read as that name. A dotted name cannot say which table
+/// of the file it is: `channels.telegram.work.team` is the alias `work.team`
+/// or a `team` table under the alias `work`, and keeping the wrong one would
+/// delete the other.
+fn unread_section_keys<'a>(
+    config_path: &Path,
+    config: &'a Config,
+) -> Result<Vec<UnreadSectionKey<'a>>> {
+    let mut found = Vec::new();
+    for name in unread_sections(config) {
+        if name == crate::migration::WHOLE_CONFIG_SENTINEL {
+            return Err(unread_section_refusal(
+                config_path,
+                name,
+                "it stands for the whole file, so no part of the file can be kept as written",
+            ));
+        }
+        let mut recorded = config
+            .degraded_section_keys
+            .iter()
+            .filter(|key| key.join(".") == name);
+        let Some(key) = recorded.next() else {
+            return Err(unread_section_refusal(
+                config_path,
+                name,
+                "the load recorded no key for it in the file, so its copy cannot be found",
+            ));
+        };
+        if recorded.any(|other| other != key) {
+            return Err(unread_section_refusal(
+                config_path,
+                name,
+                "the load could not read two sections of the file that both go by that name, \
+                 so which one it is cannot be told",
+            ));
+        }
+        found.push(UnreadSectionKey {
+            name,
+            key: key.iter().map(String::as_str).collect(),
+        });
+    }
+    Ok(found)
+}
+
+/// Refuse a full save of `snapshot` that changes a section its load could
+/// not read, one of `unread`. The save keeps the file's copy of such a
+/// section, which would drop the change; writing the change instead would
+/// replace settings that were never read. `snapshot` is the value being
+/// saved, before its secrets are encrypted.
+fn refuse_changes_to_unread_sections(
+    config_path: &Path,
+    snapshot: &Config,
+    unread: &[UnreadSectionKey<'_>],
+) -> Result<()> {
+    if unread.is_empty() {
+        return Ok(());
+    }
+    let held: toml::Table = toml::Value::try_from(snapshot)
+        .context("Failed to serialize config to TOML value")?
+        .try_into()
+        .context("Serialized config is not a TOML table")?;
+    // The resilient load resets a section it cannot read to the value the
+    // section takes when the file omits it.
+    let omitted: Config = toml::Value::Table(toml::Table::new())
+        .try_into()
+        .context("An empty config does not deserialize")?;
+    let reset: toml::Table = toml::Value::try_from(&omitted)
+        .context("Failed to serialize the empty config to TOML value")?
+        .try_into()
+        .context("Serialized empty config is not a TOML table")?;
+    for section in unread {
+        if lookup_path_in_table(&held, &section.key) != lookup_path_in_table(&reset, &section.key) {
+            return Err(unread_section_refusal(
+                config_path,
+                section.name,
+                "this config changed it since, which would replace the file's copy with \
+                 settings never read from it",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A section the load could not read, as the file holds it.
+struct UnreadSection<'a> {
+    name: &'a str,
+    key: Vec<&'a str>,
+    item: toml_edit::Item,
+}
+
+/// Take the file's copy of each of `unread` from `doc`, as read from disk and
+/// before any save policy edits it, ahead of a full save syncing `new_table`
+/// onto `doc`. Each copy's value also goes into `new_table`, so the sync
+/// keeps its key and position; then [`restore_unread_sections`] puts the
+/// copy itself back, as written.
+///
+/// Refused when a copy cannot be kept as written: the file is in an older
+/// layout, which the save rewrites in the current one, or it does not hold
+/// the section under the keys the load recorded.
+fn take_unread_sections<'a>(
+    config_path: &Path,
+    unread: &[UnreadSectionKey<'a>],
+    on_disk: &OnDiskConfig,
+    doc: &toml_edit::DocumentMut,
+    new_table: &mut toml::Table,
+) -> Result<Vec<UnreadSection<'a>>> {
+    let Some(first) = unread.first() else {
+        return Ok(Vec::new());
+    };
+    if *on_disk == OnDiskConfig::NeedsStructuralMigration {
+        return Err(unread_section_refusal(
+            config_path,
+            first.name,
+            "the file is in an older schema layout, which a full save rewrites, so its copy \
+             cannot be kept as written",
+        ));
+    }
+    let written: toml::Table = doc
+        .to_string()
+        .parse()
+        .context("Failed to read back the existing config")?;
+    let mut kept = Vec::new();
+    for section in unread {
+        let (Some(item), Some(value)) = (
+            item_in_doc(doc.as_table(), &section.key),
+            lookup_path_in_table(&written, &section.key),
+        ) else {
+            return Err(unread_section_refusal(
+                config_path,
+                section.name,
+                "the file does not hold it under that name, so its copy cannot be kept as \
+                 written",
+            ));
+        };
+        insert_path_in_table(new_table, &section.key, value.clone())?;
+        kept.push(UnreadSection {
+            name: section.name,
+            key: section.key.clone(),
+            item: item.clone(),
+        });
+    }
+    Ok(kept)
+}
+
+/// Refuse a full save when a save policy run on `doc` (retiring keys,
+/// lowering values to their caps, renaming keys to the spelling the schema
+/// writes) changed a section of `kept`, which [`take_unread_sections`] took
+/// before the policies ran. Putting the copy back would undo the policy,
+/// and keeping the policy's result would not keep the section as written.
+fn refuse_policy_changes_to_unread_sections(
+    config_path: &Path,
+    doc: &toml_edit::DocumentMut,
+    kept: &[UnreadSection<'_>],
+) -> Result<()> {
+    for section in kept {
+        let now = item_in_doc(doc.as_table(), &section.key).map(rendered_item);
+        if now.as_deref() != Some(rendered_item(&section.item).as_str()) {
+            return Err(unread_section_refusal(
+                config_path,
+                section.name,
+                "saving the file applies a policy to it (removing a retired setting, lowering \
+                 a value to its cap, or renaming a key to the spelling the schema writes), so \
+                 its copy cannot be kept as written",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `item` as a document of that one item renders it, to compare two items
+/// byte for byte.
+fn rendered_item(item: &toml_edit::Item) -> String {
+    let mut doc = toml_edit::DocumentMut::new();
+    doc.insert("item", item.clone());
+    doc.to_string()
+}
+
+/// Put back each section [`take_unread_sections`] took, as the file held it.
+fn restore_unread_sections(
+    root: &mut toml_edit::Table,
+    kept: Vec<UnreadSection<'_>>,
+) -> Result<()> {
+    for UnreadSection { name, key, item } in kept {
+        let slot = item_in_doc_mut(root, &key)
+            .with_context(|| format!("`{name}` is missing from the config after syncing it"))?;
+        *slot = item;
+    }
+    Ok(())
+}
+
+/// Put `value` at `path` in `root`, adding any missing parent table.
+fn insert_path_in_table(root: &mut toml::Table, path: &[&str], value: toml::Value) -> Result<()> {
+    let Some((last, parents)) = path.split_last() else {
+        return Ok(());
+    };
+    let mut cursor = root;
+    for seg in parents {
+        cursor = cursor
+            .entry((*seg).to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .with_context(|| format!("`{seg}` is not a table in the serialized config"))?;
+    }
+    cursor.insert((*last).to_string(), value);
+    Ok(())
+}
+
+/// The item at `path` in `root`, through standard and inline tables alike
+/// (see [`lookup_table_in_doc`]), or `None`.
+fn item_in_doc<'a>(root: &'a toml_edit::Table, path: &[&str]) -> Option<&'a toml_edit::Item> {
+    let (last, parents) = path.split_last()?;
+    lookup_table_in_doc(root, parents)?.get(last)
+}
+
+/// [`item_in_doc`], mutable.
+fn item_in_doc_mut<'a>(
+    root: &'a mut toml_edit::Table,
+    path: &[&str],
+) -> Option<&'a mut toml_edit::Item> {
+    let (last, parents) = path.split_last()?;
+    let mut cursor: &mut dyn toml_edit::TableLike = root;
+    for seg in parents {
+        cursor = cursor.get_mut(seg)?.as_table_like_mut()?;
+    }
+    cursor.get_mut(last)
 }
 
 /// Log what the structural migration of an older file changed, when an
@@ -28517,24 +29302,62 @@ fn take_post_replace_sync_failure(config_path: &Path) -> bool {
     }
 }
 
-/// Atomic write shared by `save()` and `save_dirty()`.
-async fn write_config_atomically(config_path: &Path, toml_str: &str) -> Result<()> {
+/// Where the atomic writer keeps its copy of the file it replaces, from just
+/// before the rename until the replacement is durable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RollbackCopy {
+    /// `<file>.bak`, the copy value saves have always made: it replaces a
+    /// `<file>.bak` already there and is removed once the save is durable.
+    SharedBak,
+    /// A name this write alone uses, beside its temporary file and under its
+    /// `.<file>.tmp-` prefix, which the runtime file-tool policy already
+    /// protects. `<file>.bak` is also the user's recovery copy from the
+    /// gateway migrator and from an earlier save, and a write that only
+    /// annotates the file must leave it as it is. Since nobody else relies on
+    /// this copy, a failure before the rename removes it too.
+    OwnName,
+}
+
+/// Atomic write shared by `save()` and `save_dirty()`. With
+/// [`write_config_atomically_keeping_bak`], every write of config.toml goes
+/// through here.
+pub(crate) async fn write_config_atomically(config_path: &Path, toml_str: &str) -> Result<()> {
+    replace_config_file(config_path, toml_str, RollbackCopy::SharedBak).await
+}
+
+/// [`write_config_atomically`] that leaves `<file>.bak` alone: its rollback
+/// copy has a name of its own. `comment_writer::apply_comments` writes
+/// through here.
+pub(crate) async fn write_config_atomically_keeping_bak(
+    config_path: &Path,
+    toml_str: &str,
+) -> Result<()> {
+    replace_config_file(config_path, toml_str, RollbackCopy::OwnName).await
+}
+
+async fn replace_config_file(
+    config_path: &Path,
+    toml_str: &str,
+    rollback: RollbackCopy,
+) -> Result<()> {
     #[cfg(any(test, feature = "test-helpers"))]
     if take_post_replace_sync_failure(config_path) {
         return write_config_atomically_with_sync(
             config_path,
             toml_str,
             PostReplaceSync::FailForTest,
+            rollback,
         )
         .await;
     }
-    write_config_atomically_with_sync(config_path, toml_str, PostReplaceSync::Real).await
+    write_config_atomically_with_sync(config_path, toml_str, PostReplaceSync::Real, rollback).await
 }
 
 async fn write_config_atomically_with_sync(
     config_path: &Path,
     toml_str: &str,
     post_replace_sync: PostReplaceSync,
+    rollback: RollbackCopy,
 ) -> Result<()> {
     let parent_dir = config_path
         .parent()
@@ -28556,8 +29379,12 @@ async fn write_config_atomically_with_sync(
         .file_name()
         .and_then(|v| v.to_str())
         .unwrap_or("config.toml");
-    let temp_path = parent_dir.join(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
-    let backup_path = parent_dir.join(format!("{file_name}.bak"));
+    let temp_name = format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4());
+    let temp_path = parent_dir.join(&temp_name);
+    let backup_path = match rollback {
+        RollbackCopy::SharedBak => parent_dir.join(format!("{file_name}.bak")),
+        RollbackCopy::OwnName => parent_dir.join(format!("{temp_name}.rollback")),
+    };
 
     let mut temp_opts = OpenOptions::new();
     temp_opts.create_new(true).write(true);
@@ -28569,38 +29396,52 @@ async fn write_config_atomically_with_sync(
             temp_path.display()
         )
     })?;
-    temp_file
-        .write_all(toml_str.as_bytes())
-        .await
-        .context("Failed to write temporary config contents")?;
-    temp_file
-        .sync_all()
-        .await
-        .context("Failed to fsync temporary config file")?;
-    drop(temp_file);
+    // From here until the rename, a failure finds the temporary file, a whole
+    // copy of the new config, on disk. Every such failure removes it before
+    // returning, so repeated failures leave no copies of the config behind.
+    let staged: Result<bool> = async {
+        temp_file
+            .write_all(toml_str.as_bytes())
+            .await
+            .context("Failed to write temporary config contents")?;
+        temp_file
+            .sync_all()
+            .await
+            .context("Failed to fsync temporary config file")?;
+        drop(temp_file);
 
-    let had_existing_config = config_path.exists();
-    if had_existing_config {
-        let source = config_path.to_owned();
-        let backup = backup_path.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::migration::replace_private_backup(&source, &backup)
-        })
-        .await
-        .context("Config backup task failed")?
-        .with_context(|| {
-            format!(
-                "Failed to create config backup before atomic replace: {}",
-                backup_path.display()
-            )
-        })?;
-        // Preserve the Windows-aware directory durability check after publishing
-        // the backup entry and before replacing the canonical config file.
-        if let Err(err) = sync_backup_directory(parent_dir, post_replace_sync).await {
+        let had_existing_config = config_path.exists();
+        if had_existing_config {
+            let source = config_path.to_owned();
+            let backup = backup_path.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::migration::replace_private_backup(&source, &backup)
+            })
+            .await
+            .context("Config backup task failed")?
+            .with_context(|| {
+                format!(
+                    "Failed to create config backup before atomic replace: {}",
+                    backup_path.display()
+                )
+            })?;
+            // Preserve the Windows-aware directory durability check after publishing
+            // the backup entry and before replacing the canonical config file.
+            sync_backup_directory(parent_dir, post_replace_sync).await?;
+        }
+        Ok(had_existing_config)
+    }
+    .await;
+    let had_existing_config = match staged {
+        Ok(had_existing_config) => had_existing_config,
+        Err(err) => {
             let _ = fs::remove_file(&temp_path).await;
+            if rollback == RollbackCopy::OwnName {
+                let _ = fs::remove_file(&backup_path).await;
+            }
             return Err(err);
         }
-    }
+    };
 
     if let Err(e) = fs::rename(&temp_path, config_path).await {
         let _ = fs::remove_file(&temp_path).await;
@@ -28608,6 +29449,9 @@ async fn write_config_atomically_with_sync(
             fs::copy(&backup_path, config_path)
                 .await
                 .context("Failed to restore config backup")?;
+            if rollback == RollbackCopy::OwnName {
+                let _ = fs::remove_file(&backup_path).await;
+            }
         }
         anyhow::bail!("Failed to atomically replace config file: {e}");
     }
@@ -36859,6 +37703,7 @@ auto_save = true
             eval: crate::scattered_types::EvalHarnessConfig::default(),
             degraded_security: Vec::new(),
             degraded_sections: Vec::new(),
+            degraded_section_keys: Vec::new(),
             migration_notices: Vec::new(),
             loaded_from: None,
             schema_version: crate::migration::CURRENT_SCHEMA_VERSION,
@@ -38070,6 +38915,7 @@ default_temperature = 0.7
             &config_path,
             "schema_version = 2\n",
             PostReplaceSync::FailForTest,
+            RollbackCopy::SharedBak,
         )
         .await;
 
@@ -38131,6 +38977,7 @@ default_temperature = 0.7
             &config_path,
             "schema_version = 2\n",
             PostReplaceSync::Real,
+            RollbackCopy::SharedBak,
         )
         .await;
 
@@ -38168,6 +39015,7 @@ default_temperature = 0.7
             &config_path,
             "schema_version = 2\n",
             PostReplaceSync::FailBackupDirForTest,
+            RollbackCopy::SharedBak,
         )
         .await
         .expect_err("directory sync failure after backup rename must propagate");
@@ -38187,6 +39035,91 @@ default_temperature = 0.7
         );
 
         let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    /// A write that keeps `config.toml.bak` makes its rollback copy under a
+    /// name of its own. When the write fails before the rename, that copy
+    /// goes with the temporary file, and `config.toml.bak` is left as it was.
+    #[tokio::test]
+    async fn own_rollback_copy_goes_when_the_write_fails_before_the_rename() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let backup_path = tmp.path().join("config.toml.bak");
+        std::fs::write(&config_path, "schema_version = 1\n").unwrap();
+        std::fs::write(&backup_path, "previous recovery copy").unwrap();
+
+        let err = write_config_atomically_with_sync(
+            &config_path,
+            "schema_version = 2\n",
+            PostReplaceSync::FailBackupDirForTest,
+            RollbackCopy::OwnName,
+        )
+        .await
+        .expect_err("directory sync failure after the rollback copy must propagate");
+        assert!(
+            err.to_string().contains("backup-directory sync failure"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            "schema_version = 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&backup_path).unwrap(),
+            "previous recovery copy"
+        );
+        assert_eq!(
+            names_in_dir(tmp.path()),
+            vec!["config.toml", "config.toml.bak"],
+            "neither the temporary file nor the rollback copy is left behind"
+        );
+    }
+
+    /// The names in `dir`, sorted.
+    fn names_in_dir(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A value save that fails after its temporary file is complete and
+    /// before the rename removes that file, which is a whole copy of the
+    /// config, secrets included; every failed attempt used to leave one more.
+    /// Here the old file cannot be copied to `config.toml.bak` because a
+    /// directory holds that name.
+    #[tokio::test]
+    async fn a_value_save_that_fails_before_the_rename_leaves_no_temporary_copy() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let original = format!(
+            "schema_version = {}\n\n[gateway]\nport = 4242\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        std::fs::write(&config_path, &original).unwrap();
+        std::fs::create_dir(tmp.path().join("config.toml.bak")).unwrap();
+        let mut config = crate::migration::migrate_to_current(&original).unwrap();
+        config.config_path = config_path.clone();
+        config.secrets.encrypt = false;
+        config.set_prop_persistent("gateway.port", "4243").unwrap();
+
+        let err = config
+            .save_dirty()
+            .await
+            .expect_err("the backup cannot be published over a directory");
+        assert!(
+            format!("{err:#}").contains("Failed to create config backup before atomic replace"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert!(tmp.path().join("config.toml.bak").is_dir());
+        assert_eq!(
+            names_in_dir(tmp.path()),
+            vec!["config.toml", "config.toml.bak"],
+            "no copy of the config is left behind"
+        );
     }
 
     // Upgrade compatibility and durable selector persistence.
@@ -38510,6 +39443,7 @@ default_temperature = 0.7
             eval: crate::scattered_types::EvalHarnessConfig::default(),
             degraded_security: Vec::new(),
             degraded_sections: Vec::new(),
+            degraded_section_keys: Vec::new(),
             migration_notices: Vec::new(),
             loaded_from: None,
             schema_version: crate::migration::CURRENT_SCHEMA_VERSION,
@@ -41970,6 +42904,370 @@ default_model = "legacy-model"
         let _ = fs::remove_dir_all(temp_home).await;
     }
 
+    const VOICE_CALL_AUTH_TOKEN: &str = "voice-call-auth-token-test-value";
+    const GMAIL_PUSH_WEBHOOK_SECRET: &str = "gmail-push-webhook-secret-test-value";
+
+    fn config_with_voice_call_and_gmail_push_credentials() -> Config {
+        let mut config = Config::default();
+        config.channels.voice_call.insert(
+            "default".into(),
+            crate::scattered_types::VoiceCallConfig {
+                account_id: "AC-test-account".into(),
+                auth_token: VOICE_CALL_AUTH_TOKEN.into(),
+                from_number: "+15550000000".into(),
+                ..Default::default()
+            },
+        );
+        config.channels.gmail_push.insert(
+            "default".into(),
+            crate::scattered_types::GmailPushConfig {
+                topic: "projects/test/topics/gmail".into(),
+                webhook_secret: GMAIL_PUSH_WEBHOOK_SECRET.into(),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    /// `channels.voice_call.<alias>.auth_token` and
+    /// `channels.gmail_push.<alias>.webhook_secret` are credentials, so every
+    /// surface the `#[secret]` walkers drive must protect them: the property
+    /// listing and readback (config API, RPC, `config list`), the masked
+    /// whole-config snapshot, and encryption at rest.
+    #[test]
+    async fn voice_call_auth_token_and_gmail_push_webhook_secret_are_secret() {
+        let config = config_with_voice_call_and_gmail_push_credentials();
+        let paths = [
+            (
+                "channels.voice_call.default.auth_token",
+                VOICE_CALL_AUTH_TOKEN,
+            ),
+            (
+                "channels.gmail_push.default.webhook_secret",
+                GMAIL_PUSH_WEBHOOK_SECRET,
+            ),
+        ];
+
+        let fields = config.prop_fields();
+        for (path, value) in paths {
+            assert!(Config::prop_is_secret(path), "{path} must be secret");
+            let field = fields
+                .iter()
+                .find(|field| field.name == path)
+                .unwrap_or_else(|| panic!("{path} must be a property"));
+            assert!(field.is_secret, "{path} must be listed as secret");
+            assert!(
+                !field.display_value.contains(value),
+                "{path} must not be listed in clear"
+            );
+            let readback = config.get_prop(path).unwrap();
+            assert!(
+                !readback.contains(value),
+                "{path} must not read back in clear"
+            );
+        }
+
+        let mut masked = config.clone();
+        crate::traits::MaskSecrets::mask_secrets(&mut masked);
+        let masked_json = serde_json::to_string(&masked).unwrap();
+        for (path, value) in paths {
+            assert!(!masked_json.contains(value), "{path} survives masking");
+        }
+
+        let dir = TempDir::new().unwrap();
+        let store = crate::secrets::SecretStore::new(dir.path(), true);
+        let mut at_rest = config.clone();
+        at_rest.encrypt_secrets(&store).unwrap();
+        let at_rest_toml = toml::to_string(&at_rest).unwrap();
+        for (path, value) in paths {
+            assert!(
+                !at_rest_toml.contains(value),
+                "{path} is written in plaintext"
+            );
+        }
+        assert!(crate::secrets::SecretStore::is_secure_encrypted(
+            &at_rest.channels.voice_call["default"].auth_token
+        ));
+        assert!(crate::secrets::SecretStore::is_secure_encrypted(
+            &at_rest.channels.gmail_push["default"].webhook_secret
+        ));
+
+        at_rest.decrypt_secrets(&store).unwrap();
+        assert_eq!(
+            at_rest.channels.voice_call["default"].auth_token,
+            VOICE_CALL_AUTH_TOKEN
+        );
+        assert_eq!(
+            at_rest.channels.gmail_push["default"].webhook_secret,
+            GMAIL_PUSH_WEBHOOK_SECRET
+        );
+    }
+
+    /// An install whose config.toml already holds these two credentials in
+    /// plaintext keeps working: the load hands the clear value to the
+    /// channel, the next save with encryption on rewrites both as `enc2:`
+    /// ciphertext that loads back to the same value, and with encryption off
+    /// the save keeps them in plaintext, as it does every secret.
+    #[test]
+    async fn plaintext_voice_call_and_gmail_push_credentials_load_and_encrypt_on_save() {
+        let _env_guard = env_override_lock().await;
+        let temp_home =
+            std::env::temp_dir().join(format!("zeroclaw_test_home_{}", uuid::Uuid::new_v4()));
+        let config_dir = temp_home.join(".zeroclaw");
+        let config_path = config_dir.join("config.toml");
+        fs::create_dir_all(&config_dir).await.unwrap();
+
+        let original_home = std::env::var("HOME").ok();
+        // SAFETY: test-only, single-threaded test runner.
+        unsafe { std::env::set_var("HOME", &temp_home) };
+        // SAFETY: test-only, single-threaded test runner.
+        unsafe { std::env::remove_var("ZEROCLAW_WORKSPACE") };
+
+        // Write the file as an install that predates the `#[secret]` marking
+        // holds it: both values in plaintext, encryption at rest on.
+        let mut seed = Config {
+            config_path: config_path.clone(),
+            data_dir: config_dir.join("workspace"),
+            ..config_with_voice_call_and_gmail_push_credentials()
+        };
+        seed.secrets.encrypt = false;
+        seed.save().await.unwrap();
+        let plaintext_file = fs::read_to_string(&config_path).await.unwrap();
+        assert!(plaintext_file.contains(VOICE_CALL_AUTH_TOKEN));
+        assert!(plaintext_file.contains(GMAIL_PUSH_WEBHOOK_SECRET));
+        let encryption_on_file = plaintext_file.replace("encrypt = false", "encrypt = true");
+        assert_ne!(encryption_on_file, plaintext_file);
+        fs::write(&config_path, &encryption_on_file).await.unwrap();
+
+        let loaded = Box::pin(Config::load_or_init()).await.unwrap();
+        assert!(loaded.secrets.encrypt);
+        assert_eq!(
+            loaded.channels.voice_call["default"].auth_token,
+            VOICE_CALL_AUTH_TOKEN
+        );
+        assert_eq!(
+            loaded.channels.gmail_push["default"].webhook_secret,
+            GMAIL_PUSH_WEBHOOK_SECRET
+        );
+
+        loaded.save().await.unwrap();
+        let encrypted_file = fs::read_to_string(&config_path).await.unwrap();
+        assert!(
+            !encrypted_file.contains(VOICE_CALL_AUTH_TOKEN),
+            "voice_call auth_token stays plaintext after a save with encryption on"
+        );
+        assert!(
+            !encrypted_file.contains(GMAIL_PUSH_WEBHOOK_SECRET),
+            "gmail_push webhook_secret stays plaintext after a save with encryption on"
+        );
+
+        let mut reloaded = Box::pin(Config::load_or_init()).await.unwrap();
+        assert_eq!(
+            reloaded.channels.voice_call["default"].auth_token,
+            VOICE_CALL_AUTH_TOKEN
+        );
+        assert_eq!(
+            reloaded.channels.gmail_push["default"].webhook_secret,
+            GMAIL_PUSH_WEBHOOK_SECRET
+        );
+
+        reloaded.secrets.encrypt = false;
+        reloaded.save().await.unwrap();
+        let decrypted_file = fs::read_to_string(&config_path).await.unwrap();
+        assert!(decrypted_file.contains(VOICE_CALL_AUTH_TOKEN));
+        assert!(decrypted_file.contains(GMAIL_PUSH_WEBHOOK_SECRET));
+
+        if let Some(home) = original_home {
+            // SAFETY: test-only, single-threaded test runner.
+            unsafe { std::env::set_var("HOME", home) };
+        } else {
+            // SAFETY: test-only, single-threaded test runner.
+            unsafe { std::env::remove_var("HOME") };
+        }
+        let _ = fs::remove_dir_all(temp_home).await;
+    }
+
+    /// One secret of each kind, with the value it holds: a plain secret and
+    /// a secret inside a per-alias table.
+    const PLACEHOLDER_REPLAY_SECRETS: &[(&str, &str)] = &[
+        ("gateway.webhook_secret", "replay-plain-secret"),
+        (
+            "channels.gmail_push.review.webhook_secret",
+            "replay-alias-secret",
+        ),
+    ];
+
+    fn config_with_placeholder_replay_secrets() -> Config {
+        let mut config = Config::default();
+        config
+            .create_map_key("channels.gmail_push", "review")
+            .unwrap();
+        for (path, value) in PLACEHOLDER_REPLAY_SECRETS {
+            config.set_prop(path, value).unwrap();
+        }
+        config
+    }
+
+    /// The value stored at a dotted config path, read from the serialized
+    /// config rather than through a getter, which would mask it.
+    fn stored_config_value(config: &Config, path: &str) -> Option<toml::Value> {
+        let mut node = toml::Value::try_from(config).ok()?;
+        for segment in path.split('.') {
+            node = node.as_table()?.get(segment)?.clone();
+        }
+        Some(node)
+    }
+
+    /// The text each read shows in place of the secret at `path`: the
+    /// single-property read (`get_prop`, which RPC `config/get` returns),
+    /// the property row (`config list`), and the whole-config snapshot the
+    /// config API and RPC serve.
+    fn secret_read_replies(config: &Config, path: &str) -> Vec<(&'static str, String)> {
+        let row = config
+            .prop_fields()
+            .into_iter()
+            .find(|field| field.name == path)
+            .unwrap_or_else(|| panic!("{path} must be a property"));
+        let mut masked = config.clone();
+        crate::traits::MaskSecrets::mask_secrets(&mut masked);
+        let mut snapshot = serde_json::to_value(&masked).unwrap();
+        for segment in path.split('.') {
+            snapshot = snapshot[segment].clone();
+        }
+        vec![
+            ("single-property read", config.get_prop(path).unwrap()),
+            ("property row", row.display_value),
+            (
+                "whole-config snapshot",
+                snapshot
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{path} must be a string in the snapshot"))
+                    .to_string(),
+            ),
+        ]
+    }
+
+    /// A client that sends back what a read showed for a secret must not
+    /// store that text as the secret. `set_prop_persistent` is the writer
+    /// behind `zeroclaw config set` and `config patch`, and behind the RPC
+    /// and HTTP writers after their own check; it refuses every read's
+    /// placeholder for a secret and leaves the stored value as it was.
+    #[test]
+    async fn set_prop_persistent_refuses_every_read_placeholder_for_a_secret() {
+        let config = config_with_placeholder_replay_secrets();
+        for (path, _) in PLACEHOLDER_REPLAY_SECRETS {
+            let before = stored_config_value(&config, path);
+            assert!(before.is_some(), "{path} must hold a value before replay");
+            for (read, reply) in secret_read_replies(&config, path) {
+                let mut working = config.clone();
+                let result = working.set_prop_persistent(path, &reply);
+                let refusal = result.err().map(|error| error.to_string());
+                assert!(
+                    refusal
+                        .as_deref()
+                        .is_some_and(|message| message.contains("placeholder")),
+                    "{path}: writing back the {read} reply ({} bytes) must be refused as a placeholder",
+                    reply.len()
+                );
+                assert!(
+                    stored_config_value(&working, path) == before,
+                    "{path}: writing back the {read} reply ({} bytes) changed the stored secret",
+                    reply.len()
+                );
+            }
+        }
+    }
+
+    /// A secret that is a list (`reliability.api_keys`, `gateway.paired_tokens`)
+    /// is shown in its property row as one mask per entry. The row is what
+    /// `config list` and the property listings print, so it must never hold
+    /// the entries themselves.
+    #[test]
+    async fn a_secret_list_is_masked_in_its_property_row() {
+        const FIRST: &str = "sk-list-secret-first";
+        const SECOND: &str = "sk-list-secret-second";
+        const PAIRED: &str = "paired-token-hash-0123456789";
+        let mut config = Config::default();
+        config.reliability.api_keys = vec![FIRST.to_string(), SECOND.to_string()];
+        config.gateway.paired_tokens = vec![PAIRED.to_string()];
+
+        let rows = config.prop_fields();
+        let row = |name: &str| {
+            rows.iter()
+                .find(|row| row.name == name)
+                .unwrap_or_else(|| panic!("no property row named {name}"))
+        };
+        let api_keys = row("reliability.api_keys");
+        assert!(api_keys.is_secret);
+        assert_eq!(api_keys.display_value, crate::helpers::secret_list_mask(2));
+        let paired = row("gateway.paired_tokens");
+        assert!(paired.is_secret);
+        assert_eq!(paired.display_value, crate::helpers::secret_list_mask(1));
+
+        for row in &rows {
+            for secret in [FIRST, SECOND, PAIRED] {
+                assert!(
+                    !row.display_value.contains(secret),
+                    "property row {} shows a secret list entry",
+                    row.name
+                );
+            }
+        }
+
+        // An empty secret list is shown as unset, like any empty list.
+        let empty = Config::default();
+        let rows = empty.prop_fields();
+        let api_keys = rows
+            .iter()
+            .find(|row| row.name == "reliability.api_keys")
+            .expect("reliability.api_keys row");
+        assert_eq!(api_keys.display_value, crate::config::UNSET_DISPLAY);
+    }
+
+    /// `set_secret_persistent` refuses a read placeholder as
+    /// `set_prop_persistent` does, and takes a real value.
+    #[test]
+    async fn set_secret_persistent_refuses_a_read_placeholder() {
+        let path = "gateway.webhook_secret";
+        let mut config = config_with_placeholder_replay_secrets();
+        let before = stored_config_value(&config, path);
+        let reply = config.get_prop(path).unwrap();
+        assert!(
+            config.set_secret_persistent(path, reply).is_err(),
+            "{path}: the single-property read reply must be refused"
+        );
+        assert!(
+            stored_config_value(&config, path) == before,
+            "{path}: a refused placeholder changed the stored secret"
+        );
+        assert!(
+            config
+                .set_secret_persistent(path, "rotated-plain-secret".into())
+                .is_ok()
+        );
+    }
+
+    /// The placeholder refusal matches whole placeholders only: a secret
+    /// that contains asterisks among other characters is a secret.
+    #[test]
+    async fn set_prop_persistent_accepts_a_secret_that_contains_asterisks() {
+        for (path, _) in PLACEHOLDER_REPLAY_SECRETS {
+            for value in ["***", "*****", "****x", "x****", "a****b", "[****x]"] {
+                let mut config = config_with_placeholder_replay_secrets();
+                assert!(
+                    config.set_prop_persistent(path, value).is_ok(),
+                    "{path}: a {}-byte value with asterisks must be accepted",
+                    value.len()
+                );
+                assert!(
+                    stored_config_value(&config, path) == Some(toml::Value::String(value.into())),
+                    "{path}: a {}-byte value with asterisks must be stored as sent",
+                    value.len()
+                );
+            }
+        }
+    }
+
     #[test]
     async fn load_or_init_logs_existing_config_as_initialized() {
         let _env_guard = env_override_lock().await;
@@ -42388,6 +43686,504 @@ name = "weather-tool"
             unsafe { std::env::remove_var("HOME") };
         }
         let _ = fs::remove_dir_all(temp_home).await;
+    }
+
+    /// A fresh install whose config file holds `raw`, with `HOME` and
+    /// `ZEROCLAW_WORKSPACE` pointed at it until [`Self::remove`], so a test
+    /// loads and saves it as one CLI command would. Hold
+    /// `env_override_lock` for its whole life.
+    struct InstallWithConfig {
+        temp_home: PathBuf,
+        config_path: PathBuf,
+        original_home: Option<String>,
+    }
+
+    impl InstallWithConfig {
+        async fn new(raw: &str) -> Self {
+            let temp_home =
+                std::env::temp_dir().join(format!("zeroclaw_test_home_{}", uuid::Uuid::new_v4()));
+            let workspace_dir = temp_home.join("profile-a");
+            let config_path = workspace_dir.join("config.toml");
+            fs::create_dir_all(&workspace_dir).await.unwrap();
+            fs::write(&config_path, raw).await.unwrap();
+            let original_home = std::env::var("HOME").ok();
+            // SAFETY: test-only, guarded by env_override_lock.
+            unsafe { std::env::set_var("HOME", &temp_home) };
+            // SAFETY: test-only, guarded by env_override_lock.
+            unsafe { std::env::set_var("ZEROCLAW_WORKSPACE", &workspace_dir) };
+            Self {
+                temp_home,
+                config_path,
+                original_home,
+            }
+        }
+
+        async fn remove(self) {
+            // SAFETY: test-only, guarded by env_override_lock.
+            unsafe { std::env::remove_var("ZEROCLAW_WORKSPACE") };
+            if let Some(home) = self.original_home {
+                // SAFETY: test-only, guarded by env_override_lock.
+                unsafe { std::env::set_var("HOME", home) };
+            } else {
+                // SAFETY: test-only, guarded by env_override_lock.
+                unsafe { std::env::remove_var("HOME") };
+            }
+            let _ = fs::remove_dir_all(self.temp_home).await;
+        }
+    }
+
+    /// A section the load could not read is held only as its default. A full
+    /// save synced that default onto the file and deleted the operator's
+    /// section, leaving no backup. It must keep each such section exactly as
+    /// written and still save the rest of the snapshot.
+    #[test]
+    async fn full_save_keeps_each_section_the_load_could_not_read() {
+        let _env_guard = env_override_lock().await;
+        for (unread, section) in [
+            (
+                "gateway",
+                "[gateway]\n# The LAN address.\nport = \"8O80\" # typo\nhost = '10.1.2.3'\n",
+            ),
+            (
+                "channels.telegram.default",
+                "[channels.telegram.default]\nenabled = true\nbot_token = 42\n",
+            ),
+            (
+                "security",
+                "[security]\naudit = \"should-be-a-table-not-a-string\"\n",
+            ),
+        ] {
+            let raw =
+                format!("schema_version = 4\n\n{section}\n[observability]\nbackend = \"log\"\n");
+            let install = InstallWithConfig::new(&raw).await;
+            let mut config = Box::pin(Config::load_or_init()).await.unwrap();
+            assert!(
+                unread_sections(&config).any(|path| path == unread),
+                "precondition: the load could not read `{unread}`: {:?} / {:?}",
+                config.degraded_sections,
+                config.degraded_security
+            );
+
+            config.observability.backend = ObservabilityBackend::Otel;
+            let saved = config.save().await;
+            let written = fs::read_to_string(&install.config_path).await.unwrap();
+            install.remove().await;
+            saved.unwrap();
+
+            assert!(
+                written.contains(section),
+                "a full save must keep `{unread}` as written; got:\n{written}"
+            );
+            assert!(
+                written.contains("backend = \"otel\""),
+                "the rest of the snapshot is still saved; got:\n{written}"
+            );
+        }
+    }
+
+    /// A change to a section the load could not read cannot be saved whole:
+    /// keeping the file's copy would drop the change, and writing the change
+    /// would replace settings that were never read. The save is refused,
+    /// names the section, and leaves the file byte for byte.
+    #[test]
+    async fn full_save_refuses_a_change_to_a_section_the_load_could_not_read() {
+        let _env_guard = env_override_lock().await;
+        let raw = "schema_version = 4\n\n[gateway]\nport = \"8O80\"\nhost = \"10.1.2.3\"\n";
+        let install = InstallWithConfig::new(raw).await;
+        let mut config = Box::pin(Config::load_or_init()).await.unwrap();
+        assert_eq!(config.degraded_sections, vec!["gateway".to_string()]);
+
+        config.gateway.port = 8080;
+        let saved = config.save().await;
+        let written = fs::read_to_string(&install.config_path).await.unwrap();
+        install.remove().await;
+
+        let error = saved.unwrap_err();
+        assert!(format!("{error:#}").contains("`gateway`"), "{error:#}");
+        assert_eq!(written, raw);
+    }
+
+    /// A full save rewrites an older file in the current layout, where its
+    /// copy of a section the load could not read cannot be kept as written.
+    /// Such a save is refused and the file left byte for byte.
+    #[test]
+    async fn full_save_refuses_an_older_file_holding_a_section_the_load_could_not_read() {
+        let _env_guard = env_override_lock().await;
+        let raw = "schema_version = 2\n\n[gateway]\nport = \"8O80\"\nhost = \"10.1.2.3\"\n";
+        let install = InstallWithConfig::new(raw).await;
+        let mut config = Box::pin(Config::load_or_init()).await.unwrap();
+        assert!(
+            config
+                .degraded_sections
+                .iter()
+                .any(|path| path == "gateway"),
+            "precondition: {:?}",
+            config.degraded_sections
+        );
+
+        config.observability.backend = ObservabilityBackend::Otel;
+        let saved = config.save().await;
+        let written = fs::read_to_string(&install.config_path).await.unwrap();
+        install.remove().await;
+
+        let error = saved.unwrap_err();
+        assert!(format!("{error:#}").contains("`gateway`"), "{error:#}");
+        assert_eq!(written, raw);
+    }
+
+    /// The load reports a section under the spelling the file uses, and the
+    /// save renames it to the one the schema writes (`channels_config` to
+    /// `channels`). The file then holds no section under the reported name,
+    /// so the save cannot keep it; it is refused rather than deleting it.
+    #[test]
+    async fn full_save_refuses_a_section_the_load_could_not_read_under_another_name() {
+        let _env_guard = env_override_lock().await;
+        let raw = "schema_version = 4\n\n[channels_config.telegram.default]\nenabled = true\n\
+                   bot_token = 42\n";
+        let install = InstallWithConfig::new(raw).await;
+        let mut config = Box::pin(Config::load_or_init()).await.unwrap();
+        assert_eq!(
+            config.degraded_sections,
+            vec!["channels_config".to_string()]
+        );
+
+        config.observability.backend = ObservabilityBackend::Otel;
+        let saved = config.save().await;
+        let written = fs::read_to_string(&install.config_path).await.unwrap();
+        install.remove().await;
+
+        let error = saved.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("`channels_config`"),
+            "{error:#}"
+        );
+        assert_eq!(written, raw);
+    }
+
+    /// `raw` written to `config.toml` in a fresh directory and loaded from it
+    /// as the daemon's resilient load reads a file, without touching the
+    /// process environment. Returns the directory, the file and the config.
+    async fn config_loaded_from_file(raw: &[u8]) -> (TempDir, PathBuf, Config) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, raw).await.unwrap();
+        let mut config = Config::from_resilient_load(
+            crate::migration::migrate_to_current_salvaged(&String::from_utf8_lossy(raw)),
+        );
+        config.config_path = path.clone();
+        config.data_dir = dir.path().join("data");
+        config.loaded_from = Some(path.clone());
+        (dir, path, config)
+    }
+
+    /// The load reports an unread alias named `work.team` as the dotted
+    /// `channels.telegram.work.team`, which is also the name of a `team`
+    /// table under the alias `work`. A full save must put back the alias the
+    /// load dropped, byte for byte, not keep the nested table in its place.
+    #[test]
+    async fn full_save_keeps_an_unread_alias_not_a_nested_table_of_the_same_dotted_name() {
+        let raw = "schema_version = 4\n\n[channels.telegram.\"work.team\"]\nbot_token = 42 # keep\n\n\
+                   [channels.telegram.work]\nenabled = true\n\n[channels.telegram.work.team]\n\
+                   label = 'unrelated'\n";
+        let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+        assert_eq!(
+            config.degraded_sections,
+            vec!["channels.telegram.work.team".to_string()]
+        );
+
+        config.observability.backend = ObservabilityBackend::Otel;
+        config.save().await.unwrap();
+        let written = fs::read_to_string(&path).await.unwrap();
+        assert!(
+            written.contains("[channels.telegram.\"work.team\"]\nbot_token = 42 # keep\n"),
+            "the unread alias must be kept as written; got:\n{written}"
+        );
+        assert!(written.contains("backend = \"otel\""), "{written}");
+    }
+
+    /// An unread alias whose name holds a dot, with no namesake: the file
+    /// holds it under exactly the keys the load dropped, so a full save keeps
+    /// it as written instead of reporting that the file does not hold it.
+    #[test]
+    async fn full_save_keeps_an_unread_alias_whose_name_holds_a_dot() {
+        let raw = "schema_version = 4\n\n[channels.telegram.\"work.team\"]\nbot_token = 42\n";
+        let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+        config.observability.backend = ObservabilityBackend::Otel;
+        config.save().await.unwrap();
+        let written = fs::read_to_string(&path).await.unwrap();
+        assert!(
+            written.contains("[channels.telegram.\"work.team\"]\nbot_token = 42\n"),
+            "{written}"
+        );
+        assert!(written.contains("backend = \"otel\""), "{written}");
+    }
+
+    /// The changed-section guard looks the unread alias up by the keys the
+    /// load dropped. A snapshot that gives the alias `work.team` settings of
+    /// its own is refused, and the file left byte for byte; checking the
+    /// nested `work` / `team` path instead would find nothing changed and
+    /// keep the file's copy, silently dropping the edit.
+    #[test]
+    async fn full_save_refuses_a_change_to_an_unread_alias_whose_name_holds_a_dot() {
+        let raw = "schema_version = 4\n\n[channels.telegram.\"work.team\"]\nbot_token = 42\n";
+        let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+        let alias: TelegramConfig = toml::from_str("enabled = true\nbot_token = 'new'\n").unwrap();
+        config
+            .channels
+            .telegram
+            .insert("work.team".to_string(), alias);
+
+        let error = config.save().await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("changed it since"), "{message}");
+        assert!(message.contains("channels.telegram.work.team"), "{message}");
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), raw);
+    }
+
+    /// A name on `degraded_sections` the load recorded no keys for (added by
+    /// other code) does not say which table of the file it is, so a full
+    /// save refuses rather than guess by splitting it at its dots.
+    #[test]
+    async fn full_save_refuses_an_unread_section_the_load_recorded_no_key_for() {
+        let raw = "schema_version = 4\n\n[gateway]\nport = 4242 # mine\n";
+        let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+        config.degraded_sections.push("gateway".to_string());
+        config.observability.backend = ObservabilityBackend::Otel;
+
+        let error = config.save().await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("`gateway`"), "{message}");
+        assert!(message.contains("recorded no key"), "{message}");
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), raw);
+    }
+
+    /// A load that could not read the file at all holds only defaults, so a
+    /// full save over that file, or over a repaired copy of it, would replace
+    /// all of it. It is refused, saying so, and the file is left byte for byte.
+    #[test]
+    async fn full_save_refuses_a_file_the_load_could_not_read_at_all() {
+        for repaired in [false, true] {
+            let raw = "schema_version = 4\n[gateway\n";
+            let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+            assert_eq!(
+                config.degraded_security,
+                vec![crate::migration::WHOLE_CONFIG_SENTINEL.to_string()]
+            );
+            let on_disk = if repaired {
+                "schema_version = 4\n[gateway]\nport = 4242\n"
+            } else {
+                raw
+            };
+            fs::write(&path, on_disk).await.unwrap();
+            config.observability.backend = ObservabilityBackend::Otel;
+
+            let error = config.save().await.unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("stands for the whole file"), "{message}");
+            assert_eq!(fs::read_to_string(&path).await.unwrap(), on_disk);
+        }
+    }
+
+    /// Two different sets of keys recorded under one dotted name leave it
+    /// open which table of the file is the unread one, so a full save refuses
+    /// instead of keeping either.
+    #[test]
+    async fn full_save_refuses_an_unread_name_recorded_under_two_keys() {
+        let raw = "schema_version = 4\n\n[channels.telegram.\"work.team\"]\nbot_token = 42\n";
+        let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+        config.degraded_section_keys.push(
+            ["channels", "telegram", "work", "team"]
+                .map(String::from)
+                .to_vec(),
+        );
+        config.observability.backend = ObservabilityBackend::Otel;
+
+        let error = config.save().await.unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("channels.telegram.work.team"), "{message}");
+        assert!(message.contains("cannot be told"), "{message}");
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), raw);
+    }
+
+    /// A file that cannot be read as text is an error from the save, never an
+    /// empty document that the save then fills with the snapshot: with or
+    /// without a section the load could not read, it is left byte for byte.
+    #[test]
+    async fn full_save_refuses_a_file_it_cannot_decode() {
+        for raw in [
+            "schema_version = 4\n\n[gateway]\nport = 'bad'\n",
+            "schema_version = 4\n\n[gateway]\nport = 4242\n",
+        ] {
+            let (_dir, path, config) = config_loaded_from_file(raw.as_bytes()).await;
+            let mut undecodable = raw.as_bytes().to_vec();
+            undecodable.push(0xff);
+            fs::write(&path, &undecodable).await.unwrap();
+
+            let error = config.save().await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("Failed to read existing config"),
+                "{error:#}"
+            );
+            assert_eq!(fs::read(&path).await.unwrap(), undecodable, "{raw}");
+        }
+    }
+
+    /// How a test empties the config file after the load read it.
+    #[derive(Debug, Clone, Copy)]
+    enum FileGone {
+        Truncated,
+        Removed,
+    }
+
+    /// Which save a test makes.
+    #[derive(Debug, Clone, Copy)]
+    enum SaveMode {
+        Full,
+        Dirty,
+        DirtyWithComment,
+    }
+
+    async fn save_in_mode(config: &mut Config, mode: SaveMode) -> Result<()> {
+        match mode {
+            SaveMode::Full => {
+                config.observability.backend = ObservabilityBackend::Otel;
+                config.save().await
+            }
+            SaveMode::Dirty => {
+                config.set_prop("observability.backend", "otel")?;
+                config.mark_dirty("observability.backend");
+                config.save_dirty().await
+            }
+            SaveMode::DirtyWithComment => {
+                config.set_prop("observability.backend", "otel")?;
+                config.mark_dirty("observability.backend");
+                config
+                    .save_dirty_with_comments(&[(
+                        "observability.backend".to_string(),
+                        "trace".to_string(),
+                    )])
+                    .await
+            }
+        }
+    }
+
+    /// A file emptied or removed after the load no longer holds the section
+    /// the load could not read, so no save can keep it; writing the snapshot
+    /// as a new file would delete it. Each save that would create the file
+    /// whole is refused, naming the section, and leaves the file as it
+    /// found it. A config the load read completely is still written.
+    #[test]
+    async fn saves_refuse_to_recreate_a_file_that_held_a_section_the_load_could_not_read() {
+        for gone in [FileGone::Truncated, FileGone::Removed] {
+            for mode in [SaveMode::Full, SaveMode::Dirty, SaveMode::DirtyWithComment] {
+                // An emptied file that still exists is edited in place by the
+                // incremental saves, which write only the paths they edit.
+                let creates_whole =
+                    matches!(gone, FileGone::Removed) || matches!(mode, SaveMode::Full);
+                for (raw, unread) in [
+                    ("schema_version = 4\n\n[gateway]\nport = 'bad'\n", true),
+                    ("schema_version = 4\n\n[gateway]\nport = 4242\n", false),
+                ] {
+                    let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+                    match gone {
+                        FileGone::Truncated => fs::write(&path, b"").await.unwrap(),
+                        FileGone::Removed => fs::remove_file(&path).await.unwrap(),
+                    }
+                    let saved = save_in_mode(&mut config, mode).await;
+                    let after = fs::read(&path).await.ok();
+                    if unread && creates_whole {
+                        let error = saved.unwrap_err();
+                        assert!(
+                            format!("{error:#}").contains("`gateway`"),
+                            "{gone:?} {mode:?}: {error:#}"
+                        );
+                        let expected = match gone {
+                            FileGone::Truncated => Some(Vec::new()),
+                            FileGone::Removed => None,
+                        };
+                        assert_eq!(after, expected, "{gone:?} {mode:?}");
+                    } else {
+                        saved.unwrap_or_else(|e| panic!("{gone:?} {mode:?} {raw}: {e:#}"));
+                        let written = String::from_utf8(after.unwrap()).unwrap();
+                        assert!(written.contains("backend = \"otel\""), "{written}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The copy of an unread section is the file's own, taken before any
+    /// save policy edits the document. Where a policy would change something
+    /// inside it (a value above its cap, a retired child table), applying
+    /// the policy to the copy would not keep it as written and skipping it
+    /// would keep a setting the schema forbids, so the save is refused,
+    /// naming the section, and the file is left byte for byte.
+    #[test]
+    async fn full_save_refuses_when_a_save_policy_would_change_an_unread_section() {
+        for (raw, section) in [
+            (
+                "schema_version = 4\n\n[gateway]\nport = 'bad'\n\n[gateway.pairing_dashboard]\n\
+                 code_ttl_secs = 3600 # chosen\n",
+                "`gateway`",
+            ),
+            (
+                "schema_version = 4\n\n[security]\naudit = 'bad'\n\n[security.nevis]\n\
+                 label = 'old' # note\n",
+                "`security`",
+            ),
+        ] {
+            let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+            config.observability.backend = ObservabilityBackend::Otel;
+            let error = config.save().await.unwrap_err();
+            assert!(format!("{error:#}").contains(section), "{error:#}");
+            assert_eq!(fs::read_to_string(&path).await.unwrap(), raw);
+        }
+    }
+
+    /// An unread section with a child table no policy touches is kept whole:
+    /// its own table and the child's, with their comments.
+    #[test]
+    async fn full_save_keeps_the_child_tables_of_an_unread_section() {
+        let raw = "schema_version = 4\n\n[gateway]\nport = 'bad'\n\n[gateway.pairing_dashboard]\n\
+                   code_ttl_secs = 300 # chosen\n";
+        let (_dir, path, mut config) = config_loaded_from_file(raw.as_bytes()).await;
+        config.observability.backend = ObservabilityBackend::Otel;
+        config.save().await.unwrap();
+        let written = fs::read_to_string(&path).await.unwrap();
+        assert!(written.contains("[gateway]\nport = 'bad'\n"), "{written}");
+        assert!(
+            written.contains("[gateway.pairing_dashboard]\ncode_ttl_secs = 300 # chosen\n"),
+            "{written}"
+        );
+    }
+
+    /// A multi-line string holding a line that looks like a table header is
+    /// written back with the value it had: the output formatter must not add
+    /// a blank line inside it, in an unread section a full save puts back or
+    /// in an untouched section of a dirty save.
+    #[test]
+    async fn saves_keep_a_multi_line_value_that_holds_a_header_line() {
+        let unread =
+            "schema_version = 4\n\n[gateway]\nport = 'bad'\nhost = '''one\n[two]\nthree'''\n";
+        let (_dir, path, mut config) = config_loaded_from_file(unread.as_bytes()).await;
+        config.observability.backend = ObservabilityBackend::Otel;
+        config.save().await.unwrap();
+        let written = fs::read_to_string(&path).await.unwrap();
+        assert!(
+            written.contains("[gateway]\nport = 'bad'\nhost = '''one\n[two]\nthree'''\n"),
+            "{written}"
+        );
+
+        let clean = "schema_version = 4\n\n[future]\nnotes = '''one\n[two]\nthree'''\n";
+        let (_dir, path, mut config) = config_loaded_from_file(clean.as_bytes()).await;
+        save_in_mode(&mut config, SaveMode::Dirty).await.unwrap();
+        let written = fs::read_to_string(&path).await.unwrap();
+        let value: toml::Table = toml::from_str(&written).unwrap();
+        assert_eq!(
+            value["future"]["notes"].as_str(),
+            Some("one\n[two]\nthree"),
+            "{written}"
+        );
     }
 
     #[test]
@@ -43038,6 +44834,128 @@ api_token = "tok"
         let _ = proxy
             .try_apply_to_reqwest_builder(reqwest::Client::builder(), "model_provider.ollama")
             .expect("unselected proxy must not affect another provider");
+    }
+
+    /// A proxy URL that cannot be parsed, with credentials in its userinfo.
+    const UNPARSABLE_PROXY_URL_WITH_PASSWORD: &str = "http://review:proxy-password@[";
+
+    /// Every captured log event so far, serialized.
+    fn drain_captured_log_events(
+        rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
+    ) -> Vec<String> {
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(serde_json::to_string(&event).unwrap_or_default());
+        }
+        events
+    }
+
+    /// A proxy URL can carry a password, so the warning for a proxy URL the
+    /// client builders reject names the proxy without its userinfo, path or
+    /// query: the per-channel `proxy_url` and each global `[proxy]` URL.
+    #[test]
+    async fn rejected_proxy_urls_are_logged_without_their_credentials() {
+        let mut rx = crate::capture_log_events();
+        let channel_service = "channel.rejected-proxy-log-test";
+        let _client =
+            build_channel_proxy_client(channel_service, Some(UNPARSABLE_PROXY_URL_WITH_PASSWORD));
+        let global_service = "channel.rejected-global-proxy-log-test";
+        let proxy = ProxyConfig {
+            enabled: true,
+            http_proxy: Some(UNPARSABLE_PROXY_URL_WITH_PASSWORD.into()),
+            https_proxy: Some(UNPARSABLE_PROXY_URL_WITH_PASSWORD.into()),
+            all_proxy: Some(UNPARSABLE_PROXY_URL_WITH_PASSWORD.into()),
+            ..Default::default()
+        };
+        let _builder = proxy.apply_to_reqwest_builder(reqwest::Client::builder(), global_service);
+
+        let captured = drain_captured_log_events(&mut rx);
+        for (service_key, expected) in [(channel_service, 1), (global_service, 3)] {
+            let events: Vec<&String> = captured
+                .iter()
+                .filter(|event| event.contains(&format!("\"{service_key}\"")))
+                .collect();
+            assert_eq!(
+                events.len(),
+                expected,
+                "each rejected proxy URL for {service_key} must still be logged"
+            );
+            for event in &events {
+                assert!(
+                    !event.contains("proxy-password") && !event.contains("review:"),
+                    "the warning for {service_key} carries the proxy URL's userinfo"
+                );
+                assert!(
+                    event.contains(PROXY_URL_NOT_SHOWN),
+                    "the warning for {service_key} must say the proxy URL is not shown"
+                );
+            }
+        }
+    }
+
+    /// The one rendering of a proxy URL for logs, errors and `Debug`.
+    #[test]
+    async fn proxy_url_for_log_shows_only_scheme_host_and_port() {
+        for (raw, shown) in [
+            (
+                "http://user:pass@proxy.example:3128/path?token=t#f",
+                "http://proxy.example:3128",
+            ),
+            ("https://user@proxy.example", "https://proxy.example:443"),
+            (
+                "socks5h://user:pass@10.0.0.1:1080",
+                "socks5h://10.0.0.1:1080",
+            ),
+            ("socks5://user:pass@[::1]", "socks5://[::1]"),
+            (UNPARSABLE_PROXY_URL_WITH_PASSWORD, PROXY_URL_NOT_SHOWN),
+            ("user:pass@proxy.example:3128", PROXY_URL_NOT_SHOWN),
+            ("", PROXY_URL_NOT_SHOWN),
+        ] {
+            assert!(
+                proxy_url_for_log(raw) == shown,
+                "a {}-byte proxy URL must render as {shown}",
+                raw.len()
+            );
+        }
+    }
+
+    /// The error for a per-channel WebSocket proxy that does not parse names
+    /// the proxy without its userinfo. No connection is attempted.
+    #[cfg(feature = "ws-transport")]
+    #[test]
+    async fn websocket_proxy_parse_error_does_not_show_proxy_credentials() {
+        let error = ws_connect_with_proxy(
+            "wss://ws.example.invalid/socket",
+            "channel.websocket-proxy-error-test",
+            Some(UNPARSABLE_PROXY_URL_WITH_PASSWORD),
+        )
+        .await
+        .err()
+        .map(|error| format!("{error:#}"))
+        .unwrap_or_default();
+        assert!(error.contains("Invalid proxy URL"));
+        assert!(
+            !error.contains("proxy-password") && !error.contains("review:"),
+            "the WebSocket proxy error carries the proxy URL's userinfo"
+        );
+    }
+
+    /// `Debug` for a channel config with a proxy shows the proxy's scheme,
+    /// host and port, never its userinfo.
+    #[test]
+    async fn git_config_debug_does_not_show_proxy_credentials() {
+        let config = GitConfig {
+            proxy_url: Some("http://debug-user:debug-pass@proxy.example:3128/path?token=t".into()),
+            ..GitConfig::default()
+        };
+        let rendered = format!("{config:?}");
+        assert!(
+            !rendered.contains("debug-user")
+                && !rendered.contains("debug-pass")
+                && !rendered.contains("token=t"),
+            "GitConfig Debug shows the proxy URL's userinfo or query"
+        );
+        assert!(rendered.contains("http://proxy.example:3128"));
     }
 
     #[test]
@@ -49218,6 +51136,141 @@ channel = "notion"
         );
     }
 
+    /// Older files with channel allowlists and no `[peer_groups]` of the
+    /// current shape: the load derives the groups through the migration chain
+    /// and the daemon leaves the file as it is. The V2 file also holds a group
+    /// in the V2 shape, whose bridge agent the chain renames.
+    const V2_FILE_WITH_CHANNEL_ALLOWLISTS: &str = "schema_version = 2\n\n\
+        [channels.discord]\nenabled = true\nbot_token = \"tok\"\nguild_id = \"123\"\n\
+        allowed_users = [\"111\", \"222\"]\n\n\
+        [channels.telegram]\nenabled = true\nbot_token = \"123:abc\"\n\n\
+        [peer_groups.ops]\nchannel = \"telegram\"\nagents = [\"default\"]\n\
+        external_peers = [\"carol\"]\n";
+    const V1_FILE_WITH_CHANNEL_ALLOWLISTS: &str = "schema_version = 1\n\n\
+        [channels_config.discord]\nenabled = true\nbot_token = \"tok\"\nguild_id = \"123\"\n\
+        allowed_users = [\"111\", \"222\"]\n";
+
+    /// `persisted_peer_groups` must report the groups the canonical load
+    /// holds for the same file. Read raw, an older file has none, and every
+    /// writer that refreshes `peer_groups` from it before saving deleted all
+    /// the allowlists the chain derived.
+    #[test]
+    async fn persisted_peer_groups_reads_an_older_file_through_the_migration_chain() {
+        for raw in [
+            V2_FILE_WITH_CHANNEL_ALLOWLISTS,
+            V1_FILE_WITH_CHANNEL_ALLOWLISTS,
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(&config_path, raw).unwrap();
+            let loaded = crate::migration::migrate_to_current(raw)
+                .expect("the file loads, migrated in memory");
+            assert!(
+                loaded.peer_groups.contains_key("discord_default"),
+                "precondition: the chain folds allowed_users into a group; got {:?}",
+                loaded.peer_groups.keys().collect::<Vec<_>>()
+            );
+
+            let persisted = persisted_peer_groups(&config_path)
+                .await
+                .unwrap()
+                .expect("the file exists");
+            assert_eq!(
+                toml::Value::try_from(&persisted).unwrap(),
+                toml::Value::try_from(&loaded.peer_groups).unwrap(),
+                "persisted_peer_groups must report the groups the load holds for:\n{raw}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&config_path).unwrap(),
+                raw,
+                "reading the policy leaves the file as it is"
+            );
+        }
+    }
+
+    /// A current file is read as it is written: its own `[peer_groups]`, or
+    /// no groups when it declares none, and `None` when there is no file.
+    #[test]
+    async fn persisted_peer_groups_reads_a_current_file_as_written() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        assert!(persisted_peer_groups(&config_path).await.unwrap().is_none());
+
+        std::fs::write(&config_path, "schema_version = 4\n").unwrap();
+        let none = persisted_peer_groups(&config_path).await.unwrap();
+        assert!(none.is_some_and(|groups| groups.is_empty()));
+
+        std::fs::write(
+            &config_path,
+            "schema_version = 4\n\n[peer_groups.ops]\nchannel = \"telegram\"\n\
+             agents = [\"coder\"]\nexternal_peers = [\"carol\"]\n",
+        )
+        .unwrap();
+        let groups = persisted_peer_groups(&config_path)
+            .await
+            .unwrap()
+            .expect("the file exists");
+        assert_eq!(groups.keys().collect::<Vec<_>>(), vec!["ops"]);
+        let peers: Vec<&str> = groups["ops"]
+            .external_peers
+            .iter()
+            .map(|p| p.as_str())
+            .collect();
+        assert_eq!(peers, vec!["carol"]);
+        let agents: Vec<&str> = groups["ops"].agents.iter().map(|a| a.as_str()).collect();
+        assert_eq!(agents, vec!["coder"]);
+    }
+
+    /// The write every peer-group writer makes (the in-chat bind, a pairing,
+    /// `POST /api/channels/bind`): refresh `peer_groups` from the file, add
+    /// one peer, save the table incrementally, publish. Over an older file it
+    /// must keep the groups of every other channel, in memory and on disk.
+    #[test]
+    async fn peer_group_write_over_an_older_file_keeps_the_other_channels_groups() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, V2_FILE_WITH_CHANNEL_ALLOWLISTS).unwrap();
+        let mut live = crate::migration::migrate_to_current(V2_FILE_WITH_CHANNEL_ALLOWLISTS)
+            .expect("the V2 file loads, migrated in memory");
+        live.config_path = config_path.clone();
+        live.loaded_from = Some(config_path.clone());
+        live.secrets.encrypt = false;
+
+        let mut snapshot = live.clone();
+        if let Some(persisted) = persisted_peer_groups(&snapshot.config_path).await.unwrap() {
+            snapshot.peer_groups = persisted;
+        }
+        let group: crate::multi_agent::PeerGroupConfig =
+            toml::from_str("channel = \"telegram.default\"\nexternal_peers = [\"bob\"]\n").unwrap();
+        snapshot
+            .peer_groups
+            .insert("telegram_default".to_string(), group);
+        snapshot.mark_dirty("peer_groups");
+        snapshot.save_dirty().await.unwrap();
+
+        for name in ["discord_default", "ops", "telegram_default"] {
+            assert!(
+                snapshot.peer_groups.contains_key(name),
+                "the published config lost `{name}`: {:?}",
+                snapshot.peer_groups.keys().collect::<Vec<_>>()
+            );
+        }
+        let written = std::fs::read_to_string(&config_path).unwrap();
+        let reloaded = crate::migration::migrate_to_current(&written).expect("it reloads");
+        for name in ["discord_default", "ops", "telegram_default"] {
+            assert!(
+                reloaded.peer_groups.contains_key(name),
+                "config.toml lost `{name}`:\n{written}"
+            );
+        }
+        let discord: Vec<&str> = reloaded.peer_groups["discord_default"]
+            .external_peers
+            .iter()
+            .map(|p| p.as_str())
+            .collect();
+        assert_eq!(discord, vec!["111", "222"]);
+    }
+
     /// A file whose version the load could not determine (so the running
     /// config is defaults) or that is newer than this binary must not be
     /// saved over: that would relabel it and drop what this binary did not
@@ -49966,7 +52019,7 @@ allow_public_bind = true
 
 [risk_profiles.default]
 level = "supervised"
-auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "image_info", "weather", "git_operations"]
+auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "image_info", "read_image", "weather", "git_operations"]
 "#;
 
     #[test]
@@ -49991,6 +52044,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             "glob_search",
             "content_search",
             "image_info",
+            "read_image",
             "weather",
             "git_operations",
         ] {
@@ -53866,6 +55920,757 @@ allowed_users = []
                 || has_term("password")
                 || has_term("secret")
         })
+    }
+
+    /// Credential gate: every field `Config` can hold whose name looks like a
+    /// credential is either `#[secret]`, so the generated walkers encrypt it
+    /// at rest, mask it in the config API, the RPC and `config list`, and keep
+    /// it out of exports, or is recorded as not a credential. The fields come
+    /// from the config schema, so a field added to a section that a default
+    /// config leaves empty is checked like any other.
+    #[cfg(feature = "schema-export")]
+    mod credential_gate {
+        use super::*;
+        use crate::config::CredentialSurfaceClass;
+        use std::collections::{BTreeMap, BTreeSet};
+        use tokio::test;
+
+        /// Config fields whose names look like credentials and that are not
+        /// credentials, with the reason. A field that does hold a credential
+        /// is marked `#[secret]` instead, and a field whose handling is
+        /// recorded by a non-secret `#[credential_class]` needs no entry.
+        /// An entry without a dot is a field name and matches that field in
+        /// every section; an entry with dots is a full path in which `*`
+        /// matches one map key or list element.
+        const CREDENTIAL_SHAPED_NOT_SECRET: &[(&str, &str)] = &[
+            ("max_tokens", "a token count"),
+            ("max_context_tokens", "a token count"),
+            ("chunk_max_tokens", "a token count"),
+            ("budget_tokens", "a token count"),
+            (
+                "idempotency_max_keys",
+                "how many idempotency keys the gateway remembers",
+            ),
+            (
+                "rate_limit_max_keys",
+                "how many client keys the rate limiter tracks",
+            ),
+            ("max_auth_lifetime_secs", "a duration"),
+            ("token_ttl_secs", "a duration"),
+            (
+                "token_cache_encrypted",
+                "a switch for encrypting the token cache",
+            ),
+            (
+                "high_entropy_tokens",
+                "a switch for scanning output for high-entropy tokens",
+            ),
+            (
+                "auth_mode",
+                "selects how to authenticate and holds no credential",
+            ),
+            (
+                "auth_method",
+                "selects how to authenticate and holds no credential",
+            ),
+            (
+                "auth_flow",
+                "selects how to authenticate and holds no credential",
+            ),
+            (
+                "token_id_claim",
+                "names the token claim that identifies the caller",
+            ),
+            (
+                "routing_keys",
+                "AMQP routing keys select messages and grant no access",
+            ),
+            (
+                "allow_private_hosts",
+                "egress policy for private network addresses",
+            ),
+            (
+                "allowed_private_hosts",
+                "egress policy for private network addresses",
+            ),
+            (
+                "egress_allow_private",
+                "egress policy for private network addresses",
+            ),
+            (
+                "trusted_publisher_keys",
+                "Ed25519 public keys that verify plugin signatures",
+            ),
+            ("key_path", "a file path; the key stays in the file"),
+            ("private_key_path", "a file path; the key stays in the file"),
+            (
+                "credentials_path",
+                "a file path; the credentials stay in the file",
+            ),
+            (
+                "relay.outer_client_key",
+                "a file path to the PEM key for the relay's outer TLS layer",
+            ),
+            (
+                "channels.email.*.oauth2.token_url",
+                "the OAuth token endpoint",
+            ),
+            (
+                "channels.voice_call.*.webhook_base_url",
+                "the public base URL the telephony provider calls back on",
+            ),
+            (
+                "channels.mqtt.*.broker_url",
+                "the broker address; the credentials are `username` and `password`",
+            ),
+            (
+                "plugins.entries.*.tls_profiles.*.custom_ca_secret",
+                "names a secret property of the plugin instance, not the PEM",
+            ),
+            (
+                "plugins.entries.*.tls_profiles.*.client_certificate_secret",
+                "names a secret property of the plugin instance, not the PEM",
+            ),
+            (
+                "plugins.entries.*.tls_profiles.*.client_private_key_secret",
+                "names a secret property of the plugin instance, not the PEM",
+            ),
+        ];
+
+        /// Config fields that can hold a credential and are not `#[secret]`
+        /// yet. Temporary: each entry is a follow-up to mark the field, or to
+        /// record why it is not a credential, and then to delete the entry.
+        /// Entries are full paths so that a new field of the same name still
+        /// fails the gate. Nothing new may be added here.
+        const KNOWN_UNMARKED_CREDENTIALS: &[(&str, &str)] = &[
+            ("proxy.http_proxy", PROXY_URL_REASON),
+            ("proxy.https_proxy", PROXY_URL_REASON),
+            ("proxy.all_proxy", PROXY_URL_REASON),
+            ("channels.dingtalk.*.proxy_url", PROXY_URL_REASON),
+            ("channels.discord.*.proxy_url", PROXY_URL_REASON),
+            ("channels.git.*.proxy_url", PROXY_URL_REASON),
+            ("channels.lark.*.proxy_url", PROXY_URL_REASON),
+            ("channels.line.*.proxy_url", PROXY_URL_REASON),
+            ("channels.mattermost.*.proxy_url", PROXY_URL_REASON),
+            ("channels.nextcloud_talk.*.proxy_url", PROXY_URL_REASON),
+            ("channels.qq.*.proxy_url", PROXY_URL_REASON),
+            ("channels.signal.*.proxy_url", PROXY_URL_REASON),
+            ("channels.slack.*.proxy_url", PROXY_URL_REASON),
+            ("channels.telegram.*.proxy_url", PROXY_URL_REASON),
+            ("channels.wecom_ws.*.proxy_url", PROXY_URL_REASON),
+            ("channels.whatsapp.*.proxy_url", PROXY_URL_REASON),
+            (
+                "channels.gmail_push.*.webhook_url",
+                "the documented push endpoint carries `?token=<webhook_secret>`",
+            ),
+        ];
+
+        const PROXY_URL_REASON: &str =
+            "a proxy URL can carry a username and password in its userinfo";
+
+        /// The alias given to the one entry created in every map- and
+        /// list-keyed section.
+        const ALIAS: &str = "gate";
+
+        /// Credential words that also count run together with the word
+        /// before them, as in `appsecret`, `clientsecret`, `accesstoken` or
+        /// `dbpassword`.
+        const RUN_TOGETHER_CREDENTIAL_WORDS: &[&str] = &[
+            "secret",
+            "secrets",
+            "password",
+            "passwords",
+            "passwd",
+            "passphrase",
+            "token",
+            "tokens",
+            "credential",
+            "credentials",
+            "creds",
+        ];
+
+        /// Words that make a run-together `<word>key` or `<word>keys` a
+        /// credential, as in `privatekey` or `apikey`. A bare `key` suffix
+        /// would also take `hotkey` or `turnkey`.
+        const RUN_TOGETHER_KEY_QUALIFIERS: &[&str] = &[
+            "api",
+            "app",
+            "access",
+            "auth",
+            "client",
+            "encryption",
+            "master",
+            "private",
+            "secret",
+            "session",
+            "shared",
+            "signing",
+        ];
+
+        /// Whether a field's own name says it may hold a credential. A name
+        /// heuristic: it finds a credential whose name says so, not one
+        /// with an unremarkable name.
+        ///
+        /// Starts from [`credential_shaped_prop_path`], applied to the one
+        /// name, and adds: the bare terms key(s), token(s), secrets,
+        /// password(s), passwd, passphrase, credentials, creds, private, auth,
+        /// authorization, bearer, cookie(s) and dsn; the same names written
+        /// as one word (`appsecret`, `privatekey`, `authtoken`,
+        /// `authheader`); connection strings; and the URL shapes that can
+        /// carry a credential in their userinfo or path: database, broker,
+        /// queue, webhook and proxy URLs.
+        fn credential_shaped_field_name(name: &str) -> bool {
+            if credential_shaped_prop_path(name) {
+                return true;
+            }
+            let normalized = name.to_ascii_lowercase().replace('_', "-");
+            let terms: Vec<&str> = normalized.split('-').collect();
+            let has_any = |candidates: &[&str]| terms.iter().any(|term| candidates.contains(term));
+            let has_run_together = terms.iter().any(|term| {
+                RUN_TOGETHER_CREDENTIAL_WORDS
+                    .iter()
+                    .any(|word| term.len() > word.len() && term.ends_with(word))
+                    || term
+                        .strip_suffix("keys")
+                        .or_else(|| term.strip_suffix("key"))
+                        .is_some_and(|qualifier| RUN_TOGETHER_KEY_QUALIFIERS.contains(&qualifier))
+            });
+            has_run_together
+                || has_any(&[
+                    "key",
+                    "keys",
+                    "token",
+                    "tokens",
+                    "secrets",
+                    "password",
+                    "passwords",
+                    "passwd",
+                    "passphrase",
+                    "credentials",
+                    "creds",
+                    "private",
+                    "auth",
+                    "authfile",
+                    "authheader",
+                    "authheaders",
+                    "authorization",
+                    "bearer",
+                    "cookie",
+                    "cookies",
+                    "dsn",
+                ])
+                || normalized.contains("connection-string")
+                || normalized.contains("conn-str")
+                || (has_any(&["url", "urls", "uri", "uris"])
+                    && has_any(&[
+                        "database",
+                        "db",
+                        "postgres",
+                        "postgresql",
+                        "mysql",
+                        "redis",
+                        "mongo",
+                        "mongodb",
+                        "amqp",
+                        "mqtt",
+                        "broker",
+                        "nats",
+                        "kafka",
+                        "webhook",
+                        "connection",
+                        "proxy",
+                    ]))
+                || (has_any(&["proxy"]) && has_any(&["http", "https", "all", "socks", "socks5"]))
+        }
+
+        /// A `Config` in which every section is present, so `prop_fields()`
+        /// lists the fields of sections a default config leaves out: every
+        /// optional section named by `field_paths` (including those with a
+        /// required field, which `init_defaults(None)` skips), and one entry
+        /// in every map- and list-keyed section from
+        /// `Config::map_key_sections()` (per-alias channel and provider
+        /// tables, MCP servers, plugin entries). Both lists are derived, so a
+        /// section added later is covered without editing this helper.
+        fn config_with_every_section_present(field_paths: &BTreeSet<String>) -> Config {
+            let mut config = Config::default();
+            config.init_defaults(None);
+            let section_paths: BTreeSet<String> = field_paths
+                .iter()
+                .flat_map(|path| {
+                    let segments: Vec<&str> = path.split('.').collect();
+                    (1..segments.len())
+                        .take_while(|&end| !segments[..end].contains(&"*"))
+                        .map(|end| segments[..end].join("."))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            for section in &section_paths {
+                config.init_defaults(Some(section));
+            }
+            for section in Config::map_key_sections() {
+                if let Err(error) = config.create_map_key(section.path, ALIAS) {
+                    panic!(
+                        "the credential gate cannot create an entry in `{}`: {error}",
+                        section.path
+                    );
+                }
+            }
+            config
+        }
+
+        /// Every field `Config` can deserialize, as a dotted path read from
+        /// the schema-export JSON Schema, with `*` standing for a map key or
+        /// a list element. The schema reaches what `prop_fields()` cannot:
+        /// optional sections a default config leaves unset, sections inside
+        /// map or list entries, and map-valued fields the property surface
+        /// does not list. Only leaves are returned: a path with named
+        /// sub-fields is a section, and its sub-fields are returned instead.
+        fn config_schema_field_paths() -> BTreeSet<String> {
+            leaf_field_paths(&config_schema_properties())
+        }
+
+        /// Every path [`config_schema_field_paths`] walks, sections included,
+        /// with the property schema found at that path: one entry for each
+        /// place the walk reaches it (an `anyOf` branch can declare the same
+        /// field again).
+        fn config_schema_properties() -> BTreeMap<String, Vec<serde_json::Value>> {
+            let schema = serde_json::to_value(schemars::schema_for!(Config)).unwrap();
+            let defs = schema
+                .get("$defs")
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let mut properties = BTreeMap::new();
+            walk_schema_fields(&schema, &defs, "", &mut Vec::new(), &mut properties);
+            properties
+        }
+
+        fn leaf_field_paths(
+            properties: &BTreeMap<String, Vec<serde_json::Value>>,
+        ) -> BTreeSet<String> {
+            let sections: BTreeSet<String> = properties
+                .keys()
+                .flat_map(|path| {
+                    let segments: Vec<&str> = path.split('.').collect();
+                    (1..segments.len())
+                        .map(|end| segments[..end].join("."))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            properties
+                .keys()
+                .filter(|path| !sections.contains(*path))
+                .cloned()
+                .collect()
+        }
+
+        /// A schema path with each `*` replaced by the alias of the entry
+        /// [`config_with_every_section_present`] creates, so it names a
+        /// property row of that config.
+        fn concrete_path(path: &str) -> String {
+            path.split('.')
+                .map(|segment| if segment == "*" { ALIAS } else { segment })
+                .collect::<Vec<_>>()
+                .join(".")
+        }
+
+        fn walk_schema_fields(
+            node: &serde_json::Value,
+            defs: &serde_json::Map<String, serde_json::Value>,
+            path: &str,
+            refs_in_progress: &mut Vec<String>,
+            properties: &mut BTreeMap<String, Vec<serde_json::Value>>,
+        ) {
+            // Keywords that lead to sub-fields (walked below) or only annotate
+            // or constrain a value. Any other keyword could hide fields from
+            // the walk, so it stops the gate instead of passing on a partial
+            // view.
+            const KNOWN_KEYWORDS: &[&str] = &[
+                "$ref",
+                "$schema",
+                "$defs",
+                "anyOf",
+                "oneOf",
+                "allOf",
+                "properties",
+                "additionalProperties",
+                "items",
+                "required",
+                "type",
+                "enum",
+                "const",
+                "format",
+                "pattern",
+                "minimum",
+                "maximum",
+                "exclusiveMinimum",
+                "exclusiveMaximum",
+                "minLength",
+                "maxLength",
+                "minItems",
+                "maxItems",
+                "uniqueItems",
+                "title",
+                "description",
+                "default",
+                "examples",
+                "deprecated",
+                "readOnly",
+                "writeOnly",
+            ];
+            let Some(node) = node.as_object() else {
+                return;
+            };
+            for keyword in node.keys() {
+                assert!(
+                    keyword.starts_with("x-") || KNOWN_KEYWORDS.contains(&keyword.as_str()),
+                    "the credential gate's schema walk does not handle `{keyword}` at `{path}`"
+                );
+            }
+            if let Some(reference) = node.get("$ref").and_then(serde_json::Value::as_str) {
+                let name = reference.strip_prefix("#/$defs/").unwrap_or_else(|| {
+                    panic!("unexpected schema reference `{reference}` at `{path}`")
+                });
+                // A type that contains itself had its fields listed at the
+                // outer occurrence.
+                if !refs_in_progress.iter().any(|open| open == name) {
+                    let definition = defs.get(name).unwrap_or_else(|| {
+                        panic!("schema reference `{reference}` has no definition")
+                    });
+                    refs_in_progress.push(name.to_string());
+                    walk_schema_fields(definition, defs, path, refs_in_progress, properties);
+                    refs_in_progress.pop();
+                }
+            }
+            for keyword in ["anyOf", "oneOf", "allOf"] {
+                for branch in node
+                    .get(keyword)
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    walk_schema_fields(branch, defs, path, refs_in_progress, properties);
+                }
+            }
+            if let Some(declared) = node
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+            {
+                for (name, property) in declared {
+                    let field_path = if path.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{path}.{name}")
+                    };
+                    properties
+                        .entry(field_path.clone())
+                        .or_default()
+                        .push(property.clone());
+                    walk_schema_fields(property, defs, &field_path, refs_in_progress, properties);
+                }
+            }
+            for keyword in ["additionalProperties", "items"] {
+                if let Some(element) = node.get(keyword) {
+                    let element_path = format!("{path}.*");
+                    walk_schema_fields(element, defs, &element_path, refs_in_progress, properties);
+                }
+            }
+        }
+
+        fn entry_matches(entry: &str, path: &str) -> bool {
+            if !entry.contains('.') {
+                return path.rsplit('.').next() == Some(entry);
+            }
+            let entry_segments: Vec<&str> = entry.split('.').collect();
+            let path_segments: Vec<&str> = path.split('.').collect();
+            entry_segments.len() == path_segments.len()
+                && entry_segments
+                    .iter()
+                    .zip(&path_segments)
+                    .all(|(expected, actual)| *expected == "*" || expected == actual)
+        }
+
+        /// The name heuristic recognises a credential name written as one
+        /// word as well as with separators: `appsecret` like `app_secret`,
+        /// `privatekey` like `private_key`.
+        #[test]
+        async fn credential_shaped_field_name_recognises_run_together_names() {
+            for name in [
+                "appsecret",
+                "privatekey",
+                "clientsecret",
+                "secretkey",
+                "signingkey",
+                "accesskey",
+                "apitoken",
+                "authtoken",
+                "accesstoken",
+                "bearertoken",
+                "bottoken",
+                "refreshtoken",
+                "verificationtoken",
+                "authheader",
+                "authfile",
+                "pairedtokens",
+                "dbpassword",
+                "keypassphrase",
+                "clientcredentials",
+            ] {
+                assert!(
+                    credential_shaped_field_name(name),
+                    "the credential name heuristic does not recognise `{name}`"
+                );
+            }
+            for name in ["hotkey", "monkey", "turnkey_mode", "keyboard_layout"] {
+                assert!(
+                    !credential_shaped_field_name(name),
+                    "the credential name heuristic takes `{name}` for a credential"
+                );
+            }
+        }
+
+        /// Every config field whose name looks like a credential is
+        /// `#[secret]` or recorded as not one. This is a name heuristic
+        /// ([`credential_shaped_field_name`]): it catches a credential whose
+        /// name says so, and cannot catch one with an unremarkable name.
+        #[test]
+        async fn credential_shaped_config_fields_are_secret_or_recorded_as_not_secret() {
+            let field_paths = config_schema_field_paths();
+            let config = config_with_every_section_present(&field_paths);
+            let prop_fields = config.prop_fields();
+            let rows: HashMap<&str, &crate::config::PropFieldInfo> = prop_fields
+                .iter()
+                .map(|field| (field.name.as_str(), field))
+                .collect();
+
+            // The walk reaches what the fixture of
+            // `credential_shaped_prop_fields_have_explicit_classification`
+            // does not: per-alias tables with no entry in a default config,
+            // optional sections a default config leaves unset, and lists
+            // inside list entries.
+            for reached in [
+                "channels.voice_call.*.auth_token",
+                "channels.gmail_push.*.webhook_secret",
+                "channels.telegram.*.bot_token",
+                "transcription.local_whisper.bearer_token",
+                "plugins.entries.*.tls_profiles.*.client_private_key_secret",
+            ] {
+                assert!(
+                    field_paths.contains(reached),
+                    "the credential gate no longer reaches `{reached}`"
+                );
+            }
+
+            let entries: Vec<&(&str, &str)> = CREDENTIAL_SHAPED_NOT_SECRET
+                .iter()
+                .chain(KNOWN_UNMARKED_CREDENTIALS)
+                .collect();
+            let mut problems: Vec<String> = entries
+                .iter()
+                .filter(|(_, reason)| reason.trim().is_empty())
+                .map(|(entry, _)| format!("`{entry}` needs a reason"))
+                .collect();
+
+            let mut undecided = Vec::new();
+            let mut entry_used = vec![false; entries.len()];
+            for path in &field_paths {
+                let name = path.rsplit('.').next().unwrap_or(path.as_str());
+                if !credential_shaped_field_name(name) {
+                    continue;
+                }
+                let concrete = concrete_path(path);
+                // A field with a property row is judged by that row, which is
+                // what the config API and `config list` show; a field the
+                // property surface does not list is judged by the static
+                // secret lookup the generated walkers share.
+                let row = rows.get(concrete.as_str());
+                let is_secret = match row {
+                    Some(row) => row.is_secret,
+                    None => Config::prop_is_secret(&concrete),
+                };
+                if is_secret {
+                    continue;
+                }
+                let recorded_not_secret =
+                    row.and_then(|row| row.credential_class)
+                        .is_some_and(|class| {
+                            matches!(
+                                class,
+                                CredentialSurfaceClass::PublicValue
+                                    | CredentialSurfaceClass::PathOnlyReference
+                                    | CredentialSurfaceClass::ExternalAuthStore
+                                    | CredentialSurfaceClass::LegacyEnvPath
+                            )
+                        });
+                if recorded_not_secret {
+                    continue;
+                }
+                let mut decided = false;
+                for (index, (entry, _)) in entries.iter().enumerate() {
+                    if entry_matches(entry, path) {
+                        entry_used[index] = true;
+                        decided = true;
+                    }
+                }
+                if !decided {
+                    undecided.push(path.clone());
+                }
+            }
+            if !undecided.is_empty() {
+                problems.push(format!(
+                    "credential-shaped config fields with no decision: mark each \
+                     one #[secret] if it can hold a credential; otherwise give it \
+                     a non-secret #[credential_class] or add it to \
+                     CREDENTIAL_SHAPED_NOT_SECRET with the reason: {undecided:#?}"
+                ));
+            }
+            for ((entry, _), used) in entries.iter().zip(&entry_used) {
+                if !used {
+                    problems.push(format!(
+                        "`{entry}` matches no undecided credential-shaped field; delete it"
+                    ));
+                }
+            }
+
+            let encrypted_but_unmarked: Vec<_> = prop_fields
+                .iter()
+                .filter(|field| {
+                    field.credential_class == Some(CredentialSurfaceClass::EncryptedSecret)
+                })
+                .filter(|field| !field.is_secret && !Config::prop_is_secret(&field.name))
+                .map(|field| field.name.clone())
+                .collect();
+            if !encrypted_but_unmarked.is_empty() {
+                problems.push(format!(
+                    "EncryptedSecret classifications must route through #[secret]: \
+                     {encrypted_but_unmarked:?}"
+                ));
+            }
+
+            assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+        }
+
+        /// `#[secret]` fields the exported schema leaves out on purpose, as
+        /// `(type, field, reason)`. Keep it short: a secret the schema does
+        /// not show is one the config reference and any reader of the schema
+        /// cannot mark as a secret.
+        const SECRET_FIELDS_HIDDEN_FROM_SCHEMA: &[(&str, &str, &str)] = &[];
+
+        /// The exported JSON Schema marks a field `x-secret: true` exactly when
+        /// the field is `#[secret]`. The gateway serves that schema,
+        /// `zeroclaw config schema` prints it, and the generated config
+        /// reference reads `x-secret` to show a field as a secret, so a
+        /// `#[secret]` field without it is presented as plain configuration
+        /// to whatever reads the schema.
+        ///
+        /// The comparison starts from the marked fields themselves
+        /// (`secret_field_declarations`, generated from the `#[secret]`
+        /// markers of every type `Config` nests), not from the schema or a
+        /// sample config, so a secret in a section a config leaves unset is
+        /// checked, and one the schema does not show at all fails unless
+        /// [`SECRET_FIELDS_HIDDEN_FROM_SCHEMA`] gives the reason. In the other
+        /// direction, every `x-secret` property must be a declared secret.
+        #[test]
+        async fn secret_config_fields_are_x_secret_in_the_exported_schema() {
+            let schema = serde_json::to_value(schemars::schema_for!(Config)).unwrap();
+            let defs = schema
+                .get("$defs")
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            // The properties each schema definition declares, by type name;
+            // the root is `Config` itself.
+            let mut definitions: BTreeMap<&str, &serde_json::Value> = defs
+                .iter()
+                .map(|(name, definition)| (name.as_str(), definition))
+                .collect();
+            definitions.entry("Config").or_insert(&schema);
+            let properties_of = |type_name: &str| {
+                definitions
+                    .get(type_name)
+                    .and_then(|definition| definition.get("properties"))
+                    .and_then(serde_json::Value::as_object)
+            };
+            let is_x_secret = |property: &serde_json::Value| {
+                property.get("x-secret") == Some(&serde_json::Value::Bool(true))
+            };
+
+            let declared: BTreeSet<(&str, &str)> =
+                Config::secret_field_declarations().into_iter().collect();
+            assert!(
+                declared.contains(&("GmailPushConfig", "webhook_secret"))
+                    && declared.contains(&("VoiceCallConfig", "auth_token")),
+                "the declaration list no longer reaches the per-alias channel tables"
+            );
+
+            let mut problems = Vec::new();
+            let mut hidden = Vec::new();
+            let mut not_x_secret = Vec::new();
+            for &(type_name, field) in &declared {
+                let listed = SECRET_FIELDS_HIDDEN_FROM_SCHEMA.iter().any(
+                    |(listed_type, listed_field, _)| {
+                        *listed_type == type_name && *listed_field == field
+                    },
+                );
+                match properties_of(type_name).and_then(|properties| properties.get(field)) {
+                    None if listed => {}
+                    None => hidden.push(format!("{type_name}.{field}")),
+                    Some(_) if listed => problems.push(format!(
+                        "`{type_name}.{field}` is in SECRET_FIELDS_HIDDEN_FROM_SCHEMA \
+                         but the schema shows it; delete the entry"
+                    )),
+                    Some(property) if !is_x_secret(property) => {
+                        not_x_secret.push(format!("{type_name}.{field}"));
+                    }
+                    Some(_) => {}
+                }
+            }
+            for (type_name, field, reason) in SECRET_FIELDS_HIDDEN_FROM_SCHEMA {
+                if reason.trim().is_empty() {
+                    problems.push(format!("`{type_name}.{field}` needs a reason"));
+                }
+                if !declared.contains(&(*type_name, *field)) {
+                    problems.push(format!(
+                        "`{type_name}.{field}` is in SECRET_FIELDS_HIDDEN_FROM_SCHEMA \
+                         but is not a #[secret] field; delete the entry"
+                    ));
+                }
+            }
+            let x_secret_not_declared: Vec<String> = definitions
+                .keys()
+                .flat_map(|&type_name| {
+                    properties_of(type_name)
+                        .into_iter()
+                        .flatten()
+                        .filter(|(_, property)| is_x_secret(property))
+                        .filter(|(field, _)| !declared.contains(&(type_name, field.as_str())))
+                        .map(|(field, _)| format!("{type_name}.{field}"))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+
+            if !hidden.is_empty() {
+                problems.push(format!(
+                    "#[secret] fields the exported schema does not show: show each \
+                     in the schema, or add it to SECRET_FIELDS_HIDDEN_FROM_SCHEMA \
+                     with the reason: {hidden:#?}"
+                ));
+            }
+            if !not_x_secret.is_empty() {
+                problems.push(format!(
+                    "#[secret] fields the exported schema does not mark `x-secret`: \
+                     add #[cfg_attr(feature = \"schema-export\", \
+                     schemars(extend(\"x-secret\" = true)))] to each: {not_x_secret:#?}"
+                ));
+            }
+            if !x_secret_not_declared.is_empty() {
+                problems.push(format!(
+                    "fields marked `x-secret` in the exported schema that are not \
+                     #[secret]: {x_secret_not_declared:#?}"
+                ));
+            }
+            assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+        }
     }
 
     #[test]

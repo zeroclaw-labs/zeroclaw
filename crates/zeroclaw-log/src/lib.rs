@@ -1,5 +1,7 @@
 //! Unified log emission surface for the ZeroClaw workspace.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 pub mod broadcast;
 pub mod chain;
 pub mod config;
