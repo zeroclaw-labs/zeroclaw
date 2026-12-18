@@ -49,7 +49,7 @@ named pipes carry the same byte stream as Unix sockets.
 
 ```
 {"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":1},"id":1}\n
-{"jsonrpc":"2.0","result":{"protocolVersion":1,"serverVersion":"0.9.0"},"id":1}\n
+{"jsonrpc":"2.0","result":{"protocolVersion":1,"serverVersion":"0.9.1"},"id":1}\n
 ```
 
 ## Connection limits
@@ -99,9 +99,19 @@ restart.
 
 ## Handshake
 
-The first RPC call must be `initialize`. The daemon rejects all other methods
-until `initialize` succeeds. Protocol version mismatch produces a structured
-error with code `-32011`.
+The first RPC call on the local socket must be `initialize`. The daemon rejects
+other methods until `initialize` succeeds, except `cert/renew`, `auth/refresh`,
+and `auth/sign_out`. Those three are admitted only on the mutually authenticated
+WSS plane, by the presenting device certificate, and are denied on the local
+socket. `auth/refresh` takes `auth_provider` (for example `oidc.corp`) and
+returns only a verified `access_token` plus an optional `expires_in` that does
+not exceed the verified credential's remaining lifetime. It does not bind a
+principal; `initialize` remains that step. `auth/sign_out` deletes the
+presenting device's local refresh grant before attempting issuer revocation,
+and still succeeds when the grant was already absent or the issuer cannot be
+reached. A notification does not redeem or delete a grant. Production
+enrollment does not retain refresh grants until a later per-provider opt-in.
+Protocol version mismatch produces a structured error with code `-32011`.
 
 ```json
 {
@@ -131,6 +141,8 @@ activity resolver. Existing clients can ignore these additive list fields.
 | Method | Direction | Description |
 |---|---|---|
 | `initialize` | client -> daemon | Authenticate and negotiate protocol version |
+| `auth/refresh` | client -> daemon | WSS device certificate only. Returns a verified access token; does not bind a principal |
+| `auth/sign_out` | client -> daemon | WSS device certificate only. Deletes that device's refresh grant, then attempts issuer revocation |
 | `session/new` | client -> daemon | Create an agent session (requires `agentAlias`, optional `cwd`, `sessionId`; an ID that is already live rebinds the caller to that canonical in-memory session instead of replacing its agent history, and is refused with `FORBIDDEN` when the forwarded environment the caller may use under its current grants differs from the one that session was created with; optional `keep_siblings` suppresses the idle same-mode sibling eviction for multi-session clients that manage sibling lifecycle themselves) |
 | `session/close` | client -> daemon | Remove the live session owner; ACP durable history remains resumable |
 | `session/kill` | client -> daemon | Remove the live session and tombstone its ACP durable history |
@@ -215,6 +227,21 @@ events:
 
 Event types: `agent_message_chunk`, `agent_thought_chunk`, `tool_call`,
 `tool_result`, `approval_request`.
+
+While a foreground agentic delegate runs, each of its tool calls also arrives
+as a `delegate_activity` event against the parent's `delegate` call:
+
+```json
+{"jsonrpc":"2.0","method":"session/update","params":{"session_id":"...","type":"delegate_activity","parent_tool_call_id":"tc_2","agent":"researcher","depth":0,"tool_call_id":"call_1","tool_name":"web_fetch","phase":"started","arguments_summary":"url: https://example.com"}}
+```
+
+`phase` is `started` (with `arguments_summary`, secret-redacted) or `finished`
+(with `success` and `output_preview`). `output_preview` carries child tool
+output, scrubbed for credentials and truncated at 400 characters with an
+ellipsis when longer. RPC clients receive it even though ZeroCode does not
+render it. `depth` counts nested delegates below the parent's call. These
+events are live only: session history and turn checkpoints do not record them,
+and background delegates do not send them.
 
 ### ACP durable lifecycle
 

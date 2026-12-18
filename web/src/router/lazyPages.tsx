@@ -1,9 +1,9 @@
 import { lazy, type ComponentType } from 'react';
-import { loadPageOrReload } from '../lib/chunkReload';
+import { loadPageOrReload, type PageReloadDeps } from '../lib/chunkReload';
 
 /** A page loaded on first visit; see `loadPageOrReload` for a failed load. */
-function lazyPage<T extends ComponentType<any>>(load: () => Promise<{ default: T }>) {
-  return lazy(() => loadPageOrReload(load));
+export function lazyPage<T extends ComponentType<any>>(load: () => Promise<{ default: T }>, deps?: PageReloadDeps) {
+  return lazy(() => loadPageOrReload(load, deps));
 }
 
 export const Dashboard = lazyPage(() => import('../pages/Dashboard'));

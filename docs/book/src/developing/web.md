@@ -13,12 +13,12 @@ cargo web build         # production bundle into web/dist/
 cargo web dev           # vite dev server with HMR
 cargo web check         # typecheck only (gen-api + tsc -b)
 cargo web gen-api       # regenerate web/src/lib/api-generated.ts
-cargo web install       # npm install in web/
+cargo web install       # npm ci --ignore-scripts in web/
 ```
 
 </div>
 
-`cargo web` is an alias for `cargo run -p xtask --bin web --` (defined in the cargo config). Every subcommand auto-runs `npm install` if `web/node_modules/` is missing.
+`cargo web` is an alias for `cargo run -p xtask --bin web --` (defined in the cargo config). Every subcommand auto-runs `npm ci --ignore-scripts` if `web/node_modules/` is missing or older than `web/package-lock.json`. It installs exactly what the lockfile pins and runs no dependency install scripts. After editing `web/package.json`, run `npm install --ignore-scripts` in `web/` to update the lockfile; `npm ci` refuses a lockfile that does not match `package.json`.
 
 ## Workspace navigation
 
@@ -214,6 +214,16 @@ local IPC, the runtime dispatcher, and session history in an isolated install.
 3. Update consumers in `web/src/` to match.
 4. `cargo web build` for the final bundle.
 
+## Logic tests
+
+Tests for plain functions sit next to the code they cover and end in `.logic.test.ts`. `npm run test:logic` runs every such file under `src/` with Node's test runner, so a new one runs without being added to `package.json`. A `.logic.test.ts` file, and every module it imports, must therefore load under plain Node with type stripping:
+
+- import other modules at runtime by relative path, with the `.ts` extension (`import type` statements are erased);
+- use the `@/` alias only in `import type` statements;
+- avoid JSX and TypeScript syntax that type stripping can't remove, such as enums and constructor parameter properties.
+
+Tests that need the alias at runtime, JSX, or a DOM stub use another name and run under `jiti`, listed explicitly in a `test:*` script. CI runs `npm run test:logic` in the Web Permission Tests job, with most of the dashboard's other test scripts.
+
 ## CI and release builds
 
 The required CI gate runs `cargo web check` when the dashboard, its toolchain, the Rust crates that own the exported schemas (`zeroclaw-config`, `zeroclaw-gateway`, `zeroclaw-runtime`, and `zeroclaw-sop-graph`), the `xtask` generator, workspace manifests, or this workflow changes. This regenerates the ignored TypeScript client and typechecks the dashboard without producing a bundle. The Rust lint/build/test jobs still use a `web/dist/.gitkeep` placeholder so the gateway crate can compile without the bundle. Producing a release artifact that includes the dashboard is a separate step:
@@ -284,7 +294,9 @@ existing paired-device record, and survive page reloads and gateway restarts.
 `GET` and `PUT /api/devices/me/voice` resolve that record from the authenticated
 paired bearer token; the own-device route cannot choose a different device ID. The device selector
 uses `GET/PUT /api/devices/{id}/voice` under the same operator authorization as
-listing/revoking devices. The selected record is distinct from the calling
+listing/revoking devices. A `PUT` changes only the fields in its body; fields left
+out keep their saved values, so a settings screen that has not reloaded cannot
+revert a change made from another computer. The selected record is distinct from the calling
 browser: chat controls always load their own paired record. Revoking
 or rotating a device removes its preferences along with the existing device
 record. Cookie-only OIDC sessions and unpaired access do not have a paired-device
@@ -332,3 +344,46 @@ invalidation-only BroadcastChannel notification and fetch their own record.
 No browser preference store
 or cross-tab copy becomes an additional source of truth. Device-registry schema
 and I/O failures are returned to gateway startup with context instead of panicking.
+
+## Prompt in the chat URL
+
+A link to an agent's chat can carry a prompt in a `q` parameter:
+
+```text
+http://127.0.0.1:42617/agent/<alias>?q=<text>
+```
+
+Opening it puts the text in the message box, with the caret after it. Nothing is
+sent until you press Enter or click Send, so a link can fill the box but cannot
+make the agent act. Dictation's automatic send after a silence waits for that
+too: while the link's text is in the box, what you dictate is added after it,
+and both are sent when you press Enter. Once you delete or rewrite the link's
+text, or send it, dictation sends on its own again. If the box already held an
+unsent draft, the link's text goes above it, and Enter sends both. Once the
+text is in the box, `q` is removed from the address bar, and a reload does not
+add it again.
+
+This form uses the conversation in the agent's selected or first open tab. If
+the agent has no open tab, the link resumes the conversation you last used with
+that agent in this browser. On the dashboard's home page, `q` stays the search
+filter.
+
+Use `/agent/<alias>/new` to start an empty conversation, or add `?q=<text>` to
+fill its message box. The link reuses the agent's open tab when there is one.
+The earlier conversation stays in the Conversations menu, and any running turn
+continues on the gateway. When the gateway does not store conversations, the
+link uses the current conversation. Once the link is handled, the address drops
+`/new` and `q` so reloading resumes the conversation on screen.
+
+Add the dashboard as a custom search engine with `%s` where your browser puts
+the query.
+
+```text
+http://127.0.0.1:42617/agent/<alias>/new?q=%s
+```
+
+Give it a keyword such as `zc`. Typing `zc` and a question in the address bar
+then opens a fresh chat with the question ready to send.
+
+The prompt is part of the URL the browser requests. It can stay in the browser's
+history, and a reverse proxy in front of the gateway can log it.

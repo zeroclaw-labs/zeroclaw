@@ -45,7 +45,7 @@ fn truncate_utf8(s: &str, limit: usize) -> &str {
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    &s[..end]
+    s.split_at_checked(end).map_or("", |(head, _)| head)
 }
 
 pub struct FileUploadBundleTool {

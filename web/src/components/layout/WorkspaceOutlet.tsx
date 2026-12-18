@@ -12,7 +12,7 @@ export const useWorkspaceVisible = () => useContext(VisibleWorkspace);
 export default function WorkspaceOutlet() {
   const { pathname } = useLocation();
   const outlet = useOutlet();
-  const active = /^\/agent\/[^/]+$/.test(pathname)
+  const active = /^\/agent\/[^/]+(\/new)?\/*$/i.test(pathname)
     ? "chat"
     : pathname === "/code"
       ? "code"

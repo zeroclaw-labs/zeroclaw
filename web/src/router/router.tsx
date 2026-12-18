@@ -58,6 +58,7 @@ export const Router = () => (
         <Route path="/agent" element={<AgentLanding />} />
         <Route path="/agents" element={<AgentsList />} />
         <Route path="/agent/:alias" element={<AgentChat />} />
+        <Route path="/agent/:alias/new" element={<AgentChat />} />
         <Route path="/agent/:alias/workspace" element={<AgentWorkspaceExplorer />} />
         <Route path="/tools" element={<Tools />} />
         <Route path="/cron" element={<Cron />} />
