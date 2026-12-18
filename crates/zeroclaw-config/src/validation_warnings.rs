@@ -99,10 +99,14 @@ pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configur
 ///   config-load tracing) that need the diagnostic even when a config that
 ///   failed `validate()` is still allowed to boot.
 /// - `context_compression_unsupported`: a `runtime_profiles.<alias>.context_compression`
-///   knob (`enabled = true`, or any other field set to a non-default value)
-///   has no runtime consumer — the context compressor was removed —
-///   so it currently has no effect. One warning per non-default field (see
+///   knob that summary compaction does not read (`protect_first_n`,
+///   `protect_last_n`, `max_passes`, `summary_provider`, `identifier_policy`,
+///   `tool_result_trim_exempt`) is set to a non-default value, so it has no
+///   effect. One warning per non-default field (see
 ///   `collect_context_compression_ignored_warnings` in `schema.rs`).
+/// - `context_compression_invalid_threshold`: `context_compression.enabled`
+///   is set but `threshold_ratio` is outside `(0, 1]`, so summary compaction
+///   never runs.
 /// - `proxy_conflicts_with_dns_pinned_tools`: the configured proxy scope
 ///   selects `http_request` and/or `web_fetch`, whose validated DNS answers
 ///   require direct transport and therefore make the selected tool fail.
