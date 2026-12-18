@@ -528,7 +528,7 @@ impl<'a> PickerModal<'a> {
     }
 
     pub fn area_for(title: &str, items: &[String], area: Rect) -> Option<Rect> {
-        if items.is_empty() {
+        if items.is_empty() || area.width < 3 || area.height < 3 {
             return None;
         }
 
@@ -541,8 +541,8 @@ impl<'a> PickerModal<'a> {
             .unwrap_or(0)
             .max(UnicodeWidthStr::width(title));
         let inner_w = longest + 2; // 1 col padding each side
-        let box_w = (inner_w + 2).clamp(12, area.width as usize) as u16;
-        let box_h = (items.len() + 2).clamp(3, area.height as usize) as u16;
+        let box_w = (inner_w + 2).max(12).min(area.width as usize) as u16;
+        let box_h = (items.len() + 2).min(area.height as usize) as u16;
 
         let x = area.x + area.width.saturating_sub(box_w) / 2;
         let y = area.y + area.height.saturating_sub(box_h) / 2;
@@ -692,6 +692,14 @@ mod info_bar_tests {
 #[cfg(test)]
 mod picker_tests {
     use super::*;
+
+    #[test]
+    fn picker_survives_resize_below_its_preferred_width() {
+        let items = vec!["local.test".to_string()];
+        let small = Rect::new(2, 5, 8, 3);
+        assert_eq!(PickerModal::area_for("Pick", &items, small), Some(small));
+        assert!(PickerModal::area_for("Pick", &items, Rect::new(0, 0, 12, 2)).is_none());
+    }
 
     #[test]
     fn area_for_uses_display_width_for_wide_items() {

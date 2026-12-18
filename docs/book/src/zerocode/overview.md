@@ -16,6 +16,32 @@ remote host.
 - [Remote setup (WSS)](./remote.md): connect to a daemon on another machine.
 - [Environment pass-through](./environment.md): how env vars reach agent shells.
 
+## Choose a provider for one session or the agent
+
+In Code or Chat, type `/model-provider` and press Enter, or click the provider
+in the session header. Select a configured profile with the arrow keys.
+
+- **This session**. Press Enter or click a row to override the provider for
+  this conversation. The saved agent default stays unchanged.
+- **Save as agent default**. Press Space or click the default action. Check
+  the agent and profile, then press Ctrl+S or click Save. Enter and Escape
+  cancel the confirmation. Widen a small terminal if the target cannot fit.
+  Current session overrides keep their priority.
+
+These are the default shortcuts. The picker shows your configured bindings.
+The default action writes `agents.<alias>.model_provider` through the daemon.
+If the configuration changes while you are deciding, reopen the picker and
+check the selection again.
+
+On a daemon with live switching, **Pending** means the session has yet to
+adopt the saved selection. A running response finishes on its original model.
+**Applied live** confirms that session's adoption. A save alone does not
+confirm a live switch. Check [Config](./config.md) with **s** for the full
+change log, including any separate daemon reload requirement.
+
+**Last reply** identifies the provider and model reported for a completed
+turn. A fallback can serve one response without changing the saved default.
+
 ## Transcript times
 
 The transcript uses dividers before prompts after a day change or at least 15 minutes of inactivity. A finished turn that lasts at least one minute has a duration footer. Times use the viewer's local timezone, a 24-hour clock (`HH:MM`), and ISO dates (`YYYY-MM-DD`) in every locale. Labels such as "Today" and "Yesterday" and duration units use the selected language.
