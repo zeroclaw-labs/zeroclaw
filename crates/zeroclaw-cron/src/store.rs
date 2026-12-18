@@ -1908,24 +1908,28 @@ pub fn sync_declarative_jobs(
     let now = Utc::now();
 
     with_initialized_connection(config, |conn| {
+        // All declarations and removals commit together. If a later schedule
+        // or SQLite write fails, no earlier declaration becomes visible.
+        let tx = begin_immediate(conn, "declarative reconciliation")?;
+        let mut removed_ids = Vec::new();
+        let mut inserted_ids = Vec::new();
+        let mut updated_ids = Vec::new();
         // Collect IDs of all declarative jobs currently defined in config.
         let config_ids: std::collections::HashSet<&str> =
             decls.keys().map(String::as_str).collect();
 
         // Remove declarative jobs no longer in config.
         {
-            let mut stmt = conn.prepare("SELECT id FROM cron_jobs WHERE source = 'declarative'")?;
+            let mut stmt = tx.prepare("SELECT id FROM cron_jobs WHERE source = 'declarative'")?;
             let db_ids: Vec<String> = stmt
                 .query_map([], |row| row.get(0))?
-                .filter_map(|r| r.ok())
-                .collect();
+                .collect::<rusqlite::Result<Vec<_>>>()?;
 
             for db_id in &db_ids {
                 if !config_ids.contains(db_id.as_str()) {
                     // Job and history go together or not at all: with the
                     // run-row foreign key gone, only a transaction keeps
                     // removal atomic.
-                    let tx = conn.unchecked_transaction()?;
                     tx.execute("DELETE FROM cron_runs WHERE job_id = ?1", params![db_id])
                         .with_context(|| {
                             format!(
@@ -1936,15 +1940,7 @@ pub fn sync_declarative_jobs(
                         .with_context(|| {
                             format!("Failed to remove stale declarative cron job '{db_id}'")
                         })?;
-                    tx.commit().with_context(|| {
-                        format!("Failed to commit removal of stale declarative cron job '{db_id}'")
-                    })?;
-                    ::zeroclaw_log::record!(
-                        INFO,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_attrs(::serde_json::json!({"job_id": db_id})),
-                        "Removed declarative cron job no longer in config"
-                    );
+                    removed_ids.push(db_id.clone());
                 }
             }
 
@@ -1952,17 +1948,16 @@ pub fn sync_declarative_jobs(
             // completed auto-delete one-shot) are reachable only through
             // their own `job_source` stamp: purge the ones whose id has
             // left the config, exactly as the live-job pass above does.
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT DISTINCT job_id FROM cron_runs WHERE job_source = 'declarative'",
             )?;
             let run_ids: Vec<String> = stmt
                 .query_map([], |row| row.get(0))?
-                .filter_map(|r| r.ok())
-                .collect();
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(stmt);
             for run_id in &run_ids {
                 if !config_ids.contains(run_id.as_str()) {
-                    conn.execute("DELETE FROM cron_runs WHERE job_id = ?1", params![run_id])
+                    tx.execute("DELETE FROM cron_runs WHERE job_id = ?1", params![run_id])
                         .with_context(|| {
                             format!(
                                 "Failed to remove retained run history of removed declarative cron job '{run_id}'"
@@ -1997,26 +1992,24 @@ pub fn sync_declarative_jobs(
             let delete_after_run = matches!(decl.schedule, CronScheduleDecl::At { .. });
 
             // Check if job already exists.
-            let exists: bool = conn
+            let exists: bool = tx
                 .prepare("SELECT COUNT(*) FROM cron_jobs WHERE id = ?1")?
                 .query_row(params![id], |row| row.get::<_, i64>(0))
-                .map(|c| c > 0)
-                .unwrap_or(false);
+                .map(|c| c > 0)?;
 
             if exists {
                 // Update existing declarative job — preserve runtime state
                 // (next_run, last_run, last_status, last_output, created_at).
                 // Only update the schedule's next_run if the schedule itself changed.
-                let current_schedule_raw: Option<String> = conn
+                let current_schedule_raw: Option<String> = tx
                     .prepare("SELECT schedule FROM cron_jobs WHERE id = ?1")?
-                    .query_row(params![id], |row| row.get(0))
-                    .ok();
+                    .query_row(params![id], |row| row.get(0))?;
 
                 let schedule_changed = current_schedule_raw.as_deref() != Some(&schedule_json);
 
                 if schedule_changed {
                     let next_run = next_run_for_schedule(&schedule, now)?;
-                    conn.execute(
+                    tx.execute(
                         "UPDATE cron_jobs
                          SET expression = ?1, command = ?2, schedule = ?3, job_type = ?4,
                              prompt = ?5, name = ?6, session_target = ?7, model = ?8,
@@ -2044,7 +2037,7 @@ pub fn sync_declarative_jobs(
                     )
                     .with_context(|| format!("Failed to update declarative cron job '{id}'"))?;
                 } else {
-                    conn.execute(
+                    tx.execute(
                         "UPDATE cron_jobs
                          SET expression = ?1, command = ?2, schedule = ?3, job_type = ?4,
                              prompt = ?5, name = ?6, session_target = ?7, model = ?8,
@@ -2072,12 +2065,7 @@ pub fn sync_declarative_jobs(
                     .with_context(|| format!("Failed to update declarative cron job '{id}'"))?;
                 }
 
-                ::zeroclaw_log::record!(
-                    DEBUG,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_attrs(::serde_json::json!({"job_id": id})),
-                    "Updated declarative cron job"
-                );
+                updated_ids.push(id.clone());
             } else {
                 // Reverse-resolve the owning agent from
                 // `[agents.<x>].cron_jobs` membership. A declarative entry
@@ -2101,7 +2089,7 @@ pub fn sync_declarative_jobs(
                 // be resurrected into the NEW job's owner scope through the
                 // live-job arm of the owner-scoped read — purge it before
                 // the job row exists.
-                conn.execute(
+                tx.execute(
                     "DELETE FROM cron_runs
                      WHERE job_id = ?1 AND owner_agent IS NULL
                        AND NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.id = ?1)",
@@ -2110,7 +2098,7 @@ pub fn sync_declarative_jobs(
                 .with_context(|| {
                     format!("Failed to purge quarantined history for reassigned cron id '{id}'")
                 })?;
-                conn.execute(
+                tx.execute(
                     "INSERT INTO cron_jobs (
                         id, expression, command, schedule, job_type, prompt, name,
                         session_target, model, enabled, delivery, delete_after_run,
@@ -2140,15 +2128,36 @@ pub fn sync_declarative_jobs(
                     format!("Failed to insert declarative cron job '{id}'")
                 })?;
 
-                ::zeroclaw_log::record!(
-                    INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_attrs(::serde_json::json!({"job_id": id})),
-                    "Inserted declarative cron job from config"
-                );
+                inserted_ids.push(id.clone());
             }
         }
 
+        tx.commit()
+            .context("Failed to commit declarative cron reconciliation")?;
+        for id in removed_ids {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({"job_id": id})),
+                "Removed declarative cron job no longer in config"
+            );
+        }
+        for id in updated_ids {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({"job_id": id})),
+                "Updated declarative cron job"
+            );
+        }
+        for id in inserted_ids {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({"job_id": id})),
+                "Inserted declarative cron job from config"
+            );
+        }
         Ok(())
     })
 }
@@ -6965,6 +6974,82 @@ mod tests {
         assert_eq!(job_v2.command, "echo v2");
         assert_eq!(job_v2.expression, "0 3 * * *");
         assert_eq!(job_v2.source, "declarative");
+    }
+
+    #[test]
+    fn reconciliation_failure_rolls_back_removed_jobs_and_history() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["stale", "new"]);
+        let old = decls_map(vec![make_shell_decl("stale", "0 2 * * *", "echo old")]);
+        sync_declarative_jobs(&config, &old).unwrap();
+        let now = Utc::now();
+        record_run(
+            &config,
+            "stale",
+            now,
+            now,
+            "ok",
+            RunOutcomes {
+                execution: "ok",
+                delivery: "not_required",
+                persistence: "not_bound",
+            },
+            RunProvenance {
+                principal: None,
+                executing_agent: Some("test-agent"),
+                job_source: Some("declarative"),
+            },
+            Some("historic"),
+            0,
+        )
+        .unwrap();
+        with_initialized_connection(&config, |conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_new BEFORE INSERT ON cron_jobs
+                 WHEN NEW.id = 'new' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let next = decls_map(vec![make_shell_decl("new", "0 3 * * *", "echo new")]);
+        assert!(sync_declarative_jobs(&config, &next).is_err());
+        assert_eq!(get_job(&config, "stale").unwrap().command, "echo old");
+        assert_eq!(list_runs(&config, "stale", 10).unwrap().len(), 1);
+        assert!(get_job(&config, "new").is_err());
+    }
+
+    #[test]
+    fn reconciliation_failure_rolls_back_earlier_updates() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["first", "second"]);
+        let original = decls_map(vec![
+            make_shell_decl("first", "0 2 * * *", "echo old-first"),
+            make_shell_decl("second", "0 3 * * *", "echo old-second"),
+        ]);
+        sync_declarative_jobs(&config, &original).unwrap();
+        let next = decls_map(vec![
+            make_shell_decl("first", "0 2 * * *", "echo new-first"),
+            make_shell_decl("second", "0 3 * * *", "echo new-second"),
+        ]);
+        // Install the failure on the second declaration in this exact map's
+        // iteration order, ensuring another update ran before the failure.
+        let failed_id = next.keys().nth(1).unwrap().clone();
+        with_initialized_connection(&config, |conn| {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER reject_later_update BEFORE UPDATE ON cron_jobs \
+                 WHEN NEW.id = '{failed_id}' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(sync_declarative_jobs(&config, &next).is_err());
+        assert_eq!(get_job(&config, "first").unwrap().command, "echo old-first");
+        assert_eq!(
+            get_job(&config, "second").unwrap().command,
+            "echo old-second"
+        );
     }
 
     #[test]
