@@ -774,6 +774,10 @@ pub(crate) struct PendingApproval {
     pub(crate) sender: tokio::sync::oneshot::Sender<zeroclaw_api::channel::ChannelApprovalResponse>,
     pub(crate) destination: String,
     pub(crate) tool_name: String,
+    /// Actions this card actually presented; `None` means the channel does not
+    /// enforce the offered-set check yet. When `Some`, a callback whose action
+    /// is absent from the list is rejected as though it was never offered.
+    pub(crate) offered_actions: Option<Vec<zeroclaw_api::channel::ChannelApprovalResponse>>,
 }
 
 #[cfg(any(
@@ -851,6 +855,12 @@ pub(crate) async fn resolve_pending_approval_with_tool(
     };
     if !responder_allowed || destination.is_empty() || pending.destination != destination {
         return (PendingApprovalResolution::Rejected, None);
+    }
+
+    if let Some(offered) = &pending.offered_actions {
+        if !offered.contains(&response) {
+            return (PendingApprovalResolution::Rejected, None);
+        }
     }
 
     let Some(pending) = pending_approvals.remove(token) else {
@@ -1858,6 +1868,7 @@ mod tests {
                 sender: tx,
                 destination: "room-a".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -1932,6 +1943,7 @@ mod tests {
                 sender: tx,
                 destination: "room-a".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -1948,6 +1960,52 @@ mod tests {
             resolution.suppresses_message(),
             "a consumed approval must not fall through after its receiver closes"
         );
+        assert!(pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn approval_resolution_rejects_unoffered_action() {
+        use zeroclaw_api::channel::ChannelApprovalResponse;
+
+        let pending = tokio::sync::Mutex::new(std::collections::HashMap::new());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        pending.lock().await.insert(
+            "approval-id".to_string(),
+            PendingApproval {
+                sender: tx,
+                destination: "room-a".to_string(),
+                tool_name: "tool".to_string(),
+                offered_actions: Some(vec![
+                    ChannelApprovalResponse::Approve,
+                    ChannelApprovalResponse::Deny,
+                ]),
+            },
+        );
+
+        // A callback action that the card never offered must not consume the
+        // pending approval or reach the receiver.
+        let forged = resolve_pending_approval(
+            &pending,
+            "approval-id",
+            ChannelApprovalResponse::AlwaysApprove,
+            true,
+            "room-a",
+        )
+        .await;
+        assert_eq!(forged, PendingApprovalResolution::Rejected);
+        assert!(pending.lock().await.contains_key("approval-id"));
+
+        // An action the card did offer still resolves normally.
+        let offered = resolve_pending_approval(
+            &pending,
+            "approval-id",
+            ChannelApprovalResponse::Approve,
+            true,
+            "room-a",
+        )
+        .await;
+        assert_eq!(offered, PendingApprovalResolution::Resolved);
+        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::Approve);
         assert!(pending.lock().await.is_empty());
     }
 
