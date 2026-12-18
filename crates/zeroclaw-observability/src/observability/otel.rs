@@ -8,7 +8,7 @@ use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::SystemTime;
 use zeroclaw_config::schema::OtelContentPolicy;
 use zeroclaw_infra::redact::scrub_for_export;
@@ -948,7 +948,6 @@ fn strip_runtime_user_timestamp_prefix(content: &str) -> &str {
         .or_else(|| after_label.strip_prefix("\n\n"))
         .unwrap_or(content)
 }
-
 fn strip_first_complete_block(content: &mut String, start_marker: &str, end_marker: &str) {
     let Some((before, after_start)) = content.split_once(start_marker) else {
         return;
