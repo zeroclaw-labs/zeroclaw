@@ -6717,10 +6717,6 @@ async fn ask_user_does_not_replace_a_competing_transition_or_publish_a_false_pau
 
 #[tokio::test]
 async fn ambiguous_report_continues_once_before_a_scripted_completion_or_blocker() {
-    use zeroclaw_goal::control::{goal_parent_turn_input, goal_verifier_feedback_message};
-
-    const FIRST_REPORT: &str = "The repair is in place; validation may need a decision.";
-    const QUESTION: &str = "Was validation successful, or does it require user approval?";
     for (candidate, verdict, status, notice) in [
         (
             "The regression check passed; no user decision is needed.",
@@ -6737,51 +6733,90 @@ async fn ambiguous_report_continues_once_before_a_scripted_completion_or_blocker
             },
         ),
     ] {
-        let (driver, _, registry, _) = running_worker().await;
-        let script = &driver.script;
-        *script.next_parent_candidate.lock().unwrap() = Some(FIRST_REPORT);
-        *script.next_verifier_response.lock().unwrap() = Some(
+        assert_scripted_verifier_continuation(
+            "The repair is in place; validation may need a decision.",
             r#"{"decision":"continue","reason":"Was validation successful, or does it require user approval?","blockers":[]}"#,
-        );
-        let (observe, observed) = tokio::sync::oneshot::channel();
-        *script.observe_next_parent.lock().unwrap() = Some(observe);
-        script.release.add_permits(1);
-        let continued = tokio::time::timeout(Duration::from_secs(2), observed)
-            .await
-            .expect("one ordinary continuation")
-            .unwrap();
-        assert_eq!(continued.kind, zeroclaw_goal::GoalParentTurnKind::Continue);
-        let prompt = goal_parent_turn_input(&continued).compose_goal_system_row("Base policy.");
-        assert!(prompt.content.contains("your next visible reply"));
-        let rows = &continued.working_history;
-        assert_eq!(rows[rows.len() - 2].content, FIRST_REPORT);
-        assert_eq!(
-            rows.last().unwrap().content,
-            goal_verifier_feedback_message(QUESTION).content
-        );
-        assert_eq!(script.published.load(Ordering::SeqCst), 1);
-        *script.next_parent_candidate.lock().unwrap() = Some(candidate);
-        *script.next_verifier_response.lock().unwrap() = Some(verdict);
-        script.release.add_permits(1);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while script.events.lock().unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("verifier must publish the final decision");
-        assert_eq!(
-            script.events.lock().unwrap().as_slice(),
-            &[FailureEvent::Notice(notice)]
-        );
-        assert_eq!(
-            registry.0.lock().unwrap().task.as_ref().unwrap().status,
-            status
-        );
-        assert_eq!(script.parent_calls.load(Ordering::SeqCst), 2);
-        assert_eq!(script.published.load(Ordering::SeqCst), 2);
-        assert_eq!(script.verified.load(Ordering::SeqCst), 2);
+            "Was validation successful, or does it require user approval?",
+            (candidate, verdict, status, notice),
+        )
+        .await;
     }
+}
+
+#[tokio::test]
+async fn pending_worker_collectible_result_continues_but_external_prerequisite_pauses() {
+    assert_scripted_verifier_continuation(
+        "The internal review is in progress. I can collect it from the existing job.",
+        r#"{"decision":"continue","reason":"Collect the existing review job result.","blockers":[]}"#,
+        "Collect the existing review job result.",
+        (
+            "I collected the review. The remaining check requires an unavailable external service.",
+            r#"{"decision":"blocked","reason":"The check cannot proceed without the service.","blockers":[{"kind":"external_dependency","message":"Wait for the external service to return."}]}"#,
+            TaskStatus::Paused,
+            GoalExecutionNotice::PausedForBlocker {
+                detail: Some("Wait for the external service to return.".into()),
+            },
+        ),
+    )
+    .await;
+}
+
+async fn assert_scripted_verifier_continuation(
+    first_report: &'static str,
+    first_verdict: &'static str,
+    feedback: &str,
+    (candidate, verdict, status, notice): (
+        &'static str,
+        &'static str,
+        TaskStatus,
+        GoalExecutionNotice,
+    ),
+) {
+    use zeroclaw_goal::control::{goal_parent_turn_input, goal_verifier_feedback_message};
+
+    let (driver, _, registry, _) = running_worker().await;
+    let script = &driver.script;
+    *script.next_parent_candidate.lock().unwrap() = Some(first_report);
+    *script.next_verifier_response.lock().unwrap() = Some(first_verdict);
+    let (observe, observed) = tokio::sync::oneshot::channel();
+    *script.observe_next_parent.lock().unwrap() = Some(observe);
+    script.release.add_permits(1);
+    let continued = tokio::time::timeout(Duration::from_secs(2), observed)
+        .await
+        .expect("one ordinary continuation")
+        .unwrap();
+    assert_eq!(continued.kind, zeroclaw_goal::GoalParentTurnKind::Continue);
+    let prompt = goal_parent_turn_input(&continued).compose_goal_system_row("Base policy.");
+    assert!(prompt.content.contains("your next visible reply"));
+    let rows = &continued.working_history;
+    assert_eq!(rows[rows.len() - 2].content, first_report);
+    assert_eq!(
+        rows.last().unwrap().content,
+        goal_verifier_feedback_message(feedback).content
+    );
+    assert_eq!(script.published.load(Ordering::SeqCst), 1);
+    assert!(script.events.lock().unwrap().is_empty());
+    *script.next_parent_candidate.lock().unwrap() = Some(candidate);
+    *script.next_verifier_response.lock().unwrap() = Some(verdict);
+    script.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while script.events.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("verifier must publish the final decision");
+    assert_eq!(
+        script.events.lock().unwrap().as_slice(),
+        &[FailureEvent::Notice(notice)]
+    );
+    assert_eq!(
+        registry.0.lock().unwrap().task.as_ref().unwrap().status,
+        status
+    );
+    assert_eq!(script.parent_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(script.published.load(Ordering::SeqCst), 2);
+    assert_eq!(script.verified.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
