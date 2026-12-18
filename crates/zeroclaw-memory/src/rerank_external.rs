@@ -459,8 +459,10 @@ fn classify_error(error: reqwest::Error) -> RerankFailure {
 }
 
 fn clip(text: &str) -> &str {
+    // `char_indices` yields only character boundaries, so the checked slice
+    // always succeeds; falling back to the whole text keeps it panic-free.
     match text.char_indices().nth(MAX_RERANK_TEXT_CHARS) {
-        Some((byte_index, _)) => &text[..byte_index],
+        Some((byte_index, _)) => text.get(..byte_index).unwrap_or(text),
         None => text,
     }
 }
