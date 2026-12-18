@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Ensure the pinned PR base is available for the plugin backend two-dot diff.
+# Ensure a pinned CI comparison base is available for a two-dot diff.
 set -euo pipefail
 
 base="${1:-}"
 if [[ ! "$base" =~ ^[0-9a-fA-F]{40}$ ]]; then
-    echo "plugin backend base: expected a full commit SHA" >&2
+    echo "CI base: expected a full commit SHA" >&2
     exit 1
 fi
 
@@ -20,12 +20,12 @@ if has_base; then
 fi
 
 for attempt in 1 2 3; do
-    echo "plugin backend base: fetch attempt $attempt/3" >&2
+    echo "CI base: fetch attempt $attempt/3" >&2
     if timeout --kill-after=5s 60s git fetch --no-tags --depth=1 origin "$base"; then
         if has_base; then
             exit 0
         fi
-        echo "plugin backend base: fetch succeeded without the required objects" >&2
+        echo "CI base: fetch succeeded without the required objects" >&2
         exit 1
     fi
     if (( attempt < 3 )); then
@@ -33,5 +33,5 @@ for attempt in 1 2 3; do
     fi
 done
 
-echo "plugin backend base: fetch failed after 3 bounded attempts" >&2
+echo "CI base: fetch failed after 3 bounded attempts" >&2
 exit 1

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-helper="$script_dir/plugin_backend_change_filter_base.sh"
+helper="$script_dir/ensure_ci_base.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
@@ -120,4 +120,4 @@ new_consumer invalid
 expect_failure --upload-pack=unexpected
 [[ ! -s "$FETCH_LOG" ]] || fail "invalid base attempted network"
 echo "PASS: invalid base rejected before network"
-echo "plugin backend base fetch tests: pass"
+echo "CI base fetch tests: pass"
