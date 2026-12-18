@@ -43,6 +43,7 @@ pub struct GoalConfig {
     pub enabled: bool,
     /// Default Goal token limit for `/goal start` without budget flags; `0` means explicitly unlimited. Without budget flags, a start needs a positive token or cost default, or both defaults set to `0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[credential_class = "public_value"]
     pub default_token_limit: Option<u64>,
     /// Default Goal cost limit in US dollars for `/goal start` without budget flags; `0` means explicitly unlimited. Without budget flags, a start needs a positive token or cost default, or both defaults set to `0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,6 +146,13 @@ mod tests {
             let entry = crate::traits::ConfigFieldEntry::from_prop_field(field.clone(), false);
             let wire = serde_json::to_value(entry).unwrap();
             assert_eq!(wire["description"], expected, "description for {path}");
+            if path == "goal.default_token_limit" {
+                assert_eq!(
+                    field.credential_class,
+                    Some(crate::traits::CredentialSurfaceClass::PublicValue)
+                );
+                assert_eq!(wire["is_secret"], false);
+            }
             if path == "goal.verifier.model_provider" {
                 assert_eq!(wire["kind"], "alias_ref");
                 assert_eq!(wire["alias_source"], "model_providers");
