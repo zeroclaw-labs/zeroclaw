@@ -50,6 +50,8 @@ function matchesLabel(label, files) {
 }
 
 const positives = [
+  ['cron', 'crates/zeroclaw-cron/src/scheduler.rs'],
+  ['tool:cron', 'crates/zeroclaw-cron/src/tools/cron_run.rs'],
   ['cli', 'src/memory/cli.rs'],
   ['cli', 'src/commands/update.rs'],
   ['hardware', 'src/peripherals/mod.rs'],
