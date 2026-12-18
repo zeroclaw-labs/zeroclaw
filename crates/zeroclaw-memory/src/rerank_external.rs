@@ -175,7 +175,14 @@ impl ExternalRerankSettings {
             .collect();
 
         let started = Instant::now();
-        match self.rerank(query, &documents).await {
+        // The HTTP client's future is deep; behind a trait object it does not
+        // add its depth to every turn future that awaits this one, which
+        // would otherwise push callers such as the gateway over the
+        // compiler's recursion limit when it checks `Send`.
+        let call: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<usize>, RerankFailure>> + Send + '_>,
+        > = Box::pin(self.rerank(query, &documents));
+        match call.await {
             Ok(order) => {
                 ::zeroclaw_log::record!(
                     DEBUG,
