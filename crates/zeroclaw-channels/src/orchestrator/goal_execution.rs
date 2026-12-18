@@ -13917,6 +13917,9 @@ mod tests {
         use zeroclaw_config::autonomy::{DelegationMode, DelegationPolicy};
         use zeroclaw_runtime::control_plane::{ControlPlaneHandle, TaskStatus};
 
+        if sop {
+            zeroclaw_runtime::install_default_ports();
+        }
         let tmp = tempfile::tempdir().unwrap();
         let server = wiremock::MockServer::start().await;
         let verifier_server = wiremock::MockServer::start().await;

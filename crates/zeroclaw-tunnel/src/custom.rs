@@ -1,4 +1,4 @@
-use super::{SharedProcess, Tunnel, TunnelProcess, kill_shared, new_shared_process};
+use super::{SharedProcess, Tunnel, TunnelProcess, kill_shared, new_shared_process, token_after};
 use anyhow::{Result, bail};
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
@@ -77,19 +77,11 @@ impl Tunnel for CustomTunnel {
                         // Simple substring match on the pattern
                         if l.contains(pattern) || l.contains("https://") || l.contains("http://") {
                             // Extract URL from the line
-                            if let Some(idx) = l.find("https://") {
-                                let url_part = &l[idx..];
-                                let end = url_part
-                                    .find(|c: char| c.is_whitespace())
-                                    .unwrap_or(url_part.len());
-                                public_url = url_part[..end].to_string();
+                            if let Some(rest) = token_after(&l, "https://") {
+                                public_url = format!("https://{rest}");
                                 break;
-                            } else if let Some(idx) = l.find("http://") {
-                                let url_part = &l[idx..];
-                                let end = url_part
-                                    .find(|c: char| c.is_whitespace())
-                                    .unwrap_or(url_part.len());
-                                public_url = url_part[..end].to_string();
+                            } else if let Some(rest) = token_after(&l, "http://") {
+                                public_url = format!("http://{rest}");
                                 break;
                             }
                         }

@@ -26,7 +26,7 @@ mod tests {
         AliasedAgentConfig, Config, CustomModelProviderConfig, ModelProviderConfig,
         PeripheralBoardConfig, RiskProfileConfig, RuntimeProfileConfig,
     };
-    use zeroclaw_runtime::composition::{
+    use zeroclaw_kernel::composition::{
         ChannelSource, MemoryRequest, MemorySource, NativeRecipeInputs, NativeRegistryRecipe,
         ProviderRequest, ProviderSource, RuntimeCapabilities, ToolRequest, ToolSource,
     };
@@ -364,7 +364,7 @@ mod tests {
     fn register_peripheral_trap() {
         static REGISTER: std::sync::Once = std::sync::Once::new();
         REGISTER.call_once(|| {
-            zeroclaw_runtime::agent::loop_::register_peripheral_tools_fn(Box::new(|config| {
+            zeroclaw_kernel::agent::loop_::register_peripheral_tools_fn(Box::new(|config| {
                 if config.enabled {
                     PERIPHERAL_LOADS
                         .lock()
@@ -470,7 +470,7 @@ mod tests {
             .nth(3)
             .unwrap()
             .to_path_buf();
-        let composition = root.join("crates/zeroclaw-runtime/src/composition.rs");
+        let composition = root.join("crates/zeroclaw-kernel/src/composition.rs");
         let source = std::fs::read_to_string(&composition).unwrap();
         for constructor in ["zeroclaw_providers::create_", "zeroclaw_memory::create_"] {
             assert!(
@@ -478,8 +478,7 @@ mod tests {
                 "composition.rs still constructs concrete capabilities via {constructor}"
             );
         }
-        for entry in
-            std::fs::read_dir(root.join("crates/zeroclaw-runtime/src/composition")).unwrap()
+        for entry in std::fs::read_dir(root.join("crates/zeroclaw-kernel/src/composition")).unwrap()
         {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_string_lossy();
@@ -511,7 +510,7 @@ mod tests {
         let security =
             Arc::new(zeroclaw_config::policy::SecurityPolicy::for_agent(&c, AGENT).unwrap());
         let memory: Arc<dyn Memory> = Arc::new(SuppliedMemory(Arc::new(Evidence::default())));
-        let built = zeroclaw_runtime::tools::all_tools(
+        let built = zeroclaw_kernel::tools::all_tools(
             Arc::new(c.clone()),
             &security,
             c.risk_profile_for_agent(AGENT).unwrap(),
@@ -565,10 +564,10 @@ mod tests {
                 let trap_config = c.clone();
                 let native_marker = c.data_dir.join("sessions/sessions.db");
                 assert!(!native_marker.exists(), "tool construction trap must start unarmed");
-                let reply = tokio::time::timeout(Duration::from_secs(30), Box::pin(zeroclaw_runtime::agent::run_with_capabilities(
+                let reply = tokio::time::timeout(Duration::from_secs(30), Box::pin(zeroclaw_kernel::agent::run_with_capabilities(
                     c, capabilities, None, AGENT, Some("Use consumer_echo to record the supplied value.".into()),
                     None, None, None, Vec::new(), false, None, None, TurnOrigin::Interactive,
-                    zeroclaw_runtime::agent::loop_::AgentRunOverrides::default(),
+                    zeroclaw_kernel::agent::loop_::AgentRunOverrides::default(),
                 ))).await.expect("public consumer turn timed out").expect("public consumer turn failed");
                 assert_eq!(reply, "consumer turn complete");
                 assert_eq!(turn_evidence.tool_calls.load(Ordering::SeqCst), 1);
@@ -616,7 +615,7 @@ mod tests {
         assert_eq!(peripheral_loads(&c), 0);
         on_large_runtime(move |runtime| {
             runtime.block_on(async {
-                zeroclaw_runtime::agent::loop_::load_peripheral_tools(c.peripherals.clone()).await;
+                zeroclaw_kernel::agent::loop_::load_peripheral_tools(c.peripherals.clone()).await;
                 assert_eq!(
                     peripheral_loads(&c),
                     1,
@@ -662,7 +661,7 @@ mod tests {
             },
             recipe: Box::new(move |inputs: NativeRecipeInputs<'_>| {
                 calls.fetch_add(1, Ordering::SeqCst);
-                zeroclaw_runtime::composition::defaults::native_compat_registry(inputs)
+                zeroclaw_kernel::composition::defaults::native_compat_registry(inputs)
             }),
         });
         let turn_evidence = evidence.clone();
@@ -674,7 +673,7 @@ mod tests {
                 let native_marker = c.data_dir.join("sessions/sessions.db");
                 let reply = tokio::time::timeout(
                     Duration::from_secs(30),
-                    Box::pin(zeroclaw_runtime::agent::run_with_capabilities(
+                    Box::pin(zeroclaw_kernel::agent::run_with_capabilities(
                         c,
                         capabilities,
                         None,
@@ -688,7 +687,7 @@ mod tests {
                         None,
                         None,
                         TurnOrigin::Interactive,
-                        zeroclaw_runtime::agent::loop_::AgentRunOverrides::default(),
+                        zeroclaw_kernel::agent::loop_::AgentRunOverrides::default(),
                     )),
                 )
                 .await
@@ -826,7 +825,7 @@ mod tests {
                 let mut caps = capabilities(&evidence);
                 caps.providers = Arc::new(NoToolProviders(evidence.clone()));
                 caps.tools = Arc::new(EmptyTools);
-                let reply = zeroclaw_runtime::agent::run_with_capabilities(
+                let reply = zeroclaw_kernel::agent::run_with_capabilities(
                     c,
                     caps,
                     None,
@@ -840,7 +839,7 @@ mod tests {
                     None,
                     None,
                     TurnOrigin::Interactive,
-                    zeroclaw_runtime::agent::loop_::AgentRunOverrides::default(),
+                    zeroclaw_kernel::agent::loop_::AgentRunOverrides::default(),
                 )
                 .await
                 .unwrap();
@@ -876,7 +875,7 @@ mod tests {
                 let evidence = Arc::new(Evidence::default());
                 let mut caps = capabilities(&evidence);
                 caps.providers = Arc::new(RefusingProviders);
-                let error = zeroclaw_runtime::agent::run_with_capabilities(
+                let error = zeroclaw_kernel::agent::run_with_capabilities(
                     c,
                     caps,
                     None,
@@ -890,7 +889,7 @@ mod tests {
                     None,
                     None,
                     TurnOrigin::Interactive,
-                    zeroclaw_runtime::agent::loop_::AgentRunOverrides::default(),
+                    zeroclaw_kernel::agent::loop_::AgentRunOverrides::default(),
                 )
                 .await
                 .unwrap_err();
@@ -930,9 +929,9 @@ mod tests {
             let evidence = Arc::new(Evidence::default()); let mut caps = capabilities(&evidence);
             let entered = Arc::new(tokio::sync::Notify::new()); let released = Arc::new(AtomicUsize::new(0));
             caps.memory = Arc::new(BlockingMemory { entered: entered.clone(), released: released.clone() });
-            let mut turn = Box::pin(zeroclaw_runtime::agent::run_with_capabilities(c, caps, None, AGENT, Some("Cancel while constructing memory.".into()),
+            let mut turn = Box::pin(zeroclaw_kernel::agent::run_with_capabilities(c, caps, None, AGENT, Some("Cancel while constructing memory.".into()),
                 None, None, None, Vec::new(), true, None, None, TurnOrigin::Interactive,
-                zeroclaw_runtime::agent::loop_::AgentRunOverrides::default()));
+                zeroclaw_kernel::agent::loop_::AgentRunOverrides::default()));
             tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::select! { _ = entered.notified() => {}, result = &mut turn => panic!("construction did not wait: {result:?}") }
             }).await.expect("memory source must reach construction");
@@ -955,7 +954,7 @@ mod tests {
                 let observer = Arc::new(SuppliedObserver(evidence.clone()));
                 let weak = Arc::downgrade(&observer);
                 caps.observer = observer;
-                let reply = zeroclaw_runtime::agent::run_with_capabilities(
+                let reply = zeroclaw_kernel::agent::run_with_capabilities(
                     c,
                     caps,
                     None,
@@ -969,7 +968,7 @@ mod tests {
                     None,
                     None,
                     TurnOrigin::Interactive,
-                    zeroclaw_runtime::agent::loop_::AgentRunOverrides::default(),
+                    zeroclaw_kernel::agent::loop_::AgentRunOverrides::default(),
                 )
                 .await
                 .unwrap();

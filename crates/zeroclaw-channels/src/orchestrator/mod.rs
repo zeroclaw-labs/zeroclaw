@@ -9238,7 +9238,7 @@ const MATRIX_REQUIRED_SAFE_TOOL_ARGUMENTS: &[(&[&str], &[&str])] = &[
     (&["proxy_config"], &["action", "scope"]),
     (&["http_request"], &["method"]),
     (&["web_search_tool"], &["query"]),
-    (&["image_info"], &["path"]),
+    (&["image_info", "read_image"], &["path"]),
     (&["canvas"], &["action"]),
     (&["backup"], &[]),
     (
@@ -11131,162 +11131,167 @@ async fn process_channel_message_body(
             .effective_max_execution_tree_iterations(&ctx.agent_alias),
     );
     let scoped_turn = scope_provider_fallback(Box::pin(async {
-        let llm_result = loop {
-            loop_knobs.provider_attempt_allowlist = attempt_allowlist.clone();
-            let tool_loop = Box::pin(run_tool_call_loop(ToolLoop {
-                exec: resolved_channel_execution(
-                    ctx.as_ref(),
-                    active_model_provider.as_ref(),
-                    &route,
-                    notify_observer.as_ref(),
-                    &approval_manager,
-                    &loop_knobs,
-                    excluded_tools,
-                    thinking.effective_temperature,
-                ),
-                history: &mut history,
-                history_has_trim_breadcrumb: &mut history_has_trim_breadcrumb,
-                injected_memory_preamble: &mut channel_injected_memory_preamble,
-                channel_name: msg.channel.as_str(),
-                channel_reply_target: Some(msg.reply_target.as_str()),
-                cancellation_token: Some(cancellation_token.clone()),
-                on_delta: delta_tx.clone(),
-                shared_budget: execution_tree_budget.clone(),
-                channel: approval_channel.as_deref(),
-                // Collector is meaningful only when the generator is active.
-                // Pass None when receipts are disabled so the call site
-                // reflects that coupling explicitly.
-                collected_receipts: ctx
-                    .receipt_generator
-                    .as_ref()
-                    .map(|_| tool_receipts_collector.as_ref()),
-                event_tx: None,
-                steering: None,
-                new_messages_out: None,
-                image_cache: None,
-                memory: Some(primary.memory(&runtime_defaults)),
-                ingress: channel_ingress_context(&msg),
-                agent_alias: Some(ctx.agent_alias.as_str()),
-                parent_agent_alias: None,
-                turn_id: &turn_id,
-                // Live channel-daemon SOP path: re-assemble a nested step's
-                // agent when it delegates to a different agent, so the step runs
-                // with that agent's own gated tools/policy/MCP scope rather than
-                // this turn's.
-                served_route_sink: None,
-                // The channels orchestrator builds its turns from config.
-                capability_binding: None,
-                sop_reassembly: Some(zeroclaw_runtime::agent::loop_::SopStepReassembly {
-                    config: ctx.prompt_config.as_ref(),
-                    // The channels orchestrator builds its turns from config;
-                    // it binds capabilities once it moves onto the contract.
-                    capabilities: None,
-                    live_config: Some(ctx.live_config.clone()),
-                    memory_owner: ctx.memory.principal_scope(),
-                }),
-            }));
-            // Scope this turn's routing handle so concurrent same-agent turns,
-            // which share one SendViaTool, never read each other's routes.
-            let tool_loop =
-                tools::TURN_ROUTING.scope(Some(std::sync::Arc::clone(&turn_routing)), tool_loop);
-            let tool_loop = zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                .scope(thinking.params.native_thinking, tool_loop);
-            let tool_loop = zeroclaw_runtime::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
-                .scope(receipt_scope.clone(), tool_loop);
-            let tool_loop = zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
-                .scope(cost_tracking_context.clone(), tool_loop);
-            let tool_loop = primary.scope(attempt_allowlist.clone(), tool_loop);
-            let timed_tool_loop =
-                tokio::time::timeout(Duration::from_secs(timeout_budget_secs), tool_loop);
+        let llm_result = zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(async {
+            loop {
+                loop_knobs.provider_attempt_allowlist = attempt_allowlist.clone();
+                // Cancel only this attempt's work; the received token may be the channel generation.
+                let tool_loop_cancel = cancellation_token.child_token();
+                let tool_loop = Box::pin(run_tool_call_loop(ToolLoop {
+                    exec: resolved_channel_execution(
+                        ctx.as_ref(),
+                        active_model_provider.as_ref(),
+                        &route,
+                        notify_observer.as_ref(),
+                        &approval_manager,
+                        &loop_knobs,
+                        excluded_tools,
+                        thinking.effective_temperature,
+                    ),
+                    history: &mut history,
+                    history_has_trim_breadcrumb: &mut history_has_trim_breadcrumb,
+                    injected_memory_preamble: &mut channel_injected_memory_preamble,
+                    channel_name: msg.channel.as_str(),
+                    channel_reply_target: Some(msg.reply_target.as_str()),
+                    cancellation_token: Some(tool_loop_cancel.clone()),
+                    on_delta: delta_tx.clone(),
+                    shared_budget: execution_tree_budget.clone(),
+                    channel: approval_channel.as_deref(),
+                    // Collector is meaningful only when the generator is active.
+                    // Pass None when receipts are disabled so the call site
+                    // reflects that coupling explicitly.
+                    collected_receipts: ctx
+                        .receipt_generator
+                        .as_ref()
+                        .map(|_| tool_receipts_collector.as_ref()),
+                    event_tx: None,
+                    steering: None,
+                    new_messages_out: None,
+                    image_cache: None,
+                    memory: Some(primary.memory(&runtime_defaults)),
+                    ingress: channel_ingress_context(&msg),
+                    agent_alias: Some(ctx.agent_alias.as_str()),
+                    parent_agent_alias: None,
+                    turn_id: &turn_id,
+                    // Live channel-daemon SOP path: re-assemble a nested step's
+                    // agent when it delegates to a different agent, so the step runs
+                    // with that agent's own gated tools/policy/MCP scope rather than
+                    // this turn's.
+                    served_route_sink: None,
+                    // The channels orchestrator builds its turns from config.
+                    capability_binding: None,
+                    sop_reassembly: Some(zeroclaw_runtime::agent::loop_::SopStepReassembly {
+                        config: ctx.prompt_config.as_ref(),
+                        // The channels orchestrator builds its turns from config;
+                        // it binds capabilities once it moves onto the contract.
+                        capabilities: None,
+                        live_config: Some(ctx.live_config.clone()),
+                        memory_owner: ctx.memory.principal_scope(),
+                    }),
+                }));
+                // Scope this turn's routing handle so concurrent same-agent turns,
+                // which share one SendViaTool, never read each other's routes.
+                let tool_loop = tools::TURN_ROUTING
+                    .scope(Some(std::sync::Arc::clone(&turn_routing)), tool_loop);
+                let tool_loop = zeroclaw_api::NATIVE_THINKING_OVERRIDE
+                    .scope(thinking.params.native_thinking, tool_loop);
+                let tool_loop = zeroclaw_runtime::agent::tool_receipts::TOOL_LOOP_RECEIPT_CONTEXT
+                    .scope(receipt_scope.clone(), tool_loop);
+                let tool_loop = zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
+                    .scope(cost_tracking_context.clone(), tool_loop);
+                let tool_loop = primary.scope(attempt_allowlist.clone(), tool_loop);
+                let timed_tool_loop =
+                    tokio::time::timeout(Duration::from_secs(timeout_budget_secs), tool_loop);
+                let stop_tool_loop_work = tool_loop_cancel.drop_guard();
 
-            let loop_result = tokio::select! {
-                () = cancellation_token.cancelled() => LlmExecutionResult::Cancelled,
-                result = timed_tool_loop => LlmExecutionResult::Completed(result),
-            };
+                let loop_result = tokio::select! {
+                    () = cancellation_token.cancelled() => LlmExecutionResult::Cancelled,
+                    result = timed_tool_loop => LlmExecutionResult::Completed(result),
+                };
+                drop(stop_tool_loop_work);
 
-            if let LlmExecutionResult::Completed(Ok(Err(ref e))) = loop_result
-                && let Some((new_model_provider, new_model)) = is_model_switch_requested(e)
-            {
-                ::zeroclaw_log::record!(
-                    INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-                    &format!(
-                        "Model switch requested, switching from {} {} to {} {}",
-                        route.model_provider, route.model, new_model_provider, new_model
-                    )
-                );
+                if let LlmExecutionResult::Completed(Ok(Err(ref e))) = loop_result
+                    && let Some((new_model_provider, new_model)) = is_model_switch_requested(e)
+                {
+                    ::zeroclaw_log::record!(
+                        INFO,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                        &format!(
+                            "Model switch requested, switching from {} {} to {} {}",
+                            route.model_provider, route.model, new_model_provider, new_model
+                        )
+                    );
 
-                let resolved_model_provider = match resolve_provider_ref_for_runtime_switch(
-                    runtime_defaults.config.as_ref(),
-                    &new_model_provider,
-                ) {
-                    Ok(provider_ref) => provider_ref,
-                    Err(err) => {
-                        ::zeroclaw_log::record!(
-                            ERROR,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Fail
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"err": err.to_string()})),
-                            "Failed to resolve model_provider after model switch"
-                        );
+                    let resolved_model_provider = match resolve_provider_ref_for_runtime_switch(
+                        runtime_defaults.config.as_ref(),
+                        &new_model_provider,
+                    ) {
+                        Ok(provider_ref) => provider_ref,
+                        Err(err) => {
+                            ::zeroclaw_log::record!(
+                                ERROR,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Fail
+                                )
+                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"err": err.to_string()})),
+                                "Failed to resolve model_provider after model switch"
+                            );
+                            break loop_result;
+                        }
+                    };
+
+                    if !configured_provider_allowed_for_turn(
+                        attempt_allowlist.as_deref(),
+                        &resolved_model_provider,
+                    ) {
                         break loop_result;
                     }
-                };
+                    let resolved_api_key = route_api_key_for_switch(
+                        &ctx.model_routes,
+                        &resolved_model_provider,
+                        &new_model,
+                    )
+                    .map(ToString::to_string);
 
-                if !configured_provider_allowed_for_turn(
-                    attempt_allowlist.as_deref(),
-                    &resolved_model_provider,
-                ) {
-                    break loop_result;
-                }
-                let resolved_api_key = route_api_key_for_switch(
-                    &ctx.model_routes,
-                    &resolved_model_provider,
-                    &new_model,
-                )
-                .map(ToString::to_string);
-
-                match get_or_create_provider(
-                    ctx.as_ref(),
-                    &resolved_model_provider,
-                    resolved_api_key.as_deref(),
-                    &runtime_defaults,
-                )
-                .await
-                {
-                    Ok(new_prov) => {
-                        // Commit state only after the provider was built
-                        // successfully, so a failure leaves the turn on the
-                        // original provider/model pair instead of a
-                        // half-switched state.
-                        active_model_provider = new_prov;
-                        apply_model_issued_route_switch(
-                            &mut route,
-                            resolved_model_provider,
-                            new_model,
-                            resolved_api_key,
-                        );
-                        context_limits = resolve_channel_context_limits(
-                            runtime_defaults.config.as_ref(),
-                            ctx.agent_alias.as_str(),
-                            &route,
-                            ctx.context_token_budget,
-                        );
-                        // A scoped switch belongs to this turn, not the
-                        // hidden sender choice exposed when the scope clears.
-                        if !route_is_scoped {
-                            set_route_selection(
-                                ctx.as_ref(),
-                                &history_key,
-                                route.clone(),
-                                &runtime_defaults,
+                    match get_or_create_provider(
+                        ctx.as_ref(),
+                        &resolved_model_provider,
+                        resolved_api_key.as_deref(),
+                        &runtime_defaults,
+                    )
+                    .await
+                    {
+                        Ok(new_prov) => {
+                            // Commit state only after the provider was built
+                            // successfully, so a failure leaves the turn on the
+                            // original provider/model pair instead of a
+                            // half-switched state.
+                            active_model_provider = new_prov;
+                            apply_model_issued_route_switch(
+                                &mut route,
+                                resolved_model_provider,
+                                new_model,
+                                resolved_api_key,
                             );
-                        }
+                            context_limits = resolve_channel_context_limits(
+                                runtime_defaults.config.as_ref(),
+                                ctx.agent_alias.as_str(),
+                                &route,
+                                ctx.context_token_budget,
+                            );
+                            // A scoped switch belongs to this turn, not the
+                            // hidden sender choice exposed when the scope clears.
+                            if !route_is_scoped {
+                                set_route_selection(
+                                    ctx.as_ref(),
+                                    &history_key,
+                                    route.clone(),
+                                    &runtime_defaults,
+                                );
+                            }
 
-                        let switched_native_tool_specs_present =
+                            let switched_native_tool_specs_present =
                             ::zeroclaw_runtime::agent::loop_::native_tool_specs_present_for_turn(
                                 active_model_provider.as_ref(),
                                 route.model.as_str(),
@@ -11295,41 +11300,44 @@ async fn process_channel_message_body(
                                 ctx.activated_tools.as_ref(),
                             )
                             .unwrap_or(false);
-                        let callable_protocol_exposed = callable_protocol_exposed_for_channel_turn(
-                            switched_native_tool_specs_present,
-                            ctx.agent_cfg.resolved.strict_tool_parsing,
-                            history
-                                .first()
-                                .map_or("", |message| message.content.as_str()),
-                        );
-                        refresh_channel_history_skills(
-                            ctx.as_ref(),
-                            &mut history,
-                            true,
-                            callable_protocol_exposed,
-                            excluded_tools,
-                        );
+                            let callable_protocol_exposed =
+                                callable_protocol_exposed_for_channel_turn(
+                                    switched_native_tool_specs_present,
+                                    ctx.agent_cfg.resolved.strict_tool_parsing,
+                                    history
+                                        .first()
+                                        .map_or("", |message| message.content.as_str()),
+                                );
+                            refresh_channel_history_skills(
+                                ctx.as_ref(),
+                                &mut history,
+                                true,
+                                callable_protocol_exposed,
+                                excluded_tools,
+                            );
 
-                        continue;
-                    }
-                    Err(err) => {
-                        ::zeroclaw_log::record!(
-                            ERROR,
-                            ::zeroclaw_log::Event::new(
-                                module_path!(),
-                                ::zeroclaw_log::Action::Fail
-                            )
-                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"err": err.to_string()})),
-                            "Failed to create model_provider after model switch"
-                        );
-                        // Fall through with the original error
+                            continue;
+                        }
+                        Err(err) => {
+                            ::zeroclaw_log::record!(
+                                ERROR,
+                                ::zeroclaw_log::Event::new(
+                                    module_path!(),
+                                    ::zeroclaw_log::Action::Fail
+                                )
+                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"err": err.to_string()})),
+                                "Failed to create model_provider after model switch"
+                            );
+                            // Fall through with the original error
+                        }
                     }
                 }
-            }
 
-            break loop_result;
-        };
+                break loop_result;
+            }
+        }))
+        .await;
         let fb = take_last_provider_fallback();
         let safeguard = take_last_safeguard_fallback();
         (llm_result, fb, safeguard)
@@ -18524,6 +18532,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     plugin_webhooks: Option<Arc<zeroclaw_api::webhook::PluginWebhookRegistry>>,
     sop_driver_sink: Option<zeroclaw_runtime::sop::SopDriverSink>,
 ) -> Result<()> {
+    zeroclaw_runtime::install_default_ports();
     let plugin_webhook_registry_lease = plugin_webhooks
         .as_ref()
         .map(|registry| registry.start_generation());
@@ -21877,6 +21886,7 @@ pub(crate) mod tests {
 
     mod goal_deferred;
     mod max_iteration_history;
+    mod turn_delegate_cancellation;
 
     #[test]
     fn non_native_channel_prompt_keeps_send_via_routing_without_faking_a_turn() {
@@ -23086,6 +23096,7 @@ pub(crate) mod tests {
             .collect();
         expected_absent_required_tools.sort_unstable();
 
+        zeroclaw_runtime::install_default_ports();
         let config = Arc::new(config);
         let security = Arc::new(SecurityPolicy::default());
         let registry = tools::all_tools(
@@ -23927,6 +23938,7 @@ temperature = 0.3
     use zeroclaw_runtime::tools::{Tool, ToolOutput, ToolResult};
 
     fn make_workspace() -> TempDir {
+        zeroclaw_runtime::install_default_ports();
         let tmp = TempDir::new().unwrap();
         // Create minimal workspace files
         std::fs::write(tmp.path().join("SOUL.md"), "# Soul\nBe helpful.").unwrap();
@@ -33327,6 +33339,7 @@ BTC is currently around $65,000 based on latest tool output."#
     /// runtime (not a default) drove construction.
     #[tokio::test]
     async fn assemble_channel_agent_tools_threads_the_given_runtime_to_skill_tools() {
+        zeroclaw_runtime::install_default_ports();
         let config = Config::default();
         let built = channel_all_tools_result(Vec::new());
         let security = Arc::new(SecurityPolicy::default());
@@ -58298,10 +58311,11 @@ This is an example JSON object for profile settings."#;
 
     /// The bare-type variant: a group keyed `telegram_alerts` carrying
     /// `channel = "telegram"` reads for every alias, so appending there would
-    /// broaden the grant across all of them.
+    /// broaden the grant across all of them. The bind gets a group of its own,
+    /// scoped to the alias, and the type-wide group is left as it is.
     #[cfg(feature = "channel-telegram")]
     #[test]
-    fn bind_channel_into_refuses_a_bare_type_key_collision() {
+    fn bind_channel_into_scopes_a_new_grant_beside_a_bare_type_key_collision() {
         use zeroclaw_config::multi_agent::PeerGroupConfig;
         use zeroclaw_config::providers::ChannelRef;
 
@@ -58314,14 +58328,23 @@ This is an example JSON object for profile settings."#;
             },
         );
 
-        assert!(
-            bind_channel_identity_into(&mut config, "telegram", "alerts", "123456789").is_err()
+        assert_eq!(
+            bind_channel_identity_into(&mut config, "telegram", "alerts", "123456789")
+                .unwrap()
+                .as_deref(),
+            Some("paired_telegram_alerts")
         );
         assert!(
             config.peer_groups["telegram_alerts"]
                 .external_peers
                 .is_empty(),
             "a type-wide group must not be widened by an alias-scoped bind"
+        );
+        assert_eq!(
+            config.peer_groups["paired_telegram_alerts"]
+                .channel
+                .as_str(),
+            "telegram.alerts"
         );
     }
 

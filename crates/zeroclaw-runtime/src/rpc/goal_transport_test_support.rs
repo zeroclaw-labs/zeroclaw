@@ -593,9 +593,9 @@ impl ActiveGoalFixture {
         };
         let fixture_tools: Vec<Box<dyn zeroclaw_api::tool::Tool>> = match script {
             FixtureScript::AskUser => {
-                vec![Box::new(crate::tools::goal_ask_user::GoalAwareAskUser(
+                vec![crate::tools::goal_aware_ask_user_for_test(
                     crate::tools::AskUserTool::new(security.clone(), Default::default()),
-                ))]
+                )]
             }
             FixtureScript::RoutingControl => vec![Box::new(crate::tools::SendViaTool::new(
                 security.clone(),
