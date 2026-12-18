@@ -15,17 +15,30 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
   let failRefresh = false;
   let encryptionEnabled = true;
   let healthy = true;
+  let revision = 'revision-1';
+  let allowed = false;
+  let conflict: 'plain' | 'structured' | undefined;
   globalThis.fetch = async (_input, init) => {
     if (init?.method === 'POST') {
       mutations.push(JSON.parse(String(init.body)));
+      if (conflict) {
+        revision = 'revision-2';
+        const body = conflict === 'structured'
+          ? { code: 'config_changed_externally', message: 'synthetic conflict' }
+          : { error: 'synthetic conflict' };
+        conflict = undefined;
+        return Response.json(body, { status: 409 });
+      }
       unavailable = [];
+      const mutation = JSON.parse(String(init.body));
+      if (mutation.permissions) allowed = mutation.permissions.http_use_allowed;
       if (JSON.parse(String(init.body)).name === 'HEALTHY'
         && JSON.parse(String(init.body)).operation === 'delete') healthy = false;
       return new Response(null, { status: 204 });
     }
     if (failRefresh) throw new Error('synthetic refresh failure');
     return Response.json({ encryption_enabled: encryptionEnabled, credentials: healthy ? [
-      { name: 'HEALTHY', kind: 'api_key', origin: 'https://example.com', http_use_allowed: false, revision: 'revision-1' },
+      { name: 'HEALTHY', kind: 'api_key', origin: 'https://example.com', http_use_allowed: allowed, revision },
     ] : [], unavailable_credentials: unavailable });
   };
   const { createRoot } = await import('react-dom/client');
@@ -33,7 +46,7 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
   const { default: HttpCredentials } = await jiti.import<typeof import('./HttpCredentials.tsx')>('./HttpCredentials.tsx');
   const container = document.createElement('div');
   document.body.append(container);
-  const root = createRoot(container);
+  let root = createRoot(container);
   try {
     await act(async () => { root.render(createElement(HttpCredentials, { kind: 'api_key' })); });
     assert.match(container.textContent ?? '', /HEALTHY/);
@@ -50,14 +63,39 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
     assert.deepEqual(mutations, [{ name: 'BROKEN', operation: 'delete' }]);
     assert.doesNotMatch(container.textContent ?? '', /BROKEN/);
     assert.match(container.textContent ?? '', /HEALTHY/);
+    for (const response of ['plain', 'structured'] as const) {
+      revision = 'revision-1';
+      conflict = response;
+      const before: number = mutations.length;
+      const targetAllowed: boolean = !allowed;
+      const toggle = () => Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes(allowed ? 'Revoke HTTP' : 'Grant HTTP'))!;
+      await act(async () => { toggle().click(); });
+      assert.equal(mutations.length, before + 1, 'a conflict must not retry the mutation automatically');
+      assert.match(container.textContent ?? '', /configuration changed.*review the current permissions/i);
+      await act(async () => { toggle().click(); });
+      assert.deepEqual(mutations[mutations.length - 1], { name: 'HEALTHY', operation: 'replace', permissions: { expected_revision: 'revision-2', http_use_allowed: targetAllowed } });
+    }
+    // A conflict whose refresh fails must also discard the stale catalog.
     failRefresh = true;
+    conflict = 'plain';
     const grant = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('Grant HTTP'));
     assert.ok(grant);
     await act(async () => { grant.click(); });
-    assert.deepEqual(mutations[mutations.length - 1], { name: 'HEALTHY', operation: 'replace', permissions: { expected_revision: 'revision-1', http_use_allowed: true } });
-    assert.match(container.textContent ?? '', /change was saved.*list could not be refreshed/i);
+    assert.match(container.textContent ?? '', /Could not load HTTP credentials/);
+    assert.doesNotMatch(container.textContent ?? '', /HEALTHY/);
 
     failRefresh = false;
+    await act(async () => { root.unmount(); });
+    root = createRoot(container);
+    await act(async () => { root.render(createElement(HttpCredentials, { kind: 'api_key' })); });
+    failRefresh = true;
+    const saveThenFailRefresh = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes('Grant HTTP'))!;
+    await act(async () => { saveThenFailRefresh.click(); });
+    assert.match(container.textContent ?? '', /change was saved.*list could not be refreshed/i);
+    assert.doesNotMatch(container.textContent ?? '', /HEALTHY/);
+
+    failRefresh = false;
+    allowed = false;
     encryptionEnabled = false;
     await act(async () => { root.unmount(); });
     const disabledEncryptionRoot = createRoot(container);
