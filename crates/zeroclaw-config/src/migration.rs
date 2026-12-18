@@ -1763,6 +1763,12 @@ pub struct ResilientLoad {
     /// [`SECURITY_CRITICAL_KEYS`] sections dropped to `Default` (logged ERROR).
     /// Non-empty means the running posture may be weaker than intended.
     pub dropped_security: Vec<String>,
+    /// The key segments of each section in `dropped_security` and `dropped`,
+    /// as the document spells them; each path there is these joined with
+    /// `.`. The dotted path alone cannot tell an alias named `work.team` from
+    /// a `team` table under an alias `work`, so a full save finds the file's
+    /// copy of a dropped section by these.
+    pub dropped_keys: Vec<Vec<String>>,
     /// What migrating to the current schema changed or assumed.
     pub notices: Vec<MigrationNotice>,
 }
@@ -1786,6 +1792,8 @@ pub fn migrate_to_current_salvaged(input: &str) -> ResilientLoad {
                 // security-critical section is gone, so mark it so the serving
                 // gate refuses to start without an explicit override.
                 dropped_security: vec![WHOLE_CONFIG_SENTINEL.to_string()],
+                // The sentinel names no section of the file.
+                dropped_keys: Vec::new(),
                 notices: Vec::new(),
             };
         }
@@ -1815,12 +1823,13 @@ fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
             config,
             dropped: Vec::new(),
             dropped_security: Vec::new(),
+            dropped_keys: Vec::new(),
             notices: Vec::new(),
         };
     }
 
     let mut salvaged = value;
-    let mut dropped: Vec<String> = Vec::new();
+    let mut dropped: Vec<Vec<String>> = Vec::new();
     prune_bad_channel_aliases(&mut salvaged, &mut dropped);
     prune_bad_channel_types(&mut salvaged, &mut dropped);
     prune_bad_provider_aliases(&mut salvaged, &mut dropped);
@@ -1849,7 +1858,8 @@ fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
     if whole_config_lost {
         dropped_security.push(WHOLE_CONFIG_SENTINEL.to_string());
     }
-    for path in dropped {
+    for key in &dropped {
+        let path = key.join(".");
         if SECURITY_CRITICAL_KEYS.contains(&path.as_str()) {
             dropped_security.push(path);
         } else {
@@ -1890,6 +1900,7 @@ fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
         config,
         dropped: dropped_plain,
         dropped_security,
+        dropped_keys: dropped,
         notices: Vec::new(),
     }
 }
@@ -1897,8 +1908,9 @@ fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
 /// Drop top-level `[section]`s that block deserialization (each → `Default`).
 /// Two probes: drop a single key if its removal validates the whole config;
 /// else drop every key that fails to deserialize in isolation (catches
-/// multiple independent offenders the joint probe can't). Appends to `dropped`.
-fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<String>) {
+/// multiple independent offenders the joint probe can't). Appends the key of
+/// each to `dropped`.
+fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
     if value.as_table().is_none() {
         return;
     }
@@ -1920,7 +1932,7 @@ fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<Strin
             continue;
         };
         if value.clone().try_into::<Config>().is_ok() {
-            dropped.push(key.clone());
+            dropped.push(vec![key.clone()]);
             return;
         }
         value
@@ -1936,7 +1948,7 @@ fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<Strin
         };
         if top_level_section_is_invalid(&key, &section) {
             value.as_table_mut().expect("root is a table").remove(&key);
-            dropped.push(key);
+            dropped.push(vec![key]);
         }
     }
 }
@@ -1948,7 +1960,7 @@ fn top_level_section_is_invalid(key: &str, section: &toml::Value) -> bool {
     toml::Value::Table(root).try_into::<Config>().is_err()
 }
 
-fn prune_bad_channel_aliases(value: &mut toml::Value, dropped: &mut Vec<String>) {
+fn prune_bad_channel_aliases(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
     let Some(channels) = value
         .as_table_mut()
         .and_then(|root| root.get_mut("channels"))
@@ -1968,12 +1980,12 @@ fn prune_bad_channel_aliases(value: &mut toml::Value, dropped: &mut Vec<String>)
             .collect();
         for alias in invalid {
             alias_table.remove(&alias);
-            dropped.push(format!("channels.{chan_type}.{alias}"));
+            dropped.push(vec!["channels".to_string(), chan_type.clone(), alias]);
         }
     }
 }
 
-fn prune_bad_provider_aliases(value: &mut toml::Value, dropped: &mut Vec<String>) {
+fn prune_bad_provider_aliases(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
     let Some(provider_kinds) = value
         .as_table_mut()
         .and_then(|root| root.get_mut("providers"))
@@ -1992,7 +2004,7 @@ fn prune_bad_provider_aliases(value: &mut toml::Value, dropped: &mut Vec<String>
         .collect();
     for kind in scalar_kinds {
         provider_kinds.remove(&kind);
-        dropped.push(format!("providers.{kind}"));
+        dropped.push(vec!["providers".to_string(), kind]);
     }
 
     for (kind, families) in provider_kinds.iter_mut() {
@@ -2004,7 +2016,7 @@ fn prune_bad_provider_aliases(value: &mut toml::Value, dropped: &mut Vec<String>
             .collect();
         for family in scalar_families {
             family_table.remove(&family);
-            dropped.push(format!("providers.{kind}.{family}"));
+            dropped.push(vec!["providers".to_string(), kind.clone(), family]);
         }
         for (family, aliases) in family_table.iter_mut() {
             let alias_table = aliases
@@ -2017,7 +2029,12 @@ fn prune_bad_provider_aliases(value: &mut toml::Value, dropped: &mut Vec<String>
                 .collect();
             for alias in invalid {
                 alias_table.remove(&alias);
-                dropped.push(format!("providers.{kind}.{family}.{alias}"));
+                dropped.push(vec![
+                    "providers".to_string(),
+                    kind.clone(),
+                    family.clone(),
+                    alias,
+                ]);
             }
         }
     }
@@ -2041,7 +2058,7 @@ fn provider_alias_is_invalid(kind: &str, family: &str, alias_value: &toml::Value
 /// Drop each `[channels.<type>]` block still blocking the load after alias
 /// pruning (e.g. a scalar where a table is required). Drops only the offending
 /// type, never the whole `[channels]` section. Appends `channels.<type>`.
-fn prune_bad_channel_types(value: &mut toml::Value, dropped: &mut Vec<String>) {
+fn prune_bad_channel_types(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
     let Some(channel_types) = value
         .as_table()
         .and_then(|root| root.get("channels"))
@@ -2064,7 +2081,7 @@ fn prune_bad_channel_types(value: &mut toml::Value, dropped: &mut Vec<String>) {
             continue;
         };
         if channels_section_is_valid(value) {
-            dropped.push(format!("channels.{chan_type}"));
+            dropped.push(vec!["channels".to_string(), chan_type]);
         } else {
             value
                 .as_table_mut()

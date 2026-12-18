@@ -217,7 +217,8 @@
           "agents",
           "skill_bundles",
           "knowledge_bundles",
-          "mcp_bundles"
+          "mcp_bundles",
+          "mcp_servers"
         ],
         "type": "string"
       },
