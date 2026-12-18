@@ -1656,8 +1656,45 @@ pub enum AgentCapabilitySource {
 /// Run with an application-selected capability source. Admission can replace the
 /// caller's configuration. Resolve the source only after revalidation, alias
 /// checks and per-run restrictions, so it sees the same settings as the turn.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_capability_source(
+    config: Config,
+    source: AgentCapabilitySource,
+    principal: Option<PrincipalId>,
+    agent_alias: &str,
+    message: Option<String>,
+    provider_override: Option<String>,
+    model_override: Option<String>,
+    temperature: Option<f64>,
+    peripheral_overrides: Vec<String>,
+    interactive: bool,
+    session_state_file: Option<PathBuf>,
+    allowed_tools: Option<Vec<String>>,
+    origin: TurnOrigin,
+    overrides: AgentRunOverrides,
+) -> impl std::future::Future<Output = Result<String>> + '_ {
+    // An independent run keeps its own transcript; a calling turn's
+    // breadcrumb context belongs to that turn's transcript only.
+    crate::agent::history_trim::without_breadcrumb_context(Box::pin(run_inner(
+        config,
+        source,
+        principal,
+        agent_alias,
+        message,
+        provider_override,
+        model_override,
+        temperature,
+        peripheral_overrides,
+        interactive,
+        session_state_file,
+        allowed_tools,
+        origin,
+        overrides,
+    )))
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-pub async fn run_with_capability_source(
+async fn run_inner(
     mut config: Config,
     source: AgentCapabilitySource,
     principal: Option<PrincipalId>,
