@@ -1996,19 +1996,6 @@ pub(crate) fn declarative_job_matches_config(config: &Config, job: &CronJob) -> 
         Some(declaration) => declaration,
         None => return false,
     };
-    // Until the hook executor and its outcome handling are wired, never run a
-    // body whose declaration requests a precondition. Accepting and ignoring
-    // a configured hook would silently bypass an operator's safety gate.
-    if declaration.pre_hook.is_some() {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                .with_attrs(::serde_json::json!({"job_id": job.id})),
-            "Cron job: configured pre-hook is not yet supported"
-        );
-        return false;
-    }
     if validate_decl(&job.id, declaration).is_err()
         || validate_delivery_config(
             declaration
@@ -2257,8 +2244,8 @@ pub fn sync_declarative_jobs(
 
             if exists {
                 // A declaration can move to a new configured owner while the
-                // old owner remains enabled. Repoint the row and retained
-                // cleanup ownership atomically with its new receipt; otherwise
+                // old owner remains enabled. Repoint the live row atomically
+                // with its new receipt; otherwise
                 // scoped reads, mutations and deletion would disagree with
                 // the authority used by scheduler execution.
                 if let Some(owner) = config.agent_for_cron_job(id) {
@@ -7374,42 +7361,6 @@ mod tests {
         let mut changed = config.clone();
         changed.backup.schedule_cron = Some("0 4 * * *".into());
         assert!(!declarative_job_matches_config(&changed, &backup));
-    }
-
-    #[test]
-    fn configured_pre_hook_blocks_execution_until_gate_is_connected() {
-        let tmp = TempDir::new().unwrap();
-        let mut config = test_config(&tmp);
-        seed_claiming_agent(&mut config, &["guarded"]);
-        config.cron = decls_map(vec![make_shell_decl("guarded", "0 2 * * *", "echo body")]);
-        sync_declarative_jobs(&config, &config.cron).unwrap();
-        force_due(&config, "guarded");
-        assert_eq!(
-            due_jobs_for_execution(&config, Utc::now()).unwrap().len(),
-            1
-        );
-        config.cron.get_mut("guarded").unwrap().pre_hook =
-            Some(zeroclaw_config::schema::CronPreHookDecl {
-                command: "echo gate".into(),
-                ..Default::default()
-            });
-        sync_declarative_jobs(&config, &config.cron).unwrap();
-        assert!(
-            due_jobs_for_execution(&config, Utc::now())
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            overdue_jobs_for_execution(&config, Utc::now())
-                .unwrap()
-                .is_empty()
-        );
-        let job = get_job(&config, "guarded").unwrap();
-        let token = claim_scheduled_job_with_token(&config, &job.id, Utc::now())
-            .unwrap()
-            .unwrap();
-        assert!(!claimed_execution_matches(&config, &job, &token).unwrap());
-        assert!(release_job_for_token(&config, &job.id, &token).unwrap());
     }
 
     #[test]

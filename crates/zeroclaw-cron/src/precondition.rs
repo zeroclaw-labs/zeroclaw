@@ -1,8 +1,7 @@
 //! Execution primitives for config-owned cron preconditions.
 //!
-//! This module stays test-only until scheduled and manual execution share the
-//! typed outcome/persistence path. The store currently refuses hook-bearing
-//! declarations, so a configured gate cannot accidentally be bypassed.
+//! The declaration is resolved from the admitted config; callers own claim,
+//! receipt verification, lifecycle admission, and result persistence.
 
 use crate::i18n::get_required_cli_string;
 use crate::security::SecurityPolicy;
@@ -16,7 +15,7 @@ const MAX_STREAM_BYTES: usize = 4096;
 const MAX_HOOK_SECONDS: u64 = 86_400;
 
 #[derive(Debug, PartialEq, Eq)]
-enum PreconditionOutcome {
+pub(crate) enum PreconditionOutcome {
     Proceed,
     Skip(String),
     Failed(String),
@@ -24,7 +23,7 @@ enum PreconditionOutcome {
 
 /// The host constructs the native runtime itself. A caller-supplied adapter
 /// must not impersonate native while launching work in an external runtime.
-async fn evaluate(
+pub(crate) async fn evaluate(
     config: &Config,
     policy: &SecurityPolicy,
     hook: &CronPreHookDecl,

@@ -10,7 +10,6 @@ pub(crate) use zeroclaw_kernel::{
 };
 pub mod cron;
 mod port;
-#[cfg(test)]
 mod precondition;
 mod schedule;
 pub mod scheduler;
