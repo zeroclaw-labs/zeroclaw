@@ -40,6 +40,13 @@ impl From<JobType> for &'static str {
     }
 }
 
+impl rusqlite::types::FromSql for JobType {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        let text = value.as_str()?;
+        JobType::try_from(text).map_err(|e| rusqlite::types::FromSqlError::Other(e.into()))
+    }
+}
+
 impl TryFrom<&str> for JobType {
     type Error = String;
 

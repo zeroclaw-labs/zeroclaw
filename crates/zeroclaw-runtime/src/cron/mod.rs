@@ -6,10 +6,8 @@ use zeroclaw_config::policy::{CommandExecutionError, CommandShell, ShellTarget};
 use zeroclaw_config::schema::{Config, CronShellOutputFormat};
 
 mod port;
-mod schedule;
 mod store;
 pub mod tools;
-mod types;
 
 pub(crate) use port::default_cron_runtime_port;
 
@@ -17,9 +15,6 @@ pub(crate) use port::default_cron_runtime_port;
 pub mod outbox;
 pub mod scheduler;
 
-pub use schedule::{
-    next_run_for_schedule, normalize_expression, schedule_cron_expression, validate_schedule,
-};
 pub(crate) use store::{
     JobSnapshot, add_agent_job_bound, job_conversation_binding, job_snapshot_for_agent,
     list_job_snapshots_by_agent,
@@ -40,9 +35,12 @@ pub(crate) use store::{
     force_release_failure_for_tests, notify_patch_writer_wait_for_test,
     reset_write_connection_count_for_tests, write_connection_count_for_tests,
 };
-pub use types::{
+pub use zeroclaw_cron::{
     CronJob, CronJobPatch, CronRun, DeliveryConfig, JobType, Schedule, SessionTarget,
     deserialize_maybe_stringified,
+};
+pub use zeroclaw_cron::{
+    next_run_for_schedule, normalize_expression, schedule_cron_expression, validate_schedule,
 };
 
 #[cfg(test)]
@@ -764,7 +762,7 @@ mod delay_range_tests {
 #[cfg(test)]
 mod validate_delivery_tests {
     use super::*;
-    use crate::cron::types::DeliveryConfig;
+    use crate::cron::DeliveryConfig;
 
     #[test]
     fn validate_delivery_accepts_webhook_with_thread_id() {

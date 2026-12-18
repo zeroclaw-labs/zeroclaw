@@ -5,7 +5,6 @@ use crate::cron::{
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::types::{FromSqlResult, ValueRef};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -129,13 +128,6 @@ pub(crate) fn write_connection_count_for_tests(config: &Config) -> usize {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     counts.get(&cron_db_path(config)).copied().unwrap_or(0)
-}
-
-impl rusqlite::types::FromSql for JobType {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        let text = value.as_str()?;
-        JobType::try_from(text).map_err(|e| rusqlite::types::FromSqlError::Other(e.into()))
-    }
 }
 
 #[cfg(test)]

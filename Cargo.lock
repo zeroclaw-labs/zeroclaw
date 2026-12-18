@@ -14822,6 +14822,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-cron"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "chrono-tz",
+ "cron",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-infra",
+ "zeroclaw-log",
+]
+
+[[package]]
 name = "zeroclaw-desktop"
 version = "0.9.2"
 dependencies = [
@@ -15415,6 +15432,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-commands",
  "zeroclaw-config",
+ "zeroclaw-cron",
  "zeroclaw-goal",
  "zeroclaw-i18n",
  "zeroclaw-infra",

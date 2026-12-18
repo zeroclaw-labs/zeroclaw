@@ -19,6 +19,10 @@ Notable submodules:
 - `service/`: systemd / launchctl / Windows Service integration
 - `rpc/`: the RPC layer for zerocode
 
+### `zeroclaw-cron`
+
+Cron job data types and schedule validation and next-run computation. The runtime re-exports these types and functions for compatibility. The scheduler, execution admission, tools, and SQLite store remain in `zeroclaw-runtime` during the staged extraction.
+
 ### `zeroclaw-config`
 
 TOML schema and its validation. Handles:
