@@ -739,8 +739,13 @@ impl OidcAuthProvider {
         let Some(key) = key else {
             return deny(DenyReason::BadCredential);
         };
+        // `split_jwt` read both parts from the `header.payload` prefix of
+        // `token`, so this split always succeeds; a token it cannot split is
+        // refused.
         let signed_len = header_b64.len() + 1 + payload_b64.len();
-        let signed = &token[..signed_len];
+        let Some((signed, _)) = token.split_at_checked(signed_len) else {
+            return deny(DenyReason::BadCredential);
+        };
         let Ok(sig) = URL_SAFE_NO_PAD.decode(sig_b64) else {
             return deny(DenyReason::BadCredential);
         };
