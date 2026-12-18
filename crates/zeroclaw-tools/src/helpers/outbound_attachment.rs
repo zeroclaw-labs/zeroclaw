@@ -59,6 +59,14 @@ pub(crate) fn read_workspace_attachment(
             path,
         ));
     }
+    // The same filename patterns `file_read` applies after the readable-roots
+    // check: an attachment can never send a file `file_read` would refuse.
+    if !security.is_file_read_pattern_allowed(&resolved) {
+        return Err(tool_text_path(
+            "tool-outbound-attachment-error-pattern-not-allowed",
+            path,
+        ));
+    }
     if security.is_runtime_config_path(&resolved) {
         return Err(tool_text_path(
             "tool-outbound-attachment-error-runtime-config",
@@ -180,6 +188,23 @@ mod tests {
         assert_eq!(attachment.data, pdf);
         assert_eq!(attachment.mime_type.as_deref(), Some("application/pdf"));
         assert!(attachment.marker.is_none());
+    }
+
+    #[test]
+    fn refuses_a_file_the_file_read_patterns_exclude() {
+        let (_root, ws) = workspace();
+        std::fs::write(ws.join("notes.md"), "# notes\n").unwrap();
+        std::fs::write(ws.join("private.csv"), "a,b\n1,2\n").unwrap();
+        let security = SecurityPolicy {
+            file_read_allowed_patterns: vec!["**/*.md".into()],
+            ..policy(ws)
+        };
+        let refused = read_workspace_attachment(&security, "private.csv", 1024).unwrap_err();
+        assert!(refused.contains("private.csv"), "{refused}");
+        assert!(
+            read_workspace_attachment(&security, "notes.md", 1024).is_ok(),
+            "a file the patterns allow is still sent"
+        );
     }
 
     #[test]

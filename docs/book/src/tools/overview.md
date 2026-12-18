@@ -297,8 +297,9 @@ hold, or the call is refused and nothing is sent:
   (see [Peer groups](../channels/peer-groups.md)). The default is `false`.
 - Every path passes the same read policy as `file_read`: relative paths resolve
   from the workspace, `..` components are refused, symlinks are resolved before
-  the check, and the file must be inside the workspace or a readable allowed
-  root. Runtime configuration files such as `config.toml` are refused by path;
+  the check, the file must be inside the workspace or a readable allowed
+  root, and it must match `file_read_allowed_patterns` when that list is set.
+  Runtime configuration files such as `config.toml` are refused by path;
   a copy or hard link inside the workspace is not recognised.
   Each path must name a regular file.
 - The call stays within the limits in `[tools.send_via]`:
