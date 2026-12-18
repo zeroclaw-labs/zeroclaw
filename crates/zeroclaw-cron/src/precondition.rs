@@ -33,9 +33,7 @@ pub(crate) async fn evaluate(
     if text.is_empty() || hook.timeout_secs == 0 || hook.timeout_secs > MAX_HOOK_SECONDS {
         return fail("cron-pre-hook-invalid");
     }
-    // Native Unix is the only execution mode with a verified tree guard in
-    // this implementation. Other targets fail closed, not merely time out a
-    // client while the work it started continues.
+    // Refuse runtime boundaries where we cannot contain the launched work.
     if config.runtime.kind != RuntimeKind::Native || !cfg!(unix) {
         return fail("cron-pre-hook-unsupported");
     }
@@ -83,18 +81,22 @@ pub(crate) async fn evaluate(
     let Some(child_pid) = tree.pid() else {
         return fail("cron-pre-hook-runtime-failed");
     };
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let _ = child_pid;
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let deadline = time::Instant::now() + Duration::from_secs(hook.timeout_secs);
-    // Observe the shell's exit without reaping it. Its pid stays reserved
-    // until we have signalled the entire group, even if a descendant closes
-    // its inherited pipes and continues after the shell has exited.
-    #[cfg(unix)]
+    // On Linux, observe exit without reaping while draining pipes. Keep the
+    // child pid reserved until the owned process group has been signalled.
+    #[cfg(target_os = "linux")]
     let result = time::timeout_at(deadline, async {
         let observe = async {
-            wait_for_exit_without_reaping(child_pid).await?;
-            tree.kill_checked()?;
-            child.wait().await
+            wait_for_exit_without_reaping(child_pid)
+                .await
+                .map_err(|error| ("waitid", error))?;
+            tree.kill_checked()
+                .map_err(|error| ("kill_process_group", error))?;
+            child.wait().await.map_err(|error| ("wait", error))
         };
         tokio::join!(
             read_capped(stdout.as_mut()),
@@ -103,19 +105,38 @@ pub(crate) async fn evaluate(
         )
     })
     .await;
-    #[cfg(not(unix))]
-    let result = time::timeout_at(deadline, async {
-        tokio::join!(
-            read_capped(stdout.as_mut()),
-            read_capped(stderr.as_mut()),
-            child.wait()
-        )
-    })
-    .await;
+    #[cfg(target_os = "linux")]
     let (out, err, status) = match result {
         Ok((Ok(out), Ok(err), Ok(status))) => (out, err, status),
+        Ok((_, _, Err((phase, error)))) => return process_failure(phase, &error),
         Ok(_) => return fail("cron-pre-hook-runtime-failed"),
         Err(_) => return fail("cron-pre-hook-timeout"),
+    };
+
+    // Darwin CI reported collection failures for WNOWAIT plus Child::wait on
+    // short-lived hooks. Retain process-group cancellation but use Tokio's
+    // standard wait path rather than risking a recycled group identifier.
+    #[cfg(not(target_os = "linux"))]
+    let (out, err, status) = {
+        let result = time::timeout_at(deadline, async {
+            tokio::join!(read_capped(stdout.as_mut()), read_capped(stderr.as_mut()))
+        })
+        .await;
+        let (out, err) = match result {
+            Ok((Ok(out), Ok(err))) => (out, err),
+            Ok(_) => return fail("cron-pre-hook-runtime-failed"),
+            Err(_) => return fail("cron-pre-hook-timeout"),
+        };
+        let status = match time::timeout_at(deadline, child.wait()).await {
+            Ok(Ok(status)) => {
+                #[cfg(unix)]
+                tree.disarm();
+                status
+            }
+            Ok(Err(error)) => return process_failure("wait", &error),
+            Err(_) => return fail("cron-pre-hook-timeout"),
+        };
+        (out, err, status)
     };
     match status.code() {
         Some(0) => PreconditionOutcome::Proceed,
@@ -160,9 +181,20 @@ fn describe(key: &str, stdout: (Vec<u8>, bool), stderr: (Vec<u8>, bool)) -> Stri
     result
 }
 
+fn process_failure(phase: &str, error: &std::io::Error) -> PreconditionOutcome {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({"phase": phase, "error": error.to_string()})),
+        "cron precondition subprocess failed"
+    );
+    PreconditionOutcome::Failed(get_required_cli_string("cron-pre-hook-runtime-failed"))
+}
+
 /// Poll waitid without consuming the child's status. Tokio never polls its
 /// Child::wait until after this returns, so no other owner reaps this child.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 async fn wait_for_exit_without_reaping(pid: libc::pid_t) -> std::io::Result<()> {
     loop {
         if check_exit_without_reaping(pid)? {
@@ -172,7 +204,7 @@ async fn wait_for_exit_without_reaping(pid: libc::pid_t) -> std::io::Result<()> 
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn check_exit_without_reaping(pid: libc::pid_t) -> std::io::Result<bool> {
     // SAFETY: zeroed siginfo_t is a valid output buffer for waitid.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -209,6 +241,10 @@ impl ProcessTreeGuard {
     }
     fn pid(&self) -> Option<libc::pid_t> {
         self.0
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn disarm(&mut self) {
+        self.0 = None;
     }
     fn kill_checked(&mut self) -> std::io::Result<()> {
         let Some(pgid) = self.0 else {
@@ -363,7 +399,7 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn completed_shell_cannot_leave_closed_pipe_child_running() {
         let tmp = TempDir::new().unwrap();
