@@ -1884,7 +1884,7 @@ impl Agent {
     /// no live model source here: they remain wholly on their construction
     /// generation until reconnect instead of partially adopting a reload.
     /// Memory injection settings are not part of the generation; see
-    /// [`Self::memory_inject_cfg_for_turn`].
+    /// `memory_inject_cfg_for_turn`, which reads them per turn.
     pub fn sync_config_generation(&mut self) {
         let Some(live) = self
             .provider_switch_config
