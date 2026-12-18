@@ -14197,6 +14197,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "schemars 1.2.3",
+ "scrypt",
  "serde",
  "serde_json",
  "serde_path_to_error",
