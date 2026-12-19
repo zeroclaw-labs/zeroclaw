@@ -57,8 +57,10 @@ A global ceiling applies on top of `max_concurrent`: `max_concurrent_total` in t
 starts only when both its SOP's `max_concurrent` and the global cap have a free
 slot, so raising a SOP's `max_concurrent` above `max_concurrent_total` admits no
 more runs. Parked runs release their slot under both limits and need a free slot
-under both again to resume; a resume that finds them full stays parked and is
-retried later. The capacity refusal (`execution slots full`) names the SOP but not
+under both again to resume. An approval that finds them full is refused and leaves
+the run parked, so approve it again once a slot frees. Under the default
+`approval_timeout_action`, nothing retries it for you.
+The capacity refusal (`execution slots full`) names the SOP but not
 the limit, and `zeroclaw sop show` reports only the SOP's own `max_concurrent`. If
 fewer runs of that SOP are executing than its `max_concurrent`, the global cap is
 the one in effect. See the [config reference](../reference/config.md) for the

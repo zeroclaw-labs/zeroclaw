@@ -14,10 +14,10 @@ The `[scheduler]` section controls the loop itself:
 
 | Field | Default | Effect |
 |---|---:|---|
-| `enabled` | `true` | When `false`, no cron jobs run. |
+| `enabled` | `true` | When `false`, the scheduler fires no jobs. A job can still be [run by hand](#running-a-job-by-hand). |
 | `max_tasks` | `64` | Maximum stored jobs taken in one polling cycle. |
 | `max_concurrent` | `4` | Maximum jobs executed in parallel within one polling cycle. |
-| `catch_up_on_startup` | `true` | Jobs whose next run passed while the daemon was down fire once at startup. Set `false` to wait for the next scheduled occurrence instead. |
+| `catch_up_on_startup` | `true` | Jobs whose next run passed while the daemon was down fire once at startup. Set `false` to skip the missed run instead: a recurring job waits for its next scheduled occurrence, and a one-time job whose time has passed is disabled and marked skipped. |
 | `max_run_history` | `50` | Number of run records retained. |
 
 ## Declarative jobs in config
@@ -46,7 +46,7 @@ cron_jobs = ["morning-digest"]
 | `command` | | Shell command. Required for a shell job. |
 | `prompt` | | Agent prompt. Required for an agent job. |
 | `name` | | Human-readable name shown in listings and in the agent prompt prefix. |
-| `enabled` | `true` | A disabled job stays defined but does not run. |
+| `enabled` | `true` | A disabled job stays defined but does not run on schedule. It can still be [run by hand](#running-a-job-by-hand). |
 | `model` | | Model override for an agent job. See [Choosing the model](#choosing-the-model). |
 | `allowed_tools` | | Tool allowlist for an agent job. See [Tools](#tools). |
 | `uses_memory` | `true` | Whether an agent job recalls memory before it runs. See [Memory and sessions](#memory-and-sessions). |
@@ -54,18 +54,22 @@ cron_jobs = ["morning-digest"]
 | `delivery` | none | Where to send the job's output. See [Delivery](#delivery). |
 | `shell_output_format` | `"wrapped"` | Shell jobs only. See [Shell jobs](#shell-jobs). |
 
-Exactly one enabled agent must claim each declarative job. A job that no
-enabled agent claims, or that two enabled agents claim, is refused instead of
-running under an arbitrary agent, and the scheduler logs that the job has no
-single owning agent.
+A new declarative job needs exactly one enabled agent to claim it. An entry
+that no enabled agent claims, or that two enabled agents claim, is skipped with
+a warning instead of being stored under an arbitrary agent.
 
 When the scheduler starts, it reconciles declarative jobs into its job store.
 The config entry wins over the stored copy, and removing an entry from config
 deletes that job and its run history. The reconciliation never removes jobs
-created at runtime. The stored owner is the exception to the config entry
-winning: a job already in the store keeps its owner for as long as that agent
-is enabled, so moving its claim to another agent in config does not move the
-job.
+created at runtime.
+
+The stored owner is the exception to the config entry winning. A job already
+in the store runs as its stored owner for as long as that agent is enabled,
+even after its claim is moved to another agent, removed, or repeated under a
+second agent in config. The claims are read again only when the stored owner is
+disabled or no longer configured. The job then runs as the one enabled agent
+that claims it. With no such agent it is refused, and the scheduler logs that
+the job has no single owning agent.
 
 ## Jobs created at runtime
 
@@ -91,8 +95,10 @@ zeroclaw cron remove <id>
 
 </div>
 
-On `cron update`, `--agent` also reassigns the job: the agent it names becomes
-the job's owner. Name the job's current owner to leave ownership unchanged.
+On `cron update`, `--agent` also reassigns a job created at runtime: the agent
+it names becomes the job's owner. Name the job's current owner to leave
+ownership unchanged. A declarative job cannot be reassigned this way, and
+naming a different agent for one is refused.
 
 Prompt jobs also accept `--allowed-tool` (repeatable) and `--uses-memory false`.
 `--channel`, `--to`, `--thread`, and `--no-best-effort` configure delivery. The
@@ -159,8 +165,8 @@ denial, a spawn failure, or a timeout) returns a plain error string. Setting
 
 ## Delivery
 
-Without `delivery`, or with `mode = "none"`, the output stays in the run
-history. With `mode = "announce"`, the output is sent to a channel:
+Every run's output is recorded in the run history. Without `delivery`, or with
+`mode = "none"`, it is not sent to a channel. With `mode = "announce"`, it is:
 
 | Field | Effect |
 |---|---|
@@ -172,13 +178,33 @@ history. With `mode = "announce"`, the output is sent to a channel:
 One case announces without being asked. When an agent creates an agent job with
 `cron_add` from a conversation on Telegram, Discord, Slack, Mattermost, Matrix,
 DingTalk, Lark or Feishu and leaves `delivery` out, the job announces to that
-conversation. Pass `mode = "none"` to keep its output in the run history.
+conversation. Pass `mode = "none"` to stop that announcement.
+
+`delivery` does not cover the dashboard. The daemon pushes each result to every
+connected dashboard, and a dashboard with a chat open shows the output in that
+conversation, whichever agent or job it came from. `mode = "none"` does not
+prevent this, so do not rely on it to keep a job's output out of the dashboard.
+
+A result that is only `NO_REPLY`, or that starts with `NO_REPLY:` or
+`NO_REPLY[INFO]:`, is treated as nothing to report: it is recorded in the run
+history but neither announced nor pushed to the dashboard.
+
+## Running a job by hand
+
+A job can be run once, immediately, outside its schedule. The web dashboard's
+run action does this through the gateway's authenticated
+`POST /api/cron/{id}/run` endpoint, and zerocode does it over RPC. Neither path
+reads `[scheduler] enabled` or the job's own `enabled`, so disabling the
+scheduler or a job does not stop a manual run. Agents can do the same with the
+`cron_run` tool, which is refused while `[scheduler] enabled = false`.
 
 ## When a job does not run
 
 - Confirm `zeroclaw daemon` is running and `[scheduler] enabled` is not `false`.
-- For a declarative job, confirm exactly one **enabled** agent lists its id in
-  `cron_jobs`. The daemon log names jobs refused for having no single owner.
+- For a declarative job, confirm its owning agent is enabled. A job that is new,
+  or whose stored owner is disabled or no longer configured, needs exactly one
+  **enabled** agent listing its id in `cron_jobs`. The daemon log names jobs
+  skipped or refused for having no single owner.
 - Confirm the job has the `command` or `prompt` its `job_type` requires. An
   invalid declarative entry stops the reconciliation, which the scheduler logs
   as a warning.
