@@ -289,7 +289,8 @@ pub fn build_spec() -> serde_json::Value {
                 }}}
             },
             "403": {"description": "Authenticated operator required"},
-            "503": {"description": "Credential catalog unavailable"}
+            "503": {"description": "Credential catalog unavailable"},
+                "423": {"description": "Alias is controlled by a daemon environment override. Change or remove that override and restart the daemon; no mutation was saved"}
         }
     });
     let http_credentials_post = serde_json::json!({
