@@ -2150,10 +2150,6 @@ impl Tool for A2aCancelTool {
 
 #[cfg(test)]
 mod tests {
-    // A2aHttpClient does not impl Debug, so tests use `.err().expect(...)` to
-    // surface the error text of a failed construction/call (`unwrap_err` needs
-    // `T: Debug`). This is the idiomatic pattern here; keep the lint off.
-    #![allow(clippy::err_expect)]
     use super::*;
     use serial_test::serial;
     use zeroclaw_api::a2a_wire::{AgentCard, AgentInterface};
@@ -2335,15 +2331,6 @@ mod tests {
             agent_desc.contains("tenant") && agent_desc.contains("alias"),
             "a2a_send agent param must carry the alias+tenant route-identity wording from the catalog: {agent_desc}"
         );
-    }
-
-    /// Serializes tests that mutate the process-global runtime proxy config.
-    /// Those tests call `set_runtime_proxy_config`, and Rust runs tests in
-    /// parallel, so without this lock one test's reset could clobber another's
-    /// setup mid-run.
-    fn with_global_proxy_lock() -> parking_lot::MutexGuard<'static, ()> {
-        static PROXY_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-        PROXY_TEST_LOCK.lock()
     }
 
     #[test]
@@ -3340,14 +3327,14 @@ mod tests {
         );
     }
 
-    #[test]
+    #[tokio::test]
     #[serial(a2a)]
-    fn runtime_proxy_active_detects_every_proxy_mode() {
+    async fn runtime_proxy_active_detects_every_proxy_mode() {
         // B1: every proxy mode (http/https/socks/socks5h) forwards the target
         // hostname to the proxy, so none can preserve the local DNS pin. The
         // guard must fail closed on any active proxy and allow only direct
         // (non-proxied) connections.
-        let _lock = with_global_proxy_lock();
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
         use zeroclaw_config::schema::{ProxyConfig, set_runtime_proxy_config};
 
         // No proxy → not active.
@@ -3416,13 +3403,13 @@ mod tests {
         set_runtime_proxy_config(ProxyConfig::default());
     }
 
-    #[test]
+    #[tokio::test]
     #[serial(a2a)]
-    fn pinned_client_fails_closed_on_any_proxy() {
+    async fn pinned_client_fails_closed_on_any_proxy() {
         // B1: with any active proxy, pinned_client must reject a hostname peer
         // (no local pin can constrain the proxy-side destination). Covers the
         // HTTP/HTTPS CONNECT modes that the previous socks5h-only check missed.
-        let _lock = with_global_proxy_lock();
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
         use zeroclaw_config::schema::{ProxyConfig, set_runtime_proxy_config};
 
         for (proxy_url, scheme) in [
@@ -3455,9 +3442,9 @@ mod tests {
         set_runtime_proxy_config(ProxyConfig::default());
     }
 
-    #[test]
+    #[tokio::test]
     #[serial(a2a)]
-    fn pinned_client_direct_path_disables_inherited_env_proxy() {
+    async fn pinned_client_direct_path_disables_inherited_env_proxy() {
         // B1: reqwest enables system/environment proxies by default. Even when
         // the runtime ProxyConfig reports no active proxy, an inherited
         // HTTP_PROXY/HTTPS_PROXY/ALL_PROXY would receive the target hostname
@@ -3467,7 +3454,7 @@ mod tests {
         // still builds a direct (non-failing) pinned client, i.e. the env
         // proxy does not turn the path into a proxied connection that the
         // guard would have to reject.
-        let _lock = with_global_proxy_lock();
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
         // Ensure runtime config has no proxy (env is the only possible source).
         zeroclaw_config::schema::set_runtime_proxy_config(
             zeroclaw_config::schema::ProxyConfig::default(),
@@ -3504,14 +3491,14 @@ mod tests {
         }
     }
 
-    #[test]
+    #[tokio::test]
     #[serial(a2a)]
-    fn pinned_client_literal_ip_follows_live_proxy_policy() {
+    async fn pinned_client_literal_ip_follows_live_proxy_policy() {
         // B4: a literal-IP URL must not use a stale construction-time proxy. When
         // a runtime proxy is active, the literal-IP path fails closed (consistent
         // with the hostname path); when no proxy is active it builds a direct
         // no-proxy client. The two branches below exercise both cases.
-        let _lock = with_global_proxy_lock();
+        let _proxy_state = crate::test_support::RuntimeProxyStateGuard::acquire().await;
         use zeroclaw_config::schema::{ProxyConfig, set_runtime_proxy_config};
 
         // Proxy active → literal-IP must fail closed.
@@ -3527,8 +3514,7 @@ mod tests {
         // `resolved = None` → literal-IP branch.
         let err = client
             .pinned_client(&url, None)
-            .err()
-            .expect("literal-IP under active proxy must fail closed");
+            .expect_err("literal-IP under active proxy must fail closed");
         assert!(
             err.to_string().contains("proxy"),
             "literal-IP must fail closed under an active runtime proxy: {err}"
@@ -3967,54 +3953,45 @@ mod tests {
         assert!(shared.lock().is_empty());
     }
 
-    #[test]
+    #[tokio::test]
     #[serial(a2a)]
-    fn cancel_keeps_route_when_nonterminal() {
-        // B2: cancel must evict the route only when the returned state is
-        // terminal. A nonterminal cancellation response (spec allows it) keeps
-        // its exact route so a later poll/retry lands on the same endpoint.
-        // This mirrors the production `task.status.state.is_terminal()` guard
-        // in cancel(); the two branches below prove the semantics.
-        let shared = test_route_cache();
-        let config = LiveConfig::new(Config::default()).handle();
-        let client = A2aHttpClient::new(config, 30, None, false, shared.clone()).unwrap();
-        let route = RouteHandle {
-            rpc_url: "https://peer.example.com/a2a/beta".to_string(),
-            tenant: Some("t-beta".into()),
-            inserted_at: std::time::Instant::now(),
-        };
-        client.route_cache.lock().insert(
-            (
-                "local".to_string(),
-                "assistant".to_string(),
-                "task-77".to_string(),
-            ),
-            route,
+    async fn cancel_keeps_route_when_nonterminal() {
+        let server = MockServer::start().await;
+        let config = LiveConfig::new(test_config(&server)).handle();
+        let cache = test_route_cache();
+        cache.lock().insert(
+            ("local".into(), "assistant".into(), "task-77".into()),
+            RouteHandle {
+                rpc_url: format!("{}/original-route", server.uri()),
+                tenant: Some("tenant-a".into()),
+                inserted_at: std::time::Instant::now(),
+            },
         );
-
-        // Non-terminal cancel response (state not terminal) → route retained.
-        let is_terminal_state = false;
-        if is_terminal_state {
-            client
-                .route_cache
-                .lock()
-                .retain(|(p, _a, t), _| !(p == "local" && t == "task-77"));
+        let client = A2aHttpClient::new(config, 10, None, false, cache).unwrap();
+        for (id, operation, state) in [
+            (1, "CancelTask", "TASK_STATE_WORKING"),
+            (2, "GetTask", "TASK_STATE_COMPLETED"),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/original-route"))
+                .and(body_partial_json(json!({
+                    "method": operation, "params": {"id":"task-77","tenant":"tenant-a"}
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc":"2.0", "id":id,
+                    "result":{"id":"task-77","contextId":"ctx-77","status":{"state":state}}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
         }
-        assert_eq!(
-            client.route_cache.lock().len(),
-            1,
-            "non-terminal cancel must keep the route"
-        );
-
-        // Terminal cancel response → route evicted via evict_terminal_route.
-        let is_terminal_state = true;
-        if is_terminal_state {
-            client.evict_terminal_route("local", "task-77", "");
-        }
-        assert!(
-            client.route_cache.lock().is_empty(),
-            "terminal cancel must evict the route"
-        );
+        let task = client.cancel("local", "task-77", None).await.unwrap();
+        assert!(!task.status.state.is_terminal());
+        // No discovery endpoint is mounted: polling must reuse the original route.
+        let polled = client.get_task("local", "task-77", None).await.unwrap();
+        assert!(polled.status.state.is_terminal());
+        assert!(client.route_cache.lock().is_empty());
+        server.verify().await;
     }
 
     #[test]
@@ -4958,7 +4935,7 @@ mod tests {
     }
     #[tokio::test]
     #[serial(a2a)]
-    #[allow(
+    #[expect(
         clippy::disallowed_methods,
         reason = "test spawns a background send to race a live TTL reload"
     )]

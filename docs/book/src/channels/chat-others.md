@@ -8,7 +8,7 @@ Every outbound channel accepts an optional `reply_min_interval_secs = N` field (
 
 When the floor is active, sends that arrive before the floor elapses enter a bounded FIFO queue. A background worker drains the queue at the floor rate so replies still land in order at the configured cadence. The queue depth defaults to **16** (good for the "agent went briefly bursty" case) and is capped at `REPLY_QUEUE_DEPTH_CEILING` (`1024`). When the queue is full the **newest** send is dropped and a `WARN` is emitted with `channel_alias`, redacted `recipient`, `queue_depth`, `queue_max`, and `dropped_chars`: body content stays out of logs.
 
-Streaming draft updates within a single reply are **not** paced (they would freeze the live preview); only the final `send` (and the terminal `finalize_draft` write) enter the queue. Different recipients are independent: pacing for one peer does not block messages to another. The wrapper retains state for up to `PACING_RECIPIENT_CAP` (1024) distinct peers via idle-state LRU eviction: only rows with no queued work and no in-flight send are reclaimed, so the cap is a target for idle state rather than an unconditional hard bound under an all-active burst.
+Ordinary messages, final replies, terminal draft edits and native polls share the queue. A native poll dropped from a full queue reports a delivery error to the poll tool. Streaming draft updates bypass pacing so the live preview can keep moving. Different recipients are independent: pacing for one peer does not block messages to another. The wrapper retains state for up to `PACING_RECIPIENT_CAP` (1024) distinct peers via idle-state LRU eviction: only rows with no queued work and no in-flight send are reclaimed, so the cap is a target for idle state rather than an unconditional hard bound under an all-active burst.
 
 Use case: paired-identity channels where sub-second replies are an AI-tell. Wire-level coverage exists end-to-end across nine channels (Telegram, Discord, Slack, Mattermost, Webhook, iMessage, Matrix, Signal, WhatsApp); integration tests pin the floor + overflow contract on Telegram and WhatsApp Web.
 
@@ -23,6 +23,18 @@ The direct adapter is **macOS-only**. It sends through AppleScript automation an
 ## WeChat personal iLink Bot (微信个人号 iLink)
 
 WeChat personal iLink Bot uses QR-code login against the iLink Bot API for personal WeChat conversations.
+
+Configure it under an alias and bind that alias to an agent:
+
+```toml
+[channels.wechat.default]
+enabled = true
+# `plain` is the default and strips Markdown syntax before sending.
+# Use `native` to send Markdown source unchanged.
+text_format = "native"
+```
+
+`text_format` accepts `plain` or `native` and defaults to `plain` for backward compatibility. The `native` mode is an explicit raw-pass-through option, not a Tencent-compatible Markdown policy: it sends the original Markdown source in the iLink text payload, so Markdown images, H5/H6 headings, and some CJK emphasis may be displayed literally by receiving clients that do not support them. Whether formatting is rendered is determined by the WeChat client/API.
 
 ## WeCom (企业微信 / WeChat Work)
 
@@ -89,6 +101,8 @@ Alibaba's enterprise messenger.
 
 Build with `channel-lark` for either Lark or Feishu. The root `channel-feishu` feature is an alias for `channel-lark`; runtime selection still happens through `use_feishu = true`.
 
+Quickstart asks for the app's `app_id` and `app_secret` before it stages the alias, and offers `use_feishu` so a Feishu (China) app is pointed at `open.feishu.cn` instead of the international `open.larksuite.com` endpoint.
+
 ## QQ
 
 Tencent's consumer messenger. Bot API access requires developer registration; `[channels.qq.<alias>]` takes the console's `app_id` and `app_secret`.
@@ -101,7 +115,11 @@ Replies to an inbound message are passive (the triggering `msg_id` is echoed), s
 
 ## IRC
 
-Classic IRC. Supports SASL, NickServ auth, and multiple channels.
+IRC is a [plugin channel](./overview.md#plugin-channels): install the `irc`
+package from the plugin registry instead of building it in. It connects over
+TLS, supports SASL PLAIN and EXTERNAL, NickServ, and multiple channels. See the
+[`irc` plugin guide](https://github.com/zeroclaw-labs/zeroclaw-plugins/tree/main/plugins/irc) for setup and for moving a former
+`[channels.irc.<alias>]` instance.
 
 ## Mochat
 

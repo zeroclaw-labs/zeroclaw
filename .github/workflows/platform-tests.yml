@@ -6,6 +6,9 @@ on:
     paths:
       - ".github/workflows/platform-tests.yml"
       - "crates/zeroclaw-tools/src/coding_cli.rs"
+      - "crates/zeroclaw-runtime/src/skills/tools/skill_tool.rs"
+      - "apps/zerocode/src/input_bar.rs"
+      - "crates/zeroclaw-config/src/browse.rs"
   workflow_dispatch:
   schedule:
     - cron: "17 3 * * *"
@@ -53,13 +56,20 @@ jobs:
           - name: macOS
             os: macos-15
             nextest-platform: mac
-            timeout-minutes: 45
+            # A cold workspace build alone exceeds 45 minutes on macos-15.
+            # Only master runs save the cache that shortens later runs.
+            timeout-minutes: 90
           - name: Windows
             os: windows-latest
             nextest-platform: windows-tar
             timeout-minutes: 60
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout-minutes }}
+    # Full-workspace cold builds must leave time for tests within the job budget.
+    # Omit debug symbols; retain the test profile and its debug assertions.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -75,7 +85,18 @@ jobs:
         run: mkdir -p web/dist && touch web/dist/.gitkeep
       - name: Install cargo-nextest
         shell: bash
-        run: curl -LsSf "https://get.nexte.st/latest/${{ matrix.nextest-platform }}" | tar zxf - -C "$HOME/.cargo/bin"
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+          curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$archive" "https://get.nexte.st/latest/${{ matrix.nextest-platform }}"
+          if command -v cygpath >/dev/null 2>&1; then
+            archive="$(cygpath -u "$archive")"
+          fi
+          # The macOS image ships Rust without ~/.cargo/bin, and nothing puts it on PATH.
+          bin="$HOME/.cargo/bin"
+          mkdir -p "$bin"
+          tar zxf "$archive" -C "$bin"
+          case ":$PATH:" in *":$bin:"*) ;; *) echo "$bin" >> "$GITHUB_PATH" ;; esac
       - name: Run tests
         shell: bash
         run: cargo nextest run --locked --workspace --exclude zeroclaw-desktop --no-fail-fast
