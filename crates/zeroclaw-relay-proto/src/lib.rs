@@ -199,7 +199,7 @@ pub enum Control {
     /// connection (credit-based flow control). The sender may have at most
     /// `credit` unacknowledged bytes in flight on this `conn_id` before it pauses,
     /// so no single conn can monopolize the multiplexed daemon link (head-of-line
-    /// mitigation) or pin unbounded memory (A6). Sent once when the conn opens.
+    /// mitigation) or pin unbounded memory. Sent once when the conn opens.
     Window { conn_id: u64, credit: u32 },
     /// Receiver -> sender: `consumed` bytes have been drained to the inner stream
     /// on this `conn_id`; the sender replenishes its send window by that amount.
@@ -321,7 +321,7 @@ impl ConnWindow {
 
     /// How far past zero the window has been driven. A well-behaved sender keeps
     /// this within one in-flight chunk; the relay uses a larger tolerance to
-    /// detect a sender that ignores flow control entirely (A6).
+    /// detect a sender that ignores flow control entirely.
     pub fn overrun(&self) -> u64 {
         if self.credit < 0 {
             (-self.credit) as u64
@@ -334,7 +334,7 @@ impl ConnWindow {
 /// A simple monotonic token-bucket rate limiter (std only, no background timer).
 ///
 /// Refills continuously at `refill_per_sec` up to `capacity`; each admitted event
-/// costs one token. Used to cap abusive rates (A6): connection handshakes per
+/// costs one token. Used to cap abusive rates: connection handshakes per
 /// source IP at the relay, and per-node `OPEN` handshakes at the daemon bridge so
 /// a flood cannot force unbounded loopback mTLS handshakes. Cheap and lock-guarded
 /// by the caller; not payload-aware (it counts events, never bytes).
@@ -646,7 +646,7 @@ mod tests {
     #[test]
     fn conn_window_tracks_overrun_for_relay_guard() {
         // A sender that ignores flow control drives the window negative; the relay
-        // reads `overrun()` to decide a conn is abusive and tear it down (A6).
+        // reads `overrun()` to decide a conn is abusive and tear it down.
         let mut w = ConnWindow::new(0);
         w.debit(MAX_DATA_PAYLOAD);
         assert!(w.is_blocked());

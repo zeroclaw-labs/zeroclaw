@@ -1,10 +1,7 @@
-// `apps/zerocode` is a standalone TUI client, not daemon-path code.
-// It speaks JSON-RPC to whatever ZeroClaw daemon is at the configured
-// address; the daemon owns attribution, the TUI owns its session id.
-// Bare `tokio::spawn` is the right primitive here — the workspace-wide
-// `zeroclaw_spawn::spawn!` rule is daemon-path only (see `clippy.toml`'s
-// commentary, which records this crate as the sole exemption).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "standalone TUI client; its tasks have no daemon attribution span for spawn! to carry"
+)]
 
 use std::path::PathBuf;
 use std::process::{ExitCode, ExitStatus};
@@ -20,6 +17,7 @@ mod acp;
 mod agent_sidebar;
 mod app;
 mod attachment;
+mod auth_token;
 mod chat;
 mod client;
 mod client_crypto;
@@ -44,7 +42,9 @@ mod login;
 mod logs;
 mod mouse;
 mod oidc_enroll;
+mod open_sessions;
 mod osc_status;
+mod path_open;
 mod quickstart_pane;
 mod relay_proto;
 mod secure_file;
@@ -119,6 +119,12 @@ struct Cli {
     /// Path to the ZeroClaw config directory
     #[arg(long, global = true)]
     config_dir: Option<PathBuf>,
+
+    /// Start with an empty sidebar instead of reopening the sessions that
+    /// were open when zerocode last quit. The list this launch opens is still
+    /// saved for next time.
+    #[arg(long)]
+    fresh: bool,
 
     /// Start in chat mode with this agent alias.
     /// If omitted, opens the config manager.
@@ -207,6 +213,20 @@ struct Cli {
     enroll_port: Option<u16>,
 }
 
+impl Cli {
+    fn initial_reconnect_state(&self) -> app::SharedReconnectState {
+        // Shared state that survives a reconnect. Quickstart's Stage 2 writes
+        // the new agent's alias here so the recovering app loop drops the user
+        // into Chat. The startup flag uses the same Immediate handoff.
+        Arc::new(std::sync::Mutex::new(app::CrossReconnectState {
+            pending_quickstart_chat: self
+                .agent
+                .clone()
+                .map(app::PendingQuickstartChat::Immediate),
+        }))
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Sign in through the remote gateway and save a URL-scoped OIDC login.
@@ -244,13 +264,12 @@ pub(crate) struct WssRoute {
     pub(crate) relay: Option<client::RelayDial>,
     /// TLS verification + mutual-TLS client identity, shared by both legs.
     pub(crate) tls: client::ClientTls,
-    /// Bearer presented as `auth_token` in the initialize handshake (a gateway
-    /// pairing token, or an OIDC access token with `auth_provider`), shared by
-    /// both legs. The mTLS cert is transport/device admission; this is
-    /// principal authentication.
-    pub(crate) auth_token: Option<String>,
-    /// Provider selection for `auth_token` (e.g. `oidc.corp`); `native` default.
-    pub(crate) auth_provider: Option<String>,
+    /// Single shared, refreshable bearer source presented in `initialize` (a
+    /// gateway pairing token, or an OIDC access token with `auth_provider`),
+    /// shared across initial connect, reconnect, direct re-probe, and in-band
+    /// refresh. The mTLS cert is transport/device admission; this is principal
+    /// authentication.
+    pub(crate) auth: Arc<auth_token::AuthTokenSource>,
     /// How many direct attempts before falling back to the relay (min 1).
     pub(crate) direct_attempts: u32,
     /// Per-attempt direct-connect timeout, in seconds (min 1).
@@ -278,32 +297,27 @@ impl WssRoute {
     ) -> anyhow::Result<(client::RpcClient, ActiveLeg)> {
         if let Some(url) = &self.direct_url {
             let mut last_err: Option<anyhow::Error> = None;
+            let dial_timeout = Duration::from_secs(self.direct_timeout_secs.max(1));
             for _ in 0..self.direct_attempts.max(1) {
-                let fut = client::RpcClient::connect_wss_direct(
+                match client::RpcClient::connect_wss_direct_with_dial_timeout(
                     url,
                     prev_id,
                     prev_sig,
                     &self.tls,
-                    self.auth_token.as_deref(),
-                    self.auth_provider.as_deref(),
-                );
-                match tokio::time::timeout(
-                    Duration::from_secs(self.direct_timeout_secs.max(1)),
-                    fut,
+                    Arc::clone(&self.auth),
+                    Some(dial_timeout),
                 )
                 .await
                 {
-                    Ok(Ok(client)) => return Ok((client, ActiveLeg::WssDirect)),
-                    Ok(Err(e)) if e.downcast_ref::<client::AuthenticationRequired>().is_some() => {
+                    Ok(client) => return Ok((client, ActiveLeg::WssDirect)),
+                    Err(e)
+                        if e.downcast_ref::<client::AuthenticationRequired>().is_some()
+                            || e.downcast_ref::<client::RefreshTemporarilyUnavailable>()
+                                .is_some() =>
+                    {
                         return Err(e);
                     }
-                    Ok(Err(e)) => last_err = Some(e),
-                    Err(_) => {
-                        last_err = Some(anyhow::Error::msg(format!(
-                            "direct connect to {url} timed out after {}s",
-                            self.direct_timeout_secs.max(1)
-                        )))
-                    }
+                    Err(e) => last_err = Some(e),
                 }
             }
             // Direct exhausted: fall back to the relay when one is available.
@@ -314,8 +328,7 @@ impl WssRoute {
                     prev_sig,
                     &self.tls,
                     relay,
-                    self.auth_token.as_deref(),
-                    self.auth_provider.as_deref(),
+                    Arc::clone(&self.auth),
                 )
                 .await?;
                 return Ok((client, ActiveLeg::WssRelay));
@@ -334,8 +347,7 @@ impl WssRoute {
             prev_sig,
             &self.tls,
             relay,
-            self.auth_token.as_deref(),
-            self.auth_provider.as_deref(),
+            Arc::clone(&self.auth),
         )
         .await?;
         Ok((client, ActiveLeg::WssRelay))
@@ -353,21 +365,16 @@ impl WssRoute {
             .direct_url
             .as_ref()
             .ok_or_else(|| anyhow::Error::msg("no direct address to re-probe"))?;
-        let fut = client::RpcClient::connect_wss_direct(
+        let dial_timeout = Duration::from_secs(self.direct_timeout_secs.max(1));
+        client::RpcClient::connect_wss_direct_with_dial_timeout(
             url,
             prev_id,
             prev_sig,
             &self.tls,
-            self.auth_token.as_deref(),
-            self.auth_provider.as_deref(),
-        );
-        match tokio::time::timeout(Duration::from_secs(self.direct_timeout_secs.max(1)), fut).await
-        {
-            Ok(r) => r,
-            Err(_) => Err(anyhow::Error::msg(format!(
-                "direct re-probe to {url} timed out"
-            ))),
-        }
+            Arc::clone(&self.auth),
+            Some(dial_timeout),
+        )
+        .await
     }
 }
 
@@ -395,6 +402,16 @@ impl ConnectTarget {
 
     pub(crate) fn insecure_tls(&self) -> bool {
         matches!(self, Self::Wss(route) if route.tls.skip_verify)
+    }
+
+    /// Remaining cooldown after a recent retryable OIDC refresh failure, if
+    /// any. Used by the reconnect loop to honor bounded backoff before dialing
+    /// the daemon again.
+    pub(crate) fn transient_refresh_backoff(&self) -> Option<Duration> {
+        match self {
+            Self::LocalSocket(_) => None,
+            Self::Wss(route) => route.auth.transient_backoff_remaining(),
+        }
     }
 
     /// Connect to this target, reclaiming a prior TUI identity when
@@ -440,27 +457,51 @@ fn resolve_skip_verify(cli_skip_verify: bool, cfg_wss: &config::WssSection) -> b
     cli_skip_verify || cfg_wss.tls.skip_verify
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedAuth {
+    token: Option<String>,
+    provider: Option<String>,
+    /// True when the bearer came from `ZEROCLAW_AUTH_TOKEN` or
+    /// `auth_token_file`, which are explicit operator overrides and must not
+    /// be silently replaced by daemon-held OIDC refresh.
+    external_override: bool,
+}
+
 /// The credential presented in the initialize handshake, in precedence
 /// order: `ZEROCLAW_AUTH_TOKEN`, then `[wss].auth_token_file`, then
 /// `[wss].auth_token`. The provider selection comes from config. The mTLS
 /// client cert is transport/device admission; this is the principal.
-fn resolve_auth(cfg_wss: &config::WssSection) -> (Option<String>, Option<String>) {
+fn resolve_auth(cfg_wss: &config::WssSection) -> ResolvedAuth {
     let env_token = std::env::var("ZEROCLAW_AUTH_TOKEN")
         .ok()
         .filter(|t| !t.is_empty());
-    auth_from(cfg_wss, env_token)
+    resolved_auth_from(cfg_wss, env_token)
+}
+
+fn resolved_auth_from(cfg_wss: &config::WssSection, env_token: Option<String>) -> ResolvedAuth {
+    let (token, external_override) = if let Some(token) = env_token {
+        (Some(token), true)
+    } else if let Some(token) = cfg_wss.auth_token_file.as_deref().and_then(read_token_file) {
+        (Some(token), true)
+    } else {
+        (cfg_wss.auth_token.clone(), false)
+    };
+    ResolvedAuth {
+        token,
+        provider: cfg_wss.auth_provider.clone(),
+        external_override,
+    }
 }
 
 /// Testable core of [`resolve_auth`]. Split so unit tests inject the env value
 /// rather than mutate process environment.
+#[cfg(test)]
 fn auth_from(
     cfg_wss: &config::WssSection,
     env_token: Option<String>,
 ) -> (Option<String>, Option<String>) {
-    let auth_token = env_token
-        .or_else(|| cfg_wss.auth_token_file.as_deref().and_then(read_token_file))
-        .or_else(|| cfg_wss.auth_token.clone());
-    (auth_token, cfg_wss.auth_provider.clone())
+    let resolved = resolved_auth_from(cfg_wss, env_token);
+    (resolved.token, resolved.provider)
 }
 
 /// Read a bearer from a referenced file, refusing one any other account can
@@ -894,6 +935,12 @@ async fn run() -> anyhow::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let local_config_dir = client::resolve_config_dir(cli.config_dir.as_deref())?;
+    // A missing file is created with defaults inside `ensure_and_load`. An
+    // existing file that cannot be read or parsed must not fall back: defaults
+    // have no saved remote connection, so the next step would talk to (or
+    // spawn) a local daemon instead of the operator's chosen target.
+    // InvalidSavedLogin is already fail-closed; other load errors must not
+    // start with empty defaults either.
     let loaded_config = match config::ensure_and_load(&local_config_dir) {
         Ok(cfg) => cfg,
         Err(e) if e.downcast_ref::<config::InvalidSavedLogin>().is_some() => {
@@ -901,8 +948,7 @@ async fn run() -> anyhow::Result<()> {
             return Err(e);
         }
         Err(e) => {
-            eprintln!("zerocode: config load failed ({e:#}); starting with defaults");
-            config::ZerocodeConfig::default()
+            return Err(anyhow::Error::msg(format!("config load failed ({e:#})")));
         }
     };
     let resolved_locale = loaded_config
@@ -1080,7 +1126,19 @@ async fn run() -> anyhow::Result<()> {
                     .or_else(|| opt_path(&cfg_wss.tls.client_key_path))
                     .or_else(|| default_tls_path(&config_dir, "client.key")),
             };
-            let (mut auth_token, auth_provider) = resolve_auth(cfg_wss);
+            let resolved_auth = resolve_auth(cfg_wss);
+            let mut auth_token = resolved_auth.token;
+            let auth_provider = resolved_auth.provider;
+            let external_override = resolved_auth.external_override;
+            let mut auth_expires_at = (!external_override)
+                .then(|| {
+                    selected_uri
+                        .as_deref()
+                        .and_then(|uri| loaded_config.connection.logins.get(uri))
+                        .and_then(|login| login.expires_at)
+                })
+                .flatten();
+            let mut auth_lifetime_secs = None;
             // An OIDC provider with no token means "enroll first": run the
             // device grant through the gateway enrollment API and hold the
             // token for this session only.
@@ -1141,8 +1199,21 @@ async fn run() -> anyhow::Result<()> {
                 )
                 .await?;
                 eprintln!("{}", i18n::t("zc-oidc-enroll-done"));
+                auth_lifetime_secs = token.expires_in;
+                auth_expires_at = token.expires_in.map(|secs| {
+                    chrono::Utc::now()
+                        .timestamp()
+                        .saturating_add(i64::try_from(secs).unwrap_or(i64::MAX))
+                });
                 auth_token = Some(token.access_token);
             }
+            let auth = Arc::new(auth_token::AuthTokenSource::new(
+                auth_token,
+                auth_provider,
+                auth_expires_at,
+                auth_lifetime_secs,
+                external_override,
+            ));
             ConnectTarget::Wss(Box::new(WssRoute {
                 direct_url,
                 relay_inner_url: DEFAULT_RELAY_INNER_URL.to_string(),
@@ -1153,8 +1224,7 @@ async fn run() -> anyhow::Result<()> {
                     .direct_timeout_secs
                     .unwrap_or(DEFAULT_DIRECT_TIMEOUT_SECS),
                 reprobe_secs: cfg_wss.reprobe_secs.unwrap_or(DEFAULT_REPROBE_SECS),
-                auth_token,
-                auth_provider,
+                auth,
             }))
         } else {
             let socket = client::resolve_socket_path(&config_dir)?;
@@ -1267,12 +1337,22 @@ async fn run() -> anyhow::Result<()> {
                         && !std::env::var("ZEROCLAW_AUTH_TOKEN")
                             .is_ok_and(|token| !token.is_empty()) =>
                 {
-                    // The issuer can revoke before expires_in, or omit it. A
-                    // structured auth refusal permits one interactive sign-in,
-                    // not a retry loop and never a TLS/transport downgrade.
+                    // The issuer can revoke before expires_in, omit it, or
+                    // refuse daemon-held refresh. A structured auth refusal
+                    // permits one interactive sign-in, not a retry loop and
+                    // never a TLS/transport downgrade.
                     login::renew_expired(&local_config_dir, &mut loaded_config, true, &cli).await?;
-                    route.auth_token = loaded_config.connection.wss.auth_token.clone();
-                    route.auth_provider = loaded_config.connection.wss.auth_provider.clone();
+                    let renewed_expires_at = selected_uri
+                        .as_deref()
+                        .and_then(|uri| loaded_config.connection.logins.get(uri))
+                        .and_then(|login| login.expires_at);
+                    route.auth.replace_credentials(
+                        loaded_config.connection.wss.auth_token.clone(),
+                        loaded_config.connection.wss.auth_provider.clone(),
+                        renewed_expires_at,
+                        None,
+                        false,
+                    );
                     route.tls = login::tls_from(&loaded_config.connection.wss.tls);
                     route.connect_preferred(None, None).await?
                 }
@@ -1314,6 +1394,8 @@ async fn run() -> anyhow::Result<()> {
     let mut term = config_manager::init_terminal()?;
     TERMINAL_ACTIVE.store(true, Ordering::Relaxed);
 
+    let open_sessions =
+        app::OpenSessionsLaunch::new(loaded_config.sidebar.restore_sessions, cli.fresh);
     let result = run_until_exit(
         Arc::new(rpc),
         &mut term,
@@ -1321,6 +1403,8 @@ async fn run() -> anyhow::Result<()> {
         &local_config_dir,
         owned_daemon_pid,
         initial_leg,
+        open_sessions,
+        cli.initial_reconnect_state(),
         #[cfg(unix)]
         shutdown_signals
             .as_mut()
@@ -1344,21 +1428,17 @@ async fn run_until_exit(
     config_dir: &std::path::Path,
     owned_daemon_pid: Option<u32>,
     initial_leg: ActiveLeg,
+    open_sessions: app::OpenSessionsLaunch,
+    reconnect_state: app::SharedReconnectState,
     #[cfg(unix)] shutdown_signals: &mut ShutdownSignals,
 ) -> anyhow::Result<()> {
-    // Shared state that survives a reconnect. Quickstart's Stage 2 writes
-    // the new agent's alias here so the recovering `app::run` loop drops
-    // the user into Chat once the daemon is back up.
-    let reconnect_state: app::SharedReconnectState =
-        Arc::new(std::sync::Mutex::new(app::CrossReconnectState::default()));
-
     let label = target.label();
     let insecure_tls = target.insecure_tls();
 
     #[cfg(unix)]
     {
         tokio::select! {
-            r = app::run(rpc, term, &label, insecure_tls, reconnect_state, config_dir, target, owned_daemon_pid, initial_leg) => r.map(|_| ()),
+            r = app::run(rpc, term, &label, insecure_tls, reconnect_state, config_dir, target, owned_daemon_pid, initial_leg, open_sessions) => r.map(|_| ()),
             _ = shutdown_signals.recv() => Ok(()),
         }
     }
@@ -1374,6 +1454,7 @@ async fn run_until_exit(
             target,
             owned_daemon_pid,
             initial_leg,
+            open_sessions,
         )
         .await
         .map(|_| ())
@@ -2498,6 +2579,19 @@ mod connection_tests {
             Some("cfg_token".to_string()),
             "a group- or world-readable file must be ignored"
         );
+        assert!(
+            !resolved_auth_from(&cfg, None).external_override,
+            "falling back to inline config token must keep OIDC refresh eligible"
+        );
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            resolved_auth_from(&cfg, None).external_override,
+            "auth_token_file is an explicit operator override"
+        );
+        assert!(
+            resolved_auth_from(&cfg, Some("env_token".to_string())).external_override,
+            "ZEROCLAW_AUTH_TOKEN is an explicit operator override"
+        );
     }
 
     #[test]
@@ -2779,6 +2873,18 @@ mod connection_tests {
             before,
             "a refused lock must leave the file unchanged"
         );
+    }
+
+    #[test]
+    fn agent_short_and_long_flags_parse() {
+        let short = Cli::parse_from(["zerocode", "-a", "chiefofstaff"]);
+        assert_eq!(short.agent.as_deref(), Some("chiefofstaff"));
+
+        let long = Cli::parse_from(["zerocode", "--agent", "scout"]);
+        assert_eq!(long.agent.as_deref(), Some("scout"));
+
+        let omitted = Cli::parse_from(["zerocode"]);
+        assert!(omitted.agent.is_none());
     }
 
     #[test]

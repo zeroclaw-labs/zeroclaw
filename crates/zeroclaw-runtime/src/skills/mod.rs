@@ -1,16 +1,16 @@
-pub mod skill_http;
-pub mod skill_tool;
+pub mod tools;
 use anyhow::{Context, Result};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use directories::UserDirs;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
+pub use tools::{read_skill, skill_http, skill_manage, skill_tool};
 
 pub mod audit;
 pub mod bundle;
@@ -20,6 +20,7 @@ pub mod creator;
 pub mod document;
 pub mod frontmatter;
 pub mod improver;
+mod port;
 pub mod reference;
 pub mod review;
 pub mod scaffold;
@@ -27,9 +28,25 @@ pub mod service;
 mod suggestions;
 pub mod testing;
 
+#[cfg(test)]
+mod agent_integration_tests;
+#[cfg(test)]
+mod delegate_integration_tests;
+#[cfg(test)]
+mod loop_integration_tests;
+#[cfg(test)]
+mod prompt_integration_tests;
+#[cfg(test)]
+mod scoped_integration_tests;
+
+pub use crate::ports::skills::{
+    Skill, SkillSlashChoice, SkillSlashOption, SkillTool, SlashOptionKind,
+    SlashOptionKindDescriptor, skills_prompt_mode_with_loader_fallback, slash_option_kinds,
+};
 pub use bundle::{BundleError, BundleSummary};
 pub use document::{DocumentParseError, SkillDocument};
 pub use frontmatter::SkillFrontmatter;
+pub(crate) use port::default_skill_runtime_port;
 pub use reference::{SkillRef, SkillRefError};
 pub use scaffold::{ScaffoldError, ScaffoldOptions};
 pub use service::{
@@ -71,43 +88,6 @@ const BUILTIN_SKILLS: &[BuiltinSkillDefinition] = &[BuiltinSkillDefinition {
     load_on_demand: true,
 }];
 
-/// A skill is a bundled, user-defined, or community-built capability.
-/// Skills live in `~/.zeroclaw/workspace/skills/<name>/SKILL.md`
-/// and can include tool definitions, prompts, and automation scripts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Skill {
-    pub name: String,
-    pub description: String,
-    /// Per-locale translations of `description`, keyed by Discord locale code
-    /// (e.g. `fr`, `es-ES`, `ja`). Consumed by slash-capable channels to
-    /// localize the command description; empty for unlocalized skills. Declared
-    /// in SKILL.toml under `[skill]` as `description_localizations`.
-    #[serde(default)]
-    pub description_localizations: BTreeMap<String, String>,
-    pub version: String,
-    #[serde(default)]
-    pub author: Option<String>,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub tools: Vec<SkillTool>,
-    #[serde(default)]
-    pub prompts: Vec<String>,
-    /// Typed slash-command options a `slash`-tagged skill exposes (e.g. on
-    /// Discord). Empty for skills that take no structured input — slash channels
-    /// then fall back to a single free-text option. See [`SkillSlashOption`].
-    #[serde(default)]
-    pub slash_options: Vec<SkillSlashOption>,
-    /// When `true`, this skill's full instructions stay inlined in the system
-    /// prompt even in [`zeroclaw_config::schema::SkillsPromptInjectionMode::Compact`]
-    /// mode, instead of being loaded on demand via `read_skill(name)`. Intended
-    /// for policy/critical skills that must always be visible to the model.
-    #[serde(default)]
-    pub always: bool,
-    #[serde(skip)]
-    pub location: Option<PathBuf>,
-}
-
 /// Why the audited resolver dropped a candidate skill directory/file.
 /// Carries the human-readable detail the loader already logs, so the
 /// dashboard can show the same reason without re-running the audit.
@@ -144,191 +124,6 @@ pub struct ShadowedSkill {
     pub name: String,
     /// Origin of the LOSER: `"open-skills"` | `"plugin"` | `"bundle"`.
     pub origin_hint: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SlashOptionKind {
-    String,
-    Integer,
-    Number,
-    Boolean,
-    User,
-    Channel,
-    Role,
-    Mentionable,
-}
-
-impl SlashOptionKind {
-    /// Every kind, in the order surfaces should offer them. Walked (not
-    /// restated) by every registry consumer.
-    pub const ALL: [Self; 8] = [
-        Self::String,
-        Self::Integer,
-        Self::Number,
-        Self::Boolean,
-        Self::User,
-        Self::Channel,
-        Self::Role,
-        Self::Mentionable,
-    ];
-
-    /// The canonical `type` token written in frontmatter.
-    pub fn manifest_name(self) -> &'static str {
-        match self {
-            Self::String => "string",
-            Self::Integer => "integer",
-            Self::Number => "number",
-            Self::Boolean => "boolean",
-            Self::User => "user",
-            Self::Channel => "channel",
-            Self::Role => "role",
-            Self::Mentionable => "mentionable",
-        }
-    }
-
-    /// Predefined `choices` apply only to string/integer/number options.
-    pub fn supports_choices(self) -> bool {
-        match self {
-            Self::String | Self::Integer | Self::Number => true,
-            Self::Boolean | Self::User | Self::Channel | Self::Role | Self::Mentionable => false,
-        }
-    }
-
-    /// `min`/`max` numeric bounds apply only to integer/number options.
-    pub fn supports_numeric_bounds(self) -> bool {
-        match self {
-            Self::Integer | Self::Number => true,
-            Self::String
-            | Self::Boolean
-            | Self::User
-            | Self::Channel
-            | Self::Role
-            | Self::Mentionable => false,
-        }
-    }
-
-    /// `min_length`/`max_length` bounds apply only to string options.
-    pub fn supports_length_bounds(self) -> bool {
-        match self {
-            Self::String => true,
-            Self::Integer
-            | Self::Number
-            | Self::Boolean
-            | Self::User
-            | Self::Channel
-            | Self::Role
-            | Self::Mentionable => false,
-        }
-    }
-
-    /// The wire-facing capability row for this kind, consumed by API surfaces.
-    pub fn descriptor(self) -> SlashOptionKindDescriptor {
-        SlashOptionKindDescriptor {
-            manifest_name: self.manifest_name().to_string(),
-            supports_choices: self.supports_choices(),
-            supports_numeric_bounds: self.supports_numeric_bounds(),
-            supports_length_bounds: self.supports_length_bounds(),
-        }
-    }
-}
-
-/// Serialized capability row for one [`SlashOptionKind`], as published to
-/// surfaces (the web dashboard mirrors this shape). Built by walking
-/// [`SlashOptionKind::ALL`]; never hand-authored.
-#[derive(Debug, Clone, Serialize, PartialEq)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-pub struct SlashOptionKindDescriptor {
-    pub manifest_name: String,
-    pub supports_choices: bool,
-    pub supports_numeric_bounds: bool,
-    pub supports_length_bounds: bool,
-}
-
-/// The full registry, produced by exhaustively walking [`SlashOptionKind::ALL`].
-pub fn slash_option_kinds() -> Vec<SlashOptionKindDescriptor> {
-    SlashOptionKind::ALL
-        .into_iter()
-        .map(SlashOptionKind::descriptor)
-        .collect()
-}
-
-/// A typed option a `slash`-tagged skill exposes on its slash command. Shaped
-/// after the Discord Application Command Option model but channel-agnostic; a
-/// slash-capable channel maps `kind` to its wire option type. Declared in
-/// SKILL.toml under `[[skill.slash_options]]`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct SkillSlashOption {
-    pub name: String,
-    pub description: String,
-    /// Per-locale translations of `description`, keyed by Discord locale code.
-    /// Empty for unlocalized options. Declared under
-    /// `[[skill.slash_options]]` as `description_localizations`.
-    #[serde(default)]
-    pub description_localizations: BTreeMap<String, String>,
-    /// `string` | `integer` | `number` | `boolean` | `user` | `channel` |
-    /// `role` | `mentionable`. Unknown values are dropped by the channel.
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default)]
-    pub required: bool,
-    /// Predefined choices (string/integer/number options only). The `value` is
-    /// kept as text and coerced to the option's type by the channel.
-    #[serde(default)]
-    pub choices: Vec<SkillSlashChoice>,
-    /// Inclusive bounds for integer/number options.
-    #[serde(default)]
-    pub min: Option<f64>,
-    #[serde(default)]
-    pub max: Option<f64>,
-    /// Length bounds for string options.
-    #[serde(default)]
-    pub min_length: Option<u32>,
-    #[serde(default)]
-    pub max_length: Option<u32>,
-}
-
-/// A predefined choice for a typed slash option.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct SkillSlashChoice {
-    pub name: String,
-    pub value: String,
-}
-
-impl ::zeroclaw_api::attribution::Attributable for Skill {
-    fn role(&self) -> ::zeroclaw_api::attribution::Role {
-        ::zeroclaw_api::attribution::Role::Skill
-    }
-    fn alias(&self) -> &str {
-        &self.name
-    }
-}
-
-/// A tool defined by a skill (shell command, HTTP call, etc.)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SkillTool {
-    pub name: String,
-    pub description: String,
-    /// "shell", "http", "script", "builtin", "mcp"
-    pub kind: String,
-    /// The command/URL/script to execute (unused for builtin/mcp kinds)
-    #[serde(default)]
-    pub command: String,
-    #[serde(default)]
-    pub args: HashMap<String, String>,
-    /// For `kind = "builtin"`: the name of the built-in tool to delegate to.
-    /// For `kind = "mcp"`: the prefixed MCP tool name `{server}__{tool}`
-    /// (e.g. `images__generate`).
-    #[serde(default)]
-    pub target: Option<String>,
-    #[serde(default, alias = "default_args")]
-    pub locked_args: HashMap<String, String>,
-    /// For `kind = "shell"` / `kind = "script"`: maximum execution time in
-    /// seconds before the command is killed. Unset falls back to the built-in
-    /// `SKILL_SHELL_TIMEOUT_SECS` (60s) default; long-running skills (e.g. a
-    /// build pipeline) raise it via `timeout_secs` in SKILL.toml.
-    #[serde(default)]
-    pub timeout_secs: Option<u64>,
 }
 
 /// Skill manifest parsed from SKILL.toml
@@ -643,12 +438,13 @@ pub fn load_skills_for_agent_audited(
 ) -> (Vec<Skill>, Vec<DroppedSkill>, Vec<ShadowedSkill>) {
     let (mut skills, mut dropped) = load_skills_with_config_audited(workspace_dir, config);
     let mut shadows: Vec<ShadowedSkill> = Vec::new();
+    let builtins = config.effective_builtin_skills(agent_alias);
     let Some(agent) = config.agent(agent_alias) else {
-        append_missing_builtin_skills(&mut skills);
+        append_missing_builtin_skills(&mut skills, builtins);
         return (skills, dropped, shadows);
     };
     if agent.skill_bundles.is_empty() {
-        append_missing_builtin_skills(&mut skills);
+        append_missing_builtin_skills(&mut skills, builtins);
         return (skills, dropped, shadows);
     }
     let install_root = config.install_root_dir();
@@ -707,7 +503,7 @@ pub fn load_skills_for_agent_audited(
 
     // Built-ins have the lowest precedence: an operator-provided skill with
     // the same name remains an intentional override.
-    append_missing_builtin_skills(&mut skills);
+    append_missing_builtin_skills(&mut skills, builtins);
     (skills, dropped, shadows)
 }
 
@@ -730,22 +526,6 @@ pub fn load_skills_for_agent_from_config_audited(
         config,
         agent_alias,
     )
-}
-
-/// Load skills using explicit open-skills settings.
-pub fn load_skills_with_open_skills_settings(
-    workspace_dir: &Path,
-    open_skills_enabled: bool,
-    open_skills_dir: Option<&str>,
-    allow_scripts: bool,
-) -> Vec<Skill> {
-    load_skills_with_open_skills_config(
-        workspace_dir,
-        Some(open_skills_enabled),
-        open_skills_dir,
-        Some(allow_scripts),
-    )
-    .0
 }
 
 fn load_skills_with_open_skills_config(
@@ -896,6 +676,8 @@ fn load_skills_from_directory_uncached(
         }
     }
 
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    dropped.sort_by(|a, b| a.name.cmp(&b.name));
     (skills, dropped)
 }
 
@@ -1024,6 +806,8 @@ fn load_open_skills_from_directory_uncached(
         }
     }
 
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    dropped.sort_by(|a, b| a.name.cmp(&b.name));
     (skills, dropped)
 }
 
@@ -1116,6 +900,8 @@ fn load_open_skills(repo_dir: &Path, allow_scripts: bool) -> (Vec<Skill>, Vec<Dr
         }
     }
 
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    dropped.sort_by(|a, b| a.name.cmp(&b.name));
     (skills, dropped)
 }
 
@@ -1434,7 +1220,10 @@ fn load_builtin_skill(source: &'static str) -> Option<Skill> {
     Some(skill_from_parsed_markdown(parsed, name, None))
 }
 
-fn append_missing_builtin_skills(skills: &mut Vec<Skill>) {
+fn append_missing_builtin_skills(skills: &mut Vec<Skill>, enabled: bool) {
+    if !enabled {
+        return;
+    }
     for definition in BUILTIN_SKILLS {
         let Some(skill) = load_builtin_skill(definition.source) else {
             ::zeroclaw_log::record!(
@@ -1648,10 +1437,8 @@ fn parse_simple_frontmatter(s: &str) -> SkillMarkdownMeta {
 fn split_skill_frontmatter(content: &str) -> Option<(String, String)> {
     let normalized = content.replace("\r\n", "\n");
     let rest = normalized.strip_prefix("---\n")?;
-    if let Some(idx) = rest.find("\n---\n") {
-        let frontmatter = rest[..idx].to_string();
-        let body = rest[idx + 5..].to_string();
-        return Some((frontmatter, body));
+    if let Some((frontmatter, body)) = rest.split_once("\n---\n") {
+        return Some((frontmatter.to_string(), body.to_string()));
     }
     if let Some(frontmatter) = rest.strip_suffix("\n---") {
         return Some((frontmatter.to_string(), String::new()));
@@ -1735,23 +1522,6 @@ pub fn skills_to_prompt(skills: &[Skill], workspace_dir: &Path) -> String {
         zeroclaw_config::schema::SkillsPromptInjectionMode::Full,
         |name| name != "read_skill",
     )
-}
-
-/// Resolve compact skill prompting against the effective tool surface.
-/// Compact mode is only safe when `read_skill` is available for the turn.
-pub fn skills_prompt_mode_with_loader_fallback(
-    mode: zeroclaw_config::schema::SkillsPromptInjectionMode,
-    read_skill_available: bool,
-) -> zeroclaw_config::schema::SkillsPromptInjectionMode {
-    if matches!(
-        mode,
-        zeroclaw_config::schema::SkillsPromptInjectionMode::Compact
-    ) && !read_skill_available
-    {
-        zeroclaw_config::schema::SkillsPromptInjectionMode::Full
-    } else {
-        mode
-    }
 }
 
 fn is_registered_skill_tool_kind(kind: &str) -> bool {
@@ -2066,6 +1836,12 @@ pub(crate) fn prepare_skill_tools_with_runtime<T>(
             }
             match tool.kind.as_str() {
                 "shell" | "script" => {
+                    // A runtime without a shell cannot run these; leave them
+                    // unregistered so the prompt lists them as unavailable
+                    // instead of offering a call that can only fail.
+                    if !runtime.has_shell_access() {
+                        continue;
+                    }
                     let inner = crate::skills::skill_tool::SkillShellTool::new_with_runtime(
                         &skill.name,
                         tool,
@@ -2133,46 +1909,6 @@ pub(crate) fn prepare_skill_tools_with_runtime<T>(
 /// Get the skills directory path
 pub fn skills_dir(workspace_dir: &Path) -> PathBuf {
     workspace_dir.join("skills")
-}
-
-/// Initialize the skills directory with a README
-pub fn init_skills_dir(workspace_dir: &Path) -> Result<()> {
-    let dir = skills_dir(workspace_dir);
-    std::fs::create_dir_all(&dir)?;
-
-    let readme = dir.join("README.md");
-    if !readme.exists() {
-        std::fs::write(
-            &readme,
-            "# ZeroClaw Skills\n\n\
-             Each subdirectory is a skill. Create a `SKILL.toml` or `SKILL.md` file inside.\n\n\
-             ## SKILL.toml format\n\n\
-             ```toml\n\
-             [skill]\n\
-             name = \"my-skill\"\n\
-             description = \"What this skill does\"\n\
-             version = \"0.1.0\"\n\
-             author = \"your-name\"\n\
-             tags = [\"productivity\", \"automation\"]\n\n\
-             [[tools]]\n\
-             name = \"my_tool\"\n\
-             description = \"What this tool does\"\n\
-             kind = \"shell\"\n\
-             command = \"echo hello\"\n\
-             ```\n\n\
-             ## SKILL.md format (simpler)\n\n\
-             Just write a markdown file with instructions for the agent.\n\
-             Optional YAML frontmatter is supported for `name`, `description`, `version`, `author`, and `tags`.\n\
-             The agent will read it and follow the instructions.\n\n\
-             ## Installing community skills\n\n\
-             ```bash\n\
-             zeroclaw skills install <source>\n\
-             zeroclaw skills list\n\
-             ```\n",
-        )?;
-    }
-
-    Ok(())
 }
 
 pub fn is_git_source(source: &str) -> bool {
@@ -5072,6 +4808,7 @@ description = "fine"
 #[cfg(test)]
 mod prompt_callable_name_tests {
     use super::*;
+    use std::collections::HashMap;
     use std::path::Path;
 
     fn tool(name: &str, kind: &str) -> SkillTool {
@@ -5131,7 +4868,9 @@ mod prompt_callable_name_tests {
 
     #[test]
     fn prompt_callable_predicate_matches_registration_preconditions() {
-        // shell/script/http always register -> always prompt-callable.
+        // shell/script/http register on any runtime with a shell -> prompt-callable.
+        // (A runtime without a shell skips shell/script; the prompt then filters
+        // them through the effective tool surface, not through this predicate.)
         assert!(skill_tool_is_prompt_callable(&tool("run", "shell")));
         assert!(skill_tool_is_prompt_callable(&tool("run", "script")));
         assert!(skill_tool_is_prompt_callable(&tool("fetch", "http")));
@@ -5171,7 +4910,7 @@ mod prompt_callable_name_tests {
             author: None,
             tags: Vec::new(),
             tools: vec![
-                tool("run", "shell"),  // always registers
+                tool("run", "shell"),  // registers when the runtime has a shell
                 tool("orphan", "mcp"), // no target -> skipped
                 tool("sh", "builtin"), // no target -> skipped
             ],
@@ -5228,6 +4967,58 @@ mod prompt_callable_name_tests {
         let names: Vec<&str> = registered.iter().map(|tool| tool.name()).collect();
         assert!(names.contains(&"ops__run"));
         assert!(!names.contains(&"ops__fetch"));
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[test]
+    fn runtime_without_shell_omits_shell_and_script_skill_tools() {
+        let skill = Skill {
+            name: "ops".to_string(),
+            description: "d".to_string(),
+            description_localizations: Default::default(),
+            version: "1.0.0".to_string(),
+            author: None,
+            tags: Vec::new(),
+            tools: vec![
+                tool("run", "shell"),
+                tool("job", "script"),
+                tool("fetch", "http"),
+            ],
+            prompts: Vec::new(),
+            slash_options: Vec::new(),
+            always: false,
+            location: None,
+        };
+        let no_shell: std::sync::Arc<dyn crate::platform::RuntimeAdapter> = std::sync::Arc::from(
+            zeroclaw_config::platform::create_runtime(&zeroclaw_config::schema::RuntimeConfig {
+                shell: Some("/nonexistent-zeroclaw-shell/bin/sh".into()),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        assert!(!no_shell.has_shell_access());
+        let names_for = |runtime| {
+            let registered = skills_to_tools_with_context_and_runtime_optional_nat64(
+                std::slice::from_ref(&skill),
+                std::sync::Arc::new(crate::security::SecurityPolicy::default()),
+                &[],
+                runtime,
+                Some(&[]),
+            );
+            registered
+                .iter()
+                .map(|tool| tool.name().to_string())
+                .collect::<Vec<_>>()
+        };
+
+        let names = names_for(no_shell);
+        assert_eq!(names, vec!["ops__fetch".to_string()], "got {names:?}");
+        // Positive control: the same skill registers its shell tools with a shell.
+        let names = names_for(std::sync::Arc::new(
+            crate::platform::NativeRuntime::with_shell("sh".into()),
+        ));
+        assert!(names.contains(&"ops__run".to_string()), "got {names:?}");
+        assert!(names.contains(&"ops__job".to_string()), "got {names:?}");
     }
 
     #[test]
@@ -5470,9 +5261,9 @@ mod builtin_skill_tests {
     #[test]
     fn zeroclaw_docs_is_loaded_from_the_embedded_source() {
         let workspace = TempDir::new().unwrap();
-        let config = config_for(workspace.path());
+        let config = config_with_builtin_skills(workspace.path(), true);
 
-        let skills = load_skills_for_agent(workspace.path(), &config, "default");
+        let skills = load_skills_for_agent(workspace.path(), &config, "coder");
         let skill = skills
             .iter()
             .find(|skill| skill.name == "zeroclaw-docs")
@@ -5499,9 +5290,9 @@ mod builtin_skill_tests {
             "---\nname: zeroclaw-docs\ndescription: Operator override\n---\n\n# Override\n",
         )
         .unwrap();
-        let config = config_for(workspace.path());
+        let config = config_with_builtin_skills(workspace.path(), true);
 
-        let matches: Vec<_> = load_skills_for_agent(workspace.path(), &config, "default")
+        let matches: Vec<_> = load_skills_for_agent(workspace.path(), &config, "coder")
             .into_iter()
             .filter(|skill| skill.name == "zeroclaw-docs")
             .collect();
@@ -5510,6 +5301,93 @@ mod builtin_skill_tests {
         assert_eq!(matches[0].description, "Operator override");
         assert!(!is_builtin_skill(&matches[0]));
         assert!(matches[0].location.is_some());
+    }
+
+    fn config_with_builtin_skills(
+        workspace: &Path,
+        builtin_skills: bool,
+    ) -> zeroclaw_config::schema::Config {
+        let mut config = config_for(workspace);
+        config.runtime_profiles.insert(
+            "lean".into(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                builtin_skills: Some(builtin_skills),
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "coder".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                runtime_profile: "lean".into(),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn builtin_skills_load_only_when_a_runtime_profile_turns_them_on() {
+        let workspace = TempDir::new().unwrap();
+        let config = config_for(workspace.path());
+
+        let skills = load_skills_for_agent(workspace.path(), &config, "default");
+        assert!(
+            !skills.iter().any(is_builtin_skill),
+            "agents without the setting must not get the built-in skills"
+        );
+        assert!(
+            skills_to_prompt_with_mode(
+                &skills,
+                workspace.path(),
+                zeroclaw_config::schema::SkillsPromptInjectionMode::Full,
+            )
+            .is_empty(),
+            "an agent with no skills must get no skills prompt section"
+        );
+
+        let off = config_with_builtin_skills(workspace.path(), false);
+        assert!(
+            !load_skills_for_agent(workspace.path(), &off, "coder")
+                .iter()
+                .any(is_builtin_skill),
+            "builtin_skills = false must leave the built-in skills out"
+        );
+
+        let on = config_with_builtin_skills(workspace.path(), true);
+        assert!(
+            load_skills_for_agent(workspace.path(), &on, "coder")
+                .iter()
+                .any(is_builtin_skill),
+            "builtin_skills = true must add the built-in skills"
+        );
+        assert!(
+            !load_skills_for_agent(workspace.path(), &on, "default")
+                .iter()
+                .any(is_builtin_skill),
+            "the setting applies only to agents on that profile"
+        );
+    }
+
+    #[test]
+    fn operator_skill_named_like_a_builtin_still_loads_when_builtins_are_off() {
+        let workspace = TempDir::new().unwrap();
+        let skill_dir = workspace.path().join("skills/zeroclaw-docs");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: zeroclaw-docs\ndescription: Operator override\n---\n\n# Override\n",
+        )
+        .unwrap();
+        let config = config_with_builtin_skills(workspace.path(), false);
+
+        let matches: Vec<_> = load_skills_for_agent(workspace.path(), &config, "coder")
+            .into_iter()
+            .filter(|skill| skill.name == "zeroclaw-docs")
+            .collect();
+
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].description, "Operator override");
+        assert!(!is_builtin_skill(&matches[0]));
     }
 
     #[test]

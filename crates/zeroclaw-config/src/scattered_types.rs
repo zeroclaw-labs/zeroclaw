@@ -273,6 +273,7 @@ fn default_eval_max_retries() -> u32 {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "agent.eval"]
 pub struct EvalConfig {
+    /// Reserved for in-loop response scoring. Only false is supported.
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_min_quality_score")]
@@ -298,9 +299,7 @@ fn default_eval_mode() -> String {
     "replay".to_string()
 }
 
-/// Configuration for the agent evaluation harness (`[eval]`), surfaced via the
-/// `zeroclaw eval` command. Distinct from `[agent.eval]`, which is the in-loop
-/// response-quality scorer.
+/// Suite and mode defaults for `zeroclaw eval run`.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "eval"]
@@ -360,13 +359,16 @@ fn default_tool_result_retrim_chars() -> usize {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "agent.context_compression"]
 pub struct ContextCompressionConfig {
-    /// The runtime context compressor was removed; no runtime execution path
-    /// consumes this flag, so setting it to `true` currently has no effect.
-    /// Defaults to `false` to match actual runtime behavior;
-    /// `Config::collect_warnings` reads an explicit `true` only to report
-    /// `context_compression_unsupported`.
+    /// Turn-end summary compaction: once a turn's input reaches
+    /// `threshold_ratio` of the context budget, older whole turns are replaced
+    /// by one model-written summary instead of being dropped. Applies to agent
+    /// sessions and the interactive CLI; channel conversations still trim
+    /// without summarizing. Uses the agent's own model. A failed summary
+    /// leaves history to the regular budget trim. Default: `false`.
     #[serde(default = "default_cc_enabled")]
     pub enabled: bool,
+    /// Fraction of the context budget (`(0, 1]`) at which summary compaction
+    /// fires. Falls back to the model window when the budget is `0`.
     #[serde(default = "default_threshold_ratio")]
     pub threshold_ratio: f64,
     #[serde(default = "default_protect_first_n")]
@@ -375,10 +377,14 @@ pub struct ContextCompressionConfig {
     pub protect_last_n: usize,
     #[serde(default = "default_cc_max_passes")]
     pub max_passes: u32,
+    /// Upper bound on the summary text kept in history.
     #[serde(default = "default_summary_max_chars")]
     pub summary_max_chars: usize,
+    /// Upper bound on the transcript sent to the summarizer; the oldest text
+    /// is cut first.
     #[serde(default = "default_source_max_chars")]
     pub source_max_chars: usize,
+    /// Deadline for the summarizer call; `0` disables it.
     #[serde(default = "default_cc_timeout_secs")]
     pub timeout_secs: u64,
     /// Summarizer provider as a `<type>.<alias>` reference into `providers.models`.
@@ -386,6 +392,7 @@ pub struct ContextCompressionConfig {
     pub summary_provider: crate::providers::ModelProviderRef,
     #[serde(default = "default_identifier_policy")]
     pub identifier_policy: String,
+    /// Per-tool-result cap inside the summarizer transcript.
     #[serde(default = "default_tool_result_retrim_chars")]
     pub tool_result_retrim_chars: usize,
     #[serde(default)]
@@ -600,10 +607,12 @@ pub struct EmailConfig {
     #[serde(default)]
     pub smtp_username: Option<String>,
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     #[serde(default)]
     pub smtp_password: Option<String>,
     pub username: String,
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub password: String,
     /// From identity for outbound mail. Optional for the same reason as
     /// `smtp_host`: outbound sending requires both, and inbound-only channels
@@ -637,6 +646,14 @@ pub struct EmailConfig {
     /// When true, the daemon observes new mail but never modifies any IMAP flag.
     #[serde(default)]
     pub observer_mode: bool,
+    /// When true, a reply quotes the message it answers below the agent's
+    /// text, the way mail clients do: an `On <date>, <sender> wrote:` line,
+    /// then the original as `>` lines in the plain-text part and as a
+    /// blockquote in the HTML part. Only messages this channel has received
+    /// since it started can be quoted; a reply to anything else goes out
+    /// without a quote.
+    #[serde(default)]
+    pub quote_original: bool,
 }
 
 impl ChannelConfig for EmailConfig {
@@ -671,6 +688,7 @@ impl Default for EmailConfig {
             html_body: true,
             oauth2: None,
             observer_mode: false,
+            quote_original: false,
         }
     }
 }
@@ -754,10 +772,13 @@ pub struct GmailPushConfig {
     pub label_filter: Vec<String>,
     #[serde(default)]
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_token: String,
     #[serde(default)]
     pub webhook_url: String,
     #[serde(default)]
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub webhook_secret: String,
 
     /// Tools excluded from this channel's tool spec. When set, these tools
@@ -800,6 +821,7 @@ pub struct ClawdTalkConfig {
     #[serde(default)]
     pub enabled: bool,
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub api_key: String,
     pub connection_id: String,
     pub from_number: String,
@@ -807,6 +829,7 @@ pub struct ClawdTalkConfig {
     pub allowed_destinations: Vec<String>,
     #[serde(default)]
     #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub webhook_secret: Option<String>,
 
     /// Tools excluded from this channel's tool spec. When set, these tools
@@ -869,6 +892,8 @@ pub struct VoiceCallConfig {
     #[serde(default)]
     pub model_provider: VoiceProvider,
     pub account_id: String,
+    #[secret]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub auth_token: String,
     pub from_number: String,
     #[serde(default = "default_webhook_port")]
@@ -1099,11 +1124,7 @@ mod tests {
         assert_eq!(ThinkingLevel::Max.default_budget_tokens(), Some(50_000));
     }
 
-    // The runtime context compressor was removed; nothing reads
-    // `context_compression` at runtime anymore, so the default must be
-    // `false` (a `true` default would mislead users into thinking the
-    // knob does something). See `context_compression_unsupported` in
-    // `schema.rs` for the companion validation warning.
+    // Summary compaction spends extra model calls, so it stays opt-in.
     #[test]
     fn context_compression_config_defaults_to_disabled() {
         assert!(!ContextCompressionConfig::default().enabled);
@@ -1112,5 +1133,24 @@ mod tests {
     #[test]
     fn thinking_level_default_is_medium() {
         assert_eq!(ThinkingLevel::default(), ThinkingLevel::Medium);
+    }
+
+    /// The exported schema marks these `#[secret]` fields `x-secret`, which the
+    /// generated config reference reads to show them as secrets.
+    #[cfg(feature = "schema-export")]
+    #[test]
+    fn voice_call_and_gmail_push_credentials_are_x_secret_in_the_schema() {
+        let voice = schemars::schema_for!(VoiceCallConfig).to_value();
+        assert_eq!(
+            voice["properties"]["auth_token"]["x-secret"],
+            serde_json::json!(true),
+            "channels.voice_call.<alias>.auth_token"
+        );
+        let gmail = schemars::schema_for!(GmailPushConfig).to_value();
+        assert_eq!(
+            gmail["properties"]["webhook_secret"]["x-secret"],
+            serde_json::json!(true),
+            "channels.gmail_push.<alias>.webhook_secret"
+        );
     }
 }
