@@ -458,12 +458,13 @@ How daemon-held refresh grants work:
      ledger / CRL), which blocks the device's mutual-TLS handshake and deletes
      its refresh grant immediately.
   2. **Revoke the user or session at the IdP** (disable the user, end their SSO
-     or offline session, or revoke client sessions), which causes the next
-     refresh to fail closed and delete the grant within one access-token
-     lifetime.
+     or offline session, or revoke client sessions). The existing access token
+     expires on its own schedule; when the identity provider rejects the next
+     refresh, the daemon deletes the grant.
   Setting `device_refresh = false` or removing/repointing the `[oidc.<alias>]`
-  entry also durably fences, retires, and deletes existing grants for that
-  alias (re-enabling it later cannot resurrect retired grants). A device can
+  entry also durably fences and retires existing grants for that alias before
+  sweeping them (blocking use immediately, even if cleanup has not finished,
+  and ensuring re-enabling the provider later cannot resurrect retired grants). A device can
   delete its own grant via `auth/sign_out`, which commits local deletion first
   and then attempts RFC 7009 revocation when the issuer advertises a
   `revocation_endpoint`.
