@@ -73,24 +73,25 @@ pub(crate) async fn prepare_messages(
         {
             let mut remaining = message.content.as_str();
             let mut text = String::new();
-            while let Some(start) = remaining.find(PREFIX) {
-                let Some(end) = remaining[start + PREFIX.len()..].find(']') else {
+            while let Some((before, after)) = remaining.split_once(PREFIX) {
+                let Some((source, rest)) = after.split_once(']') else {
                     break;
                 };
-                let end = start + PREFIX.len() + end + 1;
-                text.push_str(&remaining[..start]);
-                let marker = &remaining[start..end];
-                let source = marker[PREFIX.len()..marker.len() - 1].trim();
-                match load_video(source, remaining_bytes).await {
+                text.push_str(before);
+                match load_video(source.trim(), remaining_bytes).await {
                     Ok(bytes) => {
                         remaining_bytes -= bytes.len();
                         result
                             .videos
                             .push(format!("{DATA_PREFIX}{}", STANDARD.encode(bytes)));
                     }
-                    Err(_) => text.push_str(marker),
+                    Err(_) => {
+                        text.push_str(PREFIX);
+                        text.push_str(source);
+                        text.push(']');
+                    }
                 }
-                remaining = &remaining[end..];
+                remaining = rest;
             }
             text.push_str(remaining);
             result.text = text;

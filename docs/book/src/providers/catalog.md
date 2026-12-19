@@ -691,6 +691,17 @@ model = "z-ai/glm-5.3"
 api_key = "..."
 ```
 
+**Inference.net**: slot `inference_net`. OpenAI-compatible endpoint
+`https://api.inference.net/v1` with bearer-token auth.
+`GET https://api.inference.net/v1/models` lists available model IDs without a
+key. Create a key at [inference.net/dashboard](https://inference.net/dashboard).
+
+```toml
+[providers.models.inference_net.default]
+model = "deepseek-v4.1-flash-1017"
+api_key = "..."
+```
+
 > Credentials come only from config (`api_key`) or the `--credential` override at run
 > time, these slots do **not** read a per-provider `*_API_KEY` environment variable.
 
