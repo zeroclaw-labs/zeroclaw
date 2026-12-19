@@ -1033,7 +1033,7 @@ pub struct ModelProviderConfig {
     /// Top-K sampling token limit (`>= 0`). Restricts next-token sampling to
     /// the `top_k` highest-probability tokens (`0` explicitly disables top-K
     /// filtering on backends such as llama.cpp and OpenRouter). Leave unset to
-    /// omit the field from requests — strict OpenAI endpoints reject unknown
+    /// omit the field from requests; strict OpenAI endpoints reject unknown
     /// sampling keys.
     #[tab(Advanced)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
