@@ -424,7 +424,7 @@ jobs:
     name: Clippy (x86_64-pc-windows-msvc, targeted)
     needs: [windows-clippy-tools-changes]
     if: ${{ !cancelled() && needs.windows-clippy-tools-changes.result == 'success' && needs.windows-clippy-tools-changes.outputs.run == 'true' }}
-    runs-on: windows-latest
+    runs-on: blacksmith-8vcpu-windows-2025
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -647,7 +647,7 @@ jobs:
     name: Check x86_64-pc-windows-msvc
     needs: [master-debounce, windows-required-changes]
     if: ${{ !cancelled() && needs.master-debounce.result != 'failure' && needs.windows-required-changes.result == 'success' && (needs.windows-required-changes.outputs.windows_root == 'true' || needs.windows-required-changes.outputs.windows_voice_wake == 'true') }}
-    runs-on: windows-latest
+    runs-on: blacksmith-8vcpu-windows-2025
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -727,7 +727,7 @@ jobs:
         with:
           toolchain: 1.98.0
           targets: x86_64-pc-windows-msvc
-      # Keep a recovery cache on this runner; do not assume the GitHub build
+      # Keep a recovery cache on this runner; do not assume the Windows build
       # cache's Rust environment hash matches. Only successful master pushes seed
       # it; PRs and merge-queue runs read without competing writes.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
