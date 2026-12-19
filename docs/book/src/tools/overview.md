@@ -421,3 +421,10 @@ The API rejects these requests with 423 and the editor explains that no change
 was saved. Change or remove the override in the daemon environment and restart
 the daemon before editing the alias. A rejected revocation leaves the effective
 grant unchanged; it does not revoke access.
+
+The editor also compares the saved alias with the daemon's admitted record
+immediately before persistence. If an operator rotated, removed or changed that
+alias directly in `config.toml`, the editor refuses the conflicting mutation with
+409 instead of restoring its stale in-memory value. Reload the daemon's
+configuration before editing that alias again. The comparison uses the existing
+pre-write snapshot; no credential values are returned in conflict responses.
