@@ -1,0 +1,526 @@
+//! Observe explicit edits to existing non-secret, numeric fields in a supervised
+//! installation. The authority owns the only runtime configuration. Keep just
+//! file identity, the last three numeric inputs and a digest of other settings.
+
+use crate::LiveConfigAuthority;
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use zeroclaw_config::live::ConfigRevision;
+use zeroclaw_config::schema::Config;
+
+const MAX_BYTES: u64 = 1024 * 1024;
+const FIELDS: [(&str, &str); 3] = [
+    ("pacing", "step_timeout_secs"),
+    ("scheduler", "max_tasks"),
+    ("scheduler", "max_concurrent"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    file: (u64, u64),
+    modified: (i64, i64),
+    changed: (i64, i64),
+    size: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Directory(u64, u64, u32);
+
+type Check<T> = Result<T, &'static str>;
+
+fn directory(path: &Path) -> Check<Directory> {
+    let meta = std::fs::symlink_metadata(path.parent().ok_or("missing config directory")?)
+        .map_err(|_| "unreadable config directory")?;
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+        return Err("unsafe config directory");
+    }
+    Ok(Directory(meta.dev(), meta.ino(), meta.uid()))
+}
+
+fn stamp(meta: &std::fs::Metadata, root: Directory) -> Check<Stamp> {
+    if !meta.is_file() || meta.uid() != root.2 || meta.nlink() != 1 || meta.mode() & 0o022 != 0 {
+        return Err("unsafe config file");
+    }
+    if meta.len() > MAX_BYTES {
+        return Err("oversized config file");
+    }
+    Ok(Stamp {
+        file: (meta.dev(), meta.ino()),
+        modified: (meta.mtime(), meta.mtime_nsec()),
+        changed: (meta.ctime(), meta.ctime_nsec()),
+        size: meta.len(),
+    })
+}
+
+fn identity(path: &Path, root: Directory) -> Check<Stamp> {
+    if directory(path)? != root {
+        return Err("config directory replaced");
+    }
+    stamp(
+        &std::fs::symlink_metadata(path).map_err(|_| "missing config file")?,
+        root,
+    )
+}
+
+// Hash the canonical TOML with only the values (not their keys) masked.
+// Adding/removing fields, editing a model or changing other configuration
+// therefore needs deliberate operator review. No secret resolvers run here.
+struct Sample {
+    remainder: [u8; 32],
+    values: [Option<u64>; FIELDS.len()],
+}
+
+impl Sample {
+    fn load(path: &Path, root: Directory, expected: Stamp) -> Check<Self> {
+        use cap_std::fs::OpenOptionsExt as _;
+        use std::io::Read;
+        let parent = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path.parent().ok_or("missing config directory")?)
+            .map_err(|_| "config directory open failed")?;
+        let meta = parent
+            .metadata()
+            .map_err(|_| "config directory stat failed")?;
+        if Directory(meta.dev(), meta.ino(), meta.uid()) != root || meta.mode() & 0o022 != 0 {
+            return Err("config directory replaced");
+        }
+        let mut options = cap_std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let file = cap_std::fs::Dir::from_std_file(parent)
+            .open_with(path.file_name().ok_or("missing config file")?, &options)
+            .map_err(|_| "config open failed")?
+            .into_std();
+        let metadata = || {
+            file.metadata()
+                .map_err(|_| "config stat failed")
+                .and_then(|m| stamp(&m, root))
+        };
+        if metadata()? != expected {
+            return Err("unstable config");
+        }
+        let mut text = String::new();
+        (&file)
+            .take(MAX_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|_| "config read failed")?;
+        if text.len() as u64 != expected.size || metadata()? != expected {
+            return Err("unstable config");
+        }
+        Self::parse(&text)
+    }
+
+    fn parse(text: &str) -> Check<Self> {
+        let mut table = toml::from_str::<toml::Table>(text).map_err(|_| "invalid TOML")?;
+        if table
+            .get("schema_version")
+            .and_then(toml::Value::as_integer)
+            != Some(i64::from(
+                zeroclaw_config::migration::CURRENT_SCHEMA_VERSION,
+            ))
+        {
+            return Err("current schema required");
+        }
+        let mut values = [None; FIELDS.len()];
+        for (i, (section, field)) in FIELDS.iter().copied().enumerate() {
+            if let Some(value) = table.get_mut(section).and_then(|s| s.get_mut(field)) {
+                let number = value
+                    .as_integer()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .filter(|&n| n > 0 && n <= u64::from(u32::MAX))
+                    .ok_or("invalid numeric setting")?;
+                values[i] = Some(number);
+                *value = toml::Value::Integer(0);
+            }
+        }
+        let masked = toml::to_string(&table).map_err(|_| "unsupported TOML")?;
+        Ok(Self {
+            remainder: Sha256::digest(masked.as_bytes()).into(),
+            values,
+        })
+    }
+
+    fn matches_live(&self, current: &Config) -> bool {
+        let installed = [
+            current.pacing.step_timeout_secs,
+            Some(current.scheduler.max_tasks as u64),
+            Some(current.scheduler.max_concurrent as u64),
+        ];
+        self.values.iter().enumerate().all(|(i, value)| {
+            let (section, field) = FIELDS[i];
+            value.is_none()
+                || *value == installed[i]
+                || current.prop_is_env_overridden(&format!("{section}.{field}"))
+        })
+    }
+}
+
+struct Observer {
+    path: PathBuf,
+    root: Directory,
+    seen: Stamp,
+    revision: ConfigRevision,
+    prior: Sample,
+}
+
+impl Observer {
+    fn arm(path: PathBuf, authority: &LiveConfigAuthority) -> Check<Self> {
+        let root = directory(&path)?;
+        let seen = identity(&path, root)?;
+        let sample = Sample::load(&path, root, seen)?;
+        let live = authority.live_handle();
+        let current = live.read();
+        if !sample.matches_live(&current) {
+            return Err("file differs at startup");
+        }
+        Ok(Self {
+            path,
+            root,
+            seen,
+            revision: current.revision(),
+            prior: sample,
+        })
+    }
+
+    async fn stamp(&self) -> Check<Stamp> {
+        let path = self.path.clone();
+        let root = self.root;
+        tokio::task::spawn_blocking(move || identity(&path, root))
+            .await
+            .map_err(|_| "config observation interrupted")?
+    }
+
+    async fn refresh(&mut self, authority: &LiveConfigAuthority, expected: Stamp) -> Check<()> {
+        use futures_util::FutureExt;
+        let path = self.path.clone();
+        let root = self.root;
+        let sample = tokio::task::spawn_blocking(move || Sample::load(&path, root, expected))
+            .await
+            .map_err(|_| "config read interrupted")??;
+        // A newer publication does not prove an unrelated change on disk
+        // came from that writer. Only a new generation can re-arm this digest.
+        if sample.remainder != self.prior.remainder {
+            return Err("unsupported or mixed edit");
+        }
+        let (config, revision) = authority.live_handle().snapshot_with_revision();
+        let mut candidate = Box::new(config);
+        let mut changed = false;
+        for (i, (section, field)) in FIELDS.iter().enumerate() {
+            if let Some(value) = sample.values[i]
+                && self.prior.values[i] != Some(value)
+            {
+                let key = format!("{section}.{field}");
+                if candidate.prop_is_env_overridden(&key) {
+                    return Err("environment owns setting");
+                }
+                if revision == self.revision {
+                    candidate
+                        .set_prop(&key, &value.to_string())
+                        .map_err(|_| "invalid setting")?;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            candidate.validate().map_err(|_| "validation failed")?;
+        }
+        if self.stamp().await? != expected {
+            return Err("unstable config");
+        }
+        // Finish all filesystem work before admission. If a writer holds the
+        // lock, resample after it finishes rather than queuing a stale value.
+        let commit = authority
+            .begin_config_commit()
+            .now_or_never()
+            .ok_or("writer busy")?
+            .map_err(|_| "generation closing")?;
+        if commit.published_revision() != revision {
+            return Err("writer busy");
+        }
+        if self.revision != revision && !sample.matches_live(&candidate) {
+            // Quarantine these readings. A later deliberate edit may proceed
+            // without replaying the value which lost to a concurrent writer.
+            self.revision = revision;
+            self.seen = expected;
+            self.prior = sample;
+            return Err("concurrent edit");
+        }
+        if changed {
+            let next = commit
+                .next_revision()
+                .map_err(|_| "no available revision")?;
+            commit
+                .publish(next, *candidate)
+                .map_err(|_| "config publication failed")?;
+        }
+        self.revision = commit.published_revision();
+        self.prior = sample;
+        self.seen = expected;
+        Ok(())
+    }
+}
+
+// Only supervise the file the daemon itself loaded. Arm before clients can
+// write. A rejected file stays on disk for the operator to repair.
+pub(super) async fn start(
+    authority: LiveConfigAuthority,
+    config: &Config,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if config.loaded_from.as_ref() != Some(&config.config_path) {
+        return None;
+    }
+    let path = config.config_path.clone();
+    let baseline = authority.clone();
+    let armed = tokio::task::spawn_blocking(move || Observer::arm(path, &baseline))
+        .await
+        .map_err(|_| "config observation interrupted")
+        .and_then(|result| result);
+    let mut observer = match armed {
+        Ok(observer) => observer,
+        Err(reason) => {
+            warn(reason);
+            return None;
+        }
+    };
+    Some(zeroclaw_spawn::spawn!(async move {
+        let mut rejected = None;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            let stamp = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                stamp = observer.stamp() => stamp,
+            };
+            if stamp == Ok(observer.seen) && authority.published_revision() == observer.revision {
+                rejected = None;
+                continue;
+            }
+            if rejected == Some((stamp, authority.published_revision())) {
+                continue;
+            }
+            // Only act on a stable replacement. A second edit resets the wait.
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+            let result = match stamp {
+                Ok(expected) => tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    result = observer.refresh(&authority, expected) => result,
+                },
+                Err(reason) => Err(reason),
+            };
+            match result {
+                Err("generation closing") => return,
+                Err("writer busy" | "unstable config") => continue,
+                _ => {}
+            }
+            rejected = result.err().map(|reason| {
+                warn(reason);
+                (stamp, authority.published_revision())
+            });
+        }
+    }))
+}
+
+fn warn(reason: &'static str) {
+    ::zeroclaw_log::record!(
+        WARN,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(serde_json::json!({"reason": reason})),
+        "Disk config change not applied. Review config.toml before requesting a daemon reload."
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONFIG: &str = "schema_version = 4\n[pacing]\nstep_timeout_secs = 45\n[scheduler]\nmax_tasks = 64\nmax_concurrent = 4\n";
+
+    fn fixture() -> (tempfile::TempDir, LiveConfigAuthority, Observer) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, CONFIG).unwrap();
+        let mut config = Config {
+            config_path: path.clone(),
+            data_dir: tmp.path().join("data"),
+            ..Config::default()
+        };
+        config.pacing.step_timeout_secs = Some(45);
+        let authority = LiveConfigAuthority::for_tests(config);
+        let observer = Observer::arm(path, &authority).unwrap();
+        (tmp, authority, observer)
+    }
+
+    #[tokio::test]
+    async fn disk_updates_commit_one_revision_and_refuse_mixed_or_removed_fields() {
+        let (_tmp, authority, mut watcher) = fixture();
+        let first = authority.published_revision();
+        for invalid in [
+            "schema_version = 4\n[pacing".to_string(),
+            CONFIG.replace("version = 4", "version = 3"),
+            CONFIG.replace("45", "-1"),
+            CONFIG.replace("45", "0"),
+            CONFIG.replace("45", "false"),
+            CONFIG.replace("45", "90").replace("max_tasks = 64", ""),
+            CONFIG.replace("45", "90") + "\n[scheduler.extra]\nkey = 7",
+        ] {
+            std::fs::write(&watcher.path, &invalid).unwrap();
+            let observed = identity(&watcher.path, watcher.root).unwrap();
+            assert!(
+                watcher.refresh(&authority, observed).await.is_err(),
+                "{invalid}"
+            );
+            assert_eq!(authority.published_revision(), first);
+            assert_eq!(
+                authority.snapshot_config().pacing.step_timeout_secs,
+                Some(45)
+            );
+            assert_eq!(std::fs::read_to_string(&watcher.path).unwrap(), invalid);
+        }
+        let edited = CONFIG
+            .replace("45", "90")
+            .replace("64", "20")
+            .replace("concurrent = 4", "concurrent = 2");
+        std::fs::write(&watcher.path, &edited).unwrap();
+        let observed = identity(&watcher.path, watcher.root).unwrap();
+        watcher.refresh(&authority, observed).await.unwrap();
+        watcher.refresh(&authority, observed).await.unwrap();
+        let latest = authority.snapshot_config();
+        assert_eq!(latest.scheduler.max_tasks, 20);
+        assert_eq!(latest.scheduler.max_concurrent, 2);
+        assert_eq!(latest.pacing.step_timeout_secs, Some(90));
+        assert_eq!(
+            authority.published_revision().sequence(),
+            first.sequence() + 1
+        );
+        assert_eq!(std::fs::read_to_string(&watcher.path).unwrap(), edited);
+    }
+
+    #[tokio::test]
+    async fn disk_updates_do_not_rearm_unsupported_data_after_another_writer() {
+        let (_tmp, authority, mut watcher) = fixture();
+        let original = watcher.revision;
+        let writer = authority.lock_config_writer().await;
+        std::fs::write(&watcher.path, CONFIG.replace("45", "30")).unwrap();
+        let stamp = identity(&watcher.path, watcher.root).unwrap();
+        assert_eq!(watcher.refresh(&authority, stamp).await, Err("writer busy"));
+        drop(writer);
+        assert_eq!(authority.published_revision(), original);
+        let newer = authority.publish_for_test(authority.snapshot_config());
+        let mixed = format!("{CONFIG}\n[gateway]\nport = 6300\n");
+        for input in [&mixed, &mixed.replace("45", "99")] {
+            std::fs::write(&watcher.path, input).unwrap();
+            let stamp = identity(&watcher.path, watcher.root).unwrap();
+            assert_eq!(
+                watcher.refresh(&authority, stamp).await,
+                Err("unsupported or mixed edit")
+            );
+        }
+        assert_eq!(authority.published_revision(), newer);
+        assert_eq!(
+            authority.snapshot_config().pacing.step_timeout_secs,
+            Some(45)
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_updates_refuse_stale_input_and_environment_owned_values() {
+        let (_tmp, authority, mut watcher) = fixture();
+        let previous = watcher.seen;
+        let replacement = watcher.path.with_extension("tmp");
+        std::fs::write(&replacement, CONFIG.replace("45", "90")).unwrap();
+        std::fs::rename(replacement, &watcher.path).unwrap();
+        assert!(Sample::load(&watcher.path, watcher.root, previous).is_err());
+        assert!(watcher.refresh(&authority, previous).await.is_err());
+        let observed = identity(&watcher.path, watcher.root).unwrap();
+        let mut newer = authority.snapshot_config();
+        newer.pacing.step_timeout_secs = Some(31);
+        let active = authority.publish_for_test(newer.clone());
+        assert!(watcher.refresh(&authority, observed).await.is_err());
+        assert_eq!(authority.published_revision(), active);
+        assert_eq!(
+            authority.snapshot_config().pacing.step_timeout_secs,
+            Some(31)
+        );
+        std::fs::write(&watcher.path, CONFIG.replace("45", "80")).unwrap();
+        let observed = identity(&watcher.path, watcher.root).unwrap();
+        watcher.refresh(&authority, observed).await.unwrap();
+        assert_eq!(
+            authority.snapshot_config().pacing.step_timeout_secs,
+            Some(80)
+        );
+        newer
+            .env_overridden_paths
+            .insert("pacing.step_timeout_secs".into());
+        let protected = LiveConfigAuthority::for_tests(newer);
+        let mut watcher = Observer::arm(watcher.path.clone(), &protected).unwrap();
+        std::fs::write(&watcher.path, CONFIG.replace("45", "85")).unwrap();
+        let observed = identity(&watcher.path, watcher.root).unwrap();
+        assert_eq!(
+            watcher.refresh(&protected, observed).await,
+            Err("environment owns setting")
+        );
+        std::fs::write(
+            &watcher.path,
+            CONFIG.replace("45", "80").replace("64", "32"),
+        )
+        .unwrap();
+        let observed = identity(&watcher.path, watcher.root).unwrap();
+        watcher.refresh(&protected, observed).await.unwrap();
+        assert_eq!(protected.snapshot_config().scheduler.max_tasks, 32);
+        assert_eq!(
+            protected.snapshot_config().pacing.step_timeout_secs,
+            Some(31)
+        );
+    }
+
+    #[test]
+    fn disk_updates_refuse_unsafe_inputs() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (tmp, _authority, watcher) = fixture();
+        let path = &watcher.path;
+        assert!(Sample::parse(&CONFIG.replace("version = 4", "version = 3")).is_err());
+        let mut other_owner = watcher.root;
+        other_owner.2 = other_owner.2.wrapping_add(1);
+        assert!(stamp(&std::fs::metadata(path).unwrap(), other_owner).is_err());
+        let mut other_directory = watcher.root;
+        other_directory.1 = other_directory.1.wrapping_add(1);
+        assert!(identity(path, other_directory).is_err());
+        let shared_dir = tmp.path().join("untrusted");
+        std::fs::create_dir(&shared_dir).unwrap();
+        std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(directory(&shared_dir.join("config.toml")).is_err());
+        let link = tmp.path().join("redirect");
+        symlink(path, &link).unwrap();
+        assert!(identity(&link, watcher.root).is_err());
+        assert!(identity(&tmp.path().join("missing"), watcher.root).is_err());
+        let alias = tmp.path().join("same");
+        std::fs::hard_link(path, &alias).unwrap();
+        assert!(identity(path, watcher.root).is_err());
+        let unsafe_file = tmp.path().join("writable");
+        std::fs::write(&unsafe_file, CONFIG).unwrap();
+        std::fs::set_permissions(&unsafe_file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(identity(&unsafe_file, watcher.root).is_err());
+        let large = tmp.path().join("large");
+        std::fs::File::create(&large)
+            .unwrap()
+            .set_len(MAX_BYTES + 1)
+            .unwrap();
+        assert!(identity(&large, watcher.root).is_err());
+    }
+}
