@@ -174,7 +174,7 @@ cli-memory-list-about = Lister les entrées de mémoire avec des filtres optionn
 cli-memory-get-about = Obtenir une entrée de mémoire spécifique par clé
 cli-memory-stats-about = Afficher les statistiques et l'état de santé du backend mémoire
 cli-memory-clear-about = Effacer les mémoires par catégorie, par clé, ou tout effacer
-cli-memory-clear-unsupported-backend = memory clear n'est pas pris en charge pour le backend en ajout seul '{$backend}' ; passez à un backend supprimable (sqlite, lucid ou postgres)
+cli-memory-clear-unsupported-backend = memory clear n'est pas pris en charge pour le backend en ajout seul '{$backend}' ; passez à un backend supprimable (sqlite ou postgres)
 cli-estop-status-about = Non appliqué : la commande est refusée
 cli-estop-resume-about = Non appliqué : la commande est refusée
 cli-models-refresh-about = Actualiser et mettre en cache les modèles du fournisseur
@@ -194,7 +194,13 @@ cli-sop-list-about = Lister les SOP (Procédures Opérationnelles Standard) char
 cli-sop-validate-about = Valider les définitions des SOP
 cli-sop-show-about = Afficher les détails d'une SOP
 cli-migrate-openclaw-about = Importer la mémoire d'un espace de travail OpenClaw vers cet espace de travail ZeroClaw
-cli-migrate-openclaw-qdrant-unsupported = Qdrant n’est actuellement pas pris en charge comme cible de migration OpenClaw. Définissez memory.backend sur sqlite, lucid ou markdown, puis réessayez.
+cli-migrate-openclaw-qdrant-unsupported = Qdrant n’est actuellement pas pris en charge comme cible de migration OpenClaw. Définissez memory.backend sur sqlite ou markdown, puis réessayez.
+cli-migrate-openclaw-target-agent = Agent : {$alias}
+cli-migrate-openclaw-agent-markdown-unsupported = --agent n’est pas pris en charge avec le backend de mémoire markdown
+cli-migrate-openclaw-agent-not-configured = L’agent '{$alias}' n’est pas configuré. Agents configurés : {$agents}
+cli-migrate-openclaw-no-agents = (aucun)
+cli-migrate-openclaw-agent-choice-required = Plusieurs agents sont configurés ({$agents}) ; passez --agent <alias> pour choisir celui qui reçoit la mémoire importée
+cli-migrate-openclaw-agent-backend-incompatible = L’agent '{$alias}' utilise le backend de mémoire {$backend} et ne peut pas lire la mémoire importée dans le stockage {$store} de l’installation. Choisissez un agent qui utilise le stockage de l’installation, ou modifiez agents.{$alias}.memory.backend avant la migration.
 cli-agent-long-about =
     Démarrer la boucle de l'agent IA.
 
@@ -418,6 +424,14 @@ channel-discord-component-expired = Ce bouton ou ce menu a expiré ou a déjà �
 channel-discord-approval-recorded = Votre décision a été enregistrée.
 channel-discord-delivery-failure-note-one = (note : je n'ai pas pu livrer {$count} fichier.)
 channel-discord-delivery-failure-note-many = (note : je n'ai pas pu livrer {$count} fichiers.)
+channel-discord-command-sent = Envoyé : `{ $command }`.
+command-clear-description = Effacer cette session de conversation
+command-new-description = Démarrer une nouvelle session de conversation
+command-stop-description = Annuler la tâche en cours
+command-model-description = Afficher ou changer le modèle actuel
+command-models-description = Lister les fournisseurs de modèles disponibles ou changer de fournisseur
+command-config-description = Afficher la configuration actuelle
+command-thinking-description = Afficher ou régler le niveau de raisonnement
 channel-whatsapp-web-delivery-failure-note-one = (note : je n'ai pas pu livrer {$count} pièce jointe multimédia WhatsApp.)
 channel-whatsapp-web-delivery-failure-note-many = (note : je n'ai pas pu livrer {$count} pièces jointes multimédias WhatsApp.)
 channel-signal-delivery-failure-note-one = (note : je n'ai pas pu livrer {$count} fichier.)
@@ -675,6 +689,8 @@ cli-quickstart-error-channel-bound = le canal `{$reference}` est déjà lié à 
 cli-quickstart-error-channel-required = le type de canal et l'alias sont requis
 cli-quickstart-error-channel-field-not-advertised = le champ de canal `{$field}` n'est pas disponible dans Quickstart
 cli-quickstart-error-channel-token-required = le jeton du bot Telegram est requis
+cli-quickstart-error-channel-credentials-required = le canal `{$reference}` nécessite `{$field}`
+cli-quickstart-error-matrix-auth-required = Matrix nécessite `access_token`, ou à la fois `user_id` et `password`
 cli-quickstart-error-webhook-secret-required = le secret partagé du webhook est requis
 cli-quickstart-error-webhook-port-conflict = le port webhook {$port} est déjà utilisé par le webhook activé `{$alias}` — chaque webhook activé doit avoir son propre port
 cli-quickstart-error-peer-group-name-required = le nom du groupe de pairs est requis
@@ -976,6 +992,9 @@ cli-config-retired-reason-tts-default = il n’y a pas de fournisseur TTS global
 cli-config-retired-reason-global-transcription = il n’y a pas de fournisseur de transcription global par défaut ; définissez plutôt `transcription_provider` sur chaque `[agents.<alias>]`
 cli-config-retired-reason-identity = l’identité se définit par agent ; déplacez-la vers `[agents.<alias>.identity]`
 cli-config-retired-reason-pairing-max-pending = la passerelle ne garde qu’un seul code d’appairage en attente à la fois, et émettre un nouveau code annule le précédent
+cli-config-retired-value-replaced = avertissement : la valeur obsolète de la clé de configuration `{$key}` de {$path} a été remplacée par `{$replacement}` : {$reason}
+cli-config-retired-reason-lucid = le backend mémoire Lucid a été supprimé ; ses mémoires se trouvent déjà dans le stockage SQLite que lit `memory.backend = "sqlite"`
+cli-config-retired-reason-lucid-backend = le backend mémoire Lucid a été supprimé ; il enregistrait chaque mémoire dans le stockage SQLite que lit `sqlite`, donc toutes sont conservées, et seuls les résultats de rappel issus de l’index Lucid externe n’apparaissent plus
 cli-config-migration-inferred-v3 = avertissement : {$path} n’a pas de `schema_version`, mais ses sections sont au format V3 ; il a donc été lu comme schéma V3 et migré à partir de là. Exécutez `zeroclaw config migrate` pour écrire le `schema_version` actuel dans le fichier.
 cli-config-env-override-retired = avertissement : `{$variable}` a été ignorée, car elle définit une clé de configuration obsolète : {$reason}
 cli-config-migration-pending = avertissement : ces modifications ne s’appliquent qu’à cette exécution. Lancez `zeroclaw config migrate` pour les écrire dans {$path}.
@@ -1148,6 +1167,9 @@ cli-channels-start-hint = Pour démarrer les canaux : zeroclaw channel start
 cli-channels-doctor-hint = Pour vérifier l'état :    zeroclaw channel doctor
 cli-channels-configure-hint = Pour configurer :      zeroclaw config set channels.<name>.<field>=<value>
 cli-models-set-ok = Modèle par défaut défini sur « { $model } » sur { $provider }.
+cli-models-set-context-window = Fenêtre de contexte réglée sur { $tokens } jetons, selon { $provider }.
+cli-models-set-context-window-removed = Impossible d'obtenir la fenêtre de contexte de « { $model } » auprès de { $provider } (non publiée par ce fournisseur, ou la requête a échoué). Le context_window du modèle précédent ({ $tokens } jetons) a été supprimé : la valeur de repli de ZeroClaw pour les fenêtres non configurées (au moins { $fallback } jetons) s'applique. Pour la régler : zeroclaw config set { $path } <tokens>
+cli-models-set-context-window-kept = Impossible d'obtenir la fenêtre de contexte de « { $model } » auprès de { $provider } (non publiée par ce fournisseur, ou la requête a échoué). context_window = { $tokens } jetons est conservé, car il est déjà inférieur ou égal à la valeur par défaut. Si ce modèle accepte davantage : zeroclaw config set { $path } <tokens>
 cli-models-status-current = Modèle par défaut : { $model } (fournisseur : { $provider })
 cli-models-status-none = Aucun modèle par défaut configuré.
 turn-interrupted-by-user = [interrompu par l'utilisateur]
@@ -1415,3 +1437,7 @@ channel-approval-opt-allow-always = Toujours autoriser
 channel-approval-opt-reject = Rejeter
 channel-approval-opt-reject-with-edit = Rejeter avec modification
 tool-git-operations-error-docker-runtime-write-unsupported = Les commandes d’écriture Git ne sont pas disponibles avec l’environnement d’exécution Docker, car elles ne peuvent pas être confinées à son conteneur.
+
+# Generated with the official Fluent fill workflow for channel turn progress.
+channel-runtime-task-deadline = ⚠️ La tâche a atteint son délai de traitement. Certaines actions ont peut-être été effectuées ; vérifiez leur état avant de réessayer.
+channel-runtime-still-working = Traitement de votre demande toujours en cours ({ $seconds } secondes écoulées). Aucun résultat final pour l'instant.

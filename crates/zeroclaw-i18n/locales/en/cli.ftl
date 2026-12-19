@@ -196,7 +196,7 @@ cli-memory-get-about = Get a specific memory entry by key
 cli-memory-stats-about = Show memory backend statistics and health
 cli-memory-clear-about = Clear memories by category, by key, or clear all
 cli-memory-clear-long-about = Clear memories by category, by key, or clear all. On SQLite, a batch clear includes matching entries on every page.
-cli-memory-clear-unsupported-backend = memory clear is unsupported for append-only backend '{$backend}'; switch to a deletable backend (sqlite, lucid, or postgres)
+cli-memory-clear-unsupported-backend = memory clear is unsupported for append-only backend '{$backend}'; switch to a deletable backend (sqlite or postgres)
 
 cli-estop-status-about = Not enforced: refuses to run
 cli-estop-resume-about = Not enforced: refuses to run
@@ -223,7 +223,13 @@ cli-sop-validate-about = Validate SOP definitions
 cli-sop-show-about = Show details of an SOP
 
 cli-migrate-openclaw-about = Import memory from an OpenClaw workspace into this ZeroClaw workspace
-cli-migrate-openclaw-qdrant-unsupported = Qdrant is not currently supported as an OpenClaw migration target. Set memory.backend to sqlite, lucid, or markdown and retry.
+cli-migrate-openclaw-qdrant-unsupported = Qdrant is not currently supported as an OpenClaw migration target. Set memory.backend to sqlite or markdown and retry.
+cli-migrate-openclaw-target-agent = Agent:  {$alias}
+cli-migrate-openclaw-agent-markdown-unsupported = --agent is not supported with the markdown memory backend
+cli-migrate-openclaw-agent-not-configured = Agent '{$alias}' is not configured. Configured agents: {$agents}
+cli-migrate-openclaw-no-agents = (none)
+cli-migrate-openclaw-agent-choice-required = Several agents are configured ({$agents}); pass --agent <alias> to choose which one receives the imported memory
+cli-migrate-openclaw-agent-backend-incompatible = Agent '{$alias}' uses the {$backend} memory backend and cannot read memory imported into the install-wide {$store} store. Choose an agent that uses the install-wide store, or change agents.{$alias}.memory.backend before migrating.
 
 cli-agent-long-about =
     Start the AI agent loop.
@@ -468,6 +474,14 @@ channel-discord-component-expired = This button or menu has expired or was alrea
 channel-discord-approval-recorded = Your decision has been recorded.
 channel-discord-delivery-failure-note-one = (note: I couldn't deliver {$count} file.)
 channel-discord-delivery-failure-note-many = (note: I couldn't deliver {$count} files.)
+channel-discord-command-sent = Sent `{ $command }`.
+command-clear-description = Clear this conversation session
+command-new-description = Start a new conversation session
+command-stop-description = Cancel the current in-flight task
+command-model-description = Show or switch the current model
+command-models-description = List available model providers or switch provider
+command-config-description = Show current configuration
+command-thinking-description = Show or set the reasoning effort
 channel-whatsapp-web-delivery-failure-note-one = (note: I could not deliver {$count} WhatsApp media attachment.)
 channel-whatsapp-web-delivery-failure-note-many = (note: I could not deliver {$count} WhatsApp media attachments.)
 channel-signal-delivery-failure-note-one = (note: I couldn't deliver {$count} file.)
@@ -655,6 +669,8 @@ cli-sop-location = {"  "}Location:       {$value}
 cli-sop-triggers = {"  "}Triggers:
 cli-sop-steps = {"  "}Steps:
 cli-sop-step-tools = Tools: {$tools}
+cli-sop-workshop-description = Description for a generated SOP. Required only when manifest_toml is missing or blank.
+cli-sop-workshop-manifest = Complete SOP.toml content for propose. Leave this blank or omit it to generate a manual trigger from sop_name and description.
 
 # ── memory (zeroclaw memory) ──
 cli-memory-reindex-about = Rebuild memory indexes and fill missing embeddings
@@ -828,6 +844,8 @@ cli-quickstart-error-channel-bound = channel `{$reference}` is already bound to 
 cli-quickstart-error-channel-required = channel type and alias are required
 cli-quickstart-error-channel-field-not-advertised = channel field `{$field}` is not available in Quickstart
 cli-quickstart-error-channel-token-required = Telegram bot token is required
+cli-quickstart-error-channel-credentials-required = channel `{$reference}` requires `{$field}`
+cli-quickstart-error-matrix-auth-required = Matrix requires `access_token`, or both `user_id` and `password`
 cli-quickstart-error-webhook-secret-required = Webhook shared secret is required
 cli-quickstart-error-webhook-port-conflict = webhook port {$port} is already used by enabled webhook `{$alias}` — each enabled webhook needs its own port
 cli-quickstart-error-peer-group-name-required = peer-group name is required
@@ -1073,6 +1091,7 @@ cli-config-initialized-sections = Initialized {$count} section(s) with defaults:
 cli-config-schema-current = Config already at current schema version.
 cli-config-applied-ops = Applied {$count} operation(s):
 cli-config-patch-notice-flush-failed = Config patch was saved, but its notice could not be flushed
+cli-config-patch-log-unconfirmed = Config patch was saved, but the trace log could not be confirmed complete
 cli-plugins-none = No plugins installed.
 cli-plugins-installed = Installed plugins:
 cli-plugin-catalog-heading = Plugins:
@@ -1155,6 +1174,9 @@ cli-config-retired-reason-tts-default = there is no global default TTS provider;
 cli-config-retired-reason-global-transcription = there is no global default transcription provider; set `transcription_provider` on each `[agents.<alias>]` instead
 cli-config-retired-reason-identity = identity is set per agent; move it to `[agents.<alias>.identity]`
 cli-config-retired-reason-pairing-max-pending = the gateway keeps one pending pairing code at a time, and issuing a new code cancels the previous one
+cli-config-retired-value-replaced = warning: replaced the retired value of config key `{$key}` in {$path} with `{$replacement}`: {$reason}
+cli-config-retired-reason-lucid = the Lucid memory backend was removed; its memories are already in the SQLite store that `memory.backend = "sqlite"` reads
+cli-config-retired-reason-lucid-backend = the Lucid memory backend was removed; it stored every memory in the SQLite store that `sqlite` reads, so they are all kept, and only recall results that came from the external Lucid index stop appearing
 cli-config-migration-inferred-v3 = warning: {$path} has no `schema_version`, but its sections are in the V3 format, so it was read as schema V3 and migrated from there. Run `zeroclaw config migrate` to write the current `schema_version` into the file.
 cli-config-env-override-retired = warning: ignored `{$variable}`, which sets a retired config key: {$reason}
 cli-config-migration-pending = warning: these changes apply to this run only. Run `zeroclaw config migrate` to write them to {$path}.
@@ -1300,22 +1322,62 @@ cli-auth-codex-refresh-reused = This OpenAI Codex refresh token was already used
 cli-auth-removed = Removed auth profile {$provider}:{$profile}
 cli-auth-not-found = Auth profile not found: {$provider}:{$profile}
 cli-auth-xai-imported = Imported xAI auth profile from {$path}
+cli-auth-gemini-imported = Imported Gemini auth profile from {$path}
+cli-auth-gemini-device-code-started = Google/Gemini device-code login started.
+cli-auth-gemini-open-oauth-url = Open this Google/Gemini OAuth URL in your browser and authorize access:
+cli-auth-gemini-no-pending-login = No pending Gemini login found. Run `zeroclaw auth login --model-provider gemini` first.
+cli-auth-gemini-per-user-quota-no-device-code = Gemini `per_user_quota` OAuth requires the browser PKCE + RFC 9449 DPoP flow (Google's device-code grant does not support DPoP key binding). Run `zeroclaw auth login --model-provider gemini --profile {$profile}` without `--device-code`, or use `zeroclaw auth paste-redirect --model-provider gemini --profile {$profile}` on headless hosts.
+cli-auth-gemini-missing-alias-config =
+    Gemini OAuth requires `oauth_client_id` on `[providers.models.gemini.{$profile}]`.
+    Configure a Google-allowlisted Desktop OAuth client for the personal Ultra pilot:
+      zeroclaw config set providers.models.gemini.{$profile}.auth_mode o_auth
+      zeroclaw config set providers.models.gemini.{$profile}.oauth_mode per_user_quota
+      zeroclaw config set providers.models.gemini.{$profile}.oauth_client_id <client-id>
+    Or import an existing credentials file:
+      zeroclaw auth login --model-provider gemini --profile {$profile} --import ~/.gemini/oauth_creds.json
+cli-auth-gemini-missing-client-id = Gemini OAuth requires `oauth_client_id` on `[providers.models.gemini.{$profile}]`. Set it with `zeroclaw config set providers.models.gemini.{$profile}.oauth_client_id <client-id>`, or import existing credentials with `--import <path>`.
+cli-auth-gemini-code-assist-missing-secret = Gemini Code Assist OAuth requires `oauth_client_secret` on `[providers.models.gemini.{$profile}]`. For personal Google AI Ultra OAuth (public PKCE+DPoP client), set `oauth_mode = "per_user_quota"`.
+cli-auth-gemini-import-read-failed = Failed to read Gemini auth import file {$path}
+cli-auth-gemini-import-parse-failed = Failed to parse Gemini auth import file {$path}
+cli-auth-gemini-import-missing-access-token = Gemini auth file {$path} is missing a non-empty `access_token`
+cli-auth-gemini-import-missing-client-id = Gemini auth file {$path} includes a `refresh_token` but has no `client_id` (nor ID token `aud`/`azp`), and `[providers.models.gemini.{$profile}]` has no `oauth_client_id` configured. Include `client_id` in the imported file or set `providers.models.gemini.{$profile}.oauth_client_id` first.
+cli-auth-gemini-import-invalid-dpop-key = Invalid `dpop_private_key_pkcs8` in Gemini auth import file
+cli-auth-gemini-import-missing-dpop-key = Gemini auth file {$path} declares `token_type: DPoP` but is missing a non-empty `dpop_private_key_pkcs8` private key.
+cli-auth-gemini-import-invalid-expiry-date = Invalid `expiry_date` timestamp ({$timestamp}) in Gemini auth import file {$path}
+cli-auth-gemini-import-invalid-expiry-rfc3339 = Invalid RFC 3339 expiry ({$value}) in Gemini auth import file {$path}
 cli-auth-gemini-personal-account-warning =
     ================================================================================
-    WARNING: PERSONAL GOOGLE ACCOUNTS DO NOT WORK WITH THIS LOGIN
+    WARNING: PERSONAL GOOGLE ACCOUNTS DO NOT WORK WITH CODE ASSIST LOGIN
     ================================================================================
     Google stopped serving Gemini Code Assist to Google AI free, Pro, and Ultra
     accounts on June 18, 2026, and suspends accounts that use a consumer Google
-    login from third-party tools such as ZeroClaw. Do not sign in with a personal
-    Google account here.
+    login against Code Assist from third-party tools. Do not sign in with a
+    personal Google account in `code_assist` mode.
 
     Continue only with your own Google Cloud OAuth client and an account licensed
     for Gemini Code Assist Standard or Enterprise.
 
-    For everything else, use one of:
+    For personal Google AI Ultra accounts in Google's 30-day third-party coding
+    agent pilot, set `oauth_mode = "per_user_quota"` with an allowlisted Desktop
+    OAuth `oauth_client_id`, or use one of:
       - providers.models.gemini.<alias> with an API key
       - providers.models.antigravity_cli.<alias> with a Gemini API key, Agent
         Platform, or Gemini Enterprise
+    ================================================================================
+cli-auth-gemini-per-user-quota-notice =
+    ================================================================================
+    GEMINI PERSONAL OAUTH (GOOGLE AI ULTRA 30-DAY PILOT — PER-USER QUOTA)
+    ================================================================================
+    This login requests the `generative-language.peruserquota` scope using PKCE
+    and RFC 9449 DPoP device-bound tokens, routing requests through
+    `POST /v1beta/interactions:createPerUserQuota`.
+
+    Requirements & Terms:
+      - Requires a Google-allowlisted Desktop OAuth `oauth_client_id`.
+      - Requires an eligible personal Google AI Ultra subscription.
+      - Pilot requests draw from a separate monthly third-party allowance and are
+        governed by Google's Unpaid Services data terms (prompts/code may be used
+        to improve models; do not route confidential enterprise code here).
     ================================================================================
 cli-auth-xai-device-code-started = xAI device-code login started.
 cli-auth-oauth-visit = Visit: {$uri}
@@ -1377,6 +1439,9 @@ cli-channels-configure-hint = To configure:      zeroclaw config set channels.<n
 cli-channels-delivery-disabled = [channels.{$table}.{$alias}] is disabled; set enabled = true to deliver
 
 cli-models-set-ok = Default model set to "{ $model }" on { $provider }.
+cli-models-set-context-window = Context window set to { $tokens } tokens, as reported by { $provider }.
+cli-models-set-context-window-removed = Could not get a context window for "{ $model }" from { $provider } (not published by this provider, or the lookup failed). The previous model's context_window ({ $tokens } tokens) was removed, so ZeroClaw's unconfigured-window fallback (at least { $fallback } tokens) applies. To set it: zeroclaw config set { $path } <tokens>
+cli-models-set-context-window-kept = Could not get a context window for "{ $model }" from { $provider } (not published by this provider, or the lookup failed). Kept context_window = { $tokens } tokens, since it is already at or below the default. If this model allows more: zeroclaw config set { $path } <tokens>
 cli-models-status-current = Default model: { $model } (provider: { $provider })
 cli-models-status-none = No default model configured.
 
@@ -1453,7 +1518,7 @@ channel-runtime-conversation-busy = This conversation has too many pending messa
 channel-runtime-model-empty = Model ID cannot be empty. Use `/model <model-id>`.
 channel-runtime-model-switched = Model switched to `{ $model }` (model_provider: `{ $provider }`). Context preserved.
 channel-runtime-agent-scope-rejected = Sender `{ $sender }` is not authorized for `/model --agent` on agent `{ $agent }`. Use `/model --user { $model }` for a session-only override, or ask an admin to mark a peer group `admin_for_agent_scope = true` with you as a member.
-channel-runtime-request-timeout = ⚠️ Request timed out while waiting for the model. Please try again.
+channel-runtime-task-deadline = ⚠️ The task reached its processing deadline. Some actions may have completed; verify their state before retrying.
 channel-runtime-no-reply-refused = 🚫 I can't help with that request.
 channel-runtime-no-reply-failed = ⚠️ I couldn't complete that request.
 channel-runtime-current-model-status =
@@ -1853,6 +1918,7 @@ cli-sop-run-unavailable = SOP run unavailable in this session.
 cli-sop-step-owner-principal-mismatch = SOP step refused: this run belongs to a different principal than the one this turn's capabilities act for.
 cli-sop-step-owner-memory-unavailable = SOP step failed: the memory of this run's owner is unavailable ({ $error }).
 
+channel-runtime-still-working = Still working on your request ({ $seconds } seconds elapsed). No final result yet.
 turn-loop-detected = Repeated tool calls were stopped. Completed work is retained; unresolved actions remain pending.
 
 turn-loop-repeat-refused = Refused repeated tool { $tool } before execution after { $repeats } identical calls. Stop retrying and report completed, failed and pending work.
@@ -1886,3 +1952,4 @@ cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
 cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
+cli-log-flush-at-exit-failed = warning: the trace log may be missing events: {$error}

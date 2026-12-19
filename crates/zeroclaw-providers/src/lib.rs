@@ -1195,7 +1195,7 @@ fn gpt5_minor_version(id: &str) -> Option<u32> {
     let digits = rest
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(rest.len());
-    rest[..digits].parse().ok()
+    rest.get(..digits)?.parse().ok()
 }
 
 /// Format an error including its full source chain and sanitize the result.

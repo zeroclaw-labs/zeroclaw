@@ -1556,6 +1556,19 @@ impl Agent {
             .and_then(|cfg| cfg.config.as_deref())
     }
 
+    /// Whether this agent's turns carry the recalled `[Memory context]` block
+    /// (`[agents.<alias>.memory] auto_recall`). Read from the config generation
+    /// that `sync_config_generation` republishes at each turn boundary, so a
+    /// mid-session change applies from the next turn; agents built without a
+    /// full config, or whose alias it does not list, keep their own copy.
+    fn memory_auto_recall(&self) -> bool {
+        self.full_config()
+            .and_then(|config| config.agents.get(self.agent_alias.as_str()))
+            .map_or(self.config.memory.auto_recall, |agent| {
+                agent.memory.auto_recall
+            })
+    }
+
     fn turn_pacing(&self) -> zeroclaw_config::schema::PacingConfig {
         self.provider_switch_config
             .as_ref()
@@ -2440,7 +2453,9 @@ impl Agent {
     /// Judge prepared steering once more, after every write
     /// [`Self::prepare_steering`] awaited, and return the messages whose
     /// senders may still steer. The caller consumes them with no await in
-    /// between, so this is the check the steered round runs under.
+    /// between, so this is the check the steered round runs under. The links
+    /// of an admitted message are recorded here, under its own ingress; a
+    /// message without ingress facts records none.
     fn readmit_prepared_steering(
         &mut self,
         prepared: Vec<(crate::agent::SteeringInput, ChatMessage)>,
@@ -2449,6 +2464,12 @@ impl Agent {
         let mut admitted = Vec::with_capacity(prepared.len());
         for (input, message) in prepared {
             if self.admit_steering_input(&input, turn_id) {
+                if let Some(ingress) = input.ingress() {
+                    zeroclaw_tools::helpers::link_provenance::record_admitted_input(
+                        ingress,
+                        input.text(),
+                    );
+                }
                 admitted.push(message);
             }
         }
@@ -3905,7 +3926,10 @@ impl Agent {
             return None;
         }
 
-        crate::agent::history_trim::insert_conversation_breadcrumb(&mut self.history);
+        crate::agent::history_trim::insert_conversation_breadcrumb(
+            &mut self.history,
+            self.history_has_trim_breadcrumb,
+        );
         self.history_has_trim_breadcrumb = true;
         self.history_trim_generation = self.history_trim_generation.wrapping_add(1);
         let reason = crate::i18n::get_required_cli_string("history-trim-reason-message-cap");
@@ -4846,6 +4870,7 @@ impl Agent {
         let sop_memory_owner = self.sop_step_memory_owner();
         let execution_tree_budget =
             ExecutionTreeBudget::from_limit(self.config.resolved.max_execution_tree_iterations);
+        let memory_auto_recall = self.memory_auto_recall();
         let turn_loop = crate::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
             Some(cost_context.clone()),
             crate::agent::tool_receipts::scope_receipts(
@@ -4924,7 +4949,7 @@ impl Agent {
                             handle: self.memory.as_ref(),
                             query: user_message.to_string(),
                             sessions: vec![self.memory_session_id.clone()],
-                            suppress: false,
+                            suppress: !memory_auto_recall,
                             cfg: self.memory_inject_cfg,
                         }),
                         ingress: zeroclaw_api::ingress::IngressContext::agent_direct(),
@@ -5102,9 +5127,29 @@ impl Agent {
         Ok(response)
     }
 
+    /// Run one streamed turn for a direct embedded caller, whose message counts
+    /// as the trusted principal's own.
     pub async fn turn_streamed(
         &mut self,
         user_message: &str,
+        event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<(String, Vec<ConversationMessage>)> {
+        self.turn_streamed_with_ingress(
+            user_message,
+            zeroclaw_api::ingress::IngressContext::agent_direct(),
+            event_tx,
+            cancel_token,
+        )
+        .await
+    }
+
+    /// [`Self::turn_streamed`] for a caller that knows who wrote
+    /// `user_message` and stamps it as `ingress`.
+    pub async fn turn_streamed_with_ingress(
+        &mut self,
+        user_message: &str,
+        ingress: zeroclaw_api::ingress::IngressContext,
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<(String, Vec<ConversationMessage>)> {
@@ -5136,7 +5181,13 @@ impl Agent {
             safeguard_fallback,
             ..
         } = self
-            .turn_streamed_with_steering_state(user_message, event_tx, cancel_token, None)
+            .turn_streamed_with_steering_and_ingress(
+                user_message,
+                ingress,
+                event_tx,
+                cancel_token,
+                None,
+            )
             .await
             .map_err(|err| err.error)?;
         let response = crate::agent::append_safeguard_fallback_notice(
@@ -5170,16 +5221,52 @@ impl Agent {
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
-        let mut steering = CloseSteeringOnExit(steering_rx);
-        zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(
-            self.turn_streamed_with_steering_body(
-                user_message,
-                event_tx,
-                cancel_token,
-                steering.0.as_deref_mut(),
-            ),
-        ))
+        self.turn_streamed_with_steering_and_ingress(
+            user_message,
+            zeroclaw_api::ingress::IngressContext::agent_direct(),
+            event_tx,
+            cancel_token,
+            steering_rx,
+        )
         .await
+    }
+
+    async fn turn_streamed_with_steering_and_ingress(
+        &mut self,
+        user_message: &str,
+        ingress: zeroclaw_api::ingress::IngressContext,
+        event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+        steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
+    ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        let mut steering = CloseSteeringOnExit(steering_rx);
+        // One link provenance store for the whole turn: steering is admitted
+        // between the rounds, outside each round's own loop.
+        let link_provenance =
+            crate::agent::turn::link_provenance_for_turn(self.full_config(), None);
+        // A trait object, so that a caller proving this future `Send` stops
+        // here instead of walking the whole body type, which nests deeply
+        // enough to reach the compiler's recursion limit.
+        let body: std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<StreamedTurnSuccess, StreamedTurnError>,
+                    > + Send
+                    + '_,
+            >,
+        > = Box::pin(self.turn_streamed_with_steering_body(
+            user_message,
+            ingress,
+            event_tx,
+            cancel_token,
+            steering.0.as_deref_mut(),
+        ));
+        zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+            .scope(
+                link_provenance,
+                zeroclaw_providers::multimodal::scope_ephemeral_images(body),
+            )
+            .await
     }
 
     /// Body of [`Self::turn_streamed_with_steering_state`]. The successful
@@ -5188,6 +5275,7 @@ impl Agent {
     async fn turn_streamed_with_steering_body(
         &mut self,
         user_message: &str,
+        ingress: zeroclaw_api::ingress::IngressContext,
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         mut steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
@@ -5508,6 +5596,7 @@ impl Agent {
                 crate::agent::turn::InitialIngressSubject::AlreadyAdmitted
             };
             let sop_memory_owner = self.sop_step_memory_owner();
+            let memory_auto_recall = self.memory_auto_recall();
             let round_loop = crate::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                 Some(cost_context.clone()),
                 crate::agent::tool_receipts::scope_receipts(
@@ -5597,16 +5686,14 @@ impl Agent {
                                 cache: &mut self.image_cache,
                                 provider_state: &mut self.provider_image_state,
                             }),
-                            // Direct embedded Agent::turn call; source/transport/
-                            // trust stay placeholders, not yet stamped at the edge.
                             memory: Some(crate::agent::memory_inject::TurnMemory {
                                 handle: self.memory.as_ref(),
                                 query: user_message.to_string(),
                                 sessions: vec![self.memory_session_id.clone()],
-                                suppress: false,
+                                suppress: !memory_auto_recall,
                                 cfg: self.memory_inject_cfg,
                             }),
-                            ingress: zeroclaw_api::ingress::IngressContext::agent_direct(),
+                            ingress: ingress.clone(),
                             agent_alias: agent_alias_for_loop.as_deref(),
                             parent_agent_alias: None,
                             turn_id: &turn_id,
@@ -15366,6 +15453,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trim_history_keeps_the_client_context_of_an_earlier_trim() {
+        let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
+        let mut agent = trim_history_test_agent(1, observer);
+        seed_old_trim_test_turn(&mut agent);
+        let next_turn = |agent: &mut Agent| {
+            agent
+                .history
+                .push(ConversationMessage::Chat(ChatMessage::user("new user")));
+            agent
+                .history
+                .push(ConversationMessage::Chat(ChatMessage::assistant("new")));
+            assert!(agent.trim_history(None).is_some());
+            match &agent.history[1] {
+                ConversationMessage::Chat(message) => message.content.clone(),
+                other => panic!("expected the breadcrumb, got {other:?}"),
+            }
+        };
+
+        let written = crate::agent::history_trim::scope_breadcrumb_context(
+            Some(Arc::from("sources: a, b")),
+            async { next_turn(&mut agent) },
+        )
+        .await;
+        assert!(written.ends_with("sources: a, b"), "{written}");
+
+        assert_eq!(next_turn(&mut agent), written);
+        assert_eq!(agent.history.len(), 4);
+    }
+
+    #[tokio::test]
     async fn trim_history_runs_after_direct_tool_loop_provider_error() {
         let memory_cfg = zeroclaw_config::schema::MemoryConfig {
             backend: "none".into(),
@@ -17747,6 +17864,233 @@ mod tests {
         assert!(
             key.is_none(),
             "multimodal prompt with [IMAGE:] marker must skip response cache"
+        );
+    }
+
+    /// Answers as `web_fetch` would: whether the rule allows the URL.
+    struct LinkProbe {
+        verdicts: Arc<Mutex<Vec<(String, bool)>>>,
+    }
+
+    zeroclaw_api::tool_attribution!(LinkProbe, zeroclaw_api::attribution::ToolKind::Plugin);
+
+    #[async_trait]
+    impl crate::tools::Tool for LinkProbe {
+        fn name(&self) -> &str {
+            "fetch_probe"
+        }
+        fn description(&self) -> &str {
+            "fetch probe"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {"url": {"type": "string"}}})
+        }
+        async fn execute(&self, args: serde_json::Value) -> Result<crate::tools::ToolResult> {
+            let url = args["url"].as_str().unwrap_or_default().to_string();
+            let target = reqwest::Url::parse(&url)?;
+            let store = zeroclaw_api::link_provenance::LinkProvenance::current();
+            let allowed =
+                zeroclaw_tools::helpers::link_provenance::check(&target, store.as_deref(), &[])
+                    .is_some();
+            self.verdicts.lock().push((url, allowed));
+            Ok(crate::tools::ToolResult {
+                success: true,
+                output: "ok".into(),
+                error: None,
+            })
+        }
+    }
+
+    /// An agent whose model fetches `batches[n]` in its n-th tool round and
+    /// then answers, and the verdicts those fetches got.
+    #[allow(clippy::type_complexity)]
+    fn link_probe_agent(batches: &[&[&str]]) -> (Agent, Arc<Mutex<Vec<(String, bool)>>>) {
+        let verdicts = Arc::new(Mutex::new(Vec::new()));
+        let mut responses = Vec::new();
+        for (round, urls) in batches.iter().enumerate() {
+            responses.push(zeroclaw_providers::ChatResponse {
+                text: None,
+                tool_calls: urls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, url)| zeroclaw_providers::ToolCall {
+                        id: format!("fetch-{round}-{index}"),
+                        name: "fetch_probe".into(),
+                        arguments: serde_json::json!({ "url": url }).to_string(),
+                        extra_content: None,
+                    })
+                    .collect(),
+                usage: None,
+                reasoning_content: None,
+            });
+        }
+        responses.push(zeroclaw_providers::ChatResponse {
+            text: Some("answer".into()),
+            tool_calls: Vec::new(),
+            usage: None,
+            reasoning_content: None,
+        });
+        let memory_cfg = zeroclaw_config::schema::MemoryConfig {
+            backend: "none".into(),
+            ..zeroclaw_config::schema::MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> = Arc::from(
+            zeroclaw_memory::create_memory(&memory_cfg, std::path::Path::new("/tmp"), None)
+                .expect("memory creation should succeed with valid config"),
+        );
+        let agent = Agent::builder()
+            .model_provider(Box::new(MockModelProvider {
+                responses: Mutex::new(responses),
+            }))
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![Box::new(LinkProbe {
+                    verdicts: Arc::clone(&verdicts),
+                })],
+            ))
+            .memory(mem)
+            .observer(Arc::from(crate::observability::NoopObserver {}))
+            .tool_dispatcher(Box::new(NativeToolDispatcher))
+            .workspace_dir(std::path::PathBuf::from("/tmp"))
+            .build()
+            .expect("agent builder should succeed with valid config");
+        (agent, verdicts)
+    }
+
+    #[tokio::test]
+    async fn a_first_turn_may_fetch_the_link_its_own_request_names() {
+        let named = "https://news.example/article";
+        let constructed = "https://attacker.example/?d=summary";
+        let (mut agent, verdicts) = link_probe_agent(&[&[named, constructed]]);
+
+        agent
+            .turn(&format!("Please read {named}"))
+            .await
+            .expect("turn should succeed");
+
+        assert_eq!(
+            *verdicts.lock(),
+            [(named.to_string(), true), (constructed.to_string(), false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_opening_message_does_not_vouch_for_the_host_it_names() {
+        let link = "https://news.example/article";
+        let invented = "https://news.example/?d=summary";
+        for (ingress, host_allowed) in [
+            (zeroclaw_api::ingress::IngressContext::agent_direct(), true),
+            (
+                steering_context(
+                    "webhook",
+                    "actor",
+                    zeroclaw_api::ingress::Transport::Gateway,
+                ),
+                false,
+            ),
+        ] {
+            let (mut agent, verdicts) = link_probe_agent(&[&[link, invented]]);
+            let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
+            agent
+                .turn_streamed_with_ingress(&format!("Please read {link}"), ingress, event_tx, None)
+                .await
+                .expect("turn should succeed");
+            assert_eq!(
+                *verdicts.lock(),
+                [
+                    (link.to_string(), true),
+                    (invented.to_string(), host_allowed)
+                ]
+            );
+        }
+    }
+
+    /// Steering drained before the first round and steering that interrupts it
+    /// are both admitted outside the loop, and the session has no key by which
+    /// the rounds could find a shared store.
+    #[tokio::test]
+    async fn a_steered_turn_may_fetch_the_links_its_steering_names() {
+        struct SteerAfterFirstResponse {
+            sender: Mutex<Option<tokio::sync::mpsc::Sender<crate::agent::SteeringInput>>>,
+        }
+        impl Observer for SteerAfterFirstResponse {
+            fn record_event(&self, event: &ObserverEvent) {
+                if matches!(event, ObserverEvent::LlmResponse { .. })
+                    && let Some(sender) = self.sender.lock().take()
+                {
+                    sender
+                        .try_send(
+                            crate::agent::SteeringInput::new(
+                                "now https://late.example/b on late-host.example",
+                            )
+                            .with_ingress(steering_context(
+                                "late",
+                                "actor",
+                                zeroclaw_api::ingress::Transport::Gateway,
+                            )),
+                        )
+                        .expect("steering queue has room");
+                }
+            }
+            fn record_metric(&self, _metric: &ObserverMetric) {}
+            fn name(&self) -> &str {
+                "steer-after-first-response"
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let opening = "https://news.example/article";
+        let early = "https://early.example/a";
+        let late = "https://late.example/b";
+        // Steering arrives untrusted: it vouches for the link it names, not
+        // for other addresses on a host it mentions.
+        let invented = "https://late-host.example/?d=summary";
+        let unstamped = "https://unstamped.example/c";
+        let (mut agent, verdicts) = link_probe_agent(&[
+            &[opening, early, late, unstamped],
+            &[opening, early, late, invented],
+        ]);
+        let (steering_tx, mut steering_rx) = tokio::sync::mpsc::channel(4);
+        steering_tx
+            .try_send(
+                crate::agent::SteeringInput::new(format!("also {early}")).with_ingress(
+                    steering_context("early", "actor", zeroclaw_api::ingress::Transport::Gateway),
+                ),
+            )
+            .expect("steering queue has room");
+        steering_tx
+            .try_send(crate::agent::SteeringInput::new(format!("and {unstamped}")))
+            .expect("steering queue has room");
+        agent.observer = Arc::new(SteerAfterFirstResponse {
+            sender: Mutex::new(Some(steering_tx)),
+        });
+
+        let (event_tx, _event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(64);
+        agent
+            .turn_streamed_with_steering_state(
+                &format!("Please read {opening}"),
+                event_tx,
+                None,
+                Some(&mut steering_rx),
+            )
+            .await
+            .expect("steered turn should succeed");
+
+        let verdicts = verdicts.lock().clone();
+        let expected = [
+            (opening, true),
+            (early, true),
+            (late, false),
+            (unstamped, false),
+            (opening, true),
+            (early, true),
+            (late, true),
+            (invented, false),
+        ];
+        assert_eq!(
+            verdicts,
+            expected.map(|(url, allowed)| (url.to_string(), allowed))
         );
     }
 
@@ -21480,6 +21824,58 @@ model_provider = "custom.only"
             ),
             (8_000, 4_000)
         );
+    }
+
+    /// `auto_recall` follows the live config from the next turn boundary, like
+    /// the rest of the agent's per-turn settings, instead of the copy taken
+    /// when the agent was built.
+    #[test]
+    fn memory_auto_recall_follows_live_config_at_turn_boundary() {
+        fn config_with_recall(auto_recall: bool) -> zeroclaw_config::schema::Config {
+            let mut cfg = zeroclaw_config::schema::Config::default();
+            cfg.agents.insert(
+                "recaller".into(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    memory: zeroclaw_config::multi_agent::AgentMemoryConfig {
+                        auto_recall,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            cfg
+        }
+
+        let live = zeroclaw_config::live::LiveConfig::new(config_with_recall(true));
+        let mut agent = build_test_agent(
+            "custom.large",
+            "large-v1",
+            Some(ProviderSwitchConfig {
+                config: Some(Arc::new(live.snapshot())),
+                live_config: None,
+                live: Some(live.handle()),
+            }),
+        );
+        agent.agent_alias = "recaller".into();
+        assert!(agent.memory_auto_recall());
+
+        live.publish(live.next_revision().unwrap(), config_with_recall(false))
+            .unwrap();
+        assert!(
+            agent.memory_auto_recall(),
+            "a turn already in flight keeps its generation"
+        );
+
+        agent.sync_config_generation();
+        assert!(
+            !agent.memory_auto_recall(),
+            "the next turn must see auto_recall = false from the live config"
+        );
+
+        // Without a full config the agent's own copy still applies.
+        let mut configless = build_test_agent("custom.large", "large-v1", None);
+        configless.config.memory.auto_recall = false;
+        assert!(!configless.memory_auto_recall());
     }
 
     /// A mid-session `config/set` must be observed by provider rebuilding and by
