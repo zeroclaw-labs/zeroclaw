@@ -1675,6 +1675,8 @@ const translations: Record<Locale, Record<string, string>> = {
     'cron.runtime_local_timezone': 'Runtime local',
     'cron.next_run': 'Next Run',
     'cron.last_status': 'Last Status',
+    'cron.skipped_precondition': 'Skipped by precondition',
+    'cron.precondition_failed': 'Precondition failed',
     'cron.enabled': 'Enabled',
     'cron.enabled_status': 'Enabled',
     'cron.disabled_status': 'Disabled',

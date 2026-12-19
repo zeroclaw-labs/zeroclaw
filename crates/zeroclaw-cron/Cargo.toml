@@ -1,0 +1,58 @@
+[package]
+name = "zeroclaw-cron"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cron scheduling and job lifecycle for ZeroClaw."
+repository.workspace = true
+homepage.workspace = true
+publish = true
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+chrono-tz = "0.10"
+cron = "0.15"
+rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+sha2 = "0.10"
+async-trait = "0.1"
+futures-util = "0.3"
+tokio = { version = "1.50", default-features = false, features = ["rt-multi-thread", "macros", "time", "sync", "fs", "process", "io-util"] }
+tokio-util = "0.7"
+zeroclaw-kernel.workspace = true
+zeroclaw-api.workspace = true
+zeroclaw-config.workspace = true
+zeroclaw-infra.workspace = true
+zeroclaw-log.workspace = true
+zeroclaw-i18n.workspace = true
+zeroclaw-plugins = { workspace = true, optional = true }
+uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+test-util = ["zeroclaw-kernel/test-util"]
+plugins-wasm = ["dep:zeroclaw-plugins", "zeroclaw-plugins/plugins-wasmtime", "zeroclaw-kernel/plugins-wasm"]
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+parking_lot = "0.12"
+regex = "1.10"
+which = "8.0"
+wiremock = "0.6"
+zeroclaw-memory.workspace = true
+zeroclaw-providers.workspace = true
+zeroclaw-security = { workspace = true, features = ["test-util"] }
+zeroclaw-spawn.workspace = true
+zeroclaw-tools.workspace = true
+zeroclaw-kernel = { workspace = true, features = ["test-util"] }
+tempfile = "3.26"
+tokio = { version = "1.50", features = ["macros", "rt-multi-thread", "time", "sync"] }
+toml = "1.0"
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

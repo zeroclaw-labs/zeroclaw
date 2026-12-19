@@ -14228,6 +14228,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-cron"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "chrono-tz",
+ "cron",
+ "futures-util",
+ "libc",
+ "parking_lot",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
+ "uuid",
+ "which",
+ "wiremock",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-i18n",
+ "zeroclaw-infra",
+ "zeroclaw-kernel",
+ "zeroclaw-log",
+ "zeroclaw-memory",
+ "zeroclaw-plugins",
+ "zeroclaw-providers",
+ "zeroclaw-security",
+ "zeroclaw-spawn",
+ "zeroclaw-tools",
+]
+
+[[package]]
 name = "zeroclaw-desktop"
 version = "0.9.1"
 dependencies = [
@@ -14773,6 +14812,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-commands",
  "zeroclaw-config",
+ "zeroclaw-cron",
  "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-kernel",

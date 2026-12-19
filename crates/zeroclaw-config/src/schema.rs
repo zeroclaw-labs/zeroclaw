@@ -16997,6 +16997,12 @@ pub struct CronJobDecl {
     ///   timeout — return a plain error string in either format.
     #[serde(default)]
     pub shell_output_format: CronShellOutputFormat,
+    /// Optional local precondition command, run before the job body.
+    /// Exit 0 proceeds, exit 10 skips, and any other exit or timeout fails.
+    /// The owning agent's shell policy applies, without implicit approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[nested]
+    pub pre_hook: Option<CronPreHookDecl>,
 }
 
 impl Default for CronJobDecl {
@@ -17014,7 +17020,71 @@ impl Default for CronJobDecl {
             session_target: None,
             delivery: None,
             shell_output_format: CronShellOutputFormat::default(),
+            pre_hook: None,
         }
+    }
+}
+
+/// Config-owned precondition for a declarative cron job.
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "cron_pre_hook"]
+pub struct CronPreHookDecl {
+    /// Command to run in the daemon data directory under the owning agent's policy.
+    #[serde(default)]
+    pub command: String,
+    /// Maximum runtime in seconds, from 1 through 86,400. Default: 30.
+    #[serde(default = "default_cron_pre_hook_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_cron_pre_hook_timeout_secs() -> u64 {
+    30
+}
+
+impl Default for CronPreHookDecl {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            timeout_secs: default_cron_pre_hook_timeout_secs(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod cron_pre_hook_config_tests {
+    use super::{CronJobDecl, CronPreHookDecl};
+
+    #[test]
+    fn pre_hook_defaults_and_toml_round_trip() {
+        let job: CronJobDecl = toml::from_str(
+            r#"
+            command = "echo body"
+            [schedule]
+            kind = "every"
+            every_ms = 60000
+            [pre_hook]
+            command = "echo gate"
+        "#,
+        )
+        .unwrap();
+        let hook = job.pre_hook.as_ref().unwrap();
+        assert_eq!(hook.command, "echo gate");
+        assert_eq!(hook.timeout_secs, 30);
+        let saved = toml::to_string(&job).unwrap();
+        let loaded: CronJobDecl = toml::from_str(&saved).unwrap();
+        assert_eq!(loaded.pre_hook.unwrap().timeout_secs, 30);
+        assert_eq!(CronPreHookDecl::default().timeout_secs, 30);
+    }
+
+    #[test]
+    fn absent_pre_hook_is_omitted_from_serialized_declaration() {
+        let job = CronJobDecl::default();
+        let json = serde_json::to_value(job).unwrap();
+        assert!(
+            json.get("pre_hook").is_none(),
+            "old reconciliation receipts stay stable"
+        );
     }
 }
 

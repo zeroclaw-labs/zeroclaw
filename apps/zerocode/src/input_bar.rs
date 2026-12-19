@@ -4926,7 +4926,17 @@ mod tests {
         let corner = &mgr_buf[(inner.x - 1, inner.y - 1)];
         assert_eq!(corner.symbol(), "┌");
         assert_eq!(corner.style().fg, theme::input_border_style().fg);
-        assert_eq!(Some(mgr_buf[(inner.x, inner.y)].bg), theme::fill_style().bg);
+        // The first attachment is selected; an unselected row shows the
+        // modal's base fill. Assert both rather than sampling the highlight
+        // as if it were part of the background.
+        assert_eq!(
+            Some(mgr_buf[(inner.x, inner.y)].bg),
+            theme::selected_style().bg
+        );
+        assert_eq!(
+            Some(mgr_buf[(inner.x, inner.y + 1)].bg),
+            theme::fill_style().bg
+        );
         assert!(
             (inner.y..inner.bottom())
                 .any(|y| matches!(mgr_buf[(inner.right(), y)].symbol(), "░" | "█")),

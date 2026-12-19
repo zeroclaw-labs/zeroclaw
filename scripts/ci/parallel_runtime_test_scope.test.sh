@@ -44,6 +44,8 @@ expect_skip() {
     fi
 }
 
+expect_run "cron source" "all" \
+    "crates/zeroclaw-cron/src/scheduler.rs"
 expect_run "kernel source" "all" \
     "crates/zeroclaw-kernel/src/agent/loop_.rs"
 expect_run "channel source" "channels" \
@@ -116,6 +118,8 @@ expect_cargo_log "default scope" \
     'test --locked --quiet -p zeroclaw-kernel --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-runtime --lib --no-run' \
     'test --locked --quiet -p zeroclaw-runtime --lib -- --test-threads=16' \
+    'test --locked --quiet -p zeroclaw-cron --lib --no-run' \
+    'test --locked --quiet -p zeroclaw-cron --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-channels --lib --no-run' \
     'test --locked --quiet -p zeroclaw-channels --lib -- --test-threads=16'
 
@@ -131,6 +135,8 @@ expect_cargo_log "empty scope" \
     'test --locked --quiet -p zeroclaw-kernel --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-runtime --lib --no-run' \
     'test --locked --quiet -p zeroclaw-runtime --lib -- --test-threads=16' \
+    'test --locked --quiet -p zeroclaw-cron --lib --no-run' \
+    'test --locked --quiet -p zeroclaw-cron --lib -- --test-threads=16' \
     'test --locked --quiet -p zeroclaw-channels --lib --no-run' \
     'test --locked --quiet -p zeroclaw-channels --lib -- --test-threads=16'
 

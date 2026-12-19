@@ -653,7 +653,7 @@ mod tests {
             test_security(&cfg),
             TEST_AGENT,
         ));
-        let pipeline = crate::tools::PipelineTool::new(
+        let pipeline = zeroclaw_kernel::tools::PipelineTool::new(
             zeroclaw_config::schema::PipelineConfig {
                 enabled: true,
                 max_steps: 5,

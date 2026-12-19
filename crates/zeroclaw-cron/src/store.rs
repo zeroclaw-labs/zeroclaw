@@ -1,11 +1,11 @@
-use crate::cron::{
+use crate::{
     CronJob, CronJobPatch, CronRun, DeliveryConfig, JobType, Schedule, SessionTarget,
     next_run_for_schedule, schedule_cron_expression, validate_delivery_config, validate_schedule,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::types::{FromSqlResult, ValueRef};
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use uuid::Uuid;
@@ -13,7 +13,7 @@ use zeroclaw_config::schema::{Config, CronShellOutputFormat};
 
 const MAX_CRON_OUTPUT_BYTES: usize = 16 * 1024;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 thread_local! {
     static PATCH_WRITER_WAIT: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::RefCell::new(None) };
 }
@@ -21,8 +21,8 @@ thread_local! {
 /// Only the worker thread's next patch transaction installs this notifier.
 /// Its first SQLite busy callback proves an actual writer wait, not arrival
 /// somewhere before the database acquisition.
-#[cfg(test)]
-pub(crate) fn notify_patch_writer_wait_for_test(sender: std::sync::mpsc::Sender<()>) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn notify_patch_writer_wait_for_test(sender: std::sync::mpsc::Sender<()>) {
     PATCH_WRITER_WAIT.set(Some(sender));
 }
 const TRUNCATED_OUTPUT_MARKER: &str = "\n...[truncated]";
@@ -30,13 +30,13 @@ const TRUNCATED_OUTPUT_MARKER: &str = "\n...[truncated]";
 static CRON_PROCESS_LOCK_OWNER: OnceLock<String> = OnceLock::new();
 
 // A process-owned token is only safe to preserve during startup recovery while
-// its manual-run guard is still alive. The database cannot represent that
-// distinction, so keep the live set in process memory and fail closed for any
-// current-process token whose guard has terminated.
+// its owning guard is alive or execution may still have external effects. The
+// database cannot represent that distinction, so the process-local set is the
+// authority for preserving a claim during same-process recovery.
 static LIVE_AGENT_CLAIM_TOKENS: LazyLock<Mutex<HashSet<(std::path::PathBuf, String, String)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 static FORCED_RELEASE_FAILURES: LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -59,7 +59,7 @@ fn register_live_agent_claim(config: &Config, job_id: &str, lock_token: &str) {
     ));
 }
 
-pub(crate) fn finish_agent_claim(config: &Config, job_id: &str, lock_token: &str) {
+pub fn finish_agent_claim(config: &Config, job_id: &str, lock_token: &str) {
     let mut claims = LIVE_AGENT_CLAIM_TOKENS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -70,8 +70,8 @@ pub(crate) fn finish_agent_claim(config: &Config, job_id: &str, lock_token: &str
     ));
 }
 
-#[cfg(test)]
-pub(crate) fn force_release_failure_for_tests(config: &Config, enabled: bool) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn force_release_failure_for_tests(config: &Config, enabled: bool) {
     let mut failures = FORCED_RELEASE_FAILURES
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -83,7 +83,7 @@ pub(crate) fn force_release_failure_for_tests(config: &Config, enabled: bool) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 fn should_force_release_failure(config: &Config) -> bool {
     FORCED_RELEASE_FAILURES
         .lock()
@@ -92,38 +92,31 @@ fn should_force_release_failure(config: &Config) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RunCompletionAction {
+pub enum RunCompletionAction {
     Reschedule,
     Disable,
     Delete,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 static WRITE_CONNECTION_COUNTS_FOR_TESTS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, usize>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-#[cfg(test)]
-pub(crate) fn reset_write_connection_count_for_tests(config: &Config) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn reset_write_connection_count_for_tests(config: &Config) {
     let mut counts = WRITE_CONNECTION_COUNTS_FOR_TESTS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     counts.insert(cron_db_path(config), 0);
 }
 
-#[cfg(test)]
-pub(crate) fn write_connection_count_for_tests(config: &Config) -> usize {
+#[cfg(any(test, feature = "test-util"))]
+pub fn write_connection_count_for_tests(config: &Config) -> usize {
     let counts = WRITE_CONNECTION_COUNTS_FOR_TESTS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     counts.get(&cron_db_path(config)).copied().unwrap_or(0)
-}
-
-impl rusqlite::types::FromSql for JobType {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        let text = value.as_str()?;
-        JobType::try_from(text).map_err(|e| rusqlite::types::FromSqlError::Other(e.into()))
-    }
 }
 
 #[cfg(test)]
@@ -161,7 +154,7 @@ pub fn add_shell_job(
     )
 }
 
-pub(super) fn add_shell_job_with_format<G>(
+pub fn add_shell_job_with_format<G>(
     config: &Config,
     agent_alias: &str,
     name: Option<String>,
@@ -220,7 +213,10 @@ pub(super) fn add_shell_job_with_format<G>(
     get_job(config, &id)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Preserve the existing cron store interface during extraction"
+)]
 pub fn add_agent_job(
     config: &Config,
     agent_alias: &str,
@@ -364,14 +360,22 @@ fn get_job_raw(config: &Config, job_id: &str) -> Result<CronJob> {
 }
 
 fn get_job_raw_on(conn: &Connection, job_id: &str) -> Result<CronJob> {
+    get_job_raw_with_token_on(conn, job_id, None)
+}
+
+fn get_job_raw_with_token_on(
+    conn: &Connection,
+    job_id: &str,
+    token: Option<&str>,
+) -> Result<CronJob> {
     let mut stmt = conn.prepare(
             "SELECT id, expression, command, schedule, job_type, prompt, name, session_target, model,
                      enabled, delivery, delete_after_run, created_at, next_run, last_run, last_status, last_output,
                      allowed_tools, source, uses_memory, agent_alias, shell_output_format
-             FROM cron_jobs WHERE id = ?1",
+             FROM cron_jobs WHERE id = ?1 AND (?2 IS NULL OR lock_token = ?2)",
         )?;
 
-    let mut rows = stmt.query(params![job_id])?;
+    let mut rows = stmt.query(params![job_id, token])?;
     if let Some(row) = rows.next()? {
         map_cron_job_row(row).map_err(Into::into)
     } else {
@@ -573,17 +577,67 @@ pub fn rename_jobs_by_agent(config: &Config, from: &str, to: &str) -> Result<usi
     Ok(changed)
 }
 
-/// The agent a job executes under and is cleaned up by: its stored alias when
-/// that names an ENABLED configured agent, otherwise the single enabled agent
-/// claiming the id through `[agents.<x>].cron_jobs`. A stored alias is not
-/// re-checked against live `cron_jobs` membership (a declarative move is
-/// reconciled by sync, not here), but a disabled agent runs nothing through
-/// either arm — otherwise ownership recovery, which stamps a then-enabled
-/// claimant onto the row, would turn a job that is refused today into one
-/// that keeps running after its agent is disabled. Because the fallback is the
-/// same unique-claimant rule recovery and declarative sync apply, a job that
-/// recovery leaves unowned is not executed under an arbitrary claimant.
-pub(crate) fn resolve_owning_agent<'a>(config: &'a Config, job: &CronJob) -> Option<&'a str> {
+/// Re-read the claimed row before execution. The token fences replacement
+/// claims, while the projection detects edits between selection and claim.
+pub(crate) fn claimed_execution_matches(
+    config: &Config,
+    selected: &CronJob,
+    token: &str,
+) -> Result<bool> {
+    let Some(matches) = with_read_connection(config, |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, expression, command, schedule, job_type, prompt, name, session_target, model,
+                    enabled, delivery, delete_after_run, created_at, next_run, last_run, last_status, last_output,
+                    allowed_tools, source, uses_memory, agent_alias, shell_output_format, declaration_digest
+             FROM cron_jobs WHERE id = ?1 AND lock_token = ?2",
+        )?;
+        let mut rows = stmt.query(params![selected.id, token])?;
+        let Some(row) = rows.next()? else {
+            return Ok(false);
+        };
+        let current = map_cron_job_row(row)?;
+        let digest: Option<String> = row.get(22)?;
+        Ok(execution_projection_matches(&current, selected)
+            && declaration_digest_matches(config, &current, digest.as_deref())?)
+    })?
+    else {
+        return Ok(false);
+    };
+    Ok(matches)
+}
+
+fn execution_projection_matches(left: &CronJob, right: &CronJob) -> bool {
+    left.id == right.id
+        && left.source == right.source
+        && left.agent_alias == right.agent_alias
+        && left.schedule == right.schedule
+        && left.command == right.command
+        && left.prompt == right.prompt
+        && left.name == right.name
+        && left.job_type == right.job_type
+        && left.session_target == right.session_target
+        && left.model == right.model
+        && left.enabled == right.enabled
+        && left.delivery == right.delivery
+        && left.delete_after_run == right.delete_after_run
+        && left.allowed_tools == right.allowed_tools
+        && left.uses_memory == right.uses_memory
+        && left.created_at == right.created_at
+        // Declarative output format is resolved from admitted config, not the
+        // database shadow column. Imperative format is persisted in the row.
+        && (left.source == "declarative" || left.shell_output_format == right.shell_output_format)
+}
+
+/// Resolve execution authority from the canonical config. Declarative jobs use
+/// the unique enabled config claimant; an imperative job uses its enabled
+/// stored owner, falling back to a unique claimant for legacy unowned rows.
+pub fn resolve_owning_agent<'a>(config: &'a Config, job: &CronJob) -> Option<&'a str> {
+    // Declarative membership belongs to the live config, never to a stored
+    // alias from an older reconciliation. A stale or contested owner must not
+    // acquire execution authority merely because it remains enabled.
+    if job.source == "declarative" {
+        return config.agent_for_cron_job(&job.id);
+    }
     if !job.agent_alias.is_empty()
         && let Some((alias, agent)) = config.agents.get_key_value(job.agent_alias.as_str())
         && agent.enabled
@@ -596,7 +650,7 @@ pub(crate) fn resolve_owning_agent<'a>(config: &'a Config, job: &CronJob) -> Opt
 /// Log attributes explaining why a job has no owner, so an operator can tell
 /// a contested claim (remove one) from a disabled-only claim (enable the
 /// agent) from an unclaimed job (add a claim) or a stale stored alias.
-pub(crate) fn ownership_refusal_attrs(config: &Config, job: &CronJob) -> serde_json::Value {
+pub fn ownership_refusal_attrs(config: &Config, job: &CronJob) -> serde_json::Value {
     let (claim, claimants): (&str, Vec<&str>) = match config.cron_job_claim(&job.id) {
         zeroclaw_config::schema::CronJobClaim::Unclaimed => ("unclaimed", Vec::new()),
         zeroclaw_config::schema::CronJobClaim::DisabledOnly => ("disabled_only", Vec::new()),
@@ -616,10 +670,24 @@ pub(crate) fn ownership_refusal_attrs(config: &Config, job: &CronJob) -> serde_j
     })
 }
 
-pub(crate) const NO_OWNER_MESSAGE: &str = "Cron job has no single owning agent; exactly one \
+pub const NO_OWNER_MESSAGE: &str = "Cron job has no single owning agent; exactly one \
                                            enabled [agents.<x>].cron_jobs list must claim it";
 
 pub fn due_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
+    due_jobs_inner(config, now, false)
+}
+
+/// Scheduler selection filters stale declarations before consuming the poll
+/// quota. Public inspection keeps returning rows regardless of reconciliation.
+pub(crate) fn due_jobs_for_execution(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
+    due_jobs_inner(config, now, true)
+}
+
+fn due_jobs_inner(
+    config: &Config,
+    now: DateTime<Utc>,
+    require_matching_config: bool,
+) -> Result<Vec<CronJob>> {
     let lim = config.scheduler.max_tasks.max(1);
     let Some(jobs) = with_read_connection(config, |conn| {
         // Fetch all eligible rows without a SQL LIMIT: orphan filtering
@@ -628,18 +696,20 @@ pub fn due_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
         let mut stmt = conn.prepare(
             "SELECT id, expression, command, schedule, job_type, prompt, name, session_target, model,
                      enabled, delivery, delete_after_run, created_at, next_run, last_run, last_status, last_output,
-                     allowed_tools, source, uses_memory, agent_alias, shell_output_format
+                     allowed_tools, source, uses_memory, agent_alias, shell_output_format, declaration_digest
              FROM cron_jobs
              WHERE enabled = 1 AND next_run <= ?1 AND locked_at IS NULL
              ORDER BY next_run ASC",
         )?;
 
-        let rows = stmt.query_map(params![now.to_rfc3339()], map_cron_job_row)?;
+        let rows = stmt.query_map(params![now.to_rfc3339()], |row| {
+            Ok((map_cron_job_row(row)?, row.get::<_, Option<String>>(22)?))
+        })?;
 
         let mut jobs = Vec::new();
         for row in rows {
             match row {
-                Ok(mut job) => {
+                Ok((mut job, digest)) => {
                     if job.source == "declarative" && !is_valid_declarative_owner(config, &job.id) {
                         ::zeroclaw_log::record!(
                             WARN,
@@ -650,6 +720,21 @@ pub fn due_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
                             .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
                             .with_attrs(::serde_json::json!({"job_id": job.id})),
                             "Skipping orphaned declarative cron job not present in live config"
+                        );
+                        continue;
+                    }
+                    if require_matching_config
+                        && !declaration_digest_matches(config, &job, digest.as_deref())?
+                    {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Reject
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"job_id": job.id})),
+                            "Skipping cron job whose stored body differs from admitted config"
                         );
                         continue;
                     }
@@ -705,22 +790,39 @@ pub fn due_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
 /// and it cannot execute meanwhile: `due_jobs` excludes it from ordinary
 /// polling and every execution path refuses an unowned row.
 pub fn all_overdue_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
+    all_overdue_jobs_inner(config, now, false)
+}
+
+pub(crate) fn overdue_jobs_for_execution(
+    config: &Config,
+    now: DateTime<Utc>,
+) -> Result<Vec<CronJob>> {
+    all_overdue_jobs_inner(config, now, true)
+}
+
+fn all_overdue_jobs_inner(
+    config: &Config,
+    now: DateTime<Utc>,
+    require_matching_config: bool,
+) -> Result<Vec<CronJob>> {
     let Some(jobs) = with_read_connection(config, |conn| {
         let mut stmt = conn.prepare(
             "SELECT id, expression, command, schedule, job_type, prompt, name, session_target, model,
                      enabled, delivery, delete_after_run, created_at, next_run, last_run, last_status, last_output,
-                     allowed_tools, source, uses_memory, agent_alias, shell_output_format
+                     allowed_tools, source, uses_memory, agent_alias, shell_output_format, declaration_digest
              FROM cron_jobs
              WHERE enabled = 1 AND next_run <= ?1 AND locked_at IS NULL
              ORDER BY next_run ASC",
         )?;
 
-        let rows = stmt.query_map(params![now.to_rfc3339()], map_cron_job_row)?;
+        let rows = stmt.query_map(params![now.to_rfc3339()], |row| {
+            Ok((map_cron_job_row(row)?, row.get::<_, Option<String>>(22)?))
+        })?;
 
         let mut jobs = Vec::new();
         for row in rows {
             match row {
-                Ok(mut job) => {
+                Ok((mut job, digest)) => {
                     if job.source == "declarative" && !is_valid_declarative_owner(config, &job.id) {
                         ::zeroclaw_log::record!(
                             WARN,
@@ -732,6 +834,11 @@ pub fn all_overdue_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJ
                             .with_attrs(::serde_json::json!({"job_id": job.id})),
                             "Skipping orphaned declarative cron job not present in live config"
                         );
+                        continue;
+                    }
+                    if require_matching_config
+                        && !declaration_digest_matches(config, &job, digest.as_deref())?
+                    {
                         continue;
                     }
                     resolve_declarative_shell_output_format(config, &mut job);
@@ -783,7 +890,7 @@ fn update_job_inner(
     update_job_authorized(config, job_id, owner, patch, |_| Ok(()))
 }
 
-pub(crate) fn update_job_authorized<G>(
+pub fn update_job_authorized<G>(
     config: &Config,
     job_id: &str,
     owner: Option<&str>,
@@ -927,7 +1034,7 @@ fn update_job_authorized_with_owner<G>(
             if requested.is_empty() {
                 anyhow::bail!(
                     "{}",
-                    crate::i18n::get_required_cli_string_with_args(
+                    zeroclaw_i18n::get_required_cli_string_with_args(
                         "cli-cron-owner-empty",
                         &[("id", job_id)]
                     )
@@ -937,7 +1044,7 @@ fn update_job_authorized_with_owner<G>(
                 if job.source == "declarative" {
                     anyhow::bail!(
                         "{}",
-                        crate::i18n::get_required_cli_string_with_args(
+                        zeroclaw_i18n::get_required_cli_string_with_args(
                             "cli-cron-owner-declarative",
                             &[("id", job_id)]
                         )
@@ -1151,6 +1258,44 @@ pub fn claim_job(config: &Config, job_id: &str, now: DateTime<Utc>) -> Result<bo
     })
 }
 
+/// Claim a scheduled job with a process-owned execution token.
+///
+/// Unlike the legacy unqualified claim, this token stays in the live registry
+/// until its owner releases it, so concurrent startup recovery cannot reclaim
+/// work that is still in flight. Selection and admission remain the caller's
+/// responsibility.
+pub(crate) fn claim_scheduled_job_with_token(
+    config: &Config,
+    job_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<String>> {
+    let lock_token = new_agent_lock_token();
+    register_live_agent_claim(config, job_id, &lock_token);
+    let result = with_initialized_connection(config, |conn| {
+        let claimed = conn
+            .execute(
+                "UPDATE cron_jobs SET locked_at = ?1, lock_token = ?2 \
+                 WHERE id = ?3 AND locked_at IS NULL",
+                params![now.to_rfc3339(), lock_token, job_id],
+            )
+            .context("Failed to claim scheduled cron job for execution")?;
+        Ok((claimed == 1).then(|| lock_token.clone()))
+    });
+    match result {
+        Ok(Some(token)) => Ok(Some(token)),
+        Ok(None) => {
+            finish_agent_claim(config, job_id, &lock_token);
+            Ok(None)
+        }
+        Err(error) => {
+            // Opening the DB or executing its UPDATE failed; its commit state
+            // may be ambiguous. Leave the token live until process restart so
+            // same-process recovery cannot release a possibly acquired claim.
+            Err(error)
+        }
+    }
+}
+
 /// Claim a job only while it is still owned by `agent_alias`.
 ///
 /// The owner predicate is part of the atomic claim update. This is the
@@ -1206,7 +1351,8 @@ pub fn claim_job_for_agent_with_token(
             Ok(None)
         }
         Err(error) => {
-            finish_agent_claim(config, job_id, &lock_token);
+            // As with scheduled claims, a failed SQLite operation may have
+            // an ambiguous commit outcome. Keep the token live until restart.
             Err(error)
         }
     }
@@ -1214,7 +1360,7 @@ pub fn claim_job_for_agent_with_token(
 
 /// Release an agent claim only when it still owns the supplied token.
 pub fn release_job_for_token(config: &Config, job_id: &str, lock_token: &str) -> Result<bool> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     if should_force_release_failure(config) {
         anyhow::bail!("forced cron lock release failure for test");
     }
@@ -1318,7 +1464,6 @@ pub struct RunProvenance<'a> {
     pub job_source: Option<&'a str>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn record_run(
     config: &Config,
     job_id: &str,
@@ -1356,24 +1501,31 @@ pub fn record_run(
     })
 }
 
-/// Inside a persist transaction: verify the job row still exists. An
-/// operator's `remove_job` can complete while a manual (or scheduled) run
-/// is still executing; the removal deleted the job AND its history, and a
-/// completion that then persisted its row would resurrect an orphan record
-/// the operator explicitly purged. Deletion wins: the persist fails and
-/// rolls back.
-fn ensure_job_still_exists(conn: &Connection, job_id: &str) -> Result<()> {
-    let present: i64 = conn
-        .prepare("SELECT count(*) FROM cron_jobs WHERE id = ?1")?
-        .query_row(params![job_id], |row| row.get(0))?;
-    if present == 0 {
-        anyhow::bail!("cron job '{job_id}' was removed while its run was executing");
-    }
-    Ok(())
+/// Check the live job inside the same transaction as the completion write.
+/// Removal wins over a late completion, so deleted history cannot reappear.
+/// A transferred declarative row may keep the run in its original owner's
+/// history, but must not receive the old run's summary or schedule changes.
+fn job_accepts_completion(conn: &Connection, job: &CronJob) -> Result<bool> {
+    let (source, owner): (Option<String>, Option<String>) = match conn.query_row(
+        "SELECT source, agent_alias FROM cron_jobs WHERE id = ?1",
+        [&job.id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ) {
+        Ok(values) => values,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            anyhow::bail!(
+                "cron job '{}' was removed while its run was executing",
+                job.id
+            );
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let source = source.as_deref().unwrap_or("imperative");
+    Ok((source != "declarative" && job.source != "declarative")
+        || (source == job.source && owner.as_deref().unwrap_or("").trim() == job.agent_alias))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn persist_manual_run_result(
+pub fn persist_manual_run_result(
     config: &Config,
     job: &CronJob,
     started_at: DateTime<Utc>,
@@ -1389,7 +1541,7 @@ pub(crate) fn persist_manual_run_result(
     with_initialized_connection(config, |conn| {
         let tx = conn.unchecked_transaction()?;
 
-        ensure_job_still_exists(&tx, &job.id)?;
+        let update_job = job_accepts_completion(&tx, job)?;
 
         insert_run_and_prune(
             &tx,
@@ -1404,13 +1556,15 @@ pub(crate) fn persist_manual_run_result(
             duration_ms,
         )?;
 
-        apply_last_run_state(
-            &tx,
-            &job.id,
-            finished_at,
-            status,
-            bounded_output.as_deref().unwrap_or(""),
-        )?;
+        if update_job {
+            apply_last_run_state(
+                &tx,
+                &job.id,
+                finished_at,
+                status,
+                bounded_output.as_deref().unwrap_or(""),
+            )?;
+        }
 
         tx.commit()
             .context("Failed to commit manual cron run result transaction")?;
@@ -1418,8 +1572,11 @@ pub(crate) fn persist_manual_run_result(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn persist_run_result(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Preserve the existing cron store interface during extraction"
+)]
+pub fn persist_run_result(
     config: &Config,
     job: &CronJob,
     started_at: DateTime<Utc>,
@@ -1437,7 +1594,7 @@ pub(crate) fn persist_run_result(
     with_initialized_connection(config, |conn| {
         let tx = conn.unchecked_transaction()?;
 
-        ensure_job_still_exists(&tx, &job.id)?;
+        let update_job = job_accepts_completion(&tx, job)?;
 
         insert_run_and_prune(
             &tx,
@@ -1452,14 +1609,16 @@ pub(crate) fn persist_run_result(
             duration_ms,
         )?;
 
-        apply_run_completion_state(
-            &tx,
-            job,
-            job_state_at,
-            status,
-            bounded_output.as_deref(),
-            action,
-        )?;
+        if update_job {
+            apply_run_completion_state(
+                &tx,
+                job,
+                job_state_at,
+                status,
+                bounded_output.as_deref(),
+                action,
+            )?;
+        }
 
         tx.commit()
             .context("Failed to commit cron run result transaction")?;
@@ -1467,7 +1626,7 @@ pub(crate) fn persist_run_result(
     })
 }
 
-pub(crate) fn persist_run_completion_state(
+pub fn persist_run_completion_state(
     config: &Config,
     job: &CronJob,
     job_state_at: DateTime<Utc>,
@@ -1476,11 +1635,15 @@ pub(crate) fn persist_run_completion_state(
     action: RunCompletionAction,
 ) -> Result<()> {
     with_initialized_connection(config, |conn| {
-        apply_run_completion_state(conn, job, job_state_at, status, output, action)
+        let tx = conn.unchecked_transaction()?;
+        if job_accepts_completion(&tx, job)? {
+            apply_run_completion_state(&tx, job, job_state_at, status, output, action)?;
+        }
+        tx.commit()
+            .context("Failed to commit cron completion state")
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn insert_run_and_prune(
     conn: &Connection,
     config: &Config,
@@ -1753,7 +1916,7 @@ fn resolve_declarative_shell_output_format(config: &Config, job: &mut CronJob) {
 /// Returns `true` if a declarative job still has a live config owner.
 /// Covers both `config.cron` entries and derived declarations like
 /// `__builtin_backup` (from `config.backup.schedule_cron`).
-pub(crate) fn is_valid_declarative_owner(config: &Config, job_id: &str) -> bool {
+pub fn is_valid_declarative_owner(config: &Config, job_id: &str) -> bool {
     if config.cron.contains_key(job_id) {
         return true;
     }
@@ -1763,6 +1926,137 @@ pub(crate) fn is_valid_declarative_owner(config: &Config, job_id: &str) -> bool 
         return true;
     }
     false
+}
+
+/// Materialize the scheduler's declarations from the admitted config. The
+/// built-in backup is derived here so reconciliation and admission agree.
+pub(crate) fn builtin_backup_declaration(
+    config: &Config,
+) -> Option<zeroclaw_config::schema::CronJobDecl> {
+    config
+        .backup
+        .schedule_cron
+        .as_ref()
+        .map(|expression| zeroclaw_config::schema::CronJobDecl {
+            name: Some("Scheduled backup".into()),
+            schedule: zeroclaw_config::schema::CronScheduleDecl::Cron {
+                expr: expression.clone(),
+                tz: config.backup.schedule_timezone.clone(),
+            },
+            command: Some("backup create".into()),
+            ..Default::default()
+        })
+}
+
+pub(crate) fn effective_declarative_jobs(
+    config: &Config,
+) -> std::collections::HashMap<String, zeroclaw_config::schema::CronJobDecl> {
+    let mut declarations = config.cron.clone();
+    if let Some(backup) = builtin_backup_declaration(config) {
+        declarations.insert("__builtin_backup".into(), backup);
+    }
+    declarations
+}
+
+/// Stable, versioned receipt of exactly the declaration materialized in the
+/// cron row. It is an execution fence, not config or policy authority. New
+/// declaration fields automatically participate in the serialized digest.
+fn declaration_digest(
+    declaration: &zeroclaw_config::schema::CronJobDecl,
+    effective_owner: &str,
+) -> Result<String> {
+    let encoded = serde_json::to_vec(&(effective_owner, declaration))
+        .context("Failed to encode cron declaration")?;
+    let mut hash = Sha256::new();
+    hash.update(b"zeroclaw-cron-declaration-v1\0");
+    hash.update(encoded);
+    Ok(format!("v1:{:x}", hash.finalize()))
+}
+
+fn declaration_digest_matches(
+    config: &Config,
+    job: &CronJob,
+    digest: Option<&str>,
+) -> Result<bool> {
+    if !declarative_job_matches_config(config, job) {
+        return Ok(false);
+    }
+    if job.source != "declarative" {
+        return Ok(true);
+    }
+    let backup = (job.id == "__builtin_backup")
+        .then(|| builtin_backup_declaration(config))
+        .flatten();
+    let Some(declaration) = backup.as_ref().or_else(|| config.cron.get(&job.id)) else {
+        return Ok(false);
+    };
+    let Some(owner) = config.agent_for_cron_job(&job.id) else {
+        return Ok(false);
+    };
+    Ok(digest == Some(declaration_digest(declaration, owner)?.as_str()))
+}
+
+/// Compare the execution-bearing projection of a selected job against its
+/// admitted configuration. No reconciliation flag or cached policy is kept:
+/// the selected row and the request's config snapshot remain authoritative.
+pub(crate) fn declarative_job_matches_config(config: &Config, job: &CronJob) -> bool {
+    if job.source != "declarative" {
+        // A stale imperative row must not run under a newly introduced
+        // same-ID declaration before reconciliation changes its source.
+        return !config.cron.contains_key(&job.id)
+            && !(job.id == "__builtin_backup" && config.backup.schedule_cron.is_some());
+    }
+    let backup = (job.id == "__builtin_backup")
+        .then(|| builtin_backup_declaration(config))
+        .flatten();
+    let declaration = match backup.as_ref().or_else(|| config.cron.get(&job.id)) {
+        Some(declaration) => declaration,
+        None => return false,
+    };
+    if validate_decl(&job.id, declaration).is_err()
+        || validate_delivery_config(
+            declaration
+                .delivery
+                .as_ref()
+                .map(convert_delivery_decl)
+                .as_ref(),
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let Ok(schedule) = convert_schedule_decl(&declaration.schedule) else {
+        return false;
+    };
+    let Ok(job_type) = JobType::try_from(declaration.job_type.as_str()) else {
+        return false;
+    };
+    let session_target = match declaration.session_target.as_deref() {
+        Some(value) => match SessionTarget::try_parse(value) {
+            Ok(value) => value,
+            Err(_) => return false,
+        },
+        None => SessionTarget::Isolated,
+    };
+    let delivery = declaration
+        .delivery
+        .as_ref()
+        .map(convert_delivery_decl)
+        .unwrap_or_default();
+    job.schedule == schedule
+        && job.job_type == job_type
+        && job.command == declaration.command.as_deref().unwrap_or("")
+        && job.prompt == declaration.prompt
+        // Explicitly disabled declarations cannot authorize execution. A
+        // row disabled by a completed one-shot or an operator pause remains
+        // manually runnable, so do not compare the mutable row enabled bit.
+        && declaration.enabled
+        && job.model == declaration.model
+        && job.session_target == session_target
+        && job.allowed_tools == declaration.allowed_tools
+        && job.uses_memory == declaration.uses_memory
+        && job.delivery == delivery
+        && job.delete_after_run == matches!(schedule, Schedule::At { .. })
 }
 
 fn decode_schedule(schedule_raw: Option<&str>, expression: &str) -> Result<Schedule> {
@@ -1876,24 +2170,28 @@ pub fn sync_declarative_jobs(
     let now = Utc::now();
 
     with_initialized_connection(config, |conn| {
+        // All declarations and removals commit together. If a later schedule
+        // or SQLite write fails, no earlier declaration becomes visible.
+        let tx = begin_immediate(conn, "declarative reconciliation")?;
+        let mut removed_ids = Vec::new();
+        let mut inserted_ids = Vec::new();
+        let mut updated_ids = Vec::new();
         // Collect IDs of all declarative jobs currently defined in config.
         let config_ids: std::collections::HashSet<&str> =
             decls.keys().map(String::as_str).collect();
 
         // Remove declarative jobs no longer in config.
         {
-            let mut stmt = conn.prepare("SELECT id FROM cron_jobs WHERE source = 'declarative'")?;
+            let mut stmt = tx.prepare("SELECT id FROM cron_jobs WHERE source = 'declarative'")?;
             let db_ids: Vec<String> = stmt
                 .query_map([], |row| row.get(0))?
-                .filter_map(|r| r.ok())
-                .collect();
+                .collect::<rusqlite::Result<Vec<_>>>()?;
 
             for db_id in &db_ids {
                 if !config_ids.contains(db_id.as_str()) {
                     // Job and history go together or not at all: with the
                     // run-row foreign key gone, only a transaction keeps
                     // removal atomic.
-                    let tx = conn.unchecked_transaction()?;
                     tx.execute("DELETE FROM cron_runs WHERE job_id = ?1", params![db_id])
                         .with_context(|| {
                             format!(
@@ -1904,15 +2202,7 @@ pub fn sync_declarative_jobs(
                         .with_context(|| {
                             format!("Failed to remove stale declarative cron job '{db_id}'")
                         })?;
-                    tx.commit().with_context(|| {
-                        format!("Failed to commit removal of stale declarative cron job '{db_id}'")
-                    })?;
-                    ::zeroclaw_log::record!(
-                        INFO,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_attrs(::serde_json::json!({"job_id": db_id})),
-                        "Removed declarative cron job no longer in config"
-                    );
+                    removed_ids.push(db_id.clone());
                 }
             }
 
@@ -1920,17 +2210,16 @@ pub fn sync_declarative_jobs(
             // completed auto-delete one-shot) are reachable only through
             // their own `job_source` stamp: purge the ones whose id has
             // left the config, exactly as the live-job pass above does.
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT DISTINCT job_id FROM cron_runs WHERE job_source = 'declarative'",
             )?;
             let run_ids: Vec<String> = stmt
                 .query_map([], |row| row.get(0))?
-                .filter_map(|r| r.ok())
-                .collect();
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(stmt);
             for run_id in &run_ids {
                 if !config_ids.contains(run_id.as_str()) {
-                    conn.execute("DELETE FROM cron_runs WHERE job_id = ?1", params![run_id])
+                    tx.execute("DELETE FROM cron_runs WHERE job_id = ?1", params![run_id])
                         .with_context(|| {
                             format!(
                                 "Failed to remove retained run history of removed declarative cron job '{run_id}'"
@@ -1963,28 +2252,66 @@ pub fn sync_declarative_jobs(
             let allowed_tools_json = encode_allowed_tools(decl.allowed_tools.as_ref())?;
             let command = decl.command.as_deref().unwrap_or("");
             let delete_after_run = matches!(decl.schedule, CronScheduleDecl::At { .. });
+            let owner = config.agent_for_cron_job(id);
+            let digest = owner
+                .map(|owner| declaration_digest(decl, owner))
+                .transpose()?;
 
             // Check if job already exists.
-            let exists: bool = conn
+            let exists: bool = tx
                 .prepare("SELECT COUNT(*) FROM cron_jobs WHERE id = ?1")?
                 .query_row(params![id], |row| row.get::<_, i64>(0))
-                .map(|c| c > 0)
-                .unwrap_or(false);
+                .map(|c| c > 0)?;
 
             if exists {
+                // Repoint the live row and its receipt together so scoped
+                // reads and writes agree with scheduler admission.
+                if let Some(owner) = owner {
+                    let previous: Option<String> = tx.query_row(
+                        "SELECT agent_alias FROM cron_jobs WHERE id = ?1",
+                        params![id],
+                        |row| row.get(0),
+                    )?;
+                    if previous.as_deref() != Some(owner) {
+                        // The last-run fields are visible in the new owner's
+                        // listing. Clear them in the same write as the transfer;
+                        // run history keeps its separately recorded owner.
+                        tx.execute(
+                            "UPDATE cron_jobs
+                             SET agent_alias = ?1, last_run = NULL,
+                                 last_status = NULL, last_output = NULL
+                             WHERE id = ?2",
+                            params![owner, id],
+                        )?;
+                    }
+                }
                 // Update existing declarative job — preserve runtime state
                 // (next_run, last_run, last_status, last_output, created_at).
                 // Only update the schedule's next_run if the schedule itself changed.
-                let current_schedule_raw: Option<String> = conn
-                    .prepare("SELECT schedule FROM cron_jobs WHERE id = ?1")?
-                    .query_row(params![id], |row| row.get(0))
-                    .ok();
-
+                let (current_schedule_raw, skipped_disabled, previous_digest): (
+                    Option<String>,
+                    bool,
+                    Option<String>,
+                ) = tx.query_row(
+                    "SELECT schedule,
+                            enabled IS 0 AND last_status IS 'skipped_precondition' AND source IS 'declarative',
+                            declaration_digest
+                     FROM cron_jobs WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
                 let schedule_changed = current_schedule_raw.as_deref() != Some(&schedule_json);
+                // A clean skip consumes this one-shot occurrence. Reconcile
+                // the same receipt without implicitly rearming it. A changed
+                // declaration or an explicit resume can arm it again.
+                let keep_disabled = delete_after_run
+                    && skipped_disabled
+                    && previous_digest.is_some()
+                    && previous_digest == digest;
 
                 if schedule_changed {
                     let next_run = next_run_for_schedule(&schedule, now)?;
-                    conn.execute(
+                    tx.execute(
                         "UPDATE cron_jobs
                          SET expression = ?1, command = ?2, schedule = ?3, job_type = ?4,
                              prompt = ?5, name = ?6, session_target = ?7, model = ?8,
@@ -2001,7 +2328,7 @@ pub fn sync_declarative_jobs(
                             decl.name,
                             session_target,
                             decl.model,
-                            i32::from(decl.enabled),
+                            i32::from(decl.enabled && !keep_disabled),
                             delivery_json,
                             i32::from(delete_after_run),
                             allowed_tools_json,
@@ -2012,7 +2339,7 @@ pub fn sync_declarative_jobs(
                     )
                     .with_context(|| format!("Failed to update declarative cron job '{id}'"))?;
                 } else {
-                    conn.execute(
+                    tx.execute(
                         "UPDATE cron_jobs
                          SET expression = ?1, command = ?2, schedule = ?3, job_type = ?4,
                              prompt = ?5, name = ?6, session_target = ?7, model = ?8,
@@ -2029,7 +2356,7 @@ pub fn sync_declarative_jobs(
                             decl.name,
                             session_target,
                             decl.model,
-                            i32::from(decl.enabled),
+                            i32::from(decl.enabled && !keep_disabled),
                             delivery_json,
                             i32::from(delete_after_run),
                             allowed_tools_json,
@@ -2040,19 +2367,14 @@ pub fn sync_declarative_jobs(
                     .with_context(|| format!("Failed to update declarative cron job '{id}'"))?;
                 }
 
-                ::zeroclaw_log::record!(
-                    DEBUG,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_attrs(::serde_json::json!({"job_id": id})),
-                    "Updated declarative cron job"
-                );
+                updated_ids.push(id.clone());
             } else {
                 // Reverse-resolve the owning agent from
                 // `[agents.<x>].cron_jobs` membership. A declarative entry
                 // that no enabled agent claims, or that more than one claims,
                 // is skipped with a warning rather than bound to a magic or
                 // arbitrary alias that execution would then honor.
-                let Some(agent_alias) = config.agent_for_cron_job(id) else {
+                let Some(agent_alias) = owner else {
                     ::zeroclaw_log::record!(
                         WARN,
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -2069,7 +2391,7 @@ pub fn sync_declarative_jobs(
                 // be resurrected into the NEW job's owner scope through the
                 // live-job arm of the owner-scoped read — purge it before
                 // the job row exists.
-                conn.execute(
+                tx.execute(
                     "DELETE FROM cron_runs
                      WHERE job_id = ?1 AND owner_agent IS NULL
                        AND NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.id = ?1)",
@@ -2078,7 +2400,7 @@ pub fn sync_declarative_jobs(
                 .with_context(|| {
                     format!("Failed to purge quarantined history for reassigned cron id '{id}'")
                 })?;
-                conn.execute(
+                tx.execute(
                     "INSERT INTO cron_jobs (
                         id, expression, command, schedule, job_type, prompt, name,
                         session_target, model, enabled, delivery, delete_after_run,
@@ -2108,15 +2430,40 @@ pub fn sync_declarative_jobs(
                     format!("Failed to insert declarative cron job '{id}'")
                 })?;
 
-                ::zeroclaw_log::record!(
-                    INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                        .with_attrs(::serde_json::json!({"job_id": id})),
-                    "Inserted declarative cron job from config"
-                );
+                inserted_ids.push(id.clone());
             }
+            tx.execute(
+                "UPDATE cron_jobs SET declaration_digest = ?1 WHERE id = ?2 AND source = 'declarative'",
+                params![digest, id],
+            ).with_context(|| format!("Failed to stamp cron declaration receipt for '{id}'"))?;
         }
 
+        tx.commit()
+            .context("Failed to commit declarative cron reconciliation")?;
+        for id in removed_ids {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({"job_id": id})),
+                "Removed declarative cron job no longer in config"
+            );
+        }
+        for id in updated_ids {
+            ::zeroclaw_log::record!(
+                DEBUG,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({"job_id": id})),
+                "Updated declarative cron job"
+            );
+        }
+        for id in inserted_ids {
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({"job_id": id})),
+                "Inserted declarative cron job from config"
+            );
+        }
         Ok(())
     })
 }
@@ -2260,23 +2607,18 @@ fn with_existing_initialized_connection<T>(
         &db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .with_context(|| {
-        format!(
-            "Failed to open existing cron DB: {}",
-            db_path.display().to_string()
-        )
-    })?;
+    .with_context(|| format!("Failed to open existing cron DB: {}", db_path.display()))?;
     initialize_schema(&conn, config)?;
 
     f(&conn).map(Some)
 }
 
-pub(super) fn with_initialized_connection<T>(
+pub(crate) fn with_initialized_connection<T>(
     config: &Config,
     f: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<T> {
     let db_path = cron_db_path(config);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     {
         let mut counts = WRITE_CONNECTION_COUNTS_FOR_TESTS
             .lock()
@@ -2287,19 +2629,24 @@ pub(super) fn with_initialized_connection<T>(
     }
 
     if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "Failed to create cron directory: {}",
-                parent.display().to_string()
-            )
-        })?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create cron directory: {}", parent.display()))?;
     }
 
     let conn = Connection::open(&db_path)
-        .with_context(|| format!("Failed to open cron DB: {}", db_path.display().to_string()))?;
+        .with_context(|| format!("Failed to open cron DB: {}", db_path.display()))?;
     initialize_schema(&conn, config)?;
 
     f(&conn)
+}
+
+/// Access the initialized store only in cross-crate lifecycle tests.
+#[cfg(any(test, feature = "test-util"))]
+pub fn with_initialized_connection_for_test<T>(
+    config: &Config,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    with_initialized_connection(config, f)
 }
 
 fn apply_run_completion_state(
@@ -2482,6 +2829,7 @@ fn apply_schema_and_migrations(conn: &Connection, config: &Config) -> Result<()>
     )?;
     add_column_if_missing(conn, "cron_jobs", "allowed_tools", "TEXT")?;
     add_column_if_missing(conn, "cron_jobs", "source", "TEXT DEFAULT 'imperative'")?;
+    add_column_if_missing(conn, "cron_jobs", "declaration_digest", "TEXT")?;
     add_column_if_missing(
         conn,
         "cron_jobs",
@@ -2561,7 +2909,7 @@ const MIGRATION_CONTENTION_CONTEXT: &str = concat!(
 /// it — unlike a deferred transaction's read-to-write upgrade, which SQLite
 /// fails immediately without consulting the busy handler.
 fn begin_immediate<'c>(conn: &'c Connection, phase: &str) -> Result<Transaction<'c>> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     if phase == "job patch" && PATCH_WRITER_WAIT.with(|sender| sender.borrow().is_some()) {
         conn.busy_handler(Some(|attempt| {
             PATCH_WRITER_WAIT.with(|sender| {
@@ -2970,8 +3318,8 @@ fn drop_cron_runs_job_fk(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn claim_job_in_config(config: &mut Config, alias: &str, enabled: bool, ids: &[&str]) {
+#[cfg(any(test, feature = "test-util"))]
+pub fn claim_job_in_config(config: &mut Config, alias: &str, enabled: bool, ids: &[&str]) {
     config.agents.insert(
         alias.to_string(),
         zeroclaw_config::schema::AliasedAgentConfig {
@@ -3249,34 +3597,6 @@ mod tests {
     }
 
     #[test]
-    fn the_operator_shell_update_path_is_not_agent_scoped() {
-        // update_shell_job_with_approval is the gateway API's and the CLI's entry
-        // point. Its agent_alias names whose risk profile validates a command, NOT
-        // the job's owner — patching an agent-type job's prompt is not agent-gated
-        // and may name a different agent entirely. Scoping it once broke exactly
-        // that, so pin the behaviour here rather than only in the gateway crate.
-        let tmp = TempDir::new().unwrap();
-        let config = test_config(&tmp);
-        let job = add_job(&config, "owner-agent", "*/5 * * * *", "echo ok").unwrap();
-
-        crate::cron::update_shell_job_with_approval(
-            &config,
-            "some-other-agent",
-            &job.id,
-            CronJobPatch {
-                name: Some("renamed by the operator".into()),
-                ..CronJobPatch::default()
-            },
-            false,
-        )
-        .expect("an operator patch must not require owning the job");
-
-        let updated = get_job(&config, &job.id).unwrap();
-        assert_eq!(updated.name.as_deref(), Some("renamed by the operator"));
-        assert_eq!(updated.agent_alias, "owner-agent", "ownership is unchanged");
-    }
-
-    #[test]
     fn unscoped_helpers_still_serve_operator_callers() {
         // The gateway and scheduler call these with no agent in hand; scoping the
         // agent-facing paths must not take that away.
@@ -3465,6 +3785,83 @@ mod tests {
         assert_eq!(clear_stale_locks(&config).unwrap(), 0);
         assert!(due_jobs(&config, now).unwrap().is_empty());
         assert!(release_job_for_token(&config, &job.id, &token).unwrap());
+    }
+
+    #[test]
+    fn scheduled_token_survives_recovery_and_fences_stale_release() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_job(&config, "test-agent", "*/5 * * * *", "echo ok").unwrap();
+        let first = claim_scheduled_job_with_token(&config, &job.id, Utc::now())
+            .unwrap()
+            .unwrap();
+        assert!(
+            claim_scheduled_job_with_token(&config, &job.id, Utc::now())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(clear_stale_locks(&config).unwrap(), 0);
+        assert!(release_job_for_token(&config, &job.id, &first).unwrap());
+        let second = claim_scheduled_job_with_token(&config, &job.id, Utc::now())
+            .unwrap()
+            .unwrap();
+        assert!(!release_job_for_token(&config, &job.id, &first).unwrap());
+        assert_eq!(clear_stale_locks(&config).unwrap(), 0);
+        assert!(release_job_for_token(&config, &job.id, &second).unwrap());
+    }
+
+    #[test]
+    fn scheduled_claim_recovers_after_owner_process_exit() {
+        const CHILD: &str = "ZEROCLAW_TEST_CRON_CLAIM_CHILD";
+        const JOB: &str = "ZEROCLAW_TEST_CRON_CLAIM_JOB";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let config = Config {
+                data_dir: std::path::PathBuf::from(dir),
+                ..Config::default()
+            };
+            let id = std::env::var(JOB).unwrap();
+            let token = claim_scheduled_job_with_token(&config, &id, Utc::now())
+                .unwrap()
+                .expect("child must claim the scheduled job");
+            assert_eq!(clear_stale_locks(&config).unwrap(), 0);
+            // The claim's process-local registration vanishes when this child
+            // exits; no in-process cleanup runs for this deliberately raw token.
+            assert!(!token.is_empty());
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_job(&config, "test-agent", "*/5 * * * *", "echo ok").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::scheduled_claim_recovers_after_owner_process_exit",
+                "--nocapture",
+            ])
+            .env(CHILD, &config.data_dir)
+            .env(JOB, &job.id)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "child test was not executed"
+        );
+        assert!(
+            claim_scheduled_job_with_token(&config, &job.id, Utc::now())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(clear_stale_locks(&config).unwrap(), 1);
+        let recovered = claim_scheduled_job_with_token(&config, &job.id, Utc::now())
+            .unwrap()
+            .expect("new process can claim after recovery");
+        assert!(release_job_for_token(&config, &job.id, &recovered).unwrap());
     }
 
     #[test]
@@ -4772,6 +5169,42 @@ mod tests {
     }
 
     #[test]
+    fn declarative_execution_owner_is_resolved_from_live_membership() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        claim_job_in_config(&mut config, "agent-a", true, &["daily-report"]);
+        let decls = decls_map(vec![make_shell_decl(
+            "daily-report",
+            "0 2 * * *",
+            "echo report",
+        )]);
+        config.cron = decls.clone();
+        sync_declarative_jobs(&config, &decls).unwrap();
+        let job = get_job(&config, "daily-report").unwrap();
+        assert_eq!(job.agent_alias, "agent-a");
+        assert_eq!(resolve_owning_agent(&config, &job), Some("agent-a"));
+
+        // The old stored alias is still enabled. New membership must still win.
+        config.agents.get_mut("agent-a").unwrap().cron_jobs.clear();
+        claim_job_in_config(&mut config, "agent-b", true, &["daily-report"]);
+        assert_eq!(resolve_owning_agent(&config, &job), Some("agent-b"));
+        assert!(config.agents.get("agent-a").unwrap().enabled);
+        claim_job_in_config(&mut config, "agent-a", true, &["daily-report"]);
+        assert_eq!(
+            resolve_owning_agent(&config, &job),
+            None,
+            "contested membership is not authority"
+        );
+        config.agents.get_mut("agent-b").unwrap().enabled = false;
+        config.agents.get_mut("agent-a").unwrap().cron_jobs.clear();
+        assert_eq!(
+            resolve_owning_agent(&config, &job),
+            None,
+            "disabled or absent ownership fails closed"
+        );
+    }
+
+    #[test]
     fn declarative_sync_skips_a_contested_id() {
         // Sync must not insert a job under an arbitrary one of two claimants:
         // the stored alias is what execution honors first, so a coin-flip
@@ -5792,7 +6225,6 @@ mod tests {
         assert!(list_jobs(&config).unwrap().is_empty());
     }
 
-    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn remove_job_emits_structured_cron_delete_event() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -6384,6 +6816,7 @@ mod tests {
             session_target: None,
             delivery: None,
             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Raw,
+            pre_hook: None,
         };
         config.cron.insert("raw-shadow".to_string(), decl);
         // Selection only offers a declarative job that exactly one enabled
@@ -6519,6 +6952,7 @@ mod tests {
             session_target: None,
             delivery: None,
             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Raw,
+            pre_hook: None,
         };
         config.cron.insert("blob-shadow".to_string(), decl);
         // Selection only offers a declarative job that exactly one enabled
@@ -6768,6 +7202,7 @@ mod tests {
                 session_target: None,
                 delivery: None,
                 shell_output_format: Default::default(),
+                pre_hook: None,
             },
         )
     }
@@ -6795,6 +7230,7 @@ mod tests {
                 session_target: None,
                 delivery: None,
                 shell_output_format: Default::default(),
+                pre_hook: None,
             },
         )
     }
@@ -6849,6 +7285,426 @@ mod tests {
         assert_eq!(job_v2.command, "echo v2");
         assert_eq!(job_v2.expression, "0 3 * * *");
         assert_eq!(job_v2.source, "declarative");
+    }
+
+    #[test]
+    fn reconciliation_failure_rolls_back_removed_jobs_and_history() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["stale", "new"]);
+        let old = decls_map(vec![make_shell_decl("stale", "0 2 * * *", "echo old")]);
+        sync_declarative_jobs(&config, &old).unwrap();
+        let now = Utc::now();
+        record_run(
+            &config,
+            "stale",
+            now,
+            now,
+            "ok",
+            RunOutcomes {
+                execution: "ok",
+                delivery: "not_required",
+                persistence: "not_bound",
+            },
+            RunProvenance {
+                principal: None,
+                executing_agent: Some("test-agent"),
+                job_source: Some("declarative"),
+            },
+            Some("historic"),
+            0,
+        )
+        .unwrap();
+        with_initialized_connection(&config, |conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_new BEFORE INSERT ON cron_jobs
+                 WHEN NEW.id = 'new' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let next = decls_map(vec![make_shell_decl("new", "0 3 * * *", "echo new")]);
+        assert!(sync_declarative_jobs(&config, &next).is_err());
+        assert_eq!(get_job(&config, "stale").unwrap().command, "echo old");
+        assert_eq!(list_runs(&config, "stale", 10).unwrap().len(), 1);
+        assert!(get_job(&config, "new").is_err());
+    }
+
+    #[test]
+    fn reconciliation_failure_rolls_back_earlier_updates() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["first", "second"]);
+        let original = decls_map(vec![
+            make_shell_decl("first", "0 2 * * *", "echo old-first"),
+            make_shell_decl("second", "0 3 * * *", "echo old-second"),
+        ]);
+        sync_declarative_jobs(&config, &original).unwrap();
+        let next = decls_map(vec![
+            make_shell_decl("first", "0 2 * * *", "echo new-first"),
+            make_shell_decl("second", "0 3 * * *", "echo new-second"),
+        ]);
+        // Install the failure on the second declaration in this exact map's
+        // iteration order, ensuring another update ran before the failure.
+        let failed_id = next.keys().nth(1).unwrap().clone();
+        with_initialized_connection(&config, |conn| {
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER reject_later_update BEFORE UPDATE ON cron_jobs \
+                 WHEN NEW.id = '{failed_id}' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(sync_declarative_jobs(&config, &next).is_err());
+        assert_eq!(get_job(&config, "first").unwrap().command, "echo old-first");
+        assert_eq!(
+            get_job(&config, "second").unwrap().command,
+            "echo old-second"
+        );
+    }
+
+    #[test]
+    fn declarative_witness_checks_execution_fields_and_derived_backup() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["agent-job", "__builtin_backup"]);
+        let (id, mut decl) = make_agent_decl("agent-job", "*/15 * * * *", "original prompt");
+        decl.session_target = Some(" MAIN ".into());
+        decl.allowed_tools = Some(vec!["file_read".into()]);
+        decl.model = Some("model-a".into());
+        config.cron.insert(id.clone(), decl);
+        config.backup.schedule_cron = Some("0 2 * * *".into());
+        let decls = effective_declarative_jobs(&config);
+        sync_declarative_jobs(&config, &decls).unwrap();
+        let job = get_job(&config, &id).unwrap();
+        let backup = get_job(&config, "__builtin_backup").unwrap();
+        assert!(declarative_job_matches_config(&config, &job));
+        assert!(declarative_job_matches_config(&config, &backup));
+        let mut changed = config.clone();
+        changed.cron.get_mut(&id).unwrap().prompt = Some("different prompt".into());
+        assert!(!declarative_job_matches_config(&changed, &job));
+        let mut changed = config.clone();
+        changed.cron.get_mut(&id).unwrap().allowed_tools = None;
+        assert!(!declarative_job_matches_config(&changed, &job));
+        let mut changed = config.clone();
+        changed.cron.get_mut(&id).unwrap().enabled = false;
+        assert!(!declarative_job_matches_config(&changed, &job));
+        let mut changed = config.clone();
+        changed.backup.schedule_cron = Some("0 4 * * *".into());
+        assert!(!declarative_job_matches_config(&changed, &backup));
+    }
+
+    #[test]
+    fn declaration_receipt_requires_exact_reconciled_config() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["receipt"]);
+        config.cron = decls_map(vec![make_shell_decl("receipt", "0 2 * * *", "echo same")]);
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        force_due(&config, "receipt");
+        let job = get_job(&config, "receipt").unwrap();
+        let token = claim_scheduled_job_with_token(&config, &job.id, Utc::now())
+            .unwrap()
+            .unwrap();
+        assert!(claimed_execution_matches(&config, &job, &token).unwrap());
+        let mut renamed = config.clone();
+        renamed.cron.get_mut("receipt").unwrap().name = Some("only declaration changed".into());
+        assert!(
+            declarative_job_matches_config(&renamed, &job),
+            "existing execution projection alone cannot see metadata-only changes"
+        );
+        assert!(!claimed_execution_matches(&renamed, &job, &token).unwrap());
+        assert!(release_job_for_token(&config, &job.id, &token).unwrap());
+        assert!(
+            due_jobs_for_execution(&renamed, Utc::now())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            overdue_jobs_for_execution(&renamed, Utc::now())
+                .unwrap()
+                .is_empty()
+        );
+        sync_declarative_jobs(&renamed, &renamed.cron).unwrap();
+        let current = get_job(&renamed, "receipt").unwrap();
+        let token = claim_scheduled_job_with_token(&renamed, &current.id, Utc::now())
+            .unwrap()
+            .unwrap();
+        assert!(claimed_execution_matches(&renamed, &current, &token).unwrap());
+        assert!(release_job_for_token(&renamed, &current.id, &token).unwrap());
+    }
+
+    #[test]
+    fn failed_digest_write_rolls_back_row_and_receipt_together() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["receipt"]);
+        config.cron = decls_map(vec![make_shell_decl("receipt", "0 2 * * *", "echo old")]);
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        let old = get_job(&config, "receipt").unwrap();
+        let old_digest = declaration_digest(&config.cron["receipt"], "test-agent").unwrap();
+        let mut changed = config.clone();
+        changed.cron.get_mut("receipt").unwrap().command = Some("echo new".into());
+        with_initialized_connection(&config, |conn| {
+            conn.execute_batch("CREATE TRIGGER reject_receipt BEFORE UPDATE OF declaration_digest ON cron_jobs BEGIN SELECT RAISE(ABORT, 'injected digest write failure'); END;")?;
+            Ok(())
+        }).unwrap();
+        assert!(sync_declarative_jobs(&changed, &changed.cron).is_err());
+        let current = get_job(&config, "receipt").unwrap();
+        assert_eq!(current.command, old.command);
+        let digest = with_read_connection(&config, |conn| {
+            Ok(conn.query_row(
+                "SELECT declaration_digest FROM cron_jobs WHERE id = 'receipt'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(digest, old_digest);
+        assert!(declaration_digest_matches(&config, &current, Some(&digest)).unwrap());
+        assert!(!declaration_digest_matches(&changed, &current, Some(&digest)).unwrap());
+    }
+
+    #[tokio::test]
+    async fn declaration_receipt_fences_owner_change_until_reconciled() {
+        use std::sync::Arc;
+        use zeroclaw_api::tool::Tool;
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["receipt"]);
+        config.cron = decls_map(vec![make_shell_decl("receipt", "0 2 * * *", "echo ok")]);
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        force_due(&config, "receipt");
+        let job = get_job(&config, "receipt").unwrap();
+        let now = Utc::now();
+        let output = "synthetic prior owner's output";
+        persist_manual_run_result(
+            &config,
+            &job,
+            now,
+            now,
+            "ok",
+            RunOutcomes {
+                execution: "ok",
+                delivery: "not_required",
+                persistence: "not_bound",
+            },
+            RunProvenance {
+                principal: None,
+                executing_agent: Some("test-agent"),
+                job_source: Some("declarative"),
+            },
+            Some(output),
+            0,
+        )
+        .unwrap();
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        let same_owner = get_job_for_agent(&config, "receipt", "test-agent").unwrap();
+        assert_eq!(same_owner.last_run, Some(now));
+        assert_eq!(same_owner.last_status.as_deref(), Some("ok"));
+        assert_eq!(same_owner.last_output.as_deref(), Some(output));
+
+        config
+            .agents
+            .get_mut("test-agent")
+            .unwrap()
+            .cron_jobs
+            .clear();
+        claim_job_in_config(&mut config, "next-agent", true, &["receipt"]);
+        assert_eq!(resolve_owning_agent(&config, &job), Some("next-agent"));
+        assert!(
+            due_jobs_for_execution(&config, Utc::now())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            overdue_jobs_for_execution(&config, Utc::now())
+                .unwrap()
+                .is_empty()
+        );
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        assert_eq!(
+            get_job(&config, "receipt").unwrap().agent_alias,
+            "next-agent"
+        );
+        assert!(get_job_for_agent(&config, "receipt", "test-agent").is_err());
+        let listing = crate::tools::CronListTool::new(Arc::new(config.clone()), "next-agent")
+            .execute(serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(listing.success, "{:?}", listing.error);
+        let jobs: Vec<serde_json::Value> = serde_json::from_str(&listing.output).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0]["id"], "receipt");
+        for field in ["last_run", "last_status", "last_output"] {
+            assert_eq!(
+                jobs[0].get(field),
+                Some(&serde_json::Value::Null),
+                "{field}"
+            );
+        }
+        assert!(!listing.output.contains(output));
+        assert!(
+            list_runs_for_agent(&config, "receipt", "next-agent", 10)
+                .unwrap()
+                .is_empty(),
+            "new owner must not read the prior owner's history"
+        );
+        let history = list_runs_for_agent(&config, "receipt", "test-agent", 10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].executing_agent.as_deref(), Some("test-agent"));
+        assert_eq!(history[0].owner_agent.as_deref(), Some("test-agent"));
+        assert_eq!(history[0].output.as_deref(), Some(output));
+        assert_eq!(
+            due_jobs_for_execution(&config, Utc::now()).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn late_declarative_completions_do_not_mutate_the_new_owners_job() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["transfer"]);
+        config.cron = decls_map(vec![make_shell_decl("transfer", "0 2 * * *", "echo ok")]);
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        let selected = get_job(&config, "transfer").unwrap();
+        config
+            .agents
+            .get_mut("test-agent")
+            .unwrap()
+            .cron_jobs
+            .clear();
+        claim_job_in_config(&mut config, "next-agent", true, &["transfer"]);
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+
+        let now = Utc::now();
+        let outcomes = RunOutcomes {
+            execution: "ok",
+            delivery: "not_required",
+            persistence: "not_bound",
+        };
+        let provenance = RunProvenance {
+            principal: None,
+            executing_agent: Some("test-agent"),
+            job_source: Some("declarative"),
+        };
+        let output = Some("synthetic late output");
+        persist_manual_run_result(
+            &config, &selected, now, now, "ok", outcomes, provenance, output, 0,
+        )
+        .unwrap();
+        persist_run_result(
+            &config,
+            &selected,
+            now,
+            now,
+            now,
+            "ok",
+            outcomes,
+            provenance,
+            output,
+            0,
+            RunCompletionAction::Reschedule,
+        )
+        .unwrap();
+        persist_run_completion_state(
+            &config,
+            &selected,
+            now,
+            "ok",
+            output,
+            RunCompletionAction::Disable,
+        )
+        .unwrap();
+
+        let current = get_job_for_agent(&config, "transfer", "next-agent").unwrap();
+        assert!(current.last_run.is_none());
+        assert!(current.last_status.is_none());
+        assert!(current.last_output.is_none());
+        assert!(current.enabled);
+        assert_eq!(current.next_run, selected.next_run);
+        assert!(
+            list_runs_for_agent(&config, "transfer", "next-agent", 10)
+                .unwrap()
+                .is_empty()
+        );
+        let history = list_runs_for_agent(&config, "transfer", "test-agent", 10).unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|run| run.output.as_deref() == output));
+    }
+
+    #[test]
+    fn missing_or_corrupt_declaration_receipt_fails_closed_until_sync() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["receipt"]);
+        config.cron = decls_map(vec![make_shell_decl("receipt", "0 2 * * *", "echo same")]);
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        force_due(&config, "receipt");
+        for bad in [None, Some("v1:bad"), Some("v2:unsupported")] {
+            with_initialized_connection(&config, |conn| {
+                conn.execute(
+                    "UPDATE cron_jobs SET declaration_digest = ?1 WHERE id = 'receipt'",
+                    [bad],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                due_jobs_for_execution(&config, Utc::now())
+                    .unwrap()
+                    .is_empty()
+            );
+            let job = get_job(&config, "receipt").unwrap();
+            let token = claim_scheduled_job_with_token(&config, &job.id, Utc::now())
+                .unwrap()
+                .unwrap();
+            assert!(!claimed_execution_matches(&config, &job, &token).unwrap());
+            assert!(release_job_for_token(&config, &job.id, &token).unwrap());
+        }
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        assert_eq!(
+            due_jobs_for_execution(&config, Utc::now()).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn stale_declarative_row_does_not_consume_scheduler_quota() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.scheduler.max_tasks = 1;
+        seed_claiming_agent(&mut config, &["stale"]);
+        config.cron = decls_map(vec![make_shell_decl("stale", "0 2 * * *", "echo old")]);
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        let imperative = add_job(&config, "test-agent", "*/5 * * * *", "echo current").unwrap();
+        with_initialized_connection(&config, |conn| {
+            conn.execute(
+                "UPDATE cron_jobs SET next_run = '2000-01-01T00:00:00Z' WHERE id = 'stale'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE cron_jobs SET next_run = '2001-01-01T00:00:00Z' WHERE id = ?1",
+                [&imperative.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        config.cron.get_mut("stale").unwrap().command = Some("echo new".into());
+        assert_eq!(
+            due_jobs(&config, Utc::now()).unwrap()[0].id,
+            "stale",
+            "inspection remains unchanged"
+        );
+        let selected = due_jobs_for_execution(&config, Utc::now()).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(
+            selected[0].id, imperative.id,
+            "stale declaration must not starve a valid job"
+        );
     }
 
     #[test]
@@ -7069,6 +7925,7 @@ mod tests {
             session_target: None,
             delivery: None,
             shell_output_format: Default::default(),
+            pre_hook: None,
         };
 
         let mut decls = std::collections::HashMap::new();
@@ -7239,8 +8096,7 @@ schedule = { kind = "every", every_ms = 300000 }
         };
         let schedule_json = serde_json::to_string(&job.schedule).unwrap();
         let delivery_json = serde_json::to_string(&job.delivery).unwrap();
-        let allowed_tools_json =
-            crate::cron::store::encode_allowed_tools(job.allowed_tools.as_ref()).unwrap();
+        let allowed_tools_json = encode_allowed_tools(job.allowed_tools.as_ref()).unwrap();
         with_initialized_connection(config, |conn| {
             conn.execute(
                 "INSERT INTO cron_jobs
@@ -7414,6 +8270,7 @@ schedule = { kind = "every", every_ms = 300000 }
             session_target: None,
             delivery: None,
             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Raw,
+            pre_hook: None,
         };
         let decls = decls_map(vec![("raw-decl".to_string(), decl.clone())]);
         // Populate config.cron so resolution finds the canonical source.
@@ -7468,6 +8325,7 @@ schedule = { kind = "every", every_ms = 300000 }
             session_target: None,
             delivery: None,
             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Raw,
+            pre_hook: None,
         };
         let decls = decls_map(vec![("raw-decl".to_string(), decl.clone())]);
         config.cron.insert("raw-decl".to_string(), decl.clone());
@@ -7596,6 +8454,7 @@ schedule = { kind = "every", every_ms = 300000 }
             session_target: None,
             delivery: None,
             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Wrapped,
+            pre_hook: None,
         };
         let decls = decls_map(vec![("decl-job".to_string(), decl.clone())]);
         config.cron.insert("decl-job".to_string(), decl);
@@ -7644,6 +8503,7 @@ schedule = { kind = "every", every_ms = 300000 }
             session_target: None,
             delivery: None,
             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Wrapped,
+            pre_hook: None,
         };
         let decls = decls_map(vec![("decl-job".to_string(), decl.clone())]);
         config.cron.insert("decl-job".to_string(), decl);
@@ -7752,6 +8612,7 @@ schedule = { kind = "every", every_ms = 300000 }
             session_target: None,
             delivery: None,
             shell_output_format: zeroclaw_config::schema::CronShellOutputFormat::Wrapped,
+            pre_hook: None,
         };
         let decls = decls_map(vec![("orphan-decl".to_string(), decl.clone())]);
         config.cron.insert("orphan-decl".to_string(), decl.clone());
