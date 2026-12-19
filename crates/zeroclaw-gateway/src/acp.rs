@@ -85,7 +85,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, default_agent: Option
     let server = if let Some(store) = store {
         Arc::new(
             AcpServer::new_with_live_config_and_writer_and_store(
-                Arc::clone(&state.config),
+                state.config.clone(),
                 state.agent_lifecycle.clone(),
                 acp_config,
                 output_tx,
@@ -93,18 +93,22 @@ async fn handle_socket(socket: WebSocket, state: AppState, default_agent: Option
             )
             .with_canvas_store(canvas_store)
             .with_sop_engine(state.sop_engine.clone(), state.sop_audit.clone())
+            .with_cost_tracker(state.cost_tracker.clone())
+            .with_allow_webchat_policy(true)
             .with_connection_default_agent(default_agent),
         )
     } else {
         Arc::new(
             AcpServer::new_with_live_config_and_writer(
-                Arc::clone(&state.config),
+                state.config.clone(),
                 state.agent_lifecycle.clone(),
                 acp_config,
                 output_tx,
             )
             .with_canvas_store(canvas_store)
             .with_sop_engine(state.sop_engine.clone(), state.sop_audit.clone())
+            .with_cost_tracker(state.cost_tracker.clone())
+            .with_allow_webchat_policy(true)
             .with_connection_default_agent(default_agent),
         )
     };

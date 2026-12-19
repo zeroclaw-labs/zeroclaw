@@ -42,6 +42,7 @@ fn base_linker(imports: crate::component::OptionalImports) -> Result<Linker<Plug
     options.plugins_wit_v0(true);
     options.plugins_wit_v0_sockets(imports.sockets);
     options.plugins_wit_v0_websocket(imports.websocket);
+    options.plugins_wit_v0_dispatch(imports.dispatch);
     wt(
         ToolPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(
             &mut linker,
@@ -103,12 +104,35 @@ pub async fn create_plugin_with_egress(
     limits: crate::component::PluginLimits,
     egress: Option<crate::egress::EgressHostService>,
 ) -> Result<Plugin> {
+    create_plugin_with_egress_and_caller(component, scope, services, limits, egress, None).await
+}
+
+/// [`create_plugin_with_egress`], plus the host-owned caller alias for this
+/// store.
+///
+/// The alias is the identity the tool's `dispatch` import reports as the agent
+/// whose turn is running it. It is threaded from the host rather than read from
+/// the guest's arguments, because a plugin that could name its own caller could
+/// attribute a wake to an agent that never asked for it.
+///
+/// `caller_alias: None` is the case of a host path with no agent turn behind
+/// it: the metadata probe at registration, and any load-time verification.
+/// Those stores dispatch no wake, so the absence is a fact, not a gap.
+pub async fn create_plugin_with_egress_and_caller(
+    component: &AdmittedComponent,
+    scope: &PluginInstanceScope,
+    services: &PluginHostServices,
+    limits: crate::component::PluginLimits,
+    egress: Option<crate::egress::EgressHostService>,
+    caller_alias: Option<String>,
+) -> Result<Plugin> {
     scope.require_capability(PluginCapability::Tool)?;
     let component = load_component(component)?;
     let mut store = crate::component::new_store(
         PluginStoreSpec::new(scope.clone(), services.clone(), limits)
             .with_granted_http()
-            .with_egress_policy(egress),
+            .with_egress_policy(egress)
+            .with_caller_alias(caller_alias),
     );
     let imports = crate::component::OptionalImports::for_store(store.data());
     let linker = tool_linker(imports)?;
@@ -128,35 +152,29 @@ pub async fn create_plugin_with_egress(
 pub async fn call_tool_metadata(plugin: &mut Plugin) -> Result<ToolMetadata> {
     let name = call_plugin!(
         plugin,
+        "tool.name failed",
         async move |store: &mut Store<PluginState>, bindings: &mut ToolPlugin| {
-            wt(
-                bindings.zeroclaw_plugin_tool().call_name(store).await,
-                "tool.name failed",
-            )
+            bindings.zeroclaw_plugin_tool().call_name(store).await
         }
     )?;
     let description = call_plugin!(
         plugin,
+        "tool.description failed",
         async move |store: &mut Store<PluginState>, bindings: &mut ToolPlugin| {
-            wt(
-                bindings
-                    .zeroclaw_plugin_tool()
-                    .call_description(store)
-                    .await,
-                "tool.description failed",
-            )
+            bindings
+                .zeroclaw_plugin_tool()
+                .call_description(store)
+                .await
         }
     )?;
     let schema_json = call_plugin!(
         plugin,
+        "tool.parameters-schema failed",
         async move |store: &mut Store<PluginState>, bindings: &mut ToolPlugin| {
-            wt(
-                bindings
-                    .zeroclaw_plugin_tool()
-                    .call_parameters_schema(store)
-                    .await,
-                "tool.parameters-schema failed",
-            )
+            bindings
+                .zeroclaw_plugin_tool()
+                .call_parameters_schema(store)
+                .await
         }
     )?;
     let parameters_schema =
@@ -172,20 +190,31 @@ pub async fn call_tool_metadata(plugin: &mut Plugin) -> Result<ToolMetadata> {
 pub async fn call_execute(plugin: &mut Plugin, args_json: &[u8]) -> Result<ToolResult> {
     call_tool_execute!(
         plugin,
+        "tool.execute trapped",
         async move |store: &mut Store<PluginState>, bindings: &mut ToolPlugin| {
-            let config = store.data_mut().public_config()?;
-            let input = inject_config(args_json, &config)?;
-            let result = wt(
-                bindings
-                    .zeroclaw_plugin_tool()
-                    .call_execute(store, &input)
-                    .await,
-                "tool.execute trapped",
-            )?
-            .map_err(|e| anyhow::Error::msg(format!("plugin execute returned error: {e}")))?;
-            Ok(into_tool_result(result))
+            // Config resolves inside the call's frame. A failure there is the
+            // host's, not Wasmtime's, so it rides inside `Ok` with its own text.
+            let input = match store
+                .data_mut()
+                .public_config()
+                .map_err(anyhow::Error::from)
+                .and_then(|config| inject_config(args_json, &config))
+            {
+                Ok(input) => input,
+                Err(error) => return Ok(Err(error)),
+            };
+            bindings
+                .zeroclaw_plugin_tool()
+                .call_execute(store, &input)
+                .await
+                .map(|result| {
+                    result.map_err(|e| {
+                        anyhow::Error::msg(format!("plugin execute returned error: {e}"))
+                    })
+                })
         }
-    )
+    )?
+    .map(into_tool_result)
 }
 
 fn into_tool_result(result: WitToolResult) -> ToolResult {

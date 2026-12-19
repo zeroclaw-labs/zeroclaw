@@ -3,16 +3,21 @@
 use crate::agent::agent::{Agent, StreamedTurnError, StreamedTurnSuccess, TurnEvent};
 use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
 use crate::agent::loop_::is_tool_loop_cancelled;
+use crate::rpc::types::{ProviderUsageTotals, TurnUsageTotals};
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::model_provider::ConversationMessage;
+use zeroclaw_providers::turn_accounting::UsageFold;
 
 pub enum TurnOutcome {
     Completed {
         text: String,
         messages: Vec<ConversationMessage>,
         safeguard_fallback: Option<zeroclaw_providers::SafeguardFallbackNotice>,
+        /// Capacity and trim budget of the route that served the final call.
+        /// `None` when no call was served (for example a cache hit).
+        final_context_limits: Option<zeroclaw_config::schema::ResolvedContextLimits>,
     },
     Cancelled {
         partial_text: String,
@@ -28,7 +33,30 @@ pub enum TurnError {
         diagnostic: String,
         user_message: String,
     },
+    /// The turn's caller was refused on the Agent guard the turn would have
+    /// run under, so the turn never started.
+    Refused(TurnRefusal),
 }
+
+/// Why a turn's caller may not run it, as the JSON-RPC error it receives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnRefusal {
+    pub code: i32,
+    pub message: String,
+}
+
+impl std::fmt::Display for TurnRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TurnRefusal {}
+
+/// Judges a turn's caller on the Agent guard the turn runs under, after the
+/// last wait before the turn, and applies the caller's tool posture to that
+/// Agent. A refusal stops the turn before it touches the Agent.
+pub type TurnAdmission = Box<dyn FnOnce(&mut Agent) -> Result<(), TurnRefusal> + Send>;
 
 impl std::fmt::Display for TurnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -38,6 +66,7 @@ impl std::fmt::Display for TurnError {
             Self::TerminalCompletion { diagnostic, .. } => {
                 write!(f, "Agent turn failed: {diagnostic}")
             }
+            Self::Refused(refusal) => write!(f, "Turn refused: {refusal}"),
         }
     }
 }
@@ -50,7 +79,7 @@ impl TurnError {
     pub fn user_message(&self) -> Option<&str> {
         match self {
             Self::TerminalCompletion { user_message, .. } => Some(user_message),
-            Self::Panicked(_) | Self::AgentError(_) => None,
+            Self::Panicked(_) | Self::AgentError(_) | Self::Refused(_) => None,
         }
     }
 }
@@ -64,6 +93,8 @@ pub struct TurnAttribution {
     pub model_provider: String,
     pub model: String,
     pub channel: &'static str,
+    /// Minted only by the native local RPC connection for transient UI delivery.
+    pub local_file_diffs: bool,
 }
 
 pub async fn execute_turn<F, Fut>(
@@ -73,15 +104,51 @@ pub async fn execute_turn<F, Fut>(
     attribution: TurnAttribution,
     cost_context: Option<ToolLoopCostTrackingContext>,
     connection_activity: Option<crate::rpc::ConnectionActivity>,
+    steering_rx: Option<mpsc::Receiver<crate::agent::SteeringInput>>,
+    admission: Option<TurnAdmission>,
     on_event: F,
 ) -> Result<TurnOutcome, TurnError>
 where
     F: Fn(TurnEvent) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
 {
+    execute_turn_prepared(
+        agent,
+        prompt,
+        cancel,
+        attribution,
+        cost_context,
+        connection_activity,
+        steering_rx,
+        admission,
+        (|guard| async { Ok(guard) }, on_event),
+    )
+    .await
+}
+
+pub async fn execute_turn_prepared<F, Fut, P, Prep>(
+    agent: Arc<Mutex<Agent>>,
+    prompt: String,
+    cancel: CancellationToken,
+    attribution: TurnAttribution,
+    cost_context: Option<ToolLoopCostTrackingContext>,
+    connection_activity: Option<crate::rpc::ConnectionActivity>,
+    steering_rx: Option<mpsc::Receiver<crate::agent::SteeringInput>>,
+    admission: Option<TurnAdmission>,
+    callbacks: (P, F),
+) -> Result<TurnOutcome, TurnError>
+where
+    F: Fn(TurnEvent) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+    P: FnOnce(tokio::sync::OwnedMutexGuard<Agent>) -> Prep + Send + 'static,
+    Prep: std::future::Future<Output = Result<tokio::sync::OwnedMutexGuard<Agent>, StreamedTurnError>>
+        + Send,
+{
+    let (prepare, on_event) = callbacks;
     let (event_tx, mut event_rx) = mpsc::channel::<TurnEvent>(64);
     let cancel_clone = cancel.clone();
     let session_key = attribution.session_key.clone();
+    let local_file_diffs = attribution.local_file_diffs;
 
     let turn_handle = zeroclaw_spawn::spawn!(async move {
         // Held inside the task body so the connection stays counted until this
@@ -89,7 +156,20 @@ where
         // only schedules that drop; provider and tool cleanup still runs after
         // it, and the reload drain must not read zero while it does.
         let _connection_activity = connection_activity;
-        let mut guard = agent.lock().await;
+        let mut steering_rx = steering_rx;
+        let guard = agent.lock_owned().await;
+        let mut guard = prepare(guard).await?;
+        // Judged on this guard, with no await before the turn starts under
+        // it: every earlier check predates at least this lock wait.
+        if let Some(admit) = admission
+            && let Err(refusal) = admit(&mut guard)
+        {
+            return Err(StreamedTurnError {
+                error: anyhow::Error::new(refusal),
+                committed_response: String::new(),
+                new_messages: Vec::new(),
+            });
+        }
         let sk = attribution.session_key.clone();
         crate::agent::loop_::scope_session_key(attribution.session_key, async move {
             use ::zeroclaw_log::Instrument as _;
@@ -102,17 +182,20 @@ where
                 model = %attribution.model,
                 channel = %attribution.channel,
             );
-            TOOL_LOOP_COST_TRACKING_CONTEXT
+            zeroclaw_api::local_file_diff::LOCAL_FILE_DIFFS_ALLOWED
                 .scope(
-                    cost_context,
-                    guard
-                        .turn_streamed_with_steering_state(
-                            &prompt,
-                            event_tx,
-                            Some(cancel_clone),
-                            None,
-                        )
-                        .instrument(span),
+                    local_file_diffs,
+                    TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
+                        cost_context,
+                        guard
+                            .turn_streamed_with_steering_state(
+                                &prompt,
+                                event_tx,
+                                Some(cancel_clone),
+                                steering_rx.as_mut(),
+                            )
+                            .instrument(span),
+                    ),
                 )
                 .await
         })
@@ -298,11 +381,13 @@ fn outcome_from_task_result(
             response,
             new_messages,
             safeguard_fallback,
+            final_context_limits,
             ..
         }) => Ok(TurnOutcome::Completed {
             text: response,
             messages: new_messages,
             safeguard_fallback,
+            final_context_limits,
         }),
         Err(StreamedTurnError {
             error,
@@ -317,6 +402,10 @@ fn outcome_from_task_result(
             messages: new_messages,
         }),
         Err(StreamedTurnError { error, .. }) => {
+            let error = match error.downcast::<TurnRefusal>() {
+                Ok(refusal) => return Err(TurnError::Refused(refusal)),
+                Err(error) => error,
+            };
             if let Some(user_message) =
                 crate::agent::terminal_completion_error_message(&error, None)
             {
@@ -372,6 +461,68 @@ where
     }
 }
 
+/// Per-turn fold of `TurnEvent::Usage` into the totals carried on
+/// `TurnComplete`. Backed by [`UsageFold`] so RPC and gateway paths share the
+/// exact same billing accumulation and accepted-serving snapshot rules.
+#[derive(Debug, Default)]
+pub(crate) struct TurnUsageFold {
+    inner: UsageFold,
+}
+
+impl TurnUsageFold {
+    pub(crate) fn apply(&mut self, event: &TurnEvent) {
+        self.inner.apply_ref(event);
+    }
+
+    /// Build the wire totals. `final_limits` is the serving route's resolved
+    /// limits and wins over the last accepted usage event's; `None` when no
+    /// usage event arrived and no route served the turn.
+    pub(crate) fn totals(
+        &self,
+        final_limits: Option<zeroclaw_config::schema::ResolvedContextLimits>,
+    ) -> Option<TurnUsageTotals> {
+        if !self.inner.saw_usage() && final_limits.is_none() {
+            return None;
+        }
+        let entries = self.inner.sorted_entries();
+        let cost_usd = UsageFold::total_cost_usd(&entries);
+        let tokens_used = self.inner.total_tokens();
+        let usage_by_provider = entries
+            .into_iter()
+            .map(|entry| ProviderUsageTotals {
+                provider_ref: entry.provider_ref,
+                model: entry.model,
+                input_tokens: entry.input_tokens,
+                output_tokens: entry.output_tokens,
+                cached_input_tokens: entry.cached_input_tokens,
+                cost_usd: entry.cost_usd,
+            })
+            .collect();
+        let (max_context_tokens, model_context_window) = match final_limits {
+            Some(limits) => (
+                Some(limits.context_token_budget as u64),
+                limits.configured_model_context_window().map(|w| w as u64),
+            ),
+            None => (
+                self.inner.last_context_token_budget,
+                self.inner.last_model_context_window,
+            ),
+        };
+        Some(TurnUsageTotals {
+            input_tokens: self.inner.total_input_tokens,
+            output_tokens: self.inner.total_output_tokens,
+            tokens_used,
+            cost_usd,
+            provider_ref: self.inner.last_provider_ref.clone(),
+            model: self.inner.last_model.clone(),
+            last_input_tokens: self.inner.last_input_tokens,
+            max_context_tokens,
+            model_context_window,
+            usage_by_provider,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,6 +530,113 @@ mod tests {
 
     fn noop(_e: TurnEvent) -> std::future::Ready<()> {
         std::future::ready(())
+    }
+
+    fn usage(
+        provider_ref: &str,
+        model: &str,
+        input: Option<u64>,
+        output: Option<u64>,
+        cost: Option<f64>,
+        accepted: bool,
+    ) -> TurnEvent {
+        TurnEvent::Usage {
+            input_tokens: input,
+            cached_input_tokens: None,
+            output_tokens: output,
+            cost_usd: cost,
+            context_token_budget: Some(1000),
+            model_context_window: Some(4000),
+            provider_ref: provider_ref.into(),
+            model: model.into(),
+            accepted,
+            estimated_input_tokens: None,
+        }
+    }
+
+    #[test]
+    fn usage_fold_bills_rejected_attempts_but_reports_the_accepted_route() {
+        let mut fold = TurnUsageFold::default();
+        fold.apply(&usage(
+            "b.fallback",
+            "m2",
+            Some(7),
+            Some(1),
+            Some(0.5),
+            false,
+        ));
+        fold.apply(&usage(
+            "a.primary",
+            "m1",
+            Some(10),
+            Some(3),
+            Some(0.25),
+            true,
+        ));
+        fold.apply(&TurnEvent::Chunk {
+            delta: "ignored".into(),
+        });
+
+        let totals = fold.totals(None).expect("usage arrived");
+        assert_eq!(totals.input_tokens, Some(17));
+        assert_eq!(totals.output_tokens, Some(4));
+        assert_eq!(totals.tokens_used, Some(21));
+        assert_eq!(totals.cost_usd, Some(0.75));
+        assert_eq!(totals.provider_ref.as_deref(), Some("a.primary"));
+        assert_eq!(totals.model.as_deref(), Some("m1"));
+        assert_eq!(totals.last_input_tokens, Some(10));
+        assert_eq!(totals.max_context_tokens, Some(1000));
+        assert_eq!(totals.model_context_window, Some(4000));
+        let order: Vec<_> = totals
+            .usage_by_provider
+            .iter()
+            .map(|e| e.provider_ref.as_str())
+            .collect();
+        assert_eq!(order, ["a.primary", "b.fallback"], "sorted wire order");
+    }
+
+    #[test]
+    fn usage_fold_prefers_the_serving_route_limits_and_is_absent_without_usage() {
+        assert!(TurnUsageFold::default().totals(None).is_none());
+
+        let limits = zeroclaw_config::schema::ResolvedContextLimits {
+            model_context_window: 200_000,
+            model_context_window_source:
+                zeroclaw_config::schema::ModelContextWindowSource::Configured,
+            context_token_budget: 150_000,
+        };
+        let mut fold = TurnUsageFold::default();
+        fold.apply(&usage("a.primary", "m1", None, None, None, true));
+        let totals = fold.totals(Some(limits)).expect("a route served the turn");
+        assert_eq!(totals.max_context_tokens, Some(150_000));
+        assert_eq!(totals.model_context_window, Some(200_000));
+        assert_eq!(totals.tokens_used, None, "no counts reported is not zero");
+        assert_eq!(totals.cost_usd, None, "an unpriced turn carries no cost");
+    }
+
+    #[test]
+    fn usage_fold_does_not_bill_estimated_input_tokens() {
+        let mut fold = TurnUsageFold::default();
+        fold.apply(&TurnEvent::Usage {
+            input_tokens: None,
+            cached_input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
+            context_token_budget: Some(180_000),
+            model_context_window: Some(200_000),
+            provider_ref: "llamacpp.default".into(),
+            model: "local-model".into(),
+            accepted: true,
+            estimated_input_tokens: Some(4_200),
+        });
+        let totals = fold.totals(None).expect("usage arrived");
+        assert_eq!(
+            totals.input_tokens, None,
+            "a display estimate must not become a billed input total"
+        );
+        assert_eq!(totals.last_input_tokens, None);
+        assert_eq!(totals.tokens_used, None);
+        assert_eq!(totals.cost_usd, None);
     }
 
     // ── Matrix test support items (module-level) ──────────────────────────
@@ -824,6 +1082,7 @@ mod tests {
             text,
             messages: outcome_messages,
             safeguard_fallback,
+            ..
         } = outcome
         else {
             panic!("successful turn must complete");
@@ -872,6 +1131,27 @@ mod tests {
         assert_eq!(
             outcome.to_string(),
             "Agent turn failed: provider completed without final text or tool calls"
+        );
+        assert_eq!(outcome.user_message(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn malformed_tool_protocol_exhaustion_is_a_terminal_failure() {
+        let expected =
+            crate::i18n::get_required_cli_string("channel-runtime-malformed-tool-output");
+        let err = StreamedTurnError {
+            error: crate::agent::turn::MalformedToolProtocolExhausted.into(),
+            committed_response: expected.clone(),
+            new_messages: Vec::new(),
+        };
+
+        let outcome = match outcome_from_task_result(Err(err), expected.clone()) {
+            Err(error) => error,
+            Ok(_) => panic!("malformed tool protocol exhaustion must fail"),
+        };
+        assert_eq!(
+            outcome.to_string(),
+            "Agent turn failed: provider exhausted malformed tool-protocol retries"
         );
         assert_eq!(outcome.user_message(), Some(expected.as_str()));
     }
@@ -1029,8 +1309,11 @@ mod tests {
                 model_provider: "mock-provider".into(),
                 model: "test-model".into(),
                 channel: "rpc",
+                local_file_diffs: false,
             },
             Some(cost_context),
+            None,
+            None,
             None,
             noop,
         )
@@ -1055,6 +1338,109 @@ mod tests {
             agent_summary.request_count, 1,
             "the agent alias must flow through to the persisted cost record"
         );
+    }
+
+    #[tokio::test]
+    async fn execute_turn_scopes_local_file_diffs_inside_spawn_without_history_payload() {
+        for local_file_diffs in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = dir.path().canonicalize().unwrap();
+            let previous = "private-old-sentinel\n";
+            let written = "replacement\n";
+            std::fs::write(workspace.join("note.txt"), previous).unwrap();
+            let security = Arc::new(crate::security::SecurityPolicy {
+                autonomy: zeroclaw_config::autonomy::AutonomyLevel::Supervised,
+                workspace_dir: workspace.clone(),
+                ..crate::security::SecurityPolicy::default()
+            });
+            let provider = TwoCallToolProvider {
+                first: ChatResponse {
+                    text: None,
+                    tool_calls: vec![ToolCall {
+                        id: "write-1".into(),
+                        name: "file_write".into(),
+                        arguments: serde_json::json!({"path": "note.txt", "content": written})
+                            .to_string(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: None,
+                },
+                second: ChatResponse {
+                    text: Some("done".into()),
+                    tool_calls: vec![],
+                    usage: None,
+                    reasoning_content: None,
+                },
+                done: std::sync::atomic::AtomicBool::new(false),
+                alias: "local-diff-test",
+            };
+            let agent = Agent::builder()
+                .model_provider(Box::new(provider))
+                .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                    vec![
+                        Box::new(crate::tools::FileWriteTool::new(security.clone())),
+                        Box::new(crate::tools::FileReadTool::new(security)),
+                    ],
+                ))
+                .memory(Arc::new(zeroclaw_memory::NoneMemory::new("none")))
+                .observer(Arc::new(NoopObserver {}))
+                .tool_dispatcher(Box::new(NativeToolDispatcher))
+                .workspace_dir(workspace)
+                .build()
+                .unwrap();
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let received = events.clone();
+            // An outer true scope must not grant permission to a false
+            // attribution. Conversely the spawned task must receive true.
+            let outcome = zeroclaw_api::local_file_diff::LOCAL_FILE_DIFFS_ALLOWED
+                .scope(
+                    true,
+                    execute_turn(
+                        Arc::new(Mutex::new(agent)),
+                        "write note".into(),
+                        CancellationToken::new(),
+                        TurnAttribution {
+                            local_file_diffs,
+                            ..TurnAttribution::default()
+                        },
+                        None,
+                        None,
+                        None,
+                        None,
+                        move |event| {
+                            received.lock().unwrap().push(event);
+                            std::future::ready(())
+                        },
+                    ),
+                )
+                .await
+                .unwrap();
+            let TurnOutcome::Completed { messages, .. } = outcome else {
+                panic!("file write turn must complete");
+            };
+            assert!(!format!("{messages:?}").contains("private-old-sentinel"));
+            let events = events.lock().unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, TurnEvent::LocalFileDiff { .. }))
+                    .count(),
+                usize::from(local_file_diffs)
+            );
+            for event in events.iter() {
+                match event {
+                    TurnEvent::LocalFileDiff { diff, .. } => {
+                        assert_eq!(diff.previous(), previous);
+                        assert_eq!(diff.written(), written);
+                    }
+                    TurnEvent::ToolResult { output, .. } => {
+                        assert!(!output.contains("private-old-sentinel"))
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// Regression: the drain callback must resolve `model_context_window`
@@ -1183,7 +1569,10 @@ mod tests {
                 model_provider: "openai.default".into(),
                 model: "test-model".into(),
                 channel: "rpc",
+                local_file_diffs: false,
             },
+            None,
+            None,
             None,
             None,
             move |event| {
@@ -1356,7 +1745,10 @@ mod tests {
                     model_provider: cell.provider_ref.into(),
                     model: "matrix-model".into(),
                     channel: "rpc",
+                    local_file_diffs: false,
                 },
+                None,
+                None,
                 None,
                 None,
                 move |event| {
@@ -1620,7 +2012,10 @@ mod tests {
                 model_provider: "openai.default".into(),
                 model: "w1-model".into(),
                 channel: "rpc",
+                local_file_diffs: false,
             },
+            None,
+            None,
             None,
             None,
             move |event| {
@@ -1897,9 +2292,12 @@ mod tests {
                     model_provider: "held-provider".into(),
                     model: "test-model".into(),
                     channel: "rpc",
+                    local_file_diffs: false,
                 },
                 None,
                 Some(activity),
+                None,
+                None,
                 noop,
             )
             .await;

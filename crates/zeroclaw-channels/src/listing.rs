@@ -84,16 +84,6 @@ const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
         compiled: cfg!(feature = "channel-email"),
     },
     ChannelCompileSpec {
-        schema_name: Some("IRC"),
-        type_keys: &["irc"],
-        compiled: cfg!(feature = "channel-irc"),
-    },
-    ChannelCompileSpec {
-        schema_name: Some("Twitch"),
-        type_keys: &["twitch"],
-        compiled: cfg!(feature = "channel-twitch"),
-    },
-    ChannelCompileSpec {
         schema_name: Some("Lark"),
         type_keys: &["lark", "feishu"],
         compiled: cfg!(feature = "channel-lark"),
@@ -295,6 +285,11 @@ mod tests {
     use super::{compiled_channels, configured_uncompiled_channels, is_channel_type_compiled};
     use std::collections::BTreeSet;
 
+    #[test]
+    fn empty_qr_pairing_channel_is_not_supported() {
+        assert!(super::qr_pairing_channel("").is_none());
+    }
+
     #[cfg(feature = "default-channels")]
     #[test]
     fn channel_type_compilation_tracks_enabled_features() {
@@ -446,16 +441,7 @@ mod tests {
 
     #[test]
     fn channel_compile_specs_cover_schema_channel_types() {
-        let out_of_scope = BTreeSet::from([
-            // Voice duplex is a gateway event-stream config surface, not a
-            // `zeroclaw-channels` Channel implementation with its own feature.
-            "voice_duplex",
-        ]);
-
         for channel_type in zeroclaw_config::schema::v2::V3_CHANNEL_TYPES {
-            if out_of_scope.contains(channel_type) {
-                continue;
-            }
             let kebab = channel_type.replace('_', "-");
             assert!(
                 CHANNEL_COMPILE_SPECS.iter().any(|spec| spec

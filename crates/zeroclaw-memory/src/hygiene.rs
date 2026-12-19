@@ -1,8 +1,9 @@
 use crate::budget;
 use crate::policy::PolicyEnforcer;
+use crate::sqlite_permissions::{check_sqlite_storage, prepare_existing_sqlite_storage};
 use anyhow::Result;
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -266,6 +267,19 @@ fn is_legacy_session_artifact(filename: &str) -> bool {
         || filename.ends_with(".jsonl.migrated")
 }
 
+fn is_legacy_migrated_archive_name(filename: &str) -> bool {
+    let Some((_, suffix)) = filename
+        .strip_suffix(".migrated")
+        .and_then(|stem| stem.rsplit_once(".jsonl_"))
+    else {
+        return false;
+    };
+    // Older hygiene runs inserted a number from 1 through 9999 before `.migrated`.
+    (1..=4).contains(&suffix.len())
+        && !suffix.starts_with('0')
+        && suffix.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn purge_memory_archives(workspace_dir: &Path, purge_after_days: u32) -> Result<u64> {
     if purge_after_days == 0 {
         return Ok(0);
@@ -334,7 +348,7 @@ fn purge_session_archives(workspace_dir: &Path, purge_after_days: u32) -> Result
             continue;
         };
 
-        if !is_legacy_session_artifact(filename) {
+        if !is_legacy_session_artifact(filename) && !is_legacy_migrated_archive_name(filename) {
             continue;
         }
 
@@ -417,13 +431,16 @@ fn prune_audit_entries(workspace_dir: &Path, retention_days: u32) -> Result<()> 
         return Ok(());
     }
 
-    let db_path = workspace_dir.join("memory").join("audit.db");
-    if !db_path.exists() {
+    let Some(db_path) = prepare_existing_sqlite_storage(workspace_dir, "audit.db")? else {
         return Ok(());
-    }
+    };
 
-    let conn = Connection::open(db_path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
+    #[cfg(unix)]
+    let flags = flags | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let conn = Connection::open_with_flags(&db_path, flags)?;
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+    check_sqlite_storage(&db_path)?;
     let cutoff = (Local::now() - Duration::days(i64::from(retention_days))).to_rfc3339();
 
     let affected = conn.execute(
@@ -469,7 +486,8 @@ fn date_prefix(filename: &str) -> Option<NaiveDate> {
         }
         i
     };
-    NaiveDate::parse_from_str(&filename[..boundary], "%Y-%m-%d").ok()
+    let (date, _) = filename.split_at_checked(boundary)?;
+    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
 }
 
 fn is_older_than(path: &Path, cutoff: SystemTime) -> bool {
@@ -511,6 +529,9 @@ fn unique_archive_target(archive_dir: &Path, filename: &str) -> PathBuf {
 }
 
 fn split_name(filename: &str) -> (&str, &str) {
+    if let Some(stem) = filename.strip_suffix(".jsonl.migrated") {
+        return (stem, "jsonl.migrated");
+    }
     match filename.rsplit_once('.') {
         Some((stem, ext)) => (stem, ext),
         None => (filename, ""),
@@ -989,9 +1010,12 @@ mod tests {
     }
 
     fn seed_audit_db(workspace: &Path) -> PathBuf {
-        fs::create_dir_all(workspace.join("memory")).unwrap();
-        let db_path = workspace.join("memory").join("audit.db");
-        let conn = Connection::open(&db_path).unwrap();
+        let db_path =
+            crate::sqlite_permissions::prepare_sqlite_storage(workspace, "audit.db").unwrap();
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
+        #[cfg(unix)]
+        let flags = flags | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let conn = Connection::open_with_flags(&db_path, flags).unwrap();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS memory_audit (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1074,5 +1098,37 @@ mod tests {
             !audit_db.exists(),
             "default-off audit must not create an audit db just to prune"
         );
+        assert!(
+            !workspace.join("memory").exists(),
+            "audit pruning must not create the memory directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_pruning_rejects_unsafe_sqlite_leaves_without_touching_outside_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        for suffix in ["", "-wal", "-shm"] {
+            let root = TempDir::new().unwrap();
+            let outside = TempDir::new().unwrap();
+            let sentinel = outside.path().join("sentinel");
+            fs::write(&sentinel, b"unchanged").unwrap();
+            fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o666)).unwrap();
+
+            let db_path = seed_audit_db(root.path());
+            let unsafe_path = crate::sqlite_permissions::sqlite_sidecar_path(&db_path, suffix);
+            if suffix.is_empty() {
+                fs::remove_file(&db_path).unwrap();
+            }
+            symlink(&sentinel, &unsafe_path).unwrap();
+
+            assert!(prune_audit_entries(root.path(), 30).is_err(), "{suffix}");
+            assert_eq!(fs::read(&sentinel).unwrap(), b"unchanged");
+            assert_eq!(
+                fs::metadata(&sentinel).unwrap().permissions().mode() & 0o777,
+                0o666
+            );
+        }
     }
 }

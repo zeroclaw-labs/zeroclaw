@@ -415,7 +415,7 @@ fn truncate_card_markdown(text: &str, max_bytes: usize) -> String {
         end = next;
     }
     let mut out = String::with_capacity(end + suffix.len());
-    out.push_str(&text[..end]);
+    out.push_str(text.get(..end).unwrap_or_default());
     out.push_str(suffix);
     out
 }
@@ -423,43 +423,50 @@ fn truncate_card_markdown(text: &str, max_bytes: usize) -> String {
 /// Split markdown content into chunks that fit within the card size limit.
 /// Splits on line boundaries to avoid breaking markdown syntax.
 fn split_markdown_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
-    if text.len() <= max_bytes {
+    if text.len() <= max_bytes || max_bytes == 0 {
         return vec![text];
     }
 
     let mut chunks = Vec::new();
     let mut start = 0;
 
-    while start < text.len() {
-        if start + max_bytes >= text.len() {
-            chunks.push(&text[start..]);
+    // `start` stays on a char boundary: it only ever takes a value checked
+    // with `is_char_boundary` below, or one whole character past the last.
+    while let Some(rest) = text.get(start..).filter(|rest| !rest.is_empty()) {
+        if text.len() - start <= max_bytes {
+            chunks.push(rest);
             break;
         }
 
-        let end = start + max_bytes;
-        let search_region = &text[start..end];
+        // Never cut at `start + max_bytes` directly: that byte may fall inside
+        // a multi-byte UTF-8 character. Walk back to the nearest character
+        // boundary first, then prefer a newline within the safe region.
+        let requested_end = start + max_bytes;
+        let end = (start..=requested_end)
+            .rev()
+            .find(|&i| text.is_char_boundary(i))
+            .unwrap_or(start);
+
+        if end <= start {
+            // `max_bytes` is smaller than the next character. Emit one whole
+            // character so the loop always makes progress.
+            let next = start + rest.chars().next().map_or(0, char::len_utf8);
+            chunks.push(text.get(start..next).unwrap_or_default());
+            start = next;
+            continue;
+        }
+
+        let search_region = text.get(start..end).unwrap_or_default();
         let split_at = search_region
             .rfind('\n')
             .map(|pos| start + pos + 1)
             .unwrap_or(end);
 
-        let split_at = if text.is_char_boundary(split_at) {
-            split_at
-        } else {
-            (start..split_at)
-                .rev()
-                .find(|&i| text.is_char_boundary(i))
-                .unwrap_or(start)
-        };
-
         if split_at <= start {
-            let forced = (end..=text.len())
-                .find(|&i| text.is_char_boundary(i))
-                .unwrap_or(text.len());
-            chunks.push(&text[start..forced]);
-            start = forced;
+            chunks.push(text.get(start..end).unwrap_or_default());
+            start = end;
         } else {
-            chunks.push(&text[start..split_at]);
+            chunks.push(text.get(start..split_at).unwrap_or_default());
             start = split_at;
         }
     }
@@ -609,17 +616,19 @@ fn validate_lark_marker_target(
         anyhow::Error::msg("Lark/Feishu channel was started without a workspace_dir")
     })?;
 
-    let workspace = std::fs::canonicalize(workspace).map_err(|err| {
+    let workspace_canon = std::fs::canonicalize(workspace).map_err(|err| {
         anyhow::Error::msg(format!(
             "canonicalize Lark/Feishu workspace_dir failed: {err}"
         ))
     })?;
-    let candidate = Path::new(trimmed);
-    let candidate = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        workspace.join(candidate)
-    };
+    let (candidate, _) = crate::util::check_workspace_attachment_path(
+        Path::new(trimmed),
+        workspace,
+        &workspace_canon,
+    )
+    .ok_or_else(|| {
+        anyhow::Error::msg("Lark/Feishu marker target resolves outside workspace_dir")
+    })?;
 
     let candidate = std::fs::canonicalize(&candidate).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -637,7 +646,7 @@ fn validate_lark_marker_target(
         }
     })?;
 
-    if !candidate.starts_with(&workspace) {
+    if !candidate.starts_with(&workspace_canon) {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -733,7 +742,7 @@ pub struct LarkChannel {
     /// blocks are folded into `[channels.lark]` with `use_feishu = true`.)
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Bot open_id resolved at runtime via `/bot/v3/info`.
     resolved_bot_open_id: Arc<StdRwLock<Option<String>>>,
@@ -752,7 +761,7 @@ pub struct LarkChannel {
     /// the orchestrator from `Config::channel_workspace_dir("lark.<alias>")`.
     workspace_dir: Option<PathBuf>,
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
-    transcription_manager: Option<Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     /// In-flight approval requests keyed by `approval_id` (UUID v4).
     /// Populated by `request_approval`, drained by `handle_card_action_event`.
     pending_approvals: Arc<tokio::sync::Mutex<std::collections::HashMap<String, PendingApproval>>>,
@@ -1253,7 +1262,7 @@ impl LarkChannel {
     /// otherwise leaves the choice unbound (see
     /// `transcription::manager_from_snapshot`).
     pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
-        let manager = super::transcription::manager_from_snapshot(&config);
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
         self.with_transcription_manager(config, manager)
     }
 
@@ -1263,7 +1272,7 @@ impl LarkChannel {
     pub(crate) fn with_transcription_manager(
         mut self,
         config: zeroclaw_config::schema::TranscriptionConfig,
-        manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
         if let Some(manager) = manager {
             self.transcription_manager = Some(manager);
@@ -1416,7 +1425,6 @@ impl LarkChannel {
 
     /// WS long-connection event loop.  Returns Ok(()) when the connection closes
     /// (the caller reconnects).
-    #[allow(clippy::too_many_lines)]
     async fn listen_ws(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         self.ensure_bot_open_id().await;
         let (wss_url, client_config) = self.get_ws_endpoint().await?;
@@ -2278,7 +2286,7 @@ impl LarkChannel {
         &self,
         message_id: &str,
         content: &str,
-        manager: &super::transcription::TranscriptionManager,
+        manager: &zeroclaw_providers::transcription::TranscriptionManager,
     ) -> Option<String> {
         let file_key = serde_json::from_str::<serde_json::Value>(content)
             .ok()
@@ -4060,7 +4068,7 @@ fn lark_is_text_filename(name: &str) -> bool {
 fn lark_inline_text_file_preview(text: Cow<'_, str>) -> String {
     if text.len() > 50_000 {
         let end = text.floor_char_boundary(50_000);
-        format!("{}...\n[truncated]", &text[..end])
+        format!("{}...\n[truncated]", text.get(..end).unwrap_or_default())
     } else {
         text.into_owned()
     }
@@ -4073,9 +4081,21 @@ struct ParsedPostContent {
 
 fn parse_post_content_details(content: &str) -> Option<ParsedPostContent> {
     let parsed = serde_json::from_str::<serde_json::Value>(content).ok()?;
+
+    // Outbound post payloads wrap the body in a locale key
+    // (`{"zh_cn":{"title":…,"content":[…]}}`); inbound events and the message
+    // history API deliver the same body flat (`{"title":…,"content":[…]}`),
+    // which is what a formatted list typed in the Feishu client looks like.
+    // Accept both shapes.
     let locale = parsed
         .get("zh_cn")
         .or_else(|| parsed.get("en_us"))
+        .or_else(|| {
+            parsed
+                .as_object()
+                .filter(|body| body.contains_key("content") || body.contains_key("content_v2"))
+                .map(|_| &parsed)
+        })
         .or_else(|| {
             parsed
                 .as_object()
@@ -4094,7 +4114,11 @@ fn parse_post_content_details(content: &str) -> Option<ParsedPostContent> {
         text.push_str("\n\n");
     }
 
-    if let Some(paragraphs) = locale.get("content").and_then(|c| c.as_array()) {
+    if let Some(paragraphs) = locale
+        .get("content")
+        .or_else(|| locale.get("content_v2"))
+        .and_then(|c| c.as_array())
+    {
         for para in paragraphs {
             if let Some(elements) = para.as_array() {
                 for el in elements {
@@ -4679,18 +4703,25 @@ mod tests {
 
     #[test]
     fn lark_marker_target_rejects_workspace_escape() {
-        let workspace = tempfile::tempdir().expect("workspace");
-        let outside = tempfile::tempdir().expect("outside");
-        let file = outside.path().join("secret.txt");
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace directory");
+        let file = root.path().join("secret.txt");
         std::fs::write(&file, b"secret").expect("write outside file");
 
-        let err = validate_lark_marker_target(&file.to_string_lossy(), Some(workspace.path()))
-            .expect_err("outside workspace must be refused");
+        for target in [file.to_str().expect("utf8 path"), "../missing.png"] {
+            let err = validate_lark_marker_target(target, Some(&workspace))
+                .expect_err("outside workspace must be refused");
+            assert!(err.to_string().contains("outside workspace_dir"), "{err}");
+        }
+    }
 
-        assert!(
-            err.to_string().contains("outside workspace_dir"),
-            "expected workspace escape error, got: {err}"
-        );
+    #[test]
+    fn lark_marker_target_reports_missing_workspace_file() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let err = validate_lark_marker_target("missing.png", Some(workspace.path())).unwrap_err();
+
+        assert!(err.to_string().contains("not found on disk"), "{err}");
     }
 
     #[test]
@@ -5601,6 +5632,63 @@ mod tests {
         assert_eq!(msgs[0].content, "* 1\n* 2");
     }
 
+    /// Feishu delivers inbound rich-text (`post`) content in the flat
+    /// `{"title":…,"content":[…]}` shape, while *sending* a post wraps the body
+    /// in a locale key (`{"zh_cn":{…}}`). Formatted lists typed in the client
+    /// arrive as this flat shape (the bullet marker is plain text inside the
+    /// first element), so a parser that only understands the locale-wrapped
+    /// shape drops the message without replying.
+    #[tokio::test]
+    async fn lark_parse_post_message_accepts_flat_inbound_content() {
+        let ch = make_channel();
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                "message": {
+                    "message_type": "post",
+                    "chat_type": "p2p",
+                    "chat_id": "oc_chat",
+                    "mentions": [],
+                    "content": "{\"title\":\"\",\"content\":[[{\"tag\":\"text\",\"text\":\"- \",\"style\":[]},{\"tag\":\"text\",\"text\":\"你好\",\"style\":[]}]],\"content_v2\":[[{\"tag\":\"text\",\"text\":\"- \",\"style\":[]},{\"tag\":\"text\",\"text\":\"你好\",\"style\":[]}]]}"
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload).await;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "- 你好");
+    }
+
+    /// A flat inbound post that carries only the `content_v2` alias must still
+    /// become message text.
+    ///
+    /// The captured payload above ships `content` and `content_v2` with the
+    /// same array, so it exercises neither the alias key in the flat-shape
+    /// check nor the `content_v2` fallback: removing both would leave it
+    /// passing. This payload carries the alias alone.
+    #[tokio::test]
+    async fn lark_parse_post_message_accepts_flat_content_v2_alias() {
+        let ch = make_channel();
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                "message": {
+                    "message_type": "post",
+                    "chat_type": "p2p",
+                    "chat_id": "oc_chat",
+                    "mentions": [],
+                    "content": "{\"title\":\"\",\"content_v2\":[[{\"tag\":\"text\",\"text\":\"- \",\"style\":[]},{\"tag\":\"text\",\"text\":\"你好\",\"style\":[]}]]}"
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload).await;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "- 你好");
+    }
+
     #[tokio::test]
     async fn lark_parse_group_message_allows_without_mention_when_disabled() {
         let ch = LarkChannel::new(
@@ -5798,6 +5886,54 @@ mod tests {
     }
 
     #[test]
+    fn split_markdown_chunks_cuts_multibyte_text_on_char_boundaries() {
+        // The card limit is a byte budget and 28_000 is not a multiple of 3,
+        // so a long CJK reply puts the cut inside a character.
+        let text = "中".repeat(10_000);
+        let chunks = split_markdown_chunks(&text, LARK_CARD_MARKDOWN_MAX_BYTES);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].chars().count(), 9_333);
+        assert_eq!(chunks.concat(), text);
+
+        // A newline inside the budget is still preferred over the byte cut.
+        let text = format!("日本語\n{}", "語".repeat(5));
+        assert_eq!(
+            split_markdown_chunks(&text, 8),
+            vec!["日本", "語\n", "語語", "語語", "語"]
+        );
+    }
+
+    #[test]
+    fn split_markdown_chunks_never_panics_inside_multibyte_char() {
+        let text = "好".repeat(100);
+        let chunks = split_markdown_chunks(&text, 10);
+
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.concat(), text);
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(chunk.len() <= 10, "chunk exceeded budget: {chunk:?}");
+            assert!(!chunk.is_empty());
+        }
+    }
+
+    #[test]
+    fn split_markdown_chunks_handles_multibyte_after_newline() {
+        let text = format!("{}\n{}", "a".repeat(8), "好".repeat(10));
+        let chunks = split_markdown_chunks(&text, 10);
+
+        assert_eq!(chunks.concat(), text);
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(chunk.len() <= 10, "chunk exceeded budget: {chunk:?}");
+        }
+    }
+
+    #[test]
+    fn split_markdown_chunks_zero_budget_returns_whole_text() {
+        let text = "好好好";
+        assert_eq!(split_markdown_chunks(text, 0), vec![text]);
+    }
+
+    #[test]
     fn lark_manager_none_when_transcription_not_configured() {
         let ch = make_channel();
         assert!(ch.transcription_manager.is_none());
@@ -5954,6 +6090,7 @@ mod tests {
         let tc = zeroclaw_config::schema::TranscriptionConfig {
             enabled: true,
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                model: None,
                 url: "http://localhost:0/v1/transcribe".to_string(),
                 bearer_token: Some("unused".to_string()),
                 max_audio_bytes: 10 * 1024 * 1024,
@@ -6038,6 +6175,7 @@ mod tests {
         let config = zeroclaw_config::schema::TranscriptionConfig {
             enabled: true,
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                model: None,
                 url: format!("{}/v1/transcribe", whisper_server.uri()),
                 bearer_token: Some("test-token".to_string()),
                 max_audio_bytes: 10 * 1024 * 1024,

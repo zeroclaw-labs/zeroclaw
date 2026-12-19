@@ -7,6 +7,8 @@
 //! consumer crate's configuration struct, keeping this crate free of upward
 //! dependencies on `zeroclaw-config` and friends.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 use anyhow::{Context, Result};
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -20,16 +22,17 @@ pub mod certgen;
 pub use certgen::{
     CaKeyProtection, IssuedLeaf, Pem, ServerMaterials, ensure_server_materials,
     ensure_server_materials_protected, generate_client_csr, issue_client_cert, load_ca_key_pem,
-    sign_csr,
+    server_leaf_sans, sign_csr,
 };
 
 pub mod csr;
 pub use csr::{ClientCsr, ClientKey, CsrSigner, SoftwareP256Signer};
 
-/// Shared certificate / CSR generation helpers for downstream test code. Public
-/// under the `testing` feature so the daemon enrollment and relay integration
-/// tests reuse one set of fixtures rather than duplicating rcgen boilerplate;
-/// also available to this crate's own tests under `cfg(test)`.
+/// Shared certificate / CSR generation helpers and an accept-any server
+/// verifier for downstream test code. Public under the `testing` feature so the
+/// daemon enrollment and relay integration tests reuse one set of fixtures
+/// rather than duplicating rcgen and rustls boilerplate; also available to this
+/// crate's own tests under `cfg(test)`.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
@@ -48,7 +51,7 @@ pub struct ClientAuthParams {
     pub pinned_certs: Vec<String>,
     /// Optional path to a revoked-fingerprint list (one SHA-256 hex per line).
     /// When set, a client certificate whose fingerprint appears in the file is
-    /// REFUSED at the handshake (A5). The file is re-read when it changes, so a
+    /// REFUSED at the handshake. The file is re-read when it changes, so a
     /// revoke takes effect on the next connection (the daemon materializes it from
     /// the issued-cert ledger on every revoke). Empty disables the check.
     pub crl_path: String,
@@ -125,7 +128,7 @@ pub fn build_mtls_acceptor(
 /// Build a TLS 1.3-only [`rustls::ServerConfig`] that always requires and
 /// verifies a client certificate. See [`build_mtls_acceptor`]; this is the
 /// inner config builder. There is no no-client-auth branch here by design.
-/// `crl_path`, when non-empty, refuses a revoked client certificate (A5).
+/// `crl_path`, when non-empty, refuses a revoked client certificate.
 pub fn build_mtls_server_config(
     cert_path: &str,
     key_path: &str,
@@ -282,9 +285,13 @@ pub fn enrollment_sas(pairing_code: &str, ca_fingerprint_hex: &str) -> String {
     hasher.update(pairing_code.trim().as_bytes());
     hasher.update([0u8]);
     hasher.update(ca_fingerprint_hex.trim().to_lowercase().as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    let s = digest[..8].to_uppercase();
-    format!("{}-{}", &s[..4], &s[4..8])
+    // Upper-case hex of the first four digest bytes, in two groups of two.
+    let digest = hasher.finalize();
+    format!(
+        "{}-{}",
+        hex::encode_upper(&digest[..2]),
+        hex::encode_upper(&digest[2..4])
+    )
 }
 
 /// A client certificate verifier that delegates to a base verifier and then
@@ -646,7 +653,7 @@ mod tests {
         std::fs::write(ca_file.path(), &ca_crt).unwrap();
         let now = rustls::pki_types::UnixTime::now();
 
-        // CRL lists this fingerprint -> the handshake is refused (A5).
+        // CRL lists this fingerprint -> the handshake is refused.
         let revoked_crl = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(revoked_crl.path(), format!("{fp}\n")).unwrap();
         let revoking = build_client_verifier(&ClientAuthParams {
@@ -834,6 +841,15 @@ mod tests {
         assert!(tofu.observed_pin().is_none());
         assert!(tofu.verify_server_cert(&der, &[], &name, &[], now).is_ok());
         assert_eq!(tofu.observed_pin().as_deref(), Some(fp.as_str()));
+    }
+
+    #[test]
+    fn enrollment_sas_value_is_stable_across_releases() {
+        // Daemon and client compute the SAS independently, possibly from
+        // different releases, so the exact value is part of the contract.
+        assert_eq!(enrollment_sas("270391", "aa11bb22"), "6791-21FA");
+        assert_eq!(enrollment_sas(" 270391 ", "AA11BB22"), "6791-21FA");
+        assert_eq!(enrollment_sas("日本", "ÉCOLE"), "BE2F-D1D4");
     }
 
     #[test]
