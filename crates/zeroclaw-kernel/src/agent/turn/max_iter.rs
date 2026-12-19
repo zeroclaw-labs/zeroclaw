@@ -1006,6 +1006,7 @@ mod graceful_summary_metering_tests {
         let provider_calls = Arc::new(AtomicUsize::new(0));
         let provider = CountingUsageProvider {
             calls: Arc::clone(&provider_calls),
+            delay: Duration::ZERO,
         };
         let hook_calls = Arc::new(AtomicUsize::new(0));
         let mut hooks = crate::hooks::HookRunner::new();
@@ -1063,6 +1064,7 @@ mod graceful_summary_metering_tests {
         let provider_calls = Arc::new(AtomicUsize::new(0));
         let provider = CountingUsageProvider {
             calls: Arc::clone(&provider_calls),
+            delay: Duration::ZERO,
         };
         let hook_calls = Arc::new(AtomicUsize::new(0));
         let mut hooks = crate::hooks::HookRunner::new();
@@ -1296,6 +1298,7 @@ mod graceful_summary_metering_tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let provider = CountingUsageProvider {
             calls: Arc::clone(&calls),
+            delay: Duration::ZERO,
         };
         let accountant = Arc::new(SummaryAccounting {
             cancel_on_admit: Some(token.clone()),
@@ -1538,6 +1541,7 @@ mod graceful_summary_metering_tests {
     async fn graceful_summary_success_with_settlement_failure_still_projects_usage() {
         let provider = CountingUsageProvider {
             calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
         };
         let accounting: Arc<dyn zeroclaw_goal::accounting::GoalOperationAccounting> =
             Arc::new(SummaryAccounting {
