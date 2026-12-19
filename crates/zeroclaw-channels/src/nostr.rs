@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use nostr_sdk::prelude::*;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
@@ -11,6 +13,210 @@ use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
 enum NostrProtocol {
     Nip04,
     Nip17,
+}
+
+/// NIP-59 lets a gift wrap's `created_at` sit up to two days before the real
+/// send time, so a relay query by wrap time must look back that far.
+const GIFT_WRAP_BACKDATE_SECS: u64 = 2 * 24 * 60 * 60;
+/// Slack on top of the backdate window for clock skew between peers.
+const CATCH_UP_MARGIN_SECS: u64 = 60 * 60;
+const CATCH_UP_LOOKBACK_SECS: u64 = GIFT_WRAP_BACKDATE_SECS + CATCH_UP_MARGIN_SECS;
+
+/// Persisted inbox position for one Nostr channel alias.
+///
+/// Keys are inner message ids: the rumor id for NIP-17 and the event id for
+/// NIP-04. One NIP-17 message can arrive in several gift wraps (one per relay
+/// or per resend), each with its own wrap id, so the wrap id cannot dedupe.
+///
+/// The floor moves only once every relay has finished sending stored events,
+/// and then trails the newest delivered message by the look-back window.
+/// Relays return stored events newest first and senders' clocks drift, so a
+/// message older than one already delivered is still admitted by its id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct InboxCursor {
+    /// Messages with `created_at` (unix seconds) below this are not delivered.
+    floor: u64,
+    /// Newest delivered `created_at`, capped at the local clock when it was
+    /// recorded, so a sender's fast clock cannot drag the floor forward.
+    newest: u64,
+    /// Delivered inner message id (hex) to its own `created_at`, all at or
+    /// above `floor`.
+    delivered: BTreeMap<String, u64>,
+    /// Whether every relay has finished sending stored events in this run.
+    /// Until then the floor stays put. Not persisted.
+    #[serde(skip)]
+    caught_up: bool,
+}
+
+impl InboxCursor {
+    /// Cursor for a first start: history before `start` is skipped.
+    fn starting_at(start: u64) -> Self {
+        Self {
+            floor: start,
+            newest: start,
+            ..Self::default()
+        }
+    }
+
+    /// Whether a message with this inner id and time should be delivered.
+    fn admits(&self, id: &str, created_at: u64) -> bool {
+        created_at >= self.floor && !self.delivered.contains_key(id)
+    }
+
+    /// Record a message that was handed to the dispatch channel at `now`.
+    fn record(&mut self, id: String, created_at: u64, now: u64) {
+        self.delivered.insert(id, created_at);
+        self.newest = self.newest.max(created_at.min(now));
+        if self.caught_up {
+            self.settle();
+        }
+    }
+
+    /// Mark stored events done for this run and let the floor move.
+    fn mark_caught_up(&mut self) {
+        self.caught_up = true;
+        self.settle();
+    }
+
+    /// Raise the floor to the look-back window below the newest delivered
+    /// message and drop ids under it.
+    fn settle(&mut self) {
+        self.floor = self
+            .floor
+            .max(self.newest.saturating_sub(CATCH_UP_LOOKBACK_SECS));
+        let floor = self.floor;
+        self.delivered.retain(|_, at| *at >= floor);
+    }
+
+    /// Load the saved cursor. `Ok(None)` means the file is absent: a first
+    /// run. A read error or corrupt content is returned, so the listener
+    /// stops rather than overwrite a cursor whose backlog it would skip.
+    fn load(path: &Path) -> Result<Option<Self>> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).context("Failed to read Nostr inbox state"),
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .with_context(|| format!("Corrupt Nostr inbox state at {}", path.display()))
+    }
+
+    /// Write the cursor atomically (temp file, then rename).
+    fn save(&self, path: &Path) -> Result<()> {
+        let dir = path
+            .parent()
+            .context("Nostr inbox state path has no parent")?;
+        std::fs::create_dir_all(dir).context("Failed to create Nostr state dir")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let bytes = serde_json::to_vec(self).context("Failed to encode Nostr inbox state")?;
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).context("Failed to write Nostr inbox state");
+        }
+        Ok(())
+    }
+}
+
+/// Stored-event progress of the inbox subscription across relays.
+///
+/// Catch-up is complete only when every relay that accepted the REQ has sent
+/// EOSE. A CLOSED is not completion: the relay sent no proof that it has
+/// nothing older, so the floor must not move past what it may still hold.
+struct CatchUp {
+    subscription: SubscriptionId,
+    /// Relays that have not yet sent EOSE for `subscription`.
+    pending: HashSet<RelayUrl>,
+}
+
+impl CatchUp {
+    /// Whether `id` names the inbox subscription.
+    fn owns(&self, id: &SubscriptionId) -> bool {
+        *id == self.subscription
+    }
+
+    /// Track `message` from `relay_url`. Returns `true` when it is the last
+    /// EOSE that catch-up waits for.
+    fn observe(&mut self, relay_url: &RelayUrl, message: &RelayMessage<'_>) -> bool {
+        match message {
+            RelayMessage::EndOfStoredEvents(id) if self.owns(id) => {
+                self.pending.remove(relay_url) && self.pending.is_empty()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// State file for `alias` under the data dir's `state/`. Bytes outside
+/// `[A-Za-z0-9_-]` become `%XX`, so an alias cannot leave the state dir and
+/// aliases such as `a.b` and `a_b` get distinct names.
+fn inbox_state_path(data_dir: &Path, alias: &str) -> PathBuf {
+    let mut name = String::with_capacity(alias.len());
+    for byte in alias.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            name.push(char::from(byte));
+        } else {
+            name.push_str(&format!("%{byte:02x}"));
+        }
+    }
+    data_dir
+        .join("state")
+        .join("nostr")
+        .join(format!("{name}.json"))
+}
+
+/// Inner id of a NIP-17 rumor, computed from its content rather than taken
+/// from the sender-supplied `id` field.
+fn rumor_message_id(rumor: &UnsignedEvent) -> String {
+    EventId::new(
+        &rumor.pubkey,
+        &rumor.created_at,
+        &rumor.kind,
+        &rumor.tags,
+        &rumor.content,
+    )
+    .to_hex()
+}
+
+/// Save `cursor` when a state path is configured; a failure is logged and the
+/// in-memory cursor keeps deduplicating for this run.
+fn persist_cursor(cursor: &InboxCursor, state_path: Option<&Path>) {
+    if let Some(path) = state_path
+        && let Err(e) = cursor.save(path)
+    {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"error": format!("{e:#}")})),
+            "Failed to persist Nostr inbox state"
+        );
+    }
+}
+
+/// Hand `msg` to the dispatch channel, then record it as delivered. A message
+/// is recorded only after it is queued, so a failure before that point
+/// redelivers it on restart. Returns `false` when the receiver is gone.
+async fn dispatch_and_record(
+    tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
+    msg: ChannelMessage,
+    cursor: &mut InboxCursor,
+    state_path: Option<&Path>,
+    inner_id: String,
+    created_at: u64,
+    now: u64,
+) -> bool {
+    if tx.send(msg).await.is_err() {
+        return false;
+    }
+    cursor.record(inner_id, created_at, now);
+    persist_cursor(cursor, state_path);
+    true
 }
 
 /// Nostr channel supporting NIP-04 (legacy) and NIP-17 (gift-wrapped) private messages.
@@ -26,6 +232,9 @@ pub struct NostrChannel {
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Tracks last-seen protocol per sender pubkey so replies match.
     sender_protocols: Arc<RwLock<HashMap<PublicKey, NostrProtocol>>>,
+    /// Data dir holding the inbox cursor. Without it, messages sent while
+    /// the channel was down are not caught up after a restart.
+    data_dir: Option<PathBuf>,
 }
 
 impl NostrChannel {
@@ -56,7 +265,16 @@ impl NostrChannel {
             alias: alias.into(),
             peer_resolver,
             sender_protocols: Arc::new(RwLock::new(HashMap::new())),
+            data_dir: None,
         })
+    }
+
+    /// Persist the inbox cursor under the data dir `dir`, so DMs sent while
+    /// the channel was down are delivered after a restart. The data dir does
+    /// not change when the channel moves to another agent.
+    pub fn with_data_dir(mut self, dir: PathBuf) -> Self {
+        self.data_dir = Some(dir);
+        self
     }
 
     /// Return the alias under `[channels.nostr.<alias>]` that this
@@ -166,21 +384,58 @@ impl Channel for NostrChannel {
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> Result<()> {
-        let listen_start = Timestamp::now();
+        let listen_start = Timestamp::now().as_secs();
+        let state_path = self
+            .data_dir
+            .as_deref()
+            .map(|dir| inbox_state_path(dir, &self.alias));
+        let saved = match state_path.as_deref() {
+            Some(path) => InboxCursor::load(path)?,
+            None => None,
+        };
 
         // Subscribe to both NIP-04 (kind 4) and NIP-17/gift-wrap (kind 1059).
-        // Use limit(10) for relay compatibility; events from before listen_start
-        // are skipped below using the real message timestamp (rumor.created_at
-        // for NIP-17, since the outer gift-wrap timestamp is jittered).
+        // Messages are admitted below on their real timestamp (rumor.created_at
+        // for NIP-17, since the outer gift-wrap timestamp is backdated) and
+        // their inner id.
         let filter = Filter::new()
             .pubkey(self.public_key)
-            .kinds(vec![Kind::EncryptedDirectMessage, Kind::GiftWrap])
-            .limit(10);
+            .kinds(vec![Kind::EncryptedDirectMessage, Kind::GiftWrap]);
+        let (mut cursor, filter) = match saved {
+            // Resume: ask for every wrap that could hold a message at or above
+            // the saved floor, unbounded so catch-up is not truncated.
+            Some(cursor) => {
+                let since =
+                    Timestamp::from_secs(cursor.floor.saturating_sub(CATCH_UP_LOOKBACK_SECS));
+                (cursor, filter.since(since))
+            }
+            // First start: skip history, so a fresh install does not replay
+            // old DMs. limit(10) keeps the initial backlog small. The start
+            // time must be saved before listening, so a restart before the
+            // first DM still catches up.
+            None => {
+                let cursor = InboxCursor::starting_at(listen_start);
+                if let Some(path) = state_path.as_deref() {
+                    cursor.save(path)?;
+                }
+                (cursor, filter.limit(10))
+            }
+        };
 
-        self.client
+        // One receiver for the whole listen, taken before subscribing: each
+        // notifications() call only sees later events, so a fresh receiver
+        // per event would drop catch-up events that arrive in a burst.
+        let mut notifications = self.client.notifications();
+        let subscribed = self
+            .client
             .subscribe(filter, None)
             .await
             .context("Failed to subscribe to Nostr events")?;
+        let subscription = subscribed.val;
+        let mut catch_up = CatchUp {
+            subscription: subscription.clone(),
+            pending: subscribed.success,
+        };
 
         ::zeroclaw_log::record!(
             INFO,
@@ -194,20 +449,36 @@ impl Channel for NostrChannel {
         let sender_protocols = Arc::clone(&self.sender_protocols);
         let signer = self.client.signer().await.context("No signer on client")?;
 
-        loop {
-            let notification = self
-                .client
-                .notifications()
-                .recv()
-                .await
-                .context("Notification channel closed")?;
+        // Events are taken from relay messages, which carry every verified
+        // copy, rather than from pool Event notifications, which fire once per
+        // event per process: after a lagged receiver restarts the listener,
+        // the resubscription must see the dropped events again.
+        let outcome = loop {
+            let notification = match notifications.recv().await {
+                Ok(notification) => notification,
+                Err(e) => break Err(e).context("Nostr notification receiver failed"),
+            };
 
             match notification {
-                RelayPoolNotification::Event { event, .. } => {
+                RelayPoolNotification::Message {
+                    message:
+                        RelayMessage::Event {
+                            subscription_id,
+                            event,
+                        },
+                    ..
+                } => {
+                    // The pool notifies every subscription on the client;
+                    // only this one's filter matches the cursor's window.
+                    if !catch_up.owns(&subscription_id) {
+                        continue;
+                    }
                     let result = match event.kind {
                         Kind::EncryptedDirectMessage => {
                             // NIP-04: created_at is the real timestamp (no jitter)
-                            if event.created_at < listen_start {
+                            let inner_id = event.id.to_hex();
+                            let created_at = event.created_at.as_secs();
+                            if !cursor.admits(&inner_id, created_at) {
                                 continue;
                             }
                             if !self.is_pubkey_allowed(&event.pubkey) {
@@ -233,10 +504,11 @@ impl Channel for NostrChannel {
                                         .await
                                         .insert(sender, NostrProtocol::Nip04);
                                     Some((
+                                        inner_id,
                                         event.id.to_hex(),
                                         sender.to_hex(),
                                         content,
-                                        event.created_at.as_secs(),
+                                        created_at,
                                     ))
                                 }
                                 Err(e) => {
@@ -262,7 +534,9 @@ impl Channel for NostrChannel {
                             match self.client.unwrap_gift_wrap(&event).await {
                                 Ok(unwrapped) => {
                                     let rumor = unwrapped.rumor;
-                                    if rumor.created_at < listen_start {
+                                    let inner_id = rumor_message_id(&rumor);
+                                    let created_at = rumor.created_at.as_secs();
+                                    if !cursor.admits(&inner_id, created_at) {
                                         continue;
                                     }
                                     let sender = rumor.pubkey;
@@ -286,10 +560,11 @@ impl Channel for NostrChannel {
                                         .await
                                         .insert(sender, NostrProtocol::Nip17);
                                     Some((
+                                        inner_id,
                                         event.id.to_hex(),
                                         sender.to_hex(),
                                         rumor.content.clone(),
-                                        rumor.created_at.as_secs(),
+                                        created_at,
                                     ))
                                 }
                                 Err(e) => {
@@ -312,7 +587,7 @@ impl Channel for NostrChannel {
                         _ => None,
                     };
 
-                    if let Some((id, sender_hex, content, timestamp)) = result {
+                    if let Some((inner_id, id, sender_hex, content, timestamp)) = result {
                         let msg = ChannelMessage {
                             id,
                             sender: sender_hex.clone(),
@@ -328,7 +603,17 @@ impl Channel for NostrChannel {
 
                             ..Default::default()
                         };
-                        if tx.send(msg).await.is_err() {
+                        let delivered = dispatch_and_record(
+                            &tx,
+                            msg,
+                            &mut cursor,
+                            state_path.as_deref(),
+                            inner_id,
+                            timestamp,
+                            Timestamp::now().as_secs(),
+                        )
+                        .await;
+                        if !delivered {
                             ::zeroclaw_log::record!(
                                 INFO,
                                 ::zeroclaw_log::Event::new(
@@ -337,7 +622,7 @@ impl Channel for NostrChannel {
                                 ),
                                 "listener: message bus closed, stopping"
                             );
-                            break;
+                            break Ok(());
                         }
                     }
                 }
@@ -347,13 +632,24 @@ impl Channel for NostrChannel {
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                         "relay pool shut down"
                     );
-                    break;
+                    break Ok(());
                 }
-                RelayPoolNotification::Message { .. } => {}
+                RelayPoolNotification::Event { .. } => {}
+                RelayPoolNotification::Message {
+                    relay_url, message, ..
+                } => {
+                    if !cursor.caught_up && catch_up.observe(&relay_url, &message) {
+                        cursor.mark_caught_up();
+                        persist_cursor(&cursor, state_path.as_deref());
+                    }
+                }
             }
-        }
+        };
 
-        Ok(())
+        // A restarted listener subscribes again; drop this subscription so
+        // they do not pile up on the shared client.
+        self.client.unsubscribe(&subscription).await;
+        outcome
     }
 
     async fn health_check(&self) -> bool {
@@ -578,5 +874,282 @@ mod tests {
             let map = ch.sender_protocols.read().await;
             assert_eq!(map.get(&pk), Some(&NostrProtocol::Nip17));
         }
+    }
+
+    const T: u64 = 1_700_000_000;
+
+    #[test]
+    fn first_start_skips_history() {
+        let cursor = InboxCursor::starting_at(T);
+        assert!(!cursor.admits("aa", T - 1));
+        assert!(cursor.admits("aa", T));
+    }
+
+    #[test]
+    fn delivered_message_is_not_redelivered() {
+        let mut cursor = InboxCursor::starting_at(T);
+        cursor.record("aa".into(), T + 10, u64::MAX);
+        assert!(!cursor.admits("aa", T + 10));
+    }
+
+    #[test]
+    fn message_below_saved_floor_is_not_delivered() {
+        let mut cursor = InboxCursor::starting_at(T);
+        cursor.mark_caught_up();
+        cursor.record("aa".into(), T + CATCH_UP_LOOKBACK_SECS + 10, u64::MAX);
+        assert_eq!(cursor.floor, T + 10);
+        assert!(!cursor.admits("bb", T + 9));
+    }
+
+    #[test]
+    fn floor_holds_until_stored_events_are_done() {
+        // After a long outage a relay may send a recent DM before an older
+        // one; recording the recent one alone must not shut the older out.
+        let mut cursor = InboxCursor::starting_at(T);
+        cursor.record("recent".into(), T + 10 * CATCH_UP_LOOKBACK_SECS, u64::MAX);
+        assert!(cursor.admits("older", T + 60));
+        // Once every relay is done, the floor follows the newest message.
+        cursor.mark_caught_up();
+        assert_eq!(cursor.floor, T + 9 * CATCH_UP_LOOKBACK_SECS);
+    }
+
+    #[test]
+    fn message_sent_while_down_is_delivered() {
+        let mut cursor = InboxCursor::starting_at(T);
+        cursor.record("aa".into(), T + 10, u64::MAX);
+        // Same second as the saved message, different id.
+        assert!(cursor.admits("bb", T + 10));
+        // Sent after the saved message, before the next start.
+        assert!(cursor.admits("cc", T + 3_600));
+    }
+
+    #[test]
+    fn older_message_after_newer_one_is_still_delivered() {
+        // Relays return stored events newest first, and sender clocks drift:
+        // delivering a newer message must not shut out an older one.
+        let mut cursor = InboxCursor::starting_at(T);
+        cursor.mark_caught_up();
+        cursor.record("newer".into(), T + 3_600, u64::MAX);
+        assert!(cursor.admits("older", T + 60));
+    }
+
+    #[test]
+    fn record_prunes_ids_below_floor() {
+        let mut cursor = InboxCursor::starting_at(T);
+        cursor.mark_caught_up();
+        cursor.record("old".into(), T, u64::MAX);
+        cursor.record("new".into(), T + CATCH_UP_LOOKBACK_SECS + 1, u64::MAX);
+        assert!(!cursor.delivered.contains_key("old"));
+        assert!(cursor.delivered.contains_key("new"));
+        // A pruned id is still refused, by time.
+        assert!(!cursor.admits("old", T));
+    }
+
+    #[tokio::test]
+    async fn same_rumor_in_two_wraps_is_delivered_once() {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let rumor = EventBuilder::private_msg_rumor(receiver.public_key(), "hello")
+            .build(sender.public_key());
+        let wrap_a = EventBuilder::gift_wrap(&sender, &receiver.public_key(), rumor.clone(), [])
+            .await
+            .unwrap();
+        let wrap_b = EventBuilder::gift_wrap(&sender, &receiver.public_key(), rumor, [])
+            .await
+            .unwrap();
+        assert_ne!(wrap_a.id, wrap_b.id);
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut cursor = InboxCursor::default();
+        for wrap in [&wrap_a, &wrap_b] {
+            let unwrapped = UnwrappedGift::from_gift_wrap(&receiver, wrap)
+                .await
+                .unwrap();
+            let id = rumor_message_id(&unwrapped.rumor);
+            let at = unwrapped.rumor.created_at.as_secs();
+            if cursor.admits(&id, at) {
+                let msg = ChannelMessage {
+                    id: wrap.id.to_hex(),
+                    ..Default::default()
+                };
+                assert!(dispatch_and_record(&tx, msg, &mut cursor, None, id, at, u64::MAX).await);
+            }
+        }
+        drop(tx);
+        assert_eq!(rx.recv().await.map(|m| m.id), Some(wrap_a.id.to_hex()));
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_send_does_not_advance_saved_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = inbox_state_path(dir.path(), "nostr_test_alias");
+        let mut cursor = InboxCursor::starting_at(T);
+        cursor.record("aa".into(), T, u64::MAX);
+        cursor.save(&path).unwrap();
+        let before = cursor.clone();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let delivered = dispatch_and_record(
+            &tx,
+            ChannelMessage::default(),
+            &mut cursor,
+            Some(&path),
+            "bb".into(),
+            T + 100,
+            T + 200,
+        )
+        .await;
+        assert!(!delivered);
+        assert_eq!(cursor, before);
+        assert_eq!(InboxCursor::load(&path).unwrap(), Some(before));
+    }
+
+    #[tokio::test]
+    async fn delivered_message_is_saved_and_reloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = inbox_state_path(dir.path(), "nostr_test_alias");
+        assert_eq!(InboxCursor::load(&path).unwrap(), None);
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut cursor = InboxCursor::starting_at(T);
+        assert!(
+            dispatch_and_record(
+                &tx,
+                ChannelMessage::default(),
+                &mut cursor,
+                Some(&path),
+                "aa".into(),
+                T,
+                T + 100,
+            )
+            .await
+        );
+        let loaded = InboxCursor::load(&path).unwrap().unwrap();
+        assert_eq!(loaded, cursor);
+        assert!(!loaded.admits("aa", T));
+    }
+
+    #[tokio::test]
+    async fn future_timestamp_is_recorded_as_now() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut cursor = InboxCursor::starting_at(T);
+        cursor.mark_caught_up();
+        let now = T + CATCH_UP_LOOKBACK_SECS;
+        let msg = ChannelMessage::default();
+        assert!(
+            dispatch_and_record(&tx, msg, &mut cursor, None, "aa".into(), now + 86_400, now).await
+        );
+        // The floor trails `now`, not the sender's future time.
+        assert_eq!(cursor.floor, T);
+        assert!(!cursor.admits("aa", now + 86_400));
+        // Later traffic moves the floor past `now`; the id stays while its own
+        // time is above the floor, so a replay is still refused.
+        let later = now + CATCH_UP_LOOKBACK_SECS + 10;
+        cursor.record("bb".into(), later, later);
+        assert!(cursor.floor > now);
+        assert!(!cursor.admits("aa", now + 86_400));
+    }
+
+    #[test]
+    fn corrupt_state_is_an_error_not_a_first_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = inbox_state_path(dir.path(), "nostr_test_alias");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(InboxCursor::load(&path).is_err());
+    }
+
+    #[test]
+    fn unreadable_state_is_an_error_not_a_first_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = inbox_state_path(dir.path(), "nostr_test_alias");
+        // A directory where the file should be fails to read as a file.
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(InboxCursor::load(&path).is_err());
+    }
+
+    fn two_relays() -> (SubscriptionId, RelayUrl, RelayUrl, CatchUp) {
+        let sub = SubscriptionId::new("inbox");
+        let a = RelayUrl::parse("wss://a.example.com").unwrap();
+        let b = RelayUrl::parse("wss://b.example.com").unwrap();
+        let pending = [a.clone(), b.clone()].into_iter().collect();
+        let catch_up = CatchUp {
+            subscription: sub.clone(),
+            pending,
+        };
+        (sub, a, b, catch_up)
+    }
+
+    #[test]
+    fn catch_up_waits_for_every_relay_eose() {
+        let (sub, a, b, mut catch_up) = two_relays();
+        let other = SubscriptionId::new("other");
+
+        assert!(!catch_up.observe(&a, &RelayMessage::eose(other)));
+        assert!(!catch_up.observe(&a, &RelayMessage::eose(sub.clone())));
+        let auth = RelayMessage::closed(sub.clone(), "auth-required: sign in");
+        assert!(!catch_up.observe(&b, &auth));
+        assert!(catch_up.observe(&b, &RelayMessage::eose(sub)));
+    }
+
+    #[test]
+    fn closed_subscription_is_not_catch_up() {
+        let (sub, a, b, mut catch_up) = two_relays();
+        assert!(!catch_up.observe(&a, &RelayMessage::eose(sub.clone())));
+        let closed = RelayMessage::closed(sub, "error: shutting down");
+        assert!(!catch_up.observe(&b, &closed));
+        assert!(catch_up.pending.contains(&b));
+    }
+
+    #[tokio::test]
+    async fn relay_error_keeps_unseen_message_for_next_start() {
+        // Down four days: relay A sends a recent DM and EOSE, relay B closes
+        // before it sends a DM from day one.
+        let dir = tempfile::tempdir().unwrap();
+        let path = inbox_state_path(dir.path(), "nostr_test_alias");
+        let day = 24 * 60 * 60;
+        let mut cursor = InboxCursor::starting_at(T);
+        cursor.save(&path).unwrap();
+        let (sub, a, b, mut catch_up) = two_relays();
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let now = T + 4 * day;
+        assert!(
+            dispatch_and_record(
+                &tx,
+                ChannelMessage::default(),
+                &mut cursor,
+                Some(&path),
+                "recent".into(),
+                now,
+                now,
+            )
+            .await
+        );
+        assert!(!catch_up.observe(&a, &RelayMessage::eose(sub.clone())));
+        let closed = RelayMessage::closed(sub, "error: shutting down");
+        assert!(!catch_up.observe(&b, &closed));
+
+        let reloaded = InboxCursor::load(&path).unwrap().unwrap();
+        assert!(reloaded.admits("unseen", T + day));
+        assert!(!reloaded.admits("recent", now));
+    }
+
+    #[test]
+    fn state_path_stays_inside_state_dir() {
+        let ws = Path::new("/ws");
+        assert_eq!(
+            inbox_state_path(ws, "../x/y"),
+            Path::new("/ws/state/nostr/%2e%2e%2fx%2fy.json")
+        );
+    }
+
+    #[test]
+    fn distinct_aliases_get_distinct_state_files() {
+        let ws = Path::new("/ws");
+        assert_ne!(inbox_state_path(ws, "a.b"), inbox_state_path(ws, "a_b"));
+        assert_ne!(inbox_state_path(ws, "a%2eb"), inbox_state_path(ws, "a.b"));
     }
 }
