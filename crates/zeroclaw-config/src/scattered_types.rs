@@ -112,6 +112,21 @@ pub struct ThinkingConfig {
     /// `native_thinking` is enabled and the provider is Anthropic.
     #[serde(default)]
     pub display: ThinkingDisplayMode,
+    /// Pick the level of each turn without a `/think:` directive or session
+    /// override from how hard the request looks, instead of `default_level`:
+    /// `low`, `medium` or `high`. The agent's `classifier_provider` rates the
+    /// request when set and effort routing is off; otherwise a local estimate
+    /// does, at no model cost.
+    #[serde(default)]
+    pub auto: bool,
+    /// Seconds to wait for the `classifier_provider` rating before `auto`
+    /// falls back to the local estimate.
+    #[serde(default = "default_auto_timeout_secs")]
+    pub auto_timeout_secs: u64,
+}
+
+fn default_auto_timeout_secs() -> u64 {
+    5
 }
 
 impl Default for ThinkingConfig {
@@ -121,6 +136,8 @@ impl Default for ThinkingConfig {
             native_thinking: false,
             budget_tokens: HashMap::new(),
             display: ThinkingDisplayMode::Off,
+            auto: false,
+            auto_timeout_secs: default_auto_timeout_secs(),
         }
     }
 }
