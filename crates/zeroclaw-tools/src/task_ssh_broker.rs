@@ -28,6 +28,23 @@ const FRAME_LIMIT: u64 = 16_384;
 
 const STDERR_LIMIT: usize = 8192;
 
+const SAFE_PUBLIC_ERROR_KEYS: &[&str] = &[
+    "tool-native-ssh-connection",
+    "tool-native-ssh-arguments",
+    "tool-native-ssh-credential",
+    "tool-native-ssh-authentication",
+    "tool-native-ssh-host-key",
+    "tool-native-ssh-latched",
+];
+
+fn public_failure_message(display: &str) -> String {
+    SAFE_PUBLIC_ERROR_KEYS
+        .iter()
+        .map(|key| message(key))
+        .find(|text| text == display)
+        .unwrap_or_else(|| message("tool-native-ssh-denied"))
+}
+
 #[derive(Default)]
 struct DiagnosticTail(Vec<u8>);
 impl DiagnosticTail {
@@ -987,18 +1004,7 @@ pub fn run(args: Vec<String>) -> i32 {
         Ok(code) => code,
         Err(error) => {
             let display = error.to_string();
-            let allowed = [
-                "tool-native-ssh-credential",
-                "tool-native-ssh-connection",
-                "tool-native-ssh-arguments",
-            ]
-            .iter()
-            .map(|key| message(key))
-            .find(|text| *text == display);
-            eprintln!(
-                "{}",
-                allowed.unwrap_or_else(|| message("tool-native-ssh-denied"))
-            );
+            eprintln!("{}", public_failure_message(&display));
             255
         }
     }
@@ -1006,6 +1012,22 @@ pub fn run(args: Vec<String>) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn final_error_boundary_preserves_only_fixed_safe_categories() {
+        for key in super::SAFE_PUBLIC_ERROR_KEYS {
+            let display = super::message(key);
+            assert_eq!(super::public_failure_message(&display), display);
+            assert_eq!(
+                super::public_failure_message(&format!("{display}: synthetic-private-detail")),
+                super::message("tool-native-ssh-denied"),
+            );
+        }
+        assert_eq!(
+            super::public_failure_message("synthetic-private-detail"),
+            super::message("tool-native-ssh-denied"),
+        );
+    }
+
     use super::{
         Entry, Pool, ScopedCredentialSource, SecretStore, SocketPath, parse, record_at,
         retire_idle, serve_inner, valid_task,
