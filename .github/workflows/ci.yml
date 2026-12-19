@@ -180,6 +180,9 @@ jobs:
       - name: Test early Apple release credential validation
         run: python3 scripts/release/apple_preflight_test.py
 
+      - name: Test macOS CLI signing and publication
+        run: python3 scripts/release/sign_macos_cli_test.py
+
       - name: Test monthly outdated result classification
         run: bash scripts/ci/monthly_outdated_result.test.sh
 
@@ -223,6 +226,9 @@ jobs:
 
       - name: Test release announcement composer
         run: bash scripts/ci/release_post_text.test.sh
+
+      - name: Test Reddit release announcements offline
+        run: python3 scripts/ci/reddit_release_test.py
 
       - name: Test binary size report
         run: bash scripts/ci/binary_size_report.test.sh
@@ -381,6 +387,9 @@ jobs:
       run: ${{ steps.changed.outputs.run }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # Keep both PR merge parents so the base diff normally needs no fetch.
+          fetch-depth: 2
       - name: Detect targeted Windows Clippy changes
         id: changed
         shell: bash
@@ -391,8 +400,8 @@ jobs:
 
           case "${{ github.event_name }}" in
             pull_request)
-              # Shallow checkout: fetch only the base commit. A two-dot diff needs no merge base.
-              git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
+              # Reuse the pinned base from checkout; fetch only if absent.
+              bash scripts/ci/ensure_ci_base.sh "${{ github.event.pull_request.base.sha }}"
               git diff --name-only "${{ github.event.pull_request.base.sha }}" HEAD > "$changed_files"
               ;;
             push|merge_group)
@@ -454,6 +463,8 @@ jobs:
       windows_service: ${{ steps.select.outputs.windows_service }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
       - name: Test Windows scope contracts
         run: |
           bash scripts/ci/windows_recovery_change_filter.test.sh
@@ -473,8 +484,8 @@ jobs:
           changed_files="$(mktemp)"
           metadata_file="$(mktemp)"
           if [[ "$EVENT_NAME" == pull_request ]]; then
-            # Shallow checkout: fetch only the base commit. A two-dot diff needs no merge base.
-            if ! git fetch --no-tags --depth=1 origin "$BASE_SHA" \
+            # Reuse checkout's pinned base; bound recovery if it is absent.
+            if ! bash scripts/ci/ensure_ci_base.sh "$BASE_SHA" \
               || ! git diff --name-only "$BASE_SHA" HEAD > "$changed_files"; then
               # Discard partial evidence so it cannot authorize a skip.
               : > "$changed_files"
@@ -731,11 +742,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked -p zeroclaw-runtime --lib \
+          cargo test --locked -p zeroclaw-kernel --lib \
             --target x86_64-pc-windows-msvc \
             control_plane::authority::tests::windows_process_exit_is_detected -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-owner-exit.log"
           grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-owner-exit.log"
-          cargo test --locked -p zeroclaw-runtime --lib \
+          cargo test --locked -p zeroclaw-kernel --lib \
             --target x86_64-pc-windows-msvc \
             control_plane::boot::tests::recovery_retains_live_foreign_process_then_reclaims_after_exit -- --exact 2>&1 | tee "$RUNNER_TEMP/windows-owner-recovery.log"
           grep -Fq 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/windows-owner-recovery.log"
@@ -845,17 +856,19 @@ jobs:
         with:
           # Depth 2 keeps the parents of a pull request's test merge commit,
           # which the admission proof records. The change detector below
-          # fetches the one base commit it compares against.
+          # reuses the local base, fetching it only when absent.
           fetch-depth: 2
       - name: Verify plugin backend change filter
-        run: bash scripts/ci/plugin_backend_change_filter.test.sh
+        run: |
+          bash scripts/ci/plugin_backend_change_filter.test.sh
+          bash scripts/ci/ensure_ci_base.test.sh
       - name: Detect plugin backend changes
         id: changed
         run: |
           base="${{ github.event.pull_request.base.sha }}"
           if [ -z "$base" ]; then echo "run=true" >> "$GITHUB_OUTPUT"; exit 0; fi
-          # Fetch only the base commit. A two-dot diff needs no merge base.
-          git fetch --no-tags --depth=1 origin "$base"
+          # A two-dot diff needs only the base commit, not a merge base.
+          bash scripts/ci/ensure_ci_base.sh "$base"
           run="$(git diff --name-only "$base" HEAD | bash scripts/ci/plugin_backend_change_filter.sh)"
           echo "run=$run" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
@@ -880,7 +893,7 @@ jobs:
         run: cargo check --locked -p zeroclaw-plugins --no-default-features --features ${{ matrix.features }}
       - name: Run plugin component tests
         if: steps.changed.outputs.run == 'true' && matrix.suite == 'components'
-        run: cargo test --locked -p zeroclaw-plugins --features plugins-wasm-cranelift --test channel_plugin_e2e --test egress_plugin_e2e --test memory_plugin_e2e --test tool_plugin_timeout_e2e --test reference_plugin --test reference_plugin_e2e --test tool_plugin_e2e --test socket_plugin_e2e --test websocket_plugin_e2e --test dispatch_plugin_e2e
+        run: cargo test --locked -p zeroclaw-plugins --features plugins-wasm-cranelift --test channel_plugin_e2e --test egress_plugin_e2e --test memory_plugin_e2e --test tool_plugin_timeout_e2e --test reference_plugin --test reference_plugin_e2e --test tool_plugin_e2e --test socket_plugin_e2e --test websocket_plugin_e2e --test dispatch_plugin_e2e --test channel_poll_on_answer_e2e
       - name: Run plugins lib unit tests
         if: steps.changed.outputs.run == 'true' && matrix.suite == 'components'
         run: cargo test --locked -p zeroclaw-plugins --no-default-features --features plugins-wasm-cranelift --lib
@@ -895,14 +908,14 @@ jobs:
         # test name silently skips the others. The filter only scopes the step:
         # the receipt-bound late_tool_search tests ignore themselves without the
         # fixture receipt the next step prepares.
-        run: cargo test --locked -p zeroclaw-runtime --features plugins-wasm-cranelift --lib agent::plugin_live_config
+        run: cargo test --locked -p zeroclaw-kernel --features plugins-wasm-cranelift --lib agent::plugin_live_config
       - name: Run runtime plugin wake dispatch tests
         if: steps.changed.outputs.run == 'true' && matrix.suite == 'runtime'
         # Module filter: tools::plugin_wake holds the wake backend's grant,
         # rate-limit, coalescing, hop-depth and cost regressions, the compiled
         # dispatch-fixture end-to-end path, and the restricted-principal
         # boundary. The default-feature Test job never compiles them.
-        run: cargo test --locked -p zeroclaw-runtime --features plugins-wasm-cranelift --lib tools::plugin_wake
+        run: cargo test --locked -p zeroclaw-kernel --features plugins-wasm-cranelift --lib tools::plugin_wake
       # Feature-gated admission proofs. These only compile under plugins-wasm, so
       # the default-feature workspace Test job never runs them: the activation
       # plan (plugin_runtime), the shared instance ceiling, the auto_discover
@@ -1311,11 +1324,17 @@ jobs:
                      ZEROCLAW_LATE_TOOL_SEARCH_COMPONENT=components['namespace']['path'],
                      ZEROCLAW_LATE_TOOL_SEARCH_FIXTURE_RECEIPT=str(receipt_path),
                      ZEROCLAW_LATE_TOOL_SEARCH_CASE_RECEIPTS=str(cases))
+          kernel_base = ['cargo', 'test', '--locked', '-p', 'zeroclaw-kernel', '--features', 'plugins-wasm-cranelift', '--lib', '--']
+          selectors_kernel = ['plugin_runtime::', 'tools::tests::colliding_plugin',
+                              'tools::tests::plugin_tls_coherence']
+          code, kernel_output = run(kernel_base + selectors_kernel, 16 * 1024 * 1024, env=env)
+          print(kernel_output.decode('utf-8', errors='replace'), end='', flush=True)
+          if code or not re.search(rb'^test result: ok\.', kernel_output, re.M):
+              raise RuntimeError('kernel plugin admission regressions failed')
           base = ['cargo', 'test', '--locked', '-p', 'zeroclaw-runtime', '--features', 'plugins-wasm-cranelift', '--lib', '--']
           # Keep the original larger OR selection and its order; new prefix is appended.
-          selectors_old = ['plugin_runtime::', 'tools::tests::shared_ceiling', 'tools::tests::repeated_loader',
-                           'tools::tests::auto_discover', 'tools::tests::colliding_plugin',
-                           'tools::tests::plugin_tls_coherence']
+          selectors_old = ['tools::tests::shared_ceiling', 'tools::tests::repeated_loader',
+                           'tools::tests::auto_discover', 'tools::tests::colliding_plugin']
           # The ignored tests in the whole selection must be exactly the 23: one
           # that lost its #[ignore], or another ignored test --include-ignored
           # would sweep in, refuses the listing.
@@ -1346,7 +1365,7 @@ jobs:
                   raise RuntimeError('case receipt result refused')
               if item['fixture_receipt_sha256'] != digest(receipt_path, 32768)['sha256']:
                   raise RuntimeError('case fixture binding refused')
-              if item['runtime_source_sha256'] != digest(workspace / 'crates/zeroclaw-runtime/src/tools/scoped.rs', 4 * 1024 * 1024)['sha256']:
+              if item['runtime_source_sha256'] != digest(workspace / 'crates/zeroclaw-kernel/src/tools/scoped.rs', 4 * 1024 * 1024)['sha256']:
                   raise RuntimeError('case source binding refused')
               if len(item['events']) > 4096 or not re.fullmatch('[0-9a-f]{64}', item['test_executable']['sha256']):
                   raise RuntimeError('case trace/executable binding refused')
@@ -1615,7 +1634,7 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-      # The root package enables runtime/test-util in its dev-dependencies.
+      # The root package enables runtime/test-util and its forwarded kernel/test-util.
       # Select only the external consumer to exercise its public API contract.
       - name: Test runtime composition as an external consumer
         run: cargo test --locked -p runtime-composition-consumer
@@ -1748,7 +1767,7 @@ jobs:
       - name: Run opt-in tool tests
         run: >-
           cargo nextest run --locked --no-fail-fast
-          -p zeroclaw -p zeroclaw-config -p zeroclaw-tools -p zeroclaw-runtime -p zeroclaw-channels -p zeroclaw-gateway
+          -p zeroclaw -p zeroclaw-config -p zeroclaw-tools -p zeroclaw-kernel -p zeroclaw-runtime -p zeroclaw-channels -p zeroclaw-gateway
           --features tools-compat
           --lib --test integration
           -E 'not binary(integration) or test(/^report_template_tool_test::/)'
@@ -1945,7 +1964,9 @@ jobs:
     name: Test (Landlock)
     needs: [master-debounce]
     if: ${{ !cancelled() && needs.master-debounce.result != 'failure' }}
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 runners can refresh apt with no mold candidate.
+    # Keep this kernel-level regression suite on the supported 24.04 image.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -1979,6 +2000,9 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # The advisory gate below scans the first parent as its base.
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: 1.98.0
@@ -1994,8 +2018,8 @@ jobs:
           tar zxf "$RUNNER_TEMP/cargo-deny.tar.gz" -C ~/.cargo/bin --strip-components=1
       - name: Validate scoped lru advisory exception
         run: python3 scripts/ci/lru_advisory_scope_test.py
-      - name: Check licenses, sources, and advisories
-        run: cargo deny check
+      - name: Check bans, licenses, and sources
+        run: cargo deny check bans licenses sources
       - name: Lockfile integrity
         run: cargo verify-project && cargo fetch --locked
 
@@ -2012,6 +2036,7 @@ jobs:
               ".github/workflows/pr-risk-labeler.yml",
               ".github/workflows/pr-size-labeler.yml",
               ".github/workflows/release-stable-manual.yml",
+              ".github/workflows/reddit-release.yml",
           ):
               yaml.safe_load(open(path))
               print(f"{path}: valid")
@@ -2023,8 +2048,13 @@ jobs:
           curl -LsSf --retry 5 --retry-delay 3 --retry-all-errors -o "$RUNNER_TEMP/cargo-audit.tgz" \
             https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.22.2/cargo-audit-x86_64-unknown-linux-gnu-v0.22.2.tgz
           tar zxf "$RUNNER_TEMP/cargo-audit.tgz" -C ~/.cargo/bin --strip-components=1
-      - name: Run cargo audit (RustSec advisory database)
-        run: cargo audit
+      # Bespoke gate: see "Advisory Diff" in the gate registry in README.md.
+      # The first parent is the base branch on pull requests, the queue base
+      # on merge groups, and the previous commit on master pushes.
+      - name: Advisory gate tests
+        run: python3 scripts/ci/advisory_diff_gate_test.py
+      - name: Advisories introduced by this change (cargo-deny and cargo-audit)
+        run: python3 scripts/ci/advisory_diff_gate.py --base 'HEAD^1'
 
   # Detect non-Rust job families a PR touches,
   # so unrelated PRs do not pay for them. Cheap and always-on; forces every
@@ -2231,7 +2261,7 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Install web dependencies
         working-directory: web
-        run: npm ci
+        run: npm ci --ignore-scripts
       - name: Typecheck generated dashboard contract
         run: cargo web check
       - name: Run dashboard logic tests
@@ -2286,7 +2316,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           # Depth 2 keeps both parents of a pull request's test merge commit,
-          # which the trigger reads. The step below fetches the event's base.
+          # so the trigger can normally reuse the event's base locally.
           fetch-depth: 2
       - name: Detect workspace version change
         id: bump
@@ -2298,7 +2328,7 @@ jobs:
           set -euo pipefail
           # Pushes to master have no base and the trigger skips them.
           if [[ -n "$BASE_SHA" ]]; then
-            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            bash scripts/ci/ensure_ci_base.sh "$BASE_SHA"
           fi
           bash scripts/ci/crates_preflight_trigger.sh "$EVENT_NAME" "$BASE_SHA" >> "$GITHUB_OUTPUT"
 

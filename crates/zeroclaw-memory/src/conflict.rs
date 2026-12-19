@@ -17,11 +17,12 @@ pub async fn check_and_resolve_conflicts(
         return Ok(Vec::new());
     }
 
-    // A named handle can explicitly retire its own rows. Its ordinary recall
-    // also includes read grants and ranking scores (e.g. BM25), not write
-    // authority or evidence of replacement. Keep automatic retirement disabled
-    // there until an owner-scoped conflict-evidence query is available.
-    if memory.role() == Role::Memory(MemoryKind::AgentScoped) {
+    // Named handles can recall peer rows through read grants. Automatic
+    // retirement requires owner-scoped evidence of replacement.
+    if matches!(
+        memory.role(),
+        Role::Memory(MemoryKind::AgentScoped | MemoryKind::AgentScopedMarkdown)
+    ) {
         return Ok(Vec::new());
     }
 
@@ -113,6 +114,70 @@ pub fn find_text_conflicts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{AgentScopedMarkdownMemory, AuditedMemory, MarkdownMemory, MarkdownPeer};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn agent_scoped_markdown_skips_conflict_retirement() -> anyhow::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let owner = MarkdownMemory::new("owner", &workspace.path().join("owner"));
+        let peer = MarkdownMemory::new("peer", &workspace.path().join("peer"));
+        peer.store(
+            "previous",
+            "Pickup at the amber gate",
+            MemoryCategory::Core,
+            None,
+        )
+        .await?;
+        let scoped = AgentScopedMarkdownMemory::new(
+            "owner",
+            Arc::new(owner),
+            vec![MarkdownPeer {
+                alias: "peer".into(),
+                memory: Arc::new(peer),
+                allowed_categories: None,
+            }],
+        );
+        let audited = AuditedMemory::new(scoped, workspace.path())?;
+
+        let content = "Pickup at the cobalt gate";
+        let candidates = audited.recall(content, 10, None, None, None).await?;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].agent_alias.as_deref(), Some("peer"));
+        assert!(candidates[0].score.is_some_and(|score| score > 0.0));
+
+        let superseded =
+            check_and_resolve_conflicts(&audited, "current", content, &MemoryCategory::Core, 0.0)
+                .await?;
+        assert!(superseded.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unscoped_markdown_returns_conflicting_core_id() -> anyhow::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let memory = MarkdownMemory::new("markdown", workspace.path());
+        memory
+            .store(
+                "previous",
+                "Pickup at the amber gate",
+                MemoryCategory::Core,
+                None,
+            )
+            .await?;
+        let previous = memory.get("previous").await?.expect("stored Core entry");
+
+        let superseded = check_and_resolve_conflicts(
+            &memory,
+            "current",
+            "Pickup at the cobalt gate",
+            &MemoryCategory::Core,
+            0.0,
+        )
+        .await?;
+        assert_eq!(superseded, vec![previous.id]);
+        Ok(())
+    }
 
     #[test]
     fn jaccard_identical_strings() {

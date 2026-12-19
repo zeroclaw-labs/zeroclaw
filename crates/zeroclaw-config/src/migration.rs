@@ -1763,6 +1763,12 @@ pub struct ResilientLoad {
     /// [`SECURITY_CRITICAL_KEYS`] sections dropped to `Default` (logged ERROR).
     /// Non-empty means the running posture may be weaker than intended.
     pub dropped_security: Vec<String>,
+    /// The key segments of each section in `dropped_security` and `dropped`,
+    /// as the document spells them; each path there is these joined with
+    /// `.`. The dotted path alone cannot tell an alias named `work.team` from
+    /// a `team` table under an alias `work`, so a full save finds the file's
+    /// copy of a dropped section by these.
+    pub dropped_keys: Vec<Vec<String>>,
     /// What migrating to the current schema changed or assumed.
     pub notices: Vec<MigrationNotice>,
 }
@@ -1786,6 +1792,8 @@ pub fn migrate_to_current_salvaged(input: &str) -> ResilientLoad {
                 // security-critical section is gone, so mark it so the serving
                 // gate refuses to start without an explicit override.
                 dropped_security: vec![WHOLE_CONFIG_SENTINEL.to_string()],
+                // The sentinel names no section of the file.
+                dropped_keys: Vec::new(),
                 notices: Vec::new(),
             };
         }
@@ -1815,12 +1823,13 @@ fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
             config,
             dropped: Vec::new(),
             dropped_security: Vec::new(),
+            dropped_keys: Vec::new(),
             notices: Vec::new(),
         };
     }
 
     let mut salvaged = value;
-    let mut dropped: Vec<String> = Vec::new();
+    let mut dropped: Vec<Vec<String>> = Vec::new();
     prune_bad_channel_aliases(&mut salvaged, &mut dropped);
     prune_bad_channel_types(&mut salvaged, &mut dropped);
     prune_bad_provider_aliases(&mut salvaged, &mut dropped);
@@ -1849,7 +1858,8 @@ fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
     if whole_config_lost {
         dropped_security.push(WHOLE_CONFIG_SENTINEL.to_string());
     }
-    for path in dropped {
+    for key in &dropped {
+        let path = key.join(".");
         if SECURITY_CRITICAL_KEYS.contains(&path.as_str()) {
             dropped_security.push(path);
         } else {
@@ -1890,6 +1900,7 @@ fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
         config,
         dropped: dropped_plain,
         dropped_security,
+        dropped_keys: dropped,
         notices: Vec::new(),
     }
 }
@@ -1897,8 +1908,9 @@ fn deserialize_resilient(value: toml::Value) -> ResilientLoad {
 /// Drop top-level `[section]`s that block deserialization (each → `Default`).
 /// Two probes: drop a single key if its removal validates the whole config;
 /// else drop every key that fails to deserialize in isolation (catches
-/// multiple independent offenders the joint probe can't). Appends to `dropped`.
-fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<String>) {
+/// multiple independent offenders the joint probe can't). Appends the key of
+/// each to `dropped`.
+fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
     if value.as_table().is_none() {
         return;
     }
@@ -1920,7 +1932,7 @@ fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<Strin
             continue;
         };
         if value.clone().try_into::<Config>().is_ok() {
-            dropped.push(key.clone());
+            dropped.push(vec![key.clone()]);
             return;
         }
         value
@@ -1936,7 +1948,7 @@ fn prune_bad_top_level_sections(value: &mut toml::Value, dropped: &mut Vec<Strin
         };
         if top_level_section_is_invalid(&key, &section) {
             value.as_table_mut().expect("root is a table").remove(&key);
-            dropped.push(key);
+            dropped.push(vec![key]);
         }
     }
 }
@@ -1948,7 +1960,7 @@ fn top_level_section_is_invalid(key: &str, section: &toml::Value) -> bool {
     toml::Value::Table(root).try_into::<Config>().is_err()
 }
 
-fn prune_bad_channel_aliases(value: &mut toml::Value, dropped: &mut Vec<String>) {
+fn prune_bad_channel_aliases(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
     let Some(channels) = value
         .as_table_mut()
         .and_then(|root| root.get_mut("channels"))
@@ -1968,12 +1980,12 @@ fn prune_bad_channel_aliases(value: &mut toml::Value, dropped: &mut Vec<String>)
             .collect();
         for alias in invalid {
             alias_table.remove(&alias);
-            dropped.push(format!("channels.{chan_type}.{alias}"));
+            dropped.push(vec!["channels".to_string(), chan_type.clone(), alias]);
         }
     }
 }
 
-fn prune_bad_provider_aliases(value: &mut toml::Value, dropped: &mut Vec<String>) {
+fn prune_bad_provider_aliases(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
     let Some(provider_kinds) = value
         .as_table_mut()
         .and_then(|root| root.get_mut("providers"))
@@ -1992,7 +2004,7 @@ fn prune_bad_provider_aliases(value: &mut toml::Value, dropped: &mut Vec<String>
         .collect();
     for kind in scalar_kinds {
         provider_kinds.remove(&kind);
-        dropped.push(format!("providers.{kind}"));
+        dropped.push(vec!["providers".to_string(), kind]);
     }
 
     for (kind, families) in provider_kinds.iter_mut() {
@@ -2004,7 +2016,7 @@ fn prune_bad_provider_aliases(value: &mut toml::Value, dropped: &mut Vec<String>
             .collect();
         for family in scalar_families {
             family_table.remove(&family);
-            dropped.push(format!("providers.{kind}.{family}"));
+            dropped.push(vec!["providers".to_string(), kind.clone(), family]);
         }
         for (family, aliases) in family_table.iter_mut() {
             let alias_table = aliases
@@ -2017,7 +2029,12 @@ fn prune_bad_provider_aliases(value: &mut toml::Value, dropped: &mut Vec<String>
                 .collect();
             for alias in invalid {
                 alias_table.remove(&alias);
-                dropped.push(format!("providers.{kind}.{family}.{alias}"));
+                dropped.push(vec![
+                    "providers".to_string(),
+                    kind.clone(),
+                    family.clone(),
+                    alias,
+                ]);
             }
         }
     }
@@ -2041,7 +2058,7 @@ fn provider_alias_is_invalid(kind: &str, family: &str, alias_value: &toml::Value
 /// Drop each `[channels.<type>]` block still blocking the load after alias
 /// pruning (e.g. a scalar where a table is required). Drops only the offending
 /// type, never the whole `[channels]` section. Appends `channels.<type>`.
-fn prune_bad_channel_types(value: &mut toml::Value, dropped: &mut Vec<String>) {
+fn prune_bad_channel_types(value: &mut toml::Value, dropped: &mut Vec<Vec<String>>) {
     let Some(channel_types) = value
         .as_table()
         .and_then(|root| root.get("channels"))
@@ -2064,7 +2081,7 @@ fn prune_bad_channel_types(value: &mut toml::Value, dropped: &mut Vec<String>) {
             continue;
         };
         if channels_section_is_valid(value) {
-            dropped.push(format!("channels.{chan_type}"));
+            dropped.push(vec!["channels".to_string(), chan_type]);
         } else {
             value
                 .as_table_mut()
@@ -2104,7 +2121,7 @@ fn channel_alias_is_invalid(chan_type: &str, alias_value: &toml::Value) -> bool 
 pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
     let _attribution = ::zeroclaw_log::attribution_span!(&ConfigLoadAttribution).entered();
     let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read config at {}", path.display().to_string()))?;
+        .with_context(|| format!("failed to read config at {}", path.display()))?;
     let (migrated, notices) = match migrate_file_with_notices(&raw)? {
         Some(migrated) => migrated,
         None => return Ok(None),
@@ -2118,18 +2135,13 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
     } else {
         None
     };
-    let parent = path.parent().with_context(|| {
-        format!(
-            "config path {} has no parent directory",
-            path.display().to_string()
-        )
-    })?;
-    let file_name = path.file_name().and_then(|s| s.to_str()).with_context(|| {
-        format!(
-            "config path {} has no file name",
-            path.display().to_string()
-        )
-    })?;
+    let parent = path
+        .parent()
+        .with_context(|| format!("config path {} has no parent directory", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .with_context(|| format!("config path {} has no file name", path.display()))?;
     let backup_path = parent.join(format!("{file_name}.backup"));
     let temp_path = parent.join(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
 
@@ -2149,10 +2161,7 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
             )
         })?;
         std::io::Write::write_all(&mut temp, migrated.as_bytes()).with_context(|| {
-            format!(
-                "failed to write migrated config to {}",
-                temp_path.display().to_string()
-            )
+            format!("failed to write migrated config to {}", temp_path.display())
         })?;
         temp.sync_all().with_context(|| {
             format!(
@@ -2166,8 +2175,8 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
     replace_private_backup(path, &backup_path).with_context(|| {
         format!(
             "failed to write backup {} before migration (temp file intact at {})",
-            backup_path.display().to_string(),
-            temp_path.display().to_string(),
+            backup_path.display(),
+            temp_path.display(),
         )
     })?;
     // 3. Atomic rename. On failure, restore from backup so the operator
@@ -2191,8 +2200,8 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
         anyhow::bail!(
             "failed to atomically replace {} with migrated config: {rename_err} \
              (backup retained at {})",
-            path.display().to_string(),
-            backup_path.display().to_string(),
+            path.display(),
+            backup_path.display(),
         );
     }
 
@@ -2516,19 +2525,13 @@ fn hard_link_for_backup(original: &Path, link: &Path) -> std::io::Result<()> {
 /// Uses `FILE_FLAG_BACKUP_SEMANTICS` on Windows, tolerating the expected
 /// `ERROR_ACCESS_DENIED` (5) from `FlushFileBuffers` on directory handles while
 /// propagating directory-open and all other flush errors.
-#[allow(clippy::unused_async)] // kept sync to mirror Config::save()'s helper
 fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        let dir = std::fs::File::open(path).with_context(|| {
-            format!(
-                "failed to open directory for fsync: {}",
-                path.display().to_string()
-            )
-        })?;
-        dir.sync_all().with_context(|| {
-            format!("failed to fsync directory: {}", path.display().to_string())
-        })?;
+        let dir = std::fs::File::open(path)
+            .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
+        dir.sync_all()
+            .with_context(|| format!("failed to fsync directory: {}", path.display()))?;
     }
     #[cfg(windows)]
     {
@@ -2538,28 +2541,18 @@ fn sync_directory(path: &Path) -> Result<()> {
             .read(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
-            .with_context(|| {
-                format!(
-                    "failed to open directory for fsync: {}",
-                    path.display().to_string()
-                )
-            })?;
+            .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
         if let Err(e) = dir.sync_all() {
             if e.raw_os_error() != Some(5) {
-                return Err(e).with_context(|| {
-                    format!("failed to fsync directory: {}", path.display().to_string())
-                });
+                return Err(e)
+                    .with_context(|| format!("failed to fsync directory: {}", path.display()));
             }
         }
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = std::fs::File::open(path).with_context(|| {
-            format!(
-                "failed to open directory for fsync: {}",
-                path.display().to_string()
-            )
-        })?;
+        let _ = std::fs::File::open(path)
+            .with_context(|| format!("failed to open directory for fsync: {}", path.display()))?;
     }
     Ok(())
 }
@@ -2585,9 +2578,8 @@ pub fn ensure_disk_at_current_version(path: &Path) -> Result<()> {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
-            return Err(anyhow::Error::from(e)).with_context(|| {
-                format!("failed to read config at {}", path.display().to_string())
-            });
+            return Err(anyhow::Error::from(e))
+                .with_context(|| format!("failed to read config at {}", path.display()));
         }
     };
     let value: toml::Value =
@@ -2599,13 +2591,13 @@ pub fn ensure_disk_at_current_version(path: &Path) -> Result<()> {
     if from > CURRENT_SCHEMA_VERSION {
         anyhow::bail!(
             "config at {} is schema_version {from}, newer than this binary supports ({})",
-            path.display().to_string(),
+            path.display(),
             CURRENT_SCHEMA_VERSION,
         );
     }
     anyhow::bail!(
         "config at {} is schema_version {from}; run `zeroclaw config migrate` to update before modifying",
-        path.display().to_string(),
+        path.display(),
     );
 }
 
