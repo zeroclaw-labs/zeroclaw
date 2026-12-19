@@ -1997,6 +1997,9 @@ type = "string"
         let mut config = migrate_to_current(&original).unwrap();
         config.config_path = path.clone();
         config.data_dir = dir.join("data");
+        config
+            .decrypt_secrets(&SecretStore::new(&dir, true))
+            .unwrap();
         let overrides = zeroclaw_config::env_overrides::apply_env_overrides(&mut config).unwrap();
         assert!(
             overrides
