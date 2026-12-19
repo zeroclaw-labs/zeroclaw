@@ -753,6 +753,44 @@ mod tests {
     }
 
     #[test]
+    fn tracked_session_config_errors_format_in_all_builtin_catalogues() {
+        let catalogues = [
+            ("en", EN_FTL),
+            ("es", include_str!("../locales/es/zerocode.ftl")),
+            ("fr", include_str!("../locales/fr/zerocode.ftl")),
+            ("ja", include_str!("../locales/ja/zerocode.ftl")),
+            ("zh-CN", include_str!("../locales/zh-CN/zerocode.ftl")),
+        ];
+
+        for (locale, source) in catalogues {
+            let bundle = build_ftl_bundle(source, locale);
+            let range = format_ftl_message(
+                &bundle,
+                "zc-config-sessions-limit-range",
+                &[("min", "1"), ("max", "32")],
+            )
+            .unwrap_or_else(|| panic!("session limit range must format for {locale}"));
+            assert!(
+                range.contains('1') && range.contains("32"),
+                "{locale}: {range}"
+            );
+            let malformed = format_ftl_message(
+                &bundle,
+                "zc-config-sessions-malformed",
+                &[("path", "/tmp/zerocode-config.toml")],
+            )
+            .unwrap_or_else(|| panic!("malformed [sessions] must format for {locale}"));
+            assert!(
+                malformed.contains("/tmp/zerocode-config.toml"),
+                "{locale}: {malformed}"
+            );
+            let invalid = format_ftl_message(&bundle, "zc-config-sessions-invalid", &[])
+                .unwrap_or_else(|| panic!("invalid [sessions] must format for {locale}"));
+            assert!(invalid.contains("[sessions]"), "{locale}: {invalid}");
+        }
+    }
+
+    #[test]
     fn spawned_daemon_startup_failure_formats_in_all_builtin_catalogues() {
         let catalogues = [
             ("en", EN_FTL),
@@ -991,6 +1029,41 @@ mod tests {
                 Some(expected_cpu),
                 "daemon CPU label for {locale}"
             );
+        }
+    }
+
+    #[test]
+    fn restore_sessions_messages_format_in_all_builtin_catalogues() {
+        let catalogues = [
+            ("en", EN_FTL),
+            ("es", include_str!("../locales/es/zerocode.ftl")),
+            ("fr", include_str!("../locales/fr/zerocode.ftl")),
+            ("ja", include_str!("../locales/ja/zerocode.ftl")),
+            ("zh-CN", include_str!("../locales/zh-CN/zerocode.ftl")),
+        ];
+        for (locale, source) in catalogues {
+            let bundle = build_ftl_bundle(source, locale);
+            let dropped = format_ftl_message(
+                &bundle,
+                "zc-app-restore-sessions-dropped",
+                &[("count", "3")],
+            )
+            .unwrap_or_else(|| panic!("dropped message must format for {locale}"));
+            assert!(dropped.contains('3'), "{locale}: {dropped}");
+            let failed = format_ftl_message(
+                &bundle,
+                "zc-app-restore-sessions-save-failed",
+                &[("error", "disk full")],
+            )
+            .unwrap_or_else(|| panic!("save-failed message must format for {locale}"));
+            assert!(failed.contains("disk full"), "{locale}: {failed}");
+            let other = format_ftl_message(
+                &bundle,
+                "zc-app-restore-sessions-other-window",
+                &[("count", "2")],
+            )
+            .unwrap_or_else(|| panic!("other-window message must format for {locale}"));
+            assert!(other.contains('2'), "{locale}: {other}");
         }
     }
 

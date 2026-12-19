@@ -369,7 +369,7 @@ impl<M: Memory> Memory for AuditedMemory<M> {
         namespace: &str,
     ) -> anyhow::Result<usize> {
         self.log_audit(
-            AuditOp::Forget,
+            AuditOp::Purge,
             None,
             None,
             None,
@@ -389,7 +389,7 @@ impl<M: Memory> Memory for AuditedMemory<M> {
         session_id: &str,
     ) -> anyhow::Result<usize> {
         self.log_audit(
-            AuditOp::Forget,
+            AuditOp::Purge,
             None,
             None,
             Some(session_id),
@@ -645,6 +645,7 @@ mod tests {
     use super::*;
     use crate::none::NoneMemory;
     use tempfile::TempDir;
+    use zeroclaw_api::observability_traits::ObserverEvent;
 
     #[test]
     fn refresh_embedder_forwards_to_inner_backend() {
@@ -890,24 +891,23 @@ mod tests {
         assert_eq!(audited.reindex().await.unwrap(), 0);
     }
 
-    #[tokio::test]
-    async fn audited_ops_emit_memory_audit_events_via_bridge() {
+    fn capture_audit_events() -> Arc<Mutex<Vec<ObserverEvent>>> {
         use std::any::Any;
-        use std::sync::{Arc as StdArc, Mutex as StdMutex};
-        use zeroclaw_api::observability_traits::{Observer, ObserverEvent, ObserverMetric};
+        use zeroclaw_api::observability_traits::{Observer, ObserverMetric};
 
-        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
-        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
 
-        #[derive(Default)]
         struct CapturingObserver {
-            events: StdMutex<Vec<ObserverEvent>>,
+            thread: std::thread::ThreadId,
+            events: Arc<Mutex<Vec<ObserverEvent>>>,
         }
 
         impl Observer for CapturingObserver {
             fn record_event(&self, event: &ObserverEvent) {
-                self.events.lock().unwrap().push(event.clone());
+                // The bridge is global, but these current-thread tests log synchronously.
+                if std::thread::current().id() == self.thread {
+                    self.events.lock().push(event.clone());
+                }
             }
             fn record_metric(&self, _metric: &ObserverMetric) {}
             fn name(&self) -> &str {
@@ -918,18 +918,29 @@ mod tests {
             }
         }
 
+        let events = Arc::new(Mutex::new(Vec::new()));
+        zeroclaw_log::set_observer_bridge(Arc::new(CapturingObserver {
+            thread: std::thread::current().id(),
+            events: events.clone(),
+        }));
+        events
+    }
+
+    #[tokio::test]
+    async fn audited_ops_emit_memory_audit_events_via_bridge() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         let tmp = TempDir::new().unwrap();
         let audited = AuditedMemory::new(NoneMemory::new("none"), tmp.path()).unwrap();
 
-        let observer = StdArc::new(CapturingObserver::default());
-        ::zeroclaw_log::set_observer_bridge(observer.clone());
+        let captured = capture_audit_events();
         audited
             .store("bridge_key", "v", MemoryCategory::Core, None)
             .await
             .unwrap();
         ::zeroclaw_log::clear_observer_bridge();
 
-        let events = observer.events.lock().unwrap();
+        let events = captured.lock();
         assert!(
             events.iter().any(|e| matches!(
                 e,
@@ -938,5 +949,54 @@ mod tests {
             )),
             "expected a MemoryAudit store event via the observer bridge"
         );
+    }
+
+    #[tokio::test]
+    async fn audited_private_purges_match_rows_and_events() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let inner = crate::sqlite::SqliteMemory::new("test", tmp.path())?;
+        let scope = PrincipalScope::new("user:fixture");
+        let named = scope.clone().with_namespace(Some("notes".into()));
+        for (owner, key, session) in [
+            (&scope, "first", Some("batch")),
+            (&scope, "second", Some("batch")),
+            (&named, "note", None),
+            (&scope, "single", None),
+        ] {
+            inner
+                .store_for_principal(owner, key, "value", MemoryCategory::Core, session)
+                .await?;
+        }
+        let audited = AuditedMemory::new(inner, tmp.path())?;
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        let events = capture_audit_events();
+        let batch = audited.purge_session_for_principal(&scope, "batch").await;
+        let notes = audited.purge_namespace_for_principal(&scope, "notes").await;
+        let single = audited.forget_for_principal(&scope, "single").await;
+        zeroclaw_log::clear_observer_bridge();
+
+        assert_eq!((batch?, notes?, single?), (2, 1, true));
+        let conn = audited.audit_conn.lock();
+        let mut stmt = conn.prepare("SELECT operation FROM memory_audit ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let events = events.lock();
+        let actions: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ObserverEvent::MemoryAudit {
+                    action,
+                    backend,
+                    success: true,
+                    ..
+                } if backend == "sqlite" => Some(action.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows, actions);
+        assert_eq!(rows, ["purge", "purge", "forget"]);
+        Ok(())
     }
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import { Bot, Plus, AlertCircle, MessageSquare, Power } from 'lucide-react';
 import AgentCard from '@/components/AgentCard';
@@ -10,7 +10,7 @@ import { loadAgentSummaries, toggleAgentEnabled, type AgentSummary } from '@/lib
 
 interface AgentSummariesState {
   loading: boolean;
-  error: string | null;
+  error: { source: 'load' | 'toggle'; message: string } | null;
   agents: AgentSummary[];
 }
 
@@ -109,43 +109,59 @@ function OperatorAgentsList() {
     error: null,
     agents: [],
   });
+  const loadRequest = useRef(0);
   const [toggling, setToggling] = useState<Set<string>>(new Set());
   // Selecting a row sets the drawer's agent (by alias); closing clears it. We
   // key off the alias so the open drawer reflects live toggle updates.
   const [selectedAlias, setSelectedAlias] = useState<string | null>(null);
 
-  const refresh = useCallback(() => {
+  const refresh = useCallback(async () => {
+    const request = ++loadRequest.current;
     setState((s) => ({ ...s, loading: true, error: null }));
-    loadAgentSummaries()
-      .then((agents) => setState({ loading: false, error: null, agents }))
-      .catch((err: unknown) =>
-        setState({
-          loading: false,
-          error: err instanceof Error ? err.message : t('agents_list.load_failed'),
-          agents: [],
-        }),
-      );
+    try {
+      const agents = await loadAgentSummaries();
+      if (request !== loadRequest.current) return;
+      setState({ loading: false, error: null, agents });
+    } catch (err: unknown) {
+      if (request !== loadRequest.current) return;
+      setState({
+        loading: false,
+        error: {
+          source: 'load',
+          message: (err instanceof Error && err.message) || t('agents_list.load_failed'),
+        },
+        agents: [],
+      });
+    }
   }, []);
 
   useEffect(() => {
-    refresh();
+    void refresh();
+    return () => {
+      // Invalidate any refresh still pending when the effect is cleaned up.
+      loadRequest.current += 1;
+    };
   }, [refresh]);
 
   const toggleEnabled = useCallback(async (agent: AgentSummary) => {
+    const enabled = !agent.enabled;
     setToggling((prev) => new Set(prev).add(agent.alias));
     try {
-      await toggleAgentEnabled(agent.alias, !agent.enabled);
+      await toggleAgentEnabled(agent.alias, enabled);
       setState((s) => ({
         ...s,
+        error: s.error?.source === 'toggle' ? null : s.error,
         agents: s.agents.map((a) =>
-          a.alias === agent.alias ? { ...a, enabled: !a.enabled } : a,
+          a.alias === agent.alias ? { ...a, enabled } : a,
         ),
       }));
     } catch (err) {
-      setState((s) => ({
-        ...s,
-        error: err instanceof Error ? err.message : `${t('agents_list.toggle_failed_prefix')}${agent.alias}`,
-      }));
+      const message = (err instanceof Error && err.message)
+        || `${t('agents_list.toggle_failed_prefix')}${agent.alias}`;
+      setState((s) => {
+        if (s.error?.source === 'load') return s;
+        return { ...s, error: { source: 'toggle', message } };
+      });
     } finally {
       setToggling((prev) => {
         const next = new Set(prev);
@@ -176,10 +192,15 @@ function OperatorAgentsList() {
         }
       />
 
-      {state.error && (
+      {state.error !== null && (
         <div className="mb-4 px-4 py-3 rounded-[var(--radius-md)] border border-status-error/20 bg-status-error/10 text-status-error flex items-start gap-2 text-sm">
           <AlertCircle className="h-4 w-4 flex-shrink-0 mt-0.5" />
-          <span>{state.error}</span>
+          <span role="alert" className="flex-1">{state.error.message}</span>
+          {state.error.source === 'load' && (
+            <Button size="sm" variant="ghost" onClick={refresh}>
+              {t('common.retry')}
+            </Button>
+          )}
         </div>
       )}
 
@@ -187,9 +208,7 @@ function OperatorAgentsList() {
         <div className="rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface p-8 text-center text-sm text-pc-text-muted">
           {t('common.loading')}
         </div>
-      ) : state.agents.length === 0 ? (
-        <EmptyState />
-      ) : (
+      ) : state.agents.length > 0 ? (
         <div className="rounded-[var(--radius-lg)] border border-pc-border bg-pc-surface overflow-hidden">
           {state.agents.map((agent) => (
             <AgentCard
@@ -200,7 +219,9 @@ function OperatorAgentsList() {
             />
           ))}
         </div>
-      )}
+      ) : state.error === null ? (
+        <EmptyState />
+      ) : null}
 
       <AgentDrawer
         agent={selectedAgent}
