@@ -1713,7 +1713,6 @@ impl WhatsAppWebChannel {
     /// known phone number (a LID only), nothing is written and the content is
     /// returned unchanged.
     #[cfg(feature = "whatsapp-web")]
-    #[allow(clippy::too_many_arguments)]
     async fn persist_inbound_images(
         context: &WhatsAppInboundContext,
         sender: &wacore_binary::jid::Jid,
