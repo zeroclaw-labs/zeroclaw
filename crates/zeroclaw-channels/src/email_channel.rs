@@ -2848,6 +2848,7 @@ mod tests {
             cancellation_token: None,
             attachments: Vec::new(),
             in_reply_to: None,
+            merged_in_reply_to: Vec::new(),
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
