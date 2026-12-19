@@ -234,7 +234,7 @@ fn fence_open(line: &str) -> Option<(char, usize)> {
         return None;
     }
     // ```code``` on one line is an inline span, not a fence
-    if ch == '`' && t[len..].contains('`') {
+    if ch == '`' && t.get(len..)?.contains('`') {
         return None;
     }
     Some((ch, len))
@@ -257,7 +257,7 @@ fn heading(line: &str) -> Option<&str> {
     if !(1..=6).contains(&hashes) {
         return None;
     }
-    let rest = &t[hashes..];
+    let rest = t.get(hashes..)?;
     if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
         return None;
     }
@@ -272,11 +272,8 @@ fn heading(line: &str) -> Option<&str> {
 /// `- item`, `* item`, `+ item`: the indent and the text after the marker.
 fn bullet(line: &str) -> Option<(&str, &str)> {
     let t = line.trim_start_matches([' ', '\t']);
-    let indent = &line[..line.len() - t.len()];
-    if !t.starts_with(['-', '*', '+']) {
-        return None;
-    }
-    let rest = &t[1..];
+    let rest = t.strip_prefix(['-', '*', '+'])?;
+    let indent = line.get(..line.len() - t.len())?;
     if !rest.starts_with([' ', '\t']) {
         return None;
     }
