@@ -28,6 +28,7 @@ pub mod shell_env;
 pub use zeroclaw_infra::shell_output;
 pub mod spawn_subagent;
 mod subprocess_memory;
+mod task_ssh_sandbox;
 pub mod todo_write;
 pub(crate) mod undeclared_arguments;
 pub use zeroclaw_tools::verifiable_intent_tool as verifiable_intent;
@@ -1722,6 +1723,7 @@ fn runtime_shell_assembly(
         Some(&security.workspace_dir),
         &sandbox_extra_roots,
     );
+    let sandbox: Arc<dyn Sandbox> = Arc::new(task_ssh_sandbox::TaskSshSandbox::new(sandbox));
     let shell_tool = ShellTool::new_with_sandbox(security, runtime, sandbox.clone());
     RuntimeShellAssembly {
         shell_tool,
@@ -2525,6 +2527,7 @@ fn all_tools_with_runtime_on_thread(
             browser_config.allowed_private_hosts.clone(),
         ) {
             Ok(tool) => {
+                let tool = tool.with_credential_config(root_config.config_path.clone());
                 tool_arcs.push(Arc::new(RateLimitedTool::new(tool, security.clone())));
             }
             Err(e) => {

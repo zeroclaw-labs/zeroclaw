@@ -2,6 +2,8 @@
 
 #![cfg_attr(not(test), deny(clippy::string_slice))]
 
+mod scoped_credentials;
+
 pub mod attribution;
 mod config_file;
 pub mod helpers;
@@ -71,6 +73,7 @@ pub mod linkedin;
 #[cfg(feature = "tool-linkedin")]
 pub mod linkedin_client;
 pub mod llm_task;
+pub mod managed_browser;
 pub mod mcp_client;
 pub mod mcp_context;
 pub mod mcp_deferred;
@@ -268,3 +271,17 @@ mod session_tool_marker_guard {
         );
     }
 }
+
+pub mod task_ssh;
+
+#[cfg(all(target_os = "linux", feature = "task-ssh-broker"))]
+pub mod task_ssh_broker;
+
+/// Localized diagnostic for the broker entry point on unsupported platforms.
+#[cfg(not(target_os = "linux"))]
+pub fn unsupported_task_ssh_message() -> String {
+    i18n::get_required_tool_string("tool-ssh-task-unsupported")
+}
+
+#[cfg(feature = "portable-ssh")]
+pub mod portable_ssh_auth;
