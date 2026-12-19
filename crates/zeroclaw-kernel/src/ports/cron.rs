@@ -10,11 +10,37 @@ use zeroclaw_config::schema::Config;
 use crate::composition::CapabilitySlot;
 use crate::live_config_authority::AgentExecutionCapability;
 
+/// The conversation a channel turn is serving. Scoped by the channel
+/// orchestrator around the whole turn, so `cron_add` / `cron_update` can tell
+/// "announce back to this conversation" (the default) from a recipient the
+/// model chose. The inbound sender was already authorized against the
+/// agent's peer groups, so this conversation is trusted by construction;
+/// `to` is a reply target (chat or channel id), not an `external_peers` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryOrigin {
+    /// Registry key of the channel instance serving the turn.
+    pub channel: String,
+    /// The conversation's reply target.
+    pub to: String,
+    /// Webhook delivery carries the conversation ID separately from the recipient.
+    pub thread_id: Option<String>,
+}
+
+tokio::task_local! {
+    pub static TURN_DELIVERY_ORIGIN: Option<DeliveryOrigin>;
+}
+
+/// The origin of the turn currently executing a tool, if a channel scoped one.
+pub fn current_delivery_origin() -> Option<DeliveryOrigin> {
+    TURN_DELIVERY_ORIGIN.try_with(Clone::clone).ok().flatten()
+}
+
 /// Inputs required to construct cron tools for an agent tool registry.
 pub struct CronToolBuildRequest<'a> {
     pub config: &'a Arc<Config>,
     pub root_config_shared: &'a Arc<Config>,
     pub security: &'a Arc<SecurityPolicy>,
+    pub peer_groups: crate::tools::AgentPeerGroupResolver,
     pub agent_alias: &'a str,
     pub runtime: &'a Arc<dyn RuntimeAdapter>,
     pub execution_capability: Option<AgentExecutionCapability>,
@@ -120,6 +146,7 @@ mod tests {
             config: &cfg,
             root_config_shared: &cfg,
             security: &security,
+            peer_groups: crate::tools::agent_peer_group_resolver(None, &cfg, "default"),
             agent_alias: "default",
             runtime: &runtime,
             execution_capability: None,

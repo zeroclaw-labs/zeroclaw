@@ -18,12 +18,15 @@ impl CronRuntimePort for DefaultCronRuntimePort {
         push_capability_slot: &mut dyn FnMut(CapabilitySlot),
     ) {
         if should_register("cron_add") {
-            push_tool(Arc::new(super::tools::CronAddTool::new_with_runtime(
-                Arc::clone(request.config),
-                Arc::clone(request.security),
-                request.agent_alias,
-                Arc::clone(request.runtime),
-            )));
+            push_tool(Arc::new(
+                super::tools::CronAddTool::new_with_runtime(
+                    Arc::clone(request.config),
+                    Arc::clone(request.security),
+                    request.agent_alias,
+                    Arc::clone(request.runtime),
+                )
+                .with_peer_group_resolver(Arc::clone(&request.peer_groups)),
+            ));
         }
         if should_register("cron_list") {
             push_tool(Arc::new(super::tools::CronListTool::new(
@@ -39,12 +42,15 @@ impl CronRuntimePort for DefaultCronRuntimePort {
             )));
         }
         if should_register("cron_update") {
-            push_tool(Arc::new(super::tools::CronUpdateTool::new_with_runtime(
-                Arc::clone(request.config),
-                Arc::clone(request.security),
-                request.agent_alias,
-                Arc::clone(request.runtime),
-            )));
+            push_tool(Arc::new(
+                super::tools::CronUpdateTool::new_with_runtime(
+                    Arc::clone(request.config),
+                    Arc::clone(request.security),
+                    request.agent_alias,
+                    Arc::clone(request.runtime),
+                )
+                .with_peer_group_resolver(Arc::clone(&request.peer_groups)),
+            ));
         }
         if should_register("cron_run") {
             let tool = super::tools::CronRunTool::new_with_runtime_and_capability(
