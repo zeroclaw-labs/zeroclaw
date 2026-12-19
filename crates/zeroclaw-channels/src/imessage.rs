@@ -108,10 +108,7 @@ fn is_valid_imessage_target(target: &str) -> bool {
     }
 
     // Email: simple validation (contains @ with chars on both sides)
-    if let Some(at_pos) = target.find('@') {
-        let local = &target[..at_pos];
-        let domain = &target[at_pos + 1..];
-
+    if let Some((local, domain)) = target.split_once('@') {
         // Local part: non-empty, alphanumeric + common email chars
         let local_valid = !local.is_empty()
             && local

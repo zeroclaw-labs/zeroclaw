@@ -1,5 +1,7 @@
 //! Memory subsystem: backends, embeddings, consolidation, retrieval.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 /// Opening delimiter for recalled memory injected into provider context.
 pub const MEMORY_CONTEXT_OPEN: &str = "[Memory context]";
 /// Closing delimiter for recalled memory injected into provider context.
@@ -683,7 +685,8 @@ fn build_memory_with_storage(
             sqlite_open_timeout_secs,
             config.search_mode.clone(),
         )?
-        .with_query_prefix(config.embedding_query_prefix.clone());
+        .with_query_prefix(config.embedding_query_prefix.clone())
+        .with_keyword_global_reach(config.keyword_recall_includes_global_rows);
 
         if let Some(resolved_embedding) = resolved_embedding
             && has_embedder

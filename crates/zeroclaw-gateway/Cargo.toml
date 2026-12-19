@@ -139,3 +139,7 @@ tool-claude-code-runner = ["zeroclaw-tools/tool-claude-code-runner"]
 # and saves a bit of build time. Mirrors zeroclaw-config's `schema-export`.
 schema-export = ["zeroclaw-config/schema-export", "zeroclaw-runtime/schema-export", "zeroclaw-observability/schema-export", "dep:schemars"]
 embedded-web = ["dep:include_dir"]
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

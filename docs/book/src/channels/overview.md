@@ -152,7 +152,7 @@ Modern channel instances are configured under `[channels.<type>.<alias>]`, with 
 
 {{#config-where channels}}
 
-Secrets (bot tokens, API keys, passwords) are stored encrypted; set them through the gateway, zerocode, or `zeroclaw config set` (masked), never in plaintext. The `channels` entry on an agent binds a channel alias to that agent. Field names differ per channel; `zeroclaw config schema` is the authoritative list. Fields that recur across many channels:
+Secrets (bot tokens, API keys, passwords) are stored encrypted; set them through the gateway, zerocode, or `zeroclaw config set` (masked), never in plaintext. A secret field reserves the prefixes `enc2:` and `enc:` for stored ciphertext: a value that begins with either is decrypted at load, so a literal credential that happens to begin that way is not used as written and normally stops the config from loading, with or without encryption at rest. Store such a credential in 1Password and set the field to its `op://vault/item/field` reference instead; the reference resolves to the exact literal. The `channels` entry on an agent binds a channel alias to that agent. Field names differ per channel; `zeroclaw config schema` is the authoritative list. Fields that recur across many channels:
 
 | Key | What it does |
 |---|---|
