@@ -21,7 +21,8 @@ Almost every family also takes the shared fields from `ModelProviderConfig`:
 - `extra_headers`: extra HTTP headers for custom gateways or auth bridges.
 - `fallback_models`: alternate model IDs on the same provider alias.
 - `fallback`: ordered list of other dotted provider aliases to try after this alias fails.
-- `wire_api`, `native_tools`, `provider_extra`, `think`, `thinking_passthrough`, and `chat_template_kwargs`: advanced protocol and request-body overrides.
+- `wire_api`, `provider_extra`, `think`, `thinking_passthrough`, and `chat_template_kwargs`: advanced protocol and request-body overrides.
+- `native_tools`: override native tool support for families using the shared OpenAI-compatible chat-completions builder. Explicit `true` enables native tools and `false` selects text-fallback; unset retains the family default. Groq and Custom chat-completions aliases default to text-fallback, so endpoints and models that accept OpenAI `tools` payloads need `native_tools = true`. Providers using `wire_api = "responses"` ignore this setting and retain native tool support. Hailo-Ollama does not support native tool calling and rejects `true` (see [Custom Providers](./custom.md#native-tool-calling)).
 - `vision`: override the provider's image-input (vision) capability. Leave unset to use the family's built-in default. Set `false` for a text-only model served by a vision-capable family (for example, a text model behind llama.cpp) so image messages route to a configured `[multimodal] vision_model_provider` instead of erroring; set `true` to force it on. Without a configured vision provider, a non-vision turn proceeds with media markers replaced by a placeholder when none of the latest user message's image references pass the existence, data-URI-structure, or remote-fetch-policy checks (a missing file, a malformed data URI, or a remote URL while `multimodal.allow_remote_fetch` is off). A local path counts only when it is absolute, allowed by the agent's filesystem policy (the same check the file tools apply), and exists as a file; paths the policy rejects are never probed. If any reference does pass, the turn still fails with the vision capability error. The resolvability check evaluates at most 16 absolute local-path markers per turn; for those, the policy check and the existence probe run together on a blocking thread, off the async executor. A message with more such markers treats the rest as resolvable without any check, so an oversized message fails toward the capability error instead of a silent degrade.
 - `tool_result_image_policy`: handling for images attached to native `role = "tool"` results sent to compatible chat-completions providers. A tool result's images are declared in an `attachments` array beside the result text in the tool-result carrier, never recovered from the result text itself, so literal marker syntax in a tool's output is just text. Defaults to `"relocate"`: the declared image is kept but moved into a following `role = "user"` message, so endpoints that reject image parts in a tool result (HTTP 400) still receive it with no per-provider config; verified against opencode zen (mimo-v2.5) and llama.cpp. Relocation places a user message directly after a tool message: if a backend's chat template rejects that order, fall back to `"image_url"` or `"omit"`. Set to `"image_url"` to send declared images as `image_url` parts inside the tool message, or to `"omit"` to drop them and append a fixed notice. The policy reads the `attachments` array of native carriers only; a legacy tool result (no array key) passes verbatim under all settings, because it declares nothing and its body is text. This does not change direct user images or OpenAI Responses providers.
 - `cache_passthrough`: opt into Anthropic prompt caching on chat-completions gateways that translate to the Anthropic Messages API. Adds at most two `cache_control` breakpoints per request and surfaces gateway-reported cache reads in token usage. Default `false`, requests unchanged. Requires route qualification before production use; see [Prompt cache passthrough](#prompt-cache-passthrough-chat-completions-gateways).
@@ -167,6 +168,39 @@ Schema-mirror env overrides win at startup. They replace the in-memory credentia
 
 `zeroclaw quickstart` writes credentials to the secrets store by default. Configs you commit should not contain inline keys. For ecosystem-default names you already export in your shell (`$ANTHROPIC_API_KEY`, `$OPENROUTER_API_KEY`, …), the [env-vars reference](../reference/env-vars.md#bridging-ecosystem-default-env-vars) shows the one-line bash expansions that point a schema-mirror name at the existing value.
 
+### OpenRouter dashboard balance
+
+An OpenRouter alias may also carry a separate `management_api_key`. Enable
+`credit_balance_enabled` for that alias to opt in (the default is `false`). When an
+enabled agent uses that alias, the dashboard queries OpenRouter's credits API
+through the authenticated ZeroClaw gateway and shows the remaining account
+balance. The card is omitted when the alias is inactive, either credential is
+missing, balance reporting is disabled, or the credits API cannot be reached.
+
+In the web dashboard, open **Config → Model providers → OpenRouter → your
+alias → Connection**. Set **Management API Key**, enable **Credit Balance
+Enabled**, and save. A stored key is represented by `********`; use **Change**
+to replace it. The saved key is never read back into the browser. Disabling
+the balance option retains the key and leaves inference enabled. Installations
+upgrading from automatic balance reporting must explicitly enable this option.
+
+The card identifies the selected alias as `openrouter.<alias>`. If more than one
+enabled agent qualifies, the first agent in alphabetical order selects the
+reported alias. Credit requests honor the proxy configured for
+`model_provider.openrouter` and retain a five-second timeout.
+
+Create this credential as a Management API key in OpenRouter. It is distinct
+from the alias's inference `api_key`, is stored as a secret, and is never sent
+to the browser. For example:
+
+```toml
+[providers.models.openrouter.primary]
+api_key = "op://platform/openrouter/inference-key"
+management_api_key = "op://platform/openrouter/management-key"
+credit_balance_enabled = true
+model = "openai/gpt-4o-mini"
+```
+
 ## OAuth and subscription auth
 
 Several providers accept OAuth or subscription-style tokens instead of raw API keys. Get the token from the vendor's own dashboard or CLI flow, then drop it into the alias entry the same way you would an API key:
@@ -304,9 +338,11 @@ used for backward compatibility.
 
 ## Native thinking display (Anthropic)
 
-`agent.thinking.display` controls how Anthropic extended thinking is
-delivered when native thinking is enabled (`agent.thinking.native_thinking
-= true`). Accepted values:
+Set `display` in `[runtime_profiles.<profile>.thinking]` to control how
+Anthropic extended thinking is delivered. Select that profile with
+`runtime_profile` in the agent's `[agents.<alias>]` table. The display
+setting applies when `native_thinking = true` and the selected thinking
+level has a native token budget (`high` or `max`). Accepted values:
 
 - `off` (default): no `display` field is sent; requests are byte-identical
   to earlier ZeroClaw versions and thinking requests use the non-streaming
@@ -322,10 +358,15 @@ delivered when native thinking is enabled (`agent.thinking.native_thinking
 - `summarized`: same streaming behavior, requesting summarized thinking.
 
 ```toml
-[agent.thinking]
+[runtime_profiles.deep.thinking]
+default_level = "high"
 native_thinking = true
 display = "updates"
 ```
+
+Set `runtime_profile = "deep"` in an existing agent entry to use this
+example. If the agent already selects a runtime profile, put the
+thinking settings in that profile instead.
 
 The setting requires an Anthropic account enrolled in the
 `thinking-display-updates` beta; without enrollment the API rejects the
