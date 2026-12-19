@@ -58053,9 +58053,9 @@ This is an example JSON object for profile settings."#;
 
         for index in 0..4 {
             assert!(matches!(
-                session.try_send_if_running(zeroclaw_runtime::agent::SteeringInput::new(
-                    format!("steer-{index}")
-                )),
+                session.try_send_if_running(zeroclaw_runtime::agent::SteeringInput::new(format!(
+                    "steer-{index}"
+                ))),
                 Some(Ok(()))
             ));
         }
