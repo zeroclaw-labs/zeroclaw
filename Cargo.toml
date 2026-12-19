@@ -26,12 +26,14 @@ members = [
   "crates/zeroclaw-channels",
   "crates/zeroclaw-tools",
   "crates/zeroclaw-sop-graph",
+  "crates/zeroclaw-kernel",
   "crates/zeroclaw-runtime",
   "crates/zeroclaw-eval",
   "apps/zerocode",
   "crates/zeroclaw-plugins",
   "crates/zeroclaw-plugins/tests/fixtures/channel-fixture",
   "crates/zeroclaw-plugins/tests/fixtures/channel-egress-fixture",
+  "crates/zeroclaw-plugins/tests/fixtures/channel-open-request-fixture",
   "crates/zeroclaw-plugins/tests/fixtures/channel-websocket-fixture",
   "crates/zeroclaw-plugins/tests/fixtures/egress-fixture",
   "crates/zeroclaw-plugins/tests/fixtures/memory-fixture",
@@ -49,6 +51,7 @@ members = [
   "apps/tauri",
   "tools/fill-translations",
   "xtask",
+  "xtask/mcp-echo-fixture",
   "tests/fixtures/runtime-composition-consumer",
 ]
 exclude = ["vendor/crossterm-0.29.0"]
@@ -87,6 +90,7 @@ zeroclaw-memory = { path = "crates/zeroclaw-memory", version = "0.9.1" }
 zeroclaw-channels = { path = "crates/zeroclaw-channels", version = "0.9.1", default-features = false }
 zeroclaw-tools = { path = "crates/zeroclaw-tools", version = "0.9.1" }
 zeroclaw-sop-graph = { path = "crates/zeroclaw-sop-graph", version = "0.9.1", default-features = false }
+zeroclaw-kernel = { path = "crates/zeroclaw-kernel", version = "0.9.1", default-features = false }
 zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.9.1", default-features = false }
 zeroclaw-eval = { path = "crates/zeroclaw-eval", version = "0.9.1" }
 zeroclaw-plugins = { path = "crates/zeroclaw-plugins", version = "0.9.1" }
@@ -231,7 +235,7 @@ ring = { version = "0.17", optional = true }
 async-trait = "0.1"
 
 # Memory / persistence (migration.rs, behind agent-runtime)
-rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"], optional = true }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"], optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 
 # Interactive CLI prompts (memory CLI uses dialoguer unconditionally)
@@ -674,6 +678,6 @@ path = "tests/channel_websocket_e2e.rs"
 name = "agent_benchmarks"
 harness = false
 
-# Temporary upstream terminal EOF/error backport. See vendor/crossterm-0.29.0/PATCH.md.
 [patch.crates-io]
+# Temporary upstream terminal EOF/error backport. See vendor/crossterm-0.29.0/PATCH.md.
 crossterm = { path = "vendor/crossterm-0.29.0" }
