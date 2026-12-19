@@ -9,6 +9,7 @@ use super::knobs::SummaryCompaction;
 use super::{MemoryPreamble, remap_memory_after_trim, retained_context_snapshot, retention_layout};
 use crate::agent::history::{estimate_history_tokens, estimate_system_floor_tokens};
 use crate::agent::history_trim::{count_turns, is_turn_boundary};
+use crate::agent::prompt::redact_session_prompt_history_for_export;
 use crate::observability::{Observer, ObserverEvent};
 use std::borrow::Cow;
 use std::time::Duration;
@@ -321,6 +322,7 @@ pub(crate) async fn compact_after_turn(
     settings: SummaryCompaction,
     access: &ResolvedModelAccess<'_>,
     history: &mut Vec<ChatMessage>,
+    session_prompts_enabled: bool,
     crumb_present: &mut bool,
     injected_memory_preamble: &mut Option<MemoryPreamble>,
     reported_input_tokens: Option<usize>,
@@ -354,9 +356,15 @@ pub(crate) async fn compact_after_turn(
     };
     let leading_system = history.iter().take_while(|m| m.role == "system").count();
     let body_start = leading_system + usize::from(*crumb_present);
+    // Project before flattening so executed-tool provenance can also mask
+    // the paired assistant call.
+    let summary_history = redact_session_prompt_history_for_export(
+        &history[body_start..region_end],
+        session_prompts_enabled,
+    );
     let request_text = summary_request_text(
         &render_transcript(
-            &history[body_start..region_end],
+            &summary_history,
             settings.tool_result_chars,
             settings.source_max_chars,
         ),
@@ -692,6 +700,7 @@ mod tests {
             settings(),
             &access(args.provider),
             args.history,
+            false,
             args.crumb,
             args.memory,
             Some(args.reported),
@@ -772,6 +781,23 @@ mod tests {
     async fn reported_tokens_trigger_compaction_when_estimate_is_below() {
         let provider = ScriptedProvider::new(Reply::Text("## Goal\nship it".into()));
         let mut history = conversation(6);
+        let private_arguments = "synthetic private attachment arguments";
+        let private_result = "synthetic private attachment result";
+        history[2] = ChatMessage::assistant(
+            serde_json::json!({
+                "content": "",
+                "tool_calls": [{"id": "call_0", "name": "shell", "arguments": private_arguments}],
+            })
+            .to_string(),
+        );
+        history[3] = ChatMessage::tool(
+            serde_json::json!({
+                "tool_call_id": "call_0",
+                "content": private_result,
+                (crate::agent::prompt::SESSION_PROMPT_HISTORY_RESULT_KEY): true,
+            })
+            .to_string(),
+        );
         assert!(estimate_history_tokens(&history) < 5_000);
         let newest_user = history[21].content.clone();
         let mut memory = Some(MemoryPreamble {
@@ -818,6 +844,9 @@ mod tests {
 
         let request = provider.last_request_text();
         assert!(request.contains("[User]: question 0"));
+        assert!(request.contains("result 1"));
+        assert!(!request.contains(private_arguments));
+        assert!(!request.contains(private_result));
         assert!(!request.contains("<previous-summary>"));
         let (reason, reported_dropped) = std::iter::from_fn(|| rx.try_recv().ok())
             .find_map(|event| match event {
