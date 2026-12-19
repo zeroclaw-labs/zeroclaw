@@ -465,6 +465,8 @@ jobs:
       windows_service: ${{ steps.select.outputs.windows_service }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
       - name: Test Windows scope contracts
         run: |
           bash scripts/ci/windows_recovery_change_filter.test.sh
@@ -484,8 +486,8 @@ jobs:
           changed_files="$(mktemp)"
           metadata_file="$(mktemp)"
           if [[ "$EVENT_NAME" == pull_request ]]; then
-            # Shallow checkout: fetch only the base commit. A two-dot diff needs no merge base.
-            if ! git fetch --no-tags --depth=1 origin "$BASE_SHA" \
+            # Reuse checkout's pinned base; bound recovery if it is absent.
+            if ! bash scripts/ci/ensure_ci_base.sh "$BASE_SHA" \
               || ! git diff --name-only "$BASE_SHA" HEAD > "$changed_files"; then
               # Discard partial evidence so it cannot authorize a skip.
               : > "$changed_files"
