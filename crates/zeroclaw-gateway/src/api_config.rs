@@ -1638,6 +1638,21 @@ pub async fn mutate_http_credential(
                 return StatusCode::BAD_REQUEST.into_response();
             };
             let mut config = guard.current_config();
+            let credential_path = format!("http_request.scoped_credentials.{}", mutation.name);
+            if config.env_overridden_paths.iter().any(|path| {
+                credential_path == *path
+                    || credential_path
+                        .strip_prefix(path.as_str())
+                        .is_some_and(|suffix| suffix.starts_with('.'))
+            }) {
+                return (
+                    StatusCode::LOCKED,
+                    Json(serde_json::json!({
+                        "error": "Credential is controlled by an environment override. Change or remove the corresponding ZEROCLAW_http_request__scoped_credentials__ variable in the daemon environment and restart before editing this alias."
+                    })),
+                )
+                    .into_response();
+            }
             let Some(dir) = config.config_path.parent() else {
                 return StatusCode::PRECONDITION_FAILED.into_response();
             };
@@ -1905,7 +1920,7 @@ pub async fn mutate_http_credential(
                     Some(scoped_credential_kind(&record.auth))
                 });
             }
-            let path = format!("http_request.scoped_credentials.{}", mutation.name);
+            let path = credential_path;
             config.mark_dirty(&path);
             if let Err(denied) = authorize_config_write(
                 &principal,

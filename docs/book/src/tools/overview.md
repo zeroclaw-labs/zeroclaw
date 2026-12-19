@@ -464,3 +464,10 @@ the result uncertain. Verify in OpenBao before retrying.
 Other external providers currently support the same reference editor
 with **Link existing secret**. The external creation action is enabled
 only for a backend with a provisioner.
+
+Aliases controlled by `ZEROCLAW_http_request__scoped_credentials__<alias>` cannot
+be changed through the editor, including revocation, replacement and deletion.
+The API rejects these requests with 423 and the editor explains that no change
+was saved. Change or remove the override in the daemon environment and restart
+the daemon before editing the alias. A rejected revocation leaves the effective
+grant unchanged; it does not revoke access.
