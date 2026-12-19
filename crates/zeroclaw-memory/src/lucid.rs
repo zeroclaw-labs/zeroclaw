@@ -77,7 +77,6 @@ impl LucidMemory {
     }
 
     #[cfg(all(test, unix))]
-    #[allow(clippy::too_many_arguments)]
     fn with_options(
         alias: &str,
         workspace_dir: &Path,

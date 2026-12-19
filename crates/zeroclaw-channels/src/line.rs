@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
-use zeroclaw_config::schema::{Config, LineDmPolicy, LineGroupPolicy};
+#[cfg(test)]
+use zeroclaw_config::schema::Config;
+use zeroclaw_config::schema::{LineDmPolicy, LineGroupPolicy};
 use zeroclaw_runtime::i18n;
 use zeroclaw_runtime::security::pairing::PairingGuard;
 
@@ -34,7 +36,7 @@ pub struct LineChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     persist: Option<zeroclaw_runtime::LiveConfigAuthority>,
     /// Pairing guard — `Some` when `dm_policy = Pairing`.
@@ -56,7 +58,7 @@ pub struct LineChannel {
     /// Base URL for the LINE Content API (audio/file downloads). Overrideable in tests.
     content_api_base_url: String,
     /// Optional transcription manager for voice/audio messages.
-    transcription_manager: Option<Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
 }
 
 /// Response from `GET /v2/bot/info`.
@@ -102,7 +104,7 @@ struct LineState {
     /// Fetched icon URL from `/v2/bot/info`, shared with the channel handle.
     sender_icon: Arc<parking_lot::RwLock<Option<String>>>,
     /// Optional transcription manager — `None` when transcription is disabled.
-    transcription_manager: Option<Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
 }
 
 async fn send_loading_indicator(
@@ -237,7 +239,7 @@ fn is_line_user_allowed(state: &LineState, user_id: &str) -> bool {
 ///
 /// Asked before `try_pair`, because pairing consumes the one-time code.
 fn line_pairing_deny_conflict(state: &LineState, user_id: &str) -> Option<String> {
-    let config = state.persist.as_ref()?.config();
+    let config = state.persist.as_ref()?.live_handle();
     let cfg = config.read();
     crate::identity_persist::external_peer_deny_conflict(
         &cfg,
@@ -404,7 +406,7 @@ async fn handle_webhook(
                 }
             }
 
-            if !is_line_user_allowed(&*state, user_id) {
+            if !is_line_user_allowed(&state, user_id) {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -423,7 +425,7 @@ async fn handle_webhook(
         if !is_group
             && msg_type != "text"
             && !matches!(state.dm_policy, LineDmPolicy::Open)
-            && !is_line_user_allowed(&*state, user_id)
+            && !is_line_user_allowed(&state, user_id)
         {
             ::zeroclaw_log::record!(
                 DEBUG,
@@ -519,7 +521,7 @@ async fn handle_webhook(
             match state.dm_policy {
                 LineDmPolicy::Open => {}
                 LineDmPolicy::Allowlist => {
-                    if !is_line_user_allowed(&*state, user_id) {
+                    if !is_line_user_allowed(&state, user_id) {
                         ::zeroclaw_log::record!(
                             WARN,
                             ::zeroclaw_log::Event::new(
@@ -534,7 +536,7 @@ async fn handle_webhook(
                     }
                 }
                 LineDmPolicy::Pairing => {
-                    if !is_line_user_allowed(&*state, user_id) {
+                    if !is_line_user_allowed(&state, user_id) {
                         // Try pairing bind
                         if let Some(code) = LineChannel::extract_bind_code(text) {
                             // Pairing is the authorization handshake; show loading during bind.
@@ -594,7 +596,7 @@ async fn handle_webhook(
                                 match guard.reserve_pair(code, user_id).await {
                                     Ok(Some(reservation)) => {
                                         if let Err(e) =
-                                            persist_line_paired_identity(&*state, user_id).await
+                                            persist_line_paired_identity(&state, user_id).await
                                         {
                                             // Reply with the failure message
                                             // rather than the success one: the
@@ -874,16 +876,6 @@ impl LineChannel {
         }
     }
 
-    /// Wire a config handle so `persist_line_paired_identity` can write a
-    /// newly-paired userId into `peer_groups.line_<alias>.external_peers` and
-    /// save. Standalone callers get a local mutation witness; supervised
-    /// callers use [`Self::with_persistence_authority`] to share the daemon
-    /// witness.
-    pub fn with_persistence(mut self, config: Arc<parking_lot::RwLock<Config>>) -> Self {
-        self.persist = Some(zeroclaw_runtime::LiveConfigAuthority::from_config(config));
-        self
-    }
-
     /// Wire the daemon generation's live-config authority for pairing writes.
     pub fn with_persistence_authority(
         mut self,
@@ -940,7 +932,7 @@ impl LineChannel {
     /// otherwise leaves the choice unbound (see
     /// `transcription::manager_from_snapshot`).
     pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
-        let manager = super::transcription::manager_from_snapshot(&config);
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
         self.with_transcription_manager(config, manager)
     }
 
@@ -950,7 +942,7 @@ impl LineChannel {
     pub(crate) fn with_transcription_manager(
         mut self,
         _config: zeroclaw_config::schema::TranscriptionConfig,
-        manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
         if let Some(manager) = manager {
             self.transcription_manager = Some(manager);
@@ -1079,14 +1071,21 @@ impl LineChannel {
                 .nth(chunk_limit)
                 .map_or(remaining.len(), |(i, _)| i);
 
-            let split_at = remaining[..hard_end]
+            // `hard_end` comes from `char_indices` and `split_at` sits just
+            // past an ASCII newline or space, so both are char boundaries.
+            // The fallback keeps the whole rest as the last chunk.
+            let window = remaining.get(..hard_end).unwrap_or(remaining);
+            let split_at = window
                 .rfind('\n')
-                .or_else(|| remaining[..hard_end].rfind(' '))
+                .or_else(|| window.rfind(' '))
                 .map(|p| p + 1)
                 .unwrap_or(hard_end);
 
-            chunks.push(format!("{}\n(continued)", &remaining[..split_at]));
-            remaining = remaining[split_at..].trim_start();
+            let (chunk, rest) = remaining
+                .split_at_checked(split_at)
+                .unwrap_or((remaining, ""));
+            chunks.push(format!("{chunk}\n(continued)"));
+            remaining = rest.trim_start();
         }
 
         chunks
@@ -1352,11 +1351,8 @@ mod tests {
         let channel = make_channel().with_persistence_authority(authority.clone());
         let stored = channel.persist.as_ref().expect("authority is stored");
 
-        assert!(Arc::ptr_eq(&authority.config(), &stored.config()));
-        assert!(Arc::ptr_eq(
-            &authority.config_write_lock(),
-            &stored.config_write_lock()
-        ));
+        assert!(authority.live_handle().same_storage(&stored.live_handle()));
+        assert_eq!(authority.config_epoch(), stored.config_epoch());
     }
 
     #[tokio::test]
@@ -1402,7 +1398,7 @@ mod tests {
 
         assert!(
             authority
-                .config()
+                .live_handle()
                 .read()
                 .channel_external_peers("line", "line_test_alias")
                 .is_empty()
@@ -2443,6 +2439,7 @@ mod tests {
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
                 url: format!("{}/v1/transcribe", api_server.uri()),
                 bearer_token: Some("test-token".to_string()),
+                model: None,
                 max_audio_bytes: 25 * 1024 * 1024,
                 timeout_secs: 300,
             }),
@@ -2501,6 +2498,7 @@ mod tests {
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
                 url: format!("{}/v1/transcribe", api_server.uri()),
                 bearer_token: Some("test-token".to_string()),
+                model: None,
                 max_audio_bytes: 25 * 1024 * 1024,
                 timeout_secs: 300,
             }),
@@ -2573,6 +2571,7 @@ mod tests {
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
                 url: format!("{}/v1/transcribe", api_server.uri()),
                 bearer_token: Some("test-token".to_string()),
+                model: None,
                 max_audio_bytes: 25 * 1024 * 1024,
                 timeout_secs: 300,
             }),
@@ -2836,6 +2835,7 @@ mod tests {
             assemblyai: None,
             google: None,
             local_whisper: Some(zeroclaw_config::schema::LocalWhisperConfig {
+                model: None,
                 url: format!("{}/v1/transcribe", api_server.uri()),
                 bearer_token: Some("test-token".to_string()),
                 max_audio_bytes: 25 * 1024 * 1024,
@@ -3240,8 +3240,7 @@ mod tests {
         let code = channel.pairing.as_ref().unwrap().pairing_code().unwrap();
         let waiting = Arc::new(tokio::sync::Notify::new());
         channel.persistence_waiting = Some(Arc::clone(&waiting));
-        let lock = authority.config_write_lock();
-        let guard = lock.lock().await;
+        let guard = authority.begin_config_commit().await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, _rx) = mpsc::channel(1);
@@ -3281,7 +3280,7 @@ mod tests {
         drop(guard);
         assert!(
             authority
-                .config()
+                .live_handle()
                 .read()
                 .channel_external_peers("line", "line_test_alias")
                 .is_empty()
@@ -3427,7 +3426,7 @@ mod tests {
             0,
         )
         .with_api_base_url(&api_server.uri())
-        .with_persistence(Arc::new(parking_lot::RwLock::new(config)));
+        .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(config));
 
         // The guard is shared into `LineState`, so it outlives the move into
         // the webhook task and still answers for the code afterwards.
@@ -3521,7 +3520,7 @@ mod tests {
             0,
         )
         .with_api_base_url(&api_server.uri())
-        .with_persistence(Arc::new(parking_lot::RwLock::new(config)));
+        .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(config));
 
         let guard = ch.pairing.as_ref().expect("pairing offered").clone();
         let code = guard.pairing_code().expect("a fresh guard issues a code");

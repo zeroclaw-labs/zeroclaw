@@ -225,35 +225,90 @@ pub fn validate_only_with_surface(
     if ok { Ok(()) } else { Err(errors) }
 }
 
+/// Terminal outcome of one quickstart application.
+#[derive(Debug)]
+pub enum QuickstartApplyOutcome {
+    /// Config persisted (and published, when the caller completed the
+    /// staged apply as a config commit) and every personality file moved
+    /// into place.
+    Applied(AppliedAgent),
+    /// Config persisted and published, but a post-commit side effect
+    /// (personality-file installation) failed. The committed config is
+    /// NOT rolled back — the agent is valid without the files — and the
+    /// errors are reported truthfully so the operator can repair the
+    /// files.
+    CommittedWithSideEffectErrors {
+        agent: AppliedAgent,
+        errors: Vec<QuickstartError>,
+    },
+}
+
+/// One staged quickstart application: a validated, mutated working config
+/// plus its personality temp files, ready for the irreversible
+/// persist-and-publish phase. Created by [`stage_apply`]; completed either
+/// as a one-shot ([`complete_staged_apply`], for private-config callers
+/// like the CLI) or as an admitted config commit
+/// ([`complete_staged_apply_as_commit`], for the supervised transports).
+pub struct StagedQuickstartApply {
+    working: Box<Config>,
+    staged_files: Vec<StagedPersonalityWrite>,
+    applied: AppliedAgent,
+    surface: Surface,
+    started: std::time::Instant,
+}
+
 pub async fn apply(
     submission: BuilderSubmission,
     config: &mut Config,
-) -> Result<AppliedAgent, Vec<QuickstartError>> {
+) -> Result<QuickstartApplyOutcome, Vec<QuickstartError>> {
     apply_with_surface(submission, config, Surface::Web).await
 }
 
+/// One-shot quickstart application for callers that own a private
+/// `Config` with no supervised publication domain (the CLI). Persists the
+/// staged config and installs the personality files; there is no live
+/// publication to make, so a post-commit side-effect failure is reported
+/// without any publication semantics.
 pub async fn apply_with_surface(
     submission: BuilderSubmission,
     config: &mut Config,
     surface: Surface,
-) -> Result<AppliedAgent, Vec<QuickstartError>> {
+) -> Result<QuickstartApplyOutcome, Vec<QuickstartError>> {
     apply_with_surface_checked(submission, config, surface, &|_| Ok(())).await
 }
 
-/// Apply a submission, with `staged_check` given the fully staged
-/// configuration immediately before the first persistent write.
-///
-/// `config.validate_auth()` runs here already, but the daemon's save boundary
-/// applies a strictly stronger test: the accepted authorization policy must
-/// also compile. Without that test running BEFORE the first write, a rejected
-/// policy can reach disk and the caller is then told nothing was saved. The
-/// two production callers pass the resolver's own compile check.
+/// One-shot application with a policy compile check before persistence.
 pub async fn apply_with_surface_checked(
     submission: BuilderSubmission,
     config: &mut Config,
     surface: Surface,
     staged_check: &(dyn Fn(&Config) -> Result<(), String> + Sync),
-) -> Result<AppliedAgent, Vec<QuickstartError>> {
+) -> Result<QuickstartApplyOutcome, Vec<QuickstartError>> {
+    let staged = stage_apply_checked(submission, config, surface, staged_check)?;
+    complete_staged_apply(staged).await
+}
+
+/// Validate one submission and stage it onto a working config clone:
+/// every mutation (provider, presets, channels, peer groups, agent,
+/// completion flag) plus personality-file staging to tempfiles. No
+/// irreversible work happens here — a rejected submission returns with
+/// nothing on disk changed, and dropping the returned staging (or never
+/// completing it) cleans up its temp files.
+pub fn stage_apply(
+    submission: BuilderSubmission,
+    config: &mut Config,
+    surface: Surface,
+) -> Result<StagedQuickstartApply, Vec<QuickstartError>> {
+    stage_apply_checked(submission, config, surface, &|_| Ok(()))
+}
+
+/// Compile the staged authorization policy before any persistent write.
+pub fn stage_apply_checked(
+    submission: BuilderSubmission,
+    config: &mut Config,
+    surface: Surface,
+    staged_check: &(dyn Fn(&Config) -> Result<(), String> + Sync),
+) -> Result<StagedQuickstartApply, Vec<QuickstartError>> {
     let ctx = RunCtx::new(surface);
     let started = std::time::Instant::now();
 
@@ -349,7 +404,70 @@ pub async fn apply_with_surface_checked(
         "quickstart: completion flag flipped"
     );
 
-    let dirty_count = config.dirty_paths.len();
+    // The caller's config stays mutated exactly as the historical
+    // one-shot path left it; the staging carries its own copy into the
+    // irreversible phase.
+    Ok(StagedQuickstartApply {
+        working: Box::new(config.clone()),
+        staged_files,
+        applied,
+        surface,
+        started,
+    })
+}
+
+/// Persist one staged quickstart and install its personality files
+/// without a publication domain. A persistence failure returns with
+/// nothing committed; a personality failure returns
+/// [`QuickstartApplyOutcome::CommittedWithSideEffectErrors`] because the
+/// config is already on disk.
+pub async fn complete_staged_apply(
+    mut staged: StagedQuickstartApply,
+) -> Result<QuickstartApplyOutcome, Vec<QuickstartError>> {
+    let ctx = RunCtx::new(staged.surface);
+    persist_staged_config(&mut staged, &ctx).await?;
+    finish_staged_apply(staged, &ctx).await
+}
+
+/// Complete one staged quickstart as an admitted, serialized config
+/// commit: persist the staged config, publish it under `revision` (the
+/// caller allocated it before any irreversible I/O), then move the
+/// staged personality files into place.
+///
+/// A pre-commit persistence failure returns `Err` with the previously
+/// published pair untouched. After the committed publication, a
+/// personality failure is reported through
+/// [`QuickstartApplyOutcome::CommittedWithSideEffectErrors`] — the
+/// publication stands, the error is truthful — which is exactly the
+/// boundary the supervised transports must answer for.
+pub async fn complete_staged_apply_as_commit(
+    mut staged: StagedQuickstartApply,
+    commit: &crate::live_config_authority::ConfigCommit,
+    revision: zeroclaw_config::live::ConfigRevision,
+) -> Result<QuickstartApplyOutcome, Vec<QuickstartError>> {
+    let ctx = RunCtx::new(staged.surface);
+    persist_staged_config(&mut staged, &ctx).await?;
+    let published = staged.working.clone();
+    if let Err(error) = commit.publish(revision, *published) {
+        return Err(vec![QuickstartError::for_surface(
+            Some(&ctx),
+            QuickstartStep::Agent,
+            "",
+            format!("failed to publish quickstart config: {error}"),
+            "cli-quickstart-error-publish-config",
+            &[("err", &error.to_string())],
+        )]);
+    }
+    finish_staged_apply(staged, &ctx).await
+}
+
+/// Persist the staged working config. Shared by the one-shot and
+/// commit-completion paths; logs the persist window on both.
+async fn persist_staged_config(
+    staged: &mut StagedQuickstartApply,
+    ctx: &RunCtx,
+) -> Result<(), Vec<QuickstartError>> {
+    let dirty_count = staged.working.dirty_paths.len();
     let write_started = std::time::Instant::now();
     ::zeroclaw_log::record!(
         DEBUG,
@@ -361,7 +479,7 @@ pub async fn apply_with_surface_checked(
         ),
         "quickstart: persist start"
     );
-    let write_result = config.save_dirty().await;
+    let write_result = staged.working.save_dirty().await;
     let write_ms = write_started.elapsed().as_millis() as u64;
     match &write_result {
         Ok(_) => ::zeroclaw_log::record!(
@@ -394,24 +512,42 @@ pub async fn apply_with_surface_checked(
     }
     write_result.map_err(|err| {
         vec![QuickstartError::for_surface(
-            Some(&ctx),
+            Some(ctx),
             QuickstartStep::Agent,
             "",
             format!("failed to persist config: {err}"),
             "cli-quickstart-error-persist-config",
             &[("err", &err.to_string())],
         )]
-    })?;
+    })
+}
 
-    // Config landed atomically — now move the staged personality files
-    // into place. Any failure here is reported but does not unwind the
-    // already-persisted config; the agent is valid without them.
+/// Move the staged personality files into place and produce the terminal
+/// outcome. Any failure here is reported but does not unwind the
+/// already-committed config; the agent is valid without the files.
+async fn finish_staged_apply(
+    staged: StagedQuickstartApply,
+    ctx: &RunCtx,
+) -> Result<QuickstartApplyOutcome, Vec<QuickstartError>> {
+    let StagedQuickstartApply {
+        working: _,
+        mut staged_files,
+        applied,
+        surface: _,
+        started,
+    } = staged;
     let mut commit_errors = Vec::new();
-    commit_personality_files(staged_files, &mut commit_errors, Some(&ctx));
+    commit_personality_files(
+        std::mem::take(&mut staged_files),
+        &mut commit_errors,
+        Some(ctx),
+    );
     if !commit_errors.is_empty() {
-        return Err(commit_errors);
+        return Ok(QuickstartApplyOutcome::CommittedWithSideEffectErrors {
+            agent: applied,
+            errors: commit_errors,
+        });
     }
-
     ::zeroclaw_log::record!(
         INFO,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
@@ -426,7 +562,7 @@ pub async fn apply_with_surface_checked(
             )),
         "quickstart: apply complete"
     );
-    Ok(applied)
+    Ok(QuickstartApplyOutcome::Applied(applied))
 }
 
 pub fn record_dismissed(run_id: &str, surface: Surface, last_step: Option<QuickstartStep>) {
@@ -716,29 +852,44 @@ pub struct FieldDescriptor {
 /// filters to the per-section "essential" allowlist.
 pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor> {
     const SYNTHETIC_ALIAS: &str = "qs0probe";
-    let (section_path, essentials, codex_auth_preselected) = match section {
-        FieldSection::ModelProvider => {
-            let Some((provider_type, codex_auth_preselected)) =
-                resolve_model_provider_type(type_key)
-            else {
-                return Vec::new();
-            };
-            (
-                format!("providers.models.{provider_type}"),
-                MODEL_PROVIDER_ESSENTIALS,
-                codex_auth_preselected,
-            )
-        }
-        FieldSection::Channel => {
-            let essentials = if type_key == "webhook" {
-                WEBHOOK_CHANNEL_ESSENTIALS
-            } else {
-                CHANNEL_ESSENTIALS
-            };
-            (format!("channels.{type_key}"), essentials, false)
-        }
-        FieldSection::PeerGroup => ("peer_groups".to_string(), PEER_GROUP_ESSENTIALS, false),
-    };
+    let (section_path, essentials, required_extras, optional_extras, codex_auth_preselected) =
+        match section {
+            FieldSection::ModelProvider => {
+                let Some((provider_type, codex_auth_preselected)) =
+                    resolve_model_provider_type(type_key)
+                else {
+                    return Vec::new();
+                };
+                (
+                    format!("providers.models.{provider_type}"),
+                    MODEL_PROVIDER_ESSENTIALS,
+                    NO_ESSENTIAL_EXTRAS,
+                    NO_ESSENTIAL_EXTRAS,
+                    codex_auth_preselected,
+                )
+            }
+            FieldSection::Channel => {
+                let essentials = if type_key == "webhook" {
+                    WEBHOOK_CHANNEL_ESSENTIALS
+                } else {
+                    CHANNEL_ESSENTIALS
+                };
+                (
+                    format!("channels.{type_key}"),
+                    essentials,
+                    channel_required_credentials(type_key),
+                    channel_optional_credentials(type_key),
+                    false,
+                )
+            }
+            FieldSection::PeerGroup => (
+                "peer_groups".to_string(),
+                PEER_GROUP_ESSENTIALS,
+                NO_ESSENTIAL_EXTRAS,
+                NO_ESSENTIAL_EXTRAS,
+                false,
+            ),
+        };
 
     // A throwaway Config we can mutate freely. Inject one default
     // entry under the requested type so `prop_fields()` enumerates
@@ -757,7 +908,10 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
         let Some(field_path) = info.name.strip_prefix(&leaf_prefix) else {
             continue;
         };
-        if !essentials.contains(&field_path) {
+        if !essentials.contains(&field_path)
+            && !required_extras.contains(&field_path)
+            && !optional_extras.contains(&field_path)
+        {
             continue;
         }
         let default = if section_path == "channels.webhook" && field_path == "port" {
@@ -791,7 +945,8 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
             // error at request time if a remote provider is missing its key.
             // Everything else in the essentials list is required to actually
             // issue a request.
-            required: !matches!(field_path, "uri" | "api_key"),
+            required: !optional_extras.contains(&field_path)
+                && !matches!(field_path, "uri" | "api_key"),
             default,
         });
     }
@@ -813,8 +968,9 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
 /// Essentials per section kind. Kept in one place so adding a
 /// provider type or channel kind lights up Quickstart for free,
 /// while keeping the modal focused on what an agent cannot start
-/// without.
-const MODEL_PROVIDER_ESSENTIALS: &[&str] = &["model", QUICKSTART_AUTH_MODE_FIELD, "api_key", "uri"];
+/// without. `model` comes last for model providers: the model catalog
+/// is listed from the endpoint and credentials asked before it.
+const MODEL_PROVIDER_ESSENTIALS: &[&str] = &[QUICKSTART_AUTH_MODE_FIELD, "api_key", "uri", "model"];
 const CHANNEL_ESSENTIALS: &[&str] = &["bot_token", "token", "webhook_url", "allowed_users"];
 const WEBHOOK_CHANNEL_ESSENTIALS: &[&str] = &[
     "bot_token",
@@ -825,6 +981,27 @@ const WEBHOOK_CHANNEL_ESSENTIALS: &[&str] = &[
     "secret",
 ];
 const PEER_GROUP_ESSENTIALS: &[&str] = &["channel", "external_peers", "agents", "ignore"];
+
+const NO_ESSENTIAL_EXTRAS: &[&str] = &[];
+
+/// Required credential leaves for a channel family. This is the same list
+/// `Config::validate` reads, so Quickstart cannot advertise a different set
+/// from the one config validation enforces.
+fn channel_required_credentials(channel_type: &str) -> &'static [&'static str] {
+    zeroclaw_config::schema::CHANNEL_REQUIRED_CREDENTIALS
+        .iter()
+        .find_map(|(kind, fields)| (*kind == channel_type).then_some(*fields))
+        .unwrap_or(NO_ESSENTIAL_EXTRAS)
+}
+
+/// Optional fields Quickstart should still collect (regional choice,
+/// alternative Matrix auth modes). Not required individually.
+fn channel_optional_credentials(channel_type: &str) -> &'static [&'static str] {
+    zeroclaw_config::schema::CHANNEL_OPTIONAL_CREDENTIALS
+        .iter()
+        .find_map(|(kind, fields)| (*kind == channel_type).then_some(*fields))
+        .unwrap_or(NO_ESSENTIAL_EXTRAS)
+}
 
 const QUICKSTART_AUTH_MODE_FIELD: &str = "auth_mode";
 const QUICKSTART_AUTH_MODE_API_KEY: &str = "api_key";
@@ -1607,6 +1784,56 @@ fn apply_channels(
                     ));
                     continue;
                 }
+                let channel_reference = format!("{config_channel_type}.{alias}");
+                let missing: Vec<&'static str> = channel_required_credentials(config_channel_type)
+                    .iter()
+                    .copied()
+                    .filter(|field| {
+                        entry
+                            .fields
+                            .get(*field)
+                            .and_then(|value| usable_quickstart_value(value))
+                            .is_none()
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    for missing in missing {
+                        errors.push(QuickstartError::for_surface(
+                            ctx,
+                            QuickstartStep::Channels,
+                            format!("channels[{idx}].fields.{missing}"),
+                            format!("channel `{channel_reference}` requires `{missing}`"),
+                            "cli-quickstart-error-channel-credentials-required",
+                            &[
+                                ("reference", channel_reference.as_str()),
+                                ("field", missing),
+                            ],
+                        ));
+                    }
+                    continue;
+                }
+                if config_channel_type == "matrix" {
+                    let has = |field: &str| {
+                        entry
+                            .fields
+                            .get(field)
+                            .and_then(|value| usable_quickstart_value(value))
+                            .is_some()
+                    };
+                    let has_token = has("access_token");
+                    let has_password_login = has("user_id") && has("password");
+                    if !has_token && !has_password_login {
+                        errors.push(QuickstartError::for_surface(
+                            ctx,
+                            QuickstartStep::Channels,
+                            format!("channels[{idx}].fields.access_token"),
+                            "Matrix requires an access token, or both a user ID and password",
+                            "cli-quickstart-error-matrix-auth-required",
+                            &[],
+                        ));
+                        continue;
+                    }
+                }
                 if config_channel_type == "webhook"
                     && entry
                         .fields
@@ -2203,14 +2430,77 @@ fn storage_has_ref(config: &Config, reference: &str) -> bool {
         .any(|configured| configured == reference)
 }
 
-pub async fn model_catalog(
-    model_provider: &str,
-) -> (
+type ModelCatalog = (
     Vec<String>,
     Option<std::collections::HashMap<String, zeroclaw_api::model_provider::ModelPricing>>,
     bool,
-) {
+);
+
+pub async fn model_catalog(model_provider: &str) -> ModelCatalog {
     model_catalog_with_config(None, model_provider).await
+}
+
+/// Catalog for a model provider Quickstart has not written yet. A `uri` or
+/// `api_key` already entered in `fields` is used for the listing, so a
+/// self-hosted server is asked at the address the operator gave rather than
+/// at the family default. With neither, this is [`model_catalog`].
+pub async fn model_catalog_for_fields(
+    type_key: &str,
+    fields: &std::collections::HashMap<String, String>,
+) -> ModelCatalog {
+    model_catalog_for_fields_result(type_key, fields)
+        .await
+        .unwrap_or_default()
+}
+
+/// Discover models at an unsaved HTTP endpoint without loading credentials
+/// or headers from a configured profile.
+pub async fn model_catalog_for_draft_uri(
+    type_key: &str,
+    uri: &str,
+) -> anyhow::Result<ModelCatalog> {
+    let Some(uri) = reqwest::Url::parse(uri.trim()).ok().filter(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    }) else {
+        anyhow::bail!(
+            "Model catalog URI must be an absolute HTTP(S) URL without credentials, a query, or a fragment"
+        );
+    };
+    let fields = std::collections::HashMap::from([("uri".to_string(), uri.to_string())]);
+    model_catalog_for_fields_result(type_key, &fields).await
+}
+
+async fn model_catalog_for_fields_result(
+    type_key: &str,
+    fields: &std::collections::HashMap<String, String>,
+) -> anyhow::Result<ModelCatalog> {
+    const PROBE_ALIAS: &str = "quickstart";
+    let entered = |key: &str| {
+        fields
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty() && *value != zeroclaw_config::traits::UNSET_DISPLAY)
+            .map(str::to_string)
+    };
+    let (uri, api_key) = (entered("uri"), entered("api_key"));
+    if uri.is_none() && api_key.is_none() {
+        return model_catalog_with_config_result(None, type_key).await;
+    }
+    let Some((provider_type, _)) = resolve_model_provider_type(type_key) else {
+        return model_catalog_with_config_result(None, type_key).await;
+    };
+    let mut probe = Config::default();
+    let Some(entry) = probe.providers.models.ensure(provider_type, PROBE_ALIAS) else {
+        return model_catalog_with_config_result(None, type_key).await;
+    };
+    entry.uri = uri;
+    entry.api_key = api_key;
+    model_catalog_with_config_result(Some(&probe), &format!("{provider_type}.{PROBE_ALIAS}")).await
 }
 
 /// Backward-compatible catalog projection for callers that intentionally treat
@@ -2219,11 +2509,7 @@ pub async fn model_catalog(
 pub async fn model_catalog_with_config(
     config: Option<&Config>,
     model_provider: &str,
-) -> (
-    Vec<String>,
-    Option<std::collections::HashMap<String, zeroclaw_api::model_provider::ModelPricing>>,
-    bool,
-) {
+) -> ModelCatalog {
     model_catalog_with_config_result(config, model_provider)
         .await
         .unwrap_or_default()
@@ -2232,16 +2518,8 @@ pub async fn model_catalog_with_config(
 pub async fn model_catalog_with_config_result(
     config: Option<&Config>,
     model_provider: &str,
-) -> anyhow::Result<(
-    Vec<String>,
-    Option<std::collections::HashMap<String, zeroclaw_api::model_provider::ModelPricing>>,
-    bool,
-)> {
+) -> anyhow::Result<ModelCatalog> {
     zeroclaw_providers::catalog::model_catalog_with_config_result(config, model_provider).await
-}
-
-pub(crate) fn model_listing_is_unsupported(error: &anyhow::Error) -> bool {
-    zeroclaw_providers::catalog::model_listing_is_unsupported(error)
 }
 
 /// `true` for model_provider families that need no remote credential.
@@ -2261,7 +2539,7 @@ mod tests {
     use super::*;
     use zeroclaw_config::presets::{
         AgentIdentity, BuilderSubmission, ChannelQuickStart, MemoryChoice, ModelProviderChoice,
-        SelectorChoice,
+        QuickstartPersonalityFile, SelectorChoice,
     };
     use zeroclaw_config::schema::Config;
 
@@ -2331,8 +2609,8 @@ mod tests {
         let cli_shim = snapshot
             .model_provider_types
             .iter()
-            .find(|provider| provider.kind == "gemini_cli")
-            .expect("Gemini CLI should be present in the canonical provider registry");
+            .find(|provider| provider.kind == "grok_cli")
+            .expect("Grok Build CLI should be present in the canonical provider registry");
         assert!(cli_shim.local);
         assert_eq!(
             cli_shim.default_runtime_profile.as_deref(),
@@ -2804,6 +3082,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn field_shape_asks_endpoint_and_credentials_before_model() {
+        for kind in ["llamacpp", "openai", "anthropic"] {
+            let rows = super::field_shape(super::FieldSection::ModelProvider, kind);
+            let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+            assert!(
+                keys.contains(&"uri") && keys.contains(&"api_key"),
+                "field_shape for `{kind}` must ask for the endpoint and key; got {keys:?}",
+            );
+            assert_eq!(
+                keys.last(),
+                Some(&"model"),
+                "`{kind}` must ask for the model after its endpoint and credentials, \
+                 so the catalog is listed from them; got {keys:?}",
+            );
+        }
+    }
+
     /// Codex subscription auth: `field_shape(ModelProvider, "openai")` exposes
     /// one Quickstart-only auth selector instead of raw config toggles. Apply
     /// translates `auth_mode = "codex"` into the canonical persisted
@@ -2924,12 +3220,85 @@ mod tests {
 
     #[test]
     fn non_webhook_channel_quickstart_fields_exclude_webhook_requirements() {
-        for channel_type in ["irc", "lark"] {
+        for channel_type in ["email", "lark"] {
             let rows = super::field_shape(super::FieldSection::Channel, channel_type);
             assert!(
                 rows.iter()
                     .all(|row| row.key != "port" && row.key != "secret"),
                 "{channel_type} must not inherit webhook-only fields; got {rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn channel_credential_help_is_operator_facing() {
+        for channel_type in ["lark", "qq", "dingtalk", "wecom", "wecom_ws", "matrix"] {
+            for row in super::field_shape(super::FieldSection::Channel, channel_type) {
+                for leak in ["prune_empty_leaves", "serde(default)", "Config::validate"] {
+                    assert!(
+                        !row.help.contains(leak),
+                        "{channel_type}.{} help leaks `{leak}`: {}",
+                        row.key,
+                        row.help
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn channel_quickstart_fields_include_required_credentials() {
+        let cases: &[(&str, &[&str])] = &[
+            ("lark", &["app_id", "app_secret", "use_feishu"]),
+            ("qq", &["app_id", "app_secret"]),
+            ("dingtalk", &["client_id", "client_secret"]),
+            ("wecom", &["webhook_key"]),
+            ("wecom_ws", &["bot_id", "secret"]),
+            (
+                "matrix",
+                &["homeserver", "access_token", "user_id", "password"],
+            ),
+        ];
+        for (channel_type, expected) in cases {
+            let keys: Vec<String> = super::field_shape(super::FieldSection::Channel, channel_type)
+                .into_iter()
+                .map(|row| row.key)
+                .collect();
+            for key in *expected {
+                assert!(
+                    keys.iter().any(|candidate| candidate == key),
+                    "{channel_type} Quickstart fields must include `{key}`; got {keys:?}"
+                );
+            }
+        }
+
+        let lark = super::field_shape(super::FieldSection::Channel, "lark");
+        assert!(
+            !lark
+                .iter()
+                .find(|row| row.key == "use_feishu")
+                .expect("lark use_feishu row")
+                .required,
+            "use_feishu is a regional choice, not a required credential"
+        );
+
+        let matrix = super::field_shape(super::FieldSection::Channel, "matrix");
+        assert!(
+            matrix
+                .iter()
+                .find(|row| row.key == "homeserver")
+                .expect("matrix homeserver row")
+                .required,
+            "matrix homeserver is required"
+        );
+        for key in ["access_token", "user_id", "password"] {
+            assert!(
+                !matrix
+                    .iter()
+                    .find(|row| row.key == key)
+                    .expect("matrix auth row")
+                    .required,
+                "{key} is an alternative auth mode, not individually required"
             );
         }
     }
@@ -3133,6 +3502,176 @@ mod tests {
             "123:ABC"
         );
         assert!(reloaded.channels.telegram["ops"].enabled);
+    }
+
+    #[tokio::test]
+    async fn lark_channel_fields_persist_credentials_and_region() {
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "lark",
+            "feishu",
+            &[
+                ("app_id", "cli_test_app"),
+                ("app_secret", "lark-secret"),
+                ("use_feishu", "true"),
+            ],
+        ))];
+
+        let (dir, _) = apply_to_temp(submission).await;
+        let reloaded = reload(&dir);
+        let lark = &reloaded.channels.lark["feishu"];
+        assert_eq!(lark.app_id, "cli_test_app");
+        assert!(lark.use_feishu);
+        assert!(lark.enabled);
+        let store = zeroclaw_config::secrets::SecretStore::new(dir.path(), true);
+        assert_eq!(store.decrypt(&lark.app_secret).unwrap(), "lark-secret");
+    }
+
+    #[tokio::test]
+    async fn matrix_channel_fields_persist_token_auth() {
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "matrix",
+            "probe",
+            &[
+                ("homeserver", "matrix.example.org"),
+                ("access_token", "matrix-token"),
+            ],
+        ))];
+
+        let (dir, _) = apply_to_temp(submission).await;
+        let reloaded = reload(&dir);
+        let matrix = &reloaded.channels.matrix["probe"];
+        assert_eq!(matrix.homeserver, "matrix.example.org");
+        assert!(matrix.enabled);
+        let stored_token = matrix.access_token.as_deref().expect("persisted token");
+        let store = zeroclaw_config::secrets::SecretStore::new(dir.path(), true);
+        assert_eq!(store.decrypt(stored_token).unwrap(), "matrix-token");
+    }
+
+    #[tokio::test]
+    async fn matrix_channel_fields_persist_password_login() {
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "matrix",
+            "probe",
+            &[
+                ("homeserver", "matrix.example.org"),
+                ("user_id", "@bot:matrix.org"),
+                ("password", "matrix-password"),
+            ],
+        ))];
+
+        let (dir, _) = apply_to_temp(submission).await;
+        let reloaded = reload(&dir);
+        let matrix = &reloaded.channels.matrix["probe"];
+        assert_eq!(matrix.user_id.as_deref(), Some("@bot:matrix.org"));
+        assert!(matrix.enabled);
+        let stored_password = matrix.password.as_deref().expect("persisted password");
+        let store = zeroclaw_config::secrets::SecretStore::new(dir.path(), true);
+        assert_eq!(store.decrypt(stored_password).unwrap(), "matrix-password");
+    }
+
+    #[test]
+    fn channel_apply_rejects_missing_required_credentials() {
+        let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+            ("lark", vec![]),
+            ("lark", vec![("app_id", "cli_test")]),
+            ("qq", vec![("app_id", "qq-id")]),
+            ("dingtalk", vec![("client_id", "ding-id")]),
+            ("wecom", vec![]),
+            ("wecom_ws", vec![("bot_id", "bot-id")]),
+            ("matrix", vec![]),
+            ("matrix", vec![("homeserver", "matrix.example.org")]),
+        ];
+
+        for (channel_type, fields) in cases {
+            let mut cfg = Config::default();
+            let channels = vec![SelectorChoice::Fresh(fresh_channel(
+                channel_type,
+                "probe",
+                &fields,
+            ))];
+            let mut errors = Vec::new();
+
+            let refs = apply_channels(&mut cfg, &channels, &mut errors, None);
+
+            assert!(
+                refs.is_empty(),
+                "{channel_type} with {fields:?} must not stage an alias"
+            );
+            if channel_type == "lark" && fields.is_empty() {
+                for field in ["app_id", "app_secret"] {
+                    assert!(
+                        errors
+                            .iter()
+                            .any(|error| { error.field == format!("channels[0].fields.{field}") }),
+                        "a lark alias with no credentials must report `{field}`; got {errors:?}"
+                    );
+                }
+            }
+            assert!(
+                errors.iter().any(|error| {
+                    error.field.starts_with("channels[0].fields.")
+                        && error.message.contains("requires")
+                }),
+                "{channel_type} with {fields:?} must report the missing credential; got {errors:?}"
+            );
+            assert!(
+                !channel_exists(&cfg, channel_type, "probe"),
+                "{channel_type} must not leave a partial alias behind"
+            );
+        }
+    }
+
+    #[test]
+    fn channel_apply_accepts_complete_required_credentials() {
+        let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+            (
+                "lark",
+                vec![("app_id", "cli_test"), ("app_secret", "secret")],
+            ),
+            ("qq", vec![("app_id", "qq-id"), ("app_secret", "qq-secret")]),
+            (
+                "dingtalk",
+                vec![("client_id", "ding-id"), ("client_secret", "ding-secret")],
+            ),
+            ("wecom", vec![("webhook_key", "hook-key")]),
+            (
+                "wecom_ws",
+                vec![("bot_id", "bot-id"), ("secret", "bot-secret")],
+            ),
+            (
+                "matrix",
+                vec![
+                    ("homeserver", "matrix.example.org"),
+                    ("access_token", "matrix-token"),
+                ],
+            ),
+            (
+                "matrix",
+                vec![
+                    ("homeserver", "matrix.example.org"),
+                    ("user_id", "@bot:matrix.org"),
+                    ("password", "matrix-password"),
+                ],
+            ),
+        ];
+
+        for (channel_type, fields) in cases {
+            let mut cfg = Config::default();
+            let channels = vec![SelectorChoice::Fresh(fresh_channel(
+                channel_type,
+                "probe",
+                &fields,
+            ))];
+            let mut errors = Vec::new();
+
+            let refs = apply_channels(&mut cfg, &channels, &mut errors, None);
+
+            assert!(errors.is_empty(), "{channel_type} apply errors: {errors:?}");
+            assert_eq!(refs, [format!("{channel_type}.probe")]);
+        }
     }
 
     #[tokio::test]
@@ -3716,6 +4255,7 @@ mod tests {
 
     #[test]
     fn model_listing_unsupported_classification_preserves_typed_error_chain() {
+        use zeroclaw_providers::catalog::model_listing_is_unsupported;
         let direct = anyhow::Error::new(zeroclaw_api::model_provider::ModelListingUnsupportedError);
         assert!(model_listing_is_unsupported(&direct));
 
@@ -3744,7 +4284,9 @@ mod tests {
             .await
             .expect_err("Bedrock intentionally has no live listing endpoint");
 
-        assert!(model_listing_is_unsupported(&error));
+        assert!(zeroclaw_providers::catalog::model_listing_is_unsupported(
+            &error
+        ));
         let (models_dev, openrouter) = zeroclaw_providers::catalog::catalog_source_for("bedrock")
             .expect("Bedrock must have a canonical family catalog source");
         assert_eq!(models_dev, Some("amazon-bedrock"));
@@ -3855,6 +4397,37 @@ mod tests {
             bare_models.iter().any(|m| m == "grok-named-alias-native"),
             "unique bare alias selector must resolve the same configured endpoint; \
              got {bare_models:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_catalog_for_fields_lists_from_the_entered_uri() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // A llama.cpp server away from the family default, entered at the
+        // Quickstart `uri` prompt before the model is picked.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "served-at-the-entered-uri"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fields =
+            std::collections::HashMap::from([("uri".to_string(), format!("{}/v1", server.uri()))]);
+
+        let (models, _pricing, live) = model_catalog_for_fields("llamacpp", &fields).await;
+
+        assert!(
+            live,
+            "the entered endpoint answered, so the catalog is live"
+        );
+        assert!(
+            models.iter().any(|m| m == "served-at-the-entered-uri"),
+            "the catalog must come from the entered uri; got {models:?}"
         );
     }
 
@@ -4058,5 +4631,109 @@ mod tests {
         let result = fetch_quickstart_context_window("groq", &provider_config).await;
 
         assert_eq!(result, None, "slow enrichment should degrade to fallback");
+    }
+
+    /// Post-commit personality failure must not strand the committed
+    /// quickstart: the staged apply publishes the persisted config first,
+    /// then installs the personality files. When the install fails (the
+    /// destination exists as a directory, so the staged tempfile cannot
+    /// persist onto it), the outcome is
+    /// [`QuickstartApplyOutcome::CommittedWithSideEffectErrors`] — the
+    /// publication stands (pair revision advanced, agent live, config on
+    /// disk) and the personality error is reported truthfully. Nothing is
+    /// rolled back to restore the files.
+    #[tokio::test]
+    async fn committed_quickstart_publishes_despite_personality_install_failure() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let config = Config {
+            config_path: config_path.clone(),
+            data_dir: tmp.path().join("data"),
+            ..Config::default()
+        };
+        let authority = crate::LiveConfigAuthority::new(config);
+        let published_before = authority.published_revision();
+
+        let commit = authority.begin_config_commit().await.unwrap();
+        let mut working = commit.current_config();
+
+        // Force the post-commit install to fail: the destination file
+        // exists as a directory, so `tempfile.persist` cannot land the
+        // staged personality write onto it.
+        let workspace = working.agent_workspace_dir("pfail");
+        std::fs::create_dir_all(workspace.join("IDENTITY.md"))
+            .expect("seed the personality-destination blocker");
+
+        let submission = BuilderSubmission {
+            model_provider: SelectorChoice::Fresh(ModelProviderChoice {
+                provider_type: "anthropic".into(),
+                alias: "primary".into(),
+                model: "claude-sonnet-4-5".into(),
+                fields: std::collections::HashMap::from([(
+                    "api_key".to_string(),
+                    "sk-test".to_string(),
+                )]),
+            }),
+            risk_profile: SelectorChoice::Fresh("balanced".into()),
+            runtime_profile: SelectorChoice::Fresh("balanced".into()),
+            memory: SelectorChoice::Fresh(MemoryChoice::Sqlite),
+            channels: vec![],
+            peer_groups: vec![],
+            agent: AgentIdentity {
+                name: "pfail".into(),
+                system_prompt: "You are a test assistant.".into(),
+                personality_file: None,
+                personality_files: vec![QuickstartPersonalityFile {
+                    filename: "IDENTITY.md".into(),
+                    content: "identity body".into(),
+                }],
+            },
+        };
+
+        // Staging is pure preparation: nothing on disk changes, so the
+        // destination blocker above survives into the commit phase.
+        let staged = stage_apply(submission, &mut working, Surface::Tui)
+            .expect("a valid submission must stage cleanly");
+        let revision = commit
+            .next_revision()
+            .expect("a fresh epoch must allocate a revision");
+
+        let outcome = complete_staged_apply_as_commit(staged, &commit, revision).await;
+        let (agent, errors) = match outcome {
+            Ok(QuickstartApplyOutcome::CommittedWithSideEffectErrors { agent, errors }) => {
+                (agent, errors)
+            }
+            other => panic!(
+                "a personality failure after the committed publication must be \
+                 reported as CommittedWithSideEffectErrors, got {other:?}"
+            ),
+        };
+        assert_eq!(agent.alias, "pfail");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.field == "personality_files"),
+            "the personality install failure must be reported truthfully: {errors:?}"
+        );
+
+        // The committed config is PUBLISHED despite the side-effect
+        // failure: the pair advanced and the agent is live.
+        let handle = authority.live_handle();
+        let (published, revision_after) = handle.snapshot_with_revision();
+        assert!(
+            revision_after.succeeds_within_epoch(&published_before),
+            "the publication must stand — the pair revision advanced"
+        );
+        assert!(
+            published.agents.contains_key("pfail"),
+            "the committed agent must be live in the published pair"
+        );
+        // ...and the committed config is on disk.
+        let raw =
+            std::fs::read_to_string(&config_path).expect("the committed config must be persisted");
+        assert!(
+            raw.contains("pfail"),
+            "the persisted config must carry the committed agent"
+        );
     }
 }

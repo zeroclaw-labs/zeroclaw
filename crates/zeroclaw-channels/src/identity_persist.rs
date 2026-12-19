@@ -12,11 +12,14 @@
 //! cache).
 //!
 //! Writes go through the shared live-config authority the orchestrator wires
-//! into each channel: acquire its mutation witness, clone and mutate a
-//! snapshot, persist its peer policy, then publish it in memory.
-//! Channels constructed without the handle (tests, one-shot CLI runs) skip
-//! persistence with a warning: pairing still works for the process lifetime,
-//! it just isn't durable.
+//! into each channel: admit one serialized config commit, clone and mutate a
+//! snapshot, persist its peer policy with `Config::save_dirty()`, then publish
+//! the committed snapshot under the commit's allocated revision. The irreversible phase
+//! runs retained, so a dropped pairing continuation cannot strand a
+//! committed identity write without its publication. Channels constructed
+//! without the authority (tests, one-shot CLI runs) skip persistence with a
+//! warning: pairing still works for the process lifetime, it just isn't
+//! durable.
 
 use zeroclaw_config::schema::Config;
 #[cfg(any(
@@ -167,6 +170,11 @@ pub fn authorizing_group_key(
 ///   by a group whose `channel` points elsewhere, the merge is rejected:
 ///   appending there would store the identity where the reader for this
 ///   channel never looks (and another channel's reader would pick it up).
+///   If it is taken by a group granting the whole type (`channel =
+///   "<channel_type>"`, as the V1/V2 migration writes for an old allowlist),
+///   that group is left as it is and the new group goes under
+///   `paired_<channel_type>_<alias>`, or the first unused `_2`, `_3`, …
+///   variant of it.
 ///
 /// Existing group entries (agents, other peers) are preserved.
 pub(crate) fn merge_external_peer(
@@ -234,27 +242,60 @@ pub(crate) fn merge_external_peer(
     }
 
     // No group carries this channel's dotted ref yet — create the
-    // conventional shape. Refuse to squat on a key that belongs to a
-    // different channel: writing there would put the identity where this
-    // channel's reader never looks, while the *other* channel's reader
-    // would silently start authorizing it.
-    if let Some(existing) = cfg.peer_groups.get(&conventional_key) {
-        anyhow::bail!(
+    // conventional shape.
+    let key = match cfg.peer_groups.get(&conventional_key) {
+        None => conventional_key,
+        // The key holds a group that grants the whole channel type, which is
+        // how the V1/V2 migration names the group it derives from the
+        // channel's old allowlist. Leave it as it is, so everyone it admits
+        // keeps access on every instance of the type; appending here would
+        // admit the new peer on every instance too. The new peer gets a group
+        // of its own, scoped to this instance, under a key no group uses.
+        Some(existing) if existing.channel.as_str() == channel_type => {
+            unused_group_key(cfg, &format!("paired_{conventional_key}"))
+        }
+        // Refuse to squat on a key that belongs to a different channel:
+        // writing there would put the identity where this channel's reader
+        // never looks, while the *other* channel's reader would silently
+        // start authorizing it.
+        Some(existing) => anyhow::bail!(
             "peer group [{conventional_key}] already exists but its channel ref \
              is `{}` (expected `{dotted_ref}`) — fix the group key or channel ref \
              in config.toml before pairing",
             existing.channel.as_str()
-        );
-    }
+        ),
+    };
     cfg.peer_groups.insert(
-        conventional_key.clone(),
+        key.clone(),
         PeerGroupConfig {
             channel: ChannelRef::new(dotted_ref),
             external_peers: vec![PeerUsername::new(normalized.to_string())],
             ..PeerGroupConfig::default()
         },
     );
-    Ok(Some(conventional_key))
+    Ok(Some(key))
+}
+
+/// `base`, or else the first of `base_2`, `base_3`, … that no `peer_groups`
+/// entry uses. It depends only on the keys present, so the same config always
+/// gives the same key.
+///
+/// The `paired_` prefix the caller puts on `base` keeps the key from being
+/// the conventional `<channel_type>_<alias>` key of another instance: a
+/// `telegram_default_2` would be the conventional key of an alias
+/// `default_2`, and pairing on that alias would then be refused.
+fn unused_group_key(cfg: &Config, base: &str) -> String {
+    if !cfg.peer_groups.contains_key(base) {
+        return base.to_string();
+    }
+    let mut suffix = 2_usize;
+    loop {
+        let key = format!("{base}_{suffix}");
+        if !cfg.peer_groups.contains_key(&key) {
+            return key;
+        }
+        suffix += 1;
+    }
 }
 
 /// Persist a paired identity as an authorized external peer.
@@ -267,13 +308,7 @@ pub(crate) fn merge_external_peer(
 /// callers may invoke this on every connect/reconnect. `persist = None`
 /// (no handle wired) warns and succeeds without persisting. `match_fn` is the
 /// channel's own admission comparison; see [`merge_external_peer`].
-#[cfg(any(
-    feature = "channel-telegram",
-    feature = "channel-line",
-    feature = "channel-wechat",
-    feature = "whatsapp-web",
-    test
-))]
+#[cfg(any(feature = "channel-wechat", test))]
 pub(crate) async fn persist_external_peer(
     persist: Option<&LiveConfigAuthority>,
     channel_type: &str,
@@ -288,7 +323,6 @@ pub(crate) async fn persist_external_peer(
 /// Fence detached pairing callbacks with their listener's lifetime. Once a
 /// write owns the config lock, finish save and publication without cancellation.
 #[cfg(any(
-    feature = "channel-telegram",
     feature = "channel-line",
     feature = "channel-wechat",
     feature = "whatsapp-web",
@@ -301,6 +335,36 @@ pub(crate) async fn persist_external_peer_with_cancellation(
     identity: &str,
     match_fn: impl Fn(&str, &str) -> bool,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
+) -> anyhow::Result<()> {
+    persist_external_peer_checked(
+        persist,
+        channel_type,
+        alias,
+        identity,
+        match_fn,
+        cancellation,
+        |_| Ok(()),
+    )
+    .await
+}
+
+/// Revalidate channel-owned pairing policy against the refreshed config while
+/// holding writer serialization, before mutation or retained persistence.
+#[cfg(any(
+    feature = "channel-telegram",
+    feature = "channel-line",
+    feature = "channel-wechat",
+    feature = "whatsapp-web",
+    test
+))]
+pub(crate) async fn persist_external_peer_checked(
+    persist: Option<&LiveConfigAuthority>,
+    channel_type: &str,
+    alias: &str,
+    identity: &str,
+    match_fn: impl Fn(&str, &str) -> bool,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
+    precondition: impl FnOnce(&Config) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
 
@@ -320,54 +384,64 @@ pub(crate) async fn persist_external_peer_with_cancellation(
         );
         return Ok(());
     };
-    let config_write_lock = authority.config_write_lock();
-    let _config_write_guard = match cancellation {
+    let commit = match cancellation {
         Some(cancel) => {
-            let guard = tokio::select! {
+            let commit = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => anyhow::bail!("pairing listener retired before persistence"),
-                guard = config_write_lock.lock() => guard,
+                commit = authority.begin_config_commit() => commit,
             };
-            // Gateway generation retirement holds this same lock. Logout/drop
+            // The config commit holds writer serialization. Logout/drop
             // only stops admission; an already-admitted save must finish.
             anyhow::ensure!(
                 !cancel.is_cancelled(),
                 "pairing listener retired before persistence"
             );
-            guard
+            commit
         }
-        None => config_write_lock.lock().await,
-    };
-    let config = authority.config();
-    let mut staged = config.read().clone();
-    // Standalone compatibility handles can predate the persisted peer policy.
-    // Refresh it under the writer before checking denies or choosing a group.
-    if let Some(persisted) =
-        zeroclaw_config::schema::persisted_peer_groups(&staged.config_path).await?
-    {
-        staged.peer_groups = persisted;
+        None => authority.begin_config_commit().await,
     }
-    if merge_external_peer(&mut staged, channel_type, alias, identity, &match_fn)?.is_none() {
+    .with_context(|| format!("Failed to admit the {channel_type} peer config commit"))?;
+    let mut snapshot = commit.current_config();
+    // Compatibility authorities can predate persisted policy. Refresh it
+    // under the shared writer before checking denies or choosing a group.
+    if let Some(persisted) =
+        zeroclaw_config::schema::persisted_peer_groups(&snapshot.config_path).await?
+    {
+        snapshot.peer_groups = persisted;
+    }
+    precondition(&snapshot)?;
+    if merge_external_peer(&mut snapshot, channel_type, alias, identity, &match_fn)?.is_none() {
         return Ok(());
     }
-    // Incremental: only `peer_groups` is applied onto the current on-disk
-    // document, so the rest of this snapshot — which is still whatever this
-    // handle last saw — cannot drop another writer's keys. The refresh above is
-    // what makes this sufficient; on its own it would still rewrite the policy
-    // table from stale state.
-    staged.mark_dirty("peer_groups");
-    staged
-        .save_dirty()
-        .await
-        .with_context(|| format!("Failed to persist {channel_type} peer to config.toml"))?;
-    config.write().peer_groups = staged.peer_groups;
+    // Incremental peer-policy persistence preserves unrelated keys written
+    // through another compatibility authority.
+    snapshot.mark_dirty("peer_groups");
+    // Checked revision before the irreversible save.
+    let revision = commit
+        .next_revision()
+        .with_context(|| format!("Failed to allocate a revision for the {channel_type} peer"))?;
+    let persist_channel_type = channel_type.to_string();
+    let task =
+        zeroclaw_runtime::live_config_authority::spawn_agent_lifecycle_job(Box::pin(async move {
+            snapshot.save_dirty().await.with_context(|| {
+                format!("Failed to persist {persist_channel_type} peer to config.toml")
+            })?;
+            // Publish the committed snapshot so the runtime reader sees the
+            // new peer without a reload.
+            commit
+                .publish(revision, snapshot)
+                .with_context(|| "Failed to publish the paired identity to the live config")?;
+            Ok::<(), anyhow::Error>(())
+        }));
+    task.await
+        .with_context(|| "Paired-identity persistence task failed")??;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     /// Stands in for a channel whose identities are compared verbatim, for the
     /// group-selection tests where the matcher is not what is under test.
@@ -814,6 +888,118 @@ mod tests {
         );
     }
 
+    /// The V1/V2 migration folds a channel's old allowlist into a group under
+    /// the conventional key that grants the whole channel type
+    /// (`[peer_groups.telegram_default]` with `channel = "telegram"`). The
+    /// next peer on that channel was refused because the name was taken. The
+    /// group stays as it is, so everyone it admits keeps access on every
+    /// instance of the type, and the new peer gets a group of its own, scoped
+    /// to the instance it paired with, under a key no other group uses.
+    #[test]
+    fn merge_grants_beside_a_type_wide_group_that_holds_the_conventional_key() {
+        use zeroclaw_config::multi_agent::{AgentAlias, PeerGroupConfig, PeerUsername};
+        use zeroclaw_config::providers::ChannelRef;
+
+        fn peers(config: &Config, key: &str) -> Vec<String> {
+            config.peer_groups[key]
+                .external_peers
+                .iter()
+                .map(|peer| peer.as_str().to_string())
+                .collect()
+        }
+
+        let mut config = config_with_whatsapp("admin");
+        config.channels.whatsapp.insert(
+            "ops".to_string(),
+            zeroclaw_config::schema::WhatsAppConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        let migrated = PeerGroupConfig {
+            channel: ChannelRef::new("whatsapp".to_string()),
+            agents: vec![AgentAlias::new("default".to_string())],
+            external_peers: vec![PeerUsername::new("+15550000000".to_string())],
+            ..Default::default()
+        };
+        config
+            .peer_groups
+            .insert("whatsapp_admin".to_string(), migrated.clone());
+        let before = config.clone();
+
+        let key = merge_external_peer(&mut config, "whatsapp", "admin", "+15551234567", exact)
+            .expect("a type-wide group under the conventional key does not block the grant");
+        assert_eq!(key.as_deref(), Some("paired_whatsapp_admin"));
+        let mut again = before.clone();
+        assert_eq!(
+            merge_external_peer(&mut again, "whatsapp", "admin", "+15551234567", exact).unwrap(),
+            key,
+            "the same inputs choose the same key"
+        );
+        assert_eq!(
+            toml::Value::try_from(&config.peer_groups["whatsapp_admin"]).unwrap(),
+            toml::Value::try_from(&migrated).unwrap(),
+            "the migrated group is left exactly as it was"
+        );
+        let added = &config.peer_groups["paired_whatsapp_admin"];
+        assert_eq!(added.channel.as_str(), "whatsapp.admin");
+        assert!(added.agents.is_empty() && added.ignore.is_empty());
+        assert!(!added.admin_for_agent_scope);
+        assert_eq!(
+            peers(&config, "paired_whatsapp_admin"),
+            vec!["+15551234567"]
+        );
+        assert_eq!(
+            config.channel_external_peers("whatsapp", "admin"),
+            vec!["+15550000000", "+15551234567"],
+            "the paired instance admits the migrated peer and the new one"
+        );
+        assert_eq!(
+            config.channel_external_peers("whatsapp", "ops"),
+            vec!["+15550000000"],
+            "the new peer is admitted on the instance it paired with and nowhere else"
+        );
+
+        // The next peer joins the group the first one created.
+        assert_eq!(
+            merge_external_peer(&mut config, "whatsapp", "admin", "+15559876543", exact)
+                .unwrap()
+                .as_deref(),
+            Some("paired_whatsapp_admin")
+        );
+        assert_eq!(config.peer_groups.len(), 2);
+        assert_eq!(
+            peers(&config, "paired_whatsapp_admin"),
+            vec!["+15551234567", "+15559876543"]
+        );
+
+        // A group of another instance already under that key keeps it; the
+        // grant takes the next key nobody uses.
+        let mut taken = before;
+        let other = PeerGroupConfig {
+            channel: ChannelRef::new("whatsapp.ops".to_string()),
+            external_peers: vec![PeerUsername::new("+15557777777".to_string())],
+            ..Default::default()
+        };
+        taken
+            .peer_groups
+            .insert("paired_whatsapp_admin".to_string(), other.clone());
+        assert_eq!(
+            merge_external_peer(&mut taken, "whatsapp", "admin", "+15551234567", exact)
+                .unwrap()
+                .as_deref(),
+            Some("paired_whatsapp_admin_2")
+        );
+        assert_eq!(
+            toml::Value::try_from(&taken.peer_groups["paired_whatsapp_admin"]).unwrap(),
+            toml::Value::try_from(&other).unwrap()
+        );
+        assert_eq!(
+            taken.channel_external_peers("whatsapp", "ops"),
+            vec!["+15550000000", "+15557777777"]
+        );
+    }
+
     #[cfg(any(feature = "channel-wechat", feature = "whatsapp-web"))]
     #[tokio::test]
     async fn persist_without_handle_warns_and_returns_ok() {
@@ -831,8 +1017,8 @@ mod tests {
         config.config_path = temp.path().join("config.toml");
         config.data_dir = temp.path().join("data");
         let authority = LiveConfigAuthority::new(config);
-        let config_write_lock = authority.config_write_lock();
-        let guard = config_write_lock.lock().await;
+        let initial_revision = authority.published_revision();
+        let guard = authority.begin_config_commit().await.unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
         let listener_guard = cancel.clone().drop_guard();
         let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel();
@@ -890,7 +1076,8 @@ mod tests {
         )
         .await
         .expect_err("late callback cannot write after retirement");
-        assert!(authority.config().read().peer_groups.is_empty());
+        assert!(authority.snapshot_config().peer_groups.is_empty());
+        assert_eq!(authority.published_revision(), initial_revision);
         assert!(!temp.path().join("config.toml").exists());
 
         let active = tokio_util::sync::CancellationToken::new();
@@ -906,8 +1093,7 @@ mod tests {
         .expect("replacement listener can persist its own pairing");
         assert_eq!(
             authority
-                .config()
-                .read()
+                .snapshot_config()
                 .channel_external_peers("whatsapp", "admin"),
             vec!["+15551234567".to_string()]
         );
@@ -936,7 +1122,7 @@ mod tests {
 
         assert!(
             authority
-                .config()
+                .live_handle()
                 .read()
                 .channel_external_peers("whatsapp", "admin")
                 .is_empty()
@@ -964,8 +1150,8 @@ mod tests {
         let config_path = blocker.join("config.toml");
         let mut config = config_with_whatsapp("admin");
         config.config_path = config_path.clone();
-        let shared = Arc::new(parking_lot::RwLock::new(config));
-        let authority = LiveConfigAuthority::from_config(Arc::clone(&shared));
+        let authority = LiveConfigAuthority::new(config);
+        let shared = authority.live_handle();
 
         let first =
             persist_external_peer(Some(&authority), "whatsapp", "admin", "+15551234567", exact)
@@ -1001,7 +1187,9 @@ mod tests {
         // Repointed at a writable path the same call succeeds, so the two
         // failures above came from the unwritable location and not from a
         // writer that could never have persisted anything.
-        shared.write().config_path = dir.path().join("config.toml");
+        let mut writable = authority.snapshot_config();
+        writable.config_path = dir.path().join("config.toml");
+        authority.publish_for_test(writable);
         persist_external_peer(Some(&authority), "whatsapp", "admin", "+15551234567", exact)
             .await
             .expect("the retry persists once the path is writable");
@@ -1073,10 +1261,8 @@ mod tests {
         let mut config = config_with_whatsapp("admin");
         config.config_path = config_path.clone();
         config.save().await.expect("seed the config file");
-        let shared = Arc::new(parking_lot::RwLock::new(config));
-        let authority = LiveConfigAuthority::from_config(Arc::clone(&shared));
-
-        let guard = authority.config_write_lock().lock_owned().await;
+        let authority = LiveConfigAuthority::new(config);
+        let guard = authority.begin_config_commit().await.unwrap();
 
         let pairing = {
             let authority = authority.clone();
@@ -1095,21 +1281,22 @@ mod tests {
             "pairing must not run its transaction while another writer holds the lock"
         );
 
-        // The competing writer, in the shape the gateway uses: mutate the live
-        // config, then save the whole snapshot.
-        {
-            let mut cfg = shared.write();
-            cfg.peer_groups.insert(
-                "whatsapp_admin_denies".to_string(),
-                PeerGroupConfig {
-                    channel: ChannelRef::new("whatsapp.admin".to_string()),
-                    ignore: vec![PeerUsername::new("+15559999999".to_string())],
-                    ..Default::default()
-                },
-            );
-        }
-        let competing = shared.read().clone();
-        competing.save().await.expect("the competing save lands");
+        // The competing writer persists and publishes under one admitted commit.
+        let mut competing = guard.current_config();
+        competing.peer_groups.insert(
+            "whatsapp_admin_denies".to_string(),
+            PeerGroupConfig {
+                channel: ChannelRef::new("whatsapp.admin".to_string()),
+                ignore: vec![PeerUsername::new("+15559999999".to_string())],
+                ..Default::default()
+            },
+        );
+        let revision = guard.next_revision().unwrap();
+        competing
+            .force_save()
+            .await
+            .expect("the competing save lands");
+        guard.publish(revision, competing).unwrap();
 
         drop(guard);
         pairing
@@ -1141,7 +1328,7 @@ mod tests {
     /// operator had already saved.
     ///
     /// `a_competing_ignore_survives_a_pairing_write` cannot catch this: both of
-    /// its writers share one `Arc<RwLock<Config>>`, so pairing's snapshot sees
+    /// its writers share one read-only live handle, so pairing's snapshot sees
     /// the deny for free. Here the channel handle never sees it, and the repair
     /// has to come from re-reading the persisted policy under the lock.
     #[tokio::test]
@@ -1159,8 +1346,8 @@ mod tests {
         // Independent compatibility snapshots over one file, used sequentially.
         // Daemon writers instead share one live-config authority.
         let mut gateway = seed.clone();
-        let channel = Arc::new(parking_lot::RwLock::new(seed.clone()));
-        let channel_authority = LiveConfigAuthority::from_config(Arc::clone(&channel));
+        let channel_authority = LiveConfigAuthority::new(seed.clone());
+        let channel = channel_authority.live_handle();
 
         // The operator denies an account through the gateway and it lands.
         gateway.peer_groups.insert(
@@ -1171,7 +1358,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        gateway.save().await.expect("the deny save lands");
+        gateway.force_save().await.expect("the deny save lands");
 
         // The channel handle is stale, which is the whole point.
         assert!(
@@ -1242,8 +1429,8 @@ mod tests {
 
         // Sequential compatibility snapshots, not separate daemon authorities.
         let mut gateway = seed.clone();
-        let channel = Arc::new(parking_lot::RwLock::new(seed.clone()));
-        let channel_authority = LiveConfigAuthority::from_config(Arc::clone(&channel));
+        let channel_authority = LiveConfigAuthority::new(seed.clone());
+        let channel = channel_authority.live_handle();
 
         // A second channel instance is configured through the gateway, outside
         // `peer_groups` entirely.
@@ -1254,7 +1441,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        gateway.save().await.expect("the gateway save lands");
+        gateway.force_save().await.expect("the gateway save lands");
 
         assert!(
             !channel.read().channels.whatsapp.contains_key("ops"),
@@ -1307,10 +1494,8 @@ mod tests {
         let mut config = config_with_whatsapp("admin");
         config.config_path = config_path.clone();
         config.save().await.expect("seed the config file");
-        let shared = Arc::new(parking_lot::RwLock::new(config));
-        let authority = LiveConfigAuthority::from_config(Arc::clone(&shared));
-
-        let guard = authority.config_write_lock().lock_owned().await;
+        let authority = LiveConfigAuthority::new(config);
+        let guard = authority.begin_config_commit().await.unwrap();
 
         let pairing = {
             let authority = authority.clone();
@@ -1323,21 +1508,21 @@ mod tests {
             tokio::task::yield_now().await;
         }
 
-        {
-            let mut cfg = shared.write();
-            cfg.peer_groups.insert(
-                "whatsapp_admin_denies".to_string(),
-                PeerGroupConfig {
-                    channel: ChannelRef::new("whatsapp.admin".to_string()),
-                    ignore: vec![PeerUsername::new("+15551234567".to_string())],
-                    ..Default::default()
-                },
-            );
-        }
-        // Bound before the await: a `parking_lot` read guard must not be held
-        // across one.
-        let competing = shared.read().clone();
-        competing.save().await.expect("the competing save lands");
+        let mut competing = guard.current_config();
+        competing.peer_groups.insert(
+            "whatsapp_admin_denies".to_string(),
+            PeerGroupConfig {
+                channel: ChannelRef::new("whatsapp.admin".to_string()),
+                ignore: vec![PeerUsername::new("+15551234567".to_string())],
+                ..Default::default()
+            },
+        );
+        let revision = guard.next_revision().unwrap();
+        competing
+            .force_save()
+            .await
+            .expect("the competing save lands");
+        guard.publish(revision, competing).unwrap();
 
         drop(guard);
         let err = pairing
@@ -1366,8 +1551,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config = config_with_whatsapp("admin");
         config.config_path = dir.path().join("config.toml");
-        let shared = Arc::new(parking_lot::RwLock::new(config));
-        let authority = LiveConfigAuthority::from_config(Arc::clone(&shared));
+        let authority = LiveConfigAuthority::new(config);
+        let shared = authority.live_handle();
 
         persist_external_peer(Some(&authority), "whatsapp", "admin", "+15551234567", exact)
             .await
@@ -1378,5 +1563,134 @@ mod tests {
             vec!["+15551234567".to_string()],
             "the live config carries the grant once the save succeeded"
         );
+    }
+
+    /// Discord and Telegram in a file of `schema`, each with or without an
+    /// allowlist of its own. A V1 or V2 file keeps its allowlists on the
+    /// channels. A current file holds the groups the migration derives from
+    /// them, and a second Telegram instance.
+    fn file_with_two_channels(schema: u32, discord_peers: bool, telegram_peers: bool) -> String {
+        let discord_allow = if discord_peers {
+            "allowed_users = ['111', '222']\n"
+        } else {
+            ""
+        };
+        let telegram_allow = if telegram_peers {
+            "allowed_users = ['333']\n"
+        } else {
+            ""
+        };
+        match schema {
+            1 => format!(
+                "schema_version = 1\n\n[channels_config.discord]\nenabled = true\n\
+                 bot_token = 'demo'\nguild_id = '123'\n{discord_allow}\n\
+                 [channels_config.telegram]\nenabled = true\nbot_token = 'demo'\n{telegram_allow}"
+            ),
+            2 => format!(
+                "schema_version = 2\n\n[channels.discord]\nenabled = true\n\
+                 bot_token = 'demo'\nguild_id = '123'\n{discord_allow}\n\
+                 [channels.telegram]\nenabled = true\nbot_token = 'demo'\n{telegram_allow}"
+            ),
+            _ => {
+                let mut raw = format!(
+                    "schema_version = {}\n\n[channels.discord.default]\nenabled = true\n\
+                     bot_token = 'demo'\nguild_ids = ['123']\n\n\
+                     [channels.telegram.default]\nenabled = true\nbot_token = 'demo'\n\n\
+                     [channels.telegram.work]\nenabled = true\nbot_token = 'demo'\n",
+                    zeroclaw_config::migration::CURRENT_SCHEMA_VERSION
+                );
+                if discord_peers {
+                    raw.push_str(
+                        "\n[peer_groups.discord_default]\nchannel = 'discord'\n\
+                         agents = ['default']\nexternal_peers = ['111', '222']\n",
+                    );
+                }
+                if telegram_peers {
+                    raw.push_str(
+                        "\n[peer_groups.telegram_default]\nchannel = 'telegram'\n\
+                         agents = ['default']\nexternal_peers = ['333']\n",
+                    );
+                }
+                raw
+            }
+        }
+    }
+
+    /// Pairing on a channel of an upgraded file. Nobody already allowed may
+    /// lose access, nobody's access may get wider, and the new peer is
+    /// allowed on exactly the instance it paired with: after each pairing the
+    /// written file is loaded again and every channel instance must admit
+    /// exactly the expected peers. The live config must agree.
+    ///
+    /// The migration names the group it derives from Telegram's old allowlist
+    /// `telegram_default` and binds it to the whole type. Pairing then found
+    /// that name taken by a group that is not the instance's own and refused,
+    /// so the first new peer on such a channel could not be added at all.
+    #[tokio::test]
+    async fn pairing_on_an_upgraded_channel_keeps_every_grant_and_scopes_the_new_peer() {
+        for schema in [1, 2, zeroclaw_config::migration::CURRENT_SCHEMA_VERSION] {
+            for discord_peers in [false, true] {
+                for telegram_peers in [false, true] {
+                    let case = format!(
+                        "schema {schema}, Discord allowlist {discord_peers}, \
+                         Telegram allowlist {telegram_peers}"
+                    );
+                    let raw = file_with_two_channels(schema, discord_peers, telegram_peers);
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let config_path = dir.path().join("config.toml");
+                    std::fs::write(&config_path, &raw).unwrap();
+                    let mut live = zeroclaw_config::migration::migrate_to_current(&raw)
+                        .unwrap_or_else(|err| panic!("{case}: the fixture loads: {err:#}"));
+                    live.config_path = config_path.clone();
+                    live.loaded_from = Some(config_path.clone());
+                    live.secrets.encrypt = false;
+                    let authority = LiveConfigAuthority::new(live);
+
+                    let type_wide: Vec<String> = if telegram_peers {
+                        vec!["333".to_string()]
+                    } else {
+                        Vec::new()
+                    };
+                    let discord: Vec<String> = if discord_peers {
+                        vec!["111".to_string(), "222".to_string()]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut telegram_default = type_wide.clone();
+                    for peer in ["444", "555"] {
+                        persist_external_peer(Some(&authority), "telegram", "default", peer, exact)
+                            .await
+                            .unwrap_or_else(|err| panic!("{case}: pairing {peer}: {err:#}"));
+                        telegram_default.push(peer.to_string());
+
+                        let written = std::fs::read_to_string(&config_path).unwrap();
+                        let reloaded = zeroclaw_config::migration::migrate_to_current(&written)
+                            .unwrap_or_else(|err| {
+                                panic!("{case}: the file reloads after {peer}: {err:#}\n{written}")
+                            });
+                        let live = authority.live_handle().snapshot();
+                        for (view, config) in [("config.toml", &reloaded), ("live", &live)] {
+                            assert_eq!(
+                                config.channel_external_peers("telegram", "default"),
+                                telegram_default,
+                                "{case}, {view} after {peer}: telegram.default\n{written}"
+                            );
+                            assert_eq!(
+                                config.channel_external_peers("discord", "default"),
+                                discord,
+                                "{case}, {view} after {peer}: discord.default\n{written}"
+                            );
+                            if schema == zeroclaw_config::migration::CURRENT_SCHEMA_VERSION {
+                                assert_eq!(
+                                    config.channel_external_peers("telegram", "work"),
+                                    type_wide,
+                                    "{case}, {view} after {peer}: telegram.work\n{written}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

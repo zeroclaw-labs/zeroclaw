@@ -12,7 +12,9 @@ use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
 use zeroclaw_config::paths::{normalize_lexical, resolve_under};
+#[cfg(test)]
 use zeroclaw_config::schema::Config;
+use zeroclaw_config::schema::WeChatTextFormat;
 use zeroclaw_runtime::i18n;
 use zeroclaw_runtime::security::pairing::PairingGuard;
 
@@ -82,6 +84,8 @@ const UPLOAD_MEDIA_TYPE_FILE: u32 = 3;
 
 /// Shared max size for inbound/outbound media handling.
 const WECHAT_MEDIA_MAX_BYTES: u64 = 100 * 1024 * 1024;
+/// Cap on the error body echoed back when a remote attachment download fails.
+const WECHAT_ERROR_BODY_MAX_BYTES: u64 = 4 * 1024;
 
 type Aes128EcbEnc = ecb::Encryptor<aes::Aes128>;
 type Aes128EcbDec = ecb::Decryptor<aes::Aes128>;
@@ -325,7 +329,9 @@ fn infer_attachment_kind_from_target(target: &str) -> Option<WeChatAttachmentKin
     }
 }
 
-fn find_matching_close(s: &str) -> Option<usize> {
+/// Split the text after an opening `[` at its matching `]`, handling nested
+/// brackets. Returns the text inside and the text after the `]`.
+fn split_at_matching_close(s: &str) -> Option<(&str, &str)> {
     let mut depth = 1usize;
     for (i, ch) in s.char_indices() {
         match ch {
@@ -333,7 +339,8 @@ fn find_matching_close(s: &str) -> Option<usize> {
             ']' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(i);
+                    let (inner, closing) = s.split_at_checked(i)?;
+                    return Some((inner, closing.strip_prefix(']')?));
                 }
             }
             _ => {}
@@ -345,24 +352,17 @@ fn find_matching_close(s: &str) -> Option<usize> {
 fn parse_attachment_markers(message: &str) -> (String, Vec<WeChatAttachment>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0usize;
+    let mut rest = message;
 
-    while cursor < message.len() {
-        let Some(open_rel) = message[cursor..].find('[') else {
-            cleaned.push_str(&message[cursor..]);
+    while let Some((before, after_open)) = rest.split_once('[') {
+        cleaned.push_str(before);
+
+        let Some((marker, after_close)) = split_at_matching_close(after_open) else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
+            rest = "";
             break;
         };
-
-        let open = cursor + open_rel;
-        cleaned.push_str(&message[cursor..open]);
-
-        let Some(close_rel) = find_matching_close(&message[open + 1..]) else {
-            cleaned.push_str(&message[open..]);
-            break;
-        };
-
-        let close = open + 1 + close_rel;
-        let marker = &message[open + 1..close];
 
         let parsed = marker.split_once(':').and_then(|(kind, target)| {
             let kind = WeChatAttachmentKind::from_marker(kind)?;
@@ -379,11 +379,14 @@ fn parse_attachment_markers(message: &str) -> (String, Vec<WeChatAttachment>) {
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&message[open..=close]);
+            cleaned.push('[');
+            cleaned.push_str(marker);
+            cleaned.push(']');
         }
 
-        cursor = close + 1;
+        rest = after_close;
     }
+    cleaned.push_str(rest);
 
     (cleaned.trim().to_string(), attachments)
 }
@@ -717,13 +720,18 @@ pub struct WeChatChannel {
     account_id: RwLock<Option<String>>,
     /// API base URL.
     api_base_url: String,
+    /// Resolves the outgoing text encoding mode from canonical configuration.
+    /// Legacy/test constructors provide a fixed-value resolver; daemon-managed
+    /// channels use the live config resolver so published changes apply without
+    /// rebuilding the channel handle.
+    text_format_resolver: Arc<dyn Fn() -> WeChatTextFormat + Send + Sync>,
     /// CDN base URL.
     cdn_base_url: String,
     /// The alias key under `[channels.wechat.<alias>]` this handle is
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     persist: Option<zeroclaw_runtime::LiveConfigAuthority>,
     /// Pairing guard for /bind flow.
@@ -995,6 +1003,42 @@ impl WeChatChannel {
         cdn_base_url: Option<String>,
         state_dir: Option<PathBuf>,
     ) -> anyhow::Result<Self> {
+        Self::new_with_text_format(
+            alias,
+            peer_resolver,
+            api_base_url,
+            cdn_base_url,
+            state_dir,
+            WeChatTextFormat::default(),
+        )
+    }
+
+    pub fn new_with_text_format(
+        alias: impl Into<String>,
+        peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+        api_base_url: Option<String>,
+        cdn_base_url: Option<String>,
+        state_dir: Option<PathBuf>,
+        text_format: WeChatTextFormat,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_text_format_resolver(
+            alias,
+            peer_resolver,
+            api_base_url,
+            cdn_base_url,
+            state_dir,
+            Arc::new(move || text_format),
+        )
+    }
+
+    pub fn new_with_text_format_resolver(
+        alias: impl Into<String>,
+        peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+        api_base_url: Option<String>,
+        cdn_base_url: Option<String>,
+        state_dir: Option<PathBuf>,
+        text_format_resolver: Arc<dyn Fn() -> WeChatTextFormat + Send + Sync>,
+    ) -> anyhow::Result<Self> {
         let api_base_url = https_base_url("api_base_url", api_base_url, DEFAULT_API_BASE_URL)?;
         let cdn_base_url = https_base_url("cdn_base_url", cdn_base_url, CDN_BASE_URL)?;
 
@@ -1049,6 +1093,7 @@ impl WeChatChannel {
             bot_token: RwLock::new(None),
             account_id: RwLock::new(None),
             api_base_url,
+            text_format_resolver,
             cdn_base_url,
             alias,
             peer_resolver,
@@ -1071,15 +1116,6 @@ impl WeChatChannel {
 
     pub fn with_workspace_dir(mut self, dir: PathBuf) -> Self {
         self.workspace_dir = Some(dir);
-        self
-    }
-
-    /// Wire a config handle so `persist_allowed_identity` can write a paired
-    /// user into `peer_groups` and save. Standalone callers get a local
-    /// mutation witness; supervised callers use
-    /// [`Self::with_persistence_authority`] to share the daemon witness.
-    pub fn with_persistence(mut self, config: Arc<parking_lot::RwLock<Config>>) -> Self {
-        self.persist = Some(zeroclaw_runtime::LiveConfigAuthority::from_config(config));
         self
     }
 
@@ -1320,7 +1356,7 @@ impl WeChatChannel {
     ///
     /// Asked before the pairing transition, because pairing consumes the one-time code.
     fn pairing_deny_conflict(&self, identity: &str) -> Option<String> {
-        let config = self.persist.as_ref()?.config();
+        let config = self.persist.as_ref()?.live_handle();
         let cfg = config.read();
         crate::identity_persist::external_peer_deny_conflict(
             &cfg,
@@ -1623,7 +1659,10 @@ impl WeChatChannel {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = crate::util::read_response_body_truncated(resp, WECHAT_ERROR_BODY_MAX_BYTES)
+                .await
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
             anyhow::bail!("attachment download failed ({status}): {body}");
         }
 
@@ -1641,9 +1680,9 @@ impl WeChatChannel {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
-        let bytes = resp.bytes().await?.to_vec();
-
-        if bytes.len() as u64 > WECHAT_MEDIA_MAX_BYTES {
+        let (bytes, oversized) =
+            crate::util::read_response_body_capped(resp, WECHAT_MEDIA_MAX_BYTES).await?;
+        if oversized {
             anyhow::bail!(
                 "attachment exceeds {} MB limit",
                 WECHAT_MEDIA_MAX_BYTES / (1024 * 1024)
@@ -2480,7 +2519,12 @@ impl WeChatChannel {
             to,
             vec![serde_json::json!({
                 "type": ITEM_TYPE_TEXT,
-                "text_item": { "text": markdown_to_plain_text(text) }
+                "text_item": {
+                    "text": match (self.text_format_resolver)() {
+                        WeChatTextFormat::Plain => markdown_to_plain_text(text),
+                        WeChatTextFormat::Native => text.to_string(),
+                    }
+                }
             })],
             context_token,
         )
@@ -3554,11 +3598,8 @@ mod tests {
         .with_persistence_authority(authority.clone());
         let stored = channel.persist.as_ref().expect("authority is stored");
 
-        assert!(Arc::ptr_eq(&authority.config(), &stored.config()));
-        assert!(Arc::ptr_eq(
-            &authority.config_write_lock(),
-            &stored.config_write_lock()
-        ));
+        assert!(authority.live_handle().same_storage(&stored.live_handle()));
+        assert_eq!(authority.config_epoch(), stored.config_epoch());
     }
 
     fn test_wechat_channel_for_api(api_base_url: String, state_dir: &Path) -> WeChatChannel {
@@ -3995,7 +4036,7 @@ mod tests {
                 Some(state_dir.path().to_path_buf()),
             )
             .expect("channel builds")
-            .with_persistence(Arc::new(parking_lot::RwLock::new(config)));
+            .with_persistence_authority(zeroclaw_runtime::LiveConfigAuthority::new(config));
             channel.api_base_url = server.uri();
             *channel.bot_token.write().unwrap() = Some("test-token".into());
             channel
@@ -4074,7 +4115,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let config = Arc::new(parking_lot::RwLock::new(config));
+        let authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
 
         let mut ch = WeChatChannel::new(
             "admin",
@@ -4084,7 +4125,7 @@ mod tests {
             Some(state_dir.path().to_path_buf()),
         )
         .expect("channel builds")
-        .with_persistence(Arc::clone(&config));
+        .with_persistence_authority(authority.clone());
         ch.api_base_url = server.uri();
         *ch.bot_token.write().unwrap() = Some("test-token".into());
 
@@ -4121,7 +4162,7 @@ mod tests {
             Some("/tmp/test-wechat".into()),
         )
         .unwrap();
-        // No `.with_persistence(...)` wired — should not panic, returns Ok(()).
+        // No `.with_persistence_authority(...)` wired — should not panic, returns Ok(()).
         let result = ch.persist_allowed_identity("user_xyz@im.wechat").await;
         assert!(result.is_ok());
     }
@@ -4470,6 +4511,166 @@ mod tests {
     }
 
     #[test]
+    fn wechat_text_format_deserializes_and_defaults_to_plain() {
+        use zeroclaw_config::schema::WeChatConfig;
+
+        let default: WeChatConfig = toml::from_str("enabled = true").unwrap();
+        assert_eq!(default.text_format, WeChatTextFormat::Plain);
+
+        let plain: WeChatConfig = toml::from_str("text_format = \"plain\"").unwrap();
+        assert_eq!(plain.text_format, WeChatTextFormat::Plain);
+
+        let native: WeChatConfig = toml::from_str("text_format = \"native\"").unwrap();
+        assert_eq!(native.text_format, WeChatTextFormat::Native);
+        assert!(toml::from_str::<WeChatConfig>("text_format = \"unknown\"").is_err());
+    }
+
+    #[tokio::test]
+    async fn send_text_uses_configured_text_format() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ret": 0,
+                "errcode": 0
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let input = concat!(
+            "# Title\n",
+            "**bold** [link](https://example.com)\n",
+            "| Item | Count |\n",
+            "| --- | --- |\n",
+            "| Alpha | 2 |\n",
+            "```text\n",
+            "code-sample\n",
+            "```\n",
+            "**中文** and *强调*\n",
+            "##### Level five\n",
+            "###### Level six\n",
+            "![Synthetic image](https://example.com/fixture.png)",
+        );
+        for text_format in [WeChatTextFormat::Plain, WeChatTextFormat::Native] {
+            let state = tempdir().unwrap();
+            let mut channel = WeChatChannel::new_with_text_format(
+                "wechat_test_alias",
+                Arc::new(|| vec!["*".into()]),
+                None,
+                None,
+                Some(state.path().to_path_buf()),
+                text_format,
+            )
+            .unwrap();
+            channel.api_base_url = server.uri();
+            *channel.bot_token.write().unwrap() = Some("test-token".into());
+
+            channel
+                .send_text("recipient", input, None)
+                .await
+                .expect("mock iLink send should succeed");
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        let texts: Vec<String> = requests
+            .iter()
+            .map(|request| {
+                serde_json::from_slice::<serde_json::Value>(&request.body)
+                    .unwrap()
+                    .get("msg")
+                    .and_then(|msg| msg.get("item_list"))
+                    .and_then(|items| items.get(0))
+                    .and_then(|item| item.get("text_item"))
+                    .and_then(|text_item| text_item.get("text"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+
+        let expected_plain = concat!(
+            "Title\n",
+            "bold link\n",
+            "Item  Count\n",
+            "Alpha  2\n",
+            "code-sample\n\n",
+            "中文 and 强调\n",
+            "Level five\n",
+            "Level six",
+        );
+        assert_eq!(texts, vec![expected_plain, input]);
+    }
+
+    #[tokio::test]
+    async fn send_text_reads_updated_text_format_from_live_resolver() {
+        use std::sync::RwLock as StdRwLock;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ret": 0,
+                "errcode": 0
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let text_format = Arc::new(StdRwLock::new(WeChatTextFormat::Native));
+        let resolver = {
+            let text_format = Arc::clone(&text_format);
+            Arc::new(move || *text_format.read().unwrap())
+        };
+        let state = tempdir().unwrap();
+        let mut channel = WeChatChannel::new_with_text_format_resolver(
+            "wechat_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            None,
+            None,
+            Some(state.path().to_path_buf()),
+            resolver,
+        )
+        .unwrap();
+        channel.api_base_url = server.uri();
+        *channel.bot_token.write().unwrap() = Some("test-token".into());
+
+        let input = "# Title\n**bold** [link](https://example.com)";
+        channel
+            .send_text("recipient", input, None)
+            .await
+            .expect("native send should succeed");
+        *text_format.write().unwrap() = WeChatTextFormat::Plain;
+        channel
+            .send_text("recipient", input, None)
+            .await
+            .expect("plain send should succeed after live config update");
+
+        let requests = server.received_requests().await.unwrap();
+        let texts: Vec<String> = requests
+            .iter()
+            .map(|request| {
+                serde_json::from_slice::<serde_json::Value>(&request.body)
+                    .unwrap()
+                    .get("msg")
+                    .and_then(|msg| msg.get("item_list"))
+                    .and_then(|items| items.get(0))
+                    .and_then(|item| item.get("text_item"))
+                    .and_then(|item| item.get("text"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(texts, vec![input, "Title\nbold link"]);
+    }
+    #[test]
+
     fn build_base_info_includes_channel_version() {
         let base_info = build_base_info();
         let version = base_info
@@ -4744,7 +4945,11 @@ mod tests {
     fn pairing_wechat_channel_for_mock(
         root: &Path,
         mock_base_url: String,
-    ) -> (WeChatChannel, Arc<parking_lot::RwLock<Config>>, String) {
+    ) -> (
+        WeChatChannel,
+        zeroclaw_config::live::LiveConfigHandle,
+        String,
+    ) {
         let alias = "wechat_test_alias";
         let mut config = Config {
             config_path: root.join("config.toml"),
@@ -4758,7 +4963,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        let config = Arc::new(parking_lot::RwLock::new(config));
+        let authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
+        let config = authority.live_handle();
         let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
             let config = config.clone();
             let alias = alias.to_string();
@@ -4768,7 +4974,7 @@ mod tests {
         let mut channel =
             WeChatChannel::new(alias, peer_resolver, None, None, Some(root.join("state")))
                 .unwrap()
-                .with_persistence(config.clone())
+                .with_persistence_authority(authority)
                 .with_workspace_dir(root.join("workspace"));
         let pairing_code = channel
             .pairing
