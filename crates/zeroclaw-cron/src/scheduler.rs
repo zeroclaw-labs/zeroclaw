@@ -1351,7 +1351,10 @@ async fn execute_and_persist_job(
         return (
             job.id.clone(),
             false,
-            "cron job changed after selection".into(),
+            crate::i18n::get_required_cli_string_with_args(
+                "cron-stale-selection",
+                &[("id", &job.id)],
+            ),
         );
     }
     let started_at = Utc::now();
@@ -4265,6 +4268,41 @@ mod tests {
             assert!(claim_job(&config, &job.id, Utc::now()).unwrap());
             release_job(&config, &job.id).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn stale_claim_at_execution_returns_a_fluent_refusal() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let job = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo before-edit").unwrap();
+        let claims = claim_due_jobs(&config, vec![job.clone()]);
+        assert_eq!(claims.len(), 1);
+        cron::update_job(
+            &config,
+            &job.id,
+            cron::CronJobPatch {
+                command: Some("echo after-edit".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_, success, output) = execute_and_persist_job(
+            &config,
+            &test_security(&config),
+            TEST_AGENT,
+            &job,
+            "stale-claim-test",
+            None,
+            claims[0].token.as_deref(),
+        )
+        .await;
+        assert!(!success);
+        let localized =
+            crate::i18n::get_cli_string_with_args("cron-stale-selection", &[("id", &job.id)])
+                .expect("stale-selection message must exist in Fluent");
+        assert_eq!(output, localized);
+        assert!(output.contains(&job.id));
+        assert!(cron::list_runs(&config, &job.id, 10).unwrap().is_empty());
     }
 
     #[tokio::test]

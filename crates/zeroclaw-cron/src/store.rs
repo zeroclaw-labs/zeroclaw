@@ -1501,20 +1501,28 @@ pub fn record_run(
     })
 }
 
-/// Inside a persist transaction: verify the job row still exists. An
-/// operator's `remove_job` can complete while a manual (or scheduled) run
-/// is still executing; the removal deleted the job AND its history, and a
-/// completion that then persisted its row would resurrect an orphan record
-/// the operator explicitly purged. Deletion wins: the persist fails and
-/// rolls back.
-fn ensure_job_still_exists(conn: &Connection, job_id: &str) -> Result<()> {
-    let present: i64 = conn
-        .prepare("SELECT count(*) FROM cron_jobs WHERE id = ?1")?
-        .query_row(params![job_id], |row| row.get(0))?;
-    if present == 0 {
-        anyhow::bail!("cron job '{job_id}' was removed while its run was executing");
-    }
-    Ok(())
+/// Check the live job inside the same transaction as the completion write.
+/// Removal wins over a late completion, so deleted history cannot reappear.
+/// A transferred declarative row may keep the run in its original owner's
+/// history, but must not receive the old run's summary or schedule changes.
+fn job_accepts_completion(conn: &Connection, job: &CronJob) -> Result<bool> {
+    let (source, owner): (Option<String>, Option<String>) = match conn.query_row(
+        "SELECT source, agent_alias FROM cron_jobs WHERE id = ?1",
+        [&job.id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ) {
+        Ok(values) => values,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            anyhow::bail!(
+                "cron job '{}' was removed while its run was executing",
+                job.id
+            );
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let source = source.as_deref().unwrap_or("imperative");
+    Ok((source != "declarative" && job.source != "declarative")
+        || (source == job.source && owner.as_deref().unwrap_or("").trim() == job.agent_alias))
 }
 
 pub fn persist_manual_run_result(
@@ -1533,7 +1541,7 @@ pub fn persist_manual_run_result(
     with_initialized_connection(config, |conn| {
         let tx = conn.unchecked_transaction()?;
 
-        ensure_job_still_exists(&tx, &job.id)?;
+        let update_job = job_accepts_completion(&tx, job)?;
 
         insert_run_and_prune(
             &tx,
@@ -1548,13 +1556,15 @@ pub fn persist_manual_run_result(
             duration_ms,
         )?;
 
-        apply_last_run_state(
-            &tx,
-            &job.id,
-            finished_at,
-            status,
-            bounded_output.as_deref().unwrap_or(""),
-        )?;
+        if update_job {
+            apply_last_run_state(
+                &tx,
+                &job.id,
+                finished_at,
+                status,
+                bounded_output.as_deref().unwrap_or(""),
+            )?;
+        }
 
         tx.commit()
             .context("Failed to commit manual cron run result transaction")?;
@@ -1584,7 +1594,7 @@ pub fn persist_run_result(
     with_initialized_connection(config, |conn| {
         let tx = conn.unchecked_transaction()?;
 
-        ensure_job_still_exists(&tx, &job.id)?;
+        let update_job = job_accepts_completion(&tx, job)?;
 
         insert_run_and_prune(
             &tx,
@@ -1599,14 +1609,16 @@ pub fn persist_run_result(
             duration_ms,
         )?;
 
-        apply_run_completion_state(
-            &tx,
-            job,
-            job_state_at,
-            status,
-            bounded_output.as_deref(),
-            action,
-        )?;
+        if update_job {
+            apply_run_completion_state(
+                &tx,
+                job,
+                job_state_at,
+                status,
+                bounded_output.as_deref(),
+                action,
+            )?;
+        }
 
         tx.commit()
             .context("Failed to commit cron run result transaction")?;
@@ -1623,7 +1635,12 @@ pub fn persist_run_completion_state(
     action: RunCompletionAction,
 ) -> Result<()> {
     with_initialized_connection(config, |conn| {
-        apply_run_completion_state(conn, job, job_state_at, status, output, action)
+        let tx = conn.unchecked_transaction()?;
+        if job_accepts_completion(&tx, job)? {
+            apply_run_completion_state(&tx, job, job_state_at, status, output, action)?;
+        }
+        tx.commit()
+            .context("Failed to commit cron completion state")
     })
 }
 
@@ -2243,11 +2260,8 @@ pub fn sync_declarative_jobs(
                 .map(|c| c > 0)?;
 
             if exists {
-                // A declaration can move to a new configured owner while the
-                // old owner remains enabled. Repoint the live row atomically
-                // with its new receipt; otherwise
-                // scoped reads, mutations and deletion would disagree with
-                // the authority used by scheduler execution.
+                // Repoint the live row and its receipt together so scoped
+                // reads and writes agree with scheduler admission.
                 if let Some(owner) = config.agent_for_cron_job(id) {
                     let previous: Option<String> = tx.query_row(
                         "SELECT agent_alias FROM cron_jobs WHERE id = ?1",
@@ -2255,12 +2269,14 @@ pub fn sync_declarative_jobs(
                         |row| row.get(0),
                     )?;
                     if previous.as_deref() != Some(owner) {
-                        // Repoint live ownership, but never transfer past run
-                        // history: it can contain another agent's private data.
-                        // Legacy ownerless history stays quarantined rather than
-                        // being granted to a newly assigned owner.
+                        // The last-run fields are visible in the new owner's
+                        // listing. Clear them in the same write as the transfer;
+                        // run history keeps its separately recorded owner.
                         tx.execute(
-                            "UPDATE cron_jobs SET agent_alias = ?1 WHERE id = ?2",
+                            "UPDATE cron_jobs
+                             SET agent_alias = ?1, last_run = NULL,
+                                 last_status = NULL, last_output = NULL
+                             WHERE id = ?2",
                             params![owner, id],
                         )?;
                     }
@@ -7435,8 +7451,11 @@ mod tests {
         assert!(!declaration_digest_matches(&changed, &current, Some(&digest)).unwrap());
     }
 
-    #[test]
-    fn declaration_receipt_fences_owner_change_until_reconciled() {
+    #[tokio::test]
+    async fn declaration_receipt_fences_owner_change_until_reconciled() {
+        use std::sync::Arc;
+        use zeroclaw_api::tool::Tool;
+
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp);
         seed_claiming_agent(&mut config, &["receipt"]);
@@ -7445,9 +7464,10 @@ mod tests {
         force_due(&config, "receipt");
         let job = get_job(&config, "receipt").unwrap();
         let now = Utc::now();
-        record_run(
+        let output = "synthetic prior owner's output";
+        persist_manual_run_result(
             &config,
-            "receipt",
+            &job,
             now,
             now,
             "ok",
@@ -7461,10 +7481,16 @@ mod tests {
                 executing_agent: Some("test-agent"),
                 job_source: Some("declarative"),
             },
-            Some("historical"),
+            Some(output),
             0,
         )
         .unwrap();
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        let same_owner = get_job_for_agent(&config, "receipt", "test-agent").unwrap();
+        assert_eq!(same_owner.last_run, Some(now));
+        assert_eq!(same_owner.last_status.as_deref(), Some("ok"));
+        assert_eq!(same_owner.last_output.as_deref(), Some(output));
+
         config
             .agents
             .get_mut("test-agent")
@@ -7489,7 +7515,22 @@ mod tests {
             "next-agent"
         );
         assert!(get_job_for_agent(&config, "receipt", "test-agent").is_err());
-        assert!(get_job_for_agent(&config, "receipt", "next-agent").is_ok());
+        let listing = crate::tools::CronListTool::new(Arc::new(config.clone()), "next-agent")
+            .execute(serde_json::json!({}))
+            .await
+            .unwrap();
+        assert!(listing.success, "{:?}", listing.error);
+        let jobs: Vec<serde_json::Value> = serde_json::from_str(&listing.output).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0]["id"], "receipt");
+        for field in ["last_run", "last_status", "last_output"] {
+            assert_eq!(
+                jobs[0].get(field),
+                Some(&serde_json::Value::Null),
+                "{field}"
+            );
+        }
+        assert!(!listing.output.contains(output));
         assert!(
             list_runs_for_agent(&config, "receipt", "next-agent", 10)
                 .unwrap()
@@ -7500,10 +7541,84 @@ mod tests {
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].executing_agent.as_deref(), Some("test-agent"));
         assert_eq!(history[0].owner_agent.as_deref(), Some("test-agent"));
+        assert_eq!(history[0].output.as_deref(), Some(output));
         assert_eq!(
             due_jobs_for_execution(&config, Utc::now()).unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn late_declarative_completions_do_not_mutate_the_new_owners_job() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        seed_claiming_agent(&mut config, &["transfer"]);
+        config.cron = decls_map(vec![make_shell_decl("transfer", "0 2 * * *", "echo ok")]);
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        let selected = get_job(&config, "transfer").unwrap();
+        config
+            .agents
+            .get_mut("test-agent")
+            .unwrap()
+            .cron_jobs
+            .clear();
+        claim_job_in_config(&mut config, "next-agent", true, &["transfer"]);
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+
+        let now = Utc::now();
+        let outcomes = RunOutcomes {
+            execution: "ok",
+            delivery: "not_required",
+            persistence: "not_bound",
+        };
+        let provenance = RunProvenance {
+            principal: None,
+            executing_agent: Some("test-agent"),
+            job_source: Some("declarative"),
+        };
+        let output = Some("synthetic late output");
+        persist_manual_run_result(
+            &config, &selected, now, now, "ok", outcomes, provenance, output, 0,
+        )
+        .unwrap();
+        persist_run_result(
+            &config,
+            &selected,
+            now,
+            now,
+            now,
+            "ok",
+            outcomes,
+            provenance,
+            output,
+            0,
+            RunCompletionAction::Reschedule,
+        )
+        .unwrap();
+        persist_run_completion_state(
+            &config,
+            &selected,
+            now,
+            "ok",
+            output,
+            RunCompletionAction::Disable,
+        )
+        .unwrap();
+
+        let current = get_job_for_agent(&config, "transfer", "next-agent").unwrap();
+        assert!(current.last_run.is_none());
+        assert!(current.last_status.is_none());
+        assert!(current.last_output.is_none());
+        assert!(current.enabled);
+        assert_eq!(current.next_run, selected.next_run);
+        assert!(
+            list_runs_for_agent(&config, "transfer", "next-agent", 10)
+                .unwrap()
+                .is_empty()
+        );
+        let history = list_runs_for_agent(&config, "transfer", "test-agent", 10).unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|run| run.output.as_deref() == output));
     }
 
     #[test]

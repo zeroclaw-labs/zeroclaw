@@ -1835,6 +1835,7 @@ cron-pre-hook-skip = The scheduled task precondition requested a skip.
 cron-pre-hook-failed = The scheduled task precondition failed.
 cron-pre-hook-truncated = [precondition output truncated]
 cron-manual-unavailable = Scheduled task {$id} is unavailable or already running.
+cron-stale-selection = Scheduled task {$id} changed after selection and was not run.
 cron-agent-job-failed = The scheduled task could not be completed. Please try again or ask an administrator to check the logs.
 
 # Principal-owned delegation
