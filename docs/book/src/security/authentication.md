@@ -706,9 +706,10 @@ Turning it on needs:
 
 - `gateway.require_pairing = true`. With pairing off every dashboard
   route is open to whoever reaches the gateway, so the config is refused.
-  The official Docker image writes `require_pairing = false` into its
-  default config; set it to `true` there, or with
-  `ZEROCLAW_gateway__require_pairing=true`.
+  On a new Docker volume, the initial value comes from the image. On an
+  existing volume or with a mounted config, check the saved value. If
+  pairing is disabled, set `gateway.require_pairing = true` there or set
+  `ZEROCLAW_gateway__require_pairing=true` in the container environment.
 - HTTPS (`[gateway.tls]`, a reverse proxy with
   `trust_forwarded_headers`, or a relay-served dashboard with
   `[relay.dashboard]`, which is relay-terminated: see
@@ -946,8 +947,9 @@ durable owner's plane), so the memory tools and per-turn recall inside a
 scoped session never touch the shared plane. There is no grant that opens
 the shared plane to a scoped session. Private writes pass the same content
 scanning and policy gates as shared writes, and private operations are
-audited with the full scope when memory auditing is enabled. On memory
-backends without principal support
+audited with the full scope when memory auditing is enabled. The audit log
+and events record session and namespace purges as `purge` and single-key
+deletions as `forget`. On memory backends without principal support
 (markdown, lucid, postgres, qdrant today) private memory fails closed with a
 clear denial rather than silently un-scoping, which for a scoped session
 means its memory tools refuse.
