@@ -1651,6 +1651,11 @@ impl FamilyProviderFactory for BedrockModelProviderConfig {
         } else {
             builder
         };
+        let builder = if let Some(t) = opts.provider_timeout_secs {
+            builder.timeout_secs(t)
+        } else {
+            builder
+        };
         Ok(Box::new(builder.build()))
     }
 
@@ -3286,6 +3291,57 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn bedrock_factory_forwards_timeout_secs() -> anyhow::Result<()> {
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/model/test-model/converse"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({
+                        "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                        "stopReason": "end_turn"
+                    }))
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let config = BedrockModelProviderConfig::default();
+        let create_provider = |secs| {
+            let opts = ModelProviderRuntimeOptions {
+                provider_timeout_secs: Some(secs),
+                ..Default::default()
+            };
+            crate::bedrock::TEST_BASE_URL.sync_scope(server.uri(), || {
+                config.create_provider("test", Some("test-token"), None, &opts)
+            })
+        };
+        let configured = create_provider(1)?;
+        let zero = create_provider(0)?;
+        let (configured, zero) = tokio::join!(
+            configured.simple_chat("hello", "test-model", None),
+            zero.simple_chat("hello", "test-model", None)
+        );
+
+        let error = configured.expect_err("factory should forward the one-second timeout");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected request timeout, got {error:#}"
+        );
+        assert_eq!(zero?, "ok", "zero should keep the default timeout");
+        Ok(())
     }
 
     #[tokio::test]
