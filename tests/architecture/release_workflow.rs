@@ -592,6 +592,8 @@ fn assert_stable_publication_controls(release: &str) {
         );
     }
     for job in [
+        "release-notes",
+        "validate",
         "build",
         "sign-macos-cli",
         "plugin-smoke",
@@ -789,6 +791,10 @@ fn stable_rejects_removed_gates_and_skipped_size_checks() {
     let release = workflow("release-stable-manual.yml");
     for (before, after) in [
         ("cancel-in-progress: false", "cancel-in-progress: true"),
+        (
+            "  release-notes:\n",
+            "  release-notes:\n    continue-on-error: true\n",
+        ),
         ("  publish:\n", "  publish:\n    if: always()\n"),
         (
             "  sign-macos-cli:\n",

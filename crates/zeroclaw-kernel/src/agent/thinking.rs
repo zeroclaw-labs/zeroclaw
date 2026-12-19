@@ -19,20 +19,16 @@ pub struct ThinkingParams {
 
 pub fn parse_thinking_directive(message: &str) -> Option<(ThinkingLevel, String)> {
     let trimmed = message.trim_start();
-    if !trimmed.starts_with("/think:") {
-        return None;
-    }
+    let after_prefix = trimmed.strip_prefix("/think:")?;
 
     // Extract the level token (everything between `/think:` and the next whitespace or end).
-    let after_prefix = &trimmed["/think:".len()..];
-    let level_end = after_prefix
-        .find(|c: char| c.is_whitespace())
-        .unwrap_or(after_prefix.len());
-    let level_str = &after_prefix[..level_end];
+    let (level_str, rest) = after_prefix
+        .split_once(char::is_whitespace)
+        .unwrap_or((after_prefix, ""));
 
     let level = ThinkingLevel::from_str_insensitive(level_str)?;
 
-    let remaining = after_prefix[level_end..].trim_start().to_string();
+    let remaining = rest.trim_start().to_string();
     Some((level, remaining))
 }
 
