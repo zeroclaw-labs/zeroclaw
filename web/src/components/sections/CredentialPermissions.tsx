@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui";
-import { ApiError, HttpError, changeHttpCredential, listHttpCredentials, type HttpCredentialRow } from "@/lib/api";
+import { ApiError, ConfigApiCodes, HttpError, changeHttpCredential, listHttpCredentials, type HttpCredentialRow } from "@/lib/api";
 import { t } from "@/lib/i18n";
 import { parseSshDestinations } from "./HttpCredentials";
 
@@ -27,6 +27,11 @@ export default function CredentialPermissions() {
       setRows((await listHttpCredentials()).credentials);
       setMessage(t("plugin_tls.saved"));
     } catch (error) {
+      if (error instanceof ApiError && error.envelope.code === ConfigApiCodes.configChangedExternally) {
+        setRows([]);
+        setMessage(t("http_credentials.external_change"));
+        return;
+      }
       setMessage(t((error instanceof ApiError || error instanceof HttpError) && error.status === 423
         ? "http_credentials.environment_controlled"
         : "plugin_tls.failed"));
