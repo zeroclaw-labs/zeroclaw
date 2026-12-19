@@ -683,7 +683,31 @@ deployment = "gpt-4o-prod"
 api_version = "2024-10-21"
 ```
 
-The `resource`, `deployment`, and `api_version` values live in this typed config, they are not read from Azure-specific environment variables. Use `uri` only when you need to override the computed endpoint completely.
+Set `auth_method` per alias. Existing aliases default to `api_key`. To use
+Microsoft Entra ID, grant the selected identity the **Cognitive Services OpenAI
+User** role on the Azure OpenAI resource and omit `api_key`.
+
+```toml
+[providers.models.azure.workload]
+auth_method = "workload_identity"
+model = "gpt-4o"
+resource = "example-resource"
+deployment = "gpt-4o-prod"
+api_version = "2024-10-21"
+```
+
+| Method | Setup |
+| --- | --- |
+| `managed_identity` | Enable managed identity on App Service, Azure Functions, or an Azure VM. App Service and Functions use the platform-provided `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`. VMs use IMDS. Set `managed_identity_client_id` for a user-assigned identity. Metadata requests connect directly even when a proxy is configured. |
+| `workload_identity` | Configure federation and provide `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_FEDERATED_TOKEN_FILE`. Optionally set `AZURE_AUTHORITY_HOST` to an HTTPS origin. ZeroClaw rereads the projected assertion on each token exchange and uses the configured Azure provider proxy for the exchange. |
+| `azure_cli` | Install Azure CLI 2.54.0 or later and run `az login` as the user running ZeroClaw. This mode is intended for local development. |
+
+Quickstart accepts the same auth methods and Azure deployment settings.
+Identity aliases can also appear in a provider's `fallback` list. ZeroClaw
+requests Cognitive Services tokens, keeps them in memory per alias, and starts
+refreshing them about five minutes before expiry. To switch back to API-key
+authentication, set `auth_method = "api_key"`, configure `api_key`, and remove
+`managed_identity_client_id` if present.
 
 ### Amazon Bedrock
 
