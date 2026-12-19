@@ -230,13 +230,25 @@ fn manual_stable_release_calls_container_matrix_at_release_tag() {
             && publisher.contains("workflow_dispatch:"),
         "Docker Publish must keep tag-push, reusable, and manual entry points"
     );
-    assert_eq!(
-        publisher
-            .matches("ref: ${{ inputs.release_ref || github.ref }}")
-            .count(),
-        3,
-        "matrix resolution, image builds, and the relay image build must use the requested immutable ref"
-    );
+    let matrix = top_level_job(&publisher, "matrix");
+    let guard = matrix.find("id: resolve\n").unwrap();
+    let checkout = matrix.find("uses: actions/checkout@").unwrap();
+    assert!(guard < checkout, "resolve the tag before fetching source");
+    assert!(matrix.contains("ref: ${{ steps.resolve.outputs.source_ref }}"));
+    assert!(matrix.contains("source_sha: ${{ steps.read.outputs.source_sha }}"));
+    for job_id in ["publish", "publish-relay"] {
+        let job = top_level_job(&publisher, job_id);
+        assert!(job.contains("\n    needs: [matrix]\n"));
+        assert!(job.contains("ref: ${{ needs.matrix.outputs.source_sha }}"));
+        assert!(job.contains("SOURCE_SHA: ${{ needs.matrix.outputs.source_sha }}"));
+        assert!(job.contains("ZEROCLAW_BUILD_ID=${{ steps.srcsha.outputs.sha }}"));
+        assert!(job.contains("needs.matrix.outputs.floating == 'build'"));
+        let sign = job.find("cosign sign --yes").unwrap();
+        let promote = job
+            .find("if: needs.matrix.outputs.floating == 'promote'")
+            .unwrap();
+        assert!(sign < promote, "sign before moving a manual floating tag");
+    }
 }
 
 #[test]
