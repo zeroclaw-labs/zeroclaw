@@ -110,6 +110,10 @@ export default function CredentialPermissions() {
       setEditing(undefined);
       setMessage(t("plugin_tls.saved"));
     } catch (error) {
+      if (error instanceof HttpError && error.status === 423) {
+        setMessage(t("http_credentials.environment_controlled"));
+        return;
+      }
       if (error instanceof HttpError && error.status === 409) {
         setDraft(undefined);
         setEditing(undefined);
