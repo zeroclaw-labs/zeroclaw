@@ -194,6 +194,12 @@ cli-sop-validate-about = 验证 SOP 定义
 cli-sop-show-about = 显示 SOP 的详细信息
 cli-migrate-openclaw-about = 将 OpenClaw 工作区中的记忆导入到此 ZeroClaw 工作区
 cli-migrate-openclaw-qdrant-unsupported = Qdrant 当前不支持作为 OpenClaw 迁移目标。请将 memory.backend 设置为 sqlite、lucid 或 markdown，然后重试。
+cli-migrate-openclaw-target-agent = 智能体: {$alias}
+cli-migrate-openclaw-agent-markdown-unsupported = markdown 记忆后端不支持 --agent
+cli-migrate-openclaw-agent-not-configured = 智能体 '{$alias}' 未配置。已配置的智能体: {$agents}
+cli-migrate-openclaw-no-agents = (无)
+cli-migrate-openclaw-agent-choice-required = 配置了多个智能体 ({$agents})；请使用 --agent <alias> 选择接收导入记忆的智能体
+cli-migrate-openclaw-agent-backend-incompatible = 智能体 '{$alias}' 使用 {$backend} 记忆后端，无法读取导入到全局 {$store} 存储中的记忆。请选择使用全局存储的智能体，或在迁移前修改 agents.{$alias}.memory.backend。
 cli-agent-long-about =
     启动 AI 代理循环。
 
@@ -1152,6 +1158,9 @@ cli-channels-start-hint = 启动渠道：zeroclaw channel start
 cli-channels-doctor-hint = 检查健康状况：    zeroclaw channel doctor
 cli-channels-configure-hint = 配置方法：      zeroclaw config set channels.<name>.<field>=<value>
 cli-models-set-ok = 默认模型已设置为 "{ $model }" (provider: { $provider })。
+cli-models-set-context-window = 已按 { $provider } 报告的值将上下文窗口设置为 { $tokens } 个 token。
+cli-models-set-context-window-removed = 无法从 { $provider } 获取 "{ $model }" 的上下文窗口（该提供商未公布，或查询失败）。已删除上一个模型的 context_window（{ $tokens } 个 token），因此改用 ZeroClaw 对未配置窗口的回退值（至少 { $fallback } 个 token）。如需设置：zeroclaw config set { $path } <tokens>
+cli-models-set-context-window-kept = 无法从 { $provider } 获取 "{ $model }" 的上下文窗口（该提供商未公布，或查询失败）。由于 context_window = { $tokens } 个 token 已不高于默认值，故予以保留。如果该模型支持更多：zeroclaw config set { $path } <tokens>
 cli-models-status-current = 默认模型: { $model } (provider: { $provider })
 cli-models-status-none = 未配置默认模型。
 turn-interrupted-by-user = [被用户中断]
@@ -1441,3 +1450,6 @@ session-prompt-approval-channel-unavailable = 没有支持批准的可用渠道
 session-prompt-approval-runtime-denial = 未获得操作人员的决定，因此系统根据策略拒绝了操作。这不是用户的决定。
 session-prompt-approval-not-granted = 未获得一次性批准
 session-prompt-context-unavailable = Error: 没有活动的聊天会话上下文。此工具不适用于辅助调用。
+# Generated with the official Fluent fill workflow for channel turn progress.
+channel-runtime-task-deadline = ⚠️ 任务已达到处理时限。部分操作可能已完成；重试前请先核实其状态。
+channel-runtime-still-working = 仍在处理你的请求（已耗时 { $seconds } 秒）。尚无最终结果。

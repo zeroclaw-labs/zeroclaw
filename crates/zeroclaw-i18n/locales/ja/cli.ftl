@@ -193,6 +193,12 @@ cli-sop-validate-about = SOP 定義を検証
 cli-sop-show-about = SOP の詳細を表示
 cli-migrate-openclaw-about = OpenClaw ワークスペースからこの ZeroClaw ワークスペースにメモリをインポート
 cli-migrate-openclaw-qdrant-unsupported = Qdrant は現在、OpenClaw の移行先としてサポートされていません。memory.backend を sqlite、lucid、または markdown に設定して再試行してください。
+cli-migrate-openclaw-target-agent = エージェント: {$alias}
+cli-migrate-openclaw-agent-markdown-unsupported = markdown メモリバックエンドでは --agent はサポートされていません
+cli-migrate-openclaw-agent-not-configured = エージェント '{$alias}' は設定されていません。設定済みのエージェント: {$agents}
+cli-migrate-openclaw-no-agents = (なし)
+cli-migrate-openclaw-agent-choice-required = 複数のエージェントが設定されています ({$agents})。--agent <alias> でインポートしたメモリを受け取るエージェントを指定してください
+cli-migrate-openclaw-agent-backend-incompatible = エージェント '{$alias}' は {$backend} メモリバックエンドを使用しているため、インストール全体の {$store} ストアにインポートされたメモリを読み取れません。インストール全体のストアを使うエージェントを選ぶか、移行前に agents.{$alias}.memory.backend を変更してください。
 cli-agent-long-about =
     AI エージェントループを起動します。
 
@@ -1151,6 +1157,9 @@ cli-channels-start-hint = チャンネルを開始するには: zeroclaw channel
 cli-channels-doctor-hint = 状態を確認するには:    zeroclaw channel doctor
 cli-channels-configure-hint = 設定するには:      zeroclaw config set channels.<name>.<field>=<value>
 cli-models-set-ok = デフォルトモデルが { $provider } の "{ $model }" に設定されました。
+cli-models-set-context-window = { $provider } の報告に基づき、コンテキストウィンドウを { $tokens } トークンに設定しました。
+cli-models-set-context-window-removed = { $provider } から "{ $model }" のコンテキストウィンドウを取得できませんでした（このプロバイダーが公開していないか、取得に失敗しました）。前のモデルの context_window（{ $tokens } トークン）を削除したため、ZeroClaw の未設定時のフォールバック（{ $fallback } トークン以上）が適用されます。設定するには: zeroclaw config set { $path } <tokens>
+cli-models-set-context-window-kept = { $provider } から "{ $model }" のコンテキストウィンドウを取得できませんでした（このプロバイダーが公開していないか、取得に失敗しました）。既定値以下のため context_window = { $tokens } トークンを維持しました。このモデルがより多く扱える場合: zeroclaw config set { $path } <tokens>
 cli-models-status-current = デフォルトモデル: { $model } (プロバイダー: { $provider })
 cli-models-status-none = デフォルトモデルが設定されていません。
 turn-interrupted-by-user = [ユーザーによって中断されました]
@@ -1437,3 +1446,6 @@ session-prompt-approval-channel-unavailable = 承認に対応したチャネル�
 session-prompt-approval-runtime-denial = 操作担当者の判断が得られなかったため、システムがポリシーに基づいて拒否しました。ユーザーによる判断ではありません。
 session-prompt-approval-not-granted = 一度限りの承認が得られませんでした
 session-prompt-context-unavailable = Error: アクティブなチャットセッションコンテキストがありません。このツールは補助呼び出しでは利用できません。
+# Generated with the official Fluent fill workflow for channel turn progress.
+channel-runtime-task-deadline = ⚠️ タスクが処理期限に達しました。一部のアクションは完了している可能性があります。再試行する前にそれらの状態を確認してください。
+channel-runtime-still-working = リクエストを処理中です（{ $seconds } 秒経過）。まだ最終結果はありません。

@@ -577,6 +577,25 @@ hosts = ["api.example.com"]
     }
 
     #[test]
+    fn hex_decode_rejects_non_ascii_without_panicking() {
+        for input in ["aéb", "éé", "0é0"] {
+            assert!(
+                matches!(hex_decode(input), Err(PluginError::SignatureInvalid(_))),
+                "{input:?} must be rejected as invalid hex"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_manifest_reports_non_ascii_trusted_key_as_invalid() {
+        let result = verify_manifest(TEST_MANIFEST, "", "aéb", &["aéb".to_string()]);
+        assert!(
+            matches!(&result, VerificationResult::Invalid { reason } if reason.starts_with("invalid publisher key")),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[test]
     fn test_enforce_policy_disabled_mode() {
         let result = enforce_signature_policy(
             "test",

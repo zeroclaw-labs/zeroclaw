@@ -274,6 +274,8 @@ tool-sop-status = Query SOP execution status. Provide run_id for a specific run,
 tool-tool-search = Fetch full schema definitions for deferred MCP tools so they can be called. Use "select:name1,name2" for exact match or keywords to search.
 
 tool-web-fetch = Fetch a web page and return its content as clean plain text. HTML pages are automatically converted to readable text. JSON and plain text responses are returned as-is. Only GET requests; follows redirects. Security: allowlist-only domains, no local/private hosts.
+tool-web-fetch-error-provenance = web_fetch refused: {$host} was not named by the user, this exact link did not appear earlier in the conversation (a message, a search result or a fetched page), and the host is not on the known-sites list. Search for the page and open a result link.
+tool-web-fetch-error-provenance-url = web_fetch refused: the URL could not be parsed
 
 tool-web-search-tool = Search the web for information. Returns relevant search results with titles, URLs, and descriptions. Use this to find current information, news, or research topics.
 tool-web-search-tool-error-duckduckgo-blocked = DuckDuckGo is rate-limiting this machine. Do not retry or rephrase the search; wait a few minutes, fetch known URLs directly with web_fetch, or configure SearXNG, Brave, or Tavily as the web_search provider.
@@ -315,6 +317,13 @@ tool-web-search-tool-error-sofya-config-parse = Failed to parse config file { $p
 tool-web-search-tool-error-sofya-config-parse-line = , line={ $line }
 tool-web-search-tool-error-sofya-invalid-response = Invalid Sofya API response
 tool-web-search-tool-sofya-no-title = No title
+tool-web-search-tool-error-perplexity-api-key-not-configured = Perplexity API key not configured. Set [web_search] perplexity_api_key in config.toml (or ZEROCLAW_web_search__perplexity_api_key). Obtain one at https://console.perplexity.ai
+tool-web-search-tool-error-perplexity-api-key-decrypted-empty = Perplexity API key not configured (decrypted value is empty)
+tool-web-search-tool-error-perplexity-config-read = Failed to read config file { $path } for Perplexity API key: { $error }
+tool-web-search-tool-error-perplexity-config-parse = Failed to parse config file { $path } for Perplexity API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-perplexity-config-parse-line = , line={ $line }
+tool-web-search-tool-error-perplexity-invalid-response = Invalid Perplexity API response
+tool-web-search-tool-perplexity-no-title = No title
 
 tool-workspace = Manage multi-client workspaces. Subcommands: list, switch, create, info, export. Each workspace provides isolated memory, audit, secrets, and tool restrictions.
 

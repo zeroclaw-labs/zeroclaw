@@ -37,6 +37,7 @@ worse than one it answers five seconds late.
 - **Inbound:** kind-1 (text), kind-4 (DM, NIP-04), and kind-1059 (gift-wrap, NIP-17).
 - **Outbound:** same kinds. Zap handling is experimental.
 - **Relays:** the agent connects to all listed relays; use 3–5 for reliability. If `relays` is omitted, ZeroClaw connects to a built-in set of popular public relays.
+- **Restarts:** DMs sent while the channel was stopped are answered when it starts again. The channel keeps its inbox position in `<data_dir>/state/nostr/<alias>.json`; the first start without that file skips older history.
 
 ## Twitter / X
 

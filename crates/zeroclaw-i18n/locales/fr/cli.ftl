@@ -195,6 +195,12 @@ cli-sop-validate-about = Valider les définitions des SOP
 cli-sop-show-about = Afficher les détails d'une SOP
 cli-migrate-openclaw-about = Importer la mémoire d'un espace de travail OpenClaw vers cet espace de travail ZeroClaw
 cli-migrate-openclaw-qdrant-unsupported = Qdrant n’est actuellement pas pris en charge comme cible de migration OpenClaw. Définissez memory.backend sur sqlite, lucid ou markdown, puis réessayez.
+cli-migrate-openclaw-target-agent = Agent : {$alias}
+cli-migrate-openclaw-agent-markdown-unsupported = --agent n’est pas pris en charge avec le backend de mémoire markdown
+cli-migrate-openclaw-agent-not-configured = L’agent '{$alias}' n’est pas configuré. Agents configurés : {$agents}
+cli-migrate-openclaw-no-agents = (aucun)
+cli-migrate-openclaw-agent-choice-required = Plusieurs agents sont configurés ({$agents}) ; passez --agent <alias> pour choisir celui qui reçoit la mémoire importée
+cli-migrate-openclaw-agent-backend-incompatible = L’agent '{$alias}' utilise le backend de mémoire {$backend} et ne peut pas lire la mémoire importée dans le stockage {$store} de l’installation. Choisissez un agent qui utilise le stockage de l’installation, ou modifiez agents.{$alias}.memory.backend avant la migration.
 cli-agent-long-about =
     Démarrer la boucle de l'agent IA.
 
@@ -1156,6 +1162,9 @@ cli-channels-start-hint = Pour démarrer les canaux : zeroclaw channel start
 cli-channels-doctor-hint = Pour vérifier l'état :    zeroclaw channel doctor
 cli-channels-configure-hint = Pour configurer :      zeroclaw config set channels.<name>.<field>=<value>
 cli-models-set-ok = Modèle par défaut défini sur « { $model } » sur { $provider }.
+cli-models-set-context-window = Fenêtre de contexte réglée sur { $tokens } jetons, selon { $provider }.
+cli-models-set-context-window-removed = Impossible d'obtenir la fenêtre de contexte de « { $model } » auprès de { $provider } (non publiée par ce fournisseur, ou la requête a échoué). Le context_window du modèle précédent ({ $tokens } jetons) a été supprimé : la valeur de repli de ZeroClaw pour les fenêtres non configurées (au moins { $fallback } jetons) s'applique. Pour la régler : zeroclaw config set { $path } <tokens>
+cli-models-set-context-window-kept = Impossible d'obtenir la fenêtre de contexte de « { $model } » auprès de { $provider } (non publiée par ce fournisseur, ou la requête a échoué). context_window = { $tokens } jetons est conservé, car il est déjà inférieur ou égal à la valeur par défaut. Si ce modèle accepte davantage : zeroclaw config set { $path } <tokens>
 cli-models-status-current = Modèle par défaut : { $model } (fournisseur : { $provider })
 cli-models-status-none = Aucun modèle par défaut configuré.
 turn-interrupted-by-user = [interrompu par l'utilisateur]
@@ -1442,3 +1451,6 @@ session-prompt-approval-channel-unavailable = aucun canal permettant l’approba
 session-prompt-approval-runtime-denial = aucune décision de l’opérateur n’était disponible ; le système a donc refusé selon la politique. Ce n’était pas une décision de l’utilisateur.
 session-prompt-approval-not-granted = aucune approbation ponctuelle n’a été accordée
 session-prompt-context-unavailable = Error: Aucun contexte de session de discussion actif. Cet outil n’est pas disponible pour les appels auxiliaires.
+# Generated with the official Fluent fill workflow for channel turn progress.
+channel-runtime-task-deadline = ⚠️ La tâche a atteint son délai de traitement. Certaines actions ont peut-être été effectuées ; vérifiez leur état avant de réessayer.
+channel-runtime-still-working = Traitement de votre demande toujours en cours ({ $seconds } secondes écoulées). Aucun résultat final pour l'instant.
