@@ -158,10 +158,13 @@ test('usage permissions explain an environment-controlled revoke without reporti
   Object.assign(globalThis, { window: dom, document: dom.document, localStorage: dom.localStorage, FormData: dom.FormData, IS_REACT_ACT_ENVIRONMENT: true });
   dom.localStorage.setItem('zeroclaw_lang', 'en');
   const mutations: unknown[] = [];
+  let externalChange = false;
   globalThis.fetch = async (_input, init) => {
     if (init?.method === 'POST') {
       mutations.push(JSON.parse(String(init.body)));
-      return Response.json({ error: 'environment override' }, { status: 423 });
+      return externalChange
+        ? Response.json({ code: 'config_changed_externally', message: 'synthetic disk rotation' }, { status: 409 })
+        : Response.json({ error: 'environment override' }, { status: 423 });
     }
     return Response.json({ encryption_enabled: true, credentials: [{ name: 'CONTROLLED', kind: 'api_key', origin: 'https://example.com', http_use_allowed: true, revision: 'revision-1' }] });
   };
@@ -180,6 +183,11 @@ test('usage permissions explain an environment-controlled revoke without reporti
     assert.deepEqual(mutations, [{ name: 'CONTROLLED', operation: 'replace', permissions: { http_use_allowed: false, expected_revision: 'revision-1' } }]);
     assert.match(container.querySelector('[role="status"]')?.textContent ?? '', /daemon environment.*ZEROCLAW_http_request__scoped_credentials__.*not saved/);
     assert.equal(mutations.length, 1, 'a locked revoke must not be retried');
+    externalChange = true;
+    await act(async () => { container.querySelector('form')!.dispatchEvent(new dom.Event('submit', { bubbles: true, cancelable: true }) as unknown as Event); });
+    assert.equal(mutations.length, 2);
+    assert.equal(container.querySelector('form'), null, 'externally stale rows must be discarded');
+    assert.match(container.querySelector('[role="status"]')?.textContent ?? '', /alias changed in the saved configuration.*Reload the daemon.*No credential change was saved/);
   } finally {
     await act(async () => { root.unmount(); });
     await dom.happyDOM.close();
