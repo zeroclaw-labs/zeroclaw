@@ -41,6 +41,11 @@ schema-export = ["dep:schemars"]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros"] }
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
+criterion = "0.8"
+
+[[bench]]
+name = "session_sqlite"
+harness = false
 
 [lints.clippy]
 allow_attributes = "deny"
