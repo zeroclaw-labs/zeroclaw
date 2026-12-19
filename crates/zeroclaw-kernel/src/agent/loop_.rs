@@ -2581,7 +2581,8 @@ pub async fn run_with_capability_source(
                                     handle: mem.as_ref(),
                                     query: effective_msg.clone(),
                                     sessions: vec![memory_session_id.clone()],
-                                    suppress: suppress_memory_inject,
+                                    suppress: suppress_memory_inject
+                                        || !config.effective_memory_auto_recall(agent_alias),
                                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                         &config.memory,
                                         config.effective_memory_recall_limit(agent_alias),
@@ -3201,7 +3202,8 @@ pub async fn run_with_capability_source(
                                         handle: mem.as_ref(),
                                         query: effective_input.clone(),
                                         sessions: vec![memory_session_id.clone()],
-                                        suppress: suppress_memory_inject,
+                                        suppress: suppress_memory_inject
+                                        || !config.effective_memory_auto_recall(agent_alias),
                                         cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                                             &config.memory,
                                             config.effective_memory_recall_limit(agent_alias),
@@ -4470,7 +4472,7 @@ async fn process_message_inner(
                     handle: mem.as_ref(),
                     query: effective_message.clone(),
                     sessions: vec![session_id.map(str::to_string)],
-                    suppress: false,
+                    suppress: !config.effective_memory_auto_recall(agent_alias),
                     cfg: crate::agent::memory_inject::MemoryInjectConfig::from_memory_config(
                         &config.memory,
                         config.effective_memory_recall_limit(agent_alias),

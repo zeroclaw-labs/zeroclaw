@@ -44,6 +44,7 @@ fn memory_step_config(tmp: &tempfile::TempDir) -> zeroclaw_config::schema::Confi
             risk_profile: "stepper".into(),
             memory: AgentMemoryConfig {
                 backend: MemoryBackendKind::Sqlite,
+                ..Default::default()
             },
             ..AliasedAgentConfig::default()
         },
@@ -481,6 +482,7 @@ async fn check_cross_agent_channel_delivery() {
                 },
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::Markdown,
+                    ..Default::default()
                 },
                 ..Default::default()
             },
