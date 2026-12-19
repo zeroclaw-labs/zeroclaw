@@ -2681,6 +2681,10 @@ fn all_tools_with_runtime_on_thread(
             root_config.security.nat64_prefixes.clone(),
         ) {
             Ok(tool) => {
+                let tool = tool.with_provenance(
+                    web_fetch_config.provenance,
+                    web_fetch_config.known_hosts_file.clone(),
+                );
                 tool_arcs.push(Arc::new(RateLimitedTool::new(tool, security.clone())));
             }
             Err(e) => {
@@ -2765,7 +2769,10 @@ fn all_tools_with_runtime_on_thread(
             ))
             .with_autom_api_key_override(WebSearchTool::autom_api_key_override(root_config))
             .with_autom_engine_override(WebSearchTool::autom_engine_override(root_config))
-            .with_sofya_api_key_override(WebSearchTool::sofya_api_key_override(root_config)),
+            .with_sofya_api_key_override(WebSearchTool::sofya_api_key_override(root_config))
+            .with_perplexity_api_key_override(WebSearchTool::perplexity_api_key_override(
+                root_config,
+            )),
                 security.clone(),
             ))
         );
@@ -3626,7 +3633,6 @@ fn all_tools_with_runtime_on_thread(
                         Some(egress_service),
                         &mut registered_names,
                         &mut tool_arcs,
-                        Some(agent_alias),
                     );
                 }
                 Err(e) => {
@@ -3736,7 +3742,6 @@ fn register_plugin_tools(
     egress: Option<zeroclaw_plugins::egress::EgressHostService>,
     registered_names: &mut std::collections::HashSet<String>,
     tool_arcs: &mut Vec<Arc<dyn Tool>>,
-    caller_alias: Option<&str>,
 ) {
     let plan = match crate::plugin_runtime::PluginActivationPlan::build(config, host) {
         Ok(plan) => plan,
@@ -3794,15 +3799,7 @@ fn register_plugin_tools(
             services.clone(),
             plugin_limits,
             egress.clone(),
-        )
-        // The host-owned alias of the agent whose turn runs this tool. Without
-        // it a guest `dispatch` call reports no caller, which the wake backend
-        // records as "no agent turn behind this call" — omission narrows
-        // attribution, it never widens it.
-        .map(|tool| match caller_alias {
-            Some(alias) => tool.with_caller_alias(alias),
-            None => tool,
-        });
+        );
         match tool {
             Ok(tool) => {
                 match claim_plugin_tool_name(registered_names, tool.name()) {
@@ -3926,7 +3923,6 @@ pub fn tool_packages_reaching_construction_for_test(
         None,
         &mut registered_names,
         &mut tool_arcs,
-        None,
     );
     let mut probed = probed.lock().unwrap().clone();
     probed.sort();
@@ -5185,7 +5181,6 @@ permissions = ["http_client"]
             None,
             &mut registered_names,
             &mut tool_arcs,
-            None,
         );
         let mut probed = probed.lock().unwrap().clone();
         probed.sort();

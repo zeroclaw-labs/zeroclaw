@@ -427,7 +427,22 @@ impl RpcInboundAuth {
         serve_device_rpc: bool,
     ) -> anyhow::Result<()> {
         let data_dir = config.data_dir.clone();
-        let ledger =
+        let bindings = refresh_provider_bindings(config);
+        // When device RPC is served and at least one provider opts in to
+        // `device_refresh`, bootstrap the ledger schema so the very first
+        // device enrollment finds a current provider incarnation instead of
+        // silently dropping its refresh token until a later restart.
+        let ledger = if serve_device_rpc && !bindings.is_empty() {
+            Some(Arc::new(
+                crate::security::cert_ledger::CertLedger::open_or_create_for_refresh(&data_dir)
+                    .map_err(|error| {
+                        anyhow::Error::msg(format!(
+                            "certificate ledger at {} could not be opened for device-refresh reconciliation: {error:#}. Repair that ledger and restart; do not delete it to skip reconciliation",
+                            data_dir.display()
+                        ))
+                    })?,
+            ))
+        } else {
             crate::security::cert_ledger::CertLedger::open_existing_for_refresh_reconciliation(
                 &data_dir,
             )
@@ -437,9 +452,9 @@ impl RpcInboundAuth {
                     data_dir.display()
                 ))
             })?
-            .map(Arc::new);
+            .map(Arc::new)
+        };
         if let Some(ledger) = ledger.as_ref() {
-            let bindings = refresh_provider_bindings(config);
             ledger
                 .reconcile_refresh_provider_bindings(&bindings)
                 .map_err(|error| {
@@ -504,11 +519,16 @@ impl RpcInboundAuth {
         let Some(owner) = slot.as_mut() else {
             return Ok(None);
         };
-        let Some(ledger) = owner.ensure_ledger()? else {
-            return Ok(None);
+        let candidate_bindings = refresh_provider_bindings(candidate);
+        let ledger = if owner.serve_device_rpc && !candidate_bindings.is_empty() {
+            owner.ensure_or_create_ledger()?
+        } else {
+            let Some(ledger) = owner.ensure_ledger()? else {
+                return Ok(None);
+            };
+            ledger
         };
-        let fence =
-            ledger.prepare_refresh_provider_bindings(&refresh_provider_bindings(candidate))?;
+        let fence = ledger.prepare_refresh_provider_bindings(&candidate_bindings)?;
         if !fence.affects_bindings() {
             return Ok(None);
         }
@@ -980,6 +1000,19 @@ impl DeviceRefreshOwner {
         }
         Ok(self.ledger.as_ref().map(Arc::clone))
     }
+
+    fn ensure_or_create_ledger(
+        &mut self,
+    ) -> anyhow::Result<Arc<crate::security::cert_ledger::CertLedger>> {
+        if let Some(ledger) = self.ledger.as_ref() {
+            return Ok(Arc::clone(ledger));
+        }
+        let ledger = Arc::new(
+            crate::security::cert_ledger::CertLedger::open_or_create_for_refresh(&self.data_dir)?,
+        );
+        self.ledger = Some(Arc::clone(&ledger));
+        Ok(ledger)
+    }
 }
 
 fn refresh_provider_bindings(
@@ -991,6 +1024,9 @@ fn refresh_provider_bindings(
         .into_iter()
         .filter_map(|alias| {
             let entry = &config.oidc[alias];
+            if !entry.device_refresh {
+                return None;
+            }
             let issuer = entry.issuer.trim();
             let client_id = entry.effective_client_id().trim();
             if issuer.is_empty() || client_id.is_empty() {
@@ -2696,6 +2732,99 @@ mod tests {
                 .await
                 .is_err(),
             "verification transport failure must return Err so the grant is not deleted"
+        );
+    }
+
+    #[test]
+    fn device_refresh_bootstraps_fresh_ledger_on_startup_and_runtime_opt_in() {
+        use crate::security::cert_ledger::{CertLedger, RefreshProviderBinding};
+
+        let binding = RefreshProviderBinding {
+            alias: "corp".into(),
+            issuer: "https://idp.example".into(),
+            client_id: "daemon".into(),
+        };
+
+        // Case 1: Opt-in off at startup does NOT create tls/ledger.db.
+        let off_dir = tempfile::tempdir().unwrap();
+        let mut off_cfg = Config {
+            data_dir: off_dir.path().to_path_buf(),
+            ..Config::default()
+        };
+        off_cfg
+            .permission_profiles
+            .insert("operator".into(), PermissionProfileConfig::default());
+        off_cfg.oidc.insert(
+            "corp".into(),
+            oidc_entry("https://idp.example", "ops", "operator"),
+        );
+        let off_auth = auth_for(&off_cfg, &[]);
+        off_auth.attach_device_refresh(&off_cfg, true).unwrap();
+        assert!(
+            !off_dir.path().join("tls").join("ledger.db").exists(),
+            "disabled device_refresh must not create a fresh ledger"
+        );
+
+        // Case 2: Runtime opt-in (`device_refresh: false -> true`) on that same
+        // fresh daemon bootstraps the ledger and publishes an unfenced
+        // incarnation after finalize, while abort clears the uncommitted row.
+        let mut opted_in_cfg = off_cfg.clone();
+        opted_in_cfg.oidc.get_mut("corp").unwrap().device_refresh = true;
+        let aborted_fence = off_auth
+            .prepare_device_refresh_fence(&opted_in_cfg)
+            .unwrap()
+            .expect("enabling device_refresh fences the new binding");
+        let probe = CertLedger::open_existing_for_refresh(&off_cfg.data_dir)
+            .unwrap()
+            .expect("runtime opt-in creates the ledger before save");
+        assert!(
+            probe
+                .lookup_refresh_provider_binding(&binding)
+                .unwrap()
+                .is_none(),
+            "fenced runtime opt-in must not be active before save finalizes"
+        );
+        off_auth.abort_device_refresh_fence(aborted_fence).unwrap();
+        assert!(
+            probe
+                .lookup_refresh_provider_binding(&binding)
+                .unwrap()
+                .is_none(),
+            "aborted runtime opt-in must not leave an active binding"
+        );
+
+        let committed_fence = off_auth
+            .prepare_device_refresh_fence(&opted_in_cfg)
+            .unwrap()
+            .expect("second opt-in fences the new binding");
+        off_auth
+            .finalize_device_refresh_fence(committed_fence, &opted_in_cfg)
+            .unwrap();
+        assert!(
+            probe
+                .lookup_refresh_provider_binding(&binding)
+                .unwrap()
+                .is_some(),
+            "finalized runtime opt-in must publish a current provider incarnation"
+        );
+
+        // Case 3: Fresh daemon starting with `device_refresh = true` and
+        // `serve_device_rpc = true` bootstraps the ledger and incarnation
+        // before transports start.
+        let on_dir = tempfile::tempdir().unwrap();
+        let mut on_cfg = opted_in_cfg;
+        on_cfg.data_dir = on_dir.path().to_path_buf();
+        let on_auth = auth_for(&on_cfg, &[]);
+        on_auth.attach_device_refresh(&on_cfg, true).unwrap();
+        let on_probe = CertLedger::open_existing_for_refresh(&on_cfg.data_dir)
+            .unwrap()
+            .expect("startup opt-in must bootstrap the ledger");
+        assert!(
+            on_probe
+                .lookup_refresh_provider_binding(&binding)
+                .unwrap()
+                .is_some(),
+            "startup opt-in must publish a current provider incarnation"
         );
     }
 }
