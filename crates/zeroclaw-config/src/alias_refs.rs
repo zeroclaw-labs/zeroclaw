@@ -1,6 +1,7 @@
 //! Alias reference discovery for typed delete-with-cascade
 
-use crate::schema::Config;
+use crate::schema::{Config, expand_tilde_path};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AliasKind {
@@ -612,6 +613,66 @@ pub struct RenameReport {
     pub dirty_paths: Vec<String>,
 }
 
+/// Keep the original CLI fallback even when no home directory can be found.
+pub fn wechat_state_dir(configured: Option<&str>) -> PathBuf {
+    const DEFAULT: &str = "~/.zeroclaw/wechat";
+    let dir = expand_tilde_path(configured.unwrap_or(DEFAULT));
+    if dir == Path::new(DEFAULT) {
+        ".zeroclaw/wechat".into()
+    } else {
+        dir
+    }
+}
+
+/// Explicit paths reserve both their spelling and any existing filesystem alias.
+pub fn wechat_dir_claimed(cfg: &Config, dir: &Path) -> bool {
+    let real = std::cell::LazyCell::new(|| dir.canonicalize().ok());
+    cfg.channels
+        .wechat
+        .values()
+        .filter_map(|c| c.state_dir.as_deref())
+        .any(|value| {
+            let path = wechat_state_dir(Some(value));
+            path == dir
+                || real
+                    .as_ref()
+                    .is_some_and(|p| path.canonicalize().as_ref().ok() == Some(p))
+        })
+}
+
+/// Per-alias fallback for WeChat installations with multiple CLI accounts.
+/// An invalid key must never address a directory outside the data root.
+pub fn wechat_alias_dir(cfg: &Config, alias: &str) -> PathBuf {
+    let key: String = url::form_urlencoded::byte_serialize(alias.as_bytes()).collect();
+    let mut dir = cfg.data_dir.join("wechat").join(format!("alias-{key}"));
+    // A renamed account may still own this path when its old name is reused.
+    let mut index = 0;
+    while wechat_dir_claimed(cfg, &dir) {
+        index += 1;
+        dir.set_file_name(format!("alias-{key}.{index}"));
+    }
+    dir
+}
+
+// The old name can be reused immediately. Pin its directory in the same
+// config change without rewriting account.json outside the config commit.
+fn renamed_wechat_dir(cfg: &Config, old: &str, legacy: PathBuf) -> Option<String> {
+    let scoped = wechat_alias_dir(cfg, old);
+    if scoped.join("account.json").is_file() {
+        return Some(scoped.to_string_lossy().into_owned());
+    }
+    if wechat_dir_claimed(cfg, &legacy) {
+        return None;
+    }
+    #[derive(serde::Deserialize)]
+    struct Owner {
+        login_alias: String,
+    }
+    let file = std::fs::File::open(legacy.join("account.json")).ok()?;
+    let owner: Owner = serde_json::from_reader(file).ok()?;
+    (owner.login_alias == old).then(|| legacy.to_string_lossy().into_owned())
+}
+
 /// Why a [`rename_with_cascade`] did not complete. Unlike [`CascadeError`] there
 /// is no `Refused` variant: rename **rewrites** HARD references to follow the new
 /// name rather than refusing, so the only failures are bad inputs and the
@@ -672,6 +733,13 @@ pub fn rename_with_cascade(
         Ok(true) => {}
         Ok(false) => return Err(RenameError::NotFound(entry_path(kind, old_alias))),
         Err(e) => return Err(RenameError::InvalidName(e)),
+    }
+
+    if section == "channels.wechat" && cfg.channels.wechat[new_alias].state_dir.is_none() {
+        let dir = renamed_wechat_dir(cfg, old_alias, wechat_state_dir(None));
+        if let Some(channel) = cfg.channels.wechat.get_mut(new_alias) {
+            channel.state_dir = dir;
+        }
     }
 
     // Rewrite every referrer old → new. Mirrors the `collect_*_refs` walks
@@ -2418,6 +2486,26 @@ mod tests {
     }
 
     // ── delete_with_cascade (channels) ──────────────────────────────────────
+
+    #[test]
+    fn wechat_rename_reserves_tagged_default_before_alias_reuse() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().to_path_buf();
+        let mut cfg = Config {
+            data_dir: legacy.clone(),
+            ..Default::default()
+        };
+        std::fs::write(legacy.join("account.json"), br#"{"login_alias":"office"}"#).unwrap();
+        assert_eq!(renamed_wechat_dir(&cfg, "other", legacy.clone()), None);
+        let dir = renamed_wechat_dir(&cfg, "office", legacy.clone());
+        assert_eq!(dir.as_deref(), legacy.to_str());
+        cfg.channels
+            .wechat
+            .entry("work".into())
+            .or_default()
+            .state_dir = dir;
+        assert_eq!(renamed_wechat_dir(&cfg, "office", legacy), None);
+    }
 
     fn channel_kind() -> AliasKind {
         AliasKind::Channel {

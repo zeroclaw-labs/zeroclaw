@@ -4077,7 +4077,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn api_channel_relink_wechat_clears_persisted_login_then_noops() {
         let temp = tempfile::tempdir().unwrap();
-        let mut config = zeroclaw_config::schema::Config::default();
+        let mut config = zeroclaw_config::schema::Config {
+            config_path: temp.path().join("config.toml"),
+            ..Default::default()
+        };
         config.gateway.require_pairing = false;
         config.channels.wechat.insert(
             "admin".to_string(),
