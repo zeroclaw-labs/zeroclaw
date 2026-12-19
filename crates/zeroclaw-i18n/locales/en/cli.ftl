@@ -1943,3 +1943,18 @@ cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
 cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
+
+# Webapp channel CLI (zeroclaw channel webapp-pair / webapp-devices)
+cli-webapp-not-configured = webapp.{ $alias } is not configured. Add a [channels.webapp.{ $alias }] block first (see docs/book/src/channels/webapp.md).
+cli-webapp-pair-invalid-handle = '{ $user }' is not a valid user handle; handles match ^[a-z0-9][a-z0-9_-]{ "{" }0,31{ "}" }$.
+cli-webapp-pair-not-allowed = User '{ $user }' is not allowed on webapp.{ $alias }. Grant access first, e.g. a [peer_groups.webapp_{ $alias }] group with channel = "webapp.{ $alias }" and external_peers including "{ $user }", then re-run this command.
+cli-webapp-pair-enter = Open the web app in a browser (the address you serve it on) and enter this code on the pairing screen.
+cli-webapp-pair-code = Pairing code: { $code } (valid for 15 minutes)
+cli-webapp-devices-header = Devices for webapp.{ $alias }:
+cli-webapp-devices-empty = No devices have paired yet. Run `zeroclaw channel webapp-pair --alias { $alias } --user <handle>`.
+cli-webapp-devices-row = { $id }  { $user }  { $name }  created { $created }  last seen { $last_seen }  { $state }
+cli-webapp-devices-revoked = Revoked device { $id }.
+cli-webapp-devices-no-such-device = No device with id '{ $id }'.
+cli-webapp-feature-disabled = The webapp channel requires the 'channel-webapp' feature.
+cli-webapp-device-state-active = Active
+cli-webapp-device-state-revoked = Revoked { $at }
