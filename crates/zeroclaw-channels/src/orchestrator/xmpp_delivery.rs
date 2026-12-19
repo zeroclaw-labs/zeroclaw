@@ -54,7 +54,17 @@ impl Channel for LiveXmppSender {
             .as_ref()
             .and_then(|channels| channels.get(&self.key).cloned());
         let channel = channel.ok_or_else(|| {
-            anyhow::anyhow!(super::channel_runtime_cli_string_with_args(
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(serde_json::json!({
+                        "channel": self.key,
+                        "reason": "xmpp_account_not_active",
+                    })),
+                "XMPP account is not active in the daemon"
+            );
+            anyhow::Error::msg(super::channel_runtime_cli_string_with_args(
                 "cli-channels-xmpp-account-live-required",
                 &[("account", self.key.as_str())],
             ))
