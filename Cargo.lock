@@ -14983,6 +14983,7 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "chrono",
+ "data-encoding",
  "directories",
  "fantoccini",
  "flate2",
@@ -15034,6 +15035,7 @@ dependencies = [
  "zeroclaw-memory",
  "zeroclaw-providers",
  "zeroclaw-spawn",
+ "zeroize",
 ]
 
 [[package]]

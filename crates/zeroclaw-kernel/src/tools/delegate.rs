@@ -4347,6 +4347,8 @@ impl DelegateTool {
         let parent_channel_restriction =
             crate::security::channel_restriction::active_channel_tool_restriction();
 
+        let parent_ssh_task = zeroclaw_tools::task_ssh::current();
+
         // Spawn all agents concurrently
         let mut handles = Vec::with_capacity(agent_names.len());
         // Sender-bucket continuity: spawned tasks start with empty
@@ -4356,6 +4358,7 @@ impl DelegateTool {
         // and restore it around each worker's entire execution.
         let parent_thread_id = TOOL_LOOP_THREAD_ID.try_with(|v| v.clone()).ok().flatten();
         for (index, agent_name) in agent_names.iter().enumerate() {
+            let ssh_task = parent_ssh_task.clone();
             let agents = Arc::clone(&self.agents);
             let security = Arc::clone(&self.security);
             let global_credential = self.global_credential.clone();
@@ -4503,7 +4506,7 @@ impl DelegateTool {
                                                             target_execution_admission,
                                                         ),
                                                     );
-                                                    worker.await
+                                                    zeroclaw_tools::task_ssh::scope_inherited(ssh_task, worker).await
                                                 })
                                                 .await
                                         }),
@@ -18297,7 +18300,7 @@ mod tests {
         let foreground = {
             let turn = turn.clone();
             let provider = Arc::clone(&provider);
-            zeroclaw_spawn::spawn!(async move {
+            zeroclaw_spawn::spawn!(Box::pin(async move {
                 zeroclaw_api::tool::ToolExecutionContext::new(Some(turn))
                     .run(async move {
                         tool.execute_agentic(
@@ -18312,7 +18315,7 @@ mod tests {
                         .await
                     })
                     .await
-            })
+            }))
         };
 
         // Both workers are up, each waiting in its first model call.
