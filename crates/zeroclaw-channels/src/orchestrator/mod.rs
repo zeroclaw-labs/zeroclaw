@@ -11,6 +11,8 @@ pub mod mqtt;
 #[cfg(test)]
 mod turn_characterization;
 mod turn_progress;
+#[cfg(feature = "channel-xmpp")]
+mod xmpp_delivery;
 
 // Channel types imported directly from source crates (no shim files)
 #[cfg(feature = "channel-amqp")]
@@ -15416,7 +15418,10 @@ pub fn build_channel_map(
 ) -> HashMap<String, Arc<dyn zeroclaw_api::channel::Channel>> {
     let config_arc = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
     let configured = collect_configured_channels(&config_arc, "", &[], None, None, None);
-    configured_channel_map(&configured)
+    let map = configured_channel_map(&configured);
+    #[cfg(feature = "channel-xmpp")]
+    let map = xmpp_delivery::bind_live_senders(map, &configured);
+    map
 }
 
 fn channel_map_for_agent(

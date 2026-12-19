@@ -1946,3 +1946,4 @@ cli-auth-usage-err-ambiguous = The usage response reported the same window more 
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
 
 cli-channels-xmpp-live-required = XMPP delivery requires the running xmpp.default channel. Start or reload the daemon and retry.
+cli-channels-xmpp-account-live-required = XMPP delivery requires the running account {$account}. Start or reload the daemon and retry.
