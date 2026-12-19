@@ -3784,6 +3784,7 @@ model = "{MODEL}"
                 ChatRequest {
                     messages: &messages,
                     tools: None,
+                    thinking_level: None,
                     thinking: None,
                 },
                 "test-model",
