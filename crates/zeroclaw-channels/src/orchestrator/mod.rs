@@ -10871,7 +10871,9 @@ async fn process_channel_message_body(
                     handle: ctx.memory.as_ref(),
                     query: msg.content.clone(),
                     sessions: memory_sessions.clone(),
-                    suppress: false,
+                    suppress: !runtime_defaults
+                        .config
+                        .effective_memory_auto_recall(&ctx.agent_alias),
                     // The relevance floor stays the context's resolved copy, and
                     // the rerank stage settings come from the startup config. The
                     // recall limit comes from this turn's config snapshot, which

@@ -7582,6 +7582,7 @@ mod sop_step_reassembly_tests {
                     risk_profile: profile.into(),
                     memory: AgentMemoryConfig {
                         backend: MemoryBackendKind::Markdown,
+                        ..Default::default()
                     },
                     ..AliasedAgentConfig::default()
                 },
@@ -7655,6 +7656,7 @@ mod sop_step_reassembly_tests {
                 risk_profile: "stepper".into(),
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::Sqlite,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -7840,6 +7842,7 @@ mod sop_step_reassembly_tests {
                 risk_profile: "stepper".into(),
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::Markdown,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -7932,6 +7935,7 @@ mod sop_step_reassembly_tests {
                 risk_profile: "restricted".into(),
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::Markdown,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
