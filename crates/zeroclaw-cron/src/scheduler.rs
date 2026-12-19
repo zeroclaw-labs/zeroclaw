@@ -3975,6 +3975,61 @@ mod tests {
         let runs = cron::list_runs(&config, id, 10).unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].status, "skipped_precondition");
+
+        // Evaluate catch-up after the designated time, with a fresh database
+        // read as on restart. No sleeping or clock change is needed.
+        let skipped = cron::get_job(&config, id).unwrap();
+        let catch_up_at = skipped.next_run + ChronoDuration::seconds(1);
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        let reconciled = cron::get_job(&config, id).unwrap();
+        assert!(!reconciled.enabled);
+        assert_eq!(reconciled.next_run, skipped.next_run);
+        assert_eq!(reconciled.last_status, skipped.last_status);
+        assert!(
+            crate::store::overdue_jobs_for_execution(&config, catch_up_at)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(cron::list_runs(&config, id, 10).unwrap().len(), 1);
+
+        // Explicit resume may rearm the skipped occurrence. It remains
+        // enabled on reconciliation, unlike a skip left untouched at restart.
+        cron::resume_job(&config, id).unwrap();
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        assert_eq!(
+            crate::store::overdue_jobs_for_execution(&config, catch_up_at)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // After a second skip, a deliberately changed timestamp can rearm
+        // the job without making the old occurrence due again.
+        let claims = claim_due_jobs(
+            &config,
+            crate::store::overdue_jobs_for_execution(&config, catch_up_at).unwrap(),
+        );
+        super::process_due_jobs(&config, claims, "one-shot-hook", &None, None).await;
+        assert!(!cron::get_job(&config, id).unwrap().enabled);
+        let rearmed_at = catch_up_at + ChronoDuration::minutes(5);
+        config.cron.get_mut(id).unwrap().schedule = CronScheduleDecl::At {
+            at: rearmed_at.to_rfc3339(),
+        };
+        sync_declarative_jobs(&config, &config.cron).unwrap();
+        let rearmed = cron::get_job(&config, id).unwrap();
+        assert!(rearmed.enabled);
+        assert_eq!(rearmed.next_run, rearmed_at);
+        assert!(
+            crate::store::overdue_jobs_for_execution(&config, catch_up_at)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            crate::store::overdue_jobs_for_execution(&config, rearmed_at)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[cfg(unix)]
