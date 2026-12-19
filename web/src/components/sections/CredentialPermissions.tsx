@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Button, Select } from "@/components/ui";
-import { HttpError, changeHttpCredential, listHttpCredentials, type HttpCredentialRow, type RemoteFilesGrant } from "@/lib/api";
+import { ApiError, ConfigApiCodes, HttpError, changeHttpCredential, listHttpCredentials, type HttpCredentialRow, type RemoteFilesGrant } from "@/lib/api";
 import { t } from "@/lib/i18n";
 import { parseSshDestinations } from "./HttpCredentials";
 
@@ -110,6 +110,11 @@ export default function CredentialPermissions() {
       setEditing(undefined);
       setMessage(t("plugin_tls.saved"));
     } catch (error) {
+      if (error instanceof ApiError && error.envelope.code === ConfigApiCodes.configChangedExternally) {
+        setRows([]);
+        setMessage(t("http_credentials.external_change"));
+        return;
+      }
       if (error instanceof HttpError && error.status === 423) {
         setMessage(t("http_credentials.environment_controlled"));
         return;
