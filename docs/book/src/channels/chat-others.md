@@ -32,9 +32,12 @@ enabled = true
 # `plain` is the default and strips Markdown syntax before sending.
 # Use `native` to send Markdown source unchanged.
 text_format = "native"
+steering = true
 ```
 
 `text_format` accepts `plain` or `native` and defaults to `plain` for backward compatibility. The `native` mode is an explicit raw-pass-through option, not a Tencent-compatible Markdown policy: it sends the original Markdown source in the iLink text payload, so Markdown images, H5/H6 headings, and some CJK emphasis may be displayed literally by receiving clients that do not support them. Whether formatting is rendered is determined by the WeChat client/API.
+
+When `steering = true`, an authorized sender can use `/steer <instruction>` or `/steer@bot <instruction>` to offer a follow-up to the currently running turn in the same conversation scope. Plain-text follow-ups are also eligible when an active turn exists. Steering is bounded to a running, non-cancelled turn; queued, completed, or unauthorized messages continue through the normal channel path. If the steering queue is full or closed, the message falls back to normal new-turn processing. The default is `false`, so existing aliases are unchanged. Apply changes through the normal configuration reload/restart path.
 
 ## WeCom (企业微信 / WeChat Work)
 

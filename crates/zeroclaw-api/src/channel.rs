@@ -970,6 +970,13 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         true
     }
 
+    /// Re-check whether a sender may inject a message into an already running
+    /// turn. Channels that do not expose a live sender authorization check keep
+    /// the historical admission behavior.
+    fn sender_allowed_for_steering(&self, _sender: &str) -> bool {
+        false
+    }
+
     /// Present a channel-native model picker for a bare `/model` command.
     ///
     /// The picker is presentation only: a confirmed selection must re-enter
