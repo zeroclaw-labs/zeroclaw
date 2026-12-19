@@ -402,6 +402,10 @@ through the explicit `apply` action. To update an existing SOP, use the name
 from its manifest, including names written entirely in non-Latin scripts.
 The update goes to the directory from which the SOP was loaded.
 
+For `propose`, supply `sop_name` and `procedure_markdown`. A complete
+`manifest_toml` provides its own description. If the manifest is missing or
+blank, supply `description` to generate a manifest with a manual trigger.
+
 ### Run Durability
 
 The `[sop]` config also controls whether run state survives a daemon restart:
