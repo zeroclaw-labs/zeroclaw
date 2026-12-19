@@ -8,6 +8,7 @@ on:
       - "crates/zeroclaw-tools/src/coding_cli.rs"
       - "crates/zeroclaw-runtime/src/skills/tools/skill_tool.rs"
       - "apps/zerocode/src/input_bar.rs"
+      - "crates/zeroclaw-config/src/browse.rs"
   workflow_dispatch:
   schedule:
     - cron: "17 3 * * *"
