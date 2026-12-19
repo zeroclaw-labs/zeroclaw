@@ -3024,9 +3024,9 @@ checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 
 [[package]]
 name = "email-encoding"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f690ae2169f2ceb3f45b28b6fcd8fa16839f2f5c8818546774b9425f5f71004"
+checksum = "3a39e1f97267413d1585683852a5abb1dd99046e53ad175512f193565a1edc2b"
 dependencies = [
  "base64 0.23.1",
  "memchr",
@@ -3306,6 +3306,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f1f227452a390804cdb637b74a86990f2a7d7ba4b7d5693aac9b4dd6defd8d6"
 
 [[package]]
+name = "fax"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3353,7 +3359,7 @@ dependencies = [
 
 [[package]]
 name = "fill-translations"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4687,6 +4693,7 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png",
+ "tiff",
  "zune-core",
  "zune-jpeg",
 ]
@@ -5374,9 +5381,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "lettre"
-version = "0.11.24"
+version = "0.11.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f294f3d7cdb313e578acef7d7727d4e8d897e0fcd0d6d58c19959cec95073f19"
+checksum = "35263186e88019728d6587ceb8f70b0ce8fd1b9eb53de5b0707fbf9aecff237e"
 dependencies = [
  "base64 0.23.1",
  "email-encoding",
@@ -7899,6 +7906,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "proptest"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
+dependencies = [
+ "bitflags 2.13.2",
+ "chacha20 0.10.2",
+ "core_detect",
+ "num-traits",
+ "rand 0.10.4",
+ "rand_xorshift",
+ "regex-syntax",
+ "unarray",
+]
+
+[[package]]
 name = "prost"
 version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8164,6 +8187,15 @@ name = "rand_pcg"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caa0f4137e1c0a72f4c651489402276c8e8e1cf081f3b0ba156d2cbeef09e86a"
+dependencies = [
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "rand_xorshift"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
 ]
@@ -8803,7 +8835,7 @@ dependencies = [
 
 [[package]]
 name = "runtime-composition-consumer"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8812,7 +8844,7 @@ dependencies = [
  "tokio",
  "zeroclaw-api",
  "zeroclaw-config",
- "zeroclaw-runtime",
+ "zeroclaw-kernel",
 ]
 
 [[package]]
@@ -10603,6 +10635,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiff"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
+dependencies = [
+ "fax",
+ "flate2",
+ "half",
+ "quick-error",
+ "weezl",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11243,6 +11289,12 @@ dependencies = [
  "rand 0.10.4",
  "web-time",
 ]
+
+[[package]]
+name = "unarray"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unescaper"
@@ -13750,7 +13802,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -13892,7 +13944,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -13965,7 +14017,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-api"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -13987,10 +14039,18 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-buildinfo"
-version = "0.9.0"
+version = "0.9.1"
 
 [[package]]
 name = "zeroclaw-channel-egress-plugin-fixture"
+version = "0.0.0"
+dependencies = [
+ "wasi 0.14.7+wasi-0.2.4",
+ "wit-bindgen 0.51.0",
+]
+
+[[package]]
+name = "zeroclaw-channel-open-request-plugin-fixture"
 version = "0.0.0"
 dependencies = [
  "wasi 0.14.7+wasi-0.2.4",
@@ -14015,7 +14075,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-channels"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -14106,17 +14166,18 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-commands"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "zeroclaw-config"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "cap-std",
  "chacha20poly1305 0.11.0",
  "chrono",
  "clap",
@@ -14128,6 +14189,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "postgres",
+ "proptest",
  "rand 0.10.4",
  "regex",
  "reqwest 0.12.28",
@@ -14162,7 +14224,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-desktop"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -14183,7 +14245,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-dist"
-version = "0.9.0"
+version = "0.9.1"
 
 [[package]]
 name = "zeroclaw-egress-plugin-fixture"
@@ -14195,7 +14257,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-eval"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14212,7 +14274,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-gateway"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14271,12 +14333,13 @@ dependencies = [
  "zeroclaw-spawn",
  "zeroclaw-tls",
  "zeroclaw-tools",
+ "zeroclaw-tunnel",
  "zeroize",
 ]
 
 [[package]]
 name = "zeroclaw-hardware"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14300,7 +14363,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-i18n"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "directories",
  "fluent",
@@ -14314,7 +14377,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-infra"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "chardetng",
@@ -14323,6 +14386,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "portable-atomic",
+ "proptest",
  "regex",
  "rusqlite",
  "schemars 1.2.3",
@@ -14340,12 +14404,75 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-kernel"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "cap-std",
+ "chrono",
+ "directories",
+ "futures-util",
+ "glob",
+ "hex",
+ "hmac 0.12.1",
+ "hostname",
+ "libc",
+ "mime_guess",
+ "parking_lot",
+ "process-wrap",
+ "rand 0.10.4",
+ "rcgen",
+ "regex",
+ "reqwest 0.12.28",
+ "ring",
+ "rusqlite",
+ "rustls",
+ "rustls-pemfile",
+ "schemars 1.2.3",
+ "scopeguard",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
+ "uuid",
+ "which",
+ "windows 0.61.3",
+ "wiremock",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-i18n",
+ "zeroclaw-infra",
+ "zeroclaw-log",
+ "zeroclaw-memory",
+ "zeroclaw-observability",
+ "zeroclaw-plugins",
+ "zeroclaw-providers",
+ "zeroclaw-rpc-proto",
+ "zeroclaw-security",
+ "zeroclaw-service",
+ "zeroclaw-spawn",
+ "zeroclaw-tool-call-parser",
+ "zeroclaw-tools",
+ "zeroize",
+]
+
+[[package]]
 name = "zeroclaw-log"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "chrono",
  "log",
+ "memchr",
  "parking_lot",
  "serde",
  "serde_json",
@@ -14363,7 +14490,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-log-attribution-macro-consumer"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "zeroclaw-log",
  "zeroclaw-log-attribution-macro-support",
@@ -14371,14 +14498,14 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-log-attribution-macro-support"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "zeroclaw-api",
 ]
 
 [[package]]
 name = "zeroclaw-macros"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -14387,7 +14514,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-memory"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14422,7 +14549,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-observability"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14454,7 +14581,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-plugins"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14497,7 +14624,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-providers"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14528,6 +14655,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
+ "tokio-tungstenite 0.29.0",
  "tokio-util",
  "toml 1.1.2+spec-1.1.0",
  "tracing-subscriber",
@@ -14543,7 +14671,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-relay-proto"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -14551,7 +14679,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-rpc-client"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -14562,7 +14690,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-rpc-proto"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -14574,7 +14702,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-runtime"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14641,6 +14769,7 @@ dependencies = [
  "zeroclaw-config",
  "zeroclaw-i18n",
  "zeroclaw-infra",
+ "zeroclaw-kernel",
  "zeroclaw-log",
  "zeroclaw-macros",
  "zeroclaw-memory",
@@ -14656,13 +14785,14 @@ dependencies = [
  "zeroclaw-tls",
  "zeroclaw-tool-call-parser",
  "zeroclaw-tools",
+ "zeroclaw-tunnel",
  "zeroize",
  "zerorelay",
 ]
 
 [[package]]
 name = "zeroclaw-security"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14702,7 +14832,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-service"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "cap-std",
@@ -14722,7 +14852,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-sop-graph"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -14733,7 +14863,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-spawn"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "serde_json",
  "tokio",
@@ -14744,7 +14874,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-tls"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "chacha20poly1305 0.11.0",
@@ -14767,7 +14897,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-tool-call-parser"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "regex",
  "serde",
@@ -14837,7 +14967,7 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-tools"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "async-imap",
@@ -14854,6 +14984,7 @@ dependencies = [
  "futures-util",
  "glob",
  "hex",
+ "image",
  "infer 0.19.0",
  "libc",
  "mail-parser",
@@ -14900,8 +15031,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-tunnel"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "libc",
+ "serde_json",
+ "tokio",
+ "windows 0.61.3",
+ "zeroclaw-config",
+ "zeroclaw-log",
+ "zeroclaw-spawn",
+]
+
+[[package]]
 name = "zerocode"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -15006,7 +15152,7 @@ dependencies = [
 
 [[package]]
 name = "zerorelay"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

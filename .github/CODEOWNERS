@@ -13,6 +13,7 @@
 # ---------------------------------------------------------------------------
 # Audacity-primary areas (runtime, agent, tools, gateway, config, memory)
 # ---------------------------------------------------------------------------
+/crates/zeroclaw-kernel/**           @Audacity88
 /crates/zeroclaw-runtime/**          @Audacity88
 /crates/zeroclaw-tools/**            @Audacity88
 /crates/zeroclaw-gateway/**          @Audacity88
@@ -68,6 +69,7 @@
 /src/sop/**               @tidux @Audacity88
 /src/trust/**             @tidux @Audacity88
 /src/tunnel/**            @tidux @Audacity88
+/crates/zeroclaw-tunnel/** @tidux @Audacity88
 /src/config/**            @Audacity88 @tidux
 /src/cost/**              @Audacity88
 /src/cli_input.rs         @Audacity88
