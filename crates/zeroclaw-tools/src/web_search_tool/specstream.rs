@@ -77,7 +77,7 @@ impl WebSearchTool {
     /// There is no boot-time snapshot: the config field is re-read (and
     /// decrypted) on every call, so adding, rotating or removing the key takes
     /// effect without a restart. An active env override wins outright.
-    fn resolve_specstream_api_key(&self) -> anyhow::Result<String> {
+    pub(super) fn resolve_specstream_api_key(&self) -> anyhow::Result<String> {
         if let Some(override_key) = &self.specstream_api_key_override {
             return override_key
                 .clone()
@@ -112,32 +112,34 @@ impl WebSearchTool {
 
         // Deliberately not `format!("{e}")`: the parser's message quotes the
         // offending source line, which may be the credential itself.
-        let config: zeroclaw_config::schema::Config = toml::from_str(&contents).map_err(|e| {
-            let line = toml_error_line(&contents, &e);
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(config_parse_attrs(&self.config_path, line)),
-                "web_search: failed to parse config for SpecStream API key"
-            );
-            let path = self.config_path.display().to_string();
-            let location = line.map_or_else(String::new, |line| {
-                let line = line.to_string();
-                get_required_tool_string_with_args(
-                    "tool-web-search-tool-error-specstream-config-parse-line",
-                    &[("line", &line)],
-                )
-            });
-            anyhow::Error::msg(get_required_tool_string_with_args(
-                "tool-web-search-tool-error-specstream-config-parse",
-                &[
-                    ("path", &path),
-                    ("error_code", CONFIG_PARSE_ERROR_CODE),
-                    ("location", &location),
-                ],
-            ))
-        })?;
+        let config =
+            crate::config_file::parse_for_section(&contents, "web_search").map_err(|e| {
+                let line = crate::config_file::toml_error(&e)
+                    .and_then(|err| toml_error_line(&contents, err));
+                ::zeroclaw_log::record!(
+                    ERROR,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(config_parse_attrs(&self.config_path, line)),
+                    "web_search: failed to parse config for SpecStream API key"
+                );
+                let path = self.config_path.display().to_string();
+                let location = line.map_or_else(String::new, |line| {
+                    let line = line.to_string();
+                    get_required_tool_string_with_args(
+                        "tool-web-search-tool-error-specstream-config-parse-line",
+                        &[("line", &line)],
+                    )
+                });
+                anyhow::Error::msg(get_required_tool_string_with_args(
+                    "tool-web-search-tool-error-specstream-config-parse",
+                    &[
+                        ("path", &path),
+                        ("error_code", CONFIG_PARSE_ERROR_CODE),
+                        ("location", &location),
+                    ],
+                ))
+            })?;
 
         let raw_key = config
             .web_search
