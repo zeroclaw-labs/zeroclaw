@@ -56990,6 +56990,10 @@ allowed_users = []
             ("chunk_max_tokens", "a token count"),
             ("budget_tokens", "a token count"),
             (
+                "providers.models.*.*.reasoning_key",
+                "the JSON field name for reasoning content in chat requests",
+            ),
+            (
                 "idempotency_max_keys",
                 "how many idempotency keys the gateway remembers",
             ),
