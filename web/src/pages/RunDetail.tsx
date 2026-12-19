@@ -2,7 +2,7 @@
 // the run: live overlay via the shared useRunOverlay hook, approve/deny
 // gates, the run-tinted canvas, and per-step captured calls.
 // Route: /runs/:sop/:runId.
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, Check, Loader2, Square, X } from 'lucide-react';
 import {
@@ -35,7 +35,20 @@ export default function RunDetail() {
   const [decideError, setDecideError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
+  const activeRun = useRef<symbol | null>(null);
   const { overlay, error: overlayError, setOverlay } = useRunOverlay(sop, runId);
+
+  useLayoutEffect(() => {
+    // Each visit gets a fresh token, including when returning to a run.
+    activeRun.current = Symbol();
+    setDeciding(false);
+    setDecideError(null);
+    setCancelling(false);
+    setCancelError(null);
+    return () => {
+      activeRun.current = null;
+    };
+  }, [sop, runId]);
 
   useEffect(() => {
     if (
@@ -46,7 +59,10 @@ export default function RunDetail() {
     }
   }, [overlay]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setGraph(null);
+    setViewSop(null);
+    setLoadError(null);
     if (!sop) return;
     let active = true;
     Promise.all([getSopGraph(sop), getSop(sop)])
@@ -54,6 +70,7 @@ export default function RunDetail() {
         if (!active) return;
         setGraph(g);
         setViewSop(full);
+        setLoadError(null);
       })
       .catch((e: unknown) => {
         if (active) setLoadError(e instanceof Error ? e.message : String(e));
@@ -66,16 +83,21 @@ export default function RunDetail() {
   const runStateByStep = useMemo(() => overlayStateByStep(overlay), [overlay]);
 
   const handleDecide = useCallback(
-    (approve: boolean) => {
-      if (!sop || !runId) return;
+    async (approve: boolean) => {
+      const run = activeRun.current;
+      if (!sop || !runId || !run) return;
       setDeciding(true);
       setDecideError(null);
-      decideSop(sop, runId, approve ? 'approve' : { deny: {} })
-        .then(setOverlay)
-        .catch((e: unknown) =>
-          setDecideError(e instanceof Error ? e.message : String(e)),
-        )
-        .finally(() => setDeciding(false));
+      try {
+        const nextOverlay = await decideSop(sop, runId, approve ? 'approve' : { deny: {} });
+        if (activeRun.current === run) setOverlay(nextOverlay);
+      } catch (e: unknown) {
+        if (activeRun.current === run) {
+          setDecideError(e instanceof Error ? e.message : String(e));
+        }
+      } finally {
+        if (activeRun.current === run) setDeciding(false);
+      }
     },
     [sop, runId, setOverlay],
   );
@@ -84,33 +106,35 @@ export default function RunDetail() {
   // step already in flight finish and stops the run at the next step
   // boundary. The refreshed overlay shows the truthful `cancel_requested`
   // intermediate state while that work drains.
-  const handleCancel = useCallback(() => {
-    if (!sop || !runId) return;
+  const handleCancel = useCallback(async () => {
+    const run = activeRun.current;
+    if (!sop || !runId || !run) return;
     setCancelling(true);
     setCancelError(null);
-    cancelSop(sop, runId)
-      .then((result) => {
-        if (overlay) {
-          setOverlay({
-            ...overlay,
-            status: result.status,
-            waiting: false,
-            paused: false,
-          });
-        }
-        return getRunOverlay(sop, runId).then(setOverlay).catch((e: unknown) => {
-          console.error('run overlay refresh failed after accepted cancellation', e);
-          setCancelError(t('sops.stop_refresh_error'));
-        });
-      })
-      .catch((e: unknown) => {
-        // Localized, generic message for the user; the backend detail goes to
-        // the console rather than leaking raw internals into the page.
-        console.error('cancelSop failed', e);
-        setCancelError(t('sops.stop_error'));
-      })
-      .finally(() => setCancelling(false));
-  }, [sop, runId, overlay, setOverlay]);
+    try {
+      const result = await cancelSop(sop, runId);
+      if (activeRun.current !== run) return;
+      setOverlay((current) => {
+        if (isTerminalRunStatus(current.status)) return current;
+        return { ...current, status: result.status, waiting: false, paused: false };
+      });
+      try {
+        const nextOverlay = await getRunOverlay(sop, runId);
+        if (activeRun.current === run) setOverlay(nextOverlay);
+      } catch (e: unknown) {
+        if (activeRun.current !== run) return;
+        console.error('run overlay refresh failed after accepted cancellation', e);
+        setCancelError(t('sops.stop_refresh_error'));
+      }
+    } catch (e: unknown) {
+      if (activeRun.current !== run) return;
+      // Keep the backend error details in the console.
+      console.error('cancelSop failed', e);
+      setCancelError(t('sops.stop_error'));
+    } finally {
+      if (activeRun.current === run) setCancelling(false);
+    }
+  }, [sop, runId, setOverlay]);
 
   const gated = overlay ? overlay.waiting || overlay.paused : false;
   const stopping = overlay?.status === 'cancel_requested';
