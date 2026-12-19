@@ -5292,6 +5292,16 @@ impl Config {
         cfg.context_window
     }
 
+    /// Whether automatic memory recall is on for `agent_alias`
+    /// (`[agents.<alias>.memory] auto_recall`). An unknown alias keeps the
+    /// default, on.
+    #[must_use]
+    pub fn effective_memory_auto_recall(&self, agent_alias: &str) -> bool {
+        self.agents
+            .get(agent_alias)
+            .is_none_or(|agent| agent.memory.auto_recall)
+    }
+
     #[must_use]
     pub fn effective_memory_recall_limit(&self, agent_alias: &str) -> usize {
         let raw = self
@@ -57907,6 +57917,7 @@ allowed_users = []
             risk_profile: "default".into(),
             memory: crate::multi_agent::AgentMemoryConfig {
                 backend: crate::multi_agent::MemoryBackendKind::Postgres,
+                ..Default::default()
             },
             ..AliasedAgentConfig::default()
         };
@@ -57971,6 +57982,7 @@ allowed_users = []
             risk_profile: "default".into(),
             memory: crate::multi_agent::AgentMemoryConfig {
                 backend: crate::multi_agent::MemoryBackendKind::Markdown,
+                ..Default::default()
             },
             ..AliasedAgentConfig::default()
         };
@@ -58056,6 +58068,7 @@ allowed_users = []
             risk_profile: "default".into(),
             memory: crate::multi_agent::AgentMemoryConfig {
                 backend: crate::multi_agent::MemoryBackendKind::Markdown,
+                ..Default::default()
             },
             ..AliasedAgentConfig::default()
         };

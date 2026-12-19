@@ -1556,6 +1556,19 @@ impl Agent {
             .and_then(|cfg| cfg.config.as_deref())
     }
 
+    /// Whether this agent's turns carry the recalled `[Memory context]` block
+    /// (`[agents.<alias>.memory] auto_recall`). Read from the config generation
+    /// that `sync_config_generation` republishes at each turn boundary, so a
+    /// mid-session change applies from the next turn; agents built without a
+    /// full config, or whose alias it does not list, keep their own copy.
+    fn memory_auto_recall(&self) -> bool {
+        self.full_config()
+            .and_then(|config| config.agents.get(self.agent_alias.as_str()))
+            .map_or(self.config.memory.auto_recall, |agent| {
+                agent.memory.auto_recall
+            })
+    }
+
     fn turn_pacing(&self) -> zeroclaw_config::schema::PacingConfig {
         self.provider_switch_config
             .as_ref()
@@ -4853,6 +4866,7 @@ impl Agent {
         let sop_memory_owner = self.sop_step_memory_owner();
         let execution_tree_budget =
             ExecutionTreeBudget::from_limit(self.config.resolved.max_execution_tree_iterations);
+        let memory_auto_recall = self.memory_auto_recall();
         let turn_loop = crate::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
             Some(cost_context.clone()),
             crate::agent::tool_receipts::scope_receipts(
@@ -4931,7 +4945,7 @@ impl Agent {
                             handle: self.memory.as_ref(),
                             query: user_message.to_string(),
                             sessions: vec![self.memory_session_id.clone()],
-                            suppress: false,
+                            suppress: !memory_auto_recall,
                             cfg: self.memory_inject_cfg,
                         }),
                         ingress: zeroclaw_api::ingress::IngressContext::agent_direct(),
@@ -5578,6 +5592,7 @@ impl Agent {
                 crate::agent::turn::InitialIngressSubject::AlreadyAdmitted
             };
             let sop_memory_owner = self.sop_step_memory_owner();
+            let memory_auto_recall = self.memory_auto_recall();
             let round_loop = crate::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                 Some(cost_context.clone()),
                 crate::agent::tool_receipts::scope_receipts(
@@ -5671,7 +5686,7 @@ impl Agent {
                                 handle: self.memory.as_ref(),
                                 query: user_message.to_string(),
                                 sessions: vec![self.memory_session_id.clone()],
-                                suppress: false,
+                                suppress: !memory_auto_recall,
                                 cfg: self.memory_inject_cfg,
                             }),
                             ingress: ingress.clone(),
@@ -21775,6 +21790,58 @@ model_provider = "custom.only"
             ),
             (8_000, 4_000)
         );
+    }
+
+    /// `auto_recall` follows the live config from the next turn boundary, like
+    /// the rest of the agent's per-turn settings, instead of the copy taken
+    /// when the agent was built.
+    #[test]
+    fn memory_auto_recall_follows_live_config_at_turn_boundary() {
+        fn config_with_recall(auto_recall: bool) -> zeroclaw_config::schema::Config {
+            let mut cfg = zeroclaw_config::schema::Config::default();
+            cfg.agents.insert(
+                "recaller".into(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    memory: zeroclaw_config::multi_agent::AgentMemoryConfig {
+                        auto_recall,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            cfg
+        }
+
+        let live = zeroclaw_config::live::LiveConfig::new(config_with_recall(true));
+        let mut agent = build_test_agent(
+            "custom.large",
+            "large-v1",
+            Some(ProviderSwitchConfig {
+                config: Some(Arc::new(live.snapshot())),
+                live_config: None,
+                live: Some(live.handle()),
+            }),
+        );
+        agent.agent_alias = "recaller".into();
+        assert!(agent.memory_auto_recall());
+
+        live.publish(live.next_revision().unwrap(), config_with_recall(false))
+            .unwrap();
+        assert!(
+            agent.memory_auto_recall(),
+            "a turn already in flight keeps its generation"
+        );
+
+        agent.sync_config_generation();
+        assert!(
+            !agent.memory_auto_recall(),
+            "the next turn must see auto_recall = false from the live config"
+        );
+
+        // Without a full config the agent's own copy still applies.
+        let mut configless = build_test_agent("custom.large", "large-v1", None);
+        configless.config.memory.auto_recall = false;
+        assert!(!configless.memory_auto_recall());
     }
 
     /// A mid-session `config/set` must be observed by provider rebuilding and by
