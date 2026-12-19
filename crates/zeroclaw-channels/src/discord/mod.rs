@@ -4068,6 +4068,7 @@ impl Channel for DiscordChannel {
                 sender: tx,
                 destination: Self::canonical_approval_destination(recipient),
                 tool_name: request.tool_name.clone(),
+                offered_actions: None,
             },
         );
         let mut guard = crate::util::PendingApprovalGuard::new(
@@ -8027,6 +8028,7 @@ mod tests {
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
         let resolution = crate::util::resolve_pending_approval(
@@ -8101,6 +8103,7 @@ mod tests {
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -8134,6 +8137,7 @@ mod tests {
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -8180,6 +8184,7 @@ mod tests {
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -8286,6 +8291,7 @@ mod tests {
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -8331,6 +8337,7 @@ mod tests {
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
