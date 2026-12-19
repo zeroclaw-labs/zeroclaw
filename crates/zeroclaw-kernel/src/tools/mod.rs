@@ -2766,6 +2766,9 @@ fn all_tools_with_runtime_on_thread(
             .with_firecrawl_api_key_override(WebSearchTool::firecrawl_api_key_override(
                 root_config,
             ))
+            .with_specstream_api_key_override(WebSearchTool::specstream_api_key_override(
+                root_config,
+            ))
             .with_autom_api_key_override(WebSearchTool::autom_api_key_override(root_config))
             .with_autom_engine_override(WebSearchTool::autom_engine_override(root_config))
             .with_sofya_api_key_override(WebSearchTool::sofya_api_key_override(root_config))

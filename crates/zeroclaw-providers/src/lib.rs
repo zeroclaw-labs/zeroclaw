@@ -27,6 +27,7 @@ pub mod ollama;
 mod ollama_wire;
 pub mod openai;
 pub mod openai_codex;
+mod openai_reasoning;
 pub mod opencode_session;
 pub mod openrouter;
 pub mod openrouter_catalog;
@@ -1518,9 +1519,10 @@ fn create_model_provider_inner(
     // construction here.
     if matches!(provider_kind, "openai-codex" | "openai_codex" | "codex") {
         return Ok(apply_factory_leaf_metadata(
-            Box::new(openai_codex::OpenAiCodexModelProvider::new(
-                alias, options, api_key,
-            )?),
+            Box::new(
+                openai_codex::OpenAiCodexModelProvider::new(alias, options, api_key)?
+                    .with_reasoning_surface(openai_reasoning::ReasoningSurface::Subscription),
+            ),
             options.vision,
         ));
     }
@@ -3687,6 +3689,7 @@ model = "{MODEL}"
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -3776,6 +3779,7 @@ model = "{MODEL}"
         let request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -3813,6 +3817,7 @@ model = "{MODEL}"
         let bare_request = ChatRequest {
             messages: &messages,
             tools: None,
+            thinking_level: None,
             thinking: None,
         };
 
@@ -4306,6 +4311,7 @@ model = "{MODEL}"
                     ChatRequest {
                         messages: &messages,
                         tools: None,
+                        thinking_level: None,
                         thinking: None,
                     },
                     "test-model",
