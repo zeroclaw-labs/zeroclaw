@@ -12,6 +12,19 @@ use crate::config_application::{
     ConfigApplicationLedger, ConfigApplicationStatus, ConfigApplicationTarget,
 };
 
+/// The listening socket stays in the gateway crate. Its accept loop owns
+/// the socket lifetime. A retained commit cannot keep a retired port open.
+pub trait GatewayPortOwner: Send + Sync {
+    fn bound_port(&self) -> Option<u16>;
+    /// Bind the candidate while the current socket still serves. Returning
+    /// None means the existing explicit reload path is required. Activation
+    /// is synchronous and must return false if its listener was retired.
+    fn prepare(self: Arc<Self>, config: &Config) -> Result<Option<GatewayPortActivation>>;
+}
+
+pub type GatewayPortActivation = Box<dyn FnOnce() -> bool + Send>;
+type GatewayOwnerSlot = Arc<parking_lot::Mutex<Option<std::sync::Weak<dyn GatewayPortOwner>>>>;
+
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -29,6 +42,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[derive(Clone)]
 pub struct LiveConfigAuthority {
     live: LiveConfig,
+    gateway: GatewayOwnerSlot,
     config_write_lock: Arc<tokio::sync::Mutex<()>>,
     agent_lifecycle: AgentLifecycleCoordinator,
     application_results: Arc<parking_lot::Mutex<ConfigApplicationLedger>>,
@@ -40,6 +54,7 @@ impl LiveConfigAuthority {
     pub fn new(config: Config) -> Self {
         Self {
             live: LiveConfig::new(config),
+            gateway: Arc::default(),
             config_write_lock: zeroclaw_config::write_lock::shared_config_write_lock(),
             agent_lifecycle: AgentLifecycleCoordinator::default(),
             application_results: Arc::default(),
@@ -92,6 +107,7 @@ impl LiveConfigAuthority {
     pub fn new_with_ownership(config: Config, ownership: ConfigOwnershipGuard) -> Self {
         Self {
             live: LiveConfig::new(config),
+            gateway: Arc::default(),
             config_write_lock: zeroclaw_config::write_lock::shared_config_write_lock(),
             agent_lifecycle: AgentLifecycleCoordinator::with_ownership(ownership),
             application_results: Arc::default(),
@@ -113,6 +129,30 @@ impl LiveConfigAuthority {
     /// The currently published revision.
     pub fn published_revision(&self) -> zeroclaw_config::live::ConfigRevision {
         self.live.published_revision()
+    }
+
+    /// A restarted gateway can replace only a retired registration.
+    pub fn register_gateway_port<T: GatewayPortOwner + 'static>(
+        &self,
+        owner: &Arc<T>,
+    ) -> Result<()> {
+        let mut slot = self.gateway.lock();
+        anyhow::ensure!(
+            slot.as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_none_or(|owner| owner.bound_port().is_none()),
+            "gateway listener already registered"
+        );
+        let weak = Arc::downgrade(owner);
+        *slot = Some(weak);
+        Ok(())
+    }
+
+    /// The actual port can differ from the configured port during recovery,
+    /// for an ephemeral listener or when an explicit override is in effect.
+    pub fn bound_gateway_port(&self) -> Option<u16> {
+        let gateway = self.gateway.lock().as_ref()?.upgrade()?;
+        gateway.bound_port()
     }
 
     /// Application facts for the daemon, without exposing RPC sessions.
@@ -176,6 +216,7 @@ impl LiveConfigAuthority {
             guard,
             lease,
             live: self.live.clone(),
+            gateway: Arc::clone(&self.gateway),
             application_results: Arc::clone(&self.application_results),
             application_attempts: Vec::new(),
         })
@@ -1485,6 +1526,7 @@ impl Drop for ConfigWriteLease {
 /// write without its publication.
 pub struct ConfigCommit {
     guard: tokio::sync::OwnedMutexGuard<()>,
+    gateway: GatewayOwnerSlot,
     lease: ConfigWriteLease,
     live: LiveConfig,
     application_results: Arc<parking_lot::Mutex<ConfigApplicationLedger>>,
@@ -1492,6 +1534,37 @@ pub struct ConfigCommit {
 }
 
 impl ConfigCommit {
+    /// Only a port-only edit is eligible. Mixed edits may require new
+    /// middleware or authorization or may already retire this generation.
+    pub fn prepare_gateway_port(
+        &self,
+        candidate: &Config,
+    ) -> Result<Option<GatewayPortActivation>> {
+        let handle = self.live.handle();
+        let current = handle.read();
+        if current.gateway.port == candidate.gateway.port {
+            return Ok(None);
+        }
+        let Some(owner) = self.gateway.lock().clone() else {
+            return Ok(None);
+        };
+        let Ok(paths) = Config::semantic_changed_paths(&current, candidate) else {
+            return Ok(None);
+        };
+        if !matches!(paths.as_slice(),
+            [path] if matches!(path.as_slice(), [root, field] if root == "gateway" && field == "port"))
+        {
+            return Ok(None);
+        }
+        drop(current);
+        // During supervisor backoff there may be no listener. Let the
+        // operator repair the saved port and retain the reload fallback.
+        let Some(owner) = owner.upgrade() else {
+            return Ok(None);
+        };
+        owner.prepare(candidate)
+    }
+
     #[doc(hidden)]
     pub fn register_application(
         &mut self,
@@ -1530,6 +1603,19 @@ impl ConfigCommit {
         revision: zeroclaw_config::live::ConfigRevision,
         config: Config,
     ) -> Result<(), ConfigCommitError> {
+        self.publish_with_gateway_port(revision, config, None)
+            .map(|_| ())
+    }
+
+    /// The reserved listener is dropped automatically on any pre-publication
+    /// failure. Publish and activate under the original writer and lease.
+    /// The result is true only for a completed, port-only handover.
+    pub fn publish_with_gateway_port(
+        &self,
+        revision: zeroclaw_config::live::ConfigRevision,
+        config: Config,
+        activation: Option<GatewayPortActivation>,
+    ) -> Result<bool, ConfigCommitError> {
         let changed_paths = Config::semantic_changed_paths(&self.current_config(), &config).ok();
         let mut application_results = self.application_results.lock();
         self.live.publish(revision, config).map_err(|error| {
@@ -1544,12 +1630,22 @@ impl ConfigCommit {
             );
             ConfigCommitError::from(error)
         })?;
+        if let Some(activate) = activation {
+            let target = ConfigApplicationTarget::Daemon;
+            let path = vec!["gateway".to_owned(), "port".to_owned()];
+            let mut attempts = self.application_attempts.clone();
+            attempts.push((target.clone(), vec![path.clone()]));
+            application_results.published(revision, changed_paths.as_deref(), &attempts);
+            let applied = activate();
+            application_results.complete(revision, &target, &[path], applied);
+            return Ok(applied);
+        }
         application_results.published(
             revision,
             changed_paths.as_deref(),
             &self.application_attempts,
         );
-        Ok(())
+        Ok(false)
     }
 
     /// Read-only live handle over the storage this commit publishes to,

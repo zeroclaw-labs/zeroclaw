@@ -675,6 +675,12 @@ async fn persist_and_swap_prepared(
         .next_revision()
         .map_err(|e| error_response(config_commit_admission_error(e)))?;
     let config_path = new_config.config_path.clone();
+    let port = commit.prepare_gateway_port(&new_config).map_err(|error| {
+        error_response(ConfigApiError::new(
+            ConfigApiCode::ValidationFailed,
+            format!("Gateway port unavailable; nothing saved: {error}"),
+        ))
+    })?;
 
     // Snapshot pre-write disk state (used for revert on save failure). Only
     // NotFound means the file was absent. Any other read failure must stop
@@ -735,10 +741,12 @@ async fn persist_and_swap_prepared(
             "device refresh fence could not be finalized; affected refresh stays unavailable"
         );
     }
-    commit
-        .publish(revision, new_config)
+    let port_applied = commit
+        .publish_with_gateway_port(revision, new_config, port)
         .map_err(|e| error_response(config_commit_publish_error(e)))?;
-    pending_reload.store(true, std::sync::atomic::Ordering::Relaxed);
+    if !port_applied {
+        pending_reload.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     Ok(prepared_channel_generation)
 }
 
