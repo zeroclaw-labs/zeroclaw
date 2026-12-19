@@ -725,13 +725,21 @@ mod tests {
             return;
         }
 
+        // The harness omits the crate name from the test path. Derive the
+        // module portion so moving this test won't make the child run zero tests.
+        let (_, test_name) = concat!(
+            module_path!(),
+            "::skill_shell_preserves_inherited_powershell_cache_path"
+        )
+        .split_once("::")
+        .expect("test path includes the crate name");
         // Each case gets its own inherited environment, without racing other tests.
         for case in ["present", "absent"] {
             let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
-            child.args([
-                "--exact",
-                "tools::skill_tool::tests::skill_shell_preserves_inherited_powershell_cache_path",
-            ]).env(CHILD, case).kill_on_drop(true);
+            child
+                .args(["--exact", test_name])
+                .env(CHILD, case)
+                .kill_on_drop(true);
             if case == "present" {
                 child.env(KEY, VALUE);
             } else {
