@@ -1886,3 +1886,5 @@ cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
 cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
+
+cli-channels-xmpp-live-required = XMPP delivery requires the running xmpp.default channel. Start or reload the daemon and retry.

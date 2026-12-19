@@ -14021,6 +14021,7 @@ fn build_channel_by_id(
             feature = "channel-telegram",
             feature = "channel-twitter",
             feature = "channel-voice-call",
+            feature = "channel-xmpp",
             feature = "channel-wechat",
             feature = "channel-wecom",
             feature = "channel-wecom-ws",
@@ -14684,37 +14685,23 @@ fn build_channel_by_id(
         }
         #[cfg(feature = "channel-xmpp")]
         "xmpp" => {
-            // A bare one-shot channel id selects only `default`, matching
-            // send_channel_message's policy scope. Never pick an arbitrary account;
-            // named aliases require their registered live handle in the
-            // shared dotted-id announcement path (no standalone fallback).
-            let xmpp = config
+            // XMPP sends require the connection owned by the channel task.
+            // A bare id selects only default, never another running account.
+            config
                 .channels
                 .xmpp
                 .get("default")
                 .context("XMPP channel is not configured")?;
-            let live = config_arc.clone();
-            Ok(Arc::new(
-                crate::xmpp::XmppChannel::new(
-                    xmpp.clone(),
-                    "default".into(),
-                    config.data_dir.clone(),
-                    Arc::new(move || live.read().channel_external_peers("xmpp", "default")),
-                )
-                .with_pin_resolver({
-                    let live = config_arc.clone();
-                    Arc::new(move || {
-                        live.read()
-                            .channels
-                            .xmpp
-                            .get("default")
-                            .filter(|c| c.enabled && c.omemo_enabled)
-                            .map(|c| c.omemo_trusted_devices.clone())
-                            .unwrap_or_default()
-                    })
-                })
-                .with_inbox_vault(config.config_path.parent().map(|p| p.to_path_buf())),
-            ))
+            refuse_disabled_channel_instance(&config, "xmpp", "default")?;
+            CRON_CHANNEL_REGISTRY
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .and_then(|registry| registry.get("xmpp.default"))
+                .cloned()
+                .context(channel_runtime_cli_string(
+                    "cli-channels-xmpp-live-required",
+                ))
         }
         #[cfg(not(feature = "channel-xmpp"))]
         "xmpp" => anyhow::bail!("XMPP requires the channel-xmpp feature"),
@@ -57011,8 +56998,14 @@ This is an example JSON object for profile settings."#;
     }
 
     #[cfg(feature = "channel-xmpp")]
-    #[test]
-    fn build_channel_by_id_xmpp_selects_default_among_named_accounts() {
+    #[tokio::test]
+    async fn build_channel_by_id_xmpp_selects_live_default_among_named_accounts() {
+        let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
+        let previous = CRON_CHANNEL_REGISTRY
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let _restore = CronChannelRegistryRestore(previous);
         let mut config = Config::default();
         for (alias, username) in [
             ("support", "support@example.test"),
@@ -57027,13 +57020,67 @@ This is an example JSON object for profile settings."#;
                 },
             );
         }
-        let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
+        let running = mock_channel("xmpp");
+        let sibling = mock_channel("xmpp");
+        let (_published, lease) = publish_cron_channel_registry(&[
+            ConfiguredChannel {
+                display_name: "XMPP",
+                alias: Some("default".into()),
+                channel: Arc::clone(&running),
+            },
+            ConfiguredChannel {
+                display_name: "XMPP",
+                alias: Some("support".into()),
+                channel: sibling,
+            },
+        ]);
+        let config_arc = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
         let channel = build_channel_by_id(&config_arc, "xmpp").unwrap();
-        assert_eq!(channel.alias(), "default");
-        assert_eq!(
-            channel.self_handle().as_deref(),
-            Some("default@example.test")
+        assert!(Arc::ptr_eq(&channel, &running));
+        send_channel_message(&config, "xmpp", "alice@example.test", "one-off delivery")
+            .await
+            .expect("the bare id must send through the registered connection");
+
+        config.channels.xmpp.get_mut("default").unwrap().enabled = false;
+        let error = send_channel_message(&config, "xmpp", "alice@example.test", "disabled")
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("disabled"));
+
+        drop(lease);
+        assert!(build_channel_by_id(&config_arc, "xmpp").is_err());
+    }
+
+    #[cfg(feature = "channel-xmpp")]
+    #[tokio::test]
+    async fn build_channel_by_id_xmpp_refuses_offline_default_and_named_fallback() {
+        let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
+        let previous = CRON_CHANNEL_REGISTRY
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let _restore = CronChannelRegistryRestore(previous);
+        let mut config = Config::default();
+        config.channels.xmpp.insert(
+            "default".into(),
+            zeroclaw_config::schema::XmppConfig {
+                enabled: true,
+                username: "default@example.test".into(),
+                ..Default::default()
+            },
         );
+        let config_arc = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
+        prepare_live_channel_registry(false);
+        assert!(build_channel_by_id(&config_arc, "xmpp").is_err());
+        let (_published, _lease) = publish_cron_channel_registry(&[ConfiguredChannel {
+            display_name: "XMPP",
+            alias: Some("support".into()),
+            channel: mock_channel("xmpp"),
+        }]);
+        let error = send_channel_message(&config, "xmpp", "alice@example.test", "offline")
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("running xmpp.default"));
     }
 
     #[cfg(feature = "channel-telegram")]
