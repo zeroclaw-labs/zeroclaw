@@ -18,10 +18,12 @@ importantly, what changes for existing remote connections.
    principal id and the permission profiles the configuration assigns it.
    OIDC identities are keyed by validated issuer + subject, local roster
    identities by their durable `[users.<name>]` principal id.
-3. Every RPC method except the two handshake methods is classified to a
+3. Every RPC method except the handshake methods is classified to a
    required resource-verb grant and refused without it. `initialize`
-   carries the credential itself, and `cert/renew` is authenticated by the
-   mutual-TLS client certificate that presents it, not by a principal.
+   carries the credential itself and binds the connection's principal.
+   `cert/renew`, `auth/refresh`, and `auth/sign_out` are admitted only over
+   mutual-TLS WSS from an active, unrevoked certificate in the issued-certificate
+   ledger and never bind a principal on their own.
    Fine-grained selectors compose on top:
    - config writes check `config_write_paths`;
    - `session/new` and `session/prompt` check the agent selector and hold
@@ -397,7 +399,75 @@ records the new device in the existing certificate ledger and audit trail.
 Static client-certificate pins still require out-of-band provisioning. WSS still
 requires both mTLS and a valid OIDC access token on every initialize.
 The command saves the accepted access token in the owner-only local
-`zerocode-config.toml` and re-authenticates when startup needs a fresh token.
+`zerocode-config.toml`. When the provider opts in to daemon-held device refresh
+(`device_refresh = true`), `zerocode` renews expired or expiring access tokens
+silently over mutual-TLS `auth/refresh` and falls back to interactive sign-in
+only when refresh is unavailable or refused; without `device_refresh`, startup
+re-authenticates interactively when it needs a fresh token.
+
+#### Device-bound refresh grants
+
+By default, every OIDC device session ends when its access token expires. To
+keep device-bound `zerocode` sessions signed in across access-token expiry and
+laptop sleep without putting refresh tokens on client machines, opt in per
+provider:
+
+```toml
+[secrets]
+encrypt = true
+
+[oidc.corp]
+device_refresh = true
+```
+
+How daemon-held refresh grants work:
+
+- **Opt-in and encrypted at rest.** Both `[oidc.<alias>] device_refresh = true`
+  and `[secrets] encrypt = true` are required. Refresh tokens are never stored
+  in plaintext: disabling `[secrets] encrypt` stops both retention and
+  redemption.
+- **Device-bound clients only.** The daemon retains a refresh token only from
+  gateway device authorization or browser enrollment when paired with device
+  certificate issuance (`POST /api/oidc/{alias}/certificate`), binding it
+  atomically to the ledger's `device_id` (which survives `cert/renew`). Clients
+  never receive or persist a refresh token. Browser dashboard sign-in and CLI
+  commands (`zeroclaw oidc login`, `zeroclaw oidc token`) never retain or use
+  refresh tokens.
+- **Scopes remain explicit.** ZeroClaw never adds `offline_access` or any other
+  scope implicitly. If your identity provider requires a scope to issue refresh
+  tokens, list it explicitly in `[oidc.<alias>].scopes` alongside `"openid"`.
+  See [Identity providers](./identity-providers.md#keycloak) for how
+  `offline_access` changes session lifetime semantics in Keycloak.
+- **Single-flight refresh and fail-closed deletion.** Over mutual-TLS WSS,
+  `zerocode` calls `auth/refresh` ahead of `exp` and re-`initialize`s on the
+  open connection, refreshes before reconnecting after host sleep and resumes
+  by `tui_id`/`tui_sig`, and attempts at most one refresh-and-reinitialize on a
+  mid-session `-32010` before surfacing the error. The daemon serializes
+  refreshes per device, verifies every refreshed access token through the same
+  `oidc.<alias>` provider and canonical issuer + `sub`, and stores rotated
+  refresh tokens durably before releasing the new access token. Any refusal
+  (`invalid_grant`, subject mismatch, lost entitlement, revoked or lapsed
+  certificate, removed or repointed provider, or setting `device_refresh = false`)
+  deletes the grant and falls back to one interactive sign-in. An unknown IdP
+  outcome is retried at most once, never looped.
+- **Sign-out and containment.** Holding refresh tokens on the daemon means a
+  compromised daemon secret store, or a stolen device private key while its
+  certificate remains unrevoked, can mint fresh access tokens until revoked.
+  Two independent containment paths end access:
+  1. **Revoke the device certificate on the daemon** (through the certificate
+     ledger / CRL), which blocks the device's mutual-TLS handshake and deletes
+     its refresh grant immediately.
+  2. **Revoke the user or session at the IdP** (disable the user, end their SSO
+     or offline session, or revoke client sessions). The existing access token
+     expires on its own schedule; when the identity provider rejects the next
+     refresh, the daemon deletes the grant.
+  Setting `device_refresh = false` or removing/repointing the `[oidc.<alias>]`
+  entry also durably fences and retires existing grants for that alias before
+  sweeping them (blocking use immediately, even if cleanup has not finished,
+  and ensuring re-enabling the provider later cannot resurrect retired grants). A device can
+  delete its own grant via `auth/sign_out`, which commits local deletion first
+  and then attempts RFC 7009 revocation when the issuer advertises a
+  `revocation_endpoint`.
 
 ## Permission profiles
 
@@ -891,7 +961,15 @@ Things to know before turning it on:
 ## Credential lifecycle
 
 - **Expiry** ends the connection's authorization at the deadline; the
-  client re-initializes with a fresh token.
+  client re-initializes with a fresh token (for an opted-in OIDC device
+  session, `zerocode` refreshes ahead of `exp` via `auth/refresh` and
+  re-initializes in place).
+- **Device refresh and sign-out**: `auth/refresh` returns a freshly verified
+  access token to an active ledger device over mutual-TLS WSS without binding a
+  principal (`initialize` remains the only principal-binding step). Turning
+  `device_refresh` off, or removing or repointing the `[oidc.<alias>]` entry,
+  retires and deletes existing grants for that alias; `auth/sign_out` deletes
+  the calling device's grant and attempts RFC 7009 revocation at the issuer.
 - **Introspection revalidation**: OIDC introspection identities carry a
   revalidation deadline; past it, the next operation is refused until the
   client re-initializes (which re-verifies against the IdP).
@@ -947,8 +1025,9 @@ durable owner's plane), so the memory tools and per-turn recall inside a
 scoped session never touch the shared plane. There is no grant that opens
 the shared plane to a scoped session. Private writes pass the same content
 scanning and policy gates as shared writes, and private operations are
-audited with the full scope when memory auditing is enabled. On memory
-backends without principal support
+audited with the full scope when memory auditing is enabled. The audit log
+and events record session and namespace purges as `purge` and single-key
+deletions as `forget`. On memory backends without principal support
 (markdown, lucid, postgres, qdrant today) private memory fails closed with a
 clear denial rather than silently un-scoping, which for a scoped session
 means its memory tools refuse.

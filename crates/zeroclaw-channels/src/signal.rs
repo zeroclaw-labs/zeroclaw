@@ -868,20 +868,24 @@ impl SignalChannel {
             .workspace_dir
             .as_deref()
             .ok_or(SignalMarkerError::Refused("no_workspace"))?;
-        let workspace = tokio::fs::canonicalize(workspace)
+        let workspace_canon = tokio::fs::canonicalize(workspace)
             .await
             .map_err(|_| SignalMarkerError::Refused("no_workspace"))?;
 
-        // `join` keeps an absolute target as-is and anchors a relative one in
-        // the workspace; canonicalizing then resolves `..` and symlinks.
-        let path = match tokio::fs::canonicalize(workspace.join(target)).await {
+        let (candidate, _) = crate::util::check_workspace_attachment_path(
+            Path::new(target),
+            workspace,
+            &workspace_canon,
+        )
+        .ok_or(SignalMarkerError::Refused("outside_workspace"))?;
+        let path = match tokio::fs::canonicalize(&candidate).await {
             Ok(path) => path,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Err(SignalMarkerError::Failed("not_found"));
             }
             Err(_) => return Err(SignalMarkerError::Failed("read_error")),
         };
-        if !path.starts_with(&workspace) {
+        if !path.starts_with(&workspace_canon) {
             return Err(SignalMarkerError::Refused("outside_workspace"));
         }
 
@@ -1103,20 +1107,18 @@ fn data_uri_file_name(path: &Path) -> String {
 fn redact_data_uris(text: &str) -> String {
     let mut out = String::with_capacity(text.len().min(512));
     let mut rest = text;
-    while let Some(start) = rest.find("data:") {
-        let at_token_start = rest[..start]
+    while let Some((head, tail)) = rest.split_once("data:") {
+        let at_token_start = head
             .chars()
             .next_back()
             .is_none_or(|c| !c.is_ascii_alphanumeric());
-        let (head, tail) = rest.split_at(start);
         out.push_str(head);
         if at_token_start {
             out.push_str("data:<redacted>");
-            let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
-            rest = &tail[end..];
+            rest = tail.trim_start_matches(|c: char| !c.is_whitespace());
         } else {
             out.push_str("data:");
-            rest = &tail["data:".len()..];
+            rest = tail;
         }
     }
     out.push_str(rest);
@@ -1339,9 +1341,9 @@ impl Channel for SignalChannel {
 
                 buffer.push_str(&text);
 
-                while let Some(newline_pos) = buffer.find('\n') {
-                    let line = buffer[..newline_pos].trim_end_matches('\r').to_string();
-                    buffer = buffer[newline_pos + 1..].to_string();
+                while let Some((line, rest)) = buffer.split_once('\n') {
+                    let line = line.trim_end_matches('\r').to_string();
+                    buffer = rest.to_string();
 
                     // Skip SSE comments (keepalive)
                     if line.starts_with(':') {
@@ -1542,6 +1544,7 @@ impl Channel for SignalChannel {
                 sender: tx,
                 destination: Self::canonical_destination(recipient),
                 tool_name: request.tool_name.clone(),
+                offered_actions: None,
             },
         );
         let mut guard = crate::util::PendingApprovalGuard::new(
@@ -2581,6 +2584,7 @@ mod tests {
                 sender: tx,
                 destination: "+1111111111".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
         let resolution = crate::util::resolve_pending_approval(
@@ -2609,6 +2613,7 @@ mod tests {
                 sender: approval_tx,
                 destination: "group:other-group".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
         let msg = ch.process_envelope(&group_envelope).pop().unwrap();
@@ -2649,6 +2654,7 @@ mod tests {
                 sender: tx,
                 destination: "+1111111111".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
         let envelope = make_envelope(Some("+1111111111"), Some("direct yes"));
@@ -3209,6 +3215,7 @@ mod tests {
         for target in [
             outside.path().display().to_string(),
             format!("sub/../../{outside_name}"),
+            format!("../{outside_name}-missing"),
         ] {
             assert_eq!(
                 ch.resolve_outbound_marker(&target, SIGNAL_MESSAGE_ATTACHMENT_BUDGET)

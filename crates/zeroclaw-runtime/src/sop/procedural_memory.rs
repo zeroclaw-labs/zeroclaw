@@ -46,18 +46,22 @@ pub fn create_proposal(engine: &SopEngine, draft: ProposalDraft) -> Result<Propo
     if let Some(reason) = scan_candidate(&manifest_toml, procedure_markdown) {
         bail!("proposal rejected: {reason}");
     }
+    let target = existing.and_then(|sop| sop.location.as_deref());
+    let slug = slugify(sop_name);
+    // Only proposals without an existing target need to derive a directory
+    // from the name. An update can use a neutral label in its proposal ID.
+    if target.is_none() {
+        ensure_relative_component(&slug)?;
+    }
     validate_candidate(sop_name, &manifest_toml, procedure_markdown)?;
     let now = now_iso8601();
     let id = format!(
         "prop-{}-{}-{:08x}",
-        slugify(sop_name),
+        if slug.is_empty() { "update" } else { &slug },
         now.replace(':', "_"),
         rand::random::<u32>()
     );
-    let target_content_hash = existing
-        .and_then(|sop| sop.location.as_deref())
-        .map(hash_sop_dir)
-        .transpose()?;
+    let target_content_hash = target.map(hash_sop_dir).transpose()?;
     let proposal = ProposalRecord {
         id,
         kind,
@@ -138,6 +142,9 @@ pub fn apply_proposal(
     }
 
     let sops_root = super::resolve_sops_dir(install_root, engine.config().sops_dir.as_deref());
+    // Check for changes only after any in-flight authoring write has finished.
+    // Hold the same lock through the backup and both file replacements.
+    let _lock = super::lock_sops_dir(&sops_root)?;
     // An Update must land on the currently-loaded SOP's actual directory, which
     // the loader sets from on-disk layout and need not match a slug of the name.
     // Create has no loaded SOP, so derive the new directory from the name.
@@ -248,7 +255,8 @@ fn load_required(engine: &SopEngine, proposal_id: &str) -> Result<ProposalRecord
 
 fn validate_candidate(sop_name: &str, manifest_toml: &str, procedure_markdown: &str) -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let sop_dir = tmp.path().join(slugify(sop_name));
+    // The loader reads child directories and takes the name from SOP.toml.
+    let sop_dir = tmp.path().join("candidate");
     fs::create_dir_all(&sop_dir)?;
     fs::write(sop_dir.join("SOP.toml"), manifest_toml)?;
     fs::write(sop_dir.join("SOP.md"), procedure_markdown)?;
@@ -399,9 +407,6 @@ fn atomic_write_file(path: &Path, content: &str) -> Result<()> {
 
 fn contained_sop_dir(sops_root: &Path, sop_name: &str) -> Result<PathBuf> {
     let slug = slugify(sop_name);
-    if slug.is_empty() {
-        bail!("SOP name does not contain a safe path component");
-    }
     ensure_relative_component(&slug)?;
     let target = sops_root.join(slug);
     ensure_within_root(sops_root, &target)?;
@@ -462,6 +467,9 @@ fn resolve_existing_ancestor(path: &Path) -> Result<PathBuf> {
 }
 
 fn ensure_relative_component(component: &str) -> Result<()> {
+    if component.is_empty() {
+        bail!("SOP name does not contain a safe path component");
+    }
     let path = Path::new(component);
     if path
         .components()
@@ -696,6 +704,83 @@ mod tests {
         }
     }
 
+    fn apply_behind_writer(
+        engine: &mut SopEngine,
+        root: &Path,
+        id: &str,
+        write: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<ApplyOutcome> {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+
+        let dir = root.join("sops");
+        let writer = crate::sop::lock_sops_dir(&dir)?;
+        std::thread::scope(|scope| {
+            let (started, ready) = channel();
+            let (finished, done) = channel();
+            let worker = scope.spawn(move || {
+                started.send(()).unwrap();
+                let result = apply_proposal(engine, root, id, None);
+                finished.send(()).unwrap();
+                result
+            });
+            ready.recv().unwrap();
+            let waiting = done.recv_timeout(Duration::from_millis(200));
+            let saved = write(&dir);
+            drop(writer);
+            let result = worker.join().unwrap();
+            saved?;
+            assert_eq!(
+                waiting,
+                Err(RecvTimeoutError::Timeout),
+                "apply finished under the writer lock"
+            );
+            result
+        })
+    }
+
+    #[test]
+    fn apply_proposal_waits_for_writer_before_creating_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut engine = engine_with_workspace(tmp.path());
+        let proposal = pending_proposal(&engine);
+        let outcome = apply_behind_writer(&mut engine, tmp.path(), &proposal.id, |dir| {
+            assert!(
+                !dir.join("learned-check").exists(),
+                "created SOP before lock release"
+            );
+            Ok(())
+        })?;
+        assert_eq!(outcome.proposal.status, ProposalStatus::Applied);
+        assert!(outcome.target_dir.join("SOP.md").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn apply_proposal_waits_then_rechecks_a_concurrent_save() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("sops");
+        let mut sop = test_sop("learned-check");
+        crate::sop::save_sop(&dir, &sop)?;
+        let mut engine = engine_with_workspace(tmp.path());
+        engine.reload(tmp.path());
+        let proposal = pending_proposal(&engine);
+        assert_eq!(proposal.kind, ProposalKind::Update);
+
+        let result = apply_behind_writer(&mut engine, tmp.path(), &proposal.id, |dir| {
+            sop.steps[0].body = "Saved by the editor".into();
+            crate::sop::save_sop_unlocked(dir, &sop)
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            engine.load_proposal(&proposal.id)?.unwrap().status,
+            ProposalStatus::Stale
+        );
+        let body = fs::read_to_string(dir.join("learned-check/SOP.md"))?;
+        assert!(body.contains("Saved by the editor"), "{body}");
+        Ok(())
+    }
+
     #[test]
     fn apply_marks_stale_when_target_hash_changes() {
         let tmp = tempfile::tempdir().unwrap();
@@ -812,6 +897,84 @@ mod tests {
             fs::read_to_string(sops.join("SOP.md")).unwrap(),
             "## Steps\n\n1. **Other** - Do it.\n"
         );
+    }
+
+    fn load_daily_sop(root: &Path) -> Result<SopEngine> {
+        let dir = root.join("sops/daily");
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("SOP.toml"),
+            "[sop]\nname = \"日报\"\ndescription = \"Daily\"\nexecution_mode = \"auto\"\n\n[[triggers]]\ntype = \"manual\"\n",
+        )?;
+        fs::write(dir.join("SOP.md"), "## Steps\n\n1. **Check** - Read.\n")?;
+        let mut engine = engine_with_workspace(root);
+        engine.reload(root);
+        assert_eq!(
+            engine.get_sop("日报").unwrap().location.as_ref(),
+            Some(&dir)
+        );
+        Ok(engine)
+    }
+
+    #[test]
+    fn existing_unicode_sop_updates_its_loaded_directory() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let draft = || ProposalDraft {
+            sop_name: "日报".into(),
+            description: "Daily".into(),
+            manifest_toml: None,
+            procedure_markdown: "## Steps\n\n1. **Review** - Check results.".into(),
+            source_run_id: None,
+            requested_by: None,
+        };
+        // Without an existing directory the name still has no usable slug.
+        assert!(create_proposal(&engine_with_workspace(tmp.path()), draft()).is_err());
+        let mut engine = load_daily_sop(tmp.path())?;
+        let proposal = create_proposal(&engine, draft())?;
+        assert_eq!(proposal.kind, ProposalKind::Update);
+        let outcome = apply_proposal(&mut engine, tmp.path(), &proposal.id, None)?;
+        assert_eq!(outcome.target_dir, tmp.path().join("sops/daily"));
+        assert_eq!(
+            fs::read_to_string(outcome.target_dir.join("SOP.md"))?,
+            proposal.procedure_markdown
+        );
+        assert!(engine.get_sop("日报").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn existing_unicode_sop_captures_a_completed_run() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut engine = load_daily_sop(tmp.path())?;
+        let event = SopEvent {
+            source: SopTriggerSource::Manual,
+            topic: None,
+            payload: None,
+            timestamp: "2026-06-30T00:00:00Z".into(),
+        };
+        let crate::sop::types::SopRunAction::ExecuteStep { run_id, .. } =
+            engine.start_run("日报", event)?
+        else {
+            panic!("expected the single step to start");
+        };
+        engine.advance_step(
+            &run_id,
+            SopStepResult {
+                effective_agent: None,
+                step_number: 1,
+                status: SopStepStatus::Completed,
+                output: "report ready".into(),
+                started_at: "2026-06-30T00:00:00Z".into(),
+                completed_at: Some("2026-06-30T00:01:00Z".into()),
+                tool_calls: Vec::new(),
+            },
+        )?;
+        let proposal = capture_successful_run(&engine, &run_id, None)?;
+        assert_eq!(proposal.kind, ProposalKind::Update);
+        assert_eq!(proposal.sop_name, "日报");
+        assert_eq!(proposal.source_run_id.as_deref(), Some(run_id.as_str()));
+        assert!(proposal.procedure_markdown.contains("report ready"));
+        Ok(())
     }
 
     #[test]
