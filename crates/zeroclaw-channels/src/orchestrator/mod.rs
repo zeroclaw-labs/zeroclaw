@@ -2485,18 +2485,21 @@ fn build_channel_turn_context_preamble(
     let sender = msg.sender.as_str();
     let message_id = msg.id.as_str();
 
+    // The bare type in the turn metadata can be ambiguous in the cron registry.
+    let delivery_channel = composite_channel_key(channel_name, msg.channel_alias.as_deref());
+
     // Webhook contract: downstream services expect the *sender* as the
     // recipient and the thread/conversation identifier in `thread_id`.
     // Reusing `reply_target` as `to` for webhook would strip the thread
     // context and the receiver would discard the reply.
     let delivery_hint = if channel_name.eq_ignore_ascii_case("webhook") {
         format!(
-            "delivery={{\"mode\":\"announce\",\"channel\":\"{channel_name}\",\
+            "delivery={{\"mode\":\"announce\",\"channel\":\"{delivery_channel}\",\
              \"to\":\"{sender}\",\"thread_id\":\"{reply_target}\"}}"
         )
     } else {
         format!(
-            "delivery={{\"mode\":\"announce\",\"channel\":\"{channel_name}\",\
+            "delivery={{\"mode\":\"announce\",\"channel\":\"{delivery_channel}\",\
              \"to\":\"{reply_target}\"}}"
         )
     };
@@ -61495,15 +61498,48 @@ Done."#;
     }
 
     #[test]
+    fn build_channel_turn_context_preamble_cron_hint_resolves_the_sending_instance() {
+        let configured = ["home", "work"].map(|alias| ConfiguredChannel {
+            display_name: "Signal",
+            alias: Some(alias.into()),
+            channel: mock_channel("signal"),
+        });
+        let channels = configured_channel_map(&configured);
+        assert!(!channels.contains_key("signal"));
+
+        for instance in &configured {
+            let msg = channel_message("signal", instance.alias.as_deref());
+            let preamble = build_channel_turn_context_preamble(&msg, Some(&instance.channel));
+            assert!(preamble.contains(" channel=signal reply_target=r1"));
+            let (_, hint) = preamble.split_once("delivery=").unwrap();
+            let delivery: serde_json::Value = serde_json::Deserializer::from_str(hint)
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(delivery["to"], msg.reply_target);
+            let key = delivery["channel"].as_str().unwrap();
+            assert!(
+                channels
+                    .get(key)
+                    .is_some_and(|ch| Arc::ptr_eq(ch, &instance.channel)),
+                "cron hint did not resolve to the sending instance: {key}"
+            );
+        }
+    }
+
+    #[test]
     fn build_channel_turn_context_preamble_webhook_cron_hint_carries_thread_id() {
         let msg = zeroclaw_api::channel::ChannelMessage {
             channel: "webhook".into(),
+            channel_alias: Some("work".into()),
             reply_target: "agent-chat:agent-1:thread-7".into(),
             sender: "user:abc".into(),
             id: "msg-1".into(),
             ..Default::default()
         };
         let preamble = build_channel_turn_context_preamble(&msg, None);
+        assert!(preamble.contains("\"channel\":\"webhook.work\""));
         assert!(
             preamble.contains("\"to\":\"user:abc\""),
             "webhook cron hint must use sender as `to`: {preamble}"
@@ -61528,6 +61564,7 @@ Done."#;
             ..Default::default()
         };
         let preamble = build_channel_turn_context_preamble(&msg, None);
+        assert!(preamble.contains("\"channel\":\"slack\""));
         assert!(
             preamble.contains("\"to\":\"C12345\""),
             "non-webhook cron hint should keep reply_target as `to`: {preamble}"
