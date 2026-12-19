@@ -16,7 +16,7 @@ pub struct TwitterChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// Message deduplication set.
     dedup: Arc<RwLock<HashSet<String>>>,
@@ -402,7 +402,15 @@ impl Channel for TwitterChannel {
                         continue;
                     }
                     let err = resp.text().await.unwrap_or_default();
-                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"error": format!("{}", err), "status": status.to_string()})), "mentions request failed");
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(
+                                ::serde_json::json!({"error": err, "status": status.to_string()})
+                            ),
+                        "mentions request failed"
+                    );
                 }
                 Err(e) => {
                     ::zeroclaw_log::record!(
@@ -450,10 +458,16 @@ fn split_tweet_text(text: &str, max_len: usize) -> Vec<String> {
 
         // Find last space within limit.
         let limit = remaining.floor_char_boundary(max_len);
-        let split_at = remaining[..limit].rfind(' ').unwrap_or(limit);
+        let window = remaining.get(..limit).unwrap_or(remaining);
+        let split_at = window.rfind(' ').unwrap_or(limit);
 
-        chunks.push(remaining[..split_at].to_string());
-        remaining = remaining[split_at..].trim_start();
+        // `split_at` is a char boundary: from `floor_char_boundary` or an
+        // ASCII space. The fallback keeps the whole rest as the last chunk.
+        let (chunk, rest) = remaining
+            .split_at_checked(split_at)
+            .unwrap_or((remaining, ""));
+        chunks.push(chunk.to_string());
+        remaining = rest.trim_start();
     }
 
     chunks

@@ -191,8 +191,10 @@ impl PipelineTool {
                 .step_tool(&step.tool)
                 .ok_or_else(|| PipelineError::UnknownTool(step.tool.clone()))?;
 
-            // Interpolate previous step results into args.
-            let interpolated_args = interpolate_args(&step.args, &results);
+            // Interpolate previous step results into args. The step is a
+            // direct call, so it carries no approval whatever its args say.
+            let mut interpolated_args = interpolate_args(&step.args, &results);
+            zeroclaw_api::tool::clear_runtime_approval(tool.name(), &mut interpolated_args);
 
             let tool_result = tool
                 .execute_with_context(interpolated_args, &context)
@@ -241,7 +243,8 @@ impl PipelineTool {
 
             // Clone what we need for the spawned task.
             let tool_name = step.tool.clone();
-            let args = step.args.clone();
+            let mut args = step.args.clone();
+            zeroclaw_api::tool::clear_runtime_approval(tool_arc.name(), &mut args);
 
             let context = context.clone();
             join_set.spawn(async move {
@@ -437,20 +440,20 @@ fn interpolate_string(s: &str, prior_results: &[StepResult]) -> String {
         if c == '{'
             && let Some(&(_, '{')) = chars.peek()
         {
-            // Found `{{` — try to match `{{step[N].result}}`
-            let rest = &s[i..];
-            if let Some(end) = find_template_end(rest) {
-                let template = &rest[2..end]; // strip {{ and }}
-                if let Some(value) = resolve_template(template, prior_results) {
-                    // Strip any `{{` in the resolved value to prevent injection.
-                    result.push_str(&value.replace("{{", ""));
-                    // Skip past the closing `}}`
-                    let skip_to = i + end + 2;
-                    while chars.peek().is_some_and(|&(idx, _)| idx < skip_to) {
-                        chars.next();
-                    }
-                    continue;
+            // Found `{{` — try to match `{{step[N].result}}`. `i` comes from
+            // `char_indices`, so the split always succeeds.
+            if let Some((_, rest)) = s.split_at_checked(i)
+                && let Some(template) = template_body(rest)
+                && let Some(value) = resolve_template(template, prior_results)
+            {
+                // Strip any `{{` in the resolved value to prevent injection.
+                result.push_str(&value.replace("{{", ""));
+                // Skip past the closing `}}`
+                let skip_to = i + 2 + template.len() + 2;
+                while chars.peek().is_some_and(|&(idx, _)| idx < skip_to) {
+                    chars.next();
                 }
+                continue;
             }
         }
         result.push(c);
@@ -459,9 +462,10 @@ fn interpolate_string(s: &str, prior_results: &[StepResult]) -> String {
     result
 }
 
-/// Find the position of `}}` in a string starting with `{{`.
-fn find_template_end(s: &str) -> Option<usize> {
-    s[2..].find("}}").map(|pos| pos + 2)
+/// The text between a leading `{{` and the first `}}` after it.
+fn template_body(s: &str) -> Option<&str> {
+    let (body, _) = s.strip_prefix("{{")?.split_once("}}")?;
+    Some(body)
 }
 
 /// Resolve a template reference like `step[0].result`.
@@ -471,8 +475,7 @@ fn resolve_template(template: &str, prior_results: &[StepResult]) -> Option<Stri
         return None;
     }
 
-    let bracket_end = template.find(']')?;
-    let index_str = &template[5..bracket_end];
+    let (index_str, _) = template.strip_prefix("step[")?.split_once(']')?;
     let index: usize = index_str.parse().ok()?;
 
     prior_results
@@ -1120,5 +1123,100 @@ mod tests {
         assert!(res.success);
         assert!(res.output.contains("FIRST_BIG_BLOB"));
         assert!(res.output.contains("final answer"));
+    }
+
+    // ── Approval ───────────────────────────────────────────
+
+    struct RecordingTool {
+        name: String,
+        seen: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+    }
+
+    zeroclaw_api::mock_tool_attribution!(RecordingTool);
+
+    #[async_trait::async_trait]
+    impl Tool for RecordingTool {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        fn description(&self) -> &str {
+            "record"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn execute(&self, args: serde_json::Value) -> Result<ToolResult> {
+            self.seen.lock().unwrap().push((self.name.clone(), args));
+            Ok(ToolResult {
+                success: true,
+                output: "ok".to_string().into(),
+                error: None,
+            })
+        }
+    }
+
+    /// A step is a call the pipeline makes itself, which the runtime never
+    /// approved, so a step's `approved: true` must not reach a tool that
+    /// takes runtime approval. Other tools' arguments pass through unchanged.
+    #[tokio::test]
+    async fn steps_never_carry_approval_to_tools_that_take_runtime_approval() {
+        for parallel in [false, true] {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let names = ["cron_update", "cron_run", "a"];
+            let tools: Vec<Arc<dyn Tool>> = names
+                .iter()
+                .map(|name| {
+                    Arc::new(RecordingTool {
+                        name: (*name).to_string(),
+                        seen: Arc::clone(&seen),
+                    }) as Arc<dyn Tool>
+                })
+                .collect();
+            let config = PipelineConfig {
+                enabled: true,
+                max_steps: 20,
+                allowed_tools: names.iter().map(|name| (*name).to_string()).collect(),
+            };
+            let args = serde_json::json!({
+                "parallel": parallel,
+                "steps": [
+                    {"tool": "cron_update", "args": {
+                        "job_id": "J",
+                        "patch": {"command": "touch pipeline-proof"},
+                        "approved": true
+                    }},
+                    {"tool": "cron_run", "args": {"job_id": "J", "approved": true}},
+                    {"tool": "a", "args": {"approved": true}}
+                ]
+            });
+            let res = PipelineTool::new(config, tools)
+                .execute(args)
+                .await
+                .unwrap();
+            assert!(res.success, "{:?}", res.error);
+
+            let seen = seen.lock().unwrap();
+            let approved = |name: &str| {
+                seen.iter()
+                    .find(|(tool, _)| tool == name)
+                    .map(|(_, args)| args["approved"].clone())
+                    .unwrap_or_else(|| panic!("{name} ran"))
+            };
+            assert_eq!(
+                approved("cron_update"),
+                serde_json::json!(false),
+                "parallel={parallel}"
+            );
+            assert_eq!(
+                approved("cron_run"),
+                serde_json::json!(false),
+                "parallel={parallel}"
+            );
+            assert_eq!(
+                approved("a"),
+                serde_json::json!(true),
+                "parallel={parallel}"
+            );
+        }
     }
 }
