@@ -262,6 +262,22 @@ closing the socket, or aborting the turn, fails the waiting tool at once.
 A dashboard sign-in session that is not an administrator session chats through
 the daemon core instead. The capability has no effect on that path.
 
+## Chat WebSocket: keeping a connection out of memory
+
+With `memory.auto_save` on, each finished turn on `/ws/chat` is consolidated
+into memory: a model call summarises the user's message and the reply into a
+daily note and may record durable facts. Messages under 20 characters are
+skipped. A client whose turns are not the user's, such as a test harness or a
+measurement job, can turn this off for its connection with a query parameter:
+
+```text
+/ws/chat?agent=<alias>&session_id=<id>&consolidate_memory=false
+```
+
+The parameter affects only consolidation. Explicit memory tool calls during the
+turn still store what they store. Without the parameter, `memory.auto_save`
+decides.
+
 ## Event stream contract
 
 `GET /api/events` is a raw Server-Sent Events stream of observable runtime
