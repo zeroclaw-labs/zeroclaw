@@ -28748,16 +28748,50 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(stored["stored"], true);
+                // A canonical id is untouched by sanitization and matches
+                // as-is before and after the reopen.
+                let stored = rpc
+                    .handle_memory_store(
+                        &json!({"key":"plain","content":"fixture","session_id":"project_2"}),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(stored["stored"], true);
             }
-            let listed = rpc
-                .handle_memory_list(&json!({"session_id":"project.1"}))
+            // Both the original dotted id and the sanitized form hit the same
+            // entry: that is the documented folding of `sanitize_session_key`.
+            for session_id in ["project.1", "project_1"] {
+                let listed = rpc
+                    .handle_memory_list(&json!({"session_id": session_id}))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    listed["count"], 1,
+                    "memory/list {session_id:?} must find the dotted entry (first={first})"
+                );
+                assert_eq!(listed["entries"][0]["key"], "example");
+            }
+            let canonical = rpc
+                .handle_memory_list(&json!({"session_id": "project_2"}))
                 .await
                 .unwrap();
             assert_eq!(
-                listed["count"], 1,
-                "the dotted id must keep finding the entry (first={first})"
+                canonical["count"], 1,
+                "a canonical id must not change (first={first})"
             );
-            assert_eq!(listed["entries"][0]["key"], "example");
+            assert_eq!(canonical["entries"][0]["key"], "plain");
+            // memory/search takes the same session filter and must agree.
+            for session_id in ["project.1", "project_1"] {
+                let hits = rpc
+                    .handle_memory_search(&json!({"query": "fixture", "session_id": session_id}))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    hits["count"], 1,
+                    "memory/search {session_id:?} must see the dotted entry (first={first})"
+                );
+                assert_eq!(hits["entries"][0]["key"], "example");
+            }
         }
     }
 
