@@ -1,5 +1,6 @@
 #![recursion_limit = "256"]
 #![warn(clippy::all, clippy::pedantic)]
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 #![allow(
     clippy::assigning_clones,
     clippy::bool_to_int_with_if,
@@ -772,24 +773,6 @@ fn quickstart_step_label(step: zeroclaw_runtime::quickstart::QuickstartStep) -> 
     t(step.label_key(), step.label())
 }
 
-/// Decorate the value at `path` in `config.toml` with a leading `# {comment}`
-/// line, preserving any non-comment whitespace. Mirrors the gateway's
-/// `apply_comments`. Best-effort — silently bails on parse errors so a
-/// successful set isn't downgraded to a failure for a metadata problem.
-#[cfg(feature = "agent-runtime")]
-async fn apply_comment_inline(
-    config_path: &std::path::Path,
-    path: &str,
-    comment: &str,
-) -> Result<()> {
-    zeroclaw_config::comment_writer::apply_comments(
-        config_path,
-        &[(path.to_string(), comment.to_string())],
-    )
-    .await
-    .context("failed to write comment annotation")
-}
-
 #[cfg(feature = "agent-runtime")]
 fn config_patch_prop_kind(config: &Config, path: &str) -> Option<crate::config::PropKind> {
     config
@@ -840,7 +823,8 @@ fn config_patch_map_prop_error(err: anyhow::Error, path: &str, op_index: usize) 
 #[cfg(feature = "agent-runtime")]
 fn config_patch_json_error(err: &ConfigApiError) -> Result<()> {
     eprintln!("{}", serde_json::to_string_pretty(err)?);
-    std::process::exit(1);
+    // The caller reads stderr as one JSON document.
+    exit_after_quiet_log_flush(1);
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -2220,7 +2204,7 @@ async fn run_quickstart_cli(
         drop(term);
         let pick = match outcome {
             QuickstartSelectorOutcome::Pick(pick) => pick,
-            QuickstartSelectorOutcome::Interrupt => std::process::exit(130),
+            QuickstartSelectorOutcome::Interrupt => exit_after_log_flush(130),
         };
         let action = quickstart_action_for_pick(&choices, pick);
 
@@ -2742,7 +2726,7 @@ async fn run_quickstart_cli(
                 let exit =
                     Box::pin(crate::quickstart_plugins::open_row(&cfg, &mut form.plugins)).await?;
                 if exit == crate::quickstart_plugins::RowExit::Interrupted {
-                    std::process::exit(130);
+                    exit_after_log_flush(130);
                 }
             }
             QuickstartChecklistAction::Agent => {
@@ -3053,7 +3037,7 @@ async fn run_quickstart_cli(
         Ok(phase) => phase,
         Err(halt) => match halt.report() {
             // Ctrl+C keeps the checklist's exit semantics.
-            None => std::process::exit(130),
+            None => exit_after_log_flush(130),
             Some(error) => return Err(error),
         },
     };
@@ -3226,10 +3210,14 @@ fn map_key_for_section_arg<'a>(section_path: &str, section_arg: &'a str) -> Opti
 fn alias_target_for_path<'a>(
     path: &'a str,
     split: impl Fn(&str, &'a str) -> Option<&'a str>,
+    include_keyed_lists: bool,
 ) -> Option<(&'static str, &'a str)> {
     Config::map_key_sections()
         .into_iter()
-        .filter(|section| section.kind == zeroclaw_config::traits::MapKeyKind::Map)
+        .filter(|section| {
+            section.kind == zeroclaw_config::traits::MapKeyKind::Map
+                || (include_keyed_lists && section.natural_key.is_some())
+        })
         .filter(|section| !section.resource_key)
         .filter_map(|section| split(section.path, path).map(|key| (section.path, key)))
         .max_by_key(|(section_path, _)| section_path.len())
@@ -3243,7 +3231,8 @@ fn alias_target_for_path<'a>(
 /// alias is an error, not a silent no-op.
 #[cfg(any(feature = "agent-runtime", test))]
 fn init_map_alias(config: &mut Config, section_arg: &str) -> Result<Option<String>> {
-    let Some((section_path, alias)) = alias_target_for_path(section_arg, map_key_for_section_arg)
+    let Some((section_path, alias)) =
+        alias_target_for_path(section_arg, map_key_for_section_arg, false)
     else {
         return Ok(None);
     };
@@ -3276,7 +3265,8 @@ fn mark_new_map_alias_dirty(config: &mut Config, alias_path: &str) {
 
 #[cfg(any(feature = "agent-runtime", test))]
 fn ensure_map_key_for_prop_path(config: &mut Config, prop_path: &str) -> Result<bool> {
-    let Some((section_path, key)) = alias_target_for_path(prop_path, map_key_for_prop_path) else {
+    let Some((section_path, key)) = alias_target_for_path(prop_path, map_key_for_prop_path, true)
+    else {
         return Ok(false);
     };
 
@@ -7608,15 +7598,192 @@ async fn install_admitted_source(
     .await
 }
 
+#[cfg(feature = "schema-export")]
+mod config_schema {
+    use serde_json::{Map, Value};
+    use std::borrow::Cow;
+    use std::collections::{BTreeMap, HashSet};
+
+    pub(super) fn fragment(root: &Value, prop_path: &str) -> anyhow::Result<Value> {
+        let mut target = root;
+        for segment in prop_path.split('.') {
+            if segment.trim().is_empty() {
+                anyhow::bail!("Unknown property '{prop_path}'");
+            }
+            let Some(next) = property(root, target, segment) else {
+                anyhow::bail!("Unknown property '{prop_path}'");
+            };
+            target = next;
+        }
+
+        let mut fragment = inline_reference(root, target, &mut HashSet::new())?;
+        let mut definitions = BTreeMap::new();
+        collect_definitions(root, fragment.as_value(), &mut definitions)?;
+
+        let schema = fragment.ensure_object();
+        // Use the original dialect when the fragment is read as a document.
+        if let Some(dialect) = root.get("$schema") {
+            schema
+                .entry("$schema".to_owned())
+                .or_insert_with(|| dialect.clone());
+        }
+        schema.extend(
+            definitions
+                .into_iter()
+                .map(|(keyword, group)| (keyword, Value::Object(group))),
+        );
+        schema.insert("x-zeroclaw-requested-path".into(), prop_path.into());
+        Ok(fragment.to_value())
+    }
+
+    fn property<'a>(root: &'a Value, schema: &'a Value, segment: &str) -> Option<&'a Value> {
+        let snake_case = zeroclaw_config::helpers::kebab_to_snake(segment);
+        let mut pending = vec![schema];
+        let mut visited = HashSet::new();
+        let mut normalized = None;
+        let mut map_value = None;
+        while let Some(schema) = pending.pop() {
+            if let Some(properties) = schema.get("properties") {
+                if let Some(value) = properties.get(segment) {
+                    return Some(value);
+                }
+                normalized = normalized.or_else(|| properties.get(&snake_case));
+            }
+            // Prefer named properties across all branches to arbitrary map keys.
+            map_value = map_value.or_else(|| {
+                schema
+                    .get("additionalProperties")
+                    .filter(|value| value.is_object())
+            });
+
+            for keyword in ["oneOf", "anyOf", "allOf"] {
+                if let Some(branches) = schema.get(keyword).and_then(Value::as_array) {
+                    pending.extend(branches.iter().rev());
+                }
+            }
+            if let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+                && visited.insert(reference)
+                && let Some(definition) =
+                    definition_pointer(reference).and_then(|pointer| root.pointer(&pointer))
+            {
+                pending.push(definition);
+            }
+        }
+        normalized.or(map_value)
+    }
+
+    fn definition_pointer(reference: &str) -> Option<Cow<'_, str>> {
+        let pointer = urlencoding::decode(reference.strip_prefix('#')?).ok()?;
+        (pointer.starts_with("/$defs/") || pointer.starts_with("/definitions/")).then_some(pointer)
+    }
+
+    fn inline_reference<'a>(
+        root: &'a Value,
+        target: &'a Value,
+        visited: &mut HashSet<&'a str>,
+    ) -> anyhow::Result<schemars::Schema> {
+        let Some(reference) = target.get("$ref").and_then(Value::as_str) else {
+            return Ok(schemars::Schema::try_from(target.clone())?);
+        };
+        anyhow::ensure!(
+            visited.insert(reference),
+            "Cyclic JSON Schema reference '{reference}'"
+        );
+        let definition = definition_pointer(reference)
+            .and_then(|pointer| root.pointer(&pointer))
+            .ok_or_else(|| {
+                anyhow::Error::msg(format!("Unresolved JSON Schema reference '{reference}'"))
+            })?;
+        let mut schema = inline_reference(root, definition, visited)?;
+        if let Some(wrapper) = target.as_object() {
+            // The property's description and default take precedence over the type's.
+            schema.ensure_object().extend(
+                wrapper
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "$ref")
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+        }
+        Ok(schema)
+    }
+
+    fn collect_definitions(
+        root: &Value,
+        schema: &Value,
+        definitions: &mut BTreeMap<String, Map<String, Value>>,
+    ) -> anyhow::Result<()> {
+        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+            let unresolved =
+                || anyhow::Error::msg(format!("Unresolved JSON Schema reference '{reference}'"));
+            let pointer = definition_pointer(reference).ok_or_else(unresolved)?;
+            let (keyword, path) = pointer
+                .strip_prefix('/')
+                .and_then(|path| path.split_once('/'))
+                .ok_or_else(unresolved)?;
+            let name = path
+                .split('/')
+                .next()
+                .ok_or_else(unresolved)?
+                .replace("~1", "/")
+                .replace("~0", "~");
+            let definition = root
+                .get(keyword)
+                .and_then(|group| group.get(&name))
+                .ok_or_else(unresolved)?;
+            anyhow::ensure!(
+                root.pointer(&pointer).is_some(),
+                "Unresolved JSON Schema reference '{reference}'"
+            );
+
+            // Insert before following nested references so recursive types close the cycle.
+            let group = definitions.entry(keyword.to_owned()).or_default();
+            if let serde_json::map::Entry::Vacant(entry) = group.entry(name) {
+                entry.insert(definition.clone());
+                collect_definitions(root, definition, definitions)?;
+            }
+        }
+        if let Some(object) = schema.as_object() {
+            for (keyword, child) in object {
+                match keyword.as_str() {
+                    "properties" | "patternProperties" | "dependentSchemas" | "dependencies" => {
+                        if let Some(properties) = child.as_object() {
+                            for subschema in properties.values() {
+                                collect_definitions(root, subschema, definitions)?;
+                            }
+                        }
+                    }
+                    "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items" => {
+                        if let Some(branches) = child.as_array() {
+                            for branch in branches {
+                                collect_definitions(root, branch, definitions)?;
+                            }
+                        } else {
+                            collect_definitions(root, child, definitions)?;
+                        }
+                    }
+                    "not"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "contains"
+                    | "additionalProperties"
+                    | "propertyNames"
+                    | "additionalItems"
+                    | "unevaluatedProperties"
+                    | "unevaluatedItems" => collect_definitions(root, child, definitions)?,
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum ConfigCommands {
-    /// Dump the full configuration JSON Schema to stdout. With `--path`, returns
-    /// the schema fragment for that property only — same payload `OPTIONS
-    /// /api/config/prop?path=...` returns over HTTP.
+    /// Print the configuration JSON Schema to stdout.
     Schema {
-        /// Property path to scope the schema dump (e.g.
-        /// `agents.researcher.model_provider`). Without it, dumps the
-        /// whole-config schema.
+        /// Print only the schema for this dotted property path (e.g. `agents.researcher.model_provider`).
         #[arg(long)]
         path: Option<String>,
     },
@@ -8879,7 +9046,7 @@ enum AuthCommands {
         #[arg(long)]
         device_code: bool,
         /// Import an existing auth.json file instead of starting a new login flow.
-        /// Supports `openai-codex` (`~/.codex/auth.json`) and `xai` (`~/.grok/auth.json`).
+        /// Supports `openai-codex` (`~/.codex/auth.json`), `gemini` (`~/.gemini/oauth_creds.json`), and `xai` (`~/.grok/auth.json`).
         #[arg(long, value_name = "PATH", conflicts_with = "device_code")]
         import: Option<PathBuf>,
     },
@@ -9330,6 +9497,9 @@ fn install_daemon_sigbus_reset() -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "agent-runtime")]
+    zeroclaw::composition::install();
+
     let command = Cli::command();
 
     // Locale detection runs while clap builds localized help, so expose the CLI
@@ -9353,11 +9523,166 @@ fn main() -> Result<()> {
 /// abort the daemon. The size matches the 8 MiB main-thread stacks the
 /// workspace already requests via linker args on other targets.
 fn async_main(command: clap::Command) -> Result<()> {
-    tokio::runtime::Builder::new_multi_thread()
+    let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(8 * 1024 * 1024)
         .build()?
-        .block_on(async_main_inner(command))
+        .block_on(async_main_inner(command));
+    // The runtime has been dropped, so nothing is still recording events.
+    flush_log_before_exit();
+    result
+}
+
+/// How long a process waits, as it exits, for the log writer to write what is
+/// still queued for it. Half of the 10 seconds the service wrapper gives a
+/// stopping daemon before it kills it (`SERVICE_STOP_TIMEOUT` in
+/// `zeroclaw-service`), so that teardown and this wait both fit in that.
+const LOG_FLUSH_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Set for a command that runs until it is stopped. Its last events should
+/// also survive the machine going down, so its exit syncs the log as well as
+/// writing what is queued.
+static SYNC_LOG_AT_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Give the log writer a bounded time to write what is queued for it. The
+/// writer is a detached thread: without this, a process that returns from
+/// `main` or calls `std::process::exit` ends with those events unwritten.
+/// Each way out of the process makes this one call, so `LOG_FLUSH_AT_EXIT`
+/// is all the time an exit spends on the log. The exception is a process
+/// that restarts itself, which also drains before it starts its successor
+/// (`respawn_if_requested_after_log_drain`).
+fn settle_log_before_exit() -> Result<()> {
+    if SYNC_LOG_AT_EXIT.load(std::sync::atomic::Ordering::Relaxed) {
+        zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT)
+    } else {
+        // Written, not synced: that is enough to outlive the process, and a
+        // sync here would cost every short-lived command a disk flush.
+        zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT)
+    }
+}
+
+fn flush_log_before_exit() {
+    if let Err(err) = settle_log_before_exit() {
+        warn_log_incomplete(&err);
+    }
+}
+
+fn warn_log_incomplete(err: &anyhow::Error) {
+    use std::io::Write as _;
+    let error = format!("{err:#}");
+    // Best effort: `eprintln!` panics when stderr is closed, and this runs
+    // on the way to an exit whose status must stay what was asked for.
+    let _ = writeln!(
+        std::io::stderr(),
+        "{}",
+        ta(
+            "cli-log-flush-at-exit-failed",
+            &[("error", &error)],
+            "warning: the trace log may be missing events: {$error}",
+        )
+    );
+}
+
+/// `std::process::exit` for code that can run after the log writer is
+/// installed. Every such call sits in a command that needs the agent runtime.
+/// The runtime is still up here, so this covers what was recorded before the
+/// call and not what another task records after it.
+#[cfg(feature = "agent-runtime")]
+fn exit_after_log_flush(code: i32) -> ! {
+    flush_log_before_exit();
+    std::process::exit(code)
+}
+
+/// Start this process's successor, if an in-app upgrade asked for one. The
+/// successor writes to the same log, so this process's backlog goes in
+/// first, as far as `LOG_FLUSH_AT_EXIT` allows: the two are then not both
+/// appending and trimming for as long as that backlog lasts. Best effort.
+/// The successor is started whether or not the backlog got through, and
+/// before anything is said about it: a stderr that nobody reads can block.
+#[cfg(any(feature = "agent-runtime", feature = "gateway"))]
+fn respawn_if_requested_after_log_drain() {
+    if !zeroclaw_runtime::restart::respawn_requested() {
+        return;
+    }
+    let drained = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT);
+    zeroclaw_runtime::restart::respawn_if_requested();
+    if let Err(err) = drained {
+        warn_log_incomplete(&err);
+    }
+}
+
+/// The message, as key and English text, for a saved config patch whose
+/// notice failed to be written or synced.
+#[cfg(feature = "agent-runtime")]
+const NOTICE_NOT_FLUSHED: (&str, &str) = (
+    "cli-config-patch-notice-flush-failed",
+    "Config patch was saved, but its notice could not be flushed",
+);
+
+/// The message for a saved config patch after which something about the log
+/// failed, when nothing says that it was the notice.
+#[cfg(feature = "agent-runtime")]
+const LOG_UNCONFIRMED: (&str, &str) = (
+    "cli-config-patch-log-unconfirmed",
+    "Config patch was saved, but the trace log could not be confirmed complete",
+);
+
+/// What the notice path of `config patch` makes of its two answers: the
+/// drain before the notice was recorded, and the flush after.
+#[cfg(feature = "agent-runtime")]
+#[derive(Debug)]
+enum NoticeOutcome {
+    /// The notice is written and synced, and nothing else needs saying.
+    Flushed,
+    /// The notice is written and synced. What was logged before it was not
+    /// written, or could not be confirmed. The command succeeds with the
+    /// warning every command gives when it cannot settle its log.
+    FlushedAfterEarlierFailure(anyhow::Error),
+    /// The command fails, with this message and cause.
+    Failed {
+        message: (&'static str, &'static str),
+        cause: anyhow::Error,
+    },
+}
+
+/// The notice is blamed (`NOTICE_NOT_FLUSHED`) only when the writer's own
+/// answer to the flush says that a write or the sync failed, and the drain
+/// before it had been answered, so that the failure is not something left
+/// over from before the notice. A flush that fails otherwise, or after a
+/// drain that went unanswered, fails the command with `LOG_UNCONFIRMED`.
+#[cfg(feature = "agent-runtime")]
+fn notice_outcome(earlier: Result<()>, notice: Result<()>) -> NoticeOutcome {
+    let is_unconfirmed =
+        |err: &anyhow::Error| err.downcast_ref::<zeroclaw_log::Unconfirmed>().is_some();
+    match (earlier, notice) {
+        (Ok(()), Ok(())) => NoticeOutcome::Flushed,
+        (Err(earlier), Ok(())) => NoticeOutcome::FlushedAfterEarlierFailure(earlier),
+        (Ok(()), Err(notice)) => NoticeOutcome::Failed {
+            message: if is_unconfirmed(&notice) {
+                LOG_UNCONFIRMED
+            } else {
+                NOTICE_NOT_FLUSHED
+            },
+            cause: notice,
+        },
+        // Both are said, the notice's own first.
+        (Err(earlier), Err(notice)) => NoticeOutcome::Failed {
+            message: if is_unconfirmed(&earlier) || is_unconfirmed(&notice) {
+                LOG_UNCONFIRMED
+            } else {
+                NOTICE_NOT_FLUSHED
+            },
+            cause: anyhow::Error::msg(format!("{notice:#}; {earlier:#}")),
+        },
+    }
+}
+
+/// `exit_after_log_flush` for a command that has printed its error on stderr
+/// as one JSON document: no warning line follows it there.
+#[cfg(feature = "agent-runtime")]
+fn exit_after_quiet_log_flush(code: i32) -> ! {
+    let _ = settle_log_before_exit();
+    std::process::exit(code)
 }
 
 /// True when a desktop entry's `Name` deliberately identifies ZeroClaw: it is
@@ -9883,6 +10208,12 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
         && config_dir.trim().is_empty()
     {
         bail!("--config-dir cannot be empty");
+    }
+
+    // Marked before anything can be logged, so that a daemon that fails
+    // while it is still starting up syncs its log on the way out too.
+    if matches!(&cli.command, Commands::Daemon { .. }) {
+        SYNC_LOG_AT_EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cfg(target_os = "macos")]
@@ -10448,7 +10779,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
 
     #[cfg(feature = "agent-runtime")]
     {
-        zeroclaw_runtime::cron::scheduler::register_delivery_fn(Box::new(
+        zeroclaw_runtime::announcement::register_delivery_fn(Box::new(
             |config, channel, target, thread_id, output| {
                 Box::pin(async move {
                     zeroclaw_channels::orchestrator::deliver_announcement(
@@ -10530,8 +10861,12 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 zeroclaw_channels::orchestrator::build_channel_map(config)
             }));
 
-            Box::pin(agent::run(
+            Box::pin(agent::run_with_capability_source(
                 config,
+                agent::AgentCapabilitySource::FromConfig(
+                    zeroclaw::composition::DefaultCapabilities::from_config,
+                ),
+                None,
                 &agent_alias,
                 message,
                 model_provider,
@@ -10799,7 +11134,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                             // scripts/automation can tell that no code was obtained.
                             // Exit here (instead of `return Err(e)`) so anyhow does not
                             // reprint the same error after the human-readable guidance.
-                            std::process::exit(1);
+                            exit_after_log_flush(1);
                         }
                     }
                     Ok(())
@@ -11859,19 +12194,19 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 handle.abort();
             }
             if zeroclaw_runtime::restart::desktop_restart_requested() {
-                std::process::exit(zeroclaw_runtime::restart::DESKTOP_RESTART_EXIT_CODE);
+                exit_after_log_flush(zeroclaw_runtime::restart::DESKTOP_RESTART_EXIT_CODE);
             }
             // Bare-process auto-restart: the daemon has now torn down (the
             // gateway listener is released), so launch the upgraded binary as a
             // detached child before we exit. No-op unless an in-app upgrade
             // requested a self-respawn.
-            zeroclaw_runtime::restart::respawn_if_requested();
+            respawn_if_requested_after_log_drain();
             Ok(())
         }
 
         Commands::Status { format } => {
             if format.as_deref() == Some("exit-code") {
-                std::process::exit(i32::from(!status_is_healthy(&config).await));
+                exit_after_log_flush(i32::from(!status_is_healthy(&config).await));
             }
             println!("{}", t("cli-status-title", "🦀 ZeroClaw Status"));
             println!();
@@ -12914,7 +13249,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             "connects to the same gateway as the CLI."
                         )
                     );
-                    std::process::exit(1);
+                    exit_after_log_flush(1);
                 }
             }
         }
@@ -12985,7 +13320,7 @@ Add pricing to the active provider profile or supply a catalog entry."
             commands::self_test::print_results(&results);
             let failed = results.iter().filter(|r| !r.passed).count();
             if failed > 0 {
-                std::process::exit(1);
+                exit_after_log_flush(1);
             }
             Ok(())
         }
@@ -13005,7 +13340,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // status; a passing run returns normally so shutdown runs.
                 match report.exit_code() {
                     0 => Ok(()),
-                    code => std::process::exit(code),
+                    code => exit_after_log_flush(code),
                 }
             }
         },
@@ -13015,21 +13350,11 @@ Add pricing to the active provider profile or supply a catalog entry."
                 #[cfg(feature = "schema-export")]
                 {
                     let schema = schemars::schema_for!(config::Config);
+                    let value =
+                        serde_json::to_value(&schema).context("failed to serialize JSON Schema")?;
                     let value = match path.as_deref() {
-                        None => serde_json::to_value(&schema)
-                            .context("failed to serialize JSON Schema")?,
-                        Some(prop_path) => {
-                            let full = serde_json::to_value(&schema)
-                                .context("failed to serialize JSON Schema")?;
-                            let mut out = full;
-                            if let serde_json::Value::Object(ref mut map) = out {
-                                map.insert(
-                                    "x-zeroclaw-requested-path".into(),
-                                    serde_json::Value::String(prop_path.into()),
-                                );
-                            }
-                            out
-                        }
+                        Some(prop_path) => config_schema::fragment(&value, prop_path)?,
+                        None => value,
                     };
                     println!("{}", serde_json::to_string_pretty(&value)?);
                     Ok(())
@@ -13145,7 +13470,8 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 .with_path(&path);
                             if json {
                                 eprintln!("{}", serde_json::to_string_pretty(&api_err)?);
-                                std::process::exit(1);
+                                // The caller reads stderr as one JSON document.
+                                exit_after_quiet_log_flush(1);
                             }
                             anyhow::bail!("{e}");
                         }
@@ -13370,12 +13696,16 @@ Add pricing to the active provider profile or supply a catalog entry."
                     path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
                 }
                 config.set_prop_persistent(&path, &selected_value)?;
-                Box::pin(config.save_dirty()).await?;
-                if let Some(c) = comment.as_ref()
-                    && !c.is_empty()
-                {
-                    apply_comment_inline(&config.config_path, &path, c).await?;
-                }
+                // The comment is written by the value save itself, so it is
+                // serialized exactly as the save is: a second write after it
+                // would re-read the file and could overwrite a save another
+                // process made in between.
+                let annotations: Vec<(String, String)> = comment
+                    .iter()
+                    .filter(|c| !c.is_empty())
+                    .map(|c| (path.clone(), c.clone()))
+                    .collect();
+                Box::pin(config.save_dirty_with_comments(&annotations)).await?;
                 if json {
                     let envelope = if Config::prop_is_secret(&path) {
                         serde_json::json!({"path": path, "populated": true})
@@ -13396,7 +13726,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 #[cfg(feature = "agent-runtime")]
                 let _offline_ownership = if let Some(("agents", alias)) = section
                     .as_deref()
-                    .and_then(|arg| alias_target_for_path(arg, map_key_for_section_arg))
+                    .and_then(|arg| alias_target_for_path(arg, map_key_for_section_arg, false))
                 {
                     match crate::alias_cli::route_agent_mutation(
                         &mut config,
@@ -13578,7 +13908,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             });
                             println!("{}", serde_json::to_string_pretty(&envelope)?);
                             if strict_error.is_some() {
-                                std::process::exit(1);
+                                exit_after_log_flush(1);
                             }
                         } else {
                             println!(
@@ -13982,11 +14312,21 @@ Add pricing to the active provider profile or supply a catalog entry."
                 // if the persistence writer reports a failure.
                 #[cfg(feature = "agent-runtime")]
                 if !verifiable_intent_was_enabled && config.verifiable_intent.enabled {
+                    // Settle what this process logged before the notice, so
+                    // that the answer after it is about the notice.
+                    let earlier = zeroclaw_log::drain_within(LOG_FLUSH_AT_EXIT);
                     warn_verifiable_intent_withheld(&config);
-                    zeroclaw_log::flush().context(t(
-                        "cli-config-patch-notice-flush-failed",
-                        "Config patch was saved, but its notice could not be flushed",
-                    ))?;
+                    let notice = zeroclaw_log::flush_within(LOG_FLUSH_AT_EXIT);
+                    match notice_outcome(earlier, notice) {
+                        NoticeOutcome::Flushed => {}
+                        NoticeOutcome::FlushedAfterEarlierFailure(earlier) => {
+                            warn_log_incomplete(&earlier);
+                        }
+                        NoticeOutcome::Failed {
+                            message: (key, english),
+                            cause,
+                        } => return Err(cause.context(t(key, english))),
+                    }
                 }
 
                 if json {
@@ -16963,7 +17303,7 @@ async fn run_gateway_if_enabled(
     // Self-respawn after the listener is released, if an in-app upgrade
     // requested it. No-op when no respawn was requested or on supervised
     // restart modes.
-    zeroclaw_runtime::restart::respawn_if_requested();
+    respawn_if_requested_after_log_drain();
     match result {
         Err(err) if is_addr_in_use_error(&err) => {
             let restart_port = available_gateway_restart_hint_port(host, port);
@@ -17111,11 +17451,53 @@ fn available_gateway_restart_hint_port(host: &str, port: u16) -> Option<u16> {
     None
 }
 
+/// Upper bound on the context-window lookup `models set` makes, so an
+/// unresponsive provider cannot stall the command.
+#[cfg(feature = "agent-runtime")]
+const MODELS_SET_CONTEXT_WINDOW_FETCH_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(3);
+
 /// Persist `model` as the default for the first configured provider.
 #[cfg(feature = "agent-runtime")]
 async fn handle_models_set(config: &mut Config, model: &str) -> Result<()> {
+    handle_models_set_with(config, model, |provider_type, provider_config| async move {
+        tokio::time::timeout(
+            MODELS_SET_CONTEXT_WINDOW_FETCH_TIMEOUT,
+            zeroclaw_providers::fetch_context_window(&provider_type, &provider_config),
+        )
+        .await
+        .ok()
+        .flatten()
+    })
+    .await
+}
+
+/// `models set` with the context-window lookup injected, so tests stay
+/// offline.
+///
+/// An entry's `context_window` describes the model the entry names (see
+/// `Config::resolved_model_context_window_for_route`), so a model change must
+/// not carry the previous model's window over. The provider's own model list
+/// supplies the new window when it publishes one. Otherwise the effective
+/// window is never raised beyond ZeroClaw's unconfigured-window fallback or
+/// what the runtime profile declares: a previous window above the fallback is
+/// removed, and one at or below it is kept.
+#[cfg(feature = "agent-runtime")]
+async fn handle_models_set_with<F, Fut>(
+    config: &mut Config,
+    model: &str,
+    fetch_context_window: F,
+) -> Result<()>
+where
+    F: FnOnce(String, crate::config::schema::ModelProviderConfig) -> Fut,
+    Fut: std::future::Future<Output = Option<usize>>,
+{
+    let model = model.trim();
+    if model.is_empty() {
+        anyhow::bail!("Model name must not be empty.");
+    }
     crate::config::migration::ensure_disk_at_current_version(&config.config_path)?;
-    let (type_key, alias) = {
+    let (type_key, alias, previous) = {
         let entry = config
             .providers
             .models
@@ -17126,22 +17508,93 @@ async fn handle_models_set(config: &mut Config, model: &str) -> Result<()> {
                     "No model provider configured. Run `zeroclaw config init` first.",
                 )
             })?;
-        (entry.0, entry.1.to_string())
+        (entry.0, entry.1.to_string(), entry.2.clone())
     };
-    let prop_path = format!("providers.models.{type_key}.{alias}.model");
-    config.set_prop_persistent(&prop_path, model)?;
+    let provider_ref = format!("{type_key}.{alias}");
+    let entry_path = format!("providers.models.{provider_ref}");
+    let window_path = format!("{entry_path}.context_window");
+    let model_changed = previous.model.as_deref().map(str::trim) != Some(model);
+
+    let refreshed_window = if model_changed {
+        let lookup_config = crate::config::schema::ModelProviderConfig {
+            model: Some(model.to_string()),
+            ..previous.clone()
+        };
+        fetch_context_window(type_key.to_string(), lookup_config).await
+    } else {
+        None
+    };
+    let fallback = crate::config::schema::UNCONFIGURED_CONTEXT_WINDOW_FALLBACK;
+    let window_change = match (model_changed, refreshed_window, previous.context_window) {
+        (true, Some(window), _) => WindowChange::Refreshed(window),
+        (true, None, Some(stale)) if stale > fallback => WindowChange::Removed(stale),
+        (true, None, Some(kept)) => WindowChange::KeptBelowFallback(kept),
+        _ => WindowChange::Unchanged,
+    };
+
+    config.set_prop_persistent(&format!("{entry_path}.model"), model)?;
+    match window_change {
+        WindowChange::Refreshed(window) => {
+            config.set_prop_persistent(&window_path, &window.to_string())?;
+        }
+        WindowChange::Removed(_) => config.set_prop_persistent(&window_path, "")?,
+        WindowChange::KeptBelowFallback(_) | WindowChange::Unchanged => {}
+    }
     Box::pin(config.save_dirty()).await?;
+
     println!(
         "{}",
         crate::i18n::get_required_cli_string_with_args(
             "cli-models-set-ok",
-            &[
-                ("model", model),
-                ("provider", &format!("{type_key}.{alias}")),
-            ]
+            &[("model", model), ("provider", &provider_ref)]
         )
     );
+    match window_change {
+        WindowChange::Refreshed(window) => println!(
+            "{}",
+            crate::i18n::get_required_cli_string_with_args(
+                "cli-models-set-context-window",
+                &[("tokens", &window.to_string()), ("provider", &provider_ref)]
+            )
+        ),
+        WindowChange::Removed(stale) => eprintln!(
+            "{}",
+            crate::i18n::get_required_cli_string_with_args(
+                "cli-models-set-context-window-removed",
+                &[
+                    ("model", model),
+                    ("provider", &provider_ref),
+                    ("tokens", &stale.to_string()),
+                    ("fallback", &fallback.to_string()),
+                    ("path", &window_path),
+                ]
+            )
+        ),
+        WindowChange::KeptBelowFallback(kept) => eprintln!(
+            "{}",
+            crate::i18n::get_required_cli_string_with_args(
+                "cli-models-set-context-window-kept",
+                &[
+                    ("model", model),
+                    ("provider", &provider_ref),
+                    ("tokens", &kept.to_string()),
+                    ("path", &window_path),
+                ]
+            )
+        ),
+        WindowChange::Unchanged => {}
+    }
     Ok(())
+}
+
+/// How `models set` changed the entry's `context_window`.
+#[cfg(feature = "agent-runtime")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowChange {
+    Refreshed(usize),
+    Removed(usize),
+    KeptBelowFallback(usize),
+    Unchanged,
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -17186,9 +17639,257 @@ async fn dispatch_models_command(model_command: ModelCommands, config: &mut Conf
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "agent-runtime")]
+    #[test]
+    fn the_notice_is_blamed_only_when_the_answers_say_it_failed() {
+        // Each answer is fine, an answer from the writer that something
+        // failed, or no answer about the events at all.
+        let fine = || -> anyhow::Result<()> { Ok(()) };
+        let failed =
+            |what: &str| -> anyhow::Result<()> { Err(anyhow::Error::msg(what.to_string())) };
+        let unconfirmed = |what: &str| -> anyhow::Result<()> {
+            Err(anyhow::Error::new(zeroclaw_log::Unconfirmed(
+                what.to_string(),
+            )))
+        };
+        let failure = |outcome: NoticeOutcome| match outcome {
+            NoticeOutcome::Failed { message, cause } => (message, cause.to_string()),
+            other => panic!("the command should fail: {other:?}"),
+        };
+        let warning = |outcome: NoticeOutcome| match outcome {
+            NoticeOutcome::FlushedAfterEarlierFailure(earlier) => earlier.to_string(),
+            other => panic!("the command should succeed with a warning: {other:?}"),
+        };
+
+        // The notice is written and synced: the command succeeds, with a
+        // warning when what came before it failed or went unanswered.
+        assert!(matches!(
+            notice_outcome(fine(), fine()),
+            NoticeOutcome::Flushed
+        ));
+        assert_eq!(
+            warning(notice_outcome(failed("earlier"), fine())),
+            "earlier"
+        );
+        assert_eq!(
+            warning(notice_outcome(unconfirmed("no answer"), fine())),
+            "no answer"
+        );
+
+        // The writer says the notice failed, after answering for what came
+        // before: the notice is blamed, and both causes are given, its own
+        // first.
+        assert_eq!(
+            failure(notice_outcome(fine(), failed("notice"))),
+            (NOTICE_NOT_FLUSHED, "notice".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(failed("earlier"), failed("notice"))),
+            (NOTICE_NOT_FLUSHED, "notice; earlier".to_string())
+        );
+
+        // Nothing says it was the notice: the drain before it went
+        // unanswered, so the failure may be left over from then, or the
+        // flush itself got no answer about the events.
+        assert_eq!(
+            failure(notice_outcome(unconfirmed("no answer"), failed("leftover"))),
+            (LOG_UNCONFIRMED, "leftover; no answer".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(fine(), unconfirmed("no answer"))),
+            (LOG_UNCONFIRMED, "no answer".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(failed("earlier"), unconfirmed("no answer"))),
+            (LOG_UNCONFIRMED, "no answer; earlier".to_string())
+        );
+        assert_eq!(
+            failure(notice_outcome(unconfirmed("first"), unconfirmed("second"))),
+            (LOG_UNCONFIRMED, "second; first".to_string())
+        );
+        assert_ne!(NOTICE_NOT_FLUSHED.0, LOG_UNCONFIRMED.0);
+    }
+
     use super::*;
     use clap::{CommandFactory, Parser};
     use std::net::TcpListener;
+
+    #[cfg(feature = "schema-export")]
+    mod config_schema_tests {
+        use super::{Config, config_schema::fragment};
+        use serde_json::{Value, json};
+
+        fn full_schema() -> Value {
+            serde_json::to_value(schemars::schema_for!(Config)).expect("serialize config schema")
+        }
+
+        #[test]
+        fn exports_scalar_for_snake_and_kebab_case() {
+            let root = full_schema();
+            for path in [
+                "runtime_profiles.bench.max_actions_per_hour",
+                "runtime_profiles.bench.max-actions-per-hour",
+            ] {
+                let schema = fragment(&root, path).expect("runtime profile field");
+                assert_eq!(schema["type"], "integer");
+                assert!(schema["description"].as_str().is_some_and(|description| {
+                    description.starts_with("Maximum actions allowed per hour.")
+                }));
+                assert_eq!(schema["x-zeroclaw-requested-path"], path);
+                assert!(schema.get("$defs").is_none());
+                assert!(serde_json::to_vec_pretty(&schema).unwrap().len() < 1_024);
+            }
+        }
+
+        #[test]
+        fn exports_section_and_keeps_property_annotations() {
+            let root = full_schema();
+            let schema = fragment(&root, "gateway").expect("gateway section");
+            assert_eq!(schema["type"], "object");
+            assert!(schema["properties"]["port"].is_object());
+            assert_eq!(
+                schema["description"],
+                root["properties"]["gateway"]["description"]
+            );
+            assert_eq!(schema["default"], root["properties"]["gateway"]["default"]);
+            assert_eq!(schema["x-zeroclaw-requested-path"], "gateway");
+            assert!(schema.get("$ref").is_none());
+            assert!(
+                serde_json::to_vec_pretty(&schema).unwrap().len()
+                    < serde_json::to_vec_pretty(&root).unwrap().len() / 10
+            );
+        }
+
+        #[test]
+        fn exports_map_entries_and_descendant_fields() {
+            let root = full_schema();
+            let agent = fragment(&root, "agents.bench").expect("agent map value");
+            assert_eq!(agent["type"], "object");
+            assert_eq!(agent["properties"]["enabled"]["type"], "boolean");
+            assert_eq!(agent["x-zeroclaw-requested-path"], "agents.bench");
+            assert!(agent.get("$ref").is_none());
+            assert!(
+                agent["$defs"].as_object().unwrap().len()
+                    < root["$defs"].as_object().unwrap().len()
+            );
+
+            fn check_refs(root: &Value, schema: &Value) {
+                if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+                    let pointer = reference.strip_prefix('#').expect("local schema reference");
+                    assert!(root.pointer(pointer).is_some(), "missing {reference}");
+                }
+                match schema {
+                    Value::Object(object) => {
+                        object.values().for_each(|child| check_refs(root, child));
+                    }
+                    Value::Array(array) => array.iter().for_each(|child| check_refs(root, child)),
+                    _ => {}
+                }
+            }
+            check_refs(&agent, &agent);
+
+            let tools =
+                fragment(&root, "risk_profiles.bench.allowed_tools").expect("risk profile field");
+            assert_eq!(tools["type"], "array");
+            assert_eq!(tools["items"]["type"], "string");
+            assert!(tools.get("$defs").is_none());
+
+            let provider =
+                fragment(&root, "providers.models.openai.bench").expect("provider map value");
+            assert!(provider["properties"]["model"].is_object());
+        }
+
+        #[test]
+        fn rejects_unknown_and_empty_path_segments() {
+            let root = full_schema();
+            for path in [
+                "nonsense.key",
+                "autonomy",
+                "autonomy.max_actions_per_hour",
+                "autonomy.no_such_field",
+                "autonomy..max_actions_per_hour",
+                "gateway.no_such_field",
+                "agents.bench.no_such_field",
+                "",
+                "  ",
+                ".gateway",
+                "gateway.",
+                "gateway..port",
+                "runtime_profiles. .max_actions_per_hour",
+            ] {
+                let error = fragment(&root, path).expect_err("reject invalid property path");
+                assert_eq!(error.to_string(), format!("Unknown property '{path}'"));
+            }
+
+            let unrestricted =
+                schemars::schema_for!(std::collections::HashMap<String, Value>).to_value();
+            assert_eq!(unrestricted["additionalProperties"], true);
+            assert!(fragment(&unrestricted, "arbitrary").is_err());
+        }
+
+        #[test]
+        fn looks_through_wrappers_and_prefers_named_properties() {
+            let root = json!({
+                "properties": {
+                    "optional": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/Entry"}]},
+                },
+                "$defs": {
+                    "Entry": {"allOf": [{"oneOf": [
+                        {"additionalProperties": {"type": "boolean"}},
+                        {"properties": {"max_count": {"type": "number"}}},
+                        {"properties": {"max-count": {"type": "integer"}}},
+                    ]}]},
+                },
+            });
+            assert_eq!(
+                fragment(&root, "optional.max_count").unwrap()["type"],
+                "number"
+            );
+            assert_eq!(
+                fragment(&root, "optional.max-count").unwrap()["type"],
+                "integer"
+            );
+            assert_eq!(
+                fragment(&root, "optional.alias").unwrap()["type"],
+                "boolean"
+            );
+        }
+
+        #[test]
+        fn includes_only_transitive_definitions_and_handles_recursive_types() {
+            let root = json!({
+                "properties": {
+                    "entry": {"$ref": "#/definitions/Entry"},
+                    "cycle": {"$ref": "#/definitions/Cycle"},
+                },
+                "definitions": {
+                    "Entry": {"properties": {"field": {"$ref": "#/definitions/Outer~1%20~0"}}},
+                    "Outer/ ~": {"items": {"$ref": "#/definitions/Inner"}},
+                    "Inner": {"properties": {"next": {"$ref": "#/definitions/Outer~1%20~0"}}},
+                    "Unused": {"type": "boolean"},
+                    "Cycle": {"$ref": "#/definitions/Cycle"},
+                },
+            });
+            let schema = fragment(&root, "entry").expect("recursive fragment");
+            assert_eq!(
+                schema["definitions"],
+                json!({
+                    "Outer/ ~": root["definitions"]["Outer/ ~"],
+                    "Inner": root["definitions"]["Inner"],
+                })
+            );
+            assert!(
+                fragment(&root, "cycle")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Cyclic JSON Schema reference")
+            );
+            assert_eq!(
+                fragment(&root, "cycle.missing").unwrap_err().to_string(),
+                "Unknown property 'cycle.missing'"
+            );
+        }
+    }
 
     #[cfg(feature = "plugins-wasm")]
     #[test]
@@ -22706,6 +23407,214 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "agent-runtime")]
+    fn models_set_fixture(
+        tmp: &tempfile::TempDir,
+        context_window: Option<usize>,
+    ) -> crate::config::schema::Config {
+        use crate::config::schema::{Config, ModelProviderConfig, TogetherModelProviderConfig};
+
+        let config_path = tmp.path().join("config.toml");
+        let window_line = context_window
+            .map(|window| format!("context_window = {window}\n"))
+            .unwrap_or_default();
+        std::fs::write(
+            &config_path,
+            format!(
+                "schema_version = {}\n\n[providers.models.together.default]\nmodel = \"old-model\"\n{window_line}",
+                crate::config::migration::CURRENT_SCHEMA_VERSION,
+            ),
+        )
+        .unwrap();
+        let mut config = Config {
+            config_path,
+            data_dir: tmp.path().join("workspace"),
+            schema_version: crate::config::migration::CURRENT_SCHEMA_VERSION,
+            ..Config::default()
+        };
+        config.providers.models.together.insert(
+            "default".to_string(),
+            TogetherModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("old-model".to_string()),
+                    uri: Some("https://gateway.example.invalid/v1".to_string()),
+                    api_key: Some("test-key".to_string()),
+                    context_window,
+                    ..Default::default()
+                },
+            },
+        );
+        config
+    }
+
+    #[cfg(feature = "agent-runtime")]
+    fn together_entry<'a>(
+        config: &'a crate::config::schema::Config,
+        alias: &str,
+    ) -> &'a crate::config::schema::ModelProviderConfig {
+        &config
+            .providers
+            .models
+            .together
+            .get(alias)
+            .expect("fixture entry")
+            .base
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "agent-runtime")]
+    async fn models_set_refreshes_the_context_window_from_the_providers_model_list() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = models_set_fixture(&tmp, Some(1_000_000));
+
+        handle_models_set_with(
+            &mut config,
+            "new-model",
+            |provider_type, lookup| async move {
+                assert_eq!(provider_type, "together", "lookup uses the entry's family");
+                assert_eq!(
+                    lookup.model.as_deref(),
+                    Some("new-model"),
+                    "lookup is for the new model"
+                );
+                assert_eq!(
+                    lookup.uri.as_deref(),
+                    Some("https://gateway.example.invalid/v1"),
+                    "lookup asks the endpoint the entry is configured for"
+                );
+                assert_eq!(lookup.api_key.as_deref(), Some("test-key"));
+                Some(200_000)
+            },
+        )
+        .await
+        .expect("models set succeeds");
+
+        let entry = together_entry(&config, "default");
+        assert_eq!(entry.model.as_deref(), Some("new-model"));
+        assert_eq!(
+            entry.context_window,
+            Some(200_000),
+            "the new model must not keep the previous model's window"
+        );
+        let contents = std::fs::read_to_string(&config.config_path).unwrap();
+        assert!(
+            contents.contains("context_window = 200000"),
+            "the refreshed window is persisted; got:\n{contents}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "agent-runtime")]
+    async fn models_set_removes_a_previous_window_above_the_fallback_when_none_is_reported() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = models_set_fixture(&tmp, Some(1_000_000));
+
+        handle_models_set_with(&mut config, "unlisted-model", |_, _| async { None })
+            .await
+            .expect("models set succeeds without a reported window");
+
+        let entry = together_entry(&config, "default");
+        assert_eq!(entry.model.as_deref(), Some("unlisted-model"));
+        assert_eq!(
+            entry.context_window, None,
+            "a larger window from another model must not be applied to the new one"
+        );
+        let contents = std::fs::read_to_string(&config.config_path).unwrap();
+        assert!(
+            !contents.contains("context_window"),
+            "the stale window is removed on disk; got:\n{contents}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "agent-runtime")]
+    async fn models_set_keeps_a_previous_window_at_or_below_the_fallback_when_none_is_reported() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = models_set_fixture(&tmp, Some(2_048));
+
+        handle_models_set_with(&mut config, "sibling-model", |_, _| async { None })
+            .await
+            .expect("models set succeeds without a reported window");
+
+        assert_eq!(
+            together_entry(&config, "default").context_window,
+            Some(2_048),
+            "removing a small window would raise the effective window to the fallback"
+        );
+        let contents = std::fs::read_to_string(&config.config_path).unwrap();
+        assert!(
+            contents.contains("context_window = 2048"),
+            "got:\n{contents}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "agent-runtime")]
+    async fn models_set_to_the_same_model_keeps_a_tuned_window_without_a_lookup() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = models_set_fixture(&tmp, Some(16_384));
+
+        handle_models_set_with(&mut config, " old-model ", |_, _| async {
+            panic!("re-setting the current model must not look anything up")
+        })
+        .await
+        .expect("models set succeeds");
+
+        let entry = together_entry(&config, "default");
+        assert_eq!(entry.model.as_deref(), Some("old-model"));
+        assert_eq!(entry.context_window, Some(16_384));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "agent-runtime")]
+    async fn models_set_rejects_an_empty_model() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = models_set_fixture(&tmp, Some(16_384));
+
+        handle_models_set_with(&mut config, "   ", |_, _| async {
+            panic!("an empty model must be rejected before any lookup")
+        })
+        .await
+        .expect_err("an empty model name is rejected");
+
+        assert_eq!(
+            together_entry(&config, "default").model.as_deref(),
+            Some("old-model")
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "agent-runtime")]
+    async fn models_set_changes_only_the_entry_it_switches() {
+        use crate::config::schema::{ModelProviderConfig, TogetherModelProviderConfig};
+
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = models_set_fixture(&tmp, Some(1_000_000));
+        // `iter_entries` visits aliases in sorted order, so "default" is the
+        // entry `models set` switches.
+        config.providers.models.together.insert(
+            "other".to_string(),
+            TogetherModelProviderConfig {
+                base: ModelProviderConfig {
+                    model: Some("old-model".to_string()),
+                    context_window: Some(1_000_000),
+                    ..Default::default()
+                },
+            },
+        );
+
+        handle_models_set_with(&mut config, "new-model", |_, _| async { Some(200_000) })
+            .await
+            .expect("models set succeeds");
+
+        let switched = together_entry(&config, "default");
+        assert_eq!(switched.model.as_deref(), Some("new-model"));
+        assert_eq!(switched.context_window, Some(200_000));
+        let other = together_entry(&config, "other");
+        assert_eq!(other.model.as_deref(), Some("old-model"));
+        assert_eq!(other.context_window, Some(1_000_000));
+    }
+
     /// The in-tree tool component, for every test in this binary that needs a
     /// real one: the plugin load-check tests below and the Quickstart plugin
     /// step's tests. Both run with the Cranelift backend, the one that
@@ -25149,6 +26058,7 @@ type = "string"
             P::StateRead,
             P::StateWrite,
             P::AgentDispatch,
+            P::CallerIdentity,
         ] {
             let uses_declaration = match permission {
                 P::HttpClient | P::WebSocketClient | P::SocketClient => true,
@@ -25159,7 +26069,8 @@ type = "string"
                 | P::MemoryWrite
                 | P::StateRead
                 | P::StateWrite
-                | P::AgentDispatch => false,
+                | P::AgentDispatch
+                | P::CallerIdentity => false,
             };
             let name = serde_json::to_value(permission).expect("a permission serializes");
             let (manifest, rows) = rows_for(&[name.as_str().expect("a permission is a string")]);
