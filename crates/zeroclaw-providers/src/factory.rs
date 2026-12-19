@@ -1613,16 +1613,17 @@ impl FamilyProviderFactory for AzureModelProviderConfig {
             )
         })?;
         let api_version = self.api_version.as_deref();
-        Ok(Box::new(
-            crate::azure_openai::AzureOpenAiModelProvider::builder(alias)
-                .resource_name(resource)
-                .deployment_name(deployment)
-                .credential(key)
-                .api_version(api_version)
-                .reasoning_effort(opts.reasoning_effort.clone())
-                .max_tokens(opts.provider_max_tokens)
-                .build(),
-        ))
+        let mut builder = crate::azure_openai::AzureOpenAiModelProvider::builder(alias)
+            .resource_name(resource)
+            .deployment_name(deployment)
+            .credential(key)
+            .api_version(api_version)
+            .reasoning_effort(opts.reasoning_effort.clone())
+            .max_tokens(opts.provider_max_tokens);
+        if let Some(t) = opts.provider_timeout_secs {
+            builder = builder.timeout_secs(t);
+        }
+        Ok(Box::new(builder.build()))
     }
 }
 
@@ -3414,6 +3415,58 @@ mod tests {
             error.is_timeout(),
             "expected an HTTP timeout, got {error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn azure_factory_forwards_timeout_secs() -> anyhow::Result<()> {
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"message": {"content": "ok"}}]}))
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let config = AzureModelProviderConfig {
+            resource: Some("resource".into()),
+            deployment: Some("deployment".into()),
+            ..Default::default()
+        };
+        let create_provider = |secs| {
+            let opts = ModelProviderRuntimeOptions {
+                provider_timeout_secs: Some(secs),
+                ..Default::default()
+            };
+            crate::azure_openai::TEST_BASE_URL.sync_scope(server.uri(), || {
+                config.create_provider("test", Some("test-key"), None, &opts)
+            })
+        };
+        let configured = create_provider(1)?;
+        let zero = create_provider(0)?;
+        let (configured, zero) = tokio::join!(
+            configured.simple_chat("hello", "test-model", None),
+            zero.simple_chat("hello", "test-model", None)
+        );
+
+        let error = configured.expect_err("factory should forward the one-second timeout");
+        assert!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout),
+            "expected request timeout, got {error:#}"
+        );
+        assert_eq!(zero?, "ok", "zero should keep the default timeout");
+        Ok(())
     }
 
     #[tokio::test]
