@@ -97,7 +97,7 @@ pub fn export_snapshot(workspace_dir: &Path) -> Result<usize> {
         &format!(
             "📸 Memory snapshot exported: {} core memories → {}",
             rows.len(),
-            snapshot_path.display().to_string()
+            snapshot_path.display()
         )
     );
 
@@ -153,7 +153,7 @@ pub fn hydrate_from_snapshot(workspace_dir: &Path) -> Result<usize> {
         &format!(
             "🧬 Memory hydration complete: {} entries restored from {}",
             hydrated,
-            snapshot.display().to_string()
+            snapshot.display()
         )
     );
 

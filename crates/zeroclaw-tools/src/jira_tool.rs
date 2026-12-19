@@ -157,7 +157,6 @@ impl JiraTool {
         })
     }
 
-    #[allow(clippy::cast_possible_truncation)]
     async fn search_tickets(
         &self,
         jql: &str,
@@ -182,7 +181,6 @@ impl JiraTool {
     }
 
     /// Cloud (v3): `POST /rest/api/3/search/jql` with `nextPageToken` pagination.
-    #[allow(clippy::cast_possible_truncation)]
     async fn search_tickets_v3(&self, jql: &str, max_results: u32) -> anyhow::Result<Vec<Value>> {
         let url = format!("{}/rest/api/3/search/jql", self.base_url);
         let mut issues: Vec<Value> = Vec::new();
@@ -257,7 +255,6 @@ impl JiraTool {
     }
 
     /// Server/DC (v2): `POST /rest/api/2/search` with `startAt` offset pagination.
-    #[allow(clippy::cast_possible_truncation)]
     async fn search_tickets_v2(&self, jql: &str, max_results: u32) -> anyhow::Result<Vec<Value>> {
         let url = format!("{}/rest/api/2/search", self.base_url);
         let mut issues: Vec<Value> = Vec::new();
@@ -832,7 +829,6 @@ impl JiraTool {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn create_ticket(
         &self,
         project_key: &str,
@@ -1564,9 +1560,12 @@ fn parse_inline(text: &str, mentions: &HashMap<String, (String, String)>) -> Vec
             let email = clean_email(&raw);
             // Compute the end position of `email` within `raw` via pointer
             // arithmetic so the suffix is correct even when leading chars were
-            // stripped by clean_email.
+            // stripped by clean_email. `email` is a sub-slice of `raw`, so
+            // `email_end` is a char boundary and the split always succeeds.
             let email_end = (email.as_ptr() as usize - raw.as_ptr() as usize) + email.len();
-            let suffix = &raw[email_end..];
+            let suffix = raw
+                .split_at_checked(email_end)
+                .map_or("", |(_, suffix)| suffix);
             if email.contains('@') {
                 if let Some((account_id, display_name)) = mentions.get(email) {
                     if !current.is_empty() {

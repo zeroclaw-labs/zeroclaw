@@ -415,7 +415,7 @@ fn truncate_card_markdown(text: &str, max_bytes: usize) -> String {
         end = next;
     }
     let mut out = String::with_capacity(end + suffix.len());
-    out.push_str(&text[..end]);
+    out.push_str(text.get(..end).unwrap_or_default());
     out.push_str(suffix);
     out
 }
@@ -423,43 +423,50 @@ fn truncate_card_markdown(text: &str, max_bytes: usize) -> String {
 /// Split markdown content into chunks that fit within the card size limit.
 /// Splits on line boundaries to avoid breaking markdown syntax.
 fn split_markdown_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
-    if text.len() <= max_bytes {
+    if text.len() <= max_bytes || max_bytes == 0 {
         return vec![text];
     }
 
     let mut chunks = Vec::new();
     let mut start = 0;
 
-    while start < text.len() {
-        if start + max_bytes >= text.len() {
-            chunks.push(&text[start..]);
+    // `start` stays on a char boundary: it only ever takes a value checked
+    // with `is_char_boundary` below, or one whole character past the last.
+    while let Some(rest) = text.get(start..).filter(|rest| !rest.is_empty()) {
+        if text.len() - start <= max_bytes {
+            chunks.push(rest);
             break;
         }
 
-        let end = start + max_bytes;
-        let search_region = &text[start..end];
+        // Never cut at `start + max_bytes` directly: that byte may fall inside
+        // a multi-byte UTF-8 character. Walk back to the nearest character
+        // boundary first, then prefer a newline within the safe region.
+        let requested_end = start + max_bytes;
+        let end = (start..=requested_end)
+            .rev()
+            .find(|&i| text.is_char_boundary(i))
+            .unwrap_or(start);
+
+        if end <= start {
+            // `max_bytes` is smaller than the next character. Emit one whole
+            // character so the loop always makes progress.
+            let next = start + rest.chars().next().map_or(0, char::len_utf8);
+            chunks.push(text.get(start..next).unwrap_or_default());
+            start = next;
+            continue;
+        }
+
+        let search_region = text.get(start..end).unwrap_or_default();
         let split_at = search_region
             .rfind('\n')
             .map(|pos| start + pos + 1)
             .unwrap_or(end);
 
-        let split_at = if text.is_char_boundary(split_at) {
-            split_at
-        } else {
-            (start..split_at)
-                .rev()
-                .find(|&i| text.is_char_boundary(i))
-                .unwrap_or(start)
-        };
-
         if split_at <= start {
-            let forced = (end..=text.len())
-                .find(|&i| text.is_char_boundary(i))
-                .unwrap_or(text.len());
-            chunks.push(&text[start..forced]);
-            start = forced;
+            chunks.push(text.get(start..end).unwrap_or_default());
+            start = end;
         } else {
-            chunks.push(&text[start..split_at]);
+            chunks.push(text.get(start..split_at).unwrap_or_default());
             start = split_at;
         }
     }
@@ -609,17 +616,19 @@ fn validate_lark_marker_target(
         anyhow::Error::msg("Lark/Feishu channel was started without a workspace_dir")
     })?;
 
-    let workspace = std::fs::canonicalize(workspace).map_err(|err| {
+    let workspace_canon = std::fs::canonicalize(workspace).map_err(|err| {
         anyhow::Error::msg(format!(
             "canonicalize Lark/Feishu workspace_dir failed: {err}"
         ))
     })?;
-    let candidate = Path::new(trimmed);
-    let candidate = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        workspace.join(candidate)
-    };
+    let (candidate, _) = crate::util::check_workspace_attachment_path(
+        Path::new(trimmed),
+        workspace,
+        &workspace_canon,
+    )
+    .ok_or_else(|| {
+        anyhow::Error::msg("Lark/Feishu marker target resolves outside workspace_dir")
+    })?;
 
     let candidate = std::fs::canonicalize(&candidate).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -637,7 +646,7 @@ fn validate_lark_marker_target(
         }
     })?;
 
-    if !candidate.starts_with(&workspace) {
+    if !candidate.starts_with(&workspace_canon) {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -1416,7 +1425,6 @@ impl LarkChannel {
 
     /// WS long-connection event loop.  Returns Ok(()) when the connection closes
     /// (the caller reconnects).
-    #[allow(clippy::too_many_lines)]
     async fn listen_ws(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         self.ensure_bot_open_id().await;
         let (wss_url, client_config) = self.get_ws_endpoint().await?;
@@ -4060,7 +4068,7 @@ fn lark_is_text_filename(name: &str) -> bool {
 fn lark_inline_text_file_preview(text: Cow<'_, str>) -> String {
     if text.len() > 50_000 {
         let end = text.floor_char_boundary(50_000);
-        format!("{}...\n[truncated]", &text[..end])
+        format!("{}...\n[truncated]", text.get(..end).unwrap_or_default())
     } else {
         text.into_owned()
     }
@@ -4695,18 +4703,25 @@ mod tests {
 
     #[test]
     fn lark_marker_target_rejects_workspace_escape() {
-        let workspace = tempfile::tempdir().expect("workspace");
-        let outside = tempfile::tempdir().expect("outside");
-        let file = outside.path().join("secret.txt");
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = root.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace directory");
+        let file = root.path().join("secret.txt");
         std::fs::write(&file, b"secret").expect("write outside file");
 
-        let err = validate_lark_marker_target(&file.to_string_lossy(), Some(workspace.path()))
-            .expect_err("outside workspace must be refused");
+        for target in [file.to_str().expect("utf8 path"), "../missing.png"] {
+            let err = validate_lark_marker_target(target, Some(&workspace))
+                .expect_err("outside workspace must be refused");
+            assert!(err.to_string().contains("outside workspace_dir"), "{err}");
+        }
+    }
 
-        assert!(
-            err.to_string().contains("outside workspace_dir"),
-            "expected workspace escape error, got: {err}"
-        );
+    #[test]
+    fn lark_marker_target_reports_missing_workspace_file() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let err = validate_lark_marker_target("missing.png", Some(workspace.path())).unwrap_err();
+
+        assert!(err.to_string().contains("not found on disk"), "{err}");
     }
 
     #[test]
@@ -5868,6 +5883,54 @@ mod tests {
         let text = "abc";
         let chunks = split_markdown_chunks(text, 3);
         assert_eq!(chunks, vec!["abc"]);
+    }
+
+    #[test]
+    fn split_markdown_chunks_cuts_multibyte_text_on_char_boundaries() {
+        // The card limit is a byte budget and 28_000 is not a multiple of 3,
+        // so a long CJK reply puts the cut inside a character.
+        let text = "中".repeat(10_000);
+        let chunks = split_markdown_chunks(&text, LARK_CARD_MARKDOWN_MAX_BYTES);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].chars().count(), 9_333);
+        assert_eq!(chunks.concat(), text);
+
+        // A newline inside the budget is still preferred over the byte cut.
+        let text = format!("日本語\n{}", "語".repeat(5));
+        assert_eq!(
+            split_markdown_chunks(&text, 8),
+            vec!["日本", "語\n", "語語", "語語", "語"]
+        );
+    }
+
+    #[test]
+    fn split_markdown_chunks_never_panics_inside_multibyte_char() {
+        let text = "好".repeat(100);
+        let chunks = split_markdown_chunks(&text, 10);
+
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.concat(), text);
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(chunk.len() <= 10, "chunk exceeded budget: {chunk:?}");
+            assert!(!chunk.is_empty());
+        }
+    }
+
+    #[test]
+    fn split_markdown_chunks_handles_multibyte_after_newline() {
+        let text = format!("{}\n{}", "a".repeat(8), "好".repeat(10));
+        let chunks = split_markdown_chunks(&text, 10);
+
+        assert_eq!(chunks.concat(), text);
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(chunk.len() <= 10, "chunk exceeded budget: {chunk:?}");
+        }
+    }
+
+    #[test]
+    fn split_markdown_chunks_zero_budget_returns_whole_text() {
+        let text = "好好好";
+        assert_eq!(split_markdown_chunks(text, 0), vec![text]);
     }
 
     #[test]
