@@ -519,7 +519,11 @@ fn sanitize_telegram_command_name(raw: &str) -> String {
     if trimmed.len() <= TELEGRAM_COMMAND_NAME_MAX_LEN {
         trimmed.to_string()
     } else {
-        trimmed[..TELEGRAM_COMMAND_NAME_MAX_LEN]
+        // `result` holds only ASCII, so the first 32 chars are the first 32 bytes.
+        trimmed
+            .chars()
+            .take(TELEGRAM_COMMAND_NAME_MAX_LEN)
+            .collect::<String>()
             .trim_end_matches('_')
             .to_string()
     }
@@ -719,13 +723,18 @@ fn wrap_markdown_tables(text: &str, max_columns: usize) -> String {
     let mut out = String::with_capacity(text.len() + spans.len() * 8);
     let mut cursor = 0usize;
     for span in spans {
-        out.push_str(&text[cursor..span.start]);
+        // Spans are whole lines of `text`, in order.
+        let (Some(before), Some(raw)) =
+            (text.get(cursor..span.start), text.get(span.start..span.end))
+        else {
+            return text.to_string();
+        };
+        out.push_str(before);
         if max_columns > 0 && span.columns <= max_columns {
-            out.push_str(&text[span.start..span.end]);
+            out.push_str(raw);
         } else {
-            let raw = &text[span.start..span.end];
             let body = raw.trim_end_matches(['\n', '\r']);
-            let trailing = &raw[body.len()..];
+            let trailing = raw.strip_prefix(body).unwrap_or_default();
             out.push_str("```\n");
             out.push_str(body);
             out.push('\n');
@@ -734,7 +743,7 @@ fn wrap_markdown_tables(text: &str, max_columns: usize) -> String {
         }
         cursor = span.end;
     }
-    out.push_str(&text[cursor..]);
+    out.push_str(text.get(cursor..).unwrap_or_default());
     out
 }
 
@@ -770,23 +779,31 @@ fn split_plain_keeping_fences(message: &str, limit: usize) -> Vec<String> {
             .max(1);
         let hard = byte_index_after_chars(remaining, room.min(remaining.chars().count()));
         let mut end = hard;
-        if let Some(pos) = remaining[..hard].rfind('\n') {
-            let candidate = pos + '\n'.len_utf8();
-            if remaining[..pos].chars().count() >= room / 2 && candidate > 0 {
+        if let Some((before_newline, _)) = remaining
+            .get(..hard)
+            .and_then(|area| area.rsplit_once('\n'))
+        {
+            let candidate = before_newline.len() + '\n'.len_utf8();
+            if before_newline.chars().count() >= room / 2 && candidate > 0 {
                 end = candidate;
             }
         }
         if end == 0 {
             end = remaining.chars().next().map_or(1, char::len_utf8);
         }
-        let raw = &remaining[..end];
+        // `end` is a char boundary: from `byte_index_after_chars`, just past
+        // an ASCII `\n`, or the length of the first char.
+        let Some((raw, rest)) = remaining.split_at_checked(end) else {
+            chunks.push(build_telegram_chunk(remaining, starts_in_code_block, false));
+            break;
+        };
         in_code_block = code_block_state_after(raw, starts_in_code_block);
         chunks.push(build_telegram_chunk(
             raw,
             starts_in_code_block,
             in_code_block,
         ));
-        remaining = &remaining[end..];
+        remaining = rest;
     }
     chunks
 }
@@ -805,17 +822,24 @@ fn split_plain_for_limit(text: &str, limit: usize) -> Vec<String> {
         }
         let hard = byte_index_after_chars(rest, limit);
         let mut end = hard;
-        if let Some(pos) = rest[..hard].rfind('\n') {
-            let candidate = pos + '\n'.len_utf8();
-            if rest[..pos].chars().count() >= limit / 2 && candidate > 0 {
+        if let Some((before_newline, _)) = rest.get(..hard).and_then(|area| area.rsplit_once('\n'))
+        {
+            let candidate = before_newline.len() + '\n'.len_utf8();
+            if before_newline.chars().count() >= limit / 2 && candidate > 0 {
                 end = candidate;
             }
         }
         if end == 0 {
             end = rest.chars().next().map_or(1, char::len_utf8);
         }
-        chunks.push(rest[..end].to_string());
-        rest = &rest[end..];
+        // `end` is a char boundary: from `byte_index_after_chars`, just past
+        // an ASCII `\n`, or the length of the first char.
+        let Some((chunk, after)) = rest.split_at_checked(end) else {
+            chunks.push(rest.to_string());
+            break;
+        };
+        chunks.push(chunk.to_string());
+        rest = after;
     }
     chunks
 }
@@ -855,17 +879,23 @@ fn split_message_protecting(
         if range.start < cursor || range.end > message.len() || range.start > range.end {
             continue;
         }
-        if range.start > cursor {
-            let mut parts = split_plain_keeping_fences(&message[cursor..range.start], limit);
+        // A range off a char boundary is skipped like the malformed ones above.
+        let (Some(before), Some(piece)) = (
+            message.get(cursor..range.start),
+            message.get(range.start..range.end),
+        ) else {
+            continue;
+        };
+        if !before.is_empty() {
+            let mut parts = split_plain_keeping_fences(before, limit);
             merge_into_last(&mut chunks, &mut parts, limit);
             chunks.extend(parts);
         }
-        let piece = &message[range.start..range.end];
         append_limited_pieces(&mut chunks, piece, limit);
         cursor = range.end;
     }
-    if cursor < message.len() {
-        let mut parts = split_plain_keeping_fences(&message[cursor..], limit);
+    if let Some(tail) = message.get(cursor..).filter(|tail| !tail.is_empty()) {
+        let mut parts = split_plain_keeping_fences(tail, limit);
         merge_into_last(&mut chunks, &mut parts, limit);
         chunks.extend(parts);
     }
@@ -999,14 +1029,21 @@ fn split_message_for_telegram_keeping_tables(message: &str) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut cursor = 0usize;
     for span in spans {
-        if span.start > cursor {
-            append_plain_telegram_chunks(&mut chunks, &message[cursor..span.start]);
+        // Spans are whole lines of `message`, in order.
+        let (Some(before), Some(table)) = (
+            message.get(cursor..span.start),
+            message.get(span.start..span.end),
+        ) else {
+            return split_message_for_telegram(message);
+        };
+        if !before.is_empty() {
+            append_plain_telegram_chunks(&mut chunks, before);
         }
-        append_protected_piece(&mut chunks, &message[span.start..span.end]);
+        append_protected_piece(&mut chunks, table);
         cursor = span.end;
     }
-    if cursor < message.len() {
-        append_plain_telegram_chunks(&mut chunks, &message[cursor..]);
+    if let Some(tail) = message.get(cursor..).filter(|tail| !tail.is_empty()) {
+        append_plain_telegram_chunks(&mut chunks, tail);
     }
     if chunks.is_empty() {
         vec![String::new()]
@@ -1021,7 +1058,7 @@ fn neutralize_rich_markdown(text: &str) -> String {
     let mut math_block: Option<String> = None;
     for line in text.split_inclusive('\n') {
         let content = line.trim_end_matches(['\r', '\n']);
-        let newline = &line[content.len()..];
+        let newline = line.strip_prefix(content).unwrap_or_default();
         if math_block.is_some() {
             if content.trim() == "$$" {
                 let rendered = math_block.take().unwrap_or_default();
@@ -1056,44 +1093,53 @@ fn neutralize_rich_markdown(text: &str) -> String {
     out
 }
 
+/// The char that starts at byte `index` of `text`; `None` at the end or off a
+/// char boundary. The byte scanners below only step by whole chars or past
+/// ASCII delimiters, so their `index` is always a boundary.
+fn char_at(text: &str, index: usize) -> Option<char> {
+    text.get(index..)?.chars().next()
+}
+
 fn neutralize_rich_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let bytes = line.as_bytes();
     let mut index = 0usize;
     while index < line.len() {
         if bytes[index] == b'\\' {
-            let ch = line[index..].chars().next().unwrap_or('\\');
+            let ch = char_at(line, index).unwrap_or('\\');
             out.push(ch);
             index += ch.len_utf8();
             if index < line.len() {
-                let next = line[index..].chars().next().unwrap_or('\0');
+                let next = char_at(line, index).unwrap_or('\0');
                 out.push(next);
                 index += next.len_utf8();
             }
             continue;
         }
         if bytes[index] == b'`'
-            && let Some(end) = matching_backtick_span(&line[index..])
+            && let Some(span) = line
+                .get(index..)
+                .and_then(|rest| rest.get(..matching_backtick_span(rest)?))
         {
-            out.push_str(&line[index..index + end]);
-            index += end;
+            out.push_str(span);
+            index += span.len();
             continue;
         }
         if bytes[index] == b'!'
-            && let Some((len, replacement)) = rewrite_markdown_image(&line[index..])
+            && let Some((len, replacement)) = line.get(index..).and_then(rewrite_markdown_image)
         {
             out.push_str(&replacement);
             index += len;
             continue;
         }
         if bytes[index] == b'$'
-            && let Some((len, inner)) = take_math_span(&line[index..])
+            && let Some((len, inner)) = line.get(index..).and_then(take_math_span)
         {
             out.push_str(inner);
             index += len;
             continue;
         }
-        let Some(ch) = line[index..].chars().next() else {
+        let Some(ch) = char_at(line, index) else {
             break;
         };
         out.push(ch);
@@ -1134,19 +1180,23 @@ fn take_math_span(line: &str) -> Option<(usize, &str)> {
         if end == 0 {
             return None;
         }
-        Some((end + 4, &rest[..end]))
+        Some((end + 4, rest.get(..end)?))
     } else if let Some(rest) = line.strip_prefix('$') {
         let end = find_unescaped(rest, "$")?;
         if end == 0 {
             return None;
         }
-        let inner = &rest[..end];
+        // `end` is the offset of the closing ASCII `$`.
+        let (inner, closing) = rest.split_at_checked(end)?;
         // `$400 and $x^2$` must not become one span. A real inline span does not
         // start or end with whitespace, and it does not close in front of a digit.
         if inner.starts_with(char::is_whitespace) || inner.ends_with(char::is_whitespace) {
             return None;
         }
-        if rest[end + 1..].starts_with(|ch: char| ch.is_ascii_digit()) {
+        if closing
+            .strip_prefix('$')?
+            .starts_with(|ch: char| ch.is_ascii_digit())
+        {
             return None;
         }
         Some((end + 2, inner))
@@ -1165,15 +1215,18 @@ fn find_unescaped(text: &str, delimiter: &str) -> Option<usize> {
         if bytes[index] == b'\\' {
             index += 1;
             if index < bytes.len() {
-                let next = text[index..].chars().next().unwrap_or('\0');
+                let next = char_at(text, index).unwrap_or('\0');
                 index += next.len_utf8();
             }
             continue;
         }
-        if text[index..].starts_with(delimiter) {
+        if text
+            .get(index..)
+            .is_some_and(|rest| rest.starts_with(delimiter))
+        {
             return Some(index);
         }
-        let ch = text[index..].chars().next().unwrap_or('\0');
+        let ch = char_at(text, index).unwrap_or('\0');
         index += ch.len_utf8();
     }
     None
@@ -1181,12 +1234,10 @@ fn find_unescaped(text: &str, delimiter: &str) -> Option<usize> {
 
 fn rewrite_markdown_image(text: &str) -> Option<(usize, String)> {
     let rest = text.strip_prefix("![")?;
-    let bracket_end = rest.find(']')?;
-    let alt = &rest[..bracket_end];
-    let after_bracket = rest.get(bracket_end + 1..)?;
+    let (alt, after_bracket) = rest.split_once(']')?;
     let url_body = after_bracket.strip_prefix('(')?;
     let paren_end = matching_paren_end(url_body)?;
-    let url = &url_body[..paren_end];
+    let url = url_body.get(..paren_end)?;
     if url.is_empty() {
         return None;
     }
@@ -1195,7 +1246,7 @@ fn rewrite_markdown_image(text: &str) -> Option<(usize, String)> {
     } else {
         format!("[{alt}]({url})")
     };
-    let len = 2 + bracket_end + 1 + 1 + paren_end + 1;
+    let len = 2 + alt.len() + 1 + 1 + paren_end + 1;
     Some((len, replacement))
 }
 
@@ -1211,7 +1262,7 @@ fn matching_paren_end(body: &str) -> Option<usize> {
         if bytes[index] == b'\\' {
             index += 1;
             if index < bytes.len() {
-                let next = body[index..].chars().next().unwrap_or('\0');
+                let next = char_at(body, index).unwrap_or('\0');
                 index += next.len_utf8();
             }
             continue;
@@ -1226,7 +1277,7 @@ fn matching_paren_end(body: &str) -> Option<usize> {
             }
             _ => {}
         }
-        let ch = body[index..].chars().next().unwrap_or('\0');
+        let ch = char_at(body, index).unwrap_or('\0');
         index += ch.len_utf8();
     }
     None
@@ -1554,11 +1605,16 @@ fn split_message_for_telegram(message: &str) -> Vec<String> {
             has_previous,
         );
 
-        let raw_chunk = &remaining[..chunk_end];
+        // `chunk_end` is a char boundary: from `byte_index_after_chars` or
+        // just past an ASCII `\n` or ` `.
+        let Some((raw_chunk, rest)) = remaining.split_at_checked(chunk_end) else {
+            chunks.push(build_telegram_chunk(remaining, in_code_block, false));
+            break;
+        };
         let starts_in_code_block = in_code_block;
         in_code_block = code_block_state_after(raw_chunk, in_code_block);
         chunks.push(build_telegram_chunk(raw_chunk, starts_in_code_block, true));
-        remaining = &remaining[chunk_end..];
+        remaining = rest;
     }
 
     chunks
@@ -1728,9 +1784,10 @@ fn max_nonfinal_telegram_raw_chars(
 
     for take in (1..=upper).rev() {
         let end = byte_index_after_chars(remaining, take);
-        if telegram_chunk_send_len(&remaining[..end], starts_in_code_block, has_previous, true)
-            <= TELEGRAM_MAX_MESSAGE_LENGTH
-        {
+        if remaining.get(..end).is_some_and(|prefix| {
+            telegram_chunk_send_len(prefix, starts_in_code_block, has_previous, true)
+                <= TELEGRAM_MAX_MESSAGE_LENGTH
+        }) {
             return take;
         }
     }
@@ -1754,17 +1811,21 @@ fn preferred_telegram_split_end(
     starts_in_code_block: bool,
     has_previous: bool,
 ) -> usize {
-    let search_area = &remaining[..hard_split];
+    // `hard_split` comes from `byte_index_after_chars`; a miss finds no
+    // newline or space and keeps the hard split.
+    let search_area = remaining.get(..hard_split).unwrap_or_default();
     let candidate_fits = |end: usize| {
         end > 0
             && end < remaining.len()
-            && telegram_chunk_send_len(&remaining[..end], starts_in_code_block, has_previous, true)
-                <= TELEGRAM_MAX_MESSAGE_LENGTH
+            && remaining.get(..end).is_some_and(|prefix| {
+                telegram_chunk_send_len(prefix, starts_in_code_block, has_previous, true)
+                    <= TELEGRAM_MAX_MESSAGE_LENGTH
+            })
     };
 
-    if let Some(pos) = search_area.rfind('\n') {
-        let end = pos + '\n'.len_utf8();
-        if search_area[..pos].chars().count() >= max_take / 2 && candidate_fits(end) {
+    if let Some((before_newline, _)) = search_area.rsplit_once('\n') {
+        let end = before_newline.len() + '\n'.len_utf8();
+        if before_newline.chars().count() >= max_take / 2 && candidate_fits(end) {
             return end;
         }
     }
@@ -2230,7 +2291,9 @@ fn strip_tool_call_tags(message: &str) -> String {
     crate::orchestrator::strip_tool_call_tags(message)
 }
 
-fn find_matching_close(s: &str) -> Option<usize> {
+/// Split `s`, the text after an opening `[`, at the `]` that closes it:
+/// `(marker, text after the ])`.
+fn split_at_matching_close(s: &str) -> Option<(&str, &str)> {
     let mut depth = 1usize;
     for (i, ch) in s.char_indices() {
         match ch {
@@ -2238,7 +2301,9 @@ fn find_matching_close(s: &str) -> Option<usize> {
             ']' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(i);
+                    // `i` is the offset of an ASCII `]` from `char_indices`.
+                    let (marker, at_close) = s.split_at_checked(i)?;
+                    return Some((marker, at_close.strip_prefix(']')?));
                 }
             }
             _ => {}
@@ -2250,24 +2315,21 @@ fn find_matching_close(s: &str) -> Option<usize> {
 fn parse_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
-    let mut cursor = 0;
+    let mut rest = message;
 
-    while cursor < message.len() {
-        let Some(open_rel) = message[cursor..].find('[') else {
-            cleaned.push_str(&message[cursor..]);
+    while !rest.is_empty() {
+        let Some((before, after_open)) = rest.split_once('[') else {
+            cleaned.push_str(rest);
             break;
         };
 
-        let open = cursor + open_rel;
-        cleaned.push_str(&message[cursor..open]);
+        cleaned.push_str(before);
 
-        let Some(close_rel) = find_matching_close(&message[open + 1..]) else {
-            cleaned.push_str(&message[open..]);
+        let Some((marker, after_close)) = split_at_matching_close(after_open) else {
+            cleaned.push('[');
+            cleaned.push_str(after_open);
             break;
         };
-
-        let close = open + 1 + close_rel;
-        let marker = &message[open + 1..close];
 
         let parsed = marker.split_once(':').and_then(|(kind, target)| {
             let kind = TelegramAttachmentKind::from_marker(kind)?;
@@ -2284,10 +2346,12 @@ fn parse_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) 
         if let Some(attachment) = parsed {
             attachments.push(attachment);
         } else {
-            cleaned.push_str(&message[open..=close]);
+            cleaned.push('[');
+            cleaned.push_str(marker);
+            cleaned.push(']');
         }
 
-        cursor = close + 1;
+        rest = after_close;
     }
 
     (cleaned.trim().to_string(), attachments)
@@ -5903,8 +5967,13 @@ impl TelegramChannel {
                 continue;
             }
 
+            // `at_idx` comes from `char_indices` and `@` is one byte, so both
+            // `at_idx` and `username_start` are char boundaries.
             if at_idx > 0 {
-                let prev = text[..at_idx].chars().next_back().unwrap_or(' ');
+                let prev = text
+                    .get(..at_idx)
+                    .and_then(|before| before.chars().next_back())
+                    .unwrap_or(' ');
                 if Self::is_telegram_username_char(prev) {
                     continue;
                 }
@@ -5913,7 +5982,11 @@ impl TelegramChannel {
             let username_start = at_idx + 1;
             let mut username_end = username_start;
 
-            for (rel_idx, candidate_ch) in text[username_start..].char_indices() {
+            for (rel_idx, candidate_ch) in text
+                .get(username_start..)
+                .unwrap_or_default()
+                .char_indices()
+            {
                 if Self::is_telegram_username_char(candidate_ch) {
                     username_end = username_start + rel_idx + candidate_ch.len_utf8();
                 } else {
@@ -5925,7 +5998,7 @@ impl TelegramChannel {
                 continue;
             }
 
-            let mention_username = &text[username_start..username_end];
+            let mention_username = text.get(username_start..username_end).unwrap_or_default();
             if mention_username.eq_ignore_ascii_case(bot_username) {
                 spans.push((at_idx, username_end));
             }
@@ -7691,82 +7764,85 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             let mut i = 0;
             let bytes = line.as_bytes();
             let len = bytes.len();
+            // `i` only steps by whole chars or past ASCII markers, so it is
+            // always a char boundary of `line`.
             while i < len {
                 // Bold: **text** or __text__
                 if i + 1 < len
                     && bytes[i] == b'*'
                     && bytes[i + 1] == b'*'
-                    && let Some(end) = line[i + 2..].find("**")
+                    && let Some((inner, _)) =
+                        line.get(i + 2..).and_then(|rest| rest.split_once("**"))
                 {
-                    let inner = Self::escape_html(&line[i + 2..i + 2 + end]);
+                    i += 4 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<b>{inner}</b>");
-                    i += 4 + end;
                     continue;
                 }
                 if i + 1 < len
                     && bytes[i] == b'_'
                     && bytes[i + 1] == b'_'
-                    && let Some(end) = line[i + 2..].find("__")
+                    && let Some((inner, _)) =
+                        line.get(i + 2..).and_then(|rest| rest.split_once("__"))
                 {
-                    let inner = Self::escape_html(&line[i + 2..i + 2 + end]);
+                    i += 4 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<b>{inner}</b>");
-                    i += 4 + end;
                     continue;
                 }
                 // Italic: *text* or _text_ (single)
                 if bytes[i] == b'*'
                     && (i == 0 || bytes[i - 1] != b'*')
-                    && let Some(end) = line[i + 1..].find('*')
-                    && end > 0
+                    && let Some((inner, _)) =
+                        line.get(i + 1..).and_then(|rest| rest.split_once('*'))
+                    && !inner.is_empty()
                 {
-                    let inner = Self::escape_html(&line[i + 1..i + 1 + end]);
+                    i += 2 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<i>{inner}</i>");
-                    i += 2 + end;
                     continue;
                 }
                 // Inline code: `code`
                 if bytes[i] == b'`'
                     && (i == 0 || bytes[i - 1] != b'`')
-                    && let Some(end) = line[i + 1..].find('`')
+                    && let Some((inner, _)) =
+                        line.get(i + 1..).and_then(|rest| rest.split_once('`'))
                 {
-                    let inner = Self::escape_html(&line[i + 1..i + 1 + end]);
+                    i += 2 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<code>{inner}</code>");
-                    i += 2 + end;
                     continue;
                 }
                 // Markdown link: [text](url)
                 if bytes[i] == b'['
-                    && let Some(bracket_end) = line[i + 1..].find(']')
+                    && let Some((text_part, after_bracket)) =
+                        line.get(i + 1..).and_then(|rest| rest.split_once(']'))
+                    && let Some((url, _)) = after_bracket
+                        .strip_prefix('(')
+                        .and_then(|rest| rest.split_once(')'))
+                    && (url.starts_with("http://") || url.starts_with("https://"))
                 {
-                    let text_part = &line[i + 1..i + 1 + bracket_end];
-                    let after_bracket = i + 1 + bracket_end + 1; // position after ']'
-                    if after_bracket < len
-                        && bytes[after_bracket] == b'('
-                        && let Some(paren_end) = line[after_bracket + 1..].find(')')
-                    {
-                        let url = &line[after_bracket + 1..after_bracket + 1 + paren_end];
-                        if url.starts_with("http://") || url.starts_with("https://") {
-                            let text_html = Self::escape_html(text_part);
-                            let url_html = Self::escape_html(url);
-                            let _ = write!(line_out, "<a href=\"{url_html}\">{text_html}</a>");
-                            i = after_bracket + 1 + paren_end + 1;
-                            continue;
-                        }
-                    }
+                    let text_html = Self::escape_html(text_part);
+                    let url_html = Self::escape_html(url);
+                    let _ = write!(line_out, "<a href=\"{url_html}\">{text_html}</a>");
+                    // `[` text `](` url `)`
+                    i += 1 + text_part.len() + 2 + url.len() + 1;
+                    continue;
                 }
                 // Strikethrough: ~~text~~
                 if i + 1 < len
                     && bytes[i] == b'~'
                     && bytes[i + 1] == b'~'
-                    && let Some(end) = line[i + 2..].find("~~")
+                    && let Some((inner, _)) =
+                        line.get(i + 2..).and_then(|rest| rest.split_once("~~"))
                 {
-                    let inner = Self::escape_html(&line[i + 2..i + 2 + end]);
+                    i += 4 + inner.len();
+                    let inner = Self::escape_html(inner);
                     let _ = write!(line_out, "<s>{inner}</s>");
-                    i += 4 + end;
                     continue;
                 }
                 // Default: escape HTML entities
-                let Some(ch) = line[i..].chars().next() else {
+                let Some(ch) = char_at(line, i) else {
                     break;
                 };
                 match ch {
@@ -9827,7 +9903,8 @@ impl Channel for TelegramChannel {
                         }
                         end = next;
                     }
-                    &text[..end]
+                    // `end` is just past a whole char from `char_indices`.
+                    text.get(..end).unwrap_or_default()
                 } else {
                     text
                 };
@@ -10868,12 +10945,37 @@ impl TelegramChannel {
              {tap_instruction}",
         );
 
+        // Single source of truth: this list drives both the rendered buttons
+        // and the offered_actions recorded on the pending entry, so the
+        // resolver can never accept an action the card did not present.
+        let approval_choices = [
+            (
+                ChannelApprovalResponse::Approve,
+                format!("✅ {btn_approve}"),
+                "approve",
+            ),
+            (
+                ChannelApprovalResponse::Deny,
+                format!("❌ {btn_deny}"),
+                "deny",
+            ),
+            (
+                ChannelApprovalResponse::AlwaysApprove,
+                format!("✅✅ {btn_always}"),
+                "always",
+            ),
+        ];
+        let keyboard: Vec<serde_json::Value> = approval_choices
+            .iter()
+            .map(|(_, label, action)| {
+                serde_json::json!({
+                    "text": label,
+                    "callback_data": format!("approval:{approval_id}:{action}"),
+                })
+            })
+            .collect();
         let reply_markup = serde_json::json!({
-            "inline_keyboard": [[
-                { "text": format!("✅ {btn_approve}"),  "callback_data": format!("approval:{}:approve", approval_id) },
-                { "text": format!("❌ {btn_deny}"),     "callback_data": format!("approval:{}:deny", approval_id) },
-                { "text": format!("✅✅ {btn_always}"), "callback_data": format!("approval:{}:always", approval_id) },
-            ]]
+            "inline_keyboard": [keyboard],
         });
 
         let mut body = serde_json::json!({
@@ -10895,6 +10997,12 @@ impl TelegramChannel {
                 sender: tx,
                 destination: chat_id.to_string(),
                 tool_name: request.tool_name.clone(),
+                offered_actions: Some(
+                    approval_choices
+                        .iter()
+                        .map(|(action, _, _)| action.clone())
+                        .collect(),
+                ),
             },
         );
         let mut guard = crate::util::PendingApprovalGuard::new(
@@ -16700,6 +16808,18 @@ mod tests {
     }
 
     #[test]
+    fn split_message_protecting_skips_a_range_off_a_char_boundary() {
+        // Byte 1 is inside `日`. Such a range is skipped like the other
+        // malformed ranges the splitter already ignores, and the text is
+        // split as plain text.
+        let message = "日本語 text";
+        let inside_first_char = 1..4;
+        let chunks =
+            split_message_protecting(message, 100, std::slice::from_ref(&inside_first_char));
+        assert_eq!(chunks, vec![message.to_string()]);
+    }
+
+    #[test]
     fn split_wide_table_keeps_fence_across_rich_chunks() {
         let budget = rich_text_budget();
         let header = (0..21)
@@ -21399,6 +21519,7 @@ mod tests {
                 sender: tx,
                 destination: "-100200300".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -21430,6 +21551,7 @@ mod tests {
                 sender: tx,
                 destination: "-100200300:42".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -24930,6 +25052,7 @@ mod tests {
                     sender,
                     destination: "-2001".to_string(),
                     tool_name: format!("tool-{i}"),
+                    offered_actions: None,
                 },
             );
             approval_receivers.push((i, receiver));
@@ -29401,6 +29524,7 @@ mod tests {
                 sender: tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -29456,6 +29580,7 @@ mod tests {
                 sender: approve_tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
         assert_eq!(
@@ -29569,6 +29694,7 @@ mod tests {
                 sender: approval_tx,
                 destination: "-2001".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
         let (message_tx, mut message_rx) = tokio::sync::mpsc::channel(1);
@@ -29682,6 +29808,7 @@ mod tests {
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -29951,6 +30078,7 @@ mod tests {
                 sender: resp_tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -30305,6 +30433,7 @@ mod tests {
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
         // the callback claims the entry first and its response is already in
@@ -30336,6 +30465,7 @@ mod tests {
                 sender: tx,
                 destination: "12345".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -30484,6 +30614,72 @@ mod tests {
         }
         assert_eq!(ids.len(), 1, "all three buttons share one approval id");
         assert_eq!(actions, vec!["approve", "deny", "always"]);
+    }
+
+    #[tokio::test]
+    async fn approval_card_records_the_offered_actions_for_the_pending_entry() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "message_id": 1 }
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let ch = Arc::new(
+            TelegramChannel::new(
+                "fake-token".into(),
+                "telegram_test_alias",
+                Arc::new(|| vec!["*".into()]),
+                false,
+            )
+            .with_mock_api_base(mock_server.uri())
+            .with_approval_timeout_secs(1),
+        );
+
+        let request = zeroclaw_api::channel::ChannelApprovalRequest {
+            tool_name: "shell".to_string(),
+            arguments_summary: "ls -la".to_string(),
+            raw_arguments: None,
+            position: None,
+        };
+
+        let requester = Arc::clone(&ch);
+        let request_task = zeroclaw_spawn::spawn!(async move {
+            let _ = requester.request_approval("12345", &request).await;
+        });
+
+        // Inspect the pending entry while the short approval timeout is still
+        // ticking: the prod Telegram path must record Some(offered) so the
+        // resolver rejects actions the card never presented.
+        let mut offered = None;
+        for _ in 0..100 {
+            let guard = ch.pending_approvals.lock().await;
+            if let Some(pending) = guard.values().next() {
+                offered = Some(pending.offered_actions.clone());
+                break;
+            }
+            drop(guard);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let offered = offered.expect("approval entry was registered");
+        assert_eq!(
+            offered,
+            Some(vec![
+                zeroclaw_api::channel::ChannelApprovalResponse::Approve,
+                zeroclaw_api::channel::ChannelApprovalResponse::Deny,
+                zeroclaw_api::channel::ChannelApprovalResponse::AlwaysApprove,
+            ]),
+            "prod Telegram card must record exactly the actions its buttons offer"
+        );
+
+        request_task.await.unwrap();
     }
 
     #[tokio::test]

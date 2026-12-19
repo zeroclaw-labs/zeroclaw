@@ -1064,6 +1064,55 @@ fn all_tools_registers_schedule_cron_tool() {
 }
 
 #[test]
+fn runtime_approval_is_private_in_registered_tool_schemas() {
+    let tmp = TempDir::new().unwrap();
+    let security = Arc::new(SecurityPolicy::default());
+    let mem_cfg = MemoryConfig {
+        backend: "markdown".into(),
+        ..MemoryConfig::default()
+    };
+    let mem: Arc<dyn Memory> =
+        Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+    let cfg = test_config(&tmp);
+
+    let tools = all_tools(
+        Arc::new(cfg.clone()),
+        &security,
+        &zeroclaw_config::schema::RiskProfileConfig::default(),
+        "test-agent",
+        mem,
+        None,
+        None,
+        &BrowserConfig::default(),
+        &zeroclaw_config::schema::HttpRequestConfig::default(),
+        &zeroclaw_config::schema::WebFetchConfig::default(),
+        tmp.path(),
+        &HashMap::new(),
+        None,
+        &cfg,
+        None,
+        false,
+        None,
+    )
+    .expect("tool registry builds")
+    .tools;
+    for spec in zeroclaw_tools::inventory::BUILTIN_TOOLS {
+        if zeroclaw_api::tool::takes_runtime_approval(spec.name) {
+            let tool = tools
+                .iter()
+                .find(|t| t.name() == spec.name)
+                .unwrap_or_else(|| panic!("missing runtime-approved tool {}", spec.name));
+            let schema = tool.parameters_schema();
+            assert!(
+                schema["properties"].get("approved").is_none(),
+                "{}",
+                spec.name
+            );
+        }
+    }
+}
+
+#[test]
 fn all_tools_includes_read_skill_in_compact_mode() {
     let tmp = TempDir::new().unwrap();
     let security = Arc::new(SecurityPolicy::default());

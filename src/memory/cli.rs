@@ -73,8 +73,11 @@ async fn handle_reindex(config: &Config) -> Result<()> {
     let count = mem.reindex().await?;
     if count == 0 {
         println!(
-            "{} FTS rebuilt. No embeddings to fill in (either everything is already embedded or the backend has no embedder configured).",
-            style("✓").green()
+            "{}",
+            mt(
+                "cli-memory-reindex-zero",
+                "FTS rebuilt. Re-embedded 0 entries."
+            )
         );
     } else {
         println!(

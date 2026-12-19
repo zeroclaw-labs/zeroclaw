@@ -47,6 +47,7 @@ use zeroclaw_api::jsonrpc::{
 };
 use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage, ToolCall, ToolResultMessage};
 use zeroclaw_api::runtime_status::{RuntimeConfigKind, RuntimeShellProfile};
+use zeroclaw_api::session_keys::sanitize_session_key;
 use zeroclaw_commands::{CommandSurface, commands_for_surface};
 
 // The method table, wire types, notification names and protocol version are
@@ -8127,7 +8128,7 @@ impl RpcDispatcher {
                 ..
             }) => {
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "idle", None);
+                    let _ = backend.record_session_state(&session_key, "idle", None);
                 }
                 let usage = usage_fold.lock().totals(final_context_limits);
                 let safeguard_wire = safeguard_fallback
@@ -8160,7 +8161,7 @@ impl RpcDispatcher {
             }
             Ok(TurnOutcome::Cancelled { partial_text, .. }) => {
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "idle", None);
+                    let _ = backend.record_session_state(&session_key, "idle", None);
                 }
                 let cancel_message = match cancel_cause {
                     Some(cause) => {
@@ -8220,7 +8221,7 @@ impl RpcDispatcher {
                 // before the turn started: nothing ran, so the session is idle
                 // again and the caller receives the refusal, with no totals.
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "idle", None);
+                    let _ = backend.record_session_state(&session_key, "idle", None);
                 }
                 Err(self
                     .refuse_admitted_prompt(
@@ -8232,7 +8233,7 @@ impl RpcDispatcher {
             }
             Err(e) => {
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "error", Some(&turn_id));
+                    let _ = backend.record_session_state(&session_key, "error", Some(&turn_id));
                 }
                 let user_message = e.user_message().map(str::to_owned);
                 ::zeroclaw_log::record!(
@@ -10306,6 +10307,10 @@ impl RpcDispatcher {
 
     async fn handle_memory_list(&self, params: &Value) -> RpcResult {
         let req: MemoryListParams = parse_params(params)?;
+        // Fold a client-supplied session id into the sanitized form the
+        // memory backends store (and rewrite to on open); otherwise a
+        // dotted id stops matching after the SQLite store reopens.
+        let session_id = req.session_id.as_deref().map(sanitize_session_key);
         let category = req.category.as_deref().map(Self::parse_memory_category);
         // The plane follows the caller's identity (private for every
         // authenticated principal, shared for the operator), composed with
@@ -10319,12 +10324,12 @@ impl RpcDispatcher {
                 .list_for_principal(
                     &scope.with_agent(agent),
                     category.as_ref(),
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                 )
                 .await
                 .map_err(|e| Self::map_private_memory_err(&e))?,
             None => mem
-                .list(category.as_ref(), req.session_id.as_deref())
+                .list(category.as_ref(), session_id.as_deref())
                 .await
                 .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Memory list failed: {e}")))?,
         };
@@ -10335,6 +10340,9 @@ impl RpcDispatcher {
 
     async fn handle_memory_search(&self, params: &Value) -> RpcResult {
         let req: MemorySearchParams = parse_params(params)?;
+        // Same sanitization as `memory/list` so the session filter agrees
+        // with what the backend stores.
+        let session_id = req.session_id.as_deref().map(sanitize_session_key);
         let plane = self.memory_plane(req.plane.as_deref(), Method::MemorySearch)?;
         let (mem, agent) = self
             .memory_for_request(Method::MemorySearch, req.agent.as_deref(), plane.is_some())
@@ -10345,7 +10353,7 @@ impl RpcDispatcher {
                     &scope.with_agent(agent),
                     &req.query,
                     req.limit,
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                     req.since.as_deref(),
                     req.until.as_deref(),
                 )
@@ -10355,7 +10363,7 @@ impl RpcDispatcher {
                 .recall(
                     &req.query,
                     req.limit,
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                     req.since.as_deref(),
                     req.until.as_deref(),
                 )
@@ -10398,6 +10406,9 @@ impl RpcDispatcher {
 
     async fn handle_memory_store(&self, params: &Value) -> RpcResult {
         let req: MemoryStoreParams = parse_params(params)?;
+        // Store under the sanitized form so the id still matches after
+        // the SQLite store reopens (see `session_keys`).
+        let session_id = req.session_id.as_deref().map(sanitize_session_key);
         let category = req
             .category
             .as_deref()
@@ -10414,7 +10425,7 @@ impl RpcDispatcher {
                     &req.key,
                     &req.content,
                     category,
-                    req.session_id.as_deref(),
+                    session_id.as_deref(),
                 )
                 .await
                 .map_err(|e| Self::map_private_memory_err(&e))?,
@@ -10422,7 +10433,7 @@ impl RpcDispatcher {
                 use zeroclaw_api::attribution::{MemoryKind, Role};
 
                 // Let the audit wrapper record the attempt even on the no-op backend.
-                mem.store(&req.key, &req.content, category, req.session_id.as_deref())
+                mem.store(&req.key, &req.content, category, session_id.as_deref())
                     .await
                     .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Memory store failed: {e}")))?;
                 if mem.role() == Role::Memory(MemoryKind::None) {
@@ -28716,6 +28727,40 @@ mod tests {
         }
     }
 
+    /// A dotted `session_id` sent over `memory/store`/`memory/list` keeps
+    /// matching after the SQLite store reopens: the RPC folds it to the
+    /// sanitized form the backend stores (and migrates raw ids to on open).
+    #[tokio::test]
+    async fn memory_rpc_sanitizes_session_ids_so_they_survive_store_reopen() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // First pass: store and list. Second pass: same directory, so the
+        // SQLite store is opened again and runs its on-open normalization.
+        for first in [true, false] {
+            let ctx = two_agent_memory_ctx(&tmp);
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let mut rpc = RpcDispatcher::new(ctx, tx, "unix:test".into());
+            rpc.set_authenticated_for_test();
+            if first {
+                let stored = rpc
+                    .handle_memory_store(
+                        &json!({"key":"example","content":"fixture","session_id":"project.1"}),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(stored["stored"], true);
+            }
+            let listed = rpc
+                .handle_memory_list(&json!({"session_id":"project.1"}))
+                .await
+                .unwrap();
+            assert_eq!(
+                listed["count"], 1,
+                "the dotted id must keep finding the entry (first={first})"
+            );
+            assert_eq!(listed["entries"][0]["key"], "example");
+        }
+    }
+
     /// A principal entitled to one agent cannot name another agent's memory.
     #[tokio::test]
     async fn memory_agent_parameter_is_bound_by_the_agent_selector() {
@@ -35451,6 +35496,92 @@ mod tests {
                 .unwrap(),
             Some(true),
             "restore-time trim must persist the corrected breadcrumb"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_new_restore_time_trim_keeps_created_at_of_retained_chat_rows() {
+        // The restore-time trim replaces the stored transcript. With the
+        // SQLite chat backend the retained rows must keep the time they were
+        // first persisted, and only the new breadcrumb gets the time of the
+        // write.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_acp_test_config(&tmp);
+        config.agents.get_mut("test-agent").unwrap().runtime_profile = "default".into();
+        config.runtime_profiles.insert(
+            "default".to_string(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                max_history_messages: Some(2),
+                ..Default::default()
+            },
+        );
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, _sessions, chat_backend, _acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+
+        let sid = "session-new-restore-trim-times";
+        let session_key = format!("rpc_{sid}");
+        let over_cap = [
+            ChatMessage::user("turn one request"),
+            ChatMessage::assistant("turn one answer"),
+            ChatMessage::user("turn two request"),
+            ChatMessage::assistant("turn two answer"),
+            ChatMessage::user("turn three request"),
+            ChatMessage::assistant("turn three answer"),
+        ];
+        // One prefix at a time, so that every row gets a time of its own.
+        for len in 1..=over_cap.len() {
+            chat_backend
+                .replace_conversation_state(&session_key, &over_cap[..len], false)
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        let seeded: std::collections::HashMap<_, _> = chat_backend
+            .load_with_timestamps(&session_key)
+            .into_iter()
+            .map(|row| (row.message.content, row.created_at.expect("seeded time")))
+            .collect();
+        assert_eq!(seeded.len(), over_cap.len());
+
+        dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "chat_mode": "chat",
+                "session_id": sid,
+            }))
+            .await
+            .expect("session/new must succeed");
+
+        let stored = chat_backend.load_with_timestamps(&session_key);
+        assert!(
+            stored.len() < over_cap.len(),
+            "the restore-time trim must persist a capped transcript: {stored:?}"
+        );
+        let retained: Vec<_> = stored
+            .iter()
+            .filter(|row| seeded.contains_key(&row.message.content))
+            .collect();
+        assert!(
+            !retained.is_empty(),
+            "some seeded rows must survive the trim"
+        );
+        for row in retained {
+            assert_eq!(
+                row.created_at.expect("retained time"),
+                seeded[&row.message.content],
+                "retained row {:?} must keep the time it was first persisted",
+                row.message.content
+            );
+        }
+        let newest_seeded = seeded.values().max().unwrap();
+        let breadcrumb = &stored[0];
+        assert!(
+            !seeded.contains_key(&breadcrumb.message.content),
+            "the first row is the new breadcrumb: {breadcrumb:?}"
+        );
+        assert!(
+            breadcrumb.created_at.expect("breadcrumb time") > *newest_seeded,
+            "the new breadcrumb takes the time of the write"
         );
     }
 

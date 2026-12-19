@@ -468,6 +468,14 @@ channel-discord-component-expired = This button or menu has expired or was alrea
 channel-discord-approval-recorded = Your decision has been recorded.
 channel-discord-delivery-failure-note-one = (note: I couldn't deliver {$count} file.)
 channel-discord-delivery-failure-note-many = (note: I couldn't deliver {$count} files.)
+channel-discord-command-sent = Sent `{ $command }`.
+command-clear-description = Clear this conversation session
+command-new-description = Start a new conversation session
+command-stop-description = Cancel the current in-flight task
+command-model-description = Show or switch the current model
+command-models-description = List available model providers or switch provider
+command-config-description = Show current configuration
+command-thinking-description = Show or set the reasoning effort
 channel-whatsapp-web-delivery-failure-note-one = (note: I could not deliver {$count} WhatsApp media attachment.)
 channel-whatsapp-web-delivery-failure-note-many = (note: I could not deliver {$count} WhatsApp media attachments.)
 channel-signal-delivery-failure-note-one = (note: I couldn't deliver {$count} file.)
@@ -657,7 +665,10 @@ cli-sop-steps = {"  "}Steps:
 cli-sop-step-tools = Tools: {$tools}
 
 # ── memory (zeroclaw memory) ──
+cli-memory-reindex-about = Rebuild memory indexes and fill missing embeddings
+cli-memory-reindex-long-about = Rebuild memory indexes and fill missing embeddings. The count includes only successful updates. Check warnings for failed requests and retry when the provider is available.
 cli-memory-reindexing = Reindexing memory backend...
+cli-memory-reindex-zero = FTS rebuilt. Re-embedded 0 entries.
 cli-memory-none = No memory entries found.
 cli-memory-none-at-offset = No entries at offset {$offset} (total: {$total}).
 cli-memory-next-page = Use --offset {$offset} to see the next page.
@@ -1259,6 +1270,7 @@ cli-config-review-hint = Run `zeroclaw config list` to review, then set required
 cli-config-catalog-unavailable-manual = {"  "}⚠ Catalog for {$provider} is unavailable ({$error}); enter the model ID manually.
 model-switch-catalog-failed = Could not load catalog for configured provider profile {$provider}: {$error}
 model-switch-provider-not-allowed = Model switch to {$provider} is not allowed by the active effort-routing policy.
+skill-tool-target-excluded = Tool not available in this turn: {$tool} runs {$target}, which this channel excludes.
 model-switch-route-selector-not-allowed = Model ID cannot be a route selector; provide a provider-local model ID.
 cli-config-backed-up = Backed up to {$path}
 cli-config-kept-original = Kept the schema V{$version} original as {$path}, readable only by you. It is never replaced, and it still holds any secrets the migration removed; delete it once you no longer need to go back to an older ZeroClaw.
@@ -1851,6 +1863,10 @@ sop-rpc-definition-unavailable = The procedure definition is no longer available
 cli-sop-run-unavailable = SOP run unavailable in this session.
 cli-sop-step-owner-principal-mismatch = SOP step refused: this run belongs to a different principal than the one this turn's capabilities act for.
 cli-sop-step-owner-memory-unavailable = SOP step failed: the memory of this run's owner is unavailable ({ $error }).
+
+turn-loop-detected = Repeated tool calls were stopped. Completed work is retained; unresolved actions remain pending.
+
+turn-loop-repeat-refused = Refused repeated tool { $tool } before execution after { $repeats } identical calls. Stop retrying and report completed, failed and pending work.
 
 # Result-aware Agent loop recovery
 turn-repeated-success-advisory = The same tool call returned the same successful result repeatedly. Reconsider whether another call will help. Polling may continue when needed.
