@@ -20,6 +20,8 @@ tool-browser-delegate = Delegate browser-based tasks to a browser-capable CLI fo
 
 tool-browser-open = Open an approved HTTPS URL in the system browser. Security constraints: allowlist-only domains, no local/private hosts, no scraping.
 
+tool-calculator-error-non-finite = Result is not a finite number ({ $value }); the inputs overflow or are outside the function's domain
+
 tool-channel-room = Create rooms and invite users through an active channel. Provide a channel key such as 'matrix.default', action 'create_room' or 'invite_user', and the action-specific room fields.
 tool-channel-room-param-action = Room-management action to perform.
 tool-channel-room-param-channel = Active channel key such as 'matrix.default'.

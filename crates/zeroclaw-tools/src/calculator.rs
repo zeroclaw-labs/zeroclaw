@@ -221,8 +221,9 @@ fn extract_values(args: &serde_json::Value, min_len: usize) -> Result<Vec<f64>, 
 /// `f64` as `null`.
 fn reject_non_finite(output: String) -> Result<String, String> {
     match output.parse::<f64>() {
-        Ok(n) if !n.is_finite() => Err(format!(
-            "Result is not a finite number ({output}); the inputs overflow or are outside the function's domain"
+        Ok(n) if !n.is_finite() => Err(crate::i18n::get_required_tool_string_with_args(
+            "tool-calculator-error-non-finite",
+            &[("value", &output)],
         )),
         _ => Ok(output),
     }
