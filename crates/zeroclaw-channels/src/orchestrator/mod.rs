@@ -6843,6 +6843,12 @@ async fn run_draft_updater_with_leak_detection(
                         // An explicit text route also cancels any older speculation.
                         String::new()
                     };
+                    // TTS requests cannot be recalled when a later chunk closes a PEM block.
+                    if leak_detection.enabled {
+                        zeroclaw_runtime::security::LeakDetector::hold_unfinished_private_keys(
+                            &mut speech,
+                        );
+                    }
                     // The display sanitizer trims trailing whitespace, but the
                     // speech segmenter needs the observed sentence/paragraph
                     // delimiter. Restore only this structural whitespace, never
@@ -58514,6 +58520,7 @@ Done."#;
     #[cfg(feature = "channel-telegram")]
     #[derive(Clone, Copy)]
     enum SpeechReplyRoutingFixture {
+        PrivateKey,
         ChatAddressVoicePeer,
         SenderVoicePeer,
         ExplicitVoiceRoute,
@@ -58525,6 +58532,7 @@ Done."#;
     /// routes through the real `send_via` tool.
     #[cfg(feature = "channel-telegram")]
     struct SpeechReplyModelProvider {
+        private_key: bool,
         continue_reply: Arc<tokio::sync::Notify>,
         explicit_voice_route: bool,
         stream_calls: AtomicUsize,
@@ -58532,8 +58540,13 @@ Done."#;
 
     #[cfg(feature = "channel-telegram")]
     impl SpeechReplyModelProvider {
-        fn new(continue_reply: Arc<tokio::sync::Notify>, explicit_voice_route: bool) -> Self {
+        fn new(
+            continue_reply: Arc<tokio::sync::Notify>,
+            explicit_voice_route: bool,
+            private_key: bool,
+        ) -> Self {
             Self {
+                private_key,
                 continue_reply,
                 explicit_voice_route,
                 stream_calls: AtomicUsize::new(0),
@@ -58605,12 +58618,28 @@ Done."#;
                 .boxed();
             }
             let ready = self.continue_reply.clone();
-            Box::pin(futures_util::stream::once(async { Ok(StreamEvent::TextDelta(StreamChunk::delta(
-                "The opening sentence is long enough to synthesize before generation has finished. ")))
-            }).chain(futures_util::stream::once(async move {
-                ready.notified().await;
-                Ok(StreamEvent::TextDelta(StreamChunk::delta("The final paragraph completes the response.")))
-            })).chain(futures_util::stream::once(async { Ok(StreamEvent::Final) })))
+            let opener = "The opening sentence is long enough to synthesize before generation has finished. ";
+            let final_text = "The final paragraph completes the response.";
+            let (first, last) = if self.private_key {
+                (
+                    format!(
+                        "{opener}-----BEGIN PRIVATE KEY-----\nsynthetic sample line one\nsynthetic sample line two\n\n"
+                    ),
+                    format!("-----END PRIVATE KEY-----\n{final_text}"),
+                )
+            } else {
+                (opener.to_owned(), final_text.to_owned())
+            };
+            Box::pin(
+                futures_util::stream::once(async move {
+                    Ok(StreamEvent::TextDelta(StreamChunk::delta(first)))
+                })
+                .chain(futures_util::stream::once(async move {
+                    ready.notified().await;
+                    Ok(StreamEvent::TextDelta(StreamChunk::delta(last)))
+                }))
+                .chain(futures_util::stream::once(async { Ok(StreamEvent::Final) })),
+            )
         }
     }
 
@@ -58678,6 +58707,14 @@ Done."#;
             SpeechReplyRoutingFixture::ExplicitVoiceRoute,
         )
         .await;
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    #[tokio::test]
+    #[ignore = "requires ffmpeg with libopus; run explicitly for voice deployment"]
+    async fn speech_stream_withholds_open_private_key_from_tts() {
+        assert_speech_reply_through_routing(false, false, SpeechReplyRoutingFixture::PrivateKey)
+            .await;
     }
 
     #[cfg(feature = "channel-telegram")]
@@ -58764,8 +58801,10 @@ Done."#;
             routing_fixture,
             SpeechReplyRoutingFixture::ExplicitVoiceRoute
         );
+        let private_key = matches!(routing_fixture, SpeechReplyRoutingFixture::PrivateKey);
         let voice_peers = match routing_fixture {
-            SpeechReplyRoutingFixture::ChatAddressVoicePeer => {
+            SpeechReplyRoutingFixture::PrivateKey
+            | SpeechReplyRoutingFixture::ChatAddressVoicePeer => {
                 vec!["-1001234567890".to_string()]
             }
             SpeechReplyRoutingFixture::SenderVoicePeer => vec!["111".to_string()],
@@ -58811,6 +58850,7 @@ Done."#;
             Arc::new(SpeechReplyModelProvider::new(
                 continue_reply.clone(),
                 explicit_voice_route,
+                private_key,
             )),
             tools,
         );
@@ -58818,9 +58858,18 @@ Done."#;
             config.hooks.enabled,
             "exercise the default enabled hook configuration"
         );
-        Arc::get_mut(&mut ctx).unwrap().hooks = channel_hook_runner(&config);
+        let context = Arc::get_mut(&mut ctx).unwrap();
+        context.hooks = channel_hook_runner(&config);
+        if private_key {
+            let detection = &mut Arc::make_mut(&mut context.prompt_config)
+                .security
+                .leak_detection;
+            detection.enabled = true;
+            detection.high_entropy_tokens = false;
+        }
         let (sender, platform_sender_id) = match routing_fixture {
-            SpeechReplyRoutingFixture::ChatAddressVoicePeer
+            SpeechReplyRoutingFixture::PrivateKey
+            | SpeechReplyRoutingFixture::ChatAddressVoicePeer
             | SpeechReplyRoutingFixture::SenderVoicePeer => ("@alice", "111"),
             SpeechReplyRoutingFixture::ExplicitVoiceRoute => ("@bob", "222"),
         };
@@ -58853,6 +58902,14 @@ Done."#;
             voice_rx.try_recv().is_err(),
             "speculation must never upload a partial voice note"
         );
+        if private_key {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), tts_rx.recv())
+                    .await
+                    .is_err(),
+                "only the safe prefix may reach TTS while the key is open"
+            );
+        }
         continue_reply.notify_one();
         tokio::time::timeout(Duration::from_secs(5), process)
             .await
@@ -58866,10 +58923,20 @@ Done."#;
             .unwrap()
             .unwrap();
         assert!(upload.windows(4).any(|window| window == b"OggS"));
-        assert_eq!(
-            tts_rx.recv().await.as_deref(),
-            Some("The final paragraph completes the response.")
-        );
+        let remaining: Vec<_> = std::iter::from_fn(|| tts_rx.try_recv().ok()).collect();
+        if private_key {
+            let spoken = remaining.join(" ");
+            assert!(
+                !spoken.contains("synthetic") && !spoken.contains("PRIVATE KEY-----"),
+                "{spoken:?}"
+            );
+            assert!(
+                spoken.contains("The final paragraph completes the response."),
+                "{spoken:?}"
+            );
+        } else {
+            assert_eq!(remaining, ["The final paragraph completes the response."]);
+        }
         assert!(
             tts_rx.try_recv().is_err(),
             "the early sentence must be reused"
@@ -58881,6 +58948,49 @@ Done."#;
                 .filter(|request| request.url.path().ends_with("/sendVoice"))
                 .count(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn speech_preparation_holds_open_pem_until_redacted() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+        let recording = Arc::new(DraftRecordingChannel::new(false, false));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let draft_channel = recording.clone();
+        let task = zeroclaw_spawn::spawn!(run_draft_updater_with_leak_detection(
+            draft_channel,
+            "peer".into(),
+            "draft".into(),
+            no_tools(),
+            Arc::new(Mutex::new(String::new())),
+            zeroclaw_config::schema::LeakDetectionConfig {
+                enabled: true,
+                high_entropy_tokens: false,
+                ..Default::default()
+            },
+            OutboundContentFormat::Markdown,
+            false,
+            None,
+            "telegram".into(),
+            None,
+            rx,
+        ));
+        for chunk in [
+            "Safe speech. -----BEGIN RSA PRIVATE KEY-----\nsample line one\n",
+            "sample line two\n",
+            "-----END RSA PRIVATE KEY-----\nSafe again.",
+        ] {
+            tx.send(StreamDelta::Text(chunk.into())).await.unwrap();
+        }
+        drop(tx);
+        task.await.unwrap();
+        let drafts = recording.voice_preparations.lock().await;
+        assert_eq!(drafts.len(), 3);
+        assert_eq!(drafts[0].0.trim(), "Safe speech.");
+        assert_eq!(drafts[1].0.trim(), "Safe speech.");
+        assert_eq!(
+            drafts[2].0,
+            "Safe speech. [REDACTED_PRIVATE_KEY]\nSafe again."
         );
     }
 
