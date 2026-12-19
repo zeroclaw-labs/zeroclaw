@@ -51029,6 +51029,7 @@ api_key = "other-key"
             config_path: install.path().join("config.toml"),
             ..zeroclaw_config::schema::Config::default()
         };
+        prompt_config.memory.min_relevance_score = 0.0;
         prompt_config.risk_profiles.insert(
             "default".into(),
             zeroclaw_config::schema::RiskProfileConfig::default(),
@@ -51205,7 +51206,9 @@ api_key = "other-key"
             "zeroclaw-cache-stability-test-{}",
             uuid::Uuid::new_v4()
         ));
-        let prompt_config = Arc::new(zeroclaw_config::schema::Config::default());
+        let mut prompt_config = zeroclaw_config::schema::Config::default();
+        prompt_config.memory.min_relevance_score = 0.0;
+        let prompt_config = Arc::new(prompt_config);
         let skills_prompt = zeroclaw_runtime::skills::skills_to_prompt(
             &zeroclaw_runtime::skills::load_skills_for_agent(
                 &workspace_dir,
