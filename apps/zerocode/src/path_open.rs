@@ -339,8 +339,9 @@ struct ExistsProbe {
 struct ExistsState {
     entries: HashMap<String, (bool, Instant)>,
     pending: HashSet<String>,
-    /// A lookup was skipped because every slot was busy. The next finished
-    /// check bumps `generation` so the skipped path is asked for again.
+    /// A lookup with no cached answer was skipped because every slot was busy.
+    /// The next finished check bumps `generation` so the skipped path is asked
+    /// for again.
     starved: bool,
 }
 
@@ -367,7 +368,14 @@ impl ExistsProbe {
             return exists;
         }
         if !state.pending.contains(path) && state.pending.len() >= MAX_PENDING_CHECKS {
-            state.starved = true;
+            // Only a path with no answer yet needs a retry. A stale answer is
+            // still shown and gets refreshed on a later draw; asking for a
+            // retry here would make every check that frees a slot trigger
+            // another full rescan whenever more paths are stale than there are
+            // slots, so the pane never goes idle.
+            if cached.is_none() {
+                state.starved = true;
+            }
         } else if !state.pending.contains(path) {
             state.pending.insert(path.to_string());
             let owned = path.to_string();
@@ -699,6 +707,53 @@ mod tests {
         assert!(!probe.lookup("/fast/file"), "retry schedules the check");
         probe.wait_idle();
         assert!(probe.lookup("/fast/file"));
+    }
+
+    #[test]
+    fn a_stale_lookup_skipped_while_busy_does_not_trigger_a_retry() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let probe: &'static ExistsProbe =
+            Box::leak(Box::new(ExistsProbe::new(Box::new(move |path| {
+                if path.starts_with("/slow/") {
+                    let _ = release_rx.lock().unwrap().recv();
+                    return false;
+                }
+                true
+            }))));
+        assert!(!probe.lookup("/fast/file"));
+        probe.wait_idle();
+        assert!(probe.lookup("/fast/file"));
+        let expired = Instant::now()
+            .checked_sub(EXISTS_CACHE_TTL + Duration::from_secs(1))
+            .unwrap();
+        probe
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut("/fast/file")
+            .unwrap()
+            .1 = expired;
+        let generation = probe.generation.load(Ordering::Acquire);
+
+        for idx in 0..MAX_PENDING_CHECKS {
+            assert!(!probe.lookup(&format!("/slow/{idx}")));
+        }
+        assert!(
+            probe.lookup("/fast/file"),
+            "a stale answer is still shown while every slot is busy"
+        );
+
+        for _ in 0..MAX_PENDING_CHECKS {
+            release_tx.send(()).unwrap();
+        }
+        probe.wait_idle();
+        assert_eq!(
+            probe.generation.load(Ordering::Acquire),
+            generation,
+            "checks that change nothing must not ask the pane to redraw"
+        );
     }
 
     #[test]
