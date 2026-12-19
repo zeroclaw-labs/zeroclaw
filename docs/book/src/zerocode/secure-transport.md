@@ -86,7 +86,20 @@ log line that the WSS listener is up on `0.0.0.0:9781`.
 
 The client now needs a certificate. There are two ways to get one.
 
-### 1b. Client side - option A: enrollment (recommended)
+### OIDC first contact (no pairing)
+
+For a configured OIDC deployment, start with
+`zerocode login <alias> wss://<host>:9781 --gateway-url https://<gateway>`.
+The client can have an empty config directory, and the daemon need not know
+its user or device or have any pairing code pending. After OIDC approval,
+the gateway verifies the bearer and session-creation authority (or
+`system:execute`) and signs the
+client's locally generated CSR. The returned CA bootstraps WSS trust, while
+WSS remains mandatory mTLS plus per-connection bearer authentication. This
+path does not use `[enroll]`, port 9782, or a SAS prompt. See
+[OIDC remote login](./remote.md#sign-in-with-oidc-recommended-for-oidc-deployments).
+
+### 1b. Client side - option A: pairing-based enrollment
 
 Enrollment gives a certless client its first certificate over a pairing-gated,
 server-authenticated endpoint, with no manual cert handling. Turn it on:
@@ -155,7 +168,8 @@ if `uri` is in config) needs no more flags.
 Enrollment endpoint defaults: `--enroll-host` defaults to `--connect`'s host;
 `--enroll-port` defaults to `9782`.
 
-The first release intentionally requires a pairing code for every enrollment.
+The dedicated enrollment listener requires a pairing code for every request.
+OIDC first contact instead uses the authenticated gateway route above.
 The reserved `allow_unpaired_enrollment` knob is rejected at daemon startup until
 the client has an explicit no-code trust anchor such as a pinned daemon CA
 fingerprint. This keeps the provisional enrollment TLS path from turning into
@@ -876,12 +890,35 @@ relay/relay_pin                    relay outer-leaf pin (--relay-tofu)
 ### Upgrading an existing issued-cert ledger
 
 `tls/ledger.db` carries a schema version. A ledger written by an earlier
-revision is rebuilt in place the first time the new daemon opens it, preserving
-every issued and revoked certificate along with its device id, validity and
-audit actor. The rebuild runs in a single transaction: if it cannot complete,
-the daemon refuses to start and leaves the original ledger untouched rather than
-half-migrated, and the error names the file. No operator action is required, and
-enrolled devices do not need to re-enroll.
+revision is upgraded in place the first time the new daemon opens it, preserving
+every issued and revoked certificate along with its device id, validity, audit
+actor and delivery state. The upgrade runs in a single transaction: if it cannot
+complete, the daemon refuses to start and leaves the original ledger untouched
+rather than half-migrated, and the error names the file. No operator action is
+required, and enrolled devices do not need to re-enroll.
+
+Schema version 3 adds the `refresh_grants` table, which holds device sign-in
+refresh tokens encrypted with the secrets key. Schema version 4 adds the
+attempt state on that table: a grant identity, a version, an in-flight marker,
+and an uncertain flag. The marker and token rotation commits survive a daemon
+process crash. With the ledger's SQLite WAL `synchronous=NORMAL` setting they
+are not guaranteed to survive power loss. Refresh ownership is enforced by an
+OS lock on `tls/ledger.db.refresh.lock`; do not remove or replace this file
+while a daemon is running. Certificate reads and revocations do not take that
+lock.
+
+A daemon older than the ledger it opens refuses to start rather than misread it.
+To go back from v4 to a release that expects schema version 2 or 3, stop the
+daemon and run:
+
+```bash
+sqlite3 <data_dir>/tls/ledger.db \
+  "DROP TABLE refresh_grants; PRAGMA user_version = 2;"
+```
+
+A v3 build recreates an empty refresh-grant table on open. Dropping the table
+only ends device sign-in refresh: those devices sign in again once their access
+token expires. Every certificate and revocation is kept.
 
 ### Undelivered certificates
 

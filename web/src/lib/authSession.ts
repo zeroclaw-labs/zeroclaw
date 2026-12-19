@@ -11,10 +11,12 @@ import {
   CSRF_HEADER,
   getLastPrincipalId,
   getOidcSession,
+  getSignOutGeneration,
   setOidcSession,
   type OidcSession,
 } from './auth';
 import { apiOrigin, basePath } from './basePath';
+import { generateUUID } from './uuid';
 
 // ---------------------------------------------------------------------------
 // Contract types
@@ -43,6 +45,8 @@ export type AuthFailureReason =
   | 'session_expired'
   | 'session_invalid'
   | 'operator_required'
+  | 'not_permitted'
+  | 'agent_not_allowed'
   | 'csrf'
   | 'origin';
 
@@ -50,9 +54,18 @@ const FAILURE_REASONS: readonly AuthFailureReason[] = [
   'session_expired',
   'session_invalid',
   'operator_required',
+  'not_permitted',
+  'agent_not_allowed',
   'csrf',
   'origin',
 ];
+
+/** 403 reasons that mean "this account may not do that", shown as not available. */
+export const NOT_AVAILABLE_REASONS: ReadonlySet<AuthFailureReason> = new Set([
+  'operator_required',
+  'not_permitted',
+  'agent_not_allowed',
+]);
 
 /** Name of the BroadcastChannel sign-in, re-auth and sign-out talk on. */
 export const AUTH_CHANNEL = 'zeroclaw-auth';
@@ -140,6 +153,7 @@ export function parseOidcSession(value: unknown): OidcSession | null {
     features: {
       chat: flags.chat === true,
       operator_pages: flags.operator_pages === true,
+      core_sessions: flags.core_sessions === true,
       config: flags.config === true,
     },
   };
@@ -264,16 +278,56 @@ export function currentReturnPath(
 /** `/auth/sign-in/{alias}`: a full-page start, or the re-auth popup. */
 export function signInUrl(
   alias: string,
-  options: { returnPath?: string; popup?: boolean } = {},
+  options: { returnPath?: string; popup?: boolean; notice?: string } = {},
 ): string {
   const params = new URLSearchParams();
   if (options.popup) {
     params.set('popup', '1');
   } else if (options.returnPath) {
     params.set('return', options.returnPath);
+    if (options.notice) params.set('notice', options.notice);
   }
   const query = params.toString();
   return gatewayUrl(`/auth/sign-in/${encodeURIComponent(alias)}${query ? `?${query}` : ''}`);
+}
+
+// The gateway echoes this tab's nonce in the successful callback redirect.
+const SIGN_IN_NOTICE_KEY = 'zeroclaw_sign_in_notice';
+
+export function fullPageSignInUrl(alias: string): string {
+  // A new sign-in replaces an earlier completion awaiting a session check.
+  takeSignInNotice();
+  const returnPath = currentReturnPath() + window.location.hash;
+  try {
+    const notice = generateUUID();
+    sessionStorage.setItem(SIGN_IN_NOTICE_KEY, notice);
+    return signInUrl(alias, { returnPath, notice });
+  } catch {
+    return signInUrl(alias, { returnPath });
+  }
+}
+
+/** Consume a matched callback and restore its return URL. */
+export function takeSignInNotice(mode: 'consume' | 'retry' | 'supersede' = 'consume'): boolean {
+  try {
+    const notice = sessionStorage.getItem(SIGN_IN_NOTICE_KEY);
+    if (!notice) return false;
+    const suffix = `#zeroclaw-signed-in=${notice}`;
+    const { pathname, search, hash } = window.location;
+    const matched = hash.endsWith(suffix);
+    // Retry a verified completion, but discard an abandoned attempt on startup.
+    if (matched && mode === 'retry') return false;
+    // A broadcast may supersede a completed callback while its probe is pending.
+    // It must leave a sign-in that hasn't returned from the provider alone.
+    if (!matched && mode === 'supersede') return false;
+    sessionStorage.removeItem(SIGN_IN_NOTICE_KEY);
+    if (!matched) return false;
+    const originalUrl = pathname + search + hash.slice(0, -suffix.length);
+    window.history.replaceState(window.history.state, '', originalUrl);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -314,6 +368,8 @@ export type InitialAuth =
        * through a relay it isn't, and only the answer says so.
        */
       methodsKnown: boolean;
+      /** The cookie check could not tell whether the callback established a session. */
+      sessionCheckFailed?: true;
     };
 
 export interface InitialAuthDeps {
@@ -353,6 +409,9 @@ export async function resolveInitialAuth(deps: InitialAuthDeps): Promise<Initial
         clockOffsetMs: probe.clockOffsetMs,
         providers,
       };
+    }
+    if (probe.kind === 'error') {
+      return { kind: 'signed-out', providers, methodsKnown: true, sessionCheckFailed: true };
     }
   }
   return { kind: 'signed-out', providers, methodsKnown: deps.desktop || methods !== null };
@@ -396,7 +455,7 @@ export function decideSignedIn(
   return current ? 'resume' : 'adopt';
 }
 
-export type RefreshOutcome = 'resumed' | 'reloading' | 'expired' | 'signed-out' | 'error';
+export type RefreshOutcome = 'resumed' | 'reloading' | 'expired' | 'signed-out' | 'superseded' | 'error';
 
 /**
  * Re-read the cookie session and apply it: adopt or resume (and tell stopped
@@ -410,7 +469,9 @@ export async function refreshOidcSession(
     reload?: () => void;
   } = {},
 ): Promise<RefreshOutcome> {
-  const probe = await (deps.probe ?? (() => fetchAuthSession()))();
+  const generation = getSignOutGeneration();
+  const probe = await (deps.probe ?? fetchAuthSession)();
+  if (generation !== getSignOutGeneration()) return 'superseded';
   switch (probe.kind) {
     case 'oidc': {
       if (decideSignedIn(getOidcSession(), probe.session, getLastPrincipalId()) === 'reload') {
@@ -428,7 +489,7 @@ export async function refreshOidcSession(
   }
 }
 
-export type SessionRefusal = 'resumed' | 'reauth' | 'reloading' | 'signed-out';
+export type SessionRefusal = 'resumed' | 'reauth' | 'reloading' | 'signed-out' | 'superseded';
 
 /**
  * Route a signed-in request's 401. An expired session asks for re-auth and
@@ -441,7 +502,7 @@ export type SessionRefusal = 'resumed' | 'reauth' | 'reloading' | 'signed-out';
 export async function routeSessionRefusal(body: string): Promise<SessionRefusal> {
   if (failureReason(body) !== 'session_expired') {
     const outcome = await refreshOidcSession();
-    if (outcome === 'resumed' || outcome === 'reloading') return outcome;
+    if (outcome === 'resumed' || outcome === 'reloading' || outcome === 'superseded') return outcome;
     if (outcome !== 'expired') {
       window.dispatchEvent(new Event(AUTH_EVENTS.unauthorized));
       return 'signed-out';
