@@ -28,10 +28,10 @@ async fn dingtalk_access_token(
     client_secret: &str,
     cache: &TokenCache,
 ) -> Option<String> {
-    if let Some((token, expiry)) = cache.lock().clone() {
-        if expiry > std::time::Instant::now() + Duration::from_secs(60) {
-            return Some(token);
-        }
+    if let Some((token, expiry)) = cache.lock().clone()
+        && expiry > std::time::Instant::now() + Duration::from_secs(60)
+    {
+        return Some(token);
     }
     let resp = client
         .post("https://api.dingtalk.com/v1.0/oauth2/accessToken")
@@ -56,7 +56,6 @@ async fn dingtalk_access_token(
 /// One emotion reply/recall call. Best-effort: logs and returns false on
 /// failure, never propagates. `msg_id` must be the raw encrypted
 /// `data.msgId` from the callback, not the frame header messageId.
-#[allow(clippy::too_many_arguments)]
 async fn dingtalk_emotion_call(
     client: reqwest::Client,
     client_id: String,
@@ -70,8 +69,7 @@ async fn dingtalk_emotion_call(
     if msg_id.is_empty() || conversation_id.is_empty() {
         return false;
     }
-    let Some(token) =
-        dingtalk_access_token(&client, &client_id, &client_secret, &cache).await
+    let Some(token) = dingtalk_access_token(&client, &client_id, &client_secret, &cache).await
     else {
         return false;
     };
@@ -251,7 +249,7 @@ impl DingTalkChannel {
         let client_id = self.client_id.clone();
         let client_secret = self.client_secret.clone();
         let cache = self.token_cache.clone();
-        tokio::spawn(async move {
+        ::zeroclaw_spawn::spawn!(async move {
             for delay_ms in [0u64, 400, 1200] {
                 if delay_ms > 0 {
                     time::sleep(Duration::from_millis(delay_ms)).await;
@@ -280,7 +278,7 @@ impl DingTalkChannel {
         let client_id = self.client_id.clone();
         let client_secret = self.client_secret.clone();
         let cache = self.token_cache.clone();
-        tokio::spawn(async move {
+        ::zeroclaw_spawn::spawn!(async move {
             dingtalk_emotion_call(
                 client.clone(),
                 client_id.clone(),
@@ -427,8 +425,12 @@ impl Channel for DingTalkChannel {
 
         // Reply delivered: swap 🤔Thinking for 🥳Done on the original
         // message (best-effort, spawned).
-        if let Some((msg_id, conversation_id)) =
-            self.last_inbound.read().await.get(&message.recipient).cloned()
+        if let Some((msg_id, conversation_id)) = self
+            .last_inbound
+            .read()
+            .await
+            .get(&message.recipient)
+            .cloned()
         {
             self.spawn_mark_done(msg_id, conversation_id);
         }
