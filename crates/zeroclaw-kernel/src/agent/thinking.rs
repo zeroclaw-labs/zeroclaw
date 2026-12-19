@@ -251,7 +251,9 @@ fn judge_request(message: &str) -> String {
         .map_or(text.len(), |(index, _)| index);
     format!(
         "<request>\n{}\n</request>",
-        text[..end].replace("</request>", "<\\/request>")
+        text.get(..end)
+            .unwrap_or_default()
+            .replace("</request>", "<\\/request>")
     )
 }
 
