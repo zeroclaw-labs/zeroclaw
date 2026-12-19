@@ -14169,6 +14169,7 @@ name = "zeroclaw-commands"
 version = "0.9.1"
 dependencies = [
  "serde",
+ "zeroclaw-api",
 ]
 
 [[package]]
@@ -14338,6 +14339,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-goal"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "uuid",
+ "zeroclaw-api",
+ "zeroclaw-commands",
+ "zeroclaw-config",
+ "zeroclaw-log",
+ "zeroclaw-spawn",
+]
+
+[[package]]
 name = "zeroclaw-hardware"
 version = "0.9.1"
 dependencies = [
@@ -14448,7 +14468,9 @@ dependencies = [
  "windows 0.61.3",
  "wiremock",
  "zeroclaw-api",
+ "zeroclaw-commands",
  "zeroclaw-config",
+ "zeroclaw-goal",
  "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-log",
@@ -14767,6 +14789,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-commands",
  "zeroclaw-config",
+ "zeroclaw-goal",
  "zeroclaw-i18n",
  "zeroclaw-infra",
  "zeroclaw-kernel",
