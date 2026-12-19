@@ -85,10 +85,34 @@ pub async fn handle_command(command: crate::ChannelCommands, config: &Config) ->
         crate::ChannelCommands::BindTelegram { identity, alias } => {
             Box::pin(bind_telegram_identity(config, &identity, &alias)).await
         }
+        crate::ChannelCommands::WebappPair { alias, user } => webapp_pair(config, &alias, &user),
+        crate::ChannelCommands::WebappDevices { alias, revoke } => {
+            webapp_devices(config, &alias, revoke.as_deref())
+        }
         crate::ChannelCommands::Send {
             message,
             channel_id,
             recipient,
         } => send_channel_message(config, &channel_id, &recipient, &message).await,
     }
+}
+
+#[cfg(feature = "channel-webapp")]
+fn webapp_pair(config: &Config, alias: &str, user: &str) -> Result<()> {
+    zeroclaw_channels::webapp::cli::pair_alias(config, alias, user)
+}
+
+#[cfg(not(feature = "channel-webapp"))]
+fn webapp_pair(_config: &Config, _alias: &str, _user: &str) -> Result<()> {
+    anyhow::bail!("{}", get_required_cli_string("cli-webapp-feature-disabled"))
+}
+
+#[cfg(feature = "channel-webapp")]
+fn webapp_devices(config: &Config, alias: &str, revoke: Option<&str>) -> Result<()> {
+    zeroclaw_channels::webapp::cli::list_devices(config, alias, revoke)
+}
+
+#[cfg(not(feature = "channel-webapp"))]
+fn webapp_devices(_config: &Config, _alias: &str, _revoke: Option<&str>) -> Result<()> {
+    anyhow::bail!("{}", get_required_cli_string("cli-webapp-feature-disabled"))
 }
