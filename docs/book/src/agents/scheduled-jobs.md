@@ -14,11 +14,11 @@ The `[scheduler]` section controls the loop itself:
 
 | Field | Default | Effect |
 |---|---:|---|
-| `enabled` | `true` | When `false`, the scheduler does not start, so no job fires on schedule. The daemon reads this when it starts or reloads: changing it on a running daemon, including from the dashboard's cron settings, takes effect at the next reload or restart. A job can still be [run by hand](#running-a-job-by-hand). |
+| `enabled` | `true` | When `false`, the scheduler does not start, so no job fires on schedule. The daemon reads this when it starts or reloads, so changing it on a running daemon takes effect at the next reload or restart. A job can still be [run by hand](#running-a-job-by-hand). |
 | `max_tasks` | `64` | Maximum stored jobs taken in one polling cycle. |
 | `max_concurrent` | `4` | Maximum jobs executed in parallel within one polling cycle. |
 | `catch_up_on_startup` | `true` | Jobs whose next run passed while the daemon was down fire once at startup. Set `false` to skip the missed run instead: a recurring job waits for its next scheduled occurrence, and a one-time job whose time has passed is disabled and marked skipped. |
-| `max_run_history` | `50` | Number of run records retained. |
+| `max_run_history` | `50` | Number of run records retained for each job. |
 
 ## Declarative jobs in config
 
@@ -45,7 +45,7 @@ cron_jobs = ["morning-digest"]
 | `schedule` | (required) | `{ kind = "cron", expr = "...", tz = "..." }` for a five-field cron expression with an optional IANA timezone, `{ kind = "every", every_ms = 3600000 }` for a fixed interval, or `{ kind = "at", at = "2030-01-01T09:00:00Z" }` for a run at an RFC 3339 time. A declarative `at` job can run again after a restart; see [One-time jobs in config](#one-time-jobs-in-config). |
 | `command` | | Shell command. Required for a shell job. |
 | `prompt` | | Agent prompt. Required for an agent job. |
-| `name` | | Human-readable name shown in listings and in the agent prompt prefix. |
+| `name` | | Human-readable name, shown in the dashboard's job list and in the agent prompt prefix. `zeroclaw cron list` does not print it. |
 | `enabled` | `true` | A disabled job stays defined but does not run on schedule. It can still be [run by hand](#running-a-job-by-hand). |
 | `model` | | Model override for an agent job. See [Choosing the model](#choosing-the-model). |
 | `allowed_tools` | | Tool allowlist for an agent job. See [Tools](#tools). |
@@ -60,8 +60,9 @@ a warning instead of being stored under an arbitrary agent.
 
 When the scheduler starts, it reconciles declarative jobs into its job store.
 The config entry wins over the stored copy, and removing an entry from config
-deletes that job and its run history. The reconciliation never removes jobs
-created at runtime.
+deletes that job and its run history. The reconciliation leaves jobs created at
+runtime alone, with one exception: a config entry whose id is the id of a
+runtime job replaces that job, which is declarative from then on.
 
 The stored owner is the exception to the config entry winning. A job already
 in the store runs as its stored owner for as long as that agent is enabled,
@@ -73,9 +74,10 @@ the job has no single owning agent.
 
 ### One-time jobs in config
 
-A declarative `at` job is not remembered once it has run. Its stored copy is
-deleted after a successful run, and the next time the scheduler starts, the
-reconciliation creates it again from the config entry with the same time. That
+A declarative `at` job is not remembered once it has run on schedule. Its stored
+copy is deleted after a successful scheduled run, and the next time the
+scheduler starts, the reconciliation creates it again from the config entry with
+the same time. That
 time is now in the past, so with `catch_up_on_startup` on, which is the default,
 the job runs again, once for every daemon start. Remove the entry from config
 after it has run, or create one-time jobs at runtime with `zeroclaw cron once`
@@ -144,8 +146,10 @@ points at that provider and make it the job's owner.
 
 An agent job gets the agent's usual tools except the scheduler's own
 (`cron_add`, `cron_update`, `cron_remove`, `cron_run`, and `schedule`), so a
-job cannot reschedule itself. Setting `allowed_tools` restricts the run to the
-listed tools. A scheduler tool is available only when `allowed_tools` names it
+job cannot reschedule itself. Setting `allowed_tools` restricts the agent's
+built-in and MCP tools to the listed ones. Tools that the agent's skills
+contribute are added after that filter and stay available whatever the list
+says. A scheduler tool is available only when `allowed_tools` names it
 and the owning agent's own tool policy allows it, so list one only when the job
 should manage jobs.
 
@@ -155,14 +159,17 @@ clears the allowlist, and the job gets the agent's usual tools again.
 ### Memory and sessions
 
 With `uses_memory = true`, the run recalls memory context before it starts. With
-`uses_memory = false`, the run is memory-free: nothing is recalled, and the
-memory tools are removed. Use it for stateless digest and report jobs. Cron
-runs never auto-save their conversation to memory.
+`uses_memory = false`, nothing is recalled from the memory backend and the
+memory tools are removed. The workspace's `MEMORY.md`, when the agent has one,
+is still part of the system prompt. Use `false` for stateless digest and report
+jobs. Cron runs never auto-save their conversation to memory.
 
-`session_target` picks the session key a run's memory is filed under.
-`"isolated"` gives each run a key of its own, and `"main"` makes every run use
-the shared key `main`. Neither continues a conversation: every run starts from
-the job's prompt with a new history.
+`session_target` sets the session that a run's automatic memory recall is
+scoped to. `"isolated"` gives each run a session of its own, and `"main"` makes
+every run share one. It does not scope what a run saves: the `memory_store`
+tool stores without a session, so one run can save something a later run
+recalls. Neither value continues a conversation: every run starts from the
+job's prompt with a new history.
 
 ## Shell jobs
 
@@ -182,7 +189,8 @@ denial, a spawn failure, or a timeout) returns a plain error string. Setting
 
 ## Delivery
 
-Every run's output is recorded in the run history. Without `delivery`, or with
+Every run's output is recorded in the run history, cut to 16 KiB when it is
+longer. Without `delivery`, or with
 `mode = "none"`, it is not sent to a channel. With `mode = "announce"`, it is:
 
 | Field | Effect |
@@ -194,8 +202,11 @@ Every run's output is recorded in the run history. Without `delivery`, or with
 
 One case announces without being asked. When an agent creates an agent job with
 `cron_add` from a conversation on Telegram, Discord, Slack, Mattermost, Matrix,
-DingTalk, Lark or Feishu and leaves `delivery` out, the job announces to that
-conversation. Pass `mode = "none"` to stop that announcement.
+DingTalk, Lark or Feishu, the delivery fields the call leaves out default to an
+announcement back to that chat or channel: `mode` becomes `"announce"`, and
+`channel` and `to` are filled in. `thread_id` is not, so a job created inside a
+thread can post outside it unless the call passes `delivery.thread_id`. Pass
+`mode = "none"` to stop the announcement.
 
 `delivery` does not cover the dashboard. The daemon pushes the result of every
 scheduled run, and of every run started from the dashboard or zerocode, to
@@ -216,7 +227,9 @@ run action does this through the gateway's authenticated
 `POST /api/cron/{id}/run` endpoint, and zerocode does it over RPC. Neither path
 reads `[scheduler] enabled` or the job's own `enabled`, so disabling the
 scheduler or a job does not stop a manual run. Agents can do the same with the
-`cron_run` tool, which is refused while `[scheduler] enabled = false`.
+`cron_run` tool, which is refused while `[scheduler] enabled = false`. A manual
+run does not change when the job next runs on schedule, and it does not use up
+a one-time job.
 
 ## When a job does not run
 

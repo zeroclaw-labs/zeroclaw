@@ -60,7 +60,7 @@ more runs. Parked runs release their slot under both limits and need a free slot
 under both again to resume. An approval that finds them full is refused and leaves
 the run parked, so approve it again once a slot frees. Under the default
 `approval_timeout_action`, nothing retries it for you.
-The capacity refusal (`execution slots full`) names the SOP but not
+The refusal a trigger gets at capacity (`execution slots full`) names the SOP but not
 the limit, and `zeroclaw sop show` reports only the SOP's own `max_concurrent`. If
 fewer runs of that SOP are executing than its `max_concurrent`, the global cap is
 the one in effect. See the [config reference](../reference/config.md) for the
