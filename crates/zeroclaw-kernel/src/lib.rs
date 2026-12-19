@@ -3,6 +3,7 @@
     clippy::useless_format,
     clippy::manual_inspect
 )]
+#![cfg_attr(not(test), deny(clippy::string_slice))]
 //! Core ZeroClaw kernel: agent loop, runtime composition, control plane,
 //! live config authority, hooks, identity, peers, subagent orchestration,
 //! narrow subsystem ports, and core agent-callable tools.
