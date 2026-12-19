@@ -67,12 +67,19 @@ fn decode_markdown_bytes(bytes: &[u8]) -> anyhow::Result<String> {
     MarkdownEncoding::detect(bytes).decode(bytes)
 }
 
-fn detect_file_encoding(path: &Path) -> std::io::Result<MarkdownEncoding> {
-    use std::io::Read;
+fn detect_handle_encoding(file: &mut std::fs::File) -> std::io::Result<MarkdownEncoding> {
+    use std::io::{Read, Seek, SeekFrom};
 
-    let mut bom = Vec::with_capacity(2);
-    std::fs::File::open(path)?.take(2).read_to_end(&mut bom)?;
-    Ok(MarkdownEncoding::detect(&bom))
+    file.seek(SeekFrom::Start(0))?;
+    let mut bom = [0; 2];
+    let mut read = 0;
+    while read < bom.len() {
+        match file.read(&mut bom[read..])? {
+            0 => break,
+            n => read += n,
+        }
+    }
+    Ok(MarkdownEncoding::detect(&bom[..read]))
 }
 
 fn entry_in_window(
@@ -166,9 +173,9 @@ impl MarkdownMemory {
             use std::fs::OpenOptions;
             use std::io::Write;
 
-            match OpenOptions::new().append(true).open(&path) {
+            match OpenOptions::new().read(true).append(true).open(&path) {
                 Ok(mut file) => {
-                    let encoding = detect_file_encoding(&path)?;
+                    let encoding = detect_handle_encoding(&mut file)?;
                     return file.write_all(&encoding.encode(&row));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -184,11 +191,9 @@ impl MarkdownMemory {
             match OpenOptions::new().create_new(true).append(true).open(&path) {
                 Ok(mut file) => file.write_all(first_write.as_bytes()),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let encoding = detect_file_encoding(&path)?;
-                    OpenOptions::new()
-                        .append(true)
-                        .open(&path)?
-                        .write_all(&encoding.encode(&row))
+                    let mut file = OpenOptions::new().read(true).append(true).open(&path)?;
+                    let encoding = detect_handle_encoding(&mut file)?;
+                    file.write_all(&encoding.encode(&row))
                 }
                 Err(e) => Err(e),
             }
