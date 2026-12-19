@@ -398,6 +398,12 @@ See [Autonomy levels](../security/autonomy.md) for the full set of per-profile f
 - [Browser automation](./browser.md)
 - [Security → Overview](../security/overview.md)
 
+### Pending broader approval contract
+
+Broader credential and resource consumers remain subject to [RFC #12422](https://github.com/zeroclaw-labs/zeroclaw/issues/12422). When overlapping grants cover the same invocation, any applicable human-approval requirement wins. Selecting an unchecked grant cannot suppress another applicable requirement. Existing stricter tool, destination, operation and sandbox approval rules still apply; consumers that cannot enforce the required approval must refuse the operation.
+
+This is the proposed permission-profile contract under review. The experimental catalog controls in this draft do not implement that broader approval boundary or establish RFC acceptance. The consumer remains draft pending acceptance and its own implementation review.
+
 ### HTTP credential grant scope
 
 A granted alias can be used against its exact HTTPS origin with any method and
