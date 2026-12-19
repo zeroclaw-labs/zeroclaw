@@ -81,7 +81,7 @@ pub struct DiscordChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     listen_to_bots: bool,
     mention_only: bool,
@@ -97,7 +97,8 @@ pub struct DiscordChannel {
     /// Voice transcription config — when set, audio attachments are
     /// downloaded, transcribed, and their text inlined into the message.
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
-    transcription_manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager:
+        Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     /// Workspace directory for saving downloaded inbound media attachments.
     workspace_dir: Option<PathBuf>,
     /// Streaming mode: Off, Partial (draft edits), or MultiMessage (paragraph splits).
@@ -283,7 +284,7 @@ impl DiscordChannel {
     /// otherwise leaves the choice unbound (see
     /// `transcription::manager_from_snapshot`).
     pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
-        let manager = super::transcription::manager_from_snapshot(&config);
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
         self.with_transcription_manager(config, manager)
     }
 
@@ -293,7 +294,7 @@ impl DiscordChannel {
     pub(crate) fn with_transcription_manager(
         mut self,
         config: zeroclaw_config::schema::TranscriptionConfig,
-        manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
         if let Some(manager) = manager {
             self.transcription_manager = Some(manager);
@@ -930,10 +931,14 @@ impl DiscordChannel {
         // One nonce per emitted message; the counter makes each component's id
         // unique under it. Deterministic relative to the nonce (no per-component
         // RNG), so the registry mapping is reproducible for a given send.
-        let nonce = Uuid::new_v4().simple().to_string();
-        let nonce = &nonce[..nonce.len().min(8)];
+        let nonce: String = Uuid::new_v4()
+            .simple()
+            .to_string()
+            .chars()
+            .take(8)
+            .collect();
         let mut reg = self.pending_components.lock();
-        build_component_rows(nonce, rows, &mut reg)
+        build_component_rows(&nonce, rows, &mut reg)
     }
 }
 
@@ -1214,7 +1219,7 @@ async fn process_attachments(
     attachments: &[serde_json::Value],
     client: &reqwest::Client,
     workspace_dir: Option<&Path>,
-    transcription_manager: Option<&super::transcription::TranscriptionManager>,
+    transcription_manager: Option<&zeroclaw_providers::transcription::TranscriptionManager>,
 ) -> (String, Vec<MediaAttachment>) {
     let mut text_parts: Vec<String> = Vec::new();
     let mut media: Vec<MediaAttachment> = Vec::new();
@@ -1532,7 +1537,6 @@ fn pick_uniform_index(len: usize) -> usize {
     loop {
         let value = rand::random::<u64>();
         if value < reject_threshold {
-            #[allow(clippy::cast_possible_truncation)]
             return (value % upper) as usize;
         }
     }
@@ -1573,8 +1577,20 @@ fn admit_discord_message(
     Some(normalized)
 }
 
+/// A chat command addressed to the bot by mention: `<@bot> /model x` yields
+/// `/model x`. The shared command parser only recognizes a message that
+/// starts with `/`, and in a guild with `mention_only` the mention has to come
+/// first, so without this the command reaches the model as plain text.
+/// Anything that is not a command keeps its mention.
+fn discord_command_after_mention<'a>(content: &'a str, bot_user_id: &str) -> Option<&'a str> {
+    let rest = mention_tags(bot_user_id)
+        .iter()
+        .find_map(|tag| content.strip_prefix(tag.as_str()))?
+        .trim_start();
+    rest.starts_with('/').then_some(rest)
+}
+
 /// Minimal base64 decode (no extra dep) — only needs to decode the user ID portion
-#[allow(clippy::cast_possible_truncation)]
 fn base64_decode(input: &str) -> Option<String> {
     let padded = match input.len() % 4 {
         2 => format!("{input}=="),
@@ -1995,7 +2011,6 @@ impl Channel for DiscordChannel {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         let bot_user_id = Self::bot_user_id_from_token(&self.bot_token).unwrap_or_default();
         let mut had_ready = false;
@@ -3329,6 +3344,11 @@ impl Channel for DiscordChannel {
                     ) else {
                         continue;
                     };
+                    let clean_content =
+                        match discord_command_after_mention(&clean_content, &bot_user_id) {
+                            Some(command) => command.to_string(),
+                            None => clean_content,
+                        };
 
                     let client = self.http_client();
                     let (attachment_text, media_attachments) = process_attachments(
@@ -3595,7 +3615,8 @@ impl Channel for DiscordChannel {
                         }
                         end = next;
                     }
-                    &text[..end]
+                    // `end` is just past a whole char from `char_indices`.
+                    text.get(..end).unwrap_or_default()
                 } else {
                     text
                 };
@@ -3653,17 +3674,22 @@ impl Channel for DiscordChannel {
                         // frame before slicing anything with it; a restart
                         // remaps to 0.
                         let remapped = crate::orchestrator::remap_confirmed_offset(confirmed, text);
-                        sent_map.insert(recipient.to_string(), text[..remapped].to_string());
-                        remapped
+                        // The remap is 0 or just past a "\n\n"; anything else
+                        // restarts from 0 like any other divergent frame.
+                        let remapped_prefix = text.get(..remapped).unwrap_or_default();
+                        sent_map.insert(recipient.to_string(), remapped_prefix.to_string());
+                        remapped_prefix.len()
                     };
                     if text.len() == sent_so_far {
                         return Ok(());
                     }
 
                     // `sent_so_far` is a byte-verified prefix of `text` (or a
-                    // remap result on a `\n\n` boundary), so this slice cannot
-                    // split a UTF-8 character.
-                    let new_text = &text[sent_so_far..];
+                    // remap result on a `\n\n` boundary), so it is a char
+                    // boundary.
+                    let Some(new_text) = text.get(sent_so_far..) else {
+                        return Ok(());
+                    };
                     let mut scan_pos = 0;
                     let mut in_fence = false;
                     let bytes = new_text.as_bytes();
@@ -3687,7 +3713,11 @@ impl Channel for DiscordChannel {
                             && scan_pos + 1 < bytes.len()
                             && bytes[scan_pos + 1] == b'\n'
                         {
-                            let paragraph = new_text[..scan_pos].trim().to_string();
+                            // `scan_pos` is the offset of an ASCII `\n`.
+                            let Some(paragraph) = new_text.get(..scan_pos) else {
+                                break;
+                            };
+                            let paragraph = paragraph.trim().to_string();
                             consumed = scan_pos + 2;
                             if !paragraph.is_empty() {
                                 found_paragraph = Some(paragraph);
@@ -3701,15 +3731,19 @@ impl Channel for DiscordChannel {
                     (found_paragraph, sent_so_far, consumed, thread_ts)
                 };
 
+                // Both offsets are char boundaries: `sent_so_far` as above, and
+                // `consumed` ends just past a "\n\n" in the text after it.
+                let Some(confirmed_through) = text.get(..sent_so_far + consumed) else {
+                    return Ok(());
+                };
                 if let Some(paragraph) = paragraph {
                     let msg = SendMessage::new(&paragraph, recipient).in_thread(thread_ts.clone());
                     self.send(&msg).await?;
                     // Advance only after the transport confirms delivery. A
                     // failed paragraph remains in the buffer for finalization.
-                    self.multi_message_confirmed_prefix.lock().insert(
-                        recipient.to_string(),
-                        text[..sent_so_far + consumed].to_string(),
-                    );
+                    self.multi_message_confirmed_prefix
+                        .lock()
+                        .insert(recipient.to_string(), confirmed_through.to_string());
                     if self.multi_message_delay_ms > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(
                             self.multi_message_delay_ms,
@@ -3724,10 +3758,9 @@ impl Channel for DiscordChannel {
                     // coordinate immediately. Without this the scanner would
                     // rediscover the same empty paragraph on every frame and
                     // never reach the text behind it.
-                    self.multi_message_confirmed_prefix.lock().insert(
-                        recipient.to_string(),
-                        text[..sent_so_far + consumed].to_string(),
-                    );
+                    self.multi_message_confirmed_prefix
+                        .lock()
+                        .insert(recipient.to_string(), confirmed_through.to_string());
                     // Recurse to handle remaining text.
                     return self.update_draft(recipient, message_id, text).await;
                 }
@@ -3765,7 +3798,9 @@ impl Channel for DiscordChannel {
                 crate::orchestrator::remap_confirmed_offset(&confirmed, text)
             };
             if text.len() > sent_so_far {
-                let remaining = text[sent_so_far..].trim().to_string();
+                // A verified prefix length or a remap onto a "\n\n" boundary;
+                // a miss re-sends the whole text rather than a corrupt slice.
+                let remaining = text.get(sent_so_far..).unwrap_or(text).trim().to_string();
                 if !remaining.is_empty() {
                     let msg = SendMessage::new(&remaining, recipient).in_thread(thread_ts);
                     self.send(&msg).await?;
@@ -4033,6 +4068,7 @@ impl Channel for DiscordChannel {
                 sender: tx,
                 destination: Self::canonical_approval_destination(recipient),
                 tool_name: request.tool_name.clone(),
+                offered_actions: None,
             },
         );
         let mut guard = crate::util::PendingApprovalGuard::new(
@@ -6531,6 +6567,42 @@ mod tests {
     }
 
     #[test]
+    fn command_after_leading_mention_reaches_the_command_parser() {
+        assert_eq!(
+            discord_command_after_mention("<@42> /model gpt-x", "42"),
+            Some("/model gpt-x")
+        );
+        assert_eq!(
+            discord_command_after_mention("<@!42>   /thinking high", "42"),
+            Some("/thinking high"),
+            "nickname mentions and extra spaces are accepted"
+        );
+        assert_eq!(
+            discord_command_after_mention("<@42>/new", "42"),
+            Some("/new")
+        );
+    }
+
+    #[test]
+    fn mention_is_kept_when_no_command_follows_it() {
+        assert_eq!(
+            discord_command_after_mention("<@42> what is /model?", "42"),
+            None
+        );
+        assert_eq!(discord_command_after_mention("<@42> hello", "42"), None);
+        assert_eq!(
+            discord_command_after_mention("/model x <@42>", "42"),
+            None,
+            "a bare command needs no rewrite"
+        );
+        assert_eq!(
+            discord_command_after_mention("<@7> /model x", "42"),
+            None,
+            "a command addressed to another user is not ours"
+        );
+    }
+
+    #[test]
     fn admit_discord_message_requires_mention_when_enabled() {
         let cleaned = admit_discord_message("hello there", false, true, "12345");
         assert!(cleaned.is_none());
@@ -7085,9 +7157,9 @@ mod tests {
 
     #[tokio::test]
     async fn process_attachments_preserves_audio_when_transcription_fails() {
-        use crate::transcription::TranscriptionManager;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_providers::transcription::TranscriptionManager;
 
         let media_server = MockServer::start().await;
         let whisper_server = MockServer::start().await;
@@ -7135,9 +7207,9 @@ mod tests {
 
     #[tokio::test]
     async fn process_attachments_preserves_audio_when_transcription_is_empty() {
-        use crate::transcription::TranscriptionManager;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
+        use zeroclaw_providers::transcription::TranscriptionManager;
 
         let media_server = MockServer::start().await;
         let whisper_server = MockServer::start().await;
@@ -7746,6 +7818,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multi_message_draft_offsets_stay_on_char_boundaries_in_multibyte_text() {
+        use zeroclaw_config::schema::StreamMode;
+
+        let ch = DiscordChannel::new(
+            "t".into(),
+            vec![],
+            "discord_test_alias",
+            Arc::new(Vec::new),
+            false,
+            false,
+        )
+        .with_streaming(StreamMode::MultiMessage, 0, 0);
+
+        // An empty paragraph has nothing to send, so its delimiter advances
+        // the confirmed prefix without a network call. Text after it waits.
+        ch.update_draft("chan", "draft", "\n\n😀日本")
+            .await
+            .unwrap();
+        assert_eq!(ch.multi_message_confirmed_offset("chan", "draft").await, 2);
+
+        // A frame that no longer starts with the confirmed prefix remaps onto
+        // the last delivered "\n\n" after the emoji, then advances over the
+        // next empty paragraph.
+        ch.multi_message_confirmed_prefix
+            .lock()
+            .insert("chan".to_string(), "😀\n\nZ".to_string());
+        ch.update_draft("chan", "draft", "😀\n\n\n\n日")
+            .await
+            .unwrap();
+        assert_eq!(
+            ch.multi_message_confirmed_offset("chan", "draft").await,
+            "😀\n\n\n\n".len()
+        );
+
+        // Only whitespace follows the confirmed prefix: nothing left to send.
+        ch.finalize_draft("chan", "draft", "😀\n\n\n\n \n", false)
+            .await
+            .unwrap();
+        assert_eq!(ch.multi_message_confirmed_offset("chan", "draft").await, 0);
+    }
+
+    #[tokio::test]
     async fn cancel_draft_cleans_up_tracking() {
         use zeroclaw_config::schema::StreamMode;
 
@@ -7914,6 +8028,7 @@ mod tests {
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
         let resolution = crate::util::resolve_pending_approval(
@@ -7988,6 +8103,7 @@ mod tests {
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -8021,6 +8137,7 @@ mod tests {
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -8067,6 +8184,7 @@ mod tests {
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -8173,6 +8291,7 @@ mod tests {
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -8218,6 +8337,7 @@ mod tests {
                 sender: tx,
                 destination: "c1".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -8312,7 +8432,7 @@ mod tests {
         );
     }
 
-    // ── [COMPONENTS:{json}] agent marker → interactive components (EPIC B) ──
+    // ── [COMPONENTS:{json}] agent marker → interactive components ──
 
     fn rendered_routing_ids(rows: &[components::DiscordActionRow]) -> Vec<String> {
         let mut ids = Vec::new();

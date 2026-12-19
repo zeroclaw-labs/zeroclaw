@@ -82,22 +82,21 @@ mod markers {
                 continue;
             }
 
-            let rest = &text[start + 1..];
-            let Some(close_rel) = rest.find(']') else {
+            // `start` is the `char_indices` position of a one-byte `[`.
+            let Some((inner, _)) = text.get(start + 1..).and_then(|rest| rest.split_once(']'))
+            else {
                 out.push(ch);
                 continue;
             };
-            if rest[..close_rel].contains('\n') {
+            if inner.contains('\n') {
                 out.push(ch);
                 continue;
             }
-            let inner = &rest[..close_rel];
-            let Some(colon) = inner.find(':') else {
+            let Some((kw, target)) = inner.split_once(':') else {
                 out.push(ch);
                 continue;
             };
-            let kw = &inner[..colon];
-            let target = inner[colon + 1..].trim();
+            let target = target.trim();
 
             let Some(kind) = MarkerKind::from_keyword(kw) else {
                 out.push(ch);
@@ -112,7 +111,7 @@ mod markers {
                 kind,
                 target: target.to_string(),
             });
-            let consume_until = start + 1 + close_rel + 1;
+            let consume_until = start + 1 + inner.len() + 1;
             while let Some(&(idx, _)) = chars.peek() {
                 if idx >= consume_until {
                     break;
@@ -228,13 +227,37 @@ mod allowlist {
         None
     }
 
+    fn room_entry_matches(entry: &str, room_id: &str) -> bool {
+        entry == room_id || entry.eq_ignore_ascii_case(room_id)
+    }
+
     pub(super) fn room_allowed_static(allowed_rooms: &[String], room_id: &str) -> bool {
         if allowed_rooms.is_empty() {
             return true;
         }
         allowed_rooms
             .iter()
-            .any(|r| r == room_id || r.eq_ignore_ascii_case(room_id))
+            .any(|entry| room_entry_matches(entry, room_id))
+    }
+
+    /// `allowed_rooms` entries that match none of the `joined` room IDs.
+    /// A room created through the Admin/Client API with a custom room ID has
+    /// no `:server` suffix, and the inbound gate compares literally (ASCII
+    /// case-insensitive), so an entry written against such a room with a
+    /// suffix — or any typo — silences the channel completely. An empty
+    /// allowlist allows every room, so there is nothing to validate.
+    pub(super) fn unmatched_allowed_rooms(
+        allowed_rooms: &[String],
+        joined: &[String],
+    ) -> Vec<String> {
+        if allowed_rooms.is_empty() {
+            return Vec::new();
+        }
+        allowed_rooms
+            .iter()
+            .filter(|entry| !joined.iter().any(|room| room_entry_matches(entry, room)))
+            .cloned()
+            .collect()
     }
 
     /// The peer list with every `*` grant removed, keeping named grants and
@@ -251,6 +274,8 @@ mod allowlist {
             .collect()
     }
 }
+
+mod approval_args;
 
 // ─── approval ──────────────────────────────────────────────────────────────
 mod approval {
@@ -462,18 +487,20 @@ mod approval {
         bot_user_id: Option<&matrix_sdk::ruma::UserId>,
         typed_instructions: bool,
     ) -> String {
+        let tool_name = super::approval_args::inert(&request.tool_name);
+        let arguments = super::approval_args::inert(&request.arguments_summary);
         if bot_user_id.is_none() {
             return crate::util::build_approve_deny_approval_prompt(
                 token,
-                &request.tool_name,
-                &request.arguments_summary,
+                &tool_name,
+                &arguments,
                 request.position_counter(),
             );
         }
         let header = crate::util::build_approval_prompt_header(
             token,
-            &request.tool_name,
-            &request.arguments_summary,
+            &tool_name,
+            &arguments,
             request.position_counter(),
         );
         let react =
@@ -2509,7 +2536,7 @@ mod inbound {
         /// construction can scope by bot instance.
         pub alias: String,
         /// Resolves inbound external peers from canonical state at message-time.
-        /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+        /// No cache (see AGENTS.md "Single Source Of Truth").
         pub peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
         pub transcription: Option<super::TranscriptionResolver>,
         pub workspace_dir: Option<Arc<std::path::PathBuf>>,
@@ -2637,6 +2664,7 @@ mod inbound {
             )));
         }
         ctx.initial_sync_done.store(true, Ordering::SeqCst);
+        log_effective_gates(&client, &ctx).await;
         client.sync(sync_settings).await.map_err(|e| {
             ::zeroclaw_log::record!(
                 ERROR,
@@ -2650,6 +2678,48 @@ mod inbound {
             );
             anyhow::Error::msg(format!("matrix sync loop failed: {e}"))
         })
+    }
+
+    /// Log the isolation gates that will actually run, once, right after the
+    /// initial sync when the joined-room list is known. Everything is
+    /// resolved from the canonical config and client state at this moment
+    /// and nothing is retained. Two lines matter for operations:
+    /// the INFO summary shows what loaded, and one WARN per `allowed_rooms`
+    /// entry that matches no joined room surfaces the class of misconfig
+    /// (suffix, typo, foreign room) that otherwise silences the channel
+    /// with no visible symptom.
+    async fn log_effective_gates(client: &Client, ctx: &HandlerCtx) {
+        let joined: Vec<String> = client
+            .rooms()
+            .into_iter()
+            .filter(|room| room.state() == RoomState::Joined)
+            .map(|room| room.room_id().to_string())
+            .collect();
+        let peers = (ctx.peer_resolver)();
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({
+                    "alias": &ctx.alias,
+                    "allowed_rooms": &ctx.config.allowed_rooms,
+                    "joined_rooms": joined.len(),
+                    "peers": peers.len(),
+                    "mention_only": ctx.config.mention_only,
+                })
+            ),
+            "matrix: effective gates (allowed_rooms, joined count, peer count, mention_only)"
+        );
+        for entry in allowlist::unmatched_allowed_rooms(&ctx.config.allowed_rooms, &joined) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_attrs(::serde_json::json!({
+                        "allowed_rooms_entry": entry,
+                        "joined_rooms": &joined,
+                    })),
+                "matrix: allowed_rooms entry matches no joined room"
+            );
+        }
     }
 
     /// React ❓ on any inbound event the SDK delivered as still-encrypted
@@ -2672,7 +2742,7 @@ mod inbound {
             return;
         }
         ::zeroclaw_log::record!(
-            DEBUG,
+            INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
             &format!(
                 "matrix: reacting ❓ to undecryptable event {} from {}",
@@ -2898,8 +2968,11 @@ mod inbound {
         }
 
         if !sender_allowed {
+            // Isolation-gate drops are security-relevant: they must be
+            // visible at the default log level, or a misconfigured gate is
+            // indistinguishable from a dead channel.
             ::zeroclaw_log::record!(
-                DEBUG,
+                WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_attrs(::serde_json::json!({"sender": sender})),
                 "matrix: drop message from non-allowed sender"
@@ -2908,7 +2981,7 @@ mod inbound {
         }
         if !room_allowed {
             ::zeroclaw_log::record!(
-                DEBUG,
+                INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                     .with_attrs(::serde_json::json!({"room_id": room_id})),
                 "matrix: drop message from non-allowed room"
@@ -2965,7 +3038,7 @@ mod inbound {
             };
             if !mention::admit_group_message(mentioned, reply_to_bot) {
                 ::zeroclaw_log::record!(
-                    DEBUG,
+                    INFO,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_attrs(::serde_json::json!({"sender": sender})),
                     "matrix: drop unmentioned message from"
@@ -3472,7 +3545,7 @@ mod inbound {
         if let Some(m) = mime {
             // Audio MIMEs resolve through the canonical transcription-side
             // mapping; non-audio types are display/on-disk naming only.
-            if let Some(ext) = crate::transcription::extension_for_audio_mime(m) {
+            if let Some(ext) = zeroclaw_providers::transcription::extension_for_audio_mime(m) {
                 return ext;
             }
             match m.split(';').next().unwrap_or(m).trim() {
@@ -3499,13 +3572,13 @@ mod inbound {
     /// otherwise passes the unsupported name through so the resolver rejects
     /// it locally before any request is sent.
     pub(super) fn transcription_safe_filename(file_name: &str, mime: Option<&str>) -> String {
-        let ext_accepted = file_name
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| crate::transcription::mime_for_audio(ext).is_some());
+        let ext_accepted = file_name.rsplit_once('.').is_some_and(|(_, ext)| {
+            zeroclaw_providers::transcription::mime_for_audio(ext).is_some()
+        });
         if ext_accepted {
             return file_name.to_string();
         }
-        match mime.and_then(crate::transcription::extension_for_audio_mime) {
+        match mime.and_then(zeroclaw_providers::transcription::extension_for_audio_mime) {
             Some(ext) => format!("attachment.{ext}"),
             None => file_name.to_string(),
         }
@@ -3567,8 +3640,8 @@ mod inbound {
 pub(crate) fn build_transcription_manager(
     config: &zeroclaw_config::schema::Config,
     agent_provider: &str,
-) -> anyhow::Result<crate::transcription::TranscriptionManager> {
-    crate::transcription::build_channel_transcription_manager(config, agent_provider)
+) -> anyhow::Result<zeroclaw_providers::transcription::TranscriptionManager> {
+    zeroclaw_providers::transcription::build_channel_transcription_manager(config, agent_provider)
 }
 
 /// Resolves transcription state from live config at message time. `None` means
@@ -3586,10 +3659,12 @@ pub(crate) fn build_transcription_manager(
 /// copied into this long-lived channel handle
 /// (see AGENTS.md "Single Source Of Truth").
 pub(crate) type TtsResolver =
-    Arc<dyn Fn() -> Option<anyhow::Result<crate::tts::TtsManager>> + Send + Sync>;
+    Arc<dyn Fn() -> Option<anyhow::Result<zeroclaw_providers::tts::TtsManager>> + Send + Sync>;
 
 pub(crate) type TranscriptionResolver = Arc<
-    dyn Fn() -> Option<anyhow::Result<crate::transcription::TranscriptionManager>> + Send + Sync,
+    dyn Fn() -> Option<anyhow::Result<zeroclaw_providers::transcription::TranscriptionManager>>
+        + Send
+        + Sync,
 >;
 
 /// Resolver over a legacy `[transcription]` section alone. Typed
@@ -3684,11 +3759,8 @@ mod outbound {
         if text.len() <= max_bytes {
             return text;
         }
-        let mut end = max_bytes.min(text.len());
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &text[..end]
+        let end = text.floor_char_boundary(max_bytes);
+        text.get(..end).unwrap_or_default()
     }
 
     fn next_prefix_after_oversize(text: &str, actual: usize, max: usize) -> &str {
@@ -3835,8 +3907,7 @@ mod outbound {
     #[derive(Debug)]
     pub(super) enum ValidateError {
         /// Trust-boundary refusal: disallowed scheme, no workspace
-        /// configured, or path resolved outside the workspace. The target
-        /// was a real, reachable resource that policy declined.
+        /// configured, or a path failing workspace containment checks.
         Refused(anyhow::Error),
         /// The path didn't resolve to anything on disk (ENOENT or similar
         /// during canonicalize). Treated as a delivery failure, not a
@@ -3939,13 +4010,18 @@ mod outbound {
             .with_context(|| format!("canonicalize workspace {}", workspace.display()))
             .map_err(ValidateError::Refused)?;
 
-        let target_path = Path::new(target);
-        let absolute = if target_path.is_absolute() {
-            target_path.to_path_buf()
-        } else {
-            workspace_canon.join(target_path)
-        };
-        let target_canon = match std::fs::canonicalize(&absolute) {
+        let (candidate, _) = crate::util::check_workspace_attachment_path(
+            Path::new(target),
+            workspace,
+            &workspace_canon,
+        )
+        .ok_or_else(|| {
+            ValidateError::Refused(anyhow::Error::msg(format!(
+                "matrix: marker target {target} is outside workspace_dir {}; refusing",
+                workspace_canon.display()
+            )))
+        })?;
+        let target_canon = match std::fs::canonicalize(&candidate) {
             Ok(p) => p,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 ::zeroclaw_log::record!(
@@ -4922,7 +4998,7 @@ pub struct MatrixChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     state_dir: PathBuf,
     workspace_dir: Option<Arc<PathBuf>>,
@@ -5103,8 +5179,9 @@ impl MatrixChannel {
     /// `transcription_provider` are honoured.
     pub(crate) fn with_transcription_manager_factory(
         mut self,
-        factory: impl Fn() -> Option<anyhow::Result<crate::transcription::TranscriptionManager>>
-        + Send
+        factory: impl Fn() -> Option<
+            anyhow::Result<zeroclaw_providers::transcription::TranscriptionManager>,
+        > + Send
         + Sync
         + 'static,
     ) -> Self {
@@ -5116,7 +5193,10 @@ impl MatrixChannel {
     /// agent's `tts_provider` and reloaded provider policy are honoured.
     pub(crate) fn with_tts_manager_factory(
         mut self,
-        factory: impl Fn() -> Option<anyhow::Result<crate::tts::TtsManager>> + Send + Sync + 'static,
+        factory: impl Fn() -> Option<anyhow::Result<zeroclaw_providers::tts::TtsManager>>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         self.tts = Some(Arc::new(factory));
         self
@@ -5462,20 +5542,28 @@ impl MatrixChannel {
                     // slicing anything with it; a restart remaps to 0.
                     let remapped =
                         crate::orchestrator::remap_confirmed_offset(&multi.confirmed_prefix, text);
-                    multi.confirmed_prefix = text[..remapped].to_string();
+                    // A remap lands on a `\n\n` boundary or 0; a miss is
+                    // treated as a restart.
+                    multi.confirmed_prefix = text.get(..remapped).unwrap_or_default().to_string();
                 }
                 let sent_so_far = multi.confirmed_prefix.len();
                 if text.len() == sent_so_far {
                     return Ok(());
                 }
                 // `sent_so_far` is a byte-verified prefix of `text` (or a
-                // remap result on a `\n\n` boundary), so this slice cannot
-                // split a UTF-8 character.
-                let unsent = &text[sent_so_far..];
+                // remap result on a `\n\n` boundary) and `break_at` indexes
+                // an ASCII newline, so neither split can miss; a miss would
+                // leave the rest to finalization.
+                let Some(unsent) = text.get(sent_so_far..) else {
+                    return Ok(());
+                };
                 let Some(break_at) = streaming::next_paragraph_break(unsent) else {
                     return Ok(());
                 };
-                let paragraph = unsent[..break_at].trim().to_string();
+                let Some(paragraph) = unsent.get(..break_at) else {
+                    return Ok(());
+                };
+                let paragraph = paragraph.trim().to_string();
                 (
                     paragraph,
                     sent_so_far + break_at + 2,
@@ -5496,7 +5584,11 @@ impl MatrixChannel {
             // non-empty send returns above and remains eligible for finalization.
             let mut state = self.streaming_state.write().await;
             if let Some(multi) = streaming::multi_for_update(&mut state, &key) {
-                multi.confirmed_prefix = text[..new_confirmed].to_string();
+                // Just past the `\n\n` found above.
+                let Some(confirmed) = text.get(..new_confirmed) else {
+                    return Ok(());
+                };
+                multi.confirmed_prefix = confirmed.to_string();
             }
         }
     }
@@ -6043,11 +6135,11 @@ impl Channel for MatrixChannel {
                 } else {
                     crate::orchestrator::remap_confirmed_offset(&state.confirmed_prefix, text)
                 };
-                let remainder = if text.len() > sent_so_far {
-                    text[sent_so_far..].trim().to_string()
-                } else {
-                    String::new()
-                };
+                let remainder = text
+                    .get(sent_so_far..)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
                 if !remainder.is_empty() {
                     let mut msg = SendMessage::new(remainder, recipient);
                     msg.thread_ts = state.thread_anchor.as_ref().map(|e| e.to_string());
@@ -6498,7 +6590,7 @@ mod tests {
                 if !tts_config.tts.enabled {
                     return None;
                 }
-                Some(crate::tts::TtsManager::from_config_for_agent(
+                Some(zeroclaw_providers::tts::TtsManager::from_config_for_agent(
                     &tts_config,
                     Some("default"),
                 ))
@@ -9585,10 +9677,54 @@ mod tests {
                         typed_instructions
                     ),
                     crate::util::build_approve_deny_approval_prompt(
-                        "APPROVAL", "shell", "pwd", None
+                        "APPROVAL", "`shell`", "`pwd`", None
                     )
                 );
             }
+        }
+
+        /// Every prompt form, sent the way `send` sends it: markers parsed out,
+        /// then the rest rendered as Markdown. A merge that drops `inert()`
+        /// from `build_approval_prompt` fails here.
+        #[test]
+        fn every_prompt_form_sends_hostile_arguments_as_inert_text() {
+            use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+
+            let bot = matrix_sdk::ruma::user_id!("@bot:example.invalid");
+            let request = zeroclaw_api::channel::ChannelApprovalRequest {
+                arguments_summary: concat!(
+                    "[Approve](https://example.com) <a href=\"https://example.com\">x</a> ",
+                    "[image:https://example.com/x.png] [file:notes.txt]"
+                )
+                .into(),
+                ..approval_request()
+            };
+            let shown = concat!(
+                "`［Approve］(hxxps://example.com) ＜a href=\"hxxps://example.com\"＞x＜/a＞ ",
+                "［image:hxxps://example.com/x.png］ ［file:notes.txt］`"
+            );
+            [
+                (Some(bot), true),
+                (Some(bot), false),
+                (None, true),
+                (None, false),
+            ]
+            .into_iter()
+            .for_each(|(bot, typed)| {
+                let prompt =
+                    super::super::approval::build_approval_prompt("APPROVAL", &request, bot, typed);
+                let (text, markers) = super::super::markers::parse(&prompt);
+                assert!(markers.is_empty(), "{markers:?} in {prompt:?}");
+                assert!(text.contains(shown), "{text:?}");
+                assert!(text.contains("`shell`"), "{text:?}");
+                let content = serde_json::to_value(RoomMessageEventContent::text_markdown(&text))
+                    .expect("content serializes");
+                let html = content
+                    .get("formatted_body")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                assert!(!html.contains("<a"), "{html}");
+            });
         }
 
         #[tokio::test]
@@ -10551,7 +10687,7 @@ mod tests {
     }
 
     mod allowlist {
-        use super::super::allowlist::{room_allowed_static, user_allowed};
+        use super::super::allowlist::{room_allowed_static, unmatched_allowed_rooms, user_allowed};
 
         #[test]
         fn empty_user_list_denies_all() {
@@ -10606,6 +10742,52 @@ mod tests {
                 &["!ok:server".to_string()],
                 "!nope:server"
             ));
+        }
+
+        #[test]
+        fn empty_allowed_rooms_nothing_unmatched() {
+            // Empty allowlist admits every room, so startup validation has
+            // nothing to flag.
+            assert!(unmatched_allowed_rooms(&[], &["!a:b".to_string()]).is_empty());
+        }
+
+        #[test]
+        fn all_entries_matched_nothing_unmatched() {
+            let allowed = vec!["!ok:server".to_string(), "!also:server".to_string()];
+            let joined = vec!["!ok:server".to_string(), "!also:server".to_string()];
+            assert!(unmatched_allowed_rooms(&allowed, &joined).is_empty());
+        }
+
+        #[test]
+        fn suffix_entry_against_suffixless_room_is_unmatched() {
+            // Room IDs created through the Admin/Client API with a custom
+            // localpart carry no `:server` part; an entry written with a
+            // suffix is the exact misconfiguration that silenced a channel.
+            let allowed = vec!["!room:server.tld".to_string()];
+            let joined = vec!["!room".to_string()];
+            assert_eq!(
+                unmatched_allowed_rooms(&allowed, &joined),
+                vec!["!room:server.tld".to_string()]
+            );
+        }
+
+        #[test]
+        fn typo_entry_is_unmatched() {
+            let allowed = vec!["!ok:server".to_string(), "!typo:server".to_string()];
+            let joined = vec!["!ok:server".to_string()];
+            assert_eq!(
+                unmatched_allowed_rooms(&allowed, &joined),
+                vec!["!typo:server".to_string()]
+            );
+        }
+
+        #[test]
+        fn unmatched_match_is_case_insensitive() {
+            // Same rule as the inbound gate: ASCII case must not flag a
+            // correctly configured entry.
+            let allowed = vec!["!Room:Server".to_string()];
+            let joined = vec!["!room:server".to_string()];
+            assert!(unmatched_allowed_rooms(&allowed, &joined).is_empty());
         }
     }
 
@@ -13607,7 +13789,7 @@ mod tests {
         //! untrusted; the sandbox must keep local reads inside `workspace_dir`
         //! and refuse non-http(s) schemes outright.
 
-        use super::super::outbound::{MarkerTarget, validate_marker_target};
+        use super::super::outbound::{MarkerTarget, ValidateError, validate_marker_target};
         use tempfile::TempDir;
 
         #[test]
@@ -13653,24 +13835,41 @@ mod tests {
         }
 
         #[test]
-        fn rejects_dotdot_traversal() {
+        fn rejects_dotdot_traversal_to_missing_file() {
+            let root = TempDir::new().unwrap();
+            let workspace = root.path().join("workspace");
+            std::fs::create_dir(&workspace).unwrap();
+            assert!(matches!(
+                validate_marker_target("../missing.jpg", Some(&workspace)),
+                Err(ValidateError::Refused(_))
+            ));
+        }
+
+        #[test]
+        fn reports_missing_workspace_file() {
             let workspace = TempDir::new().unwrap();
-            let parent = workspace.path().parent().unwrap();
-            let outside_dir = parent.join("zeroclaw-test-outside");
-            let _ = std::fs::create_dir(&outside_dir);
-            let outside_file = outside_dir.join("secret");
-            std::fs::write(&outside_file, b"x").unwrap();
-            let traversal = format!(
-                "../{}/secret",
-                outside_dir.file_name().unwrap().to_str().unwrap()
-            );
-            let result = validate_marker_target(&traversal, Some(workspace.path()));
-            let _ = std::fs::remove_file(&outside_file);
-            let _ = std::fs::remove_dir(&outside_dir);
-            assert!(
-                result.is_err(),
-                "expected Err for `..` traversal escaping workspace"
-            );
+            assert!(matches!(
+                validate_marker_target("missing.jpg", Some(workspace.path())),
+                Err(ValidateError::NotFound(_))
+            ));
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn accepts_both_spellings_of_a_symlinked_workspace() {
+            let root = TempDir::new().unwrap();
+            let workspace = root.path().join("workspace");
+            let alias = root.path().join("workspace-alias");
+            std::fs::create_dir(&workspace).unwrap();
+            std::os::unix::fs::symlink(&workspace, &alias).unwrap();
+            let file = workspace.join("photo.jpg");
+            std::fs::write(&file, b"x").unwrap();
+            let canonical = file.canonicalize().unwrap();
+
+            for target in [alias.join("photo.jpg"), canonical.clone()] {
+                let result = validate_marker_target(target.to_str().unwrap(), Some(&alias));
+                assert!(matches!(result, Ok(MarkerTarget::Local(p)) if p == canonical));
+            }
         }
 
         #[test]

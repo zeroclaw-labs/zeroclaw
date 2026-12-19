@@ -1,5 +1,7 @@
 //! Unified log emission surface for the ZeroClaw workspace.
 
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 pub mod broadcast;
 pub mod chain;
 pub mod config;
@@ -104,6 +106,18 @@ pub fn __private_test_writer_lock() -> impl Drop {
 #[must_use]
 pub fn __private_test_hook_lock() -> impl Drop {
     crate::broadcast::HOOK_TEST_LOCK.lock()
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn __private_test_try_writer_lock_until(deadline: std::time::Instant) -> Option<impl Drop> {
+    crate::writer::WRITER_TEST_LOCK.try_lock_until(deadline)
+}
+
+#[doc(hidden)]
+#[must_use]
+pub fn __private_test_try_hook_lock_until(deadline: std::time::Instant) -> Option<impl Drop> {
+    crate::broadcast::HOOK_TEST_LOCK.try_lock_until(deadline)
 }
 
 /// Test support: whether the dispatcher active on the calling thread

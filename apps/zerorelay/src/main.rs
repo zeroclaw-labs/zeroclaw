@@ -19,7 +19,10 @@
 //! `zerorelay` is a standalone networking app (not daemon-path code), so bare
 //! `tokio::spawn` is the right primitive here; the `zeroclaw_spawn::spawn!` rule
 //! is for in-daemon tasks. Mirrors the `apps/zerocode` exemption (and lib.rs).
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "zerorelay is a standalone app; its tasks have no daemon attribution span for spawn!"
+)]
 
 use std::fs::File;
 use std::io::BufReader;
@@ -309,10 +312,10 @@ struct LimitsFile {
     max_conns_per_node: Option<usize>,
     idle_timeout_secs: Option<u64>,
     lease_ttl_secs: Option<u64>,
-    /// Per-source-IP connection-handshake rate cap (A6).
+    /// Per-source-IP connection-handshake rate cap.
     accept_burst_per_ip: Option<u32>,
     accept_rate_per_ip: Option<f64>,
-    /// Per-node-id client-connect rate cap (A6).
+    /// Per-node-id client-connect rate cap.
     connect_burst_per_node: Option<u32>,
     connect_rate_per_node: Option<f64>,
     /// Global pre-classification handshake bound + deadline (slowloris).
@@ -924,47 +927,6 @@ mod tests {
         assert!(resolve_dashboard(&no_domain).is_err());
     }
 
-    /// Accept any server certificate: the test asserts WHICH certificate the
-    /// relay presents, not the PKI.
-    #[derive(Debug)]
-    struct AnyServerCert;
-    impl rustls::client::danger::ServerCertVerifier for AnyServerCert {
-        fn verify_server_cert(
-            &self,
-            _e: &CertificateDer<'_>,
-            _i: &[CertificateDer<'_>],
-            _n: &rustls::pki_types::ServerName<'_>,
-            _o: &[u8],
-            _t: rustls::pki_types::UnixTime,
-        ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error>
-        {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            _m: &[u8],
-            _c: &CertificateDer<'_>,
-            _d: &rustls::DigitallySignedStruct,
-        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
-        {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-        fn verify_tls13_signature(
-            &self,
-            _m: &[u8],
-            _c: &CertificateDer<'_>,
-            _d: &rustls::DigitallySignedStruct,
-        ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
-        {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
-    }
-
     /// Handshake with `server_name`, offering `alpn`: the leaf the relay
     /// presented and the protocol it chose.
     async fn handshake(
@@ -980,7 +942,7 @@ mod tests {
         .with_safe_default_protocol_versions()
         .unwrap()
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AnyServerCert))
+        .with_custom_certificate_verifier(Arc::new(zeroclaw_tls::testing::AcceptAnyServerCert))
         .with_no_client_auth();
         cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
         let name = rustls::pki_types::ServerName::try_from(server_name.to_string()).unwrap();

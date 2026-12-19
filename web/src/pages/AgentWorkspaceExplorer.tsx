@@ -26,7 +26,7 @@ import { t } from '@/lib/i18n';
 
 /**
  * Minimal in-app prompt modal — a token-themed, focus-trapped replacement for
- * `window.prompt`. Mirrors the modal conventions in `AliasPromptDialog`.
+ * `window.prompt`. Mirrors the modal conventions in `ConfirmDialog`.
  */
 function PromptDialog({
   open,
@@ -170,6 +170,7 @@ export default function AgentWorkspaceExplorer() {
   const [viewer, setViewer] = useState<AgentWorkspaceFileRead | null>(null);
   const [viewerLoading, setViewerLoading] = useState(false);
   const [viewerError, setViewerError] = useState<string | null>(null);
+  const previewRequest = useRef(0);
   const [busy, setBusy] = useState<string | null>(null);
   // Path queued for deletion (opens the confirm dialog); kind tells the copy.
   const [pendingDelete, setPendingDelete] = useState<{ name: string; kind: 'dir' | 'file' } | null>(null);
@@ -207,17 +208,18 @@ export default function AgentWorkspaceExplorer() {
 
   const openFile = async (name: string) => {
     const full = cwd ? `${cwd}/${name}` : name;
+    const request = ++previewRequest.current;
     setSelected(full);
     setViewer(null);
     setViewerLoading(true);
     setViewerError(null);
     try {
       const r = await readAgentWorkspaceFile(alias, full);
-      setViewer(r);
+      if (request === previewRequest.current) setViewer(r);
     } catch (e) {
-      setViewerError(describeError(e));
+      if (request === previewRequest.current) setViewerError(describeError(e));
     } finally {
-      setViewerLoading(false);
+      if (request === previewRequest.current) setViewerLoading(false);
     }
   };
 
