@@ -748,10 +748,19 @@ mod tests {
         // Each case gets its own inherited environment, without racing other tests.
         for case in ["present", "absent"] {
             let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
-            child.args([
-                "--exact",
-                "tools::skill_tool::tests::skill_shell_preserves_inherited_powershell_cache_path",
-            ]).env(CHILD, case).kill_on_drop(true);
+            // libtest omits the crate prefix from names; derive the rest
+            // from this module so a module move cannot select zero tests.
+            let test_name = concat!(
+                module_path!(),
+                "::skill_shell_preserves_inherited_powershell_cache_path"
+            )
+            .split_once("::")
+            .expect("test module has a crate prefix")
+            .1;
+            child
+                .args(["--exact", test_name])
+                .env(CHILD, case)
+                .kill_on_drop(true);
             if case == "present" {
                 child.env(KEY, VALUE);
             } else {
