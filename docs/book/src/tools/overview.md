@@ -498,3 +498,10 @@ Secret values are never returned. The 1Password Connect writer currently authori
 the configured whole vault; provision a dedicated vault containing only this workload
 and scope its Connect token accordingly. Mutation requests are bounded to 64 KiB,
 including JSON encoding of an OpenSSH private key of up to 32 KiB.
+
+Aliases controlled by `ZEROCLAW_http_request__scoped_credentials__<alias>` cannot
+be changed through the editor, including revocation, replacement and deletion.
+The API rejects these requests with 423 and the editor explains that no change
+was saved. Change or remove the override in the daemon environment and restart
+the daemon before editing the alias. A rejected revocation leaves the effective
+grant unchanged; it does not revoke access.

@@ -77,7 +77,11 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
         setMessage(t("http_credentials.saved_refresh_failed"));
       }
     } catch (error) {
-      if ((error instanceof ApiError || error instanceof HttpError) && error.status === 409 && "permissions" in mutation) {
+      if ((error instanceof ApiError || error instanceof HttpError) && error.status === 423) {
+        setEditing(null);
+        setRemoving(null);
+        setMessage(t("http_credentials.environment_controlled"));
+      } else if ((error instanceof ApiError || error instanceof HttpError) && error.status === 409) {
         setEditing(null);
         setRemoving(null);
         try {
