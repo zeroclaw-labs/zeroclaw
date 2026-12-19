@@ -1757,7 +1757,48 @@ pub fn run_tool_call_loop(
     ))
 }
 
+/// The link provenance store to scope over a turn, or `None` when its config
+/// has `web_fetch.provenance` off, so that nothing is recorded. A turn without
+/// a config gets a store: its fetch tool may still enforce the rule.
+/// `conversation` names the conversation for an entry point that scopes no
+/// session key.
+pub(crate) fn link_provenance_for_turn(
+    config: Option<&zeroclaw_config::schema::Config>,
+    conversation: Option<&str>,
+) -> Option<Arc<zeroclaw_api::link_provenance::LinkProvenance>> {
+    let off = config.is_some_and(|config| {
+        config.web_fetch.provenance == zeroclaw_config::schema::WebFetchProvenanceMode::Off
+    });
+    (!off).then(|| zeroclaw_tools::helpers::link_provenance::store_for_turn(conversation))
+}
+
+/// Scope the conversation's link provenance store over the loop. A nested
+/// loop, or one round of an Agent turn, keeps the store already scoped. Each
+/// input is recorded where it is admitted: the opening message and loop-drained
+/// steering in the loop below, steering between rounds in `Agent`. The loop
+/// future is boxed so this wrapper does not add its full size to the caller's
+/// stack.
 async fn run_tool_call_loop_impl<'a>(
+    p: ToolLoop<'a>,
+    initial_ingress: Option<InitialIngressSubject<'a>>,
+    seed_reported_usage: Option<ReportedRequestUsage>,
+    repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
+) -> Result<String> {
+    let store = link_provenance_for_turn(p.exec.config, None);
+    zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
+        .scope(
+            store,
+            Box::pin(run_tool_call_loop_scoped(
+                p,
+                initial_ingress,
+                seed_reported_usage,
+                repetition_guard,
+            )),
+        )
+        .await
+}
+
+async fn run_tool_call_loop_scoped<'a>(
     mut p: ToolLoop<'a>,
     initial_ingress: Option<InitialIngressSubject<'a>>,
     seed_reported_usage: Option<ReportedRequestUsage>,
@@ -1907,6 +1948,19 @@ async fn run_tool_call_loop_impl<'a>(
                 ));
             }
         }
+    }
+
+    // The admitted input is the raw text the sender wrote. The history row is
+    // not used for it: by now it can carry recalled memory, a site-built
+    // preamble or a tool result, none of which names an address on the
+    // sender's authority. A loop without the raw text records nothing.
+    let admitted_text = match &initial_ingress {
+        Some(InitialIngressSubject::Original(text)) => Some(*text),
+        Some(InitialIngressSubject::AlreadyAdmitted) => None,
+        None => memory.as_ref().map(|memory| memory.query.as_str()),
+    };
+    if let Some(text) = admitted_text {
+        zeroclaw_tools::helpers::link_provenance::record_admitted_input(&ingress, text);
     }
 
     // Pre-turn tool-elicitation hint. The DECISION was made at the
@@ -2188,6 +2242,12 @@ async fn run_tool_call_loop_impl<'a>(
                     // Not reachable under the default policy; drop the injection
                     // (do not append it) when it is.
                     IngressDecision::Drop { .. } => continue,
+                }
+                if let Some(ingress) = steering_input.ingress() {
+                    zeroclaw_tools::helpers::link_provenance::record_admitted_input(
+                        ingress,
+                        steering_input.text(),
+                    );
                 }
                 let msg = ChatMessage::user(steering_input.into_text());
                 has_new_user_input |= !msg.content.trim_start().starts_with("[Tool results]");
@@ -2625,6 +2685,9 @@ async fn run_tool_call_loop_impl<'a>(
             .take_while(|m| m.is_system())
             .count()
             + usize::from(crumb_before);
+        let crumb_row = original_body_start.checked_sub(1).filter(|_| crumb_before);
+        let crumb_content_before =
+            crumb_row.and_then(|row| turn_state.history.get(row).map(|m| m.content.clone()));
         // The gate attempts a whole-turn trim of the durable history but does
         // not itself decide Trimmed vs. Floor for the client-visible event:
         // a dropped turn can carry a disproportionate share of the measured
@@ -2669,6 +2732,12 @@ async fn run_tool_call_loop_impl<'a>(
             let mut dropped_turns = usize::from(trim_result.dropped_messages > 0);
             let mut tokens_after_dispatch = tokens_before_dispatch;
             let max_iterations = crate::agent::history_trim::count_turns(turn_state.history) + 1;
+            // A trim inside a breadcrumb-context scope rewrites an existing
+            // breadcrumb; the post-hook request carries the durable one.
+            let refreshed_crumb = crumb_row
+                .and_then(|row| turn_state.history.get(row))
+                .filter(|crumb| crumb_content_before.as_deref() != Some(crumb.content.as_str()))
+                .cloned();
             for _ in 0..max_iterations {
                 // Wire roles cannot identify turns: prompt-mode results are
                 // plain user messages. Remove precisely the durable source
@@ -2679,7 +2748,10 @@ async fn run_tool_call_loop_impl<'a>(
                     .iter()
                     .zip(&prepared_source_rows)
                     .filter(|(_, source_row)| !removed_rows.contains(source_row))
-                    .map(|(message, _)| message.clone())
+                    .map(|(message, source_row)| match &refreshed_crumb {
+                        Some(crumb) if Some(*source_row) == crumb_row => crumb.clone(),
+                        _ => message.clone(),
+                    })
                     .collect();
                 // If the durable trim inserted a fresh breadcrumb, mirror it
                 // in the post-hook request so the dispatched population
@@ -5033,11 +5105,20 @@ pub async fn drive_live_sop_actions(
                             // awaited after it, so a temporary would be dropped
                             // while the future still borrows it.
                             let mut nested_memory_preamble: Option<MemoryPreamble> = None;
+                            // The client's breadcrumb context belongs to the
+                            // parent transcript: a step on that transcript
+                            // keeps it, a step on its own never sees it.
+                            let step_breadcrumb_context = match owned {
+                                Some(_) => None,
+                                None => crate::agent::history_trim::scoped_breadcrumb_context(),
+                            };
                             let step_result = ::zeroclaw_log::scope!(
                                 sop_run_id: run_id.as_str(),
                                 =>
                                 crate::ports::sop::scope_step_call_sink(
                                     step_call_sink.clone(),
+                                    crate::agent::history_trim::scope_breadcrumb_context(
+                                    step_breadcrumb_context,
                                     Box::pin(run_tool_call_loop(ToolLoop {
                                     exec: ResolvedAgentExecution::resolve(
                                         ResolvedModelAccess {
@@ -5166,6 +5247,7 @@ pub async fn drive_live_sop_actions(
                                     // binding, same-agent or cross-agent.
                                     capability_binding,
                                     })),
+                                    ),
                                 )
                             )
                             .await;
@@ -7644,6 +7726,7 @@ mod sop_step_reassembly_tests {
                     risk_profile: profile.into(),
                     memory: AgentMemoryConfig {
                         backend: MemoryBackendKind::Markdown,
+                        ..Default::default()
                     },
                     ..AliasedAgentConfig::default()
                 },
@@ -7717,6 +7800,7 @@ mod sop_step_reassembly_tests {
                 risk_profile: "stepper".into(),
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::Sqlite,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -7902,6 +7986,7 @@ mod sop_step_reassembly_tests {
                 risk_profile: "stepper".into(),
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::Markdown,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
@@ -7994,6 +8079,7 @@ mod sop_step_reassembly_tests {
                 risk_profile: "restricted".into(),
                 memory: AgentMemoryConfig {
                     backend: MemoryBackendKind::Markdown,
+                    ..Default::default()
                 },
                 ..AliasedAgentConfig::default()
             },
