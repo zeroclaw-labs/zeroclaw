@@ -19,9 +19,11 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
   let revisionCounter = 1;
   let allowed = false;
   let conflict: 'plain' | 'structured' | undefined;
+  let environmentControlled = false;
   globalThis.fetch = async (_input, init) => {
     if (init?.method === 'POST') {
       mutations.push(JSON.parse(String(init.body)));
+      if (environmentControlled) return Response.json({ error: 'environment override' }, { status: 423 });
       if (conflict) {
         revision = `revision-${++revisionCounter}`;
         const body = conflict === 'structured'
@@ -78,6 +80,16 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
       await act(async () => { toggle().click(); });
       assert.deepEqual(mutations[mutations.length - 1], { name: 'HEALTHY', operation: 'replace', permissions: { expected_revision: revision, http_use_allowed: targetAllowed } });
     }
+    environmentControlled = true;
+    const beforeLocked = mutations.length;
+    const revokeControlled = Array.from(container.querySelectorAll('button')).find(button => button.textContent?.includes(allowed ? 'Revoke HTTP' : 'Grant HTTP'))!;
+    const priorAllowed = allowed;
+    await act(async () => { revokeControlled.click(); });
+    assert.equal(mutations.length, beforeLocked + 1, 'locked aliases must not be retried');
+    assert.equal(allowed, priorAllowed);
+    assert.match(container.textContent ?? '', /daemon environment.*ZEROCLAW_http_request__scoped_credentials__.*not saved/);
+    assert.doesNotMatch(container.querySelector('[role="status"]')?.textContent ?? '', /successfully/i);
+    environmentControlled = false;
     // A conflict whose refresh fails must also discard the stale catalog.
     failRefresh = true;
     conflict = 'plain';
