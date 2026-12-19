@@ -14,6 +14,122 @@ use zeroclaw_config::schema::ProxiedWsStream;
 
 const DINGTALK_BOT_CALLBACK_TOPIC: &str = "/v1.0/im/bot/messages/get";
 
+/// Emotion feedback names, mirroring the Ekko/Hermes convention: mark the
+/// inbound message 🤔Thinking on receipt, swap to 🥳Done after the reply.
+const EMOTION_THINKING: &str = "🤔Thinking";
+const EMOTION_DONE: &str = "🥳Done";
+
+type TokenCache = Arc<Mutex<Option<(String, std::time::Instant)>>>;
+
+/// Fetch (and cache) a DingTalk access token. Best-effort: None on failure.
+async fn dingtalk_access_token(
+    client: &reqwest::Client,
+    client_id: &str,
+    client_secret: &str,
+    cache: &TokenCache,
+) -> Option<String> {
+    if let Some((token, expiry)) = cache.lock().clone() {
+        if expiry > std::time::Instant::now() + Duration::from_secs(60) {
+            return Some(token);
+        }
+    }
+    let resp = client
+        .post("https://api.dingtalk.com/v1.0/oauth2/accessToken")
+        .json(&serde_json::json!({"appKey": client_id, "appSecret": client_secret}))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    let data: serde_json::Value = resp.json().await.ok()?;
+    let token = data.get("accessToken")?.as_str()?.to_string();
+    let expire_in = data
+        .get("expireIn")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(7200);
+    *cache.lock() = Some((
+        token.clone(),
+        std::time::Instant::now() + Duration::from_secs(expire_in),
+    ));
+    Some(token)
+}
+
+/// One emotion reply/recall call. Best-effort: logs and returns false on
+/// failure, never propagates. `msg_id` must be the raw encrypted
+/// `data.msgId` from the callback, not the frame header messageId.
+#[allow(clippy::too_many_arguments)]
+async fn dingtalk_emotion_call(
+    client: reqwest::Client,
+    client_id: String,
+    client_secret: String,
+    cache: TokenCache,
+    action: &str,
+    name: &str,
+    msg_id: &str,
+    conversation_id: &str,
+) -> bool {
+    if msg_id.is_empty() || conversation_id.is_empty() {
+        return false;
+    }
+    let Some(token) =
+        dingtalk_access_token(&client, &client_id, &client_secret, &cache).await
+    else {
+        return false;
+    };
+    let body = serde_json::json!({
+        "robotCode": client_id,
+        "openMsgId": msg_id,
+        "openConversationId": conversation_id,
+        "emotionType": 2,
+        "emotionName": name,
+        "textEmotion": {
+            "emotionId": "2659900",
+            "emotionName": name,
+            "text": name,
+            "backgroundId": "im_bg_1",
+        },
+    });
+    match client
+        .post(format!(
+            "https://api.dingtalk.com/v1.0/robot/emotion/{action}"
+        ))
+        .header("x-acs-dingtalk-access-token", token)
+        .json(&body)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "action": action,
+                        "emotion": name,
+                        "status": resp.status().as_u16(),
+                    })),
+                "dingtalk emotion call failed"
+            );
+            false
+        }
+        Err(e) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "action": action,
+                        "emotion": name,
+                        "error": format!("{}", e),
+                    })),
+                "dingtalk emotion call error"
+            );
+            false
+        }
+    }
+}
+
 #[cfg(not(test))]
 const STREAM_PING_INTERVAL: Duration = Duration::from_secs(60);
 #[cfg(test)]
@@ -62,6 +178,11 @@ pub struct DingTalkChannel {
     /// Per-chat session webhooks for sending replies (chatID -> webhook URL).
     /// DingTalk provides a unique webhook URL with each incoming message.
     session_webhooks: Arc<RwLock<HashMap<String, String>>>,
+    /// Last inbound (msgId, conversationId) per chat/sender key, for
+    /// emotion feedback on the original message.
+    last_inbound: Arc<RwLock<HashMap<String, (String, String)>>>,
+    /// Cached DingTalk access token for emotion API calls.
+    token_cache: TokenCache,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
     /// Tracks receive deadlines and exits of this handle's supervised listener.
@@ -90,6 +211,8 @@ impl DingTalkChannel {
             alias: alias.into(),
             peer_resolver,
             session_webhooks: Arc::new(RwLock::new(HashMap::new())),
+            last_inbound: Arc::new(RwLock::new(HashMap::new())),
+            token_cache: Arc::new(Mutex::new(None)),
             proxy_url: None,
             stream_liveness: Mutex::new(StreamLiveness::Pending),
             #[cfg(test)]
@@ -119,6 +242,68 @@ impl DingTalkChannel {
     fn is_user_allowed(&self, user_id: &str) -> bool {
         let peers = (self.peer_resolver)();
         crate::allowlist::is_user_allowed(&peers, user_id, crate::allowlist::Match::Sensitive)
+    }
+
+    /// Spawn best-effort 🤔Thinking on the inbound message. Fresh messages
+    /// occasionally race the emotion API, so retry briefly.
+    fn spawn_mark_thinking(&self, msg_id: String, conversation_id: String) {
+        let client = self.http_client();
+        let client_id = self.client_id.clone();
+        let client_secret = self.client_secret.clone();
+        let cache = self.token_cache.clone();
+        tokio::spawn(async move {
+            for delay_ms in [0u64, 400, 1200] {
+                if delay_ms > 0 {
+                    time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                if dingtalk_emotion_call(
+                    client.clone(),
+                    client_id.clone(),
+                    client_secret.clone(),
+                    cache.clone(),
+                    "reply",
+                    EMOTION_THINKING,
+                    &msg_id,
+                    &conversation_id,
+                )
+                .await
+                {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Spawn best-effort swap: recall 🤔Thinking, then reply 🥳Done.
+    fn spawn_mark_done(&self, msg_id: String, conversation_id: String) {
+        let client = self.http_client();
+        let client_id = self.client_id.clone();
+        let client_secret = self.client_secret.clone();
+        let cache = self.token_cache.clone();
+        tokio::spawn(async move {
+            dingtalk_emotion_call(
+                client.clone(),
+                client_id.clone(),
+                client_secret.clone(),
+                cache.clone(),
+                "recall",
+                EMOTION_THINKING,
+                &msg_id,
+                &conversation_id,
+            )
+            .await;
+            dingtalk_emotion_call(
+                client,
+                client_id,
+                client_secret,
+                cache,
+                "reply",
+                EMOTION_DONE,
+                &msg_id,
+                &conversation_id,
+            )
+            .await;
+        });
     }
 
     fn parse_stream_data(frame: &serde_json::Value) -> Option<serde_json::Value> {
@@ -199,7 +384,7 @@ impl Channel for DingTalkChannel {
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
         let webhooks = self.session_webhooks.read().await;
-        let webhook_url = webhooks.get(&message.recipient).ok_or_else(|| {
+        let webhook_url = webhooks.get(&message.recipient).cloned().ok_or_else(|| {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
@@ -216,6 +401,7 @@ impl Channel for DingTalkChannel {
                 message.recipient
             ))
         })?;
+        drop(webhooks);
 
         let title = message.subject.as_deref().unwrap_or("ZeroClaw");
         let body = serde_json::json!({
@@ -238,6 +424,14 @@ impl Channel for DingTalkChannel {
             .map_err(reqwest::Error::without_url)?;
 
         crate::util::ensure_success(resp, "webhook reply").await?;
+
+        // Reply delivered: swap 🤔Thinking for 🥳Done on the original
+        // message (best-effort, spawned).
+        if let Some((msg_id, conversation_id)) =
+            self.last_inbound.read().await.get(&message.recipient).cloned()
+        {
+            self.spawn_mark_done(msg_id, conversation_id);
+        }
 
         Ok(())
     }
@@ -430,6 +624,21 @@ impl Channel for DingTalkChannel {
                         // Use both keys so reply routing works for both group and private flows.
                         webhooks.insert(chat_id.clone(), webhook.clone());
                         webhooks.insert(sender_id.to_string(), webhook);
+                    }
+
+                    // Emotion feedback: remember the raw msgId/conversationId
+                    // and mark 🤔Thinking (best-effort, spawned).
+                    if let (Some(msg_id), Some(conversation_id)) = (
+                        data.get("msgId").and_then(|m| m.as_str()),
+                        data.get("conversationId").and_then(|c| c.as_str()),
+                    ) {
+                        let pair = (msg_id.to_string(), conversation_id.to_string());
+                        {
+                            let mut inbound = self.last_inbound.write().await;
+                            inbound.insert(chat_id.clone(), pair.clone());
+                            inbound.insert(sender_id.to_string(), pair.clone());
+                        }
+                        self.spawn_mark_thinking(pair.0, pair.1);
                     }
 
                     // Secure dispatch capacity before acknowledging delivery to DingTalk.
