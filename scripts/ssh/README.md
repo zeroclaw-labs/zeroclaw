@@ -91,7 +91,9 @@ cover separate alias/configuration reuse keys, argument boundaries, latched setu
 failure, bounded safe diagnostics, root/socket validation, fake sockets, real
 TERM-ignoring proxy descendants, abrupt broker death, EOF, idle retirement and
 bounded concurrent cleanup. #12518 tracks final parity/migration acceptance.
-#12266 and #11869 must land before this native increment. The shared sandbox
-wrapper is inherited; no additional coding-CLI identity injection is introduced.
+#11869 must land before this native increment. The shared sandbox wrapper and
+turn ownership now live in `zeroclaw-kernel`, beside the existing registrations.
+No new functionality remains in `zeroclaw-runtime`, so #12266 is no longer a
+placement prerequisite. No additional coding-CLI identity injection is introduced.
 
 Catalog-backed credentials and vault signing are outside this agent-only slice.
