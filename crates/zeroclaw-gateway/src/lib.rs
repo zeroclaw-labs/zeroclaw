@@ -3700,6 +3700,8 @@ struct GatewayChatDispatchCapture {
     message: String,
     session_id: Option<String>,
     agent_override: Option<String>,
+    link_conversation: Option<String>,
+    ingress: zeroclaw_api::ingress::IngressContext,
 }
 
 #[cfg(test)]
@@ -3769,6 +3771,8 @@ fn record_gateway_chat_dispatch_for_test(
     message: &str,
     session_id: Option<&str>,
     agent_override: Option<&str>,
+    link_conversation: Option<&str>,
+    ingress: &zeroclaw_api::ingress::IngressContext,
 ) {
     GATEWAY_CHAT_DISPATCH_CAPTURES
         .lock()
@@ -3777,19 +3781,41 @@ fn record_gateway_chat_dispatch_for_test(
             message: message.to_string(),
             session_id: session_id.map(ToString::to_string),
             agent_override: agent_override.map(ToString::to_string),
+            link_conversation: link_conversation.map(ToString::to_string),
+            ingress: ingress.clone(),
         });
 }
 
+/// Envelope for text a gateway caller sent: a webhook message, another
+/// agent's A2A request, or input that steers a WebSocket turn. Authenticating
+/// the caller does not establish who wrote the text, so it stays untrusted.
+pub(crate) fn external_gateway_ingress() -> zeroclaw_api::ingress::IngressContext {
+    use zeroclaw_api::ingress::{IngressContext, SourceClass, Transport, TrustClass};
+
+    IngressContext {
+        source_class: SourceClass::External,
+        transport: Transport::Gateway,
+        trust: TrustClass::Untrusted,
+        ..IngressContext::interactive()
+    }
+}
+
+/// Run one chat turn for an external gateway caller. `message` counts as
+/// untrusted input, whichever route it came in on. `link_conversation` keys
+/// the links `web_fetch` may follow from earlier turns of the same
+/// conversation; `None` for a turn that has no earlier ones.
 pub(crate) async fn run_gateway_chat_with_tools(
     state: &AppState,
     message: &str,
     session_id: Option<&str>,
     agent_override: Option<&str>,
+    link_conversation: Option<&str>,
     prior_history: Vec<zeroclaw_providers::ChatMessage>,
 ) -> anyhow::Result<GatewayChatOutcome> {
     if let Some(err) = needs_quickstart_for(&state.model) {
         return Err(err);
     }
+    let ingress = external_gateway_ingress();
 
     // Tests exercise webhook infrastructure (idempotency, auth, autosave)
     // through handle_webhook, so dispatch to the mock model_provider directly
@@ -3801,7 +3827,13 @@ pub(crate) async fn run_gateway_chat_with_tools(
         // is only consumed by the production runtime path. The transcript
         // round-trip itself is covered by the webhook-ingress unit tests.
         let _ = &prior_history;
-        record_gateway_chat_dispatch_for_test(message, session_id, agent_override);
+        record_gateway_chat_dispatch_for_test(
+            message,
+            session_id,
+            agent_override,
+            link_conversation,
+            &ingress,
+        );
         let response = state
             .model_provider
             .chat_with_system(None, message, &state.model, state.temperature)
@@ -3852,19 +3884,23 @@ pub(crate) async fn run_gateway_chat_with_tools(
                 zeroclaw_runtime::agent::cost::TurnUsage::default(),
             ))
         });
+        let links = zeroclaw_runtime::agent::loop_::conversation_links(&config, link_conversation);
         let response = Box::pin(zeroclaw_runtime::agent::cost::TOOL_LOOP_TURN_USAGE.scope(
             turn_usage.clone(),
             zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                 cost_tracking_context,
-                zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission_and_history(
-                    config,
-                    state.config.clone(),
-                    &agent_alias,
-                    message,
-                    session_id,
-                    zeroclaw_api::ingress::TurnOrigin::Interactive,
-                    Some(execution_admission),
-                    prior_history,
+                zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE.scope(
+                    links,
+                    zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission_and_history(
+                        config,
+                        state.config.clone(),
+                        &agent_alias,
+                        message,
+                        session_id,
+                        ingress,
+                        Some(execution_admission),
+                        prior_history,
+                    ),
                 ),
             ),
         ))
@@ -4398,6 +4434,7 @@ async fn handle_webhook(
         message,
         session_id.as_deref(),
         agent_override,
+        session_id.as_deref().map(gateway_session_key).as_deref(),
         Vec::new(),
     )
     .await
@@ -4903,6 +4940,7 @@ async fn dispatch_gateway_turn_streaming(
     agent_override: Option<&str>,
     session_key: &str,
 ) -> anyhow::Result<String> {
+    let ingress = external_gateway_ingress();
     #[cfg(test)]
     {
         // Keep the lightweight provider fixture for the existing webhook
@@ -4917,6 +4955,7 @@ async fn dispatch_gateway_turn_streaming(
             return dispatch_gateway_turn_streaming_with_agent(
                 state,
                 message,
+                ingress,
                 event_tx,
                 cancel_token,
                 session_id,
@@ -4926,7 +4965,13 @@ async fn dispatch_gateway_turn_streaming(
             .await;
         }
 
-        record_gateway_chat_dispatch_for_test(message, session_id, agent_override);
+        record_gateway_chat_dispatch_for_test(
+            message,
+            session_id,
+            agent_override,
+            Some(session_key),
+            &ingress,
+        );
         let call =
             state
                 .model_provider
@@ -4961,6 +5006,7 @@ async fn dispatch_gateway_turn_streaming(
         dispatch_gateway_turn_streaming_with_agent(
             state,
             message,
+            ingress,
             event_tx,
             cancel_token,
             session_id,
@@ -4978,6 +5024,7 @@ async fn dispatch_gateway_turn_streaming(
 async fn dispatch_gateway_turn_streaming_with_agent(
     state: &AppState,
     message: &str,
+    ingress: zeroclaw_api::ingress::IngressContext,
     event_tx: tokio::sync::mpsc::Sender<zeroclaw_api::agent::TurnEvent>,
     cancel_token: &tokio_util::sync::CancellationToken,
     session_id: Option<&str>,
@@ -5033,7 +5080,12 @@ async fn dispatch_gateway_turn_streaming_with_agent(
             turn_usage,
             zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                 cost_tracking_context,
-                agent.turn_streamed(message, event_tx, Some(cancel_token.clone())),
+                agent.turn_streamed_with_ingress(
+                    message,
+                    ingress,
+                    event_tx,
+                    Some(cancel_token.clone()),
+                ),
             ),
         ),
     ))
@@ -11944,6 +11996,111 @@ data: [DONE]\n\n";
                 .any(|capture| capture.message == "sse cumulative hello"),
             "streamed dispatch must record the same capture as the JSON path"
         );
+        assert_dispatched_as_untrusted("sse cumulative hello");
+    }
+
+    /// The sender of `message` is an outside party to the turn it starts.
+    fn assert_dispatched_as_untrusted(message: &str) {
+        let captures = gateway_chat_dispatch_captures_for_test();
+        let capture = captures
+            .iter()
+            .find(|capture| capture.message == message)
+            .unwrap_or_else(|| panic!("no dispatch of {message:?}: {captures:?}"));
+        assert_eq!(
+            capture.ingress.trust,
+            zeroclaw_api::ingress::TrustClass::Untrusted,
+            "{message:?}"
+        );
+        assert_eq!(
+            capture.ingress.source_class,
+            zeroclaw_api::ingress::SourceClass::External,
+            "{message:?}"
+        );
+    }
+
+    fn dispatched_link_conversation(message: &str) -> Option<String> {
+        gateway_chat_dispatch_captures_for_test()
+            .into_iter()
+            .find(|capture| capture.message == message)
+            .unwrap_or_else(|| panic!("no dispatch of {message:?}"))
+            .link_conversation
+    }
+
+    #[tokio::test]
+    async fn webhook_json_message_is_dispatched_as_untrusted() {
+        let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
+        let message = "json webhook provenance";
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Session-Id", HeaderValue::from_static("links-1"));
+        let response = handle_webhook(
+            State(sse_test_state(Arc::new(MockModelProvider::default()))),
+            test_connect_info(),
+            Query(WebhookQuery::default()),
+            headers,
+            Ok(Json(WebhookBody {
+                message: message.into(),
+                stream: false,
+                continue_on_disconnect: false,
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_dispatched_as_untrusted(message);
+        // The key the streamed variant of the same session runs under.
+        assert_eq!(
+            dispatched_link_conversation(message),
+            Some(gateway_session_key("links-1"))
+        );
+    }
+
+    #[cfg(feature = "a2a")]
+    #[tokio::test]
+    async fn a2a_message_is_dispatched_as_untrusted() {
+        use tower::ServiceExt;
+
+        let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
+        let mut config = Config::default();
+        config.a2a.server.enabled = true;
+        let mut agent = zeroclaw_config::schema::AliasedAgentConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        agent.a2a.published = true;
+        config.agents.insert("peer".to_string(), agent);
+        let authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
+        let mut state = sse_test_state(Arc::new(MockModelProvider::default()));
+        state.config = authority.live_handle();
+        state.agent_lifecycle = authority.agent_lifecycle();
+        state.config_authority = authority;
+
+        let message = "a2a provenance";
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "m-1",
+                    "role": "ROLE_USER",
+                    "parts": [{"text": message}],
+                }
+            }
+        });
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/a2a/peer")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("A2A-Version", "1.0")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = a2a::a2a_task_route()
+            .with_state(state)
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_dispatched_as_untrusted(message);
+        assert_eq!(dispatched_link_conversation(message), None);
     }
 
     #[tokio::test]
@@ -14999,6 +15156,7 @@ data: [DONE]\n\n";
     #[cfg(feature = "channel-nextcloud")]
     #[tokio::test]
     async fn nextcloud_talk_webhook_returns_before_llm_call_completes() {
+        let _capture_guard = lock_gateway_chat_dispatch_capture_for_test().await;
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let provider_impl = Arc::new(SlowProvider {
             calls: AtomicUsize::new(0),
@@ -15022,7 +15180,7 @@ data: [DONE]\n\n";
             Arc::new(|| vec!["*".to_string()]),
         ));
 
-        let body = r#"{"type":"message","object":{"token":"room-token"},"actor":{"id":"user_a","name":"User A"},"message":{"actorType":"users","actorId":"user_a","message":"hello"}}"#;
+        let body = r#"{"type":"message","object":{"token":"room-token"},"actor":{"id":"user_a","name":"User A"},"message":{"actorType":"users","actorId":"user_a","message":"hello from nextcloud"}}"#;
         let signature = compute_nextcloud_signature_hex(secret, random, body);
 
         let state_authority = zeroclaw_runtime::LiveConfigAuthority::new(Config::default());
@@ -15131,6 +15289,7 @@ data: [DONE]\n\n";
             .expect("spawned LLM call did not start within 2s")
             .expect("started_tx sender was dropped");
         assert_eq!(provider_impl.calls.load(Ordering::SeqCst), 1);
+        assert_dispatched_as_untrusted("hello from nextcloud");
     }
 
     // ══════════════════════════════════════════════════════════
@@ -16851,6 +17010,15 @@ backend = "markdown"
             .as_deref()
             .expect("Linq dispatch should pass a session id");
         assert_eq!(session_id, "linq_work__15551234567");
+        assert_dispatched_as_untrusted(message);
+        // The room the transcript is kept for, not the sender's memory session.
+        let link_conversation = dispatched_link_conversation(message);
+        assert!(
+            link_conversation
+                .as_deref()
+                .is_some_and(|key| key != session_id),
+            "{link_conversation:?}"
+        );
     }
 
     #[cfg(feature = "channel-linq")]
@@ -17281,6 +17449,7 @@ backend = "markdown"
             1,
             "a non-approval message must still dispatch through the gateway"
         );
+        assert_dispatched_as_untrusted(ordinary_text);
     }
 
     /// Fail closed. A configured alias with no app secret cannot verify

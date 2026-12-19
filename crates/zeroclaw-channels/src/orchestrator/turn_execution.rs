@@ -19,7 +19,7 @@ use zeroclaw_runtime::{
     },
     approval::ApprovalManager,
     observability::Observer,
-    security::AutonomyLevel,
+    security::channel_restriction::with_inherited_channel_tool_restriction,
 };
 
 use super::{
@@ -36,6 +36,10 @@ pub(super) struct PrimaryChannelTurn<'a> {
     message: &'a ChannelMessage,
     /// Canonical session key selected by ingress, including its thread scope.
     history_key: &'a str,
+    /// Originating restriction for child work that assembles its own tool set.
+    restriction: Option<Arc<[String]>>,
+    /// Admission-derived exclusions for primary prompt and dispatch.
+    excluded_tools: Vec<String>,
 }
 
 /// Route choice and access constraints that must survive in-turn switches.
@@ -54,10 +58,14 @@ impl<'a> PrimaryChannelTurn<'a> {
         message: &'a ChannelMessage,
         history_key: &'a str,
     ) -> Self {
+        let restriction = super::channel_tool_restriction(context, message);
+        let excluded_tools = super::channel_turn_excluded_tools(context, message, &restriction);
         Self {
             context,
             message,
             history_key,
+            restriction: (!restriction.is_empty()).then(|| restriction.into()),
+            excluded_tools,
         }
     }
 
@@ -135,12 +143,8 @@ impl<'a> PrimaryChannelTurn<'a> {
         })
     }
 
-    pub(super) fn excluded_tools(&self) -> &'a [String] {
-        if self.message.channel == "cli" || self.context.autonomy_level == AutonomyLevel::Full {
-            &[]
-        } else {
-            self.context.non_cli_excluded_tools.as_ref()
-        }
+    pub(super) fn excluded_tools(&self) -> &[String] {
+        &self.excluded_tools
     }
 
     /// Build the host-owned prompt before any Goal-specific framing.
@@ -237,11 +241,14 @@ impl<'a> PrimaryChannelTurn<'a> {
 
     /// Install scopes where the loop is actually polled, not on its caller's
     /// task or for an entire Goal lifetime.
-    pub(super) fn scope<F: Future>(
+    pub(super) fn scope<'f, F: Future + Send + 'f>(
         &self,
         allowlist: Option<Arc<HashSet<String>>>,
         future: F,
-    ) -> impl Future<Output = F::Output> + use<F> {
+    ) -> impl Future<Output = F::Output> + use<'f, F>
+    where
+        F::Output: 'f,
+    {
         let msg = self.message;
         let thread = msg
             .interruption_scope_id
@@ -258,10 +265,11 @@ impl<'a> PrimaryChannelTurn<'a> {
             }),
             session,
         );
-        zeroclaw_providers::reliable::scope_provider_attempt_allowlist(
+        let scoped = zeroclaw_providers::reliable::scope_provider_attempt_allowlist(
             allowlist,
             scope_thread_id(thread, active),
-        )
+        );
+        with_inherited_channel_tool_restriction(self.restriction.clone(), scoped)
     }
 }
 pub(super) fn resolved_channel_execution<'a>(

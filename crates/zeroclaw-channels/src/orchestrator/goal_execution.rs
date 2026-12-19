@@ -14000,7 +14000,7 @@ mod tests {
                         response.clone()
                     }
                 })
-                .expect(if pause_delegate { 2 } else if delegate_identical { 5 } else { 1 })
+                .expect(if pause_delegate { 2 } else if delegate_identical { 4 } else { 1 })
                 .mount(&server)
                 .await;
         }
@@ -14630,7 +14630,11 @@ mod tests {
                 zeroclaw_goal::GoalExecutionOutcome::PausedForLocalStop
             );
             assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-            assert_eq!(server.received_requests().await.unwrap().len(), 5);
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                4,
+                "the fourth response proposes the repeat, which closes out without a fifth call"
+            );
             assert!(
                 verifier_server
                     .received_requests()
@@ -14653,10 +14657,10 @@ mod tests {
             );
             let summary = tracker.get_summary_for_task(&task.id).unwrap();
             assert_eq!(
-                summary.request_count, 6,
+                summary.request_count, 5,
                 "parent and child usage must settle once each"
             );
-            assert_eq!(summary.total_tokens, 67);
+            assert_eq!(summary.total_tokens, 56);
             let rows = zeroclaw_infra::session_backend::SessionBackend::load(backend.as_ref(), key);
             let paired_rows = rows
                 .windows(2)
@@ -14700,8 +14704,8 @@ mod tests {
             let messages = channel.messages.lock().await;
             let diagnostic = messages
                 .iter()
-                .position(|text| text.contains("Circuit breaker"))
-                .expect("raw circuit-breaker diagnostic must be delivered");
+                .position(|text| text.contains("Repeated tool call refused before dispatch"))
+                .expect("the diagnostic must identify the pre-dispatch refusal");
             let notice = messages
                 .iter()
                 .position(|text| {
@@ -17042,7 +17046,6 @@ mod tests {
 
     #[tokio::test]
     async fn matrix_goal_policy_keeps_ordinary_loop_break_and_error_delivery() {
-        let mut observed = Vec::new();
         for goal in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
             let backend = Arc::new(
@@ -17057,9 +17060,11 @@ mod tests {
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let context =
                 matrix_policy_context(backend, channel.clone(), provider.clone(), calls.clone());
-            if goal {
+            let diagnostic = if goal {
                 let (_control_plane_dir, result, _) = run_matrix_policy_goal(context).await;
-                assert!(format!("{:#}", result.unwrap_err()).contains("Circuit breaker"));
+                let reason = "Repeated tool call refused before dispatch";
+                assert!(format!("{:#}", result.unwrap_err()).contains(reason));
+                reason
             } else {
                 super::super::process_channel_message(
                     context,
@@ -17074,28 +17079,30 @@ mod tests {
                     tokio_util::sync::CancellationToken::new(),
                 )
                 .await;
-            }
+                "Repeated tool calls were stopped by the loop detector"
+            };
             assert_eq!(
                 channel
                     .messages
                     .lock()
                     .await
                     .iter()
-                    .filter(|text| text.contains("Circuit breaker"))
+                    .filter(|text| text.contains(diagnostic))
                     .count(),
                 1,
                 "ordinary core error must render once, goal={goal}"
             );
-            observed.push((
-                calls.load(std::sync::atomic::Ordering::SeqCst),
-                provider.requests.lock().unwrap().len(),
-            ));
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            let requests = provider.requests.lock().unwrap();
+            assert_eq!(requests.len(), if goal { 3 } else { 4 });
+            assert_eq!(
+                requests.last().unwrap().iter().any(|row| {
+                    row.role == "user" && row.content.contains("Do not retry tools")
+                }),
+                !goal,
+                "only the ordinary loop attempts a summary after refusal"
+            );
         }
-        assert_eq!(observed[0], observed[1]);
-        assert!(
-            observed[0].0 > 0 && observed[0].1 < 8,
-            "native detector must stop the scripted loop"
-        );
     }
 
     struct GoalTimeoutToolBatchProvider(GoalPolicyProvider);
@@ -17715,25 +17722,38 @@ mod tests {
                 (request, result)
             })
             .collect();
-        assert_eq!(paired_rows.len(), 4, "all completed rounds must be saved");
+        assert_eq!(
+            paired_rows.len(),
+            3,
+            "completed calls and the refusal must be paired"
+        );
         for (index, (request, result)) in paired_rows.iter().enumerate() {
             let id = format!("policy-{}-0", index + 1);
             assert_eq!(request["tool_calls"][0]["name"], "echo");
             assert_eq!(request["tool_calls"][0]["id"], id);
             assert_eq!(result["tool_call_id"], id);
-            assert_eq!(result["content"], "stable tool result");
+            if index < 2 {
+                assert_eq!(result["content"], "stable tool result");
+            } else {
+                let refusal = zeroclaw_runtime::i18n::get_required_cli_string_with_args(
+                    "turn-loop-repeat-refused",
+                    &[("tool", "echo"), ("repeats", "2")],
+                );
+                assert_eq!(result["content"], refusal);
+            }
         }
+        let diagnostic = "Repeated tool call refused before dispatch";
         let messages = channel.messages.lock().await;
         assert_eq!(
             messages
                 .iter()
-                .filter(|text| text.contains("Circuit breaker"))
+                .filter(|text| text.contains(diagnostic))
                 .count(),
             1
         );
         let core = messages
             .iter()
-            .position(|text| text.contains("Circuit breaker"))
+            .position(|text| text.contains(diagnostic))
             .unwrap();
         let pause_text =
             zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-paused-tool-repetition");
@@ -17757,8 +17777,8 @@ mod tests {
                 zeroclaw_runtime::i18n::get_required_cli_string(matrix_goal_failure_key(reason));
             assert!(!messages.contains(&failure), "{failure}");
         }
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
-        assert_eq!(provider.requests.lock().unwrap().len(), 4);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(provider.requests.lock().unwrap().len(), 3);
         assert!(verifier.received_requests().await.unwrap().is_empty());
     }
 
