@@ -3804,7 +3804,11 @@ mod tests {
             .unwrap();
         assert!(
             backend
-                .set_generated_session_title("reset", "Old topic")
+                .set_generated_session_title(
+                    "reset",
+                    "Old topic",
+                    backend.transcript_token("reset")
+                )
                 .unwrap()
         );
         backend.set_session_name("reset", "Kept").unwrap();
@@ -3864,7 +3868,11 @@ mod tests {
             .unwrap();
         assert!(
             backend
-                .set_generated_session_title("session", "Original topic")
+                .set_generated_session_title(
+                    "session",
+                    "Original topic",
+                    backend.transcript_token("session")
+                )
                 .unwrap()
         );
         {
