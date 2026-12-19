@@ -3931,7 +3931,10 @@ impl Agent {
             return None;
         }
 
-        crate::agent::history_trim::insert_conversation_breadcrumb(&mut self.history);
+        crate::agent::history_trim::insert_conversation_breadcrumb(
+            &mut self.history,
+            self.history_has_trim_breadcrumb,
+        );
         self.history_has_trim_breadcrumb = true;
         self.history_trim_generation = self.history_trim_generation.wrapping_add(1);
         let reason = crate::i18n::get_required_cli_string("history-trim-reason-message-cap");
@@ -15482,6 +15485,36 @@ mod tests {
             trim_events[0].2,
             crate::i18n::get_required_cli_string("history-trim-reason-message-cap")
         );
+    }
+
+    #[tokio::test]
+    async fn trim_history_keeps_the_client_context_of_an_earlier_trim() {
+        let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
+        let mut agent = trim_history_test_agent(1, observer);
+        seed_old_trim_test_turn(&mut agent);
+        let next_turn = |agent: &mut Agent| {
+            agent
+                .history
+                .push(ConversationMessage::Chat(ChatMessage::user("new user")));
+            agent
+                .history
+                .push(ConversationMessage::Chat(ChatMessage::assistant("new")));
+            assert!(agent.trim_history(None).is_some());
+            match &agent.history[1] {
+                ConversationMessage::Chat(message) => message.content.clone(),
+                other => panic!("expected the breadcrumb, got {other:?}"),
+            }
+        };
+
+        let written = crate::agent::history_trim::scope_breadcrumb_context(
+            Some(Arc::from("sources: a, b")),
+            async { next_turn(&mut agent) },
+        )
+        .await;
+        assert!(written.ends_with("sources: a, b"), "{written}");
+
+        assert_eq!(next_turn(&mut agent), written);
+        assert_eq!(agent.history.len(), 4);
     }
 
     #[tokio::test]
