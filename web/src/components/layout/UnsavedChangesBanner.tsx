@@ -16,7 +16,7 @@ import {
   useConfigDirtyCount,
   useConfigDirtySections,
   useConfigDraft,
-} from '@/lib/draftStore';
+} from '../../lib/draftStore';
 
 function humanize(key: string): string {
   if (!key) return '';
