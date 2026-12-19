@@ -294,6 +294,46 @@ Examples:
         #[arg(long, default_value = "default")]
         alias: String,
     },
+    /// Create a one-time pairing code for the web app channel
+    // i18n-exempt: clap derive help — framework requires a compile-time literal
+    #[command(long_about = "\
+Create a one-time pairing code for the web app channel.
+
+Prints where to enter the code on the pairing screen, plus the \
+code itself. Valid for 15 minutes, single use. The user must \
+already be granted by peer_groups for webapp.<alias>.
+
+Examples:
+  zeroclaw channel webapp-pair --alias home --user nick")]
+    WebappPair {
+        /// Webapp channel alias to pair against (the `<alias>` in
+        /// `channels.webapp.<alias>`)
+        #[arg(long)]
+        alias: String,
+        /// User handle to grant (must be in peer_groups for `webapp.<alias>`)
+        #[arg(long)]
+        user: String,
+    },
+    /// List or revoke devices of a webapp channel
+    // i18n-exempt: clap derive help — framework requires a compile-time literal
+    #[command(long_about = "\
+List devices paired with a webapp channel, or revoke one.
+
+--revoke sets revoked_at on the device; revocation blocks new \
+requests, and an open stream can finish its current batch before it \
+checks access again. Without --revoke, prints every paired device.
+
+Examples:
+  zeroclaw channel webapp-devices --alias home
+  zeroclaw channel webapp-devices --alias home --revoke <device_id>")]
+    WebappDevices {
+        /// Webapp channel alias (the `<alias>` in `channels.webapp.<alias>`)
+        #[arg(long)]
+        alias: String,
+        /// Device id to revoke instead of listing
+        #[arg(long)]
+        revoke: Option<String>,
+    },
     /// Send a message to a configured channel
     // i18n-exempt: clap derive help — framework requires a compile-time literal
     #[command(long_about = "\

@@ -60,6 +60,8 @@ futures-util = { version = "0.3", default-features = false, features = [
   "sink",
 ] }
 hmac = "0.12"
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful"], optional = true }
 image = { version = "0.25", default-features = false, features = [
   "jpeg",
   "png",
@@ -131,6 +133,7 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = [
   "rustls-tls-webpki-roots",
 ], optional = true }
 tokio-util = { version = "0.7", default-features = false }
+tower = { version = "0.5", default-features = false, features = ["util"], optional = true }
 toml = "1.0"
 urlencoding = "2.1"
 url = "2.5"
@@ -138,6 +141,7 @@ uuid = { version = "1.22", default-features = false, features = ["std", "v4"] }
 hex = "0.4"
 nanohtml2text = "0.2"
 rand = "0.10"
+ring = { version = "0.17", optional = true }
 webpki-roots = { version = "1.0.6", optional = true }
 
 # WhatsApp Web (optional). Registry releases from oxidezap/whatsapp-rust.
@@ -215,6 +219,7 @@ channels-full = [
   "channel-voice-call",
   "channel-wecom",
   "channel-wecom-ws",
+  "channel-webapp",
   "channel-whatsapp-cloud",
   "default-channels",
 ]
@@ -229,6 +234,16 @@ channel-email = [
   "tls-client",
 ]
 tls-client = ["dep:tokio-rustls", "dep:webpki-roots"]
+# Private web chat channel; own plain-HTTP listener.
+channel-webapp = [
+  "dep:axum",
+  "dep:mime_guess",
+  "dep:rusqlite",
+  "dep:ring",
+  "dep:hyper",
+  "dep:hyper-util",
+  "dep:tower",
+]
 ws-transport = ["zeroclaw-config/ws-transport", "dep:tokio-tungstenite"]
 image-normalization = ["dep:image"]
 channel-telegram = ["image-normalization"]
