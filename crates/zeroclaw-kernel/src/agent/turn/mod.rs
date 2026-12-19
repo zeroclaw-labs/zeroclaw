@@ -1726,7 +1726,7 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
     subject: InitialIngressSubject<'a>,
     reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
-) -> impl std::future::Future<Output = Result<String>> + 'a {
+) -> impl std::future::Future<Output = Result<String>> + Send + 'a {
     zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(run_tool_call_loop_impl(
         p,
         Some(subject),
@@ -1740,7 +1740,7 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
 pub(crate) fn run_tool_call_loop_with_guard<'a>(
     p: ToolLoop<'a>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
-) -> impl std::future::Future<Output = Result<String>> + 'a {
+) -> impl std::future::Future<Output = Result<String>> + Send + 'a {
     zeroclaw_providers::multimodal::scope_ephemeral_images(Box::pin(run_tool_call_loop_impl(
         p,
         None,
@@ -3073,6 +3073,7 @@ async fn run_tool_call_loop_scoped<'a>(
             zeroclaw_api::model_provider::ChatRequest {
                 messages: &provider_request_messages,
                 tools: request_tools,
+                thinking_level: zeroclaw_api::current_native_thinking_level(),
                 thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
                     .try_with(Clone::clone)
                     .ok()
@@ -4804,8 +4805,8 @@ pub async fn drive_live_sop_actions(
                     // depth — a depth >= 2 step naming the outer agent compares
                     // against the re-assembled child's alias and re-assembles
                     // instead of inheriting the child's scope.
-                    let needs_reassembly =
-                        step_needs_reassembly(agent_alias, step_alias) || foreign_owner;
+                    let changes_agent = step_needs_reassembly(agent_alias, step_alias);
+                    let needs_reassembly = changes_agent || foreign_owner;
                     let reassembly_alias = step_alias.or(agent_alias);
                     // A foreign owner's execution is memoized apart from this
                     // session's own, and keyed by the owner's whole scope: the
@@ -4938,6 +4939,17 @@ pub async fn drive_live_sop_actions(
                             .and_then(|owned| owned.execution_admission.as_ref())
                             .map(AgentExecutionAdmission::config)
                             .or(execution_config);
+                        // A different agent resolves its own level; owner-only
+                        // reassembly keeps the caller's selection. The legacy
+                        // budget remains unchanged on both paths.
+                        let step_native_level = if changes_agent {
+                            owned.and_then(|owned| {
+                                let thinking = &owned.agent.resolved.thinking;
+                                thinking.native_thinking.then_some(thinking.default_level)
+                            })
+                        } else {
+                            zeroclaw_api::current_native_thinking_level()
+                        };
                         let (
                             eff_model_provider,
                             eff_provider_name,
@@ -5123,7 +5135,9 @@ pub async fn drive_live_sop_actions(
                                     step_call_sink.clone(),
                                     crate::agent::history_trim::scope_breadcrumb_context(
                                     step_breadcrumb_context,
-                                    Box::pin(run_tool_call_loop(ToolLoop {
+                                    Box::pin(zeroclaw_api::NATIVE_THINKING_LEVEL.scope(
+                                        step_native_level,
+                                        run_tool_call_loop(ToolLoop {
                                     exec: ResolvedAgentExecution::resolve(
                                         ResolvedModelAccess {
                                             model_provider: eff_model_provider,
@@ -5250,7 +5264,7 @@ pub async fn drive_live_sop_actions(
                                     // The step runs on the queuing loop's
                                     // binding, same-agent or cross-agent.
                                     capability_binding,
-                                    })),
+                                    }))),
                                     ),
                                 )
                             )

@@ -5869,12 +5869,6 @@ impl Config {
                 .get(alias)
                 .map(ActiveStorage::Markdown)
                 .unwrap_or(ActiveStorage::None),
-            "lucid" => self
-                .storage
-                .lucid
-                .get(alias)
-                .map(ActiveStorage::Lucid)
-                .unwrap_or(ActiveStorage::None),
             _ => ActiveStorage::None,
         }
     }
@@ -5896,8 +5890,6 @@ pub enum ActiveStorage<'a> {
     Qdrant(&'a QdrantStorageConfig),
     /// Markdown directory storage instance.
     Markdown(&'a MarkdownStorageConfig),
-    /// Lucid CLI sync instance.
-    Lucid(&'a LucidStorageConfig),
 }
 
 impl ActiveStorage<'_> {
@@ -5910,7 +5902,6 @@ impl ActiveStorage<'_> {
             ActiveStorage::Postgres(_) => "postgres",
             ActiveStorage::Qdrant(_) => "qdrant",
             ActiveStorage::Markdown(_) => "markdown",
-            ActiveStorage::Lucid(_) => "lucid",
         }
     }
 }
@@ -13581,10 +13572,6 @@ pub struct StorageConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub markdown: HashMap<String, MarkdownStorageConfig>,
-    /// Lucid CLI sync instances (`[storage.lucid.<alias>]`).
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    #[nested]
-    pub lucid: HashMap<String, LucidStorageConfig>,
 }
 
 /// SQLite storage backend (`[storage.sqlite.<alias>]`).
@@ -13684,32 +13671,6 @@ pub struct MarkdownStorageConfig {
     /// Optional override for the markdown root directory.
     /// When unset, defaults to `<workspace_dir>/memory/`.
     pub directory: Option<String>,
-}
-
-/// Lucid CLI sync backend (`[storage.lucid.<alias>]`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-#[prefix = "storage_lucid"]
-#[serde(default)]
-pub struct LucidStorageConfig {
-    /// Optional path to the lucid-memory binary. When unset, the bare `lucid`
-    /// executable is resolved on `PATH`. A blank or whitespace-only value is
-    /// rejected at config validation and remains invalid if startup continues,
-    /// so an invalid explicit selector never falls through to `PATH`.
-    pub binary_path: Option<String>,
-    /// Recall (context) timeout override, in milliseconds. Lucid CLI cold
-    /// starts (loading the local embedding model) can exceed 1.5s on ARM
-    /// hosts; raise this if recalls still time out on your hardware.
-    /// Unset falls back to the built-in default (3000ms). `0` is rejected
-    /// at config validation; because startup warns and continues after
-    /// validation errors, a `0` that reaches the runtime is treated as
-    /// unset and falls back to the default.
-    pub recall_timeout_ms: Option<u64>,
-    /// Store timeout override, in milliseconds. Same cold-start
-    /// consideration as `recall_timeout_ms`. Unset falls back to the
-    /// built-in default (3000ms); `0` is rejected at validation and, if
-    /// startup continues after the warning, is likewise treated as unset.
-    pub store_timeout_ms: Option<u64>,
 }
 
 fn default_storage_schema() -> String {
@@ -18425,10 +18386,13 @@ fn default_matrix_message_max_bytes() -> usize {
 
 /// One entry in `channels.telegram.<alias>.trusted_groups`.
 ///
-/// A plain `<chat_id>` grants access to every message in the group, while
-/// `<chat_id>:<thread_id>` restricts the grant to one forum topic.
+/// A plain `<chat_id>` grants access to every message in the group,
+/// `<chat_id>:<thread_id>` restricts the grant to one forum topic, and the
+/// exact `"*"` grants access to every group and topic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustedGroupScope {
+    /// Every group and topic.
+    Wildcard,
     /// Every topic in the group.
     Group { chat_id: i64 },
     /// One exact forum topic in the group.
@@ -18442,9 +18406,10 @@ impl TrustedGroupScope {
     }
 
     /// Whether this scope covers `chat_id` and, for a topic scope, the exact
-    /// `thread_id`. A group scope ignores `thread_id`.
+    /// `thread_id`. Group and wildcard scopes ignore `thread_id`.
     pub fn matches(self, chat_id: i64, thread_id: Option<i64>) -> bool {
         match self {
+            Self::Wildcard => true,
             Self::Group {
                 chat_id: trusted_chat,
             } => trusted_chat == chat_id,
@@ -18470,13 +18435,13 @@ impl TrustedGroupScopeError {
     fn message(self) -> &'static str {
         match self {
             Self::Empty => {
-                "must be a negative numeric Telegram group chat.id or a \"<chat_id>:<thread_id>\" topic entry"
+                "must be a negative numeric Telegram group chat.id, a \"<chat_id>:<thread_id>\" topic entry, or the exact wildcard \"*\""
             }
             Self::TooManySeparators => {
-                "must contain at most one ':' separator (\"<chat_id>\" or \"<chat_id>:<thread_id>\"); wildcards and ranges are not accepted"
+                "must contain at most one ':' separator (\"<chat_id>\" or \"<chat_id>:<thread_id>\"); only the exact wildcard \"*\" is accepted"
             }
             Self::ChatIdNotNumeric | Self::ChatIdNotNegative => {
-                "must start with a negative numeric Telegram group chat.id (for example \"-1001234567890\"); a user ID or username is not accepted"
+                "must start with a negative numeric Telegram group chat.id (for example \"-1001234567890\") or be the exact wildcard \"*\"; a user ID or username is not accepted"
             }
             Self::ThreadIdNotNumeric | Self::ThreadIdNotPositive => {
                 "must use a positive numeric message_thread_id after the ':' (for example \"-1001234567890:42\")"
@@ -18489,6 +18454,9 @@ fn parse_trusted_group_scope(entry: &str) -> Result<TrustedGroupScope, TrustedGr
     let entry = entry.trim();
     if entry.is_empty() {
         return Err(TrustedGroupScopeError::Empty);
+    }
+    if entry == "*" {
+        return Ok(TrustedGroupScope::Wildcard);
     }
     match entry.split_once(':') {
         None => {
@@ -18585,12 +18553,13 @@ pub struct TelegramConfig {
     /// without a matching peer-group sender entry.
     ///
     /// Each entry is either a negative numeric `chat.id`, which grants every
-    /// message in that group, or `"<chat_id>:<thread_id>"`, which grants only
-    /// that exact forum topic. Topic entries require a positive numeric
-    /// `message_thread_id` and `is_topic_message = true` on the update, so a
-    /// general chat message or an ordinary reply-thread is not covered. Positive
-    /// user IDs, usernames, wildcards, and malformed entries are rejected by
-    /// config validation.
+    /// message in that group, `"<chat_id>:<thread_id>"`, which grants only
+    /// that exact forum topic, or the exact wildcard `"*"`, which grants every
+    /// group and topic the bot can see. Topic entries require a positive
+    /// numeric `message_thread_id` and `is_topic_message = true` on the update,
+    /// so a general chat message or an ordinary reply-thread is not covered.
+    /// Positive user IDs, usernames, partial wildcards, and malformed entries
+    /// are rejected by config validation.
     ///
     /// Topic entries put a group into topic-only mode unless the same group also
     /// has a whole-group entry. In topic-only mode, messages outside the listed
@@ -18608,6 +18577,22 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub trusted_groups: Vec<String>,
+    /// Telegram user IDs allowed to send direct messages without a matching
+    /// peer-group sender entry.
+    ///
+    /// Entries are positive numeric user IDs, or `"*"` to admit every user who
+    /// starts a private chat with the bot. Negative IDs, usernames, and
+    /// non-numeric values are rejected by config validation.
+    ///
+    /// Like `trusted_groups`, this is an additional grant, not a restriction:
+    /// direct messages without a matching entry keep using the normal
+    /// peer-group sender allowlist. The grant does not override `ignore` deny
+    /// entries and does not grant approval authority. It applies to private
+    /// chats only; group messages are unaffected, and `mention_only` does not
+    /// apply to direct messages.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub trusted_dm_users: Vec<String>,
     /// Notice sent to a sender this channel has not authorized. `{identity}`
     /// expands to the sender's Telegram user ID (or username when no ID is
     /// available) and `{bind_command}` to the `zeroclaw channel bind-telegram`
@@ -18709,6 +18694,7 @@ impl Default for TelegramConfig {
             interrupt_on_new_message: false,
             mention_only: false,
             trusted_groups: Vec::new(),
+            trusted_dm_users: Vec::new(),
             unauthorized_message: None,
             rich_messages: false,
             per_user_session: true,
@@ -18745,6 +18731,27 @@ impl TelegramConfig {
             if let Err(error) = parse_trusted_group_scope(entry) {
                 let reason = error.message();
                 validation_bail!(InvalidFormat, path, "{path} {reason}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate `trusted_dm_users` entries.
+    ///
+    /// The field is a user-level grant, so a group chat ID, username, or
+    /// malformed entry here would silently authorize nothing. Reject anything
+    /// that is not a positive numeric user ID or the exact `"*"` wildcard.
+    pub fn validate_trusted_dm_users(&self, alias: &str) -> Result<()> {
+        for (index, entry) in self.trusted_dm_users.iter().enumerate() {
+            let path = format!("channels.telegram.{alias}.trusted_dm_users[{index}]");
+            let trimmed = entry.trim();
+            let valid = trimmed == "*" || trimmed.parse::<i64>().is_ok_and(|user_id| user_id > 0);
+            if !valid {
+                validation_bail!(
+                    InvalidFormat,
+                    path,
+                    "{path} must be a positive numeric Telegram user ID (for example \"111111111\") or the exact wildcard \"*\"; a group chat ID, username, or @username is not accepted"
+                );
             }
         }
         Ok(())
@@ -26655,35 +26662,19 @@ impl Config {
             }
         }
 
-        let mut lucid_aliases: Vec<&String> = self.storage.lucid.keys().collect();
-        lucid_aliases.sort();
-        for alias in lucid_aliases {
-            let lucid = &self.storage.lucid[alias];
-            if lucid
-                .binary_path
-                .as_ref()
-                .is_some_and(|path| path.trim().is_empty())
-            {
-                validation_bail!(
-                    RequiredFieldEmpty,
-                    format!("storage.lucid.{alias}.binary_path"),
-                    "storage.lucid.{alias}.binary_path must not be empty"
-                );
-            }
-            if matches!(lucid.recall_timeout_ms, Some(0)) {
-                validation_bail!(
-                    InvalidNumericRange,
-                    format!("storage.lucid.{alias}.recall_timeout_ms"),
-                    "storage.lucid.{alias}.recall_timeout_ms must be greater than 0"
-                );
-            }
-            if matches!(lucid.store_timeout_ms, Some(0)) {
-                validation_bail!(
-                    InvalidNumericRange,
-                    format!("storage.lucid.{alias}.store_timeout_ms"),
-                    "storage.lucid.{alias}.store_timeout_ms must be greater than 0"
-                );
-            }
+        // Load replaces a removed backend in the file (`RETIRED_VALUES`), so
+        // one seen here arrived afterwards, from an environment override or a
+        // config edit. The memory factory would refuse it at startup; refuse
+        // it before it is saved or applied.
+        if crate::migration::is_retired_memory_backend(&self.memory.backend) {
+            validation_bail!(
+                InvalidEnumVariant,
+                "memory.backend",
+                "memory.backend = {:?} selects the Lucid memory backend, which was removed; set \
+                 memory.backend = \"sqlite\": the SQLite store Lucid wrote to already holds its \
+                 memories",
+                self.memory.backend
+            );
         }
 
         // Reply-pacing bounds — both `reply_min_interval_secs` and
@@ -26713,6 +26704,7 @@ impl Config {
         for (alias, tg) in &self.channels.telegram {
             tg.validate_bot_token(alias)?;
             tg.validate_trusted_groups(alias)?;
+            tg.validate_trusted_dm_users(alias)?;
             validate_http_base_url(
                 &format!("channels.telegram.{alias}.api_base_url"),
                 &tg.api_base_url,
@@ -29078,8 +29070,12 @@ impl Config {
             // config loaded would leave without the notice it is owed.
             let mut retired = crate::migration::apply_retired_keys_to_doc(doc.as_table_mut());
             // Values above a `CAPPED_KEYS` maximum are lowered the same way,
-            // with the notice the load path gives.
+            // with the notice the load path gives, and values that select
+            // something retired (`RETIRED_VALUES`) are replaced.
             retired.extend(crate::migration::lower_capped_keys_in_doc(
+                doc.as_table_mut(),
+            ));
+            retired.extend(crate::migration::replace_retired_values_in_doc(
                 doc.as_table_mut(),
             ));
             // Then sync onto the spelling the snapshot is written in, keeping
@@ -29227,8 +29223,13 @@ impl Config {
         let mut retired = crate::migration::apply_retired_keys_to_doc(doc.as_table_mut());
         // A value above a `CAPPED_KEYS` maximum is lowered for the same
         // reason: the load path lowers it, so it is never dirty, and it would
-        // otherwise stay in the file through every incremental save.
+        // otherwise stay in the file through every incremental save. A value
+        // that selects something retired (`RETIRED_VALUES`) is replaced for
+        // that reason too.
         retired.extend(crate::migration::lower_capped_keys_in_doc(
+            doc.as_table_mut(),
+        ));
+        retired.extend(crate::migration::replace_retired_values_in_doc(
             doc.as_table_mut(),
         ));
         // A setting the file spells another way the schema accepts
@@ -29659,14 +29660,16 @@ fn log_migration_saved(notices: &[crate::migration::MigrationNotice]) {
     }
 }
 
-/// Log each retired key a save removed from `config.toml`, and each capped
-/// value it lowered. Called only once the file is durably replaced: a failed
-/// write leaves them on disk and must not claim otherwise.
+/// Log each retired key a save removed from `config.toml`, each capped value
+/// it lowered, and each retired value it replaced. Called only once the file
+/// is durably replaced: a failed write leaves them on disk and must not claim
+/// otherwise.
 fn log_retirements_saved(retired: &[crate::migration::MigrationNotice]) {
     for notice in retired {
         let path = match notice {
             crate::migration::MigrationNotice::Removed { path, .. }
-            | crate::migration::MigrationNotice::Lowered { path, .. } => path.as_str(),
+            | crate::migration::MigrationNotice::Lowered { path, .. }
+            | crate::migration::MigrationNotice::Replaced { path, .. } => path.as_str(),
             crate::migration::MigrationNotice::AssumedV1
             | crate::migration::MigrationNotice::InferredV3
             | crate::migration::MigrationNotice::IgnoredEnvOverride { .. } => continue,
@@ -36758,6 +36761,7 @@ custom_ca_secret = "corp_ca"
         let tg = TelegramConfig {
             bot_token: "tok".into(),
             trusted_groups: vec!["-1001234567890".into(), " -1009876543210 ".into()],
+            trusted_dm_users: vec![],
             ..Default::default()
         };
         config.channels.telegram.insert("default".to_string(), tg);
@@ -36767,11 +36771,124 @@ custom_ca_secret = "corp_ca"
     }
 
     #[test]
+    async fn validate_accepts_trusted_groups_wildcard() {
+        let mut config = Config::default();
+        let tg = TelegramConfig {
+            bot_token: "tok".into(),
+            trusted_groups: vec!["*".into()],
+            trusted_dm_users: vec![],
+            ..Default::default()
+        };
+        config.channels.telegram.insert("default".to_string(), tg);
+        config
+            .validate()
+            .expect("the exact trusted_groups wildcard must be accepted");
+    }
+
+    #[test]
+    async fn validate_accepts_trusted_dm_users_ids_and_wildcard() {
+        for entries in [
+            vec!["111111111".into(), " 222222222 ".into()],
+            vec!["*".into()],
+        ] {
+            let mut config = Config::default();
+            let tg = TelegramConfig {
+                bot_token: "tok".into(),
+                trusted_dm_users: entries,
+                ..Default::default()
+            };
+            config.channels.telegram.insert("default".to_string(), tg);
+            config
+                .validate()
+                .expect("positive user IDs and the exact wildcard must be accepted");
+        }
+    }
+
+    #[test]
+    async fn validate_rejects_non_positive_trusted_dm_user_ids() {
+        for entry in ["-1001234567890", "0"] {
+            let mut config = Config::default();
+            let tg = TelegramConfig {
+                bot_token: "tok".into(),
+                trusted_dm_users: vec![entry.into()],
+                ..Default::default()
+            };
+            config.channels.telegram.insert("home".to_string(), tg);
+            let err = config
+                .validate()
+                .expect_err("only positive numeric user IDs are valid DM grants");
+            let message = err.to_string();
+            assert!(
+                message.contains("channels.telegram.home.trusted_dm_users[0]"),
+                "error must name the offending entry; got: {message}"
+            );
+            assert!(
+                message.contains("positive numeric Telegram user ID"),
+                "error must explain the expected shape; got: {message}"
+            );
+        }
+    }
+
+    #[test]
+    async fn validate_rejects_trusted_dm_usernames_and_partial_wildcards() {
+        for entry in ["@my_user", "my_user", "*111", "111*", "@*"] {
+            let mut config = Config::default();
+            let tg = TelegramConfig {
+                bot_token: "tok".into(),
+                trusted_dm_users: vec![entry.into()],
+                ..Default::default()
+            };
+            config.channels.telegram.insert("home".to_string(), tg);
+            let err = config
+                .validate()
+                .expect_err("usernames and partial wildcards are not valid DM grants");
+            assert!(
+                err.to_string()
+                    .contains("channels.telegram.home.trusted_dm_users[0]"),
+                "error must name the offending entry; got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    async fn validate_rejects_trusted_group_partial_wildcards_and_topic_wildcards() {
+        for entry in ["*-1001234567890", "-1001234567890*", "-1001234567890:*"] {
+            let mut config = Config::default();
+            let tg = TelegramConfig {
+                bot_token: "tok".into(),
+                trusted_groups: vec![entry.into()],
+                trusted_dm_users: vec![],
+                ..Default::default()
+            };
+            config.channels.telegram.insert("home".to_string(), tg);
+            let err = config
+                .validate()
+                .expect_err("only the exact wildcard or a negative chat ID is valid");
+            assert!(
+                err.to_string()
+                    .contains("channels.telegram.home.trusted_groups[0]"),
+                "error must name the offending entry; got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    async fn trusted_dm_users_defaults_to_empty() {
+        let parsed: TelegramConfig = toml::from_str(r#"bot_token = "tok""#).unwrap();
+        assert!(parsed.trusted_dm_users.is_empty());
+
+        let from_default = TelegramConfig::default();
+        assert!(from_default.trusted_dm_users.is_empty());
+        assert!(from_default.trusted_groups.is_empty());
+    }
+
+    #[test]
     async fn validate_rejects_positive_trusted_group_id() {
         let mut config = Config::default();
         let tg = TelegramConfig {
             bot_token: "tok".into(),
             trusted_groups: vec!["8734062810".into()],
+            trusted_dm_users: vec![],
             ..Default::default()
         };
         config.channels.telegram.insert("home".to_string(), tg);
@@ -36795,6 +36912,7 @@ custom_ca_secret = "corp_ca"
         let tg = TelegramConfig {
             bot_token: "tok".into(),
             trusted_groups: vec!["@my_group".into()],
+            trusted_dm_users: vec![],
             ..Default::default()
         };
         config.channels.telegram.insert("home".to_string(), tg);
@@ -36879,8 +36997,8 @@ custom_ca_secret = "corp_ca"
     }
 
     #[test]
-    async fn validate_rejects_trusted_group_wildcards() {
-        for entry in ["-1001234567890:*", "-1001234567890*"] {
+    async fn validate_rejects_partial_trusted_group_wildcards() {
+        for entry in ["-1001234567890:*", "-1001234567890*", "*-1001234567890"] {
             let mut config = Config::default();
             let tg = TelegramConfig {
                 bot_token: "tok".into(),
@@ -36890,7 +37008,7 @@ custom_ca_secret = "corp_ca"
             config.channels.telegram.insert("home".to_string(), tg);
             config
                 .validate()
-                .expect_err("wildcards and prefix wildcards are not accepted");
+                .expect_err("only the exact wildcard is accepted");
         }
     }
 
@@ -37795,7 +37913,6 @@ auto_save = true
         assert!(storage.postgres.is_empty());
         assert!(storage.qdrant.is_empty());
         assert!(storage.markdown.is_empty());
-        assert!(storage.lucid.is_empty());
     }
 
     #[test]
@@ -38364,6 +38481,7 @@ auto_save = true
                         interrupt_on_new_message: false,
                         mention_only: false,
                         trusted_groups: vec![],
+                        trusted_dm_users: vec![],
                         unauthorized_message: None,
                         per_user_session: true,
                         passive_group_context: false,
@@ -38925,68 +39043,55 @@ connect_timeout_secs = 12
         assert_eq!(pg.connect_timeout_secs, Some(12));
     }
 
+    /// Load replaces a Lucid backend, so one that reaches validation was set
+    /// afterwards (an environment override, a config edit). It is refused at
+    /// `memory.backend`, naming `sqlite`, in every spelling of the kind; the
+    /// live backends still validate.
     #[test]
-    async fn storage_lucid_timeout_overrides_deserialize() {
-        let raw = r#"
-default_temperature = 0.7
-
-[storage.lucid.default]
-binary_path = "/opt/lucid/bin/lucid"
-recall_timeout_ms = 5000
-store_timeout_ms = 4000
-"#;
-
-        let parsed = parse_test_config(raw);
-        let lucid = parsed
-            .storage
-            .lucid
-            .get("default")
-            .expect("lucid.default present");
-        assert_eq!(lucid.binary_path.as_deref(), Some("/opt/lucid/bin/lucid"));
-        assert_eq!(lucid.recall_timeout_ms, Some(5000));
-        assert_eq!(lucid.store_timeout_ms, Some(4000));
-    }
-
-    #[test]
-    async fn validate_rejects_zero_lucid_timeouts_with_alias_qualified_paths() {
-        for field in ["recall_timeout_ms", "store_timeout_ms"] {
-            let raw = format!(
-                r#"
-default_temperature = 0.7
-
-[storage.lucid.edge_arm]
-{field} = 0
-"#
-            );
-            let parsed = parse_test_config(&raw);
-            let error = parsed
+    async fn validate_rejects_a_lucid_backend_set_after_load() {
+        for retired in ["lucid", "Lucid.x", " LUCID ", "lucid.selected"] {
+            let mut config = Config::default();
+            config.memory.backend = retired.to_string();
+            let error = config
                 .validate()
-                .expect_err("zero Lucid timeout must fail validation");
-            let expected_path = format!("storage.lucid.edge_arm.{field}");
-            assert!(
-                error.to_string().contains(&expected_path),
-                "validation error must name {expected_path}: {error:#}"
+                .expect_err("a removed memory backend must fail validation");
+            let structured = error
+                .downcast_ref::<crate::api_error::ConfigApiError>()
+                .unwrap_or_else(|| panic!("{retired:?}: not a structured error: {error:#}"));
+            assert_eq!(
+                structured.path.as_deref(),
+                Some("memory.backend"),
+                "{retired:?}"
             );
+            assert_eq!(
+                structured.code,
+                crate::api_error::ConfigApiCode::InvalidEnumVariant,
+                "{retired:?}"
+            );
+            assert!(
+                structured.message.contains("removed") && structured.message.contains("sqlite"),
+                "{retired:?}: {}",
+                structured.message
+            );
+        }
+        for live in ["sqlite", "sqlite.default", "markdown", "none"] {
+            let mut config = Config::default();
+            config.memory.backend = live.to_string();
+            config
+                .validate()
+                .unwrap_or_else(|err| panic!("{live:?} must validate: {err:#}"));
         }
     }
 
+    /// `[storage.lucid.<alias>]` is no longer a schema section: dashboards
+    /// and pickers that walk the schema stop offering it.
     #[test]
-    async fn validate_rejects_blank_lucid_binary_with_alias_qualified_path() {
-        let raw = r#"
-default_temperature = 0.7
-
-[storage.lucid.edge_arm]
-binary_path = "   "
-"#;
-        let parsed = parse_test_config(raw);
-        let error = parsed
-            .validate()
-            .expect_err("blank Lucid binary path must fail validation");
+    async fn lucid_is_no_longer_a_storage_section() {
         assert!(
-            error
-                .to_string()
-                .contains("storage.lucid.edge_arm.binary_path"),
-            "validation error must name the alias-qualified binary path: {error:#}"
+            !Config::map_key_sections()
+                .iter()
+                .any(|section| section.path.starts_with("storage.lucid")),
+            "storage.lucid must not be a keyed section"
         );
     }
 
@@ -40587,6 +40692,7 @@ default_temperature = 0.7
             interrupt_on_new_message: true,
             mention_only: false,
             trusted_groups: vec![],
+            trusted_dm_users: vec![],
             unauthorized_message: None,
             per_user_session: true,
             passive_group_context: false,
@@ -48801,6 +48907,7 @@ high_entropy_tokens = false
                 interrupt_on_new_message: false,
                 mention_only: false,
                 trusted_groups: vec![],
+                trusted_dm_users: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -52092,6 +52199,63 @@ channel = "notion"
         }
     }
 
+    /// Both saves carry the retired Lucid backend out of the file: the values
+    /// that selected it say `sqlite`, the Lucid table is gone, and a reload
+    /// has nothing left to change. The incremental save edits in place, so
+    /// the replaced values keep their comments and an unrelated commented
+    /// key keeps its bytes.
+    #[test]
+    async fn saves_replace_a_lucid_backend_in_the_file() {
+        let raw = format!(
+            "schema_version = {}\n\
+             locale = \"en\" # operator locale\n\n\
+             [memory]\nbackend = \"lucid\" # chosen at quickstart\n\n\
+             [storage.lucid.default]\nbinary_path = \"/opt/lucid/bin/lucid\"\n\n\
+             [agents.alpha.memory]\nbackend = \"lucid\" # alpha's store\n\n\
+             [observability]\nbackend = \"none\"\n\n\
+             [tools]\noptional = [\"*\"]\n",
+            crate::migration::CURRENT_SCHEMA_VERSION
+        );
+        for full in [false, true] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(&config_path, &raw).unwrap();
+            let mut config = crate::migration::migrate_to_current_salvaged(&raw).config;
+            config.config_path = config_path.clone();
+            config.loaded_from = Some(config_path.clone());
+            config.observability.backend = ObservabilityBackend::Otel;
+            config.mark_dirty("observability.backend");
+            if full {
+                config.save().await.unwrap();
+            } else {
+                config.save_dirty().await.unwrap();
+            }
+            let written = std::fs::read_to_string(&config_path).unwrap();
+            assert!(!written.contains("lucid"), "full={full}:\n{written}");
+            assert!(
+                written.contains("backend = \"otel\""),
+                "full={full}:\n{written}"
+            );
+            if !full {
+                for kept in [
+                    "locale = \"en\" # operator locale\n",
+                    "[memory]\nbackend = \"sqlite\" # chosen at quickstart\n",
+                    "[agents.alpha.memory]\nbackend = \"sqlite\" # alpha's store\n",
+                ] {
+                    assert!(written.contains(kept), "`{kept}` must survive:\n{written}");
+                }
+            }
+            let reloaded = crate::migration::migrate_to_current_salvaged(&written);
+            assert!(
+                reloaded.notices.is_empty(),
+                "full={full}: {:?}",
+                reloaded.notices
+            );
+            assert!(reloaded.dropped.is_empty(), "full={full}");
+            assert_eq!(reloaded.config.memory.backend, "sqlite", "full={full}");
+        }
+    }
+
     #[test]
     async fn save_dirty_removes_retired_dashboard_code_length() {
         // An unrelated incremental save must drop the retired dashboard
@@ -53266,7 +53430,12 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         assert_description(&a2a, ".public_base_url", "operator-supplied base URL");
 
         let thinking = crate::scattered_types::ThinkingConfig::default().prop_fields();
-        assert_description(&thinking, ".native_thinking", "selected level has a budget");
+        assert_description(&thinking, ".native_thinking", "retain their token budgets");
+        assert_description(
+            &thinking,
+            ".native_thinking",
+            "OpenAI models receive reasoning effort for every level",
+        );
 
         let compression = crate::scattered_types::ContextCompressionConfig::default().prop_fields();
         assert_description(&compression, ".summary_provider", "<type>.<alias>");
