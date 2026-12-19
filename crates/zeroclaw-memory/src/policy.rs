@@ -1,7 +1,14 @@
 //! Policy engine for memory operations.
 
 use super::traits::MemoryCategory;
+use std::sync::Arc;
 use zeroclaw_config::schema::MemoryPolicyConfig;
+
+tokio::task_local! {
+    // Bind the preflight policy to just this store, even when two callers share
+    // a backend. SQLite captures it before dispatching the blocking write.
+    static STORE_POLICY: Option<Arc<PolicyEnforcer>>;
+}
 
 /// Policy enforcer that validates memory operations.
 pub struct PolicyEnforcer {
@@ -13,6 +20,23 @@ impl PolicyEnforcer {
         Self {
             config: config.clone(),
         }
+    }
+
+    pub(crate) fn limits_namespaces(&self) -> bool {
+        self.config.max_entries_per_namespace > 0
+    }
+
+    pub(crate) fn limits_categories(&self) -> bool {
+        self.config.max_entries_per_category > 0
+    }
+
+    pub(crate) async fn run_store<F: Future>(self, write: F) -> F::Output {
+        let policy = (self.limits_namespaces() || self.limits_categories()).then(|| Arc::new(self));
+        STORE_POLICY.scope(policy, write).await
+    }
+
+    pub(crate) fn current_store() -> Option<Arc<Self>> {
+        STORE_POLICY.try_with(Clone::clone).ok().flatten()
     }
 
     /// Check if a namespace is read-only.
@@ -37,9 +61,7 @@ impl PolicyEnforcer {
 
     /// Check if adding an entry would exceed namespace limits.
     pub fn check_namespace_limit(&self, current_count: usize) -> Result<(), PolicyViolation> {
-        if self.config.max_entries_per_namespace > 0
-            && current_count >= self.config.max_entries_per_namespace
-        {
+        if self.limits_namespaces() && current_count >= self.config.max_entries_per_namespace {
             return Err(PolicyViolation::NamespaceQuotaExceeded {
                 max: self.config.max_entries_per_namespace,
                 current: current_count,
@@ -50,9 +72,7 @@ impl PolicyEnforcer {
 
     /// Check if adding an entry would exceed category limits.
     pub fn check_category_limit(&self, current_count: usize) -> Result<(), PolicyViolation> {
-        if self.config.max_entries_per_category > 0
-            && current_count >= self.config.max_entries_per_category
-        {
+        if self.limits_categories() && current_count >= self.config.max_entries_per_category {
             return Err(PolicyViolation::CategoryQuotaExceeded {
                 max: self.config.max_entries_per_category,
                 current: current_count,
@@ -79,6 +99,23 @@ pub enum PolicyViolation {
     ReadOnlyNamespace(String),
     NamespaceQuotaExceeded { max: usize, current: usize },
     CategoryQuotaExceeded { max: usize, current: usize },
+}
+
+impl PolicyViolation {
+    pub(crate) fn store_error(self, key: &str, namespace: &str) -> anyhow::Error {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({
+                    "key": key,
+                    "namespace": namespace,
+                    "error": self.to_string(),
+                })),
+            "memory write denied by policy"
+        );
+        anyhow::Error::msg(format!("memory write denied by policy: {self}"))
+    }
 }
 
 impl std::fmt::Display for PolicyViolation {

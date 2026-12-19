@@ -153,7 +153,8 @@ impl CronAddScheduleArg {
             Self::AfterSeconds(after_seconds) => {
                 let after_seconds = i64::try_from(after_seconds)
                     .map_err(|_| "Invalid schedule: after_seconds is too large")?;
-                let delay = ChronoDuration::seconds(after_seconds);
+                let delay = ChronoDuration::try_seconds(after_seconds)
+                    .ok_or("Invalid schedule: after_seconds is too large")?;
                 let at = Utc::now().checked_add_signed(delay).ok_or_else(|| {
                     "Invalid schedule: after_seconds overflowed DateTime arithmetic".to_string()
                 })?;
@@ -312,11 +313,6 @@ impl Tool for CronAddTool {
                     "type": "boolean",
                     "description": "If true (default), recall and inject memory context before agent job runs. Set to false for stateless digest/report jobs that should not accumulate or consume memory entries.",
                     "default": true
-                },
-                "approved": {
-                    "type": "boolean",
-                    "description": "Set true to explicitly approve medium/high-risk shell commands in supervised mode",
-                    "default": false
                 }
             },
             "required": ["schedule"]
@@ -1035,6 +1031,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_after_schedule_beyond_a_duration_without_panicking() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+
+        // i64::MAX fits the i64 conversion but not a chrono duration; the
+        // second value is the smallest that does not fit.
+        for after_seconds in [9_223_372_036_854_775_807_u64, 9_223_372_036_854_776] {
+            let result = tool
+                .execute(json!({
+                    "schedule": { "kind": "after", "after_seconds": after_seconds },
+                    "job_type": "agent",
+                    "prompt": "remind me"
+                }))
+                .await
+                .unwrap();
+
+            assert!(!result.success, "{after_seconds}");
+            assert_eq!(
+                result.error.as_deref(),
+                Some("Invalid schedule: after_seconds is too large"),
+                "{after_seconds}"
+            );
+        }
+        assert!(cron::list_jobs(&cfg).unwrap().is_empty());
+    }
+
+    /// The first fire time whose stored RFC 3339 text the cron store cannot
+    /// read back; everything before it reads back.
+    fn first_unreadable_fire_time() -> chrono::DateTime<Utc> {
+        use chrono::TimeZone;
+        Utc.with_ymd_and_hms(10000, 1, 1, 0, 0, 0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rejects_after_schedule_the_store_could_not_read_back() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+        // At least one second past it, however the clock moves meanwhile.
+        let after_seconds =
+            u64::try_from((first_unreadable_fire_time() - Utc::now()).num_seconds() + 1).unwrap();
+
+        for (job_type, body) in [("shell", "command"), ("agent", "prompt")] {
+            let result = tool
+                .execute(json!({
+                    "schedule": { "kind": "after", "after_seconds": after_seconds },
+                    "job_type": job_type,
+                    body: "echo ok"
+                }))
+                .await
+                .unwrap();
+
+            assert!(!result.success, "{job_type}");
+            let error = result.error.unwrap_or_default();
+            assert!(error.contains("too large"), "{job_type}: {error}");
+        }
+        assert!(cron::list_jobs(&cfg).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn accepts_after_schedule_up_to_the_last_fire_time_the_store_reads_back() {
+        use chrono::Datelike;
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+        // An hour before the last readable second.
+        let after_seconds =
+            u64::try_from((first_unreadable_fire_time() - Utc::now()).num_seconds() - 3600)
+                .unwrap();
+
+        for (job_type, body) in [("shell", "command"), ("agent", "prompt")] {
+            let result = tool
+                .execute(json!({
+                    "schedule": { "kind": "after", "after_seconds": after_seconds },
+                    "job_type": job_type,
+                    body: "echo ok"
+                }))
+                .await
+                .unwrap();
+            assert!(result.success, "{job_type}: {:?}", result.error);
+        }
+        let jobs = cron::list_jobs(&cfg).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|job| job.next_run.year() == 9999));
+    }
+
+    #[tokio::test]
     async fn accepts_stringified_schedule_with_timezone() {
         let tmp = TempDir::new().unwrap();
         let cfg = test_config(&tmp).await;
@@ -1344,6 +1429,28 @@ mod tests {
         );
         assert!(error.contains("at_local="), "{error}");
         assert!(error.contains("delta_seconds="), "{error}");
+    }
+
+    #[test]
+    fn schema_does_not_advertise_self_approval() {
+        // `approved` is runtime plumbing injected by the approval gate,
+        // never a model-facing parameter.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = Arc::new(Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        });
+        let security = Arc::new(SecurityPolicy::from_risk_profile(
+            &zeroclaw_config::schema::RiskProfileConfig::default(),
+            &cfg.data_dir,
+        ));
+        let tool = CronAddTool::new(cfg, security, TEST_AGENT);
+        assert!(
+            tool.parameters_schema()["properties"]
+                .get("approved")
+                .is_none()
+        );
     }
 
     #[test]
