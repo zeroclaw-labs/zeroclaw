@@ -13526,7 +13526,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                         config.prop_fields().into_iter().map(|f| f.name).collect();
                     path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
                 }
-                config.set_prop_persistent(&path, &selected_value)?;
+                let pre_existing = config.set_prop_persistent_validated(&path, &selected_value)?;
                 // The comment is written by the value save itself, so it is
                 // serialized exactly as the save is: a second write after it
                 // would re-read the file and could overwrite a save another
@@ -13537,6 +13537,16 @@ Add pricing to the active provider profile or supply a catalog entry."
                     .map(|c| (path.clone(), c.clone()))
                     .collect();
                 Box::pin(config.save_dirty_with_comments(&annotations)).await?;
+                if let Some(warning) = pre_existing {
+                    eprintln!(
+                        "{}",
+                        ta(
+                            "cli-config-pre-existing-validation-warning",
+                            &[("error", &warning.to_string())],
+                            "warning: config still has a pre-existing validation error: {$error}",
+                        )
+                    );
+                }
                 if json {
                     let envelope = if Config::prop_is_secret(&path) {
                         serde_json::json!({"path": path, "populated": true})
@@ -13725,9 +13735,12 @@ Add pricing to the active provider profile or supply a catalog entry."
                         let strict_error = std::fs::read_to_string(&config.config_path)
                             .ok()
                             .and_then(|raw| {
-                                crate::config::migration::migrate_to_current(&raw)
-                                    .err()
-                                    .map(|e| format!("{e:#}"))
+                                crate::config::migration::validate_migrated_at_path(
+                                    &raw,
+                                    &config.config_path,
+                                )
+                                .err()
+                                .map(|e| format!("{e:#}"))
                             });
                         if json {
                             let envelope = serde_json::json!({
