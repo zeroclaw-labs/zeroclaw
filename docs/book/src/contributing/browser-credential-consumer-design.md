@@ -28,6 +28,8 @@ Keep credential-bearing pages and browser session material out of generic snapsh
 
 Use disposable HTTPS fixtures. Cover password-only, TOTP-only, both grants and neither. Exercise same-page and staged challenges, revoked grants, changed destinations, cross-origin redirects and frames, backend refusal, cancellation, clock rollover, local and external vault resolution, and absence of credential material in every agent-visible output. Keep existing HTTP and SSH grants independent.
 
+Acceptance fixtures for the shared per-grant approval contract must also cover overlapping matching grants with opposite approval flags: a checked requirement wins regardless of profile order or the unchecked alternative. A non-applicable grant must not grant access. Missing or unenforceable approval refuses the operation. These are implementation acceptance conditions under RFC #12422, not a claim that the current prototype implements profile-based approval.
+
 ## Integration status
 
 The draft implements separate catalog grants, current-record revalidation and a
