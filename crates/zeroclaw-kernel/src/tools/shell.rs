@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use zeroclaw_api::platform::is_android;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
-use zeroclaw_config::policy::ShellTarget;
+use zeroclaw_config::policy::{CommandShell, ShellTarget};
 
 /// Maximum output size in bytes (1MB).
 const MAX_OUTPUT_BYTES: usize = 1_048_576;
@@ -206,6 +206,280 @@ fn get_session_id() -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
+/// The runtime kind `runtime` is. Only the Docker runtime starts its commands
+/// in a container of their own.
+#[doc(hidden)]
+pub fn adapter_runtime_kind(runtime: &dyn RuntimeAdapter) -> zeroclaw_config::schema::RuntimeKind {
+    if runtime.isolates_commands() {
+        zeroclaw_config::schema::RuntimeKind::Docker
+    } else {
+        zeroclaw_config::schema::RuntimeKind::Native
+    }
+}
+
+/// The shell sandbox of a registry whose configuration names another
+/// `[runtime] kind` than the adapter that would start its commands. A
+/// published change to that setting reaches configurations before a reload
+/// rebuilds the adapters that callers hold, and a sandbox chosen for one kind
+/// does not confine a command the other kind starts: a configuration that says
+/// Docker leaves isolation to a container a native adapter never starts, and
+/// the reverse wraps one container launcher in another. Every command is
+/// refused, in both directions, until a reload rebuilds the adapter.
+struct MismatchedRuntimeSandbox {
+    built: zeroclaw_config::schema::RuntimeKind,
+    configured: zeroclaw_config::schema::RuntimeKind,
+}
+
+impl MismatchedRuntimeSandbox {
+    fn refusal(&self) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "the runtime adapter was built for runtime.kind = {built:?}, but the \
+                 configuration these tools are built from sets {configured:?}, so their \
+                 sandbox would not match the runtime that starts their commands; reload \
+                 the daemon to rebuild the adapter",
+                built = self.built.as_wire(),
+                configured = self.configured.as_wire(),
+            ),
+        )
+    }
+}
+
+impl Sandbox for MismatchedRuntimeSandbox {
+    fn wrap_command(&self, _cmd: &mut std::process::Command) -> std::io::Result<()> {
+        Err(self.refusal())
+    }
+
+    fn check_initialization(&self) -> std::io::Result<()> {
+        Err(self.refusal())
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &str {
+        "runtime-mismatch"
+    }
+
+    fn description(&self) -> &str {
+        "The runtime adapter and the configured runtime kind disagree; commands are blocked"
+    }
+}
+
+/// The sandbox for an agent's shell commands when `runtime` starts them and
+/// `configured` is the `[runtime] kind` of the configuration at hand:
+/// [`agent_shell_sandbox`] when the two agree, and a sandbox that refuses
+/// every command when they do not.
+#[doc(hidden)]
+pub fn agent_shell_sandbox_for_runtime(
+    security: &SecurityPolicy,
+    risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+    configured: zeroclaw_config::schema::RuntimeKind,
+    runtime: &dyn RuntimeAdapter,
+) -> Arc<dyn Sandbox> {
+    let built = adapter_runtime_kind(runtime);
+    if built == configured {
+        agent_shell_sandbox(security, risk_profile, configured)
+    } else {
+        Arc::new(MismatchedRuntimeSandbox { built, configured })
+    }
+}
+
+/// A shell sandbox together with the runtime kind it was chosen for, as the
+/// tool factory hands it to the assembly for the agent's skill tools.
+#[derive(Clone)]
+pub(crate) struct ShellSandboxChoice {
+    pub(crate) sandbox: Arc<dyn Sandbox>,
+    pub(crate) chosen_for: zeroclaw_config::schema::RuntimeKind,
+}
+
+impl ShellSandboxChoice {
+    /// The sandbox, for a command `runtime` starts: the chosen one when
+    /// `runtime` is of the kind it was chosen for, and otherwise one that
+    /// refuses every command.
+    pub(crate) fn for_runtime(self, runtime: &dyn RuntimeAdapter) -> Arc<dyn Sandbox> {
+        let built = adapter_runtime_kind(runtime);
+        if built == self.chosen_for {
+            self.sandbox
+        } else {
+            Arc::new(MismatchedRuntimeSandbox {
+                built,
+                configured: self.chosen_for,
+            })
+        }
+    }
+}
+
+/// The sandbox an agent's shell commands run under: the backend its risk
+/// profile selects, rooted at its policy's workspace and extra roots. These
+/// are the inputs the production tool registry builds the shell tool's
+/// sandbox from, so a caller outside the registry gets the same sandbox.
+pub fn agent_shell_sandbox(
+    security: &SecurityPolicy,
+    risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+    runtime_kind: zeroclaw_config::schema::RuntimeKind,
+) -> Arc<dyn Sandbox> {
+    let extra_roots = crate::security::SandboxExtraRoots {
+        read_write: security.allowed_roots.clone(),
+        read_only: security.allowed_roots_read_only.clone(),
+        write_only: security.allowed_roots_write_only.clone(),
+    };
+    crate::security::create_sandbox(
+        &risk_profile.sandbox_config(),
+        runtime_kind,
+        Some(&security.workspace_dir),
+        &extra_roots,
+    )
+}
+
+/// A command whose path arguments were checked against the workspace its
+/// child will run in. Only [`GuardedShell::check_paths`] makes one, so
+/// [`GuardedShell::build`] cannot be reached without that check.
+pub struct WorkspaceCheckedCommand<'c> {
+    command: &'c str,
+    shell: CommandShell,
+}
+
+/// Why [`GuardedShell::build`] produced no child.
+pub enum GuardedShellError {
+    /// The runtime could not build the command.
+    Build(anyhow::Error),
+    /// The runtime built a program other than the shell the command was
+    /// checked in.
+    WrongShell(String),
+    /// The sandbox could not wrap the command.
+    Sandbox(std::io::Error),
+}
+
+/// The one guarded way to turn a shell command into a child process on an
+/// agent's behalf. The shell tool, skill shell tools and scheduled shell jobs
+/// all spawn through it, so each child runs in the policy's workspace (the
+/// directory its path arguments were checked against), inside the agent's
+/// sandbox, with an environment rebuilt from [`SAFE_SHELL_ENV_VARS`] and the
+/// profile's `shell_env_passthrough` instead of the daemon's.
+pub struct GuardedShell<'a> {
+    security: &'a SecurityPolicy,
+    runtime: &'a dyn RuntimeAdapter,
+    sandbox: &'a dyn Sandbox,
+    /// Environment a connected client forwarded for this session. Overlaid
+    /// last, and its `PATH` is the one the shell is resolved on.
+    forwarded_env: Option<&'a HashMap<String, String>>,
+}
+
+impl<'a> GuardedShell<'a> {
+    /// Skill and cron commands never receive a forwarded client environment.
+    pub fn new(
+        security: &'a SecurityPolicy,
+        runtime: &'a dyn RuntimeAdapter,
+        sandbox: &'a dyn Sandbox,
+    ) -> Self {
+        Self {
+            security,
+            runtime,
+            sandbox,
+            forwarded_env: None,
+        }
+    }
+
+    fn effective_path(&self) -> Option<&'a OsStr> {
+        self.forwarded_env
+            .and_then(|env| env.get("PATH"))
+            .map(OsStr::new)
+    }
+
+    /// The grammar the policy reads a command in: that of the program this
+    /// runtime resolves on the child's `PATH`. Nothing is built.
+    pub fn command_shell(&self) -> CommandShell {
+        self.security
+            .command_shell(ShellTarget::of(self.runtime, self.effective_path()))
+    }
+
+    /// Refuse a path argument that leaves the workspace once resolved from
+    /// it, following in-workspace symlinks, read in `shell`. `Err` names the
+    /// path.
+    pub fn check_paths<'c>(
+        &self,
+        command: &'c str,
+        shell: CommandShell,
+    ) -> Result<WorkspaceCheckedCommand<'c>, String> {
+        match self
+            .security
+            .forbidden_workspace_path_argument_in(command, shell)
+        {
+            Some(path) => Err(path),
+            None => Ok(WorkspaceCheckedCommand { command, shell }),
+        }
+    }
+
+    /// Build the child for a checked command: in the workspace, held to the
+    /// shell it was checked in, wrapped by the sandbox, and with the
+    /// environment rebuilt.
+    pub fn build(
+        &self,
+        checked: WorkspaceCheckedCommand<'_>,
+    ) -> Result<tokio::process::Command, GuardedShellError> {
+        let effective_path = self.effective_path();
+        let mut cmd = self
+            .runtime
+            .build_shell_command_with_effective_path(
+                checked.command,
+                &self.security.workspace_dir,
+                effective_path,
+            )
+            .map_err(GuardedShellError::Build)?;
+
+        // Hold the built program to the grammar the command was checked in,
+        // before a host sandbox replaces it with its own launcher.
+        self.security
+            .confirm_built_shell(checked.shell, cmd.as_std().get_program())
+            .map_err(GuardedShellError::WrongShell)?;
+
+        // Apply sandbox wrapping before execution.
+        // The Sandbox trait operates on std::process::Command, so use as_std_mut
+        // to get a mutable reference to the underlying command.
+        self.sandbox
+            .wrap_shell_command(cmd.as_std_mut(), self.runtime.shell_program())
+            .map_err(GuardedShellError::Sandbox)?;
+
+        // Clear the environment to prevent leaking API keys and other secrets
+        // (CWE-200), then re-add only safe, functional variables. This follows
+        // the wrap, so a launcher that replaced the command starts clean too.
+        cmd.env_clear();
+        apply_allowed_shell_env_vars(&mut cmd, self.security);
+
+        // Injected after env_clear so it survives; absent when the turn is unscoped.
+        if let Some(session_id) = get_session_id() {
+            cmd.env(SESSION_ID_ENV_VAR, session_id);
+        }
+
+        // Overlay the forwarded env on top of the safe-env snapshot. It wins
+        // on conflict — the user's real PATH etc. should take precedence over
+        // whatever the daemon process inherited.
+        if let Some(forwarded_env) = self.forwarded_env {
+            for (k, v) in forwarded_env {
+                cmd.env(k, v);
+            }
+        }
+
+        // Android: platform tools (sh, getprop, am, dumpsys, content, pm, ...)
+        // live in /system/bin and /system/xbin. The cleared+rebuilt PATH above
+        // may omit them, leaving the shell unable to resolve any platform tool.
+        // Detect Android at runtime (works for bionic and musl builds).
+        if is_android() {
+            let ambient = std::env::var("PATH").unwrap_or_default();
+            let forwarded_path = self
+                .forwarded_env
+                .and_then(|env| env.get("PATH"))
+                .map(String::as_str);
+            cmd.env("PATH", android_child_path(forwarded_path, &ambient));
+        }
+
+        Ok(cmd)
+    }
+}
+
 #[async_trait]
 impl Tool for ShellTool {
     fn name(&self) -> &str {
@@ -256,16 +530,16 @@ impl Tool for ShellTool {
         // The forwarded map is immutable for the session incarnation, so the
         // policy's choice of grammar, launcher resolution and the child
         // process all read the same `PATH`.
-        let tui_env_snapshot = self.tui_env.as_ref();
-        let effective_path = tui_env_snapshot
-            .and_then(|env| env.get("PATH"))
-            .map(OsStr::new);
+        let guarded = GuardedShell {
+            security: self.security.as_ref(),
+            runtime: self.runtime.as_ref(),
+            sandbox: self.sandbox.as_ref(),
+            forwarded_env: self.tui_env.as_deref(),
+        };
         // The policy reads the command in the grammar of the program this
         // runtime will resolve on that `PATH`. Nothing is built until the
         // policy accepts the command.
-        let shell = self
-            .security
-            .command_shell(ShellTarget::of(self.runtime.as_ref(), effective_path));
+        let shell = guarded.command_shell();
 
         match self
             .security
@@ -285,16 +559,16 @@ impl Tool for ShellTool {
         // rather than relying on an outer generic path guard that defaults to
         // POSIX. This keeps symlink-escape hardening while allowing cmd.exe's
         // null device only on the native Windows execution path.
-        if let Some(path) = self
-            .security
-            .forbidden_workspace_path_argument_in(command, shell)
-        {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!("Path blocked by security policy: {path}")),
-            });
-        }
+        let checked = match guarded.check_paths(command, shell) {
+            Ok(checked) => checked,
+            Err(path) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(format!("Path blocked by security policy: {path}")),
+                });
+            }
+        };
 
         // Execute with timeout to prevent hanging commands.
         if let Some(error) = super::runtime_command_error::memory_watchdog_support_error(
@@ -308,15 +582,12 @@ impl Tool for ShellTool {
                 error: Some(error),
             });
         }
-        // Clear the environment to prevent leaking API keys and other secrets
-        // (CWE-200), then re-add only safe, functional variables.
-        let mut cmd = match self.runtime.build_shell_command_with_effective_path(
-            command,
-            &self.security.workspace_dir,
-            effective_path,
-        ) {
+        // Build in the workspace, confirm the shell, wrap in the sandbox and
+        // rebuild the environment, in that order, through the guarded path
+        // the skill shell tools and scheduled shell jobs share.
+        let cmd = match guarded.build(checked) {
             Ok(cmd) => cmd,
-            Err(e) => {
+            Err(GuardedShellError::Build(e)) => {
                 return Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
@@ -325,27 +596,14 @@ impl Tool for ShellTool {
                     )),
                 });
             }
-        };
-
-        // Hold the built program to the grammar the command was checked in,
-        // before a host sandbox replaces it with its own launcher.
-        if let Err(reason) = self
-            .security
-            .confirm_built_shell(shell, cmd.as_std().get_program())
-        {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(reason),
-            });
-        }
-
-        // Apply sandbox wrapping before execution.
-        // The Sandbox trait operates on std::process::Command, so use as_std_mut
-        // to get a mutable reference to the underlying command.
-        self.sandbox
-            .wrap_shell_command(cmd.as_std_mut(), self.runtime.shell_program())
-            .map_err(|e| {
+            Err(GuardedShellError::WrongShell(reason)) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(reason),
+                });
+            }
+            Err(GuardedShellError::Sandbox(e)) => {
                 ::zeroclaw_log::record!(
                     ERROR,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -353,37 +611,9 @@ impl Tool for ShellTool {
                         .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                     "shell tool: sandbox wrap_command failed"
                 );
-                anyhow::Error::msg(format!("Sandbox error: {e}"))
-            })?;
-
-        cmd.env_clear();
-        apply_allowed_shell_env_vars(&mut cmd, &self.security);
-
-        // Injected after env_clear so it survives; absent when the turn is unscoped.
-        if let Some(session_id) = get_session_id() {
-            cmd.env(SESSION_ID_ENV_VAR, session_id);
-        }
-
-        // Overlay TUI env on top of the safe-env snapshot. TUI vars win on
-        // conflict — the user's real PATH etc. should take precedence over
-        // whatever the daemon process inherited.
-        if let Some(tui_env) = tui_env_snapshot {
-            for (k, v) in tui_env.iter() {
-                cmd.env(k, v);
+                return Err(anyhow::Error::msg(format!("Sandbox error: {e}")));
             }
-        }
-
-        // Android: platform tools (sh, getprop, am, dumpsys, content, pm, ...)
-        // live in /system/bin and /system/xbin. The cleared+rebuilt PATH above
-        // may omit them, leaving the shell unable to resolve any platform tool.
-        // Detect Android at runtime (works for bionic and musl builds).
-        if is_android() {
-            let ambient = std::env::var("PATH").unwrap_or_default();
-            let tui_path = tui_env_snapshot
-                .and_then(|env| env.get("PATH"))
-                .map(String::as_str);
-            cmd.env("PATH", android_child_path(tui_path, &ambient));
-        }
+        };
 
         let mut result =
             run_shell_command(cmd, self.timeout_secs, self.security.shell_max_memory_mb).await;
@@ -782,6 +1012,106 @@ pub mod shell_grammar_test_support {
             let mut process = tokio::process::Command::new(&self.built);
             process.arg("-c").arg(command).current_dir(workspace_dir);
             Ok(process)
+        }
+    }
+}
+
+/// Doubles for the regressions that hold every [`GuardedShell`] caller (the
+/// shell tool, skill shell tools and scheduled shell jobs) to the sandbox it
+/// is given and to the environment it rebuilds.
+#[cfg(all(any(test, feature = "test-util"), unix))]
+#[doc(hidden)]
+pub mod guarded_spawn_test_support {
+    use crate::security::traits::Sandbox;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    /// The line [`RecordingLauncherSandbox`]'s launcher prints first.
+    pub const SANDBOX_LAUNCHER_RAN: &str = "SANDBOX_LAUNCHER_RAN";
+
+    /// Set, in a child test process, to the name of the one test it runs.
+    const CHILD_TEST_MARKER: &str = "ZEROCLAW_GUARDED_SPAWN_CHILD_TEST";
+
+    /// Give a test variables the daemon holds without changing this
+    /// process's environment, which other tests read concurrently: run the
+    /// test `test_name` (its path in this test binary) again in a child test
+    /// process started with `vars` in its environment, and assert that the
+    /// child ran exactly that test and it passed.
+    ///
+    /// Returns `true` in the calling test, which then has nothing left to do,
+    /// and `false` in the child, which goes on to run the test body.
+    pub async fn run_in_child_with_env(test_name: &str, vars: &[(&str, &str)]) -> bool {
+        if std::env::var(CHILD_TEST_MARKER).as_deref() == Ok(test_name) {
+            return false;
+        }
+        let output = tokio::process::Command::new(
+            std::env::current_exe().expect("the test binary has a path"),
+        )
+        .args([test_name, "--exact", "--test-threads=1"])
+        .env(CHILD_TEST_MARKER, test_name)
+        .envs(vars.iter().copied())
+        .output()
+        .await
+        .expect("the child test process should start");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "child test {test_name} failed\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("running 1 test")
+                && stdout.contains(&format!("test {test_name} ... ok"))
+                && stdout.contains("1 passed"),
+            "the child must run exactly {test_name}\n{stdout}\n{stderr}"
+        );
+        true
+    }
+
+    /// A host sandbox that puts its own launcher in front of the command, as
+    /// Firejail, Bubblewrap and Seatbelt do. The launcher prints
+    /// [`SANDBOX_LAUNCHER_RAN`] and then runs the wrapped command, so a test
+    /// sees in the child's output that it went through the sandbox.
+    pub struct RecordingLauncherSandbox {
+        launcher: PathBuf,
+    }
+
+    impl RecordingLauncherSandbox {
+        /// Write the launcher into `dir`, which must outlive the sandbox.
+        pub fn new(dir: &Path) -> Self {
+            let launcher = dir.join("recording-sandbox-launcher");
+            std::fs::write(
+                &launcher,
+                format!("#!/bin/sh\necho {SANDBOX_LAUNCHER_RAN}\nexec \"$@\"\n"),
+            )
+            .expect("launcher should be written");
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))
+                .expect("launcher should be executable");
+            Self { launcher }
+        }
+    }
+
+    impl Sandbox for RecordingLauncherSandbox {
+        fn wrap_command(&self, cmd: &mut std::process::Command) -> std::io::Result<()> {
+            let mut wrapped = std::process::Command::new(&self.launcher);
+            wrapped.arg(cmd.get_program()).args(cmd.get_args());
+            if let Some(dir) = cmd.get_current_dir() {
+                wrapped.current_dir(dir);
+            }
+            *cmd = wrapped;
+            Ok(())
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn name(&self) -> &str {
+            "recording-launcher"
+        }
+
+        fn description(&self) -> &str {
+            "runs the command through a launcher that announces itself"
         }
     }
 }

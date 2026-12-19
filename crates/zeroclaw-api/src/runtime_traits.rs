@@ -204,6 +204,17 @@ pub trait RuntimeAdapter: Send + Sync {
     /// Implementations should return a platform-appropriate writable directory.
     fn storage_path(&self) -> PathBuf;
 
+    /// Report whether this runtime starts the commands it builds in a
+    /// container of their own, isolated from the host.
+    ///
+    /// The shell sandbox is chosen from this. A host sandbox is left off a
+    /// command only when the runtime that starts it answers `true`, so the
+    /// default is `false`: an adapter that does not say so is never credited
+    /// with isolation it may not provide.
+    fn isolates_commands(&self) -> bool {
+        false
+    }
+
     /// Report whether this runtime supports long-running background processes.
     ///
     /// When `true`, the agent may start the gateway server, heartbeat loop,

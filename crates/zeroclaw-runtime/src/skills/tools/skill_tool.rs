@@ -1,13 +1,15 @@
 //! Shell-based tool derived from a skill's `[[tools]]` section.
 
-use crate::platform::{NativeRuntime, RuntimeAdapter};
+#[cfg(test)]
+use crate::platform::NativeRuntime;
+use crate::platform::RuntimeAdapter;
 use crate::security::SecurityPolicy;
-use crate::tools::shell_env::SAFE_SHELL_ENV_VARS;
+use crate::security::traits::Sandbox;
+use crate::tools::shell::{GuardedShell, GuardedShellError};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult};
-use zeroclaw_config::policy::ShellTarget;
 
 /// Default execution time for a skill shell command when the manifest does not
 /// set `timeout_secs` (seconds). A skill may raise this via `timeout_secs` in
@@ -15,20 +17,6 @@ use zeroclaw_config::policy::ShellTarget;
 const SKILL_SHELL_TIMEOUT_SECS: u64 = 60;
 
 pub(crate) use crate::ports::skills::composed_tool_name;
-
-/// Name of the environment variable that carries the in-flight session key
-/// into skill shell tools.
-const SESSION_ID_ENV_VAR: &str = "ZEROCLAW_SESSION_ID";
-
-/// The session key for the current turn, or `None` when the turn is unscoped
-/// (one-shot / webhook). Empty keys are treated as absent.
-fn get_session_id() -> Option<String> {
-    zeroclaw_api::TOOL_LOOP_SESSION_KEY
-        .try_with(Clone::clone)
-        .ok()
-        .flatten()
-        .filter(|key| !key.is_empty())
-}
 
 /// A tool derived from a skill's `[[tools]]` section that executes shell commands.
 pub struct SkillShellTool {
@@ -38,28 +26,47 @@ pub struct SkillShellTool {
     args: HashMap<String, String>,
     security: Arc<SecurityPolicy>,
     runtime: Arc<dyn RuntimeAdapter>,
+    /// Sandbox the child runs under: the one the owning agent's shell tool
+    /// runs under, which every constructor requires.
+    sandbox: Arc<dyn Sandbox>,
     /// Resolved per-command timeout in seconds (manifest `timeout_secs`, or the
     /// `SKILL_SHELL_TIMEOUT_SECS` default), clamped to a minimum of 1.
     timeout_secs: u64,
 }
 
 impl SkillShellTool {
-    /// Create a new skill shell tool.
-    /// The tool name is prefixed with the skill name (`skill_name__tool_name`)
-    /// to prevent collisions with built-in tools.
-    pub fn new(
+    /// A test shortcut for [`Self::new_with_runtime`] on the native runtime.
+    /// Production code names the runtime, because `sandbox` is only the right
+    /// one for the runtime it was chosen for.
+    #[cfg(test)]
+    pub(crate) fn new(
         skill_name: &str,
         tool: &crate::skills::SkillTool,
         security: Arc<SecurityPolicy>,
+        sandbox: Arc<dyn Sandbox>,
     ) -> Self {
-        Self::new_with_runtime(skill_name, tool, security, Arc::new(NativeRuntime::new()))
+        Self::new_with_runtime(
+            skill_name,
+            tool,
+            security,
+            Arc::new(NativeRuntime::new()),
+            sandbox,
+        )
     }
 
+    /// Create a skill shell tool whose commands `runtime` starts under
+    /// `sandbox`. `sandbox` must be the one chosen for `runtime`, as the
+    /// owning agent's shell tool has it: a sandbox chosen for the Docker
+    /// runtime leaves isolation to the container and confines nothing on
+    /// another runtime.
+    /// The tool name is prefixed with the skill name (`skill_name__tool_name`)
+    /// to prevent collisions with built-in tools.
     pub fn new_with_runtime(
         skill_name: &str,
         tool: &crate::skills::SkillTool,
         security: Arc<SecurityPolicy>,
         runtime: Arc<dyn RuntimeAdapter>,
+        sandbox: Arc<dyn Sandbox>,
     ) -> Self {
         Self {
             tool_name: composed_tool_name(skill_name, &tool.name),
@@ -68,6 +75,7 @@ impl SkillShellTool {
             args: tool.args.clone(),
             security,
             runtime,
+            sandbox,
             timeout_secs: tool.timeout_secs.unwrap_or(SKILL_SHELL_TIMEOUT_SECS).max(1),
         }
     }
@@ -126,12 +134,19 @@ impl Tool for SkillShellTool {
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
         let command = self.substitute_args(&args);
 
+        // The shell tool's guarded spawn path: the child runs in the
+        // workspace, inside the sandbox, with the shell tool's environment.
+        // A skill call carries no forwarded client environment.
+        let guarded = GuardedShell::new(
+            self.security.as_ref(),
+            self.runtime.as_ref(),
+            self.sandbox.as_ref(),
+        );
+
         // The runtime resolves the shell on the daemon's own `PATH`. The
         // policy reads the command in that program's grammar, and nothing is
         // built until the policy accepts the command.
-        let shell = self
-            .security
-            .command_shell(ShellTarget::of(self.runtime.as_ref(), None));
+        let shell = guarded.command_shell();
 
         // Security validation — always requires explicit approval (approved=true)
         // since skill tools are user-defined and should be treated as medium-risk.
@@ -149,21 +164,21 @@ impl Tool for SkillShellTool {
             }
         }
 
-        if let Some(path) = self
-            .security
-            .forbidden_workspace_path_argument_in(&command, shell)
-        {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!("Path blocked by security policy: {path}")),
-            });
-        }
+        let checked = match guarded.check_paths(&command, shell) {
+            Ok(checked) => checked,
+            Err(path) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(format!("Path blocked by security policy: {path}")),
+                });
+            }
+        };
 
         if let Some(error) = crate::tools::runtime_command_error::memory_watchdog_support_error(
             self.security.shell_max_memory_mb,
             self.runtime.name(),
-            "none",
+            self.sandbox.name(),
         ) {
             return Ok(ToolResult {
                 success: false,
@@ -172,44 +187,23 @@ impl Tool for SkillShellTool {
             });
         }
 
-        let mut cmd = match self
-            .runtime
-            .build_shell_command(&command, &self.security.workspace_dir)
-        {
+        let cmd = match guarded.build(checked) {
             Ok(cmd) => cmd,
-            Err(e) => {
+            Err(error) => {
+                let error = match error {
+                    GuardedShellError::Build(e) => {
+                        crate::tools::runtime_command_error::format_runtime_command_error(&e)
+                    }
+                    GuardedShellError::WrongShell(reason) => reason,
+                    GuardedShellError::Sandbox(e) => format!("Sandbox error: {e}"),
+                };
                 return Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
-                    error: Some(
-                        crate::tools::runtime_command_error::format_runtime_command_error(&e),
-                    ),
+                    error: Some(error),
                 });
             }
         };
-        if let Err(reason) = self
-            .security
-            .confirm_built_shell(shell, cmd.as_std().get_program())
-        {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(reason),
-            });
-        }
-        cmd.env_clear();
-
-        // Only pass safe environment variables
-        for var in SAFE_SHELL_ENV_VARS {
-            if let Ok(val) = std::env::var(var) {
-                cmd.env(var, val);
-            }
-        }
-
-        // Injected after env_clear so it survives; absent when the turn is unscoped.
-        if let Some(session_id) = get_session_id() {
-            cmd.env(SESSION_ID_ENV_VAR, session_id);
-        }
 
         Ok(crate::tools::shell::run_shell_command(
             cmd,
@@ -463,7 +457,7 @@ impl Tool for SkillBuiltinTool {
 mod tests {
     use super::*;
     use crate::platform::DockerRuntime;
-    use crate::security::{AutonomyLevel, SecurityPolicy};
+    use crate::security::{AutonomyLevel, NoopSandbox, SecurityPolicy};
     use crate::skills::SkillTool;
     #[cfg(windows)]
     use std::time::Duration;
@@ -476,28 +470,6 @@ mod tests {
             workspace_dir: std::env::temp_dir(),
             ..SecurityPolicy::default()
         })
-    }
-
-    #[tokio::test]
-    async fn get_session_id_returns_scoped_session_key() {
-        let got = crate::agent::loop_::scope_session_key(Some("gw_abc-123".to_string()), async {
-            get_session_id()
-        })
-        .await;
-        assert_eq!(got, Some("gw_abc-123".to_string()));
-    }
-
-    #[test]
-    fn get_session_id_none_outside_a_scoped_turn() {
-        assert_eq!(get_session_id(), None);
-    }
-
-    #[tokio::test]
-    async fn get_session_id_none_for_empty_session_key() {
-        let got =
-            crate::agent::loop_::scope_session_key(Some(String::new()), async { get_session_id() })
-                .await;
-        assert_eq!(got, None);
     }
 
     fn sample_skill_tool() -> SkillTool {
@@ -522,7 +494,12 @@ mod tests {
 
     #[test]
     fn skill_shell_tool_name_is_prefixed() {
-        let tool = SkillShellTool::new("my_skill", &sample_skill_tool(), test_security());
+        let tool = SkillShellTool::new(
+            "my_skill",
+            &sample_skill_tool(),
+            test_security(),
+            Arc::new(NoopSandbox),
+        );
         assert_eq!(tool.name(), "my_skill__run_lint");
     }
 
@@ -546,7 +523,7 @@ mod tests {
         ] {
             let mut st = sample_skill_tool();
             st.name = tool_name.to_string();
-            let tool = SkillShellTool::new(skill, &st, test_security());
+            let tool = SkillShellTool::new(skill, &st, test_security(), Arc::new(NoopSandbox));
             assert!(
                 name_is_provider_valid(tool.name()),
                 "illegal tool name `{}` from skill `{}`",
@@ -559,7 +536,7 @@ mod tests {
     fn shell_tool_name(skill: &str, tool_name: &str) -> String {
         let mut st = sample_skill_tool();
         st.name = tool_name.to_string();
-        SkillShellTool::new(skill, &st, test_security())
+        SkillShellTool::new(skill, &st, test_security(), Arc::new(NoopSandbox))
             .name()
             .to_string()
     }
@@ -567,7 +544,12 @@ mod tests {
     #[test]
     fn skill_tool_already_valid_name_is_unchanged() {
         // The common case must not be perturbed (no spurious hash suffix).
-        let tool = SkillShellTool::new("my_skill", &sample_skill_tool(), test_security());
+        let tool = SkillShellTool::new(
+            "my_skill",
+            &sample_skill_tool(),
+            test_security(),
+            Arc::new(NoopSandbox),
+        );
         assert_eq!(tool.name(), "my_skill__run_lint");
     }
 
@@ -601,13 +583,23 @@ mod tests {
 
     #[test]
     fn skill_shell_tool_description() {
-        let tool = SkillShellTool::new("my_skill", &sample_skill_tool(), test_security());
+        let tool = SkillShellTool::new(
+            "my_skill",
+            &sample_skill_tool(),
+            test_security(),
+            Arc::new(NoopSandbox),
+        );
         assert_eq!(tool.description(), "Run the linter on a file");
     }
 
     #[test]
     fn skill_shell_tool_parameters_schema() {
-        let tool = SkillShellTool::new("my_skill", &sample_skill_tool(), test_security());
+        let tool = SkillShellTool::new(
+            "my_skill",
+            &sample_skill_tool(),
+            test_security(),
+            Arc::new(NoopSandbox),
+        );
         let schema = tool.parameters_schema();
 
         assert_eq!(schema["type"], "object");
@@ -623,7 +615,12 @@ mod tests {
 
     #[test]
     fn skill_shell_tool_substitute_args() {
-        let tool = SkillShellTool::new("my_skill", &sample_skill_tool(), test_security());
+        let tool = SkillShellTool::new(
+            "my_skill",
+            &sample_skill_tool(),
+            test_security(),
+            Arc::new(NoopSandbox),
+        );
         let result = tool.substitute_args(&serde_json::json!({
             "file": "src/main.rs",
             "format": "json"
@@ -633,7 +630,12 @@ mod tests {
 
     #[test]
     fn skill_shell_tool_substitute_missing_arg() {
-        let tool = SkillShellTool::new("my_skill", &sample_skill_tool(), test_security());
+        let tool = SkillShellTool::new(
+            "my_skill",
+            &sample_skill_tool(),
+            test_security(),
+            Arc::new(NoopSandbox),
+        );
         let result = tool.substitute_args(&serde_json::json!({"file": "test.rs"}));
         // Missing {{format}} placeholder stays in the command
         assert!(result.contains("{{format}}"));
@@ -652,7 +654,7 @@ mod tests {
             locked_args: HashMap::new(),
             timeout_secs: None,
         };
-        let tool = SkillShellTool::new("s", &st, test_security());
+        let tool = SkillShellTool::new("s", &st, test_security(), Arc::new(NoopSandbox));
         let schema = tool.parameters_schema();
         assert_eq!(schema["type"], "object");
         assert!(schema["properties"].as_object().unwrap().is_empty());
@@ -671,10 +673,225 @@ mod tests {
             locked_args: HashMap::new(),
             timeout_secs: None,
         };
-        let tool = SkillShellTool::new("test", &st, test_security());
+        let tool = SkillShellTool::new("test", &st, test_security(), Arc::new(NoopSandbox));
         let result = tool.execute(serde_json::json!({})).await.unwrap();
         assert!(result.success);
         assert!(result.output.contains("hello-skill"));
+    }
+
+    /// A skill shell child gets the shell tool's environment: the safe list
+    /// plus the profile's `shell_env_passthrough`, and nothing else the
+    /// daemon holds. The daemon's variables are given to a child test
+    /// process, so this test changes no environment another test reads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skill_shell_tool_child_gets_the_shell_tool_environment() {
+        use crate::tools::shell::guarded_spawn_test_support::run_in_child_with_env;
+        const PASSTHROUGH: &str = "ZC_SKILL_PROFILE_PASSTHROUGH_PROBE";
+        const DAEMON_ONLY: &str = "ZC_SKILL_DAEMON_ONLY_PROBE";
+        const DAEMON_VARS: [(&str, &str); 2] = [
+            (PASSTHROUGH, "passed-through"),
+            (DAEMON_ONLY, "sk-daemon-only"),
+        ];
+        if run_in_child_with_env(
+            "skills::tools::skill_tool::tests::skill_shell_tool_child_gets_the_shell_tool_environment",
+            &DAEMON_VARS,
+        )
+        .await
+        {
+            return;
+        }
+        for (name, value) in DAEMON_VARS {
+            assert_eq!(
+                std::env::var(name).as_deref(),
+                Ok(value),
+                "test premise: the daemon holds {name}"
+            );
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: workspace.path().to_path_buf(),
+            allowed_commands: vec!["env".into()],
+            shell_env_passthrough: vec![PASSTHROUGH.into()],
+            ..SecurityPolicy::default()
+        });
+        let st = SkillTool {
+            name: "print_env".to_string(),
+            description: "Print the environment".to_string(),
+            kind: "shell".to_string(),
+            command: "env".to_string(),
+            args: HashMap::new(),
+            target: None,
+            locked_args: HashMap::new(),
+            timeout_secs: None,
+        };
+        let tool = SkillShellTool::new("test", &st, security, Arc::new(NoopSandbox));
+
+        let result = tool.execute(serde_json::json!({})).await.unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        let output = result.output.to_string();
+        assert!(
+            output
+                .lines()
+                .any(|line| line == format!("{PASSTHROUGH}=passed-through")),
+            "the profile's shell_env_passthrough must reach the skill child: {output}"
+        );
+        assert!(
+            !output.contains(DAEMON_ONLY) && !output.contains("sk-daemon-only"),
+            "a daemon-only variable reached the skill child: {output}"
+        );
+    }
+
+    /// A skill shell child is wrapped by the sandbox the tool is given, as
+    /// the shell tool's child is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skill_shell_tool_runs_inside_its_sandbox() {
+        use crate::tools::shell::guarded_spawn_test_support::{
+            RecordingLauncherSandbox, SANDBOX_LAUNCHER_RAN,
+        };
+        let launcher_dir = tempfile::tempdir().unwrap();
+        let st = SkillTool {
+            name: "hello".to_string(),
+            description: "Say hello".to_string(),
+            kind: "shell".to_string(),
+            command: "echo hello-from-the-sandbox".to_string(),
+            args: HashMap::new(),
+            target: None,
+            locked_args: HashMap::new(),
+            timeout_secs: None,
+        };
+        let tool = SkillShellTool::new(
+            "test",
+            &st,
+            test_security(),
+            Arc::new(RecordingLauncherSandbox::new(launcher_dir.path())),
+        );
+
+        let result = tool.execute(serde_json::json!({})).await.unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        let lines: Vec<&str> = result.output.lines().collect();
+        assert_eq!(
+            lines,
+            [SANDBOX_LAUNCHER_RAN, "hello-from-the-sandbox"],
+            "the skill child must run through its sandbox's launcher"
+        );
+    }
+
+    /// The public skill registration functions run every skill shell tool
+    /// they build under the sandbox they are given.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skill_registration_functions_run_shell_tools_inside_the_given_sandbox() {
+        crate::install_default_ports();
+        use crate::tools::shell::guarded_spawn_test_support::{
+            RecordingLauncherSandbox, SANDBOX_LAUNCHER_RAN,
+        };
+        // The registration function reaches the skill tools through the port.
+        crate::install_default_ports();
+        let launcher_dir = tempfile::tempdir().unwrap();
+        let sandbox: Arc<dyn Sandbox> =
+            Arc::new(RecordingLauncherSandbox::new(launcher_dir.path()));
+        let skill = crate::skills::Skill {
+            name: "ops".to_string(),
+            description: "d".to_string(),
+            description_localizations: Default::default(),
+            version: "1".to_string(),
+            author: None,
+            tags: vec![],
+            tools: vec![SkillTool {
+                name: "hello".to_string(),
+                description: "Say hello".to_string(),
+                kind: "shell".to_string(),
+                command: "echo hello-from-the-sandbox".to_string(),
+                args: HashMap::new(),
+                target: None,
+                locked_args: HashMap::new(),
+                timeout_secs: None,
+            }],
+            prompts: vec![],
+            slash_options: Vec::new(),
+            always: false,
+            location: None,
+        };
+
+        let mut registered = Vec::new();
+        crate::tools::register_skill_tools_with_context_and_runtime(
+            &mut registered,
+            std::slice::from_ref(&skill),
+            test_security(),
+            &[],
+            Arc::new(NativeRuntime::new()),
+            Arc::clone(&sandbox),
+            &[],
+        );
+        let built = crate::skills::skills_to_tools(
+            std::slice::from_ref(&skill),
+            test_security(),
+            Arc::clone(&sandbox),
+            &[],
+        );
+
+        for (path, tools) in [
+            ("register_skill_tools_with_context_and_runtime", registered),
+            ("skills_to_tools", built),
+        ] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name() == "ops__hello")
+                .unwrap_or_else(|| panic!("{path}: the skill shell tool must be built"));
+            let result = tool.execute(serde_json::json!({})).await.unwrap();
+            assert!(result.success, "{path}: {:?}", result.error);
+            let lines: Vec<&str> = result.output.lines().collect();
+            assert_eq!(
+                lines,
+                [SANDBOX_LAUNCHER_RAN, "hello-from-the-sandbox"],
+                "{path}: the skill child must run through the given sandbox's launcher"
+            );
+        }
+    }
+
+    /// The in-flight session key reaches a skill shell child.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skill_shell_tool_child_sees_the_session_key() {
+        let workspace = tempfile::tempdir().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Full,
+            workspace_dir: workspace.path().to_path_buf(),
+            allowed_commands: vec!["env".into()],
+            ..SecurityPolicy::default()
+        });
+        let st = SkillTool {
+            name: "print_env".to_string(),
+            description: "Print the environment".to_string(),
+            kind: "shell".to_string(),
+            command: "env".to_string(),
+            args: HashMap::new(),
+            target: None,
+            locked_args: HashMap::new(),
+            timeout_secs: None,
+        };
+        let tool = SkillShellTool::new("test", &st, security, Arc::new(NoopSandbox));
+
+        let result = crate::agent::loop_::scope_session_key(Some("gw_skill-42".to_string()), {
+            tool.execute(serde_json::json!({}))
+        })
+        .await
+        .unwrap();
+
+        assert!(result.success, "{:?}", result.error);
+        assert!(
+            result
+                .output
+                .lines()
+                .any(|line| line == "ZEROCLAW_SESSION_ID=gw_skill-42"),
+            "{}",
+            result.output
+        );
     }
 
     #[tokio::test]
@@ -690,6 +907,7 @@ mod tests {
             &manifest,
             security,
             Arc::new(DockerRuntime::new(DockerRuntimeConfig::default())),
+            Arc::new(NoopSandbox),
         );
         let result = tool.execute(serde_json::json!({})).await.unwrap();
         assert!(!result.success);
@@ -732,6 +950,7 @@ mod tests {
                 &skill,
                 security,
                 Arc::new(NativeRuntime::with_shell("cmd".into())),
+                Arc::new(NoopSandbox),
             );
             let result = tool.execute(serde_json::json!({})).await.unwrap();
             if let Some(value) = expected {
@@ -750,7 +969,7 @@ mod tests {
             let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
             child.args([
                 "--exact",
-                "tools::skill_tool::tests::skill_shell_preserves_inherited_powershell_cache_path",
+                "skills::tools::skill_tool::tests::skill_shell_preserves_inherited_powershell_cache_path",
             ]).env(CHILD, case).kill_on_drop(true);
             if case == "present" {
                 child.env(KEY, VALUE);
@@ -793,7 +1012,13 @@ mod tests {
         };
         let runtime: Arc<dyn RuntimeAdapter> =
             Arc::new(NativeRuntime::with_shell("powershell".into()));
-        let tool = SkillShellTool::new_with_runtime("test", &skill, security, runtime);
+        let tool = SkillShellTool::new_with_runtime(
+            "test",
+            &skill,
+            security,
+            runtime,
+            Arc::new(NoopSandbox),
+        );
 
         let result = tool
             .execute(serde_json::json!({}))
@@ -824,8 +1049,13 @@ mod tests {
             allowed_workspace_roots: vec![missing_root_text.clone()],
             ..DockerRuntimeConfig::default()
         }));
-        let tool =
-            SkillShellTool::new_with_runtime("test", &sample_skill_tool(), security, runtime);
+        let tool = SkillShellTool::new_with_runtime(
+            "test",
+            &sample_skill_tool(),
+            security,
+            runtime,
+            Arc::new(NoopSandbox),
+        );
 
         let result = tool
             .execute(serde_json::json!({"file": "src/main.rs", "format": "text"}))
@@ -841,7 +1071,12 @@ mod tests {
     #[test]
     fn skill_shell_tool_uses_default_timeout_when_unset() {
         // `timeout_secs = None` in the manifest falls back to the 60s default.
-        let tool = SkillShellTool::new("my_skill", &sample_skill_tool(), test_security());
+        let tool = SkillShellTool::new(
+            "my_skill",
+            &sample_skill_tool(),
+            test_security(),
+            Arc::new(NoopSandbox),
+        );
         assert_eq!(tool.timeout_secs, SKILL_SHELL_TIMEOUT_SECS);
     }
 
@@ -851,7 +1086,7 @@ mod tests {
         // long-running skills that were killed at the 60s default.
         let mut st = sample_skill_tool();
         st.timeout_secs = Some(3600);
-        let tool = SkillShellTool::new("my_skill", &st, test_security());
+        let tool = SkillShellTool::new("my_skill", &st, test_security(), Arc::new(NoopSandbox));
         assert_eq!(tool.timeout_secs, 3600);
     }
 
@@ -860,7 +1095,7 @@ mod tests {
         // A zero timeout would fire instantly and kill every command; clamp it.
         let mut st = sample_skill_tool();
         st.timeout_secs = Some(0);
-        let tool = SkillShellTool::new("my_skill", &st, test_security());
+        let tool = SkillShellTool::new("my_skill", &st, test_security(), Arc::new(NoopSandbox));
         assert_eq!(tool.timeout_secs, 1);
     }
 
@@ -889,7 +1124,12 @@ mod tests {
 
     #[test]
     fn skill_shell_tool_spec_roundtrip() {
-        let tool = SkillShellTool::new("my_skill", &sample_skill_tool(), test_security());
+        let tool = SkillShellTool::new(
+            "my_skill",
+            &sample_skill_tool(),
+            test_security(),
+            Arc::new(NoopSandbox),
+        );
         let spec = tool.spec();
         assert_eq!(spec.name, "my_skill__run_lint");
         assert_eq!(spec.description, "Run the linter on a file");
@@ -898,7 +1138,12 @@ mod tests {
 
     #[test]
     fn manifest_loaded_skill_shell_is_an_extension() {
-        let tool = SkillShellTool::new("browser", &sample_skill_tool(), test_security());
+        let tool = SkillShellTool::new(
+            "browser",
+            &sample_skill_tool(),
+            test_security(),
+            Arc::new(NoopSandbox),
+        );
 
         assert_eq!(tool.tool_provenance(), ToolProvenance::Extension);
     }
@@ -1574,6 +1819,7 @@ mod shell_grammar_tests {
             &skill(BASH_ONLY_HEREDOC),
             security.clone(),
             mispredicted.clone(),
+            Arc::new(crate::security::NoopSandbox),
         );
         let result = tool.execute(serde_json::json!({})).await.unwrap();
         assert!(!result.success, "{result:?}");
@@ -1593,6 +1839,7 @@ mod shell_grammar_tests {
             &skill(BASH_ONLY_HEREDOC),
             security,
             portable.clone(),
+            Arc::new(crate::security::NoopSandbox),
         );
         let result = tool.execute(serde_json::json!({})).await.unwrap();
         assert!(!result.success, "{result:?}");

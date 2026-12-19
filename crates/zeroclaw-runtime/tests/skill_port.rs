@@ -16,7 +16,7 @@ use zeroclaw_runtime::ports::skills::{
     NoopSkillRuntimePort, PreparedElevatedTool, PreparedSkillEntry, Skill, SkillCreationRequest,
     SkillReviewRequest, SkillRuntimePort, SkillTool, register_skill_port, skill_port,
 };
-use zeroclaw_runtime::security::AutonomyLevel;
+use zeroclaw_runtime::security::{AutonomyLevel, Sandbox};
 
 struct RecordingSkillPort {
     calls: Arc<Mutex<Vec<String>>>,
@@ -103,6 +103,7 @@ impl SkillRuntimePort for RecordingSkillPort {
         _security: Arc<SecurityPolicy>,
         _unfiltered_registry: &[Arc<dyn Tool>],
         _runtime: Arc<dyn RuntimeAdapter>,
+        _sandbox: Arc<dyn Sandbox>,
         _nat64_prefixes: Option<&[Nat64Prefix]>,
     ) -> Vec<Box<dyn Tool>> {
         self.calls.lock().unwrap().push("skills_to_tools".into());
@@ -114,6 +115,7 @@ impl SkillRuntimePort for RecordingSkillPort {
         _skills: &[Skill],
         _security: Arc<SecurityPolicy>,
         _runtime: Arc<dyn RuntimeAdapter>,
+        _sandbox: Arc<dyn Sandbox>,
         _nat64_prefixes: Option<&[Nat64Prefix]>,
         _resolve_elevation: &mut dyn FnMut(&str, &SkillTool, &str) -> Option<PreparedSkillEntry>,
     ) -> Vec<PreparedSkillEntry> {

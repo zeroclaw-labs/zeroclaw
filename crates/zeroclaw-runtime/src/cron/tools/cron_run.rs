@@ -256,6 +256,13 @@ impl Tool for CronRunTool {
             self.agent_alias.clone(),
             lock_token,
         );
+        let runtime = cron::scheduler::HeldRuntime {
+            adapter: self.runtime.as_ref(),
+            // The adapter's own kind, not the kind of the configuration this
+            // tool's registry was built from: a registry can be built from a
+            // newer configuration with an adapter its builder kept.
+            built_for: crate::tools::shell::adapter_runtime_kind(self.runtime.as_ref()),
+        };
         let result = match self.capabilities.get() {
             Some(bound) => {
                 cron::scheduler::run_manual_job_with_capabilities(
@@ -263,7 +270,7 @@ impl Tool for CronRunTool {
                     &job,
                     cron::scheduler::CronDeliveryContext::ToolManual,
                     &None,
-                    self.runtime.as_ref(),
+                    runtime,
                     approved,
                     &bound.capabilities,
                     selection,
@@ -276,7 +283,7 @@ impl Tool for CronRunTool {
                     &job,
                     cron::scheduler::CronDeliveryContext::ToolManual,
                     &None,
-                    self.runtime.as_ref(),
+                    runtime,
                     approved,
                     selection,
                 )
@@ -311,7 +318,7 @@ mod tests {
     use std::time::Duration;
     use tempfile::TempDir;
     use zeroclaw_api::runtime_traits::{RuntimeAdapter, ShellDialect};
-    use zeroclaw_config::schema::Config;
+    use zeroclaw_config::schema::{Config, RuntimeKind};
 
     const TEST_AGENT: &str = "test-agent";
 
@@ -327,10 +334,15 @@ mod tests {
     }
 
     fn seed_test_agent(config: &mut Config) {
+        // These tests are about claims, history and delivery, not OS
+        // enforcement, so the agent's sandbox is off: the default would pick
+        // a host backend (Seatbelt on macOS) that cannot start when the test
+        // process is itself sandboxed.
         config
             .risk_profiles
             .entry(TEST_AGENT.to_string())
-            .or_default();
+            .or_default()
+            .sandbox_enabled = Some(false);
         config
             .runtime_profiles
             .entry(TEST_AGENT.to_string())
@@ -802,6 +814,170 @@ mod tests {
             "a cancelled manual run must not leave its job locked"
         );
         cron::release_job(&cfg, &job.id).unwrap();
+    }
+
+    /// A runtime that counts the commands it is asked to build and launches
+    /// none: every build fails, so a run that reaches it stops there.
+    #[derive(Default)]
+    struct RecordingRuntime {
+        builds: std::sync::atomic::AtomicUsize,
+    }
+
+    const RECORDING_RUNTIME_REFUSAL: &str = "recording runtime launches nothing";
+
+    impl RecordingRuntime {
+        fn builds(&self) -> usize {
+            self.builds.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl RuntimeAdapter for RecordingRuntime {
+        fn name(&self) -> &str {
+            "recording-test-runtime"
+        }
+
+        fn has_filesystem_access(&self) -> bool {
+            true
+        }
+
+        fn storage_path(&self) -> std::path::PathBuf {
+            std::env::temp_dir()
+        }
+
+        fn supports_long_running(&self) -> bool {
+            true
+        }
+
+        fn shell_dialect(&self) -> ShellDialect {
+            ShellDialect::Posix
+        }
+
+        fn build_shell_command(
+            &self,
+            _command: &str,
+            _workspace_dir: &std::path::Path,
+        ) -> anyhow::Result<tokio::process::Command> {
+            self.builds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::bail!(RECORDING_RUNTIME_REFUSAL)
+        }
+    }
+
+    /// The model's `cron_run` hands a shell job to the adapter its tool
+    /// registry was built with, while the job's sandbox is chosen for the
+    /// runtime kind of the configuration admitted for the run. Publishing a
+    /// new `runtime.kind` does not rebuild the registry, so the two can
+    /// disagree: a sandbox chosen for the Docker runtime credits a container
+    /// with isolation the retained native adapter does not supply. Such a run
+    /// is refused before the adapter builds anything; once the kinds agree
+    /// again, the same adapter runs the job.
+    #[tokio::test]
+    async fn manual_run_refuses_an_adapter_built_for_another_runtime_kind() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        seed_test_agent(&mut config);
+        config.reliability.scheduler_retries = 0;
+        tokio::fs::create_dir_all(&config.data_dir).await.unwrap();
+        let job = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo stale-adapter").unwrap();
+        config
+            .agents
+            .get_mut(TEST_AGENT)
+            .unwrap()
+            .cron_jobs
+            .push(job.id.clone());
+        assert_eq!(config.runtime.kind, RuntimeKind::Native, "test premise");
+        let authority = crate::LiveConfigAuthority::for_tests(config.clone());
+        let cfg = Arc::new(config.clone());
+        let runtime = Arc::new(RecordingRuntime::default());
+        let tool = CronRunTool::new_with_runtime_and_capability(
+            cfg.clone(),
+            test_security(&cfg),
+            TEST_AGENT,
+            runtime.clone(),
+            Some(authority.execution_capability()),
+        );
+
+        // Published but not applied: the registry still holds its adapter.
+        let mut published = config.clone();
+        published.runtime.kind = RuntimeKind::Docker;
+        authority.publish_for_test(published);
+        let result = tool.execute(json!({ "job_id": job.id })).await.unwrap();
+        assert!(!result.success, "{result:?}");
+        assert_eq!(
+            runtime.builds(),
+            0,
+            "an adapter built for another runtime kind must not build the job: {result:?}"
+        );
+        assert!(
+            result.output.contains("\\\"native\\\"") && result.output.contains("\\\"docker\\\""),
+            "the refusal names both runtime kinds: {result:?}"
+        );
+
+        authority.publish_for_test(config);
+        let result = tool.execute(json!({ "job_id": job.id })).await.unwrap();
+        assert_eq!(
+            runtime.builds(),
+            1,
+            "matching kinds use the adapter: {result:?}"
+        );
+        assert!(
+            result.output.contains(RECORDING_RUNTIME_REFUSAL),
+            "{result:?}"
+        );
+    }
+
+    /// A registry can itself be built after the change is published, from the
+    /// new configuration and the adapter its builder kept: a delegation
+    /// target's registry is. The tool then holds a native adapter next to a
+    /// configuration that says Docker, and the admitted configuration agrees
+    /// with the one it was built from. The kind it compares is the adapter's
+    /// own, so that run is refused too.
+    #[tokio::test]
+    async fn manual_run_refuses_a_kept_adapter_in_a_registry_built_from_the_new_kind() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        seed_test_agent(&mut config);
+        config.reliability.scheduler_retries = 0;
+        tokio::fs::create_dir_all(&config.data_dir).await.unwrap();
+        let job = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo kept-adapter").unwrap();
+        config
+            .agents
+            .get_mut(TEST_AGENT)
+            .unwrap()
+            .cron_jobs
+            .push(job.id.clone());
+        config.runtime.kind = RuntimeKind::Docker;
+        let authority = crate::LiveConfigAuthority::for_tests(config.clone());
+        let cfg = Arc::new(config.clone());
+        // Not the Docker runtime: it does not say it isolates its commands.
+        let runtime = Arc::new(RecordingRuntime::default());
+        let tool = CronRunTool::new_with_runtime_and_capability(
+            cfg.clone(),
+            test_security(&cfg),
+            TEST_AGENT,
+            runtime.clone(),
+            Some(authority.execution_capability()),
+        );
+
+        let result = tool.execute(json!({ "job_id": job.id })).await.unwrap();
+        assert!(!result.success, "{result:?}");
+        assert_eq!(
+            runtime.builds(),
+            0,
+            "a kept native adapter must not build a job sandboxed for Docker: {result:?}"
+        );
+        assert!(
+            result.output.contains("\\\"native\\\"") && result.output.contains("\\\"docker\\\""),
+            "the refusal names both runtime kinds: {result:?}"
+        );
     }
 
     #[test]
