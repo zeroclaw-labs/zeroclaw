@@ -153,10 +153,10 @@ const inFlightGets = new Map<string, Promise<RawResult>>();
  * affect.
  */
 function invalidateInFlightGet(path: string, includeQueries = false): void {
-  const suffix = ` ${apiOrigin}${basePath}${path}`;
+  const url = `${apiOrigin}${basePath}${path}`;
   for (const key of [...inFlightGets.keys()]) {
-    if (key.endsWith(suffix) ||
-        (includeQueries && key.startsWith(`${suffix}?`, key.lastIndexOf(" ")))) {
+    const requestUrl = key.slice(key.lastIndexOf(" ") + 1);
+    if (requestUrl === url || (includeQueries && requestUrl.startsWith(`${url}?`))) {
       inFlightGets.delete(key);
     }
   }
