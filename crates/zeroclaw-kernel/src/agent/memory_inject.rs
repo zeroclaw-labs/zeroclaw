@@ -515,7 +515,7 @@ pub async fn render_memory_context(
     }
 
     let session_keys: Vec<&str> = sessions.iter().flatten().copied().collect();
-    record.emit(turn.turn_id, turn.channel_name, &session_keys);
+    record.emit(turn.turn_id, &session_keys);
 
     if included > 0 {
         context.push_str(MEMORY_CONTEXT_CLOSE);

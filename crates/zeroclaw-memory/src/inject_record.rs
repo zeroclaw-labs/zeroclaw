@@ -72,21 +72,21 @@ impl InjectionRecord {
         }));
     }
 
-    /// Write the record at INFO.
-    pub fn emit(&self, turn_id: &str, channel: &str, session_keys: &[&str]) {
+    /// Write the record at INFO. The channel comes from the surrounding
+    /// attribution span, as for every other event.
+    pub fn emit(&self, turn_id: &str, session_keys: &[&str]) {
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                 .with_category(::zeroclaw_log::EventCategory::Memory)
-                .with_attrs(self.attrs(turn_id, channel, session_keys)),
+                .with_attrs(self.attrs(turn_id, session_keys)),
             "memory injection recorded"
         );
     }
 
-    fn attrs(&self, turn_id: &str, channel: &str, session_keys: &[&str]) -> serde_json::Value {
+    fn attrs(&self, turn_id: &str, session_keys: &[&str]) -> serde_json::Value {
         serde_json::json!({
             "turn_id": turn_id,
-            "channel": channel,
             "session_keys": session_keys,
             "recalled": self.recalled,
             "dropped_too_old": self.dropped_too_old,
@@ -157,12 +157,16 @@ mod tests {
         }
         record.injected(&entry("unscored", "MEMORY".to_string()));
 
-        let attrs = record.attrs("t1", "web", &["s1"]);
+        let attrs = record.attrs("t1", &["s1"]);
         assert_eq!(attrs["recalled"], 5);
         assert_eq!(attrs["dropped_too_old"], 1);
         assert_eq!(attrs["dropped_below_score_floor"], 2);
         assert_eq!(attrs["rerank_failure"], serde_json::Value::Null);
         assert_eq!(attrs["session_keys"], serde_json::json!(["s1"]));
+        assert!(
+            attrs.get("channel").is_none(),
+            "channel identity comes from the span, never from attributes"
+        );
         assert_eq!(
             attrs["injected"],
             serde_json::json!([
@@ -183,6 +187,6 @@ mod tests {
             failure: Some(RerankFailure::Timeout),
         });
         assert!(kept.is_empty());
-        assert_eq!(record.attrs("t", "c", &[])["rerank_failure"], "timeout");
+        assert_eq!(record.attrs("t", &[])["rerank_failure"], "timeout");
     }
 }
