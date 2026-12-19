@@ -1103,7 +1103,12 @@ impl SlackChannel {
                 workspace.display()
             )
         })?;
-        let canonical_path = tokio::fs::canonicalize(path)
+        let (candidate, _) =
+            crate::util::check_workspace_attachment_path(path, workspace, &canonical_workspace)
+                .with_context(|| {
+                    format!("Slack outbound attachment path escapes workspace: {target}")
+                })?;
+        let canonical_path = tokio::fs::canonicalize(&candidate)
             .await
             .with_context(|| format!("Slack outbound attachment path not found: {target}"))?;
 
@@ -6342,6 +6347,7 @@ impl Channel for SlackChannel {
                 sender: tx,
                 destination: recipient.to_string(),
                 tool_name: request.tool_name.clone(),
+                offered_actions: None,
             },
         );
         let mut guard = crate::util::PendingApprovalGuard::new(
@@ -7037,6 +7043,7 @@ mod tests {
                 sender: tx,
                 destination: "C_TEST".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -7096,6 +7103,7 @@ mod tests {
                 sender: tx,
                 destination: "C_TEST".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -7570,6 +7578,39 @@ mod tests {
             .to_string();
 
         assert!(err.contains("escapes workspace"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn resolve_outbound_attachment_marker_distinguishes_missing_targets() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        tokio::fs::create_dir(&workspace).await.unwrap();
+        let channel = SlackChannel::new(
+            unique_test_bot_token(),
+            None,
+            vec![],
+            "slack_test_alias",
+            Arc::new(Vec::new),
+        )
+        .with_workspace_dir(workspace.clone());
+
+        for (path, reason) in [
+            (workspace.join("missing.png"), "path not found"),
+            (
+                workspace.join("..").join("missing.png"),
+                "escapes workspace",
+            ),
+        ] {
+            let marker = SlackOutboundAttachmentMarker {
+                kind: SlackOutboundAttachmentKind::Image,
+                target: path.to_str().unwrap().to_string(),
+            };
+            let err = channel
+                .resolve_outbound_attachment_marker(&marker)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+        }
     }
 
     async fn mock_slack_upload_flow(
@@ -9708,6 +9749,7 @@ mod tests {
                 sender: tx,
                 destination: "C_ORIGIN".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -9762,6 +9804,7 @@ mod tests {
                 sender: approve_tx,
                 destination: "C_ORIGIN".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
         assert_eq!(
@@ -9825,6 +9868,7 @@ mod tests {
                     sender: approved_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
                 },
             );
             approvals.insert(
@@ -9833,6 +9877,7 @@ mod tests {
                     sender: wrong_tx,
                     destination: "C_OTHER".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
                 },
             );
             approvals.insert(
@@ -9841,6 +9886,7 @@ mod tests {
                     sender: unauthorized_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
                 },
             );
         }
@@ -10241,6 +10287,7 @@ mod tests {
                     sender: approved_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
                 },
             );
             approvals.insert(
@@ -10249,6 +10296,7 @@ mod tests {
                     sender: wrong_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
                 },
             );
             approvals.insert(
@@ -10257,6 +10305,7 @@ mod tests {
                     sender: unauthorized_tx,
                     destination: "C_ORIGIN".into(),
                     tool_name: "tool".to_string(),
+                    offered_actions: None,
                 },
             );
         }
