@@ -56013,6 +56013,7 @@ allowed_users = []
             ("max_tokens", "a token count"),
             ("max_context_tokens", "a token count"),
             ("chunk_max_tokens", "a token count"),
+            ("memory.hindsight.recall_max_tokens", "a recall token count"),
             ("budget_tokens", "a token count"),
             (
                 "idempotency_max_keys",
