@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zeroclaw_api::runtime_traits::ShellDialect;
 
+pub mod dispatch;
+
 // Re-export from zeroclaw-config.
 pub use crate::autonomy::AutonomyLevel;
 
@@ -6333,7 +6335,6 @@ impl SecurityPolicy {
                 "agents.{agent_alias} has no resolvable risk_profile (load-time validation should have caught this)"
             ))
         })?;
-        let runtime_profile = config.runtime_profile_for_agent(agent_alias);
         // Per-agent workspace becomes the SecurityPolicy boundary so
         // file_read/write/edit and the shell tool jail to the agent's
         // own dir, not the install-wide legacy path.
@@ -6348,7 +6349,24 @@ impl SecurityPolicy {
                 agent_workspace.display()
             )
         })?;
-        let mut policy = Self::from_profiles(risk_profile, runtime_profile, &agent_workspace);
+        Ok(Self::project_agent_policy(
+            config,
+            agent_alias,
+            risk_profile,
+            &agent_workspace,
+        ))
+    }
+
+    // Pure projection shared with dispatch admission. Never create a
+    // workspace while holding the live configuration read guard.
+    fn project_agent_policy(
+        config: &crate::schema::Config,
+        agent_alias: &str,
+        risk_profile: &crate::schema::RiskProfileConfig,
+        agent_workspace: &std::path::Path,
+    ) -> Self {
+        let runtime_profile = config.runtime_profile_for_agent(agent_alias);
+        let mut policy = Self::from_profiles(risk_profile, runtime_profile, agent_workspace);
         if let Some(agent_cfg) = config.agents.get(agent_alias) {
             policy.risk_profile_name = agent_cfg.risk_profile.trim().to_string();
         }
@@ -6387,7 +6405,7 @@ impl SecurityPolicy {
             }
         }
 
-        Ok(policy)
+        policy
     }
 
     pub fn prompt_summary(&self) -> String {
