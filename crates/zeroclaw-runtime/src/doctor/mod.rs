@@ -442,9 +442,18 @@ fn create_doctor_model_provider(
     );
 
     match provider_name.split_once('.') {
-        Some((family, alias)) => zeroclaw_providers::create_model_provider_for_alias(
-            config, family, alias, api_key, &options,
-        ),
+        Some((family, alias)) => {
+            // Pass the alias's `uri` as the runtime does, so the key-prefix
+            // guard treats an operator-set endpoint as custom.
+            let api_url = config
+                .providers
+                .models
+                .find(family, alias)
+                .and_then(|entry| entry.uri.as_deref());
+            zeroclaw_providers::create_model_provider_for_alias_with_url(
+                config, family, alias, api_key, api_url, &options,
+            )
+        }
         None => {
             zeroclaw_providers::create_model_provider_with_options(provider_name, api_key, &options)
         }
@@ -2643,6 +2652,24 @@ mod tests {
 
         if let Err(error) = create_doctor_model_provider(&config, "custom.local") {
             panic!("doctor model probe should build custom providers from alias config: {error}");
+        }
+    }
+
+    #[test]
+    fn doctor_model_provider_treats_alias_uri_as_custom_endpoint() {
+        // An Anthropic-compatible endpoint whose key does not look like an
+        // Anthropic key (e.g. MiniMax) must not trip the key-prefix guard.
+        let mut config = Config::default();
+        let profile = config
+            .providers
+            .models
+            .ensure("anthropic", "minimax")
+            .expect("known model_provider type");
+        profile.api_key = Some("sk-cp-redacted-test-key".to_string());
+        profile.uri = Some("https://anthropic-compatible.example.test/anthropic".to_string());
+
+        if let Err(error) = create_doctor_model_provider(&config, "anthropic.minimax") {
+            panic!("doctor model probe should honor the alias uri: {error}");
         }
     }
 

@@ -393,7 +393,8 @@ fn prune_category_rows(
         "updated_at"
     };
     let sql = format!(
-        "DELETE FROM memories WHERE category = ?1 AND {timestamp_col} < ?2 AND pinned = 0",
+        "DELETE FROM memories
+         WHERE category = ?1 AND julianday({timestamp_col}) < julianday(?2) AND pinned = 0",
     );
     let affected = conn.execute(&sql, params![category, cutoff])?;
 
@@ -486,7 +487,8 @@ fn date_prefix(filename: &str) -> Option<NaiveDate> {
         }
         i
     };
-    NaiveDate::parse_from_str(&filename[..boundary], "%Y-%m-%d").ok()
+    let (date, _) = filename.split_at_checked(boundary)?;
+    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
 }
 
 fn is_older_than(path: &Path, cutoff: SystemTime) -> bool {
