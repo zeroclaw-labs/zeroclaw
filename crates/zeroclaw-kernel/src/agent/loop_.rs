@@ -1540,8 +1540,12 @@ static AGENT_TURN_SOP_REASSEMBLY_TEST_HOOK: LazyLock<
 /// The typed error's `Display` remains the stable diagnostic used by provider
 /// and runtime telemetry. CLI delivery is the presentation boundary, where the
 /// corresponding Fluent message is required instead.
-fn project_cli_terminal_completion_error(error: anyhow::Error) -> anyhow::Error {
-    let Some(user_message) = crate::agent::terminal_completion_error_message(&error, None) else {
+fn project_cli_terminal_completion_error(
+    error: anyhow::Error,
+    leak_detection: &zeroclaw_config::schema::LeakDetectionConfig,
+) -> anyhow::Error {
+    let Some(mut user_message) = crate::agent::terminal_completion_error_message(&error, None)
+    else {
         return error;
     };
     let diagnostic = error.to_string();
@@ -1556,6 +1560,15 @@ fn project_cli_terminal_completion_error(error: anyhow::Error) -> anyhow::Error 
             })),
         "CLI agent turn failed"
     );
+    if let Some(preview) = error.downcast_ref::<super::turn::outcome::NativeIncompletePreview>() {
+        let text = crate::security::scrub_with_config(&preview.0, leak_detection);
+        user_message.push('\n');
+        user_message.push_str(&crate::i18n::get_required_cli_string(
+            "cli-agent-error-provider-partial-response",
+        ));
+        user_message.push('\n');
+        user_message.push_str(&text);
+    }
     anyhow::Error::msg(user_message)
 }
 
@@ -2646,7 +2659,7 @@ pub async fn run_with_capability_source(
                         return Err(if origin == TurnOrigin::Cron {
                             e
                         } else {
-                            project_cli_terminal_completion_error(e)
+                            project_cli_terminal_completion_error(e, &config.security.leak_detection)
                         });
                     }
                 }
@@ -3377,7 +3390,7 @@ pub async fn run_with_capability_source(
                                 }
                             }
 
-                            let error = project_cli_terminal_completion_error(e);
+                            let error = project_cli_terminal_completion_error(e, &config.security.leak_detection);
                             eprintln!("\nError: {error}\n");
                             break String::new();
                         }
@@ -5432,7 +5445,7 @@ mod tests {
         let diagnostic = error.to_string();
         let expected = crate::agent::semantic_empty_terminal_completion_message(None);
 
-        let projected = super::project_cli_terminal_completion_error(error);
+        let projected = super::project_cli_terminal_completion_error(error, &Default::default());
         let rendered = projected.to_string();
 
         assert_eq!(
@@ -5461,7 +5474,7 @@ mod tests {
         let expected = crate::agent::terminal_completion_error_message(&error, None)
             .expect("provider failures have a canonical localized projection");
 
-        let projected = super::project_cli_terminal_completion_error(error);
+        let projected = super::project_cli_terminal_completion_error(error, &Default::default());
         let rendered = projected.to_string();
 
         assert_eq!(rendered, expected);
