@@ -664,7 +664,9 @@ fn embedded_status_code(message: &str, accept: impl Fn(u16) -> bool) -> Option<u
             end += 1;
         }
         if is_status_shaped_run(bytes, start)
-            && let Ok(code) = message[start..start + 3].parse::<u16>()
+            && let Some(code) = message
+                .get(start..start + 3)
+                .and_then(|digits| digits.parse::<u16>().ok())
             && accept(code)
         {
             return Some(code);
@@ -849,6 +851,8 @@ pub fn is_context_window_exceeded(err: &anyhow::Error) -> bool {
         "context window of this model",
         "maximum context length",
         "context length exceeded",
+        // snake_case form used by local OpenAI-compatible servers.
+        "context_length_exceeded",
         "too many tokens",
         "token limit exceeded",
         "prompt is too long",
@@ -961,11 +965,41 @@ fn is_non_retryable_rate_limit(err: &anyhow::Error) -> bool {
     false
 }
 
+/// Try to extract the time until a quota resets (in milliseconds) from an
+/// error body that states it. OpenAI Codex's `usage_limit_reached` 429 carries
+/// `"resets_in_seconds": <n>` (and `"resets_at": <unix seconds>`) for a rolling
+/// window that lasts hours; this is distinct from Retry-After, which asks for
+/// a short wait before retrying the same request.
+fn parse_stated_reset_ms(err: &anyhow::Error) -> Option<u64> {
+    let msg = err.to_string();
+    let number_after = |key: &str| -> Option<u64> {
+        let (_, rest) = msg.split_once(key)?;
+        let rest = rest.trim_start_matches(|c: char| c == '"' || c == ':' || c.is_whitespace());
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u64>().ok()
+    };
+    let ms = if let Some(secs) = number_after("\"resets_in_seconds\"") {
+        secs.saturating_mul(1000)
+    } else {
+        let resets_at = number_after("\"resets_at\"")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        resets_at.saturating_sub(now).saturating_mul(1000)
+    };
+    // A reset that is already due says nothing about how long to wait, so
+    // leave the choice to Retry-After or the default cooldown.
+    (ms > 0).then_some(ms)
+}
+
 /// Try to extract a Retry-After value (in milliseconds) from an error message.
 /// Looks for patterns like `Retry-After: 5` or `retry_after: 2.5` in the error string.
 fn parse_retry_after_ms(err: &anyhow::Error) -> Option<u64> {
     let msg = err.to_string();
-    let lower = msg.to_lowercase();
+    // ASCII lowercasing keeps every byte offset of `msg`, so a position found
+    // in `lower` is a valid slice position in `msg`. The prefixes are ASCII.
+    let lower = msg.to_ascii_lowercase();
 
     // Look for "retry-after: <number>" or "retry_after: <number>"
     for prefix in &[
@@ -975,7 +1009,9 @@ fn parse_retry_after_ms(err: &anyhow::Error) -> Option<u64> {
         "retry_after ",
     ] {
         if let Some(pos) = lower.find(prefix) {
-            let after = &msg[pos + prefix.len()..];
+            let Some(after) = msg.get(pos + prefix.len()..) else {
+                continue;
+            };
             let num_str: String = after
                 .trim()
                 .chars()
@@ -984,15 +1020,23 @@ fn parse_retry_after_ms(err: &anyhow::Error) -> Option<u64> {
             if let Ok(secs) = num_str.parse::<f64>()
                 && secs.is_finite()
                 && secs >= 0.0
+                && let Ok(duration) = Duration::try_from_secs_f64(secs)
+                && let Ok(value) = u64::try_from(duration.as_millis())
             {
-                let millis = Duration::from_secs_f64(secs).as_millis();
-                if let Ok(value) = u64::try_from(millis) {
-                    return Some(value);
-                }
+                return Some(value);
             }
         }
     }
     None
+}
+
+/// The last four bytes of an API key, for a log line that names a key
+/// without printing it. A key is operator text and may hold multi-byte
+/// characters, so the tail starts at the next character boundary instead of
+/// inside a character: it can come out shorter than four bytes, never longer.
+fn api_key_tail(key: &str) -> &str {
+    let start = key.ceil_char_boundary(key.len().saturating_sub(4));
+    key.get(start..).unwrap_or_default()
 }
 
 fn failure_reason(rate_limited: bool, non_retryable: bool) -> &'static str {
@@ -1206,7 +1250,8 @@ fn sanitized_url_endpoint(mut url: reqwest::Url) -> String {
 
 fn endpoint_from_error_text(text: &str) -> Option<String> {
     let start = text.find("https://").or_else(|| text.find("http://"))?;
-    let raw = text[start..]
+    let raw = text
+        .get(start..)?
         .split(|c: char| c.is_whitespace() || matches!(c, ')' | ',' | ';' | '"'))
         .next()
         .unwrap_or("");
@@ -1255,18 +1300,20 @@ fn http_status_from_error_text(text: &str) -> Option<u16> {
     for marker in ["api error (", "http "] {
         let mut scanned_to = 0;
         let mut remainder = text;
-        while let Some(start) = remainder.find(marker) {
-            let marker_at = scanned_to + start;
+        while let Some((before, after)) = remainder.split_once(marker) {
+            let marker_at = scanned_to + before.len();
             let status_at = marker_at + marker.len();
             if is_status_shaped_run(bytes, status_at)
-                && let Ok(code) = text[status_at..status_at + 3].parse::<u16>()
+                && let Some(code) = text
+                    .get(status_at..status_at + 3)
+                    .and_then(|digits| digits.parse::<u16>().ok())
                 && (400..600).contains(&code)
                 && outermost.is_none_or(|(at, _)| marker_at < at)
             {
                 outermost = Some((marker_at, code));
             }
             scanned_to = status_at;
-            remainder = &remainder[start + marker.len()..];
+            remainder = after;
         }
     }
     outermost.map(|(_, code)| code)
@@ -2212,6 +2259,11 @@ impl ReliableModelProvider {
     /// Default cooldown after a retryable 429 when Retry-After is absent.
     const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(10);
 
+    /// Upper bound on a cooldown taken from a quota's stated reset time.
+    /// Long enough for a rolling five-hour subscription window, short
+    /// enough that a wrong or stale value cannot sideline a provider for days.
+    const STATED_RESET_COOLDOWN_CAP: Duration = Duration::from_secs(6 * 60 * 60);
+
     /// Minimum wait between attempts after an overload when no Retry-After
     /// is parsed. Overload sheds typically outlast one round trip.
     const OVERLOAD_BACKOFF_FLOOR_MS: u64 = 2_000;
@@ -2366,8 +2418,11 @@ impl ReliableModelProvider {
     }
 
     fn set_rate_limit_cooldown(&self, cooldown_key: &str, err: &anyhow::Error) -> Duration {
-        let cooldown = parse_retry_after_ms(err)
-            .map(|ms| Duration::from_millis(ms.min(60_000)))
+        // A quota that says when it resets is out until then: re-trying it on
+        // every call before that only adds a refused round trip and latency.
+        let cooldown = parse_stated_reset_ms(err)
+            .map(|ms| Duration::from_millis(ms).min(Self::STATED_RESET_COOLDOWN_CAP))
+            .or_else(|| parse_retry_after_ms(err).map(|ms| Duration::from_millis(ms.min(60_000))))
             .unwrap_or(Self::RATE_LIMIT_COOLDOWN);
 
         let mut cooldowns = self
@@ -2718,7 +2773,7 @@ impl ModelProvider for ReliableModelProvider {
                             {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "error": error_detail})), &format!("Rate limited; key rotation selected key ending ...{} \
                                      but cannot apply (ModelProvider trait has no set_api_key). \
-                                     Retrying with original key.", &new_key[new_key.len().saturating_sub(4)..]));
+                                     Retrying with original key.", api_key_tail(new_key)));
                             }
 
                             if non_retryable {
@@ -2741,6 +2796,15 @@ impl ModelProvider for ReliableModelProvider {
                                 );
                                 if has_typed_non_retryable_marker(&e) {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
+                                }
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
                                 }
                                 final_cause = Some(e);
                                 final_cause_provider = Some(entry.candidate_name().to_string());
@@ -3032,7 +3096,7 @@ impl ModelProvider for ReliableModelProvider {
                             {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "error": error_detail})), &format!("Rate limited; key rotation selected key ending ...{} \
                                      but cannot apply (ModelProvider trait has no set_api_key). \
-                                     Retrying with original key.", &new_key[new_key.len().saturating_sub(4)..]));
+                                     Retrying with original key.", api_key_tail(new_key)));
                             }
 
                             if non_retryable {
@@ -3055,6 +3119,15 @@ impl ModelProvider for ReliableModelProvider {
                                 );
                                 if has_typed_non_retryable_marker(&e) {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
+                                }
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
                                 }
                                 final_cause = Some(e);
                                 final_cause_provider = Some(entry.candidate_name().to_string());
@@ -3481,7 +3554,7 @@ impl ModelProvider for ReliableModelProvider {
                             {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "error": error_detail})), &format!("Rate limited; key rotation selected key ending ...{} \
                                      but cannot apply (ModelProvider trait has no set_api_key). \
-                                     Retrying with original key.", &new_key[new_key.len().saturating_sub(4)..]));
+                                     Retrying with original key.", api_key_tail(new_key)));
                             }
 
                             if non_retryable {
@@ -3504,6 +3577,15 @@ impl ModelProvider for ReliableModelProvider {
                                 );
                                 if has_typed_non_retryable_marker(&e) {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
+                                }
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
                                 }
                                 final_cause = Some(e);
                                 final_cause_provider = Some(entry.candidate_name().to_string());
@@ -3858,7 +3940,7 @@ impl ModelProvider for ReliableModelProvider {
                             {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"model_provider": provider_name, "error": error_detail})), &format!("Rate limited; key rotation selected key ending ...{} \
                                      but cannot apply (ModelProvider trait has no set_api_key). \
-                                     Retrying with original key.", &new_key[new_key.len().saturating_sub(4)..]));
+                                     Retrying with original key.", api_key_tail(new_key)));
                             }
 
                             if non_retryable {
@@ -3881,6 +3963,15 @@ impl ModelProvider for ReliableModelProvider {
                                 );
                                 if has_typed_non_retryable_marker(&e) {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
+                                }
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
                                 }
                                 final_cause = Some(e);
                                 final_cause_provider = Some(entry.candidate_name().to_string());
@@ -7668,6 +7759,21 @@ mod tests {
     }
 
     #[test]
+    fn an_unsigned_thinking_rejection_is_not_retried() {
+        // The same history fails the same way on every attempt, streamed or not.
+        let message = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.0.thinking.signature: Field required"}}"#;
+        assert!(is_non_retryable(&anyhow::Error::msg(format!(
+            "Anthropic API error (400 Bad Request): {message}"
+        ))));
+        assert!(is_non_retryable(&anyhow::Error::new(
+            StreamError::HttpStatus {
+                status: 400,
+                message: message.to_string(),
+            }
+        )));
+    }
+
+    #[test]
     fn non_retryable_detects_common_patterns() {
         assert!(is_non_retryable(&anyhow::Error::msg("400 Bad Request")));
         assert!(is_non_retryable(&anyhow::Error::msg("401 Unauthorized")));
@@ -8777,6 +8883,48 @@ mod tests {
         assert!(model_provider.rotate_key().is_none());
     }
 
+    #[test]
+    fn api_key_tail_never_starts_inside_a_character() {
+        assert_eq!(api_key_tail("key-abcd"), "abcd");
+        assert_eq!(api_key_tail("key-é12"), "é12");
+        assert_eq!(api_key_tail("key-🔑"), "🔑");
+        assert_eq!(api_key_tail("abc"), "abc");
+        assert_eq!(api_key_tail(""), "");
+        // The last four bytes start inside `日`, so only `本` is shown.
+        assert_eq!(api_key_tail("key-日本"), "本");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_key_rotation_note_survives_a_multibyte_key() {
+        use tracing_subscriber::util::SubscriberInitExt;
+        // The rotation note is only formatted when a subscriber takes WARN
+        // events, as the daemon's does.
+        let _subscriber = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .set_default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "p".into(),
+                Box::new(MockModelProvider {
+                    calls: Arc::clone(&calls),
+                    fail_until_attempt: 1,
+                    response: "ok",
+                    error: "429 Too Many Requests",
+                }) as Box<dyn ModelProvider>,
+            )],
+            0,
+            1,
+        )
+        // The last four bytes of this key start inside `日`.
+        .with_api_keys(vec!["key-日本".into()]);
+
+        let result = model_provider.simple_chat("hello", "test", Some(0.0)).await;
+        assert!(result.is_err(), "the only attempt was rate limited");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
     // ── New tests: Retry-After parsing ──
 
     #[test]
@@ -9221,6 +9369,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_retry_after_survives_text_whose_lowercase_changes_length() {
+        // 'İ' is two bytes; its lowercase form is three, so an offset found in
+        // a Unicode-lowercased copy runs past the end of, or into the middle
+        // of a character in, the original message.
+        let err = anyhow::Error::msg(
+            "custom API error (429 Too Many Requests): İSTEK LİMİTİ aşıldı. Retry-After: 5",
+        );
+        assert_eq!(parse_retry_after_ms(&err), Some(5000));
+
+        let err = anyhow::Error::msg("custom API error (429 Too Many Requests): İretry-after:é");
+        assert_eq!(parse_retry_after_ms(&err), None);
+    }
+
+    #[test]
+    fn parse_retry_after_ignores_a_value_too_large_for_a_duration() {
+        let err = anyhow::Error::msg(
+            "custom API error (429 Too Many Requests): retry_after: 100000000000000000000",
+        );
+        assert_eq!(parse_retry_after_ms(&err), None);
+    }
+
+    #[test]
     fn rate_limited_false_for_generic_error() {
         let err = anyhow::Error::msg("Connection refused");
         assert!(
@@ -9313,6 +9483,157 @@ mod tests {
             !model_provider.provider_cooldown_active("primary"),
             "zero-length cooldown should expire and be removed on read"
         );
+    }
+
+    /// The 429 body OpenAI Codex returns when a subscription seat's rolling
+    /// window is used up, as the shared `api_error` renders it.
+    const CODEX_USAGE_LIMIT_429: &str = "OpenAI Codex API error (429 Too Many Requests): {\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\",\"plan_type\":\"team\",\"limit_window_minutes\":300,\"resets_in_seconds\":7144}}";
+
+    #[test]
+    fn stated_reset_is_read_from_the_quota_body() {
+        let codex = anyhow::Error::msg(CODEX_USAGE_LIMIT_429);
+        assert_eq!(parse_stated_reset_ms(&codex), Some(7_144_000));
+
+        let in_ten_minutes = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600;
+        let at = anyhow::Error::msg(format!(
+            "429 Too Many Requests: {{\"error\":{{\"resets_at\":{in_ten_minutes}}}}}"
+        ));
+        let ms = parse_stated_reset_ms(&at).unwrap();
+        assert!((595_000..=600_000).contains(&ms), "{ms}");
+
+        let plain = anyhow::Error::msg("429 Too Many Requests, Retry-After: 30");
+        assert_eq!(parse_stated_reset_ms(&plain), None);
+
+        let due_now = anyhow::Error::msg("429: {\"resets_in_seconds\":0}");
+        assert_eq!(parse_stated_reset_ms(&due_now), None);
+        let in_the_past = anyhow::Error::msg("429: {\"resets_at\":1000}");
+        assert_eq!(parse_stated_reset_ms(&in_the_past), None);
+    }
+
+    #[test]
+    fn a_stated_reset_sets_a_long_bounded_cooldown() {
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "primary".into(),
+                Box::new(MockModelProvider {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    fail_until_attempt: 0,
+                    response: "ok",
+                    error: "boom",
+                }),
+            )],
+            0,
+            1,
+        );
+
+        let codex = anyhow::Error::msg(CODEX_USAGE_LIMIT_429);
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &codex),
+            Duration::from_secs(7144)
+        );
+
+        let days = anyhow::Error::msg("429: {\"resets_in_seconds\":999999}");
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &days),
+            ReliableModelProvider::STATED_RESET_COOLDOWN_CAP
+        );
+
+        // A reset already in the past leaves Retry-After in charge.
+        let stale = anyhow::Error::msg("429: {\"resets_at\":1000}, Retry-After: 30");
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &stale),
+            Duration::from_secs(30)
+        );
+
+        // Retry-After keeps its own, shorter cap.
+        let retry_after = anyhow::Error::msg("429 Too Many Requests, Retry-After: 600");
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &retry_after),
+            Duration::from_secs(60)
+        );
+    }
+
+    /// Two calls through a primary that keeps refusing with `error` and a
+    /// working fallback; returns how often the primary was tried.
+    async fn primary_calls_over_two_turns(error: &'static str) -> (usize, bool) {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "primary".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&primary_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "never",
+                        error,
+                    }),
+                ),
+                (
+                    "fallback".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::new(AtomicUsize::new(0)),
+                        fail_until_attempt: 0,
+                        response: "from fallback",
+                        error: "fallback down",
+                    }),
+                ),
+            ],
+            2,
+            1,
+        );
+        for _ in 0..2 {
+            let reply = model_provider
+                .simple_chat("hello", "test", Some(0.0))
+                .await
+                .unwrap();
+            assert_eq!(reply, "from fallback");
+        }
+        (
+            primary_calls.load(Ordering::SeqCst),
+            model_provider.provider_cooldown_active("primary"),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_seat_is_skipped_until_its_stated_reset() {
+        // Retryable classification (the type string alone): the cooldown now
+        // lasts until the stated reset instead of ten seconds, so the second
+        // turn goes straight to the fallback.
+        let (calls, cooling) = primary_calls_over_two_turns(CODEX_USAGE_LIMIT_429).await;
+        assert_eq!(
+            calls, 1,
+            "the second turn must not re-try the exhausted seat"
+        );
+        assert!(cooling);
+    }
+
+    #[tokio::test]
+    async fn a_business_quota_refusal_with_a_stated_reset_is_skipped_until_then() {
+        // Non-retryable classification (business-quota wording): it already
+        // moved on at once; with a stated reset it now also stays out.
+        let (calls, cooling) = primary_calls_over_two_turns(
+            "API error (429 Too Many Requests): {\"error\":{\"type\":\"insufficient_quota\",\"resets_in_seconds\":600}}",
+        )
+        .await;
+        assert_eq!(calls, 1);
+        assert!(cooling);
+    }
+
+    #[tokio::test]
+    async fn a_business_quota_refusal_without_a_reset_is_still_tried_each_turn() {
+        // Unchanged: no stated reset, no cooldown; one attempt per turn.
+        let (calls, cooling) = primary_calls_over_two_turns(
+            "API error (429 Too Many Requests): {\"error\":{\"type\":\"insufficient_quota\"}}",
+        )
+        .await;
+        assert_eq!(calls, 2);
+        assert!(!cooling);
     }
 
     #[tokio::test]
@@ -9792,7 +10113,7 @@ mod tests {
         );
     }
 
-    // ── Gap 2-4: Parity tests for chat() ────────────────────────
+    // ── Parity tests for chat() ────────────────────────
 
     #[test]
     fn homogeneous_chains_do_not_report_mixed_native_tool_support() {
@@ -10128,6 +10449,20 @@ mod tests {
         assert!(is_context_window_exceeded(&anyhow::Error::msg(
             "request (8968 tokens) exceeds the available context size (8448 tokens), try increasing it"
         )));
+    }
+
+    #[test]
+    fn is_context_window_exceeded_detects_snake_case_error_code() {
+        // The reply arrives nested under the fallback wrapper, so the detector
+        // must look through the cause chain; a spaced-prose-only list misses it
+        // and the turn fails instead of trimming the oldest turns and retrying.
+        let err = anyhow::Error::msg(
+            "Custom API error (400 Bad Request): {\"error\":{\"message\":\"context_length_exceeded: prompt is 32866 tokens, over the configured 32768-token prompt-plus-reply window.\",\"code\":\"context_length_exceeded\"}}",
+        )
+        .context("All model providers/models failed after 1 failure event(s)");
+
+        assert!(!err.to_string().contains("context_length_exceeded"));
+        assert!(is_context_window_exceeded(&err));
     }
 
     #[test]

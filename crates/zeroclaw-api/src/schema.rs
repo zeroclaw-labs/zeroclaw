@@ -8,8 +8,8 @@
 //!
 //! 1. Removes unsupported keywords per model_provider strategy
 //! 2. Resolves local `$ref` entries from `$defs` and `definitions`
-//! 3. Flattens literal `anyOf` / `oneOf` unions into `enum`
-//! 4. Strips nullable variants from unions and `type` arrays
+//! 3. Flattens literal `anyOf` / `oneOf` unions when sibling constraints permit
+//! 4. Strips nullable variants from simplifiable unions and `type` arrays
 //! 5. Converts `const` to single-value `enum`
 //! 6. Detects circular references and stops recursion safely
 //!
@@ -89,6 +89,47 @@ pub const GEMINI_UNSUPPORTED_KEYWORDS: &[&str] = &[
 /// Keywords that should be preserved during cleaning (metadata).
 const SCHEMA_META_KEYS: &[&str] = &["description", "title", "default"];
 
+/// Non-validating siblings may be dropped by the existing union adaptations.
+const SCHEMA_NON_VALIDATING_KEYS: &[&str] = &[
+    "$comment",
+    "$schema",
+    "$defs",
+    "definitions",
+    "examples",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+];
+
+/// Upper bound on the schema nodes `$ref` inlining may copy into one cleaned
+/// schema.
+///
+/// Tool schemas come from MCP servers and other outside sources. Without a
+/// bound, definitions that each reference the next one twice inline to `2^n`
+/// copies, so a few kilobytes of `$defs` can exhaust memory. One clean
+/// therefore copies at most this many nodes out of the definitions; a `$ref`
+/// that would exceed the budget is treated like an unresolvable one.
+const MAX_REF_INLINE_NODES: usize = 50_000;
+
+/// Upper bound on the string bytes (object keys and string values) `$ref`
+/// inlining may copy into one cleaned schema.
+///
+/// The node budget counts a string once whatever its length, so on its own it
+/// would let one long description be copied once per reference. A `$ref`
+/// whose definition would exceed either budget is treated like an
+/// unresolvable one.
+const MAX_REF_INLINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Deepest nesting level, inlined definitions included, at which a `$ref` is
+/// still expanded.
+///
+/// Cleaning recurses once per level. Without this bound a flat list of
+/// definitions that each refer to the next one makes the cleaner recurse far
+/// deeper than the JSON parser did when it read the schema; past it a `$ref`
+/// is treated like an unresolvable one, so a cleaned schema is at most this
+/// deep plus the depth of one definition.
+const MAX_REF_EXPANSION_DEPTH: usize = 64;
+
 /// Schema cleaning strategies for different LLM model_providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CleaningStrategy {
@@ -155,7 +196,7 @@ impl SchemaCleanr {
     /// `clean(s) == s`. The triggers mirror every rewrite path in
     /// `clean_object`: strategy-specific keyword removal, plus the
     /// strategy-independent rewrites (`$ref` resolution, `const` → `enum`,
-    /// `anyOf`/`oneOf` simplification and sibling-`type` skipping, and
+    /// `anyOf`/`oneOf` simplification, and
     /// null-stripping in `type` arrays).
     pub fn needs_cleaning(schema: &Value, strategy: CleaningStrategy) -> bool {
         match schema {
@@ -190,7 +231,7 @@ impl SchemaCleanr {
             HashMap::new()
         };
 
-        Self::clean_with_defs(schema, &defs, strategy, &mut HashSet::new())
+        Self::clean_with_defs(schema, &defs, strategy, &mut RefStack::new())
     }
 
     /// Validate that a schema is suitable for LLM tool calling.
@@ -247,9 +288,10 @@ impl SchemaCleanr {
         schema: Value,
         defs: &HashMap<String, Value>,
         strategy: CleaningStrategy,
-        ref_stack: &mut HashSet<String>,
+        ref_stack: &mut RefStack,
     ) -> Value {
-        match schema {
+        ref_stack.depth += 1;
+        let cleaned = match schema {
             Value::Object(obj) => Self::clean_object(obj, defs, strategy, ref_stack),
             Value::Array(arr) => Value::Array(
                 arr.into_iter()
@@ -257,7 +299,9 @@ impl SchemaCleanr {
                     .collect(),
             ),
             other => other,
-        }
+        };
+        ref_stack.depth -= 1;
+        cleaned
     }
 
     /// Clean an object schema.
@@ -265,7 +309,7 @@ impl SchemaCleanr {
         obj: Map<String, Value>,
         defs: &HashMap<String, Value>,
         strategy: CleaningStrategy,
-        ref_stack: &mut HashSet<String>,
+        ref_stack: &mut RefStack,
     ) -> Value {
         // Handle $ref resolution
         if let Some(Value::String(ref_value)) = obj.get("$ref") {
@@ -273,16 +317,17 @@ impl SchemaCleanr {
         }
 
         // Handle anyOf/oneOf simplification
-        if (obj.contains_key("anyOf") || obj.contains_key("oneOf"))
-            && let Some(simplified) = Self::try_simplify_union(&obj, defs, strategy, ref_stack)
-        {
-            return simplified;
+        let mut cleaned_union = None;
+        if obj.contains_key("anyOf") || obj.contains_key("oneOf") {
+            match Self::try_simplify_union(&obj, defs, strategy, ref_stack) {
+                UnionSimplification::Simplified(simplified) => return simplified,
+                UnionSimplification::Kept(variants) => cleaned_union = variants,
+            }
         }
 
         // Build cleaned object
         let mut cleaned = Map::new();
         let unsupported: HashSet<&str> = strategy.unsupported_keywords().iter().copied().collect();
-        let has_union = obj.contains_key("anyOf") || obj.contains_key("oneOf");
 
         for (key, value) in obj {
             // Skip unsupported keywords
@@ -295,10 +340,6 @@ impl SchemaCleanr {
                 // Convert const to enum
                 "const" => {
                     cleaned.insert("enum".to_string(), json!([value]));
-                }
-                // Skip type if we have anyOf/oneOf (they define the type)
-                "type" if has_union => {
-                    // Skip
                 }
                 // Handle type arrays (remove null)
                 "type" if matches!(value, Value::Array(_)) => {
@@ -315,7 +356,14 @@ impl SchemaCleanr {
                     cleaned.insert(key, cleaned_value);
                 }
                 "anyOf" | "oneOf" | "allOf" => {
-                    let cleaned_value = Self::clean_union(value, defs, strategy, ref_stack);
+                    // Reuse the variants the simplification pass already
+                    // cleaned: cleaning them again would charge their `$ref`
+                    // inlining against the budget a second time.
+                    let cleaned_value =
+                        match cleaned_union.take_if(|(union_key, _)| *union_key == key) {
+                            Some((_, variants)) => Value::Array(variants),
+                            None => Self::clean_union(value, defs, strategy, ref_stack),
+                        };
                     cleaned.insert(key, cleaned_value);
                 }
                 // Keep all other keys, cleaning nested objects/arrays recursively.
@@ -340,10 +388,10 @@ impl SchemaCleanr {
         obj: &Map<String, Value>,
         defs: &HashMap<String, Value>,
         strategy: CleaningStrategy,
-        ref_stack: &mut HashSet<String>,
+        ref_stack: &mut RefStack,
     ) -> Value {
         // Prevent circular references
-        if ref_stack.contains(ref_value) {
+        if ref_stack.active.contains(ref_value) {
             eprintln!("warn: Circular $ref detected: {}", ref_value);
             return Self::preserve_meta(obj, Value::Object(Map::new()));
         }
@@ -352,9 +400,35 @@ impl SchemaCleanr {
         if let Some(def_name) = Self::parse_local_ref(ref_value)
             && let Some(definition) = defs.get(def_name.as_str())
         {
-            ref_stack.insert(ref_value.to_string());
+            if ref_stack.depth > MAX_REF_EXPANSION_DEPTH {
+                if !ref_stack.depth_warned {
+                    ref_stack.depth_warned = true;
+                    eprintln!(
+                        "warn: $ref expansion depth limit of {MAX_REF_EXPANSION_DEPTH} levels reached; \
+                         leaving {ref_value} unresolved"
+                    );
+                }
+                return Self::preserve_meta(obj, Value::Object(Map::new()));
+            }
+            let cost = *ref_stack
+                .definition_costs
+                .entry(def_name)
+                .or_insert_with(|| InlineCost::of(definition));
+            if cost.nodes > ref_stack.remaining.nodes || cost.bytes > ref_stack.remaining.bytes {
+                if !ref_stack.budget_warned {
+                    ref_stack.budget_warned = true;
+                    eprintln!(
+                        "warn: $ref inlining budget of {MAX_REF_INLINE_NODES} schema nodes and \
+                         {MAX_REF_INLINE_BYTES} string bytes exhausted; leaving {ref_value} unresolved"
+                    );
+                }
+                return Self::preserve_meta(obj, Value::Object(Map::new()));
+            }
+            ref_stack.remaining.nodes -= cost.nodes;
+            ref_stack.remaining.bytes -= cost.bytes;
+            ref_stack.active.insert(ref_value.to_string());
             let cleaned = Self::clean_with_defs(definition.clone(), defs, strategy, ref_stack);
-            ref_stack.remove(ref_value);
+            ref_stack.active.remove(ref_value);
             return Self::preserve_meta(obj, cleaned);
         }
 
@@ -401,22 +475,36 @@ impl SchemaCleanr {
         decoded
     }
 
-    /// Try to simplify anyOf/oneOf to a simpler form.
+    /// Simplify anyOf/oneOf only when no retained sibling constraint is lost.
     fn try_simplify_union(
         obj: &Map<String, Value>,
         defs: &HashMap<String, Value>,
         strategy: CleaningStrategy,
-        ref_stack: &mut HashSet<String>,
-    ) -> Option<Value> {
+        ref_stack: &mut RefStack,
+    ) -> UnionSimplification {
         let union_key = if obj.contains_key("anyOf") {
             "anyOf"
         } else if obj.contains_key("oneOf") {
             "oneOf"
         } else {
-            return None;
+            return UnionSimplification::Kept(None);
         };
 
-        let variants = obj.get(union_key)?.as_array()?;
+        let unsupported = strategy.unsupported_keywords();
+        if obj.keys().any(|key| {
+            let key = key.as_str();
+            key != union_key
+                && key != "type"
+                && !SCHEMA_META_KEYS.contains(&key)
+                && !SCHEMA_NON_VALIDATING_KEYS.contains(&key)
+                && !unsupported.contains(&key)
+        }) {
+            return UnionSimplification::Kept(None);
+        }
+
+        let Some(variants) = obj.get(union_key).and_then(Value::as_array) else {
+            return UnionSimplification::Kept(None);
+        };
 
         // Clean all variants first
         let cleaned_variants: Vec<Value> = variants
@@ -424,23 +512,43 @@ impl SchemaCleanr {
             .map(|v| Self::clean_with_defs(v.clone(), defs, strategy, ref_stack))
             .collect();
 
-        // Strip null variants
-        let non_null: Vec<Value> = cleaned_variants
-            .into_iter()
+        // Strip null variants. Decide on borrowed variants, so a union that
+        // stays can hand all of them back to the caller unchanged.
+        let non_null: Vec<&Value> = cleaned_variants
+            .iter()
             .filter(|v| !Self::is_null_schema(v))
             .collect();
+        let flattened = if non_null.len() == 1 {
+            None
+        } else {
+            Self::try_flatten_literal_union(&non_null)
+        };
+        let simplified_type = match (&flattened, non_null.as_slice()) {
+            (Some(flattened), _) => Some(flattened.get("type")),
+            (None, [only]) => Some(only.get("type")),
+            (None, _) => None,
+        };
 
-        // If only one variant remains after stripping nulls, return it
-        if non_null.len() == 1 {
-            return Some(Self::preserve_meta(obj, non_null[0].clone()));
+        // A sibling type is redundant only when the result preserves it exactly.
+        let collapses = simplified_type.is_some_and(|simplified_type| {
+            obj.get("type")
+                .is_none_or(|sibling_type| simplified_type == Some(sibling_type))
+        });
+        if !collapses {
+            return UnionSimplification::Kept(Some((union_key, cleaned_variants)));
         }
 
-        // Try to flatten to enum if all variants are literals
-        if let Some(enum_value) = Self::try_flatten_literal_union(&non_null) {
-            return Some(Self::preserve_meta(obj, enum_value));
-        }
-
-        None
+        let simplified = match flattened {
+            Some(flattened) => flattened,
+            None => match cleaned_variants
+                .into_iter()
+                .find(|v| !Self::is_null_schema(v))
+            {
+                Some(only) => only,
+                None => return UnionSimplification::Kept(None),
+            },
+        };
+        UnionSimplification::Simplified(Self::preserve_meta(obj, simplified))
     }
 
     /// Check if a schema represents null type.
@@ -470,7 +578,7 @@ impl SchemaCleanr {
     /// Try to flatten anyOf/oneOf with only literal values to enum.
     ///
     /// Example: `anyOf: [{const: "a"}, {const: "b"}]` -> `{type: "string", enum: ["a", "b"]}`
-    fn try_flatten_literal_union(variants: &[Value]) -> Option<Value> {
+    fn try_flatten_literal_union(variants: &[&Value]) -> Option<Value> {
         if variants.is_empty() {
             return None;
         }
@@ -539,7 +647,7 @@ impl SchemaCleanr {
         value: Value,
         defs: &HashMap<String, Value>,
         strategy: CleaningStrategy,
-        ref_stack: &mut HashSet<String>,
+        ref_stack: &mut RefStack,
     ) -> Value {
         if let Value::Object(props) = value {
             let cleaned: Map<String, Value> = props
@@ -557,7 +665,7 @@ impl SchemaCleanr {
         value: Value,
         defs: &HashMap<String, Value>,
         strategy: CleaningStrategy,
-        ref_stack: &mut HashSet<String>,
+        ref_stack: &mut RefStack,
     ) -> Value {
         if let Value::Array(variants) = value {
             let cleaned: Vec<Value> = variants
@@ -580,6 +688,85 @@ impl SchemaCleanr {
             }
         }
         target
+    }
+}
+
+/// Outcome of [`SchemaCleanr::try_simplify_union`].
+enum UnionSimplification {
+    /// The union collapses to this schema.
+    Simplified(Value),
+    /// The union stays. When its variants were already cleaned they come back
+    /// with the keyword they belong to, so the caller reuses them instead of
+    /// cleaning them, and paying for their `$ref` inlining, a second time.
+    Kept(Option<(&'static str, Vec<Value>)>),
+}
+
+/// `$ref` inlining state for one [`SchemaCleanr::clean`] call.
+struct RefStack {
+    /// References being inlined on the current path; a repeat is a cycle.
+    active: HashSet<String>,
+    /// Nesting depth of the value being cleaned (see
+    /// [`MAX_REF_EXPANSION_DEPTH`]).
+    depth: usize,
+    /// What may still be inlined (see [`MAX_REF_INLINE_NODES`] and
+    /// [`MAX_REF_INLINE_BYTES`]).
+    remaining: InlineCost,
+    /// Cost of each definition, computed on first use.
+    definition_costs: HashMap<String, InlineCost>,
+    /// Whether the exhausted-budget warning was already printed.
+    budget_warned: bool,
+    /// Whether the expansion-depth warning was already printed.
+    depth_warned: bool,
+}
+
+impl RefStack {
+    fn new() -> Self {
+        Self {
+            active: HashSet::new(),
+            depth: 0,
+            remaining: InlineCost {
+                nodes: MAX_REF_INLINE_NODES,
+                bytes: MAX_REF_INLINE_BYTES,
+            },
+            definition_costs: HashMap::new(),
+            budget_warned: false,
+            depth_warned: false,
+        }
+    }
+}
+
+/// What copying a JSON value costs against the `$ref` inlining budgets.
+#[derive(Clone, Copy)]
+struct InlineCost {
+    /// Number of JSON values, the value itself included.
+    nodes: usize,
+    /// Bytes of object keys and string values.
+    bytes: usize,
+}
+
+impl InlineCost {
+    fn of(value: &Value) -> Self {
+        let leaf = |bytes| Self { nodes: 1, bytes };
+        match value {
+            Value::String(text) => leaf(text.len()),
+            Value::Array(items) => items
+                .iter()
+                .fold(leaf(0), |total, child| total.plus(Self::of(child), 0)),
+            Value::Object(entries) => entries.iter().fold(leaf(0), |total, (key, child)| {
+                total.plus(Self::of(child), key.len())
+            }),
+            _ => leaf(0),
+        }
+    }
+
+    fn plus(self, child: Self, key_bytes: usize) -> Self {
+        Self {
+            nodes: self.nodes.saturating_add(child.nodes),
+            bytes: self
+                .bytes
+                .saturating_add(child.bytes)
+                .saturating_add(key_bytes),
+        }
     }
 }
 
@@ -850,6 +1037,13 @@ fn estimated_json_heap_bytes(value: &Value) -> usize {
 mod tests {
     use super::*;
 
+    const ALL_STRATEGIES: [CleaningStrategy; 4] = [
+        CleaningStrategy::Anthropic,
+        CleaningStrategy::OpenAI,
+        CleaningStrategy::Gemini,
+        CleaningStrategy::Conservative,
+    ];
+
     /// `!needs_cleaning(s)` must imply `clean(s) == s` — the safety contract
     /// that lets `clean_shared` skip the deep copy.
     #[test]
@@ -873,12 +1067,7 @@ mod tests {
             }),
             json!({ "type": "object", "properties": {} }),
         ];
-        for strategy in [
-            CleaningStrategy::Gemini,
-            CleaningStrategy::Anthropic,
-            CleaningStrategy::OpenAI,
-            CleaningStrategy::Conservative,
-        ] {
+        for strategy in ALL_STRATEGIES {
             for schema in &clean_schemas {
                 assert!(
                     !SchemaCleanr::needs_cleaning(schema, strategy),
@@ -901,7 +1090,7 @@ mod tests {
             json!({ "$ref": "#/$defs/Age", "$defs": { "Age": { "type": "integer" } } }),
             // const → enum conversion.
             json!({ "const": "fixed" }),
-            // anyOf/oneOf simplification and sibling-type skipping.
+            // anyOf/oneOf simplification.
             json!({ "anyOf": [{ "type": "string" }, { "type": "null" }] }),
             json!({ "oneOf": [{ "type": "string" }, { "type": "number" }] }),
             // type-array null stripping.
@@ -1306,6 +1495,35 @@ mod tests {
     }
 
     #[test]
+    fn local_refs_decode_tilde_escapes_once_without_aliasing_definition_names() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "slash": { "$ref": "#/$defs/shape~1name" },
+                "literal_escape": { "$ref": "#/$defs/shape~01name" }
+            },
+            "$defs": {
+                "shape/name": { "type": "boolean" },
+                "shape~1name": { "type": "integer" }
+            }
+        });
+        let expected = json!({
+            "type": "object",
+            "properties": {
+                "slash": { "type": "boolean" },
+                "literal_escape": { "type": "integer" }
+            }
+        });
+
+        for clean in [
+            SchemaCleanr::clean_for_anthropic as fn(Value) -> Value,
+            SchemaCleanr::clean_for_gemini,
+        ] {
+            assert_eq!(clean(schema.clone()), expected);
+        }
+    }
+
+    #[test]
     fn test_flatten_literal_union() {
         let schema = json!({
             "anyOf": [
@@ -1404,6 +1622,265 @@ mod tests {
 
         assert_eq!(cleaned["properties"]["parent"]["type"], "object");
         // Circular reference should be broken
+    }
+
+    /// `n` chained definitions where each one references the next twice, so
+    /// unbounded inlining copies the last definition `2^n` times.
+    fn doubling_ref_chain(n: usize) -> Value {
+        let mut defs = Map::new();
+        for i in 0..n {
+            let next = format!("#/$defs/D{}", i + 1);
+            defs.insert(
+                format!("D{i}"),
+                json!({"type": "object", "properties": {"a": {"$ref": next}, "b": {"$ref": next}}}),
+            );
+        }
+        defs.insert(format!("D{n}"), json!({"type": "string"}));
+        json!({
+            "type": "object",
+            "properties": {"root": {"$ref": "#/$defs/D0"}},
+            "$defs": defs,
+        })
+    }
+
+    fn json_nodes(value: &Value) -> usize {
+        match value {
+            Value::Array(items) => 1 + items.iter().map(json_nodes).sum::<usize>(),
+            Value::Object(entries) => 1 + entries.values().map(json_nodes).sum::<usize>(),
+            _ => 1,
+        }
+    }
+
+    #[test]
+    fn ref_inlining_is_bounded_by_the_node_budget() {
+        // Unbounded, 16 links (about 1.5 kB) inline to roughly 900k nodes;
+        // 34 links never finish.
+        let schema = doubling_ref_chain(16);
+        let input_nodes = json_nodes(&schema);
+        for strategy in ALL_STRATEGIES {
+            let output_nodes = json_nodes(&SchemaCleanr::clean(schema.clone(), strategy));
+            assert!(
+                output_nodes <= input_nodes + MAX_REF_INLINE_NODES,
+                "{strategy:?}: {input_nodes} input nodes cleaned to {output_nodes} nodes"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_refs_within_the_node_budget_are_fully_inlined() {
+        let cleaned = SchemaCleanr::clean(doubling_ref_chain(8), CleaningStrategy::Conservative);
+        let mut level = vec![&cleaned["properties"]["root"]];
+        for _ in 0..8 {
+            level = level
+                .into_iter()
+                .flat_map(|node| [&node["properties"]["a"], &node["properties"]["b"]])
+                .collect();
+        }
+        assert_eq!(level.len(), 256);
+        assert!(level.iter().all(|leaf| **leaf == json!({"type": "string"})));
+    }
+
+    #[test]
+    fn ref_past_the_node_budget_becomes_the_unresolved_ref_schema() {
+        let properties: Map<String, Value> = (0..MAX_REF_INLINE_NODES)
+            .map(|i| (format!("p{i}"), json!({"type": "string"})))
+            .collect();
+        let schema = json!({
+            "type": "object",
+            "properties": {"big": {"$ref": "#/$defs/Big", "description": "kept"}},
+            "$defs": {"Big": {"type": "object", "properties": properties}},
+        });
+
+        let cleaned = SchemaCleanr::clean(schema, CleaningStrategy::Conservative);
+
+        let big = &cleaned["properties"]["big"];
+        assert!(
+            *big == json!({"description": "kept"}),
+            "over-budget $ref was inlined ({} nodes)",
+            json_nodes(big)
+        );
+    }
+
+    #[test]
+    fn union_variants_are_charged_once_against_the_node_budget() {
+        // Two alternatives whose fields both refer to one enum of 12,500
+        // codes: 12,503 nodes per copy, 25,006 for the two the union keeps.
+        let codes: Vec<Value> = (0..12_500).map(|i| json!(format!("P{i:05}"))).collect();
+        let product = json!({"type": "string", "enum": codes});
+        let alternative = |field: &str, schema: Value| json!({"type": "object", "properties": {field: schema}, "required": [field]});
+        let product_ref = json!({"$ref": "#/$defs/Product"});
+        let expected = json!([
+            alternative("pickup", product.clone()),
+            alternative("delivery", product.clone()),
+        ]);
+
+        for union_key in ["anyOf", "oneOf"] {
+            let schema = json!({
+                union_key: [
+                    alternative("pickup", product_ref.clone()),
+                    alternative("delivery", product_ref.clone()),
+                ],
+                "$defs": {"Product": product.clone()},
+            });
+            for strategy in ALL_STRATEGIES {
+                let cleaned = SchemaCleanr::clean(schema.clone(), strategy);
+                assert!(
+                    cleaned[union_key] == expected,
+                    "{union_key} {strategy:?}: delivery is {}",
+                    cleaned[union_key][1]["properties"]["delivery"]
+                );
+            }
+        }
+    }
+
+    /// Chained definitions: definition `i` wraps the reference to definition
+    /// `i + 1` in `wrappers[i]` nested object schemas (two JSON levels each).
+    fn nested_ref_chain(wrappers: &[usize]) -> Value {
+        let links = wrappers.len();
+        let mut defs = Map::new();
+        for (i, &count) in wrappers.iter().enumerate() {
+            let mut schema = json!({
+                "$ref": format!("#/$defs/D{}", i + 1),
+                "description": format!("link {}", i + 1),
+            });
+            for _ in 0..count {
+                schema = json!({"type": "object", "properties": {"next": schema}});
+            }
+            defs.insert(format!("D{i}"), schema);
+        }
+        defs.insert(format!("D{links}"), json!({"type": "string"}));
+        json!({
+            "type": "object",
+            "properties": {"next": {"$ref": "#/$defs/D0", "description": "link 0"}},
+            "$defs": defs,
+        })
+    }
+
+    fn json_depth(value: &Value) -> usize {
+        match value {
+            Value::Array(items) => 1 + items.iter().map(json_depth).max().unwrap_or(0),
+            Value::Object(entries) => 1 + entries.values().map(json_depth).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    fn json_string_bytes(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text.len(),
+            Value::Array(items) => items.iter().map(json_string_bytes).sum(),
+            Value::Object(entries) => entries
+                .iter()
+                .map(|(key, child)| key.len() + json_string_bytes(child))
+                .sum(),
+            _ => 0,
+        }
+    }
+
+    /// Follow `properties.next` from the root; return how many references
+    /// were expanded and the schema the walk stopped at.
+    fn follow_chain(cleaned: &Value) -> (usize, &Value) {
+        let mut node = &cleaned["properties"]["next"];
+        let mut expanded = 0;
+        while node["type"] == "object" {
+            expanded += 1;
+            node = &node["properties"]["next"];
+        }
+        (expanded, node)
+    }
+
+    #[test]
+    fn ref_chain_within_the_expansion_depth_is_fully_inlined() {
+        // 30 links, 60 levels of schema: deeper than any schema measured.
+        let cleaned =
+            SchemaCleanr::clean(nested_ref_chain(&[1; 30]), CleaningStrategy::Conservative);
+        let (expanded, end) = follow_chain(&cleaned);
+        assert_eq!(expanded, 30);
+        assert_eq!(*end, json!({"type": "string", "description": "link 30"}));
+    }
+
+    #[test]
+    fn ref_past_the_expansion_depth_becomes_the_unresolved_ref_schema() {
+        for strategy in ALL_STRATEGIES {
+            let cleaned = SchemaCleanr::clean(nested_ref_chain(&[1; 100]), strategy);
+            let (expanded, end) = follow_chain(&cleaned);
+            assert!(
+                (30..MAX_REF_EXPANSION_DEPTH).contains(&expanded),
+                "{strategy:?}: {expanded} links expanded"
+            );
+            assert_eq!(*end, json!({"description": format!("link {expanded}")}));
+        }
+    }
+
+    #[test]
+    fn deepest_expandable_ref_chain_cleans_on_a_small_stack() {
+        // Each definition after the first nests the reference to the next as
+        // deep as serde_json lets a parsed document go; varying the first one
+        // puts a reference at every depth up to the bound. Unbounded, these
+        // 40 links recurse about 2,500 schema levels, which overflows any
+        // thread stack below several MiB. Half the 2 MiB default for spawned
+        // threads must be enough.
+        let chains: Vec<Value> = (0..=62)
+            .map(|first| {
+                let mut wrappers = vec![62; 40];
+                wrappers[0] = first;
+                let text = nested_ref_chain(&wrappers).to_string();
+                serde_json::from_str(&text).expect("within serde_json's depth limit")
+            })
+            .collect();
+        let depths = std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                chains
+                    .into_iter()
+                    .map(|schema| {
+                        let cleaned = SchemaCleanr::clean(schema, CleaningStrategy::Conservative);
+                        assert!(!cleaned.to_string().is_empty());
+                        json_depth(&cleaned)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .expect("spawn")
+            .join()
+            .expect("cleaning finished on a 1 MiB stack");
+        let deepest = depths.into_iter().max().unwrap_or_default();
+        assert!(
+            deepest <= 2 * (MAX_REF_EXPANSION_DEPTH + 64),
+            "cleaned schema is {deepest} levels deep"
+        );
+    }
+
+    #[test]
+    fn ref_inlining_is_bounded_by_the_byte_budget() {
+        // One definition carrying half the byte budget in a description; the
+        // node budget alone would copy it for every reference.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "a": {"$ref": "#/$defs/Doc"},
+                "b": {"$ref": "#/$defs/Doc", "title": "kept"},
+                "c": {"$ref": "#/$defs/Doc"},
+                "d": {"$ref": "#/$defs/Doc"},
+            },
+            "$defs": {"Doc": {"type": "string", "description": "x".repeat(MAX_REF_INLINE_BYTES / 2)}},
+        });
+        let input_bytes = json_string_bytes(&schema);
+
+        for strategy in ALL_STRATEGIES {
+            let cleaned = SchemaCleanr::clean(schema.clone(), strategy);
+            let output_bytes = json_string_bytes(&cleaned);
+            assert!(
+                output_bytes <= input_bytes + MAX_REF_INLINE_BYTES,
+                "{strategy:?}: {input_bytes} input string bytes cleaned to {output_bytes}"
+            );
+            assert_eq!(cleaned["properties"]["a"]["type"], "string", "{strategy:?}");
+            assert_eq!(
+                cleaned["properties"]["b"],
+                json!({"title": "kept"}),
+                "{strategy:?}"
+            );
+            assert_eq!(cleaned["properties"]["c"], json!({}), "{strategy:?}");
+            assert_eq!(cleaned["properties"]["d"], json!({}), "{strategy:?}");
+        }
     }
 
     #[test]
@@ -1518,7 +1995,7 @@ mod tests {
     }
 
     #[test]
-    fn test_skip_type_when_non_simplifiable_union_exists() {
+    fn test_composition_sibling_preserves_type_when_non_simplifiable_union_exists() {
         let schema = json!({
             "type": "object",
             "oneOf": [
@@ -1539,8 +2016,266 @@ mod tests {
 
         let cleaned = SchemaCleanr::clean_for_gemini(schema);
 
-        assert!(cleaned.get("type").is_none());
+        assert_eq!(cleaned["type"], "object");
         assert!(cleaned.get("oneOf").is_some());
+    }
+
+    fn composition_sibling_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["direct", "keyed", "named"], "description": "Connection mode"},
+                "target": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
+                "target_alias": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
+                "key_path": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
+                "port": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 65535}, {"type": "null"}], "default": null}
+            },
+            "required": ["mode"],
+            "allOf": [
+                {"if": {"properties": {"mode": {"const": "named"}}, "required": ["mode"]}, "then": {"required": ["target_alias"]}},
+                {"if": {"properties": {"mode": {"const": "keyed"}}, "required": ["mode"]}, "then": {"required": ["key_path"]}}
+            ],
+            "anyOf": [
+                {"properties": {"target_alias": {"type": "string", "minLength": 1}}, "required": ["target_alias"]},
+                {"properties": {"target": {"type": "string", "minLength": 1}}, "required": ["target"]}
+            ]
+        })
+    }
+
+    fn expected_composition_sibling_schema(strategy: CleaningStrategy) -> Value {
+        let mut expected = composition_sibling_schema();
+        for property in ["target", "target_alias", "key_path"] {
+            expected["properties"][property] = json!({"type": "string", "default": null});
+        }
+        expected["properties"]["port"] = if strategy == CleaningStrategy::Gemini {
+            json!({"type": "integer", "default": null})
+        } else {
+            json!({"type": "integer", "minimum": 1, "maximum": 65535, "default": null})
+        };
+        for (index, mode) in ["named", "keyed"].into_iter().enumerate() {
+            expected["allOf"][index]["if"]["properties"]["mode"] = json!({"enum": [mode]});
+        }
+        if strategy == CleaningStrategy::Gemini {
+            expected["anyOf"][0]["properties"]["target_alias"] = json!({"type": "string"});
+            expected["anyOf"][1]["properties"]["target"] = json!({"type": "string"});
+        }
+        expected
+    }
+
+    #[test]
+    fn test_composition_sibling_any_of_property_branches() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "anyOf": [
+                {"properties": {"a": {"type": "string", "minLength": 1}}, "required": ["a"]},
+                {"properties": {"b": {"type": "string", "minLength": 1}}, "required": ["b"]}
+            ]
+        });
+        for strategy in [CleaningStrategy::Anthropic, CleaningStrategy::OpenAI] {
+            assert_eq!(SchemaCleanr::clean(schema.clone(), strategy), schema);
+        }
+    }
+
+    #[test]
+    fn test_composition_sibling_one_of_property_branches() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "oneOf": [
+                {"properties": {"a": {"type": "string", "minLength": 1}}, "required": ["a"]},
+                {"properties": {"b": {"type": "string", "minLength": 1}}, "required": ["b"]}
+            ]
+        });
+        assert_eq!(SchemaCleanr::clean_for_anthropic(schema.clone()), schema);
+    }
+
+    #[test]
+    fn test_composition_sibling_root_constraints_across_strategies() {
+        for strategy in ALL_STRATEGIES {
+            assert_eq!(
+                SchemaCleanr::clean(composition_sibling_schema(), strategy),
+                expected_composition_sibling_schema(strategy),
+                "{strategy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_composition_sibling_nested_type() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"contact": {"type": "string", "oneOf": [{"format": "email"}, {"format": "uri"}]}}
+        });
+        assert_eq!(SchemaCleanr::clean_for_anthropic(schema.clone()), schema);
+    }
+
+    #[test]
+    fn test_composition_sibling_min_length_prevents_lossy_simplification() {
+        let schema = json!({"minLength": 1, "anyOf": [{"type": "string"}, {"type": "null"}], "description": "d"});
+        assert_eq!(SchemaCleanr::clean_for_anthropic(schema.clone()), schema);
+    }
+
+    #[test]
+    fn test_composition_sibling_both_unions_are_preserved() {
+        let schema = json!({
+            "anyOf": [{"const": "a", "type": "string"}, {"const": "b", "type": "string"}],
+            "oneOf": [{"const": "a", "type": "string"}, {"const": "c", "type": "string"}]
+        });
+        assert_eq!(
+            SchemaCleanr::clean_for_anthropic(schema),
+            json!({
+                "anyOf": [{"enum": ["a"], "type": "string"}, {"enum": ["b"], "type": "string"}],
+                "oneOf": [{"enum": ["a"], "type": "string"}, {"enum": ["c"], "type": "string"}]
+            })
+        );
+    }
+
+    #[test]
+    fn test_composition_sibling_all_of_prevents_lossy_simplification() {
+        let schema = json!({
+            "allOf": [{"required": ["id"]}],
+            "anyOf": [{"type": "object", "properties": {"id": {"type": "string"}}}, {"type": "null"}]
+        });
+        assert_eq!(SchemaCleanr::clean_for_anthropic(schema.clone()), schema);
+    }
+
+    #[test]
+    fn test_composition_sibling_properties_and_untyped_branch_are_preserved() {
+        let schema = json!({
+            "type": "object", "properties": {"a": {"type": "string"}},
+            "anyOf": [{"required": ["a"]}, {"type": "null"}]
+        });
+        assert_eq!(SchemaCleanr::clean_for_anthropic(schema.clone()), schema);
+    }
+
+    #[test]
+    fn test_composition_sibling_max_length_prevents_lossy_simplification() {
+        let schema = json!({"anyOf": [{"type": "string"}, {"type": "null"}], "maxLength": 5});
+        assert_eq!(SchemaCleanr::clean_for_anthropic(schema.clone()), schema);
+    }
+
+    #[test]
+    fn test_composition_sibling_type_with_resolved_branches() {
+        let schema = json!({
+            "type": "object", "oneOf": [{"$ref": "#/$defs/A"}, {"$ref": "#/$defs/B"}],
+            "$defs": {
+                "A": {"type": "object", "properties": {"a": {"type": "string"}}},
+                "B": {"type": "object", "properties": {"b": {"type": "integer"}}}
+            }
+        });
+        assert_eq!(
+            SchemaCleanr::clean_for_anthropic(schema),
+            json!({
+                "type": "object", "oneOf": [
+                    {"type": "object", "properties": {"a": {"type": "string"}}},
+                    {"type": "object", "properties": {"b": {"type": "integer"}}}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn test_composition_sibling_safe_simplification_controls() {
+        let cases = [
+            (
+                json!({"anyOf": [{"type": "string"}, {"type": "null"}], "description": "d", "title": "t", "default": null}),
+                json!({"type": "string", "description": "d", "title": "t", "default": null}),
+            ),
+            (
+                json!({"anyOf": [{"type": "string"}, {"type": "null"}], "default": null, "title": "T", "examples": ["x"]}),
+                json!({"type": "string", "default": null, "title": "T"}),
+            ),
+            (
+                json!({"type": "string", "anyOf": [{"const": "a", "type": "string"}, {"const": "b", "type": "string"}], "description": "d"}),
+                json!({"type": "string", "enum": ["a", "b"], "description": "d"}),
+            ),
+            (
+                json!({"type": "object", "anyOf": [{"type": "object", "properties": {"a": {"type": "string"}}}, {"type": "null"}]}),
+                json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+            ),
+            (
+                json!({"anyOf": [{"$ref": "#/$defs/Item"}, {"type": "null"}], "$defs": {"Item": {"type": "object", "properties": {"id": {"type": "string"}}}}}),
+                json!({"type": "object", "properties": {"id": {"type": "string"}}}),
+            ),
+        ];
+        for strategy in ALL_STRATEGIES {
+            for (input, expected) in &cases {
+                assert_eq!(
+                    SchemaCleanr::clean(input.clone(), strategy),
+                    *expected,
+                    "{strategy:?}: {input}"
+                );
+            }
+        }
+        assert_eq!(
+            SchemaCleanr::clean_for_gemini(json!({
+                "anyOf": [{"type": "string"}, {"type": "null"}], "maxLength": 5
+            })),
+            json!({"type": "string"})
+        );
+    }
+
+    #[test]
+    fn test_composition_sibling_untyped_union_stays_untyped() {
+        let schema = json!({
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "anyOf": [{"required": ["a"]}, {"required": ["b"]}]
+        });
+        assert_eq!(SchemaCleanr::clean_for_anthropic(schema.clone()), schema);
+    }
+
+    #[test]
+    fn test_composition_sibling_non_redundant_type_prevents_simplification() {
+        let schemas = [
+            json!({"type": "integer", "anyOf": [{"type": "string"}, {"type": "null"}]}),
+            json!({"type": "object", "anyOf": [{"required": ["a"]}, {"type": "null"}]}),
+        ];
+        for strategy in ALL_STRATEGIES {
+            for schema in &schemas {
+                assert_eq!(SchemaCleanr::clean(schema.clone(), strategy), *schema);
+            }
+        }
+    }
+
+    #[test]
+    fn test_composition_sibling_cache_reuses_corrected_schema() {
+        let schema = Arc::new(composition_sibling_schema());
+        let cache = SchemaCleanCache::default();
+        let first = cache.clean_shared(&schema, CleaningStrategy::Anthropic);
+        let second = cache.clean_shared(&schema, CleaningStrategy::Anthropic);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &schema));
+        assert_eq!(
+            *first,
+            expected_composition_sibling_schema(CleaningStrategy::Anthropic)
+        );
+        assert_eq!(
+            *first,
+            SchemaCleanr::clean((*schema).clone(), CleaningStrategy::Anthropic)
+        );
+    }
+
+    #[test]
+    fn test_composition_sibling_cache_isolates_strategies() {
+        let schema = Arc::new(composition_sibling_schema());
+        let cache = SchemaCleanCache::default();
+        let anthropic = cache.clean_shared(&schema, CleaningStrategy::Anthropic);
+        let gemini = cache.clean_shared(&schema, CleaningStrategy::Gemini);
+        assert!(!Arc::ptr_eq(&anthropic, &gemini));
+        assert!(Arc::ptr_eq(
+            &gemini,
+            &cache.clean_shared(&schema, CleaningStrategy::Gemini)
+        ));
+        assert_eq!(
+            *anthropic,
+            expected_composition_sibling_schema(CleaningStrategy::Anthropic)
+        );
+        assert_eq!(
+            *gemini,
+            expected_composition_sibling_schema(CleaningStrategy::Gemini)
+        );
+        assert_eq!(*schema, composition_sibling_schema());
     }
 
     #[test]
