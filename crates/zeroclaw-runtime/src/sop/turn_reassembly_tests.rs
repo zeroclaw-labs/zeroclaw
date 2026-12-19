@@ -2604,3 +2604,137 @@ async fn cyclic_deterministic_route_exhausts_the_live_turn_step_budget() {
          the same bound both headless drivers use"
     );
 }
+
+/// Drives a step loop into a trim: the first reply is a malformed tool
+/// call, whose feedback row opens a second turn, and the second request
+/// overflows, so recovery drops the turn before it and retries.
+struct TrimmingProvider {
+    requests: Arc<std::sync::Mutex<Vec<Vec<ChatMessage>>>>,
+}
+
+impl ::zeroclaw_api::attribution::Attributable for TrimmingProvider {
+    fn role(&self) -> ::zeroclaw_api::attribution::Role {
+        ::zeroclaw_api::attribution::Role::Provider(
+            ::zeroclaw_api::attribution::ProviderKind::Model(
+                ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+            ),
+        )
+    }
+    fn alias(&self) -> &str {
+        "TrimmingProvider"
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelProvider for TrimmingProvider {
+    async fn chat_with_system(
+        &self,
+        _system_prompt: Option<&str>,
+        _message: &str,
+        _model: &str,
+        _temperature: Option<f64>,
+    ) -> Result<String> {
+        Ok("step-done".into())
+    }
+
+    async fn chat(
+        &self,
+        request: zeroclaw_api::model_provider::ChatRequest<'_>,
+        _model: &str,
+        _temperature: Option<f64>,
+    ) -> Result<ChatResponse> {
+        let sent = {
+            let mut requests = self.requests.lock().expect("capture lock");
+            requests.push(request.messages.to_vec());
+            requests.len()
+        };
+        let text = match sent {
+            1 => "<tool_call>{\"name\":\"echo\",\"arguments\":{\"text\":\"hi\"}</tool_call>",
+            2 => return Err(anyhow::Error::msg("maximum context length exceeded")),
+            _ => "step-done",
+        };
+        Ok(ChatResponse {
+            text: Some(text.to_string()),
+            tool_calls: Vec::new(),
+            usage: None,
+            reasoning_content: None,
+        })
+    }
+}
+
+/// The client's breadcrumb context describes the parent transcript. A step
+/// run by another agent trims a transcript of its own, for its own
+/// provider, so its breadcrumb must not carry it; a step on the parent
+/// transcript must.
+#[tokio::test]
+async fn only_a_step_on_the_parent_transcript_carries_the_breadcrumb_context() {
+    for step_agent in [Some("stepper"), None] {
+        let (engine, run_id, action) = start_single_step_for(step_agent, None, None);
+        let config = zeroclaw_config::schema::Config::default();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let trimming = || TrimmingProvider {
+            requests: Arc::clone(&requests),
+        };
+        let mut exec_cache = std::collections::HashMap::new();
+        let mut stepper = seeded_owned(
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+            vec![Box::new(NamedTool("echo"))],
+            std::collections::HashSet::new(),
+            Vec::new(),
+            None,
+        );
+        stepper.model_provider = Box::new(trimming());
+        exec_cache.insert("stepper".to_string(), stepper);
+
+        let parent_provider = trimming();
+        let parent_tools =
+            crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![Box::new(NamedTool(
+                "echo",
+            ))]);
+        let mut history = vec![
+            ChatMessage::system("parent system prompt"),
+            ChatMessage::user("parent request"),
+        ];
+        crate::agent::history_trim::scope_breadcrumb_context(
+            Some(Arc::from(PARENT_MARKER)),
+            drive_step(
+                Arc::clone(&engine),
+                action,
+                &parent_provider,
+                &parent_tools,
+                &crate::observability::NoopObserver {},
+                &mut history,
+                None,
+                None,
+                None,
+                Some("outer"),
+                Some(SopStepReassembly {
+                    config: &config,
+                    live_config: None,
+                    memory_owner: None,
+                    capabilities: None,
+                }),
+                None,
+                &mut exec_cache,
+            ),
+        )
+        .await;
+
+        assert_eq!(
+            step1_result(&engine, &run_id).status,
+            crate::sop::types::SopStepStatus::Completed
+        );
+        let notice = crate::i18n::get_required_cli_string("history-trim-breadcrumb");
+        let captured = requests.lock().expect("capture lock");
+        assert_eq!(captured.len(), 3, "malformed, overflow, retry");
+        let breadcrumb = captured[2]
+            .iter()
+            .find(|message| message.content.starts_with(notice.as_str()))
+            .expect("the retried request carries the trim breadcrumb");
+        assert_eq!(
+            breadcrumb.content.contains(PARENT_MARKER),
+            step_agent.is_none(),
+            "step agent {step_agent:?}: {breadcrumb:?}"
+        );
+    }
+}
