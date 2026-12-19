@@ -410,7 +410,9 @@ context.
 Procedural memory is opt-in. When enabled, `sop_workshop` can create and inspect
 stored SOP proposals, capture completed run context into a candidate procedure,
 and apply an approved proposal to `SOP.toml`/`SOP.md`. Write-back only happens
-through the explicit `apply` action.
+through the explicit `apply` action. To update an existing SOP, use the name
+from its manifest, including names written entirely in non-Latin scripts.
+The update goes to the directory from which the SOP was loaded.
 
 ### Run Durability
 
@@ -425,6 +427,11 @@ The `[sop]` config also controls whether run state survives a daemon restart:
 restart (`build_sop_engine` falls back to an in-memory store with a loud log if
 the durable backend cannot open, so this is default-safe); `persist_runs = false`
 is the documented opt-out for an ephemeral engine.
+
+**Mixed-version upgrades.** Opening an existing `runs.db` with the updated
+SQLite store installs a trigger and preserves the run history. From then on,
+an older daemon or CLI sharing the file receives a SQLite constraint error if
+it tries to mark a finished run active again. The run stays terminal.
 
 ## 4. Trigger Types
 
