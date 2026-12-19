@@ -148,7 +148,7 @@ An agent job gets the agent's usual tools except the scheduler tools that
 change or start jobs (`cron_add`, `cron_update`, `cron_remove`, `cron_run`, and
 `schedule`), so a job cannot reschedule itself. The read-only `cron_list` and
 `cron_runs` are not withheld, but the agent's approval rules apply to them as
-to any other tool. Setting `allowed_tools` restricts the agent's
+to any other tool, and both refuse while `[scheduler] enabled = false`. Setting `allowed_tools` restricts the agent's
 built-in and MCP tools to the listed ones. Tools that the agent's skills
 contribute are added after that filter and stay available whatever the list
 says. One of the five withheld scheduler tools is available only when
@@ -178,10 +178,11 @@ job's prompt with a new history.
 A shell job runs `command` under the owning agent's risk profile, so a command
 that profile does not allow is refused.
 
-A shell job that fails is attempted again, up to `[reliability] scheduler_retries`
+A shell job whose command fails is run again, up to `[reliability] scheduler_retries`
 more times (default `2`), unless the security policy refused the command. A
-command that has a side effect before it fails can therefore repeat it. Agent
-jobs are retried the same way.
+command that has a side effect before it fails can therefore repeat it. A
+failed agent turn is retried the same way. A run that fails only because its
+announcement could not be delivered is not retried.
 
 `shell_output_format` controls what the job returns:
 
