@@ -3277,6 +3277,23 @@ impl ModelEndpoint for GeminiEndpoint {
         }
     }
 }
+/// OAuth mode for `[providers.models.gemini.<alias>]` when `auth_mode = "o_auth"`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GeminiOAuthMode {
+    /// Google Cloud Code Assist Enterprise (`cloud-platform` scope,
+    /// `cloudcode-pa.googleapis.com/v1internal`).
+    #[default]
+    CodeAssist,
+    /// Official personal OAuth / Google AI Ultra 30-day pilot
+    /// (`generative-language.peruserquota` scope, PKCE + RFC 9449 DPoP
+    /// device-bound tokens, routed to `/v1beta/interactions:createPerUserQuota`).
+    PerUserQuota,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "providers.models.gemini"]
@@ -3285,27 +3302,35 @@ pub struct GeminiModelProviderConfig {
     #[serde(flatten)]
     pub base: ModelProviderConfig,
     /// Auth flow. Defaults to `api_key`; `o_auth` uses GeminiModelProvider's
-    /// OAuth-cache integration instead of the `api_key` field.
+    /// OAuth integration instead of the `api_key` field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_mode: Option<AuthMode>,
+    /// OAuth flow mode when `auth_mode = "o_auth"`:
+    /// - `code_assist` (default when `oauth_client_secret` is set): Cloud Code
+    ///   Assist Enterprise (`cloud-platform`).
+    /// - `per_user_quota` (default for public Desktop PKCE+DPoP clients):
+    ///   Personal Google AI Ultra 30-day pilot
+    ///   (`generative-language.peruserquota` with PKCE + DPoP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_mode: Option<GeminiOAuthMode>,
     /// Google OAuth app `client_id`, used when this alias drives ZeroClaw's
     /// own browser/device-code login flow (`zeroclaw auth login
-    /// --model-provider gemini --profile <alias>`). Operators relying on
-    /// the upstream `gemini login` tool don't need this; that tool writes
-    /// its own client_id / client_secret into `~/.gemini/oauth_creds.json`.
+    /// --model-provider gemini --profile <alias>`). For `per_user_quota`, set
+    /// this to a Google-allowlisted Desktop OAuth client ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[secret(category = "model_provider")]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_client_id: Option<String>,
-    /// Google OAuth app `client_secret`. Set alongside `oauth_client_id`.
+    /// Google OAuth app `client_secret`. Optional for PKCE-bound public
+    /// Desktop OAuth clients (`per_user_quota`); set alongside
+    /// `oauth_client_id` for confidential clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[secret(category = "model_provider")]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_client_secret: Option<String>,
-    /// Pin a specific GCP project ID for the OAuth `loadCodeAssist`
-    /// discovery call. When unset, the discovery probes for an
-    /// already-onboarded project on the credential's account. Replaces
-    /// `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_PROJECT_ID` env vars.
+    /// Pin a specific GCP project ID for the `code_assist` OAuth
+    /// `loadCodeAssist` discovery call. When unset, the discovery probes for
+    /// an already-onboarded project on the credential's account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_project: Option<String>,
 }
@@ -37649,6 +37674,25 @@ auto_save = true
             .expect("auth method parses");
             assert_eq!(parsed.auth_method, expected);
         }
+    }
+
+    #[test]
+    async fn gemini_alias_parses_oauth_mode() {
+        let minimal: GeminiModelProviderConfig =
+            toml::from_str(r#"model = "gemini-2.5-flash""#).expect("minimal Gemini alias");
+        assert_eq!(minimal.oauth_mode, None);
+
+        let full: GeminiModelProviderConfig = toml::from_str(
+            r#"
+                model = "gemini-4-hydrogen"
+                auth_mode = "o_auth"
+                oauth_mode = "per_user_quota"
+                oauth_client_id = "desktop-client.apps.googleusercontent.com"
+            "#,
+        )
+        .expect("Gemini alias with oauth_mode");
+        assert_eq!(full.auth_mode, Some(AuthMode::OAuth));
+        assert_eq!(full.oauth_mode, Some(GeminiOAuthMode::PerUserQuota));
     }
 
     #[test]
