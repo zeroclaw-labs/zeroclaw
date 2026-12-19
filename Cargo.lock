@@ -14996,6 +14996,7 @@ dependencies = [
  "mail-parser",
  "nanohtml2text",
  "parking_lot",
+ "png",
  "probe-rs",
  "rcgen",
  "regex",

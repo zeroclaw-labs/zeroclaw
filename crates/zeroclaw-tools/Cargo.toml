@@ -36,6 +36,7 @@ infer = { version = "0.19", default-features = false }
 fantoccini = { version = "0.22.1", optional = true, default-features = false, features = ["rustls-tls"] }
 nanohtml2text = "0.2"
 parking_lot = "0.12"
+png = { version = "0.18", optional = true }
 probe-rs = { version = "0.32", optional = true }
 regex = "1.10"
 ring = "0.17"
@@ -79,7 +80,7 @@ libc = "0.2"
 [features]
 default = []
 browser-native = ["tools-external", "dep:fantoccini"]
-tools-external = ["zeroclaw-config/tools-external"]
+tools-external = ["zeroclaw-config/tools-external", "dep:png"]
 probe = ["dep:probe-rs"]
 # SaaS and coding-CLI integrations. Each is opt-in; the root crate forwards
 # one `tool-*` feature per integration and bundles them as `tools-saas` and

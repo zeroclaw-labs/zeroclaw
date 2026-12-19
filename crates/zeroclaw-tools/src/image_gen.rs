@@ -1,6 +1,8 @@
 use crate::helpers::{domain_guard, response_body};
+use crate::i18n::{get_required_tool_string, get_required_tool_string_with_args};
 use anyhow::Context;
 use async_trait::async_trait;
+use base64::Engine;
 use reqwest::header::LOCATION;
 use serde_json::json;
 use std::net::{IpAddr, SocketAddr};
@@ -10,11 +12,111 @@ use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::policy::ToolOperation;
+use zeroclaw_config::schema::OpenAIImageProviderConfig;
 
 const FAL_RESPONSE_LIMIT_BYTES: usize = 1024 * 1024;
 const FAL_ERROR_LIMIT_BYTES: usize = 16 * 1024;
 const GENERATED_IMAGE_LIMIT_BYTES: usize = 20 * 1024 * 1024;
+const GENERATED_IMAGE_MAX_PIXELS: u64 = 4096 * 4096;
+const IMAGE_KEY_LIMIT_BYTES: usize = 16 * 1024;
 const MAX_IMAGE_REDIRECTS: usize = 10;
+const OPENAI_RESPONSE_LIMIT_BYTES: usize = GENERATED_IMAGE_LIMIT_BYTES.div_ceil(3) * 4 + 64 * 1024;
+
+struct OpenAIImageBackend {
+    endpoint: reqwest::Url,
+    extra_body: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Only explicit request rejections are safe to return to the model for repair.
+/// Transport errors and server failures can follow an external effect and must
+/// retain the runtime's uncertain-outcome handling.
+enum OpenAIImageResponse {
+    Generated(Vec<u8>),
+    Rejected(String),
+}
+
+fn openai_image_size(size: &str) -> Option<String> {
+    let size = match size {
+        "square_hd" => "1024x1024",
+        "landscape_4_3" => "1024x768",
+        "portrait_4_3" => "768x1024",
+        "landscape_16_9" => "1024x576",
+        "portrait_16_9" => "576x1024",
+        "auto" => return Some("auto".into()),
+        value => value,
+    };
+    let (width, height) = size.split_once('x')?;
+    if !width.bytes().all(|c| c.is_ascii_digit()) || !height.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let (width, height) = (width.parse::<u32>().ok()?, height.parse::<u32>().ok()?);
+    (width > 0 && height > 0).then(|| format!("{width}x{height}"))
+}
+
+async fn read_openai_image_body(response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    let payload = response_body::read_bounded(response, Some(OPENAI_RESPONSE_LIMIT_BYTES))
+        .await
+        .context(get_required_tool_string(
+            "image-gen-error-endpoint-response",
+        ))?;
+    anyhow::ensure!(
+        !payload.overflowed,
+        get_required_tool_string("image-gen-error-json-limit")
+    );
+    let value: serde_json::Value = serde_json::from_slice(&payload.bytes).context(
+        get_required_tool_string("image-gen-error-endpoint-response"),
+    )?;
+    let images = value
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .filter(|images| images.len() == 1)
+        .ok_or_else(|| {
+            anyhow::Error::msg(get_required_tool_string("image-gen-error-single-image"))
+        })?;
+    let encoded = images[0]
+        .get("b64_json")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| anyhow::Error::msg(get_required_tool_string("image-gen-error-base64")))?;
+    anyhow::ensure!(
+        encoded.len() <= GENERATED_IMAGE_LIMIT_BYTES.div_ceil(3) * 4,
+        get_required_tool_string("image-gen-error-json-limit")
+    );
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .context(get_required_tool_string("image-gen-error-base64"))?;
+    anyhow::ensure!(
+        bytes.len() <= GENERATED_IMAGE_LIMIT_BYTES,
+        get_required_tool_string("image-gen-error-json-limit")
+    );
+    tokio::task::spawn_blocking(move || validate_generated_png(bytes))
+        .await?
+        .map_err(|_| anyhow::Error::msg(get_required_tool_string("image-gen-error-endpoint-png")))
+}
+
+fn validate_generated_png(bytes: Vec<u8>) -> Result<Vec<u8>, png::DecodingError> {
+    // The compressed file limit alone does not bound the decoded image.
+    let mut decoder = png::Decoder::new_with_limits(
+        std::io::Cursor::new(&bytes),
+        png::Limits {
+            bytes: 64 * 1024 * 1024,
+        },
+    );
+    decoder.ignore_checksums(false);
+    decoder.set_ignore_text_chunk(true);
+    decoder.set_ignore_iccp_chunk(true);
+    let header = decoder.read_header_info()?;
+    if u64::from(header.width) * u64::from(header.height) > GENERATED_IMAGE_MAX_PIXELS {
+        return Err(png::DecodingError::LimitsExceeded);
+    }
+    let mut reader = decoder.read_info()?;
+    if reader.info().animation_control.is_some() {
+        return Err(png::DecodingError::LimitsExceeded);
+    }
+    // Validate the pixel stream one row at a time, then require a complete IEND.
+    while reader.next_row()?.is_some() {}
+    reader.finish()?;
+    Ok(bytes)
+}
 
 struct ValidatedImageTarget {
     url: reqwest::Url,
@@ -195,6 +297,8 @@ pub struct ImageGenTool {
     workspace_dir: PathBuf,
     default_model: String,
     api_key_env: String,
+    openai: Option<OpenAIImageBackend>,
+    api_key_file: Option<PathBuf>,
     persistent_writes: bool,
     nat64_prefixes: Vec<domain_guard::Nat64Prefix>,
 }
@@ -233,12 +337,132 @@ impl ImageGenTool {
             workspace_dir,
             default_model,
             api_key_env,
+            openai: None,
+            api_key_file: None,
             persistent_writes,
             nat64_prefixes: domain_guard::parse_nat64_prefixes(
                 &nat64_prefixes,
                 "security.nat64_prefixes",
             )?,
         })
+    }
+
+    /// Materialize the selected operator-owned provider profile. Neither the URI
+    /// nor the credential source is accepted from model/tool arguments.
+    pub fn with_openai_profile(
+        mut self,
+        profile: &OpenAIImageProviderConfig,
+    ) -> anyhow::Result<Self> {
+        profile.validate()?;
+        let extra_body = profile
+            .extra_body
+            .as_ref()
+            .map(OpenAIImageProviderConfig::validate_extra_body)
+            .transpose()?
+            .cloned()
+            .unwrap_or_default();
+        self.openai = Some(OpenAIImageBackend {
+            endpoint: profile.generation_url()?,
+            extra_body,
+        });
+        self.default_model = profile.model.clone();
+        self.api_key_env = profile.api_key_env.clone();
+        self.api_key_file = profile.api_key_file.clone();
+        Ok(self)
+    }
+
+    async fn configured_api_key(&self) -> Result<String, String> {
+        let Some(path) = &self.api_key_file else {
+            return Self::read_api_key(&self.api_key_env);
+        };
+        use tokio::io::AsyncReadExt as _;
+        let read_error = |_| get_required_tool_string("image-gen-error-key-read");
+        let mut options = tokio::fs::OpenOptions::new();
+        options.read(true);
+        // A FIFO can block the open itself. Check the opened handle so rotated
+        // secret symlinks work without a race between checking and opening.
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
+        let file = options.open(path).await.map_err(read_error)?;
+        if !file.metadata().await.map_err(read_error)?.is_file() {
+            return Err(get_required_tool_string("image-gen-error-key-read"));
+        }
+        let mut bytes = Vec::new();
+        file.take(IMAGE_KEY_LIMIT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(read_error)?;
+        if bytes.len() > IMAGE_KEY_LIMIT_BYTES {
+            return Err(get_required_tool_string("image-gen-error-key-invalid"));
+        }
+        let key = std::str::from_utf8(&bytes)
+            .map_err(|_| get_required_tool_string("image-gen-error-key-invalid"))?
+            .trim();
+        if key.is_empty() || key.chars().any(char::is_control) {
+            return Err(get_required_tool_string("image-gen-error-key-invalid"));
+        }
+        Ok(key.to_owned())
+    }
+
+    async fn generate_openai(
+        &self,
+        backend: &OpenAIImageBackend,
+        api_key: &str,
+        model: &str,
+        prompt: &str,
+        size: &str,
+        extra_body: Option<&serde_json::Value>,
+    ) -> anyhow::Result<OpenAIImageResponse> {
+        let mut body = backend.extra_body.clone();
+        if let Some(extra) = extra_body {
+            body.extend(
+                OpenAIImageProviderConfig::validate_extra_body(extra)
+                    .context(get_required_tool_string("image-gen-error-extras"))?
+                    .clone(),
+            );
+        }
+        body.extend(serde_json::from_value::<
+            serde_json::Map<String, serde_json::Value>,
+        >(
+            json!({"model":model,"prompt":prompt,"size":size,"n":1})
+        )?);
+        let response = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()?
+            .post(backend.endpoint.clone())
+            .bearer_auth(api_key)
+            .header("Accept", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .context(get_required_tool_string("image-gen-error-endpoint-request"))?;
+        let status = response.status();
+        if matches!(
+            status.as_u16(),
+            400 | 401 | 403 | 404 | 405 | 413 | 415 | 422 | 429
+        ) {
+            // Do not expose arbitrary endpoint bodies: they can echo credentials
+            // or private request contents. Provider-specific size guidance belongs
+            // in the operator's local tool notes.
+            return Ok(OpenAIImageResponse::Rejected(
+                get_required_tool_string_with_args(
+                    "image-gen-error-endpoint-rejected",
+                    &[("status", &status.to_string())],
+                ),
+            ));
+        }
+        anyhow::ensure!(
+            status.is_success(),
+            get_required_tool_string_with_args(
+                "image-gen-error-endpoint-status",
+                &[("status", &response.status().to_string())]
+            )
+        );
+        read_openai_image_body(response)
+            .await
+            .map(OpenAIImageResponse::Generated)
     }
 
     /// Build a reusable HTTP client with reasonable timeouts.
@@ -326,10 +550,17 @@ impl ImageGenTool {
         let safe_name =
             resolve_image_filename(args.get("filename").and_then(|v| v.as_str()), nanos);
 
-        let size = args
-            .get("size")
-            .and_then(|v| v.as_str())
-            .unwrap_or("square_hd");
+        let size = match args.get("size") {
+            Some(serde_json::Value::String(size)) => size.as_str(),
+            Some(_) if self.openai.is_some() => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(get_required_tool_string("image-gen-error-size")),
+                });
+            }
+            _ => "square_hd",
+        };
 
         // Validate size enum.
         const VALID_SIZES: &[&str] = &[
@@ -339,7 +570,7 @@ impl ImageGenTool {
             "landscape_16_9",
             "portrait_16_9",
         ];
-        if !VALID_SIZES.contains(&size) {
+        if self.openai.is_none() && !VALID_SIZES.contains(&size) {
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
@@ -350,6 +581,28 @@ impl ImageGenTool {
             });
         }
 
+        let openai_size = if self.openai.is_some() {
+            let Some(size) = openai_image_size(size) else {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(get_required_tool_string("image-gen-error-size")),
+                });
+            };
+            if let Some(extra) = args.get("extra_body")
+                && OpenAIImageProviderConfig::validate_extra_body(extra).is_err()
+            {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(get_required_tool_string("image-gen-error-extras")),
+                });
+            }
+            Some(size)
+        } else {
+            None
+        };
+
         let model = args
             .get("model")
             .and_then(|v| v.as_str())
@@ -359,11 +612,12 @@ impl ImageGenTool {
         // Validate model identifier: must look like a fal.ai model path
         // (e.g. "fal-ai/flux/schnell"). Reject values with "..", query
         // strings, or fragments that could redirect the HTTP request.
-        if model.contains("..")
-            || model.contains('?')
-            || model.contains('#')
-            || model.contains('\\')
-            || model.starts_with('/')
+        if self.openai.is_none()
+            && (model.contains("..")
+                || model.contains('?')
+                || model.contains('#')
+                || model.contains('\\')
+                || model.starts_with('/'))
         {
             return Ok(ToolResult {
                 success: false,
@@ -376,7 +630,7 @@ impl ImageGenTool {
         }
 
         // ── Read API key ───────────────────────────────────────────
-        let api_key = match Self::read_api_key(&self.api_key_env) {
+        let api_key = match self.configured_api_key().await {
             Ok(k) => k,
             Err(msg) => {
                 return Ok(ToolResult {
@@ -387,61 +641,84 @@ impl ImageGenTool {
             }
         };
 
-        // ── Call fal.ai ────────────────────────────────────────────
-        let client = Self::http_client()?;
-        let url = format!("https://fal.run/{model}");
+        let bytes = if let Some(backend) = &self.openai {
+            match self
+                .generate_openai(
+                    backend,
+                    &api_key,
+                    model,
+                    &prompt,
+                    openai_size.as_deref().unwrap_or(size),
+                    args.get("extra_body"),
+                )
+                .await?
+            {
+                OpenAIImageResponse::Generated(bytes) => bytes,
+                OpenAIImageResponse::Rejected(error) => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(error),
+                    });
+                }
+            }
+        } else {
+            // ── Call fal.ai ────────────────────────────────────────────
+            let client = Self::http_client()?;
+            let url = format!("https://fal.run/{model}");
 
-        let body = json!({
-            "prompt": prompt,
-            "image_size": size,
-            "num_images": 1
-        });
-
-        let resp = client
-            .post(&url)
-            .header("Authorization", format!("Key {api_key}"))
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-            .context("fal.ai request failed")?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body_text = read_fal_error_text(resp).await.unwrap_or_default();
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!("fal.ai API error ({status}): {body_text}")),
+            let body = json!({
+                "prompt": prompt,
+                "image_size": size,
+                "num_images": 1
             });
-        }
 
-        let fal_body = read_fal_success_body(resp).await?;
-        let resp_json: serde_json::Value =
-            serde_json::from_slice(&fal_body).context("Failed to parse fal.ai response as JSON")?;
+            let resp = client
+                .post(&url)
+                .header("Authorization", format!("Key {api_key}"))
+                .header("Content-Type", "application/json")
+                .json(&body)
+                .send()
+                .await
+                .context("fal.ai request failed")?;
 
-        let image_url = resp_json
-            .pointer("/images/0/url")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                    "image_gen: fal.ai response missing image URL"
-                );
-                anyhow::Error::msg("No image URL in fal.ai response")
-            })?;
-
-        // ── Download image ─────────────────────────────────────────
-        let bytes = match Self::download_generated_image(image_url, &self.nat64_prefixes).await {
-            Ok(bytes) => bytes,
-            Err(error) => {
+            let status = resp.status();
+            if !status.is_success() {
+                let body_text = read_fal_error_text(resp).await.unwrap_or_default();
                 return Ok(ToolResult {
                     success: false,
                     output: ToolOutput::default(),
-                    error: Some(error.to_string()),
+                    error: Some(format!("fal.ai API error ({status}): {body_text}")),
                 });
+            }
+
+            let fal_body = read_fal_success_body(resp).await?;
+            let resp_json: serde_json::Value = serde_json::from_slice(&fal_body)
+                .context("Failed to parse fal.ai response as JSON")?;
+
+            let image_url = resp_json
+                .pointer("/images/0/url")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    ::zeroclaw_log::record!(
+                        ERROR,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                        "image_gen: fal.ai response missing image URL"
+                    );
+                    anyhow::Error::msg("No image URL in fal.ai response")
+                })?;
+
+            // ── Download image ─────────────────────────────────────────
+            match Self::download_generated_image(image_url, &self.nat64_prefixes).await {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(error.to_string()),
+                    });
+                }
             }
         };
 
@@ -459,7 +736,23 @@ impl ImageGenTool {
         let size_kb = bytes.len() / 1024;
 
         let path_display = output_path.display().to_string();
-        let output = format_image_tool_output(&path_display, size_kb, model, &prompt);
+        let mut output = format_image_tool_output(&path_display, size_kb, model, &prompt);
+        // Report the returned PNG, not the requested size: compatible providers
+        // may normalize dimensions to their model's latent grid.
+        if bytes.len() >= 24 && &bytes[12..16] == b"IHDR" {
+            let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            output.push_str(&format!(
+                "\n{}",
+                get_required_tool_string_with_args(
+                    "image-gen-output-dimensions",
+                    &[
+                        ("width", &width.to_string()),
+                        ("height", &height.to_string())
+                    ]
+                )
+            ));
+        }
 
         // The generated image is declared as an attachment; the body keeps
         // the durable File: line instead of marker syntax (which is text
@@ -483,12 +776,12 @@ impl Tool for ImageGenTool {
     }
 
     fn description(&self) -> &str {
-        "Generate an image from a text prompt using fal.ai (Flux models). \
+        "Generate an image from a text prompt using the configured image model. \
          Saves the result to the workspace images directory and returns the file path."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
-        json!({
+        let mut schema = json!({
             "type": "object",
             "required": ["prompt"],
             "properties": {
@@ -507,10 +800,15 @@ impl Tool for ImageGenTool {
                 },
                 "model": {
                     "type": "string",
-                    "description": "fal.ai model identifier (default: 'fal-ai/flux/schnell')."
+                    "description": get_required_tool_string("image-gen-model-description")
                 }
             }
-        })
+        });
+        if self.openai.is_some() {
+            schema["properties"]["size"] = json!({"type":"string", "description":get_required_tool_string("image-gen-size-description")});
+            schema["properties"]["extra_body"] = json!({"type":"object", "description":get_required_tool_string("image-gen-extras-description")});
+        }
+        schema
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
@@ -547,6 +845,417 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use zeroclaw_config::autonomy::AutonomyLevel;
     use zeroclaw_config::policy::SecurityPolicy;
+
+    fn openai_profile(uri: &str, key_file: Option<PathBuf>) -> OpenAIImageProviderConfig {
+        OpenAIImageProviderConfig {
+            allow_insecure_http: false,
+            uri: uri.into(),
+            model: "example/image-model".into(),
+            api_key_file: key_file,
+            ..Default::default()
+        }
+    }
+    fn png_fixture() -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD.decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGP4/x8AAwAB//wl3FEAAAAASUVORK5CYII=").unwrap()
+    }
+    #[test]
+    fn openai_image_provider_rejects_unsafe_transport_and_embedded_credentials() {
+        for uri in [
+            "http://example.invalid/v1",
+            "ftp://127.0.0.1/v1",
+            "https://user:password@example.invalid/v1",
+            "https://example.invalid/v1?key=value",
+            "https://example.invalid/v1#fragment",
+            " http://127.0.0.1/v1",
+        ] {
+            assert!(
+                test_tool()
+                    .with_openai_profile(&openai_profile(uri, None))
+                    .is_err(),
+                "{uri}"
+            );
+        }
+        for uri in [
+            "http://127.0.0.1:1234/v1",
+            "http://[::1]:1234/v1",
+            "https://example.invalid/prefix/v1/",
+        ] {
+            let tool = test_tool()
+                .with_openai_profile(&openai_profile(uri, None))
+                .unwrap();
+            assert!(
+                tool.openai
+                    .as_ref()
+                    .unwrap()
+                    .endpoint
+                    .path()
+                    .ends_with("/v1/images/generations")
+            );
+        }
+        assert!(
+            test_tool()
+                .with_openai_profile(&openai_profile(
+                    "http://127.0.0.1/v1",
+                    Some("relative.key".into())
+                ))
+                .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn openai_image_provider_generates_attachment_rereads_key_and_merges_extras() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_json, header, method, path},
+        };
+        let server = MockServer::start().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let key_file = workspace.path().join("api.key");
+        let uri = format!("{}/v1", server.uri()).replace("127.0.0.1", "localhost");
+        let mut profile = openai_profile(&uri, Some(key_file.clone()));
+        assert!(profile.validate().is_err());
+        profile.allow_insecure_http = true;
+        profile.extra_body = Some(json!({"seed":7,"steps":4}));
+        let mut tool = test_tool();
+        tool.workspace_dir = workspace.path().into();
+        let tool = tool.with_openai_profile(&profile).unwrap();
+        let bytes = png_fixture();
+        for (index, key) in ["fixture-key-one", "fixture-key-two"].iter().enumerate() {
+            tokio::fs::write(&key_file, format!("{key}\n"))
+                .await
+                .unwrap();
+            Mock::given(method("POST")).and(path("/v1/images/generations"))
+                .and(header("authorization", format!("Bearer {key}")))
+                .and(body_json(json!({"model":"example/image-model", "prompt":"A blue circle", "n":1,
+                    "size":"768x1024", "seed":index, "steps":4, "negative_prompt":"text"})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{"b64_json":base64::engine::general_purpose::STANDARD.encode(&bytes)}]})))
+                .expect(1).mount(&server).await;
+            let result = tool.execute(json!({"prompt":"A blue circle", "size":"768x1024", "filename":format!("fixture-{index}"),
+                "extra_body":{"seed":index,"negative_prompt":"text"}})).await.unwrap();
+            assert!(result.success);
+            assert_eq!(result.output.attachments().len(), 1);
+            let file = workspace.path().join(format!("images/fixture-{index}.png"));
+            assert_eq!(tokio::fs::read(&file).await.unwrap(), bytes);
+            assert_eq!(
+                result.output.attachments()[0].target,
+                file.display().to_string()
+            );
+        }
+    }
+    /// Explicit live proof against an operator-owned service. Never runs in
+    /// ordinary test suites, loads no models, and sends no channel messages.
+    #[tokio::test]
+    #[ignore = "requires ZEROCLAW_IMAGE_PROVIDER_TEST_PROFILE and performs a real image generation"]
+    async fn live_openai_image_provider_generates_requested_dimensions() {
+        let profile_path = std::env::var("ZEROCLAW_IMAGE_PROVIDER_TEST_PROFILE").unwrap();
+        let profile: OpenAIImageProviderConfig =
+            serde_json::from_slice(&std::fs::read(&profile_path).unwrap()).unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut tool = test_tool();
+        tool.workspace_dir = workspace.path().into();
+        let tool = tool.with_openai_profile(&profile).unwrap();
+        let started = std::time::Instant::now();
+        let result = tool
+            .execute(json!({
+                "prompt":"A blue ceramic mug on a plain pale background, studio photograph.",
+                "size":"512x768", "filename":"provider-validation",
+            }))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        let bytes = std::fs::read(workspace.path().join("images/provider-validation.png")).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24);
+        let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        assert_eq!((width, height), (512, 768));
+        assert_eq!(result.output.attachments().len(), 1);
+        let evidence = std::path::Path::new(&profile_path).parent().unwrap();
+        std::fs::write(evidence.join("provider-validation.png"), &bytes).unwrap();
+        std::fs::write(
+            evidence.join("provider-validation.json"),
+            serde_json::to_vec_pretty(&json!({
+                "model":profile.model, "width":width, "height":height, "bytes":bytes.len(),
+                "elapsed_seconds":started.elapsed().as_secs_f64(), "success":true,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn openai_image_rejects_oversized_dimensions_before_reading_pixels() {
+        let mut bytes = Vec::new();
+        png::Encoder::new(&mut bytes, 4096, 4097)
+            .write_header()
+            .unwrap();
+        assert!(matches!(
+            validate_generated_png(bytes),
+            Err(png::DecodingError::LimitsExceeded)
+        ));
+    }
+
+    #[tokio::test]
+    async fn openai_image_provider_rejects_redirects_error_bodies_and_malformed_results() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_partial_json, method},
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let key = workspace.path().join("api.key");
+        tokio::fs::write(&key, "fixture-private-key").await.unwrap();
+        let image = |bytes: &[u8]| json!({"b64_json":base64::engine::general_purpose::STANDARD.encode(bytes)});
+        let png = png_fixture();
+        let valid = image(&png);
+        let mut corrupt = png.clone();
+        corrupt[42] ^= 1; // IDAT payload
+        for (status, body) in [
+            (302, "redirect".into()),
+            (401, "fixture-private-key".into()),
+            (408, "timeout".into()),
+            (500, "server failure".into()),
+            (200, "not JSON".into()),
+            (200, json!({"data":[]}).to_string()),
+            (
+                200,
+                json!({"data":[{"url":"http://127.0.0.1:1/must-not-fetch"}]}).to_string(),
+            ),
+            (
+                200,
+                json!({"data":[{"b64_json":"not-base64!"}]}).to_string(),
+            ),
+            (200, json!({"data":[valid.clone(),valid]}).to_string()),
+            (200, json!({"data":[image(b"not PNG")]}).to_string()),
+            (200, json!({"data":[image(&png[..8])]}).to_string()),
+            (
+                200,
+                json!({"data":[image(&png[..png.len()-12])]}).to_string(),
+            ),
+            (200, json!({"data":[image(&corrupt)]}).to_string()),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"size":"1024x1024"})))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("Location", "http://127.0.0.1:1/must-not-follow")
+                        .set_body_string(body),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            let mut tool = test_tool();
+            tool.workspace_dir = workspace.path().into();
+            let tool = tool
+                .with_openai_profile(&openai_profile(&server.uri(), Some(key.clone())))
+                .unwrap();
+            let result = tool.execute(json!({"prompt":"A blue circle"})).await;
+            let error = if status == 401 {
+                let result = result.unwrap();
+                assert!(!result.success);
+                result.error.unwrap()
+            } else {
+                result.unwrap_err().to_string()
+            };
+            assert!(!error.contains("fixture-private-key"));
+            assert!(!workspace.path().join("images").exists());
+        }
+    }
+    #[tokio::test]
+    async fn openai_image_rejection_is_recoverable_and_corrected_request_succeeds() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_partial_json, method},
+        };
+        let server = MockServer::start().await;
+        let workspace = tempfile::tempdir().unwrap();
+        let key = workspace.path().join("api.key");
+        tokio::fs::write(&key, "fixture-private-key").await.unwrap();
+        let mut tool = test_tool();
+        tool.workspace_dir = workspace.path().into();
+        let tool = tool
+            .with_openai_profile(&openai_profile(&server.uri(), Some(key)))
+            .unwrap();
+        for (size, status) in [("700x1024", 400), ("701x1024", 422)] {
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"size":size})))
+                .respond_with(ResponseTemplate::new(status).set_body_string("fixture-private-key"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = tool
+                .execute(json!({"prompt":"A circle", "size":size}))
+                .await
+                .unwrap();
+            assert!(!result.success);
+            let error = result.error.unwrap();
+            assert!(error.contains(&status.to_string()));
+            assert!(!error.contains("fixture-private-key"));
+            assert!(result.output.attachments().is_empty());
+            assert!(!workspace.path().join("images").exists());
+        }
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"size":"704x1024"})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"data":[{"b64_json":
+                base64::engine::general_purpose::STANDARD.encode(png_fixture())}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = tool
+            .execute(json!({"prompt":"A circle", "size":"704x1024"}))
+            .await
+            .unwrap();
+        assert!(result.success);
+        assert_eq!(result.output.attachments().len(), 1);
+        assert!(result.output.to_string().contains("1x1"));
+        let count = server.received_requests().await.unwrap().len();
+        for size in [
+            json!("not-a-size"),
+            json!([512, 768]),
+            json!(null),
+            json!(512),
+            json!(false),
+            json!({}),
+        ] {
+            let invalid = tool
+                .execute(json!({"prompt":"A circle", "size":size}))
+                .await
+                .unwrap();
+            assert!(!invalid.success);
+            assert_eq!(
+                invalid.error,
+                Some(get_required_tool_string("image-gen-error-size"))
+            );
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), count);
+    }
+
+    #[tokio::test]
+    async fn openai_image_provider_rejects_reserved_extras_before_request() {
+        use wiremock::MockServer;
+        let workspace = tempfile::tempdir().unwrap();
+        let key = workspace.path().join("api.key");
+        tokio::fs::write(&key, "fixture-key").await.unwrap();
+        let server = MockServer::start().await;
+        let profile = openai_profile(&server.uri(), Some(key));
+        let tool = test_tool().with_openai_profile(&profile).unwrap();
+        for extra in [
+            json!({"model":"other"}),
+            json!({"n":2}),
+            json!({"stream":true}),
+            json!({"size":"512x512"}),
+            json!({"api_key":"other"}),
+            json!({"response_format":"url"}),
+            json!({"output_format":"jpeg"}),
+            json!("invalid"),
+        ] {
+            assert!(
+                !tool
+                    .execute(json!({"prompt":"A circle","extra_body":extra}))
+                    .await
+                    .unwrap()
+                    .success
+            );
+            let mut invalid = profile.clone();
+            invalid.extra_body = Some(extra);
+            assert!(test_tool().with_openai_profile(&invalid).is_err());
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn openai_image_key_file_failure_does_not_fall_back_to_environment() {
+        let workspace = tempfile::tempdir().unwrap();
+        let key = workspace.path().join("missing.key");
+        let tool = test_tool()
+            .with_openai_profile(&openai_profile("http://127.0.0.1:1/v1", Some(key.clone())))
+            .unwrap();
+        assert!(
+            tool.configured_api_key()
+                .await
+                .unwrap_err()
+                .contains("read")
+        );
+        tokio::fs::write(&key, "\n").await.unwrap();
+        assert!(
+            tool.configured_api_key()
+                .await
+                .unwrap_err()
+                .contains("empty")
+        );
+    }
+    #[tokio::test]
+    async fn openai_image_key_limit_includes_whitespace_before_trimming() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("api.key");
+        let tool = test_tool()
+            .with_openai_profile(&openai_profile("http://127.0.0.1:1/v1", Some(path.clone())))
+            .unwrap();
+        let key = "a".repeat(IMAGE_KEY_LIMIT_BYTES);
+        tokio::fs::write(&path, &key).await.unwrap();
+        assert_eq!(tool.configured_api_key().await.unwrap(), key);
+        tokio::fs::write(&path, format!("{key}\n")).await.unwrap();
+        assert_eq!(
+            tool.configured_api_key().await.unwrap_err(),
+            get_required_tool_string("image-gen-error-key-invalid")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn openai_image_key_rejects_special_files() {
+        let tool = test_tool()
+            .with_openai_profile(&openai_profile(
+                "http://127.0.0.1:1/v1",
+                Some("/dev/null".into()),
+            ))
+            .unwrap();
+        assert_eq!(
+            tool.configured_api_key().await.unwrap_err(),
+            get_required_tool_string("image-gen-error-key-read")
+        );
+    }
+
+    #[test]
+    fn openai_image_sizes_preserve_rectangles_and_validate_dimensions() {
+        assert_eq!(openai_image_size("512x512").as_deref(), Some("512x512"));
+        assert_eq!(openai_image_size("1280x720").as_deref(), Some("1280x720"));
+        assert_eq!(
+            openai_image_size("landscape_16_9").as_deref(),
+            Some("1024x576")
+        );
+        assert_eq!(openai_image_size("auto").as_deref(), Some("auto"));
+        for invalid in [
+            "0x512",
+            "512x0",
+            "-1x512",
+            "+1x512",
+            "512X512",
+            "512x512x2",
+            "invalid",
+            "4294967296x1",
+        ] {
+            assert!(openai_image_size(invalid).is_none());
+        }
+    }
+    #[tokio::test]
+    async fn openai_image_response_is_bounded_without_waiting_for_eof() {
+        let (response, release, server) =
+            held_open_chunked_response(OPENAI_RESPONSE_LIMIT_BYTES + 1).await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_openai_image_body(response),
+        )
+        .await;
+        finish_held_open_response(release, server).await;
+        assert!(
+            result
+                .expect("reader waited for EOF")
+                .unwrap_err()
+                .to_string()
+                .contains("limit")
+        );
+    }
 
     async fn held_open_chunked_response(
         byte_count: usize,
