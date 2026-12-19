@@ -3288,17 +3288,24 @@ fn supervised_config_set(config: &Config, path: &str) -> bool {
         | "observability.log_persistence_max_entries" => return true,
         _ => {}
     }
-    if let Some(alias) = path
-        .strip_prefix("channels.telegram.")
-        .and_then(|rest| rest.strip_suffix(".bot_token"))
+    // The daemon decides whether a configured listener can transition in
+    // place or needs generation retirement. Never create an alias here.
+    if let Some((family, rest)) = path
+        .strip_prefix("channels.")
+        .and_then(|rest| rest.split_once('.'))
+        && let Some((alias, field)) = rest.split_once('.')
     {
         return !alias.is_empty()
-            && !alias.contains('.')
-            && config
-                .channels
-                .telegram
-                .get(alias)
-                .is_some_and(|channel| channel.enabled);
+            && match (family, field) {
+                ("telegram", "enabled") => config.channels.telegram.contains_key(alias),
+                ("slack", "enabled") => config.channels.slack.contains_key(alias),
+                ("telegram", "bot_token") => config
+                    .channels
+                    .telegram
+                    .get(alias)
+                    .is_some_and(|channel| channel.enabled),
+                _ => false,
+            };
     }
     if let Some((alias, field)) = path
         .strip_prefix("risk_profiles.")
@@ -21090,10 +21097,37 @@ mod tests {
             &cfg,
             "channels.telegram.news.bot_token"
         ));
-        assert!(!supervised_config_set(
-            &cfg,
-            "channels.telegram.news.enabled"
-        ));
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn config_set_routes_only_existing_telegram_and_slack_listener_toggles() {
+        let mut cfg = Config::default();
+        cfg.channels.telegram.entry("news".into()).or_default();
+        cfg.channels.slack.entry("team-chat".into()).or_default();
+        cfg.channels.discord.entry("news".into()).or_default();
+        for enabled in [false, true] {
+            cfg.channels.telegram.get_mut("news").unwrap().enabled = enabled;
+            cfg.channels.slack.get_mut("team-chat").unwrap().enabled = enabled;
+            for path in [
+                "channels.telegram.news.enabled",
+                "channels.slack.team-chat.enabled",
+            ] {
+                assert!(supervised_config_set(&cfg, path), "{path}");
+            }
+        }
+        for path in [
+            "channels.telegram.team-chat.enabled",
+            "channels.slack.news.enabled",
+            "channels.discord.news.enabled",
+            "channels.telegram..enabled",
+            "channels.slack.team-chat.nested.enabled",
+            "channels.telegram.news.enabled.extra",
+            "channels.slack.team-chat.bot_token",
+            "channels.telegram.news.mention_only",
+        ] {
+            assert!(!supervised_config_set(&cfg, path), "{path}");
+        }
     }
 
     #[test]
