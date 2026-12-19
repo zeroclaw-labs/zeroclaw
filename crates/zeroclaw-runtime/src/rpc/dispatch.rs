@@ -4323,6 +4323,7 @@ impl RpcDispatcher {
         let auth = Arc::clone(&self.ctx.auth);
         let config = self.ctx.config.clone();
         let fingerprint = fingerprint.clone();
+        let alias = alias.clone();
         tokio::task::spawn_blocking(move || {
             let mut permit = Some(permit);
             let send_error_frame = |permit: &mut Option<tokio::sync::mpsc::OwnedPermit<String>>,
@@ -4332,7 +4333,15 @@ impl RpcDispatcher {
                     let _ = send_device_auth_frame(permit, &id, Err(rpc_err(code, message)));
                 }
             };
-            if !config.read().secrets.encrypt {
+            let live_refresh_enabled = {
+                let live = config.read();
+                live.secrets.encrypt
+                    && live
+                        .oidc
+                        .get(&alias)
+                        .is_some_and(|entry| entry.device_refresh)
+            };
+            if !live_refresh_enabled {
                 send_error_frame(&mut permit, AUTH_REQUIRED, DEVICE_REFRESH_REFUSED);
                 return;
             }
@@ -4496,7 +4505,9 @@ impl RpcDispatcher {
             return Err(rpc_err(AUTH_REQUIRED, DEVICE_AUTH_REQUIRED));
         }
         let configured_matches = self.ctx.config.read().oidc.get(alias).is_some_and(|entry| {
-            entry.issuer == binding.issuer && entry.effective_client_id() == binding.client_id
+            entry.device_refresh
+                && entry.issuer == binding.issuer
+                && entry.effective_client_id() == binding.client_id
         });
         if !configured_matches {
             return Err(rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED));
@@ -4523,7 +4534,9 @@ impl RpcDispatcher {
             .oidc
             .get(alias)
             .filter(|entry| {
-                entry.issuer == accepted.issuer && entry.effective_client_id() == accepted.client_id
+                entry.device_refresh
+                    && entry.issuer == accepted.issuer
+                    && entry.effective_client_id() == accepted.client_id
             })
             .cloned()
             .ok_or_else(|| rpc_err(AUTH_REQUIRED, DEVICE_REFRESH_REFUSED))?;
@@ -8128,7 +8141,7 @@ impl RpcDispatcher {
                 ..
             }) => {
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "idle", None);
+                    let _ = backend.record_session_state(&session_key, "idle", None);
                 }
                 let usage = usage_fold.lock().totals(final_context_limits);
                 let safeguard_wire = safeguard_fallback
@@ -8161,7 +8174,7 @@ impl RpcDispatcher {
             }
             Ok(TurnOutcome::Cancelled { partial_text, .. }) => {
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "idle", None);
+                    let _ = backend.record_session_state(&session_key, "idle", None);
                 }
                 let cancel_message = match cancel_cause {
                     Some(cause) => {
@@ -8221,7 +8234,7 @@ impl RpcDispatcher {
                 // before the turn started: nothing ran, so the session is idle
                 // again and the caller receives the refusal, with no totals.
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "idle", None);
+                    let _ = backend.record_session_state(&session_key, "idle", None);
                 }
                 Err(self
                     .refuse_admitted_prompt(
@@ -8233,7 +8246,7 @@ impl RpcDispatcher {
             }
             Err(e) => {
                 if persist_session_state && let Some(ref backend) = self.ctx.session_backend {
-                    let _ = backend.set_session_state(&session_key, "error", Some(&turn_id));
+                    let _ = backend.record_session_state(&session_key, "error", Some(&turn_id));
                 }
                 let user_message = e.user_message().map(str::to_owned);
                 ::zeroclaw_log::record!(
@@ -35500,6 +35513,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_new_restore_time_trim_keeps_created_at_of_retained_chat_rows() {
+        // The restore-time trim replaces the stored transcript. With the
+        // SQLite chat backend the retained rows must keep the time they were
+        // first persisted, and only the new breadcrumb gets the time of the
+        // write.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = make_acp_test_config(&tmp);
+        config.agents.get_mut("test-agent").unwrap().runtime_profile = "default".into();
+        config.runtime_profiles.insert(
+            "default".to_string(),
+            zeroclaw_config::schema::RuntimeProfileConfig {
+                max_history_messages: Some(2),
+                ..Default::default()
+            },
+        );
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, _sessions, chat_backend, _acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+
+        let sid = "session-new-restore-trim-times";
+        let session_key = format!("rpc_{sid}");
+        let over_cap = [
+            ChatMessage::user("turn one request"),
+            ChatMessage::assistant("turn one answer"),
+            ChatMessage::user("turn two request"),
+            ChatMessage::assistant("turn two answer"),
+            ChatMessage::user("turn three request"),
+            ChatMessage::assistant("turn three answer"),
+        ];
+        // One prefix at a time, so that every row gets a time of its own.
+        for len in 1..=over_cap.len() {
+            chat_backend
+                .replace_conversation_state(&session_key, &over_cap[..len], false)
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        let seeded: std::collections::HashMap<_, _> = chat_backend
+            .load_with_timestamps(&session_key)
+            .into_iter()
+            .map(|row| (row.message.content, row.created_at.expect("seeded time")))
+            .collect();
+        assert_eq!(seeded.len(), over_cap.len());
+
+        dispatcher
+            .handle_session_new_for_test(&json!({
+                "agent_alias": "test-agent",
+                "chat_mode": "chat",
+                "session_id": sid,
+            }))
+            .await
+            .expect("session/new must succeed");
+
+        let stored = chat_backend.load_with_timestamps(&session_key);
+        assert!(
+            stored.len() < over_cap.len(),
+            "the restore-time trim must persist a capped transcript: {stored:?}"
+        );
+        let retained: Vec<_> = stored
+            .iter()
+            .filter(|row| seeded.contains_key(&row.message.content))
+            .collect();
+        assert!(
+            !retained.is_empty(),
+            "some seeded rows must survive the trim"
+        );
+        for row in retained {
+            assert_eq!(
+                row.created_at.expect("retained time"),
+                seeded[&row.message.content],
+                "retained row {:?} must keep the time it was first persisted",
+                row.message.content
+            );
+        }
+        let newest_seeded = seeded.values().max().unwrap();
+        let breadcrumb = &stored[0];
+        assert!(
+            !seeded.contains_key(&breadcrumb.message.content),
+            "the first row is the new breadcrumb: {breadcrumb:?}"
+        );
+        assert!(
+            breadcrumb.created_at.expect("breadcrumb time") > *newest_seeded,
+            "the new breadcrumb takes the time of the write"
+        );
+    }
+
+    #[tokio::test]
     async fn rpc_acp_agents_receive_owned_session_tools_on_create_and_rehydrate() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = make_acp_test_config(&tmp);
@@ -58523,6 +58622,7 @@ mod tests {
                             "operator".to_string(),
                         )]),
                         interactive_clients: vec!["daemon-client".to_string()],
+                        device_refresh: true,
                         ..zeroclaw_config::schema::OidcConfig::default()
                     },
                 );
@@ -59447,6 +59547,95 @@ mod tests {
             )
             .await;
             assert_eq!(after_restore["error"]["code"], AUTH_REQUIRED);
+            assert_eq!(idp.token_calls(), 0);
+        }
+
+        #[tokio::test]
+        async fn oidc_refresh_opt_out_retires_existing_grants_and_opt_in_does_not_resurrect() {
+            let idp = MockRefreshIdp::start(true).await;
+            let h = RefreshHarness::new(
+                &idp.issuer,
+                ClientAuthentication::ClientSecretBasic,
+                "rt-opt-out",
+            )
+            .await;
+
+            // Opt out of device_refresh through live RPC config/set.
+            let (tx_op, mut rx_op) = tokio::sync::mpsc::channel(32);
+            let mut op = RpcDispatcher::new(Arc::clone(&h.ctx), tx_op, "unix:op".into())
+                .with_transport(
+                    crate::rpc::transport::TransportKind::Local,
+                    crate::security::auth_provider::Credential::None,
+                );
+            let init_op = dispatch_json(
+                &mut op,
+                &mut rx_op,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "method": "initialize",
+                    "params": { "protocolVersion": RPC_PROTOCOL_VERSION }
+                }),
+            )
+            .await;
+            assert!(init_op.get("error").is_none(), "{init_op}");
+
+            let disable = dispatch_json(
+                &mut op,
+                &mut rx_op,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "config/set",
+                    "params": { "prop": "oidc.corp.device_refresh", "value": false }
+                }),
+            )
+            .await;
+            assert!(disable.get("error").is_none(), "{disable}");
+
+            // Grant is retired and unredeemable with zero IdP calls.
+            let (mut dev, mut dev_rx) = h.wss_dispatcher(Some(h.active_cert.fingerprint.clone()));
+            let after_disable = dispatch_json(
+                &mut dev,
+                &mut dev_rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(after_disable["error"]["code"], AUTH_REQUIRED);
+            assert_eq!(idp.token_calls(), 0);
+
+            // Re-enabling device_refresh mints a fresh incarnation; the
+            // retired grant must not become redeemable again.
+            let reenable = dispatch_json(
+                &mut op,
+                &mut rx_op,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "config/set",
+                    "params": { "prop": "oidc.corp.device_refresh", "value": true }
+                }),
+            )
+            .await;
+            assert!(reenable.get("error").is_none(), "{reenable}");
+
+            let after_reenable = dispatch_json(
+                &mut dev,
+                &mut dev_rx,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "auth/refresh",
+                    "params": { "auth_provider": "oidc.corp" }
+                }),
+            )
+            .await;
+            assert_eq!(after_reenable["error"]["code"], AUTH_REQUIRED);
             assert_eq!(idp.token_calls(), 0);
         }
 
