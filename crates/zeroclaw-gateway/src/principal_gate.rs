@@ -1492,6 +1492,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn personality_draft_requires_operator_before_resolving_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let idp = introspection_idp(&["ops"]).await;
+        let router = router_for(editor_config(
+            &tmp,
+            &idp.uri(),
+            &[Verb::Create, Verb::Update, Verb::Delete],
+            &["*"],
+        ));
+        for ((bearer, provider), expected) in [
+            ((None, None), StatusCode::UNAUTHORIZED),
+            (SCOPED, StatusCode::FORBIDDEN),
+            (OPERATOR, StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            let (status, _) = send(
+                &router,
+                "POST",
+                "/api/personality/draft",
+                bearer,
+                provider,
+                Some(serde_json::json!({"provider":"fixture.missing","name":"Ada","brief":"Concise"})),
+            )
+            .await;
+            assert_eq!(status, expected);
+        }
+    }
+
+    #[tokio::test]
     async fn scoped_oidc_principal_is_gated_by_config_grants() {
         let idp = introspection_idp(&["ops"]).await;
         let router = router_for(oidc_config_with_reader_profile(&idp.uri()));
