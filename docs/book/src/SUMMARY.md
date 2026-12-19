@@ -64,6 +64,7 @@
   - [Runtime state and persistence](./architecture/runtime-state-and-persistence.md)
   - [Memory and payload lifecycle](./architecture/memory-payload-lifecycle.md)
   - [Config lifecycle](./architecture/config-lifecycle.md)
+  - [Live changes to an agent's model (proposal)](./architecture/live-agent-models.md)
   - [Generated documentation pipeline](./architecture/generated-documentation-pipeline.md)
   - [Localization catalog lifecycle](./architecture/localization-catalog-lifecycle.md)
   - [RPC socket transport](./architecture/rpc-socket.md)
