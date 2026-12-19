@@ -11,6 +11,7 @@ const NEARAI_CATALOG_URL: &str = "https://cloud-api.near.ai/v1/model/list";
 const ATLASCLOUD_CATALOG_URL: &str = "https://api.atlascloud.ai/v1/models";
 const OBSCURIFY_CATALOG_URL: &str = "https://obscurify.ai/v1/models";
 const INFERENCE_NET_CATALOG_URL: &str = "https://api.inference.net/v1/models";
+const MARTLLM_CATALOG_URL: &str = "https://api.martllm.com/v1/models";
 const FETCH_TIMEOUT_SECS: u64 = 10;
 
 /// `(models.dev key, openrouter.ai vendor prefix)` for a family name.
@@ -81,6 +82,9 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         // Inference.net serves a no-auth OpenAI-compatible `/models`
         // endpoint, handled in `list_models_for_family`.
         "inference_net" => (None, None),
+        // MartLLM serves a no-auth OpenAI-compatible `/models` endpoint,
+        // handled in `list_models_for_family`.
+        "martllm" => (None, None),
         "synthetic" => (Some("synthetic"), None),
         "opencode" => (Some("opencode"), None),
         "atomic_chat" => (Some("atomic-chat"), None),
@@ -216,6 +220,9 @@ pub async fn list_models_for_family(family: &str) -> Result<Vec<String>> {
     }
     if family == "inference_net" {
         return list_public_openai_models(INFERENCE_NET_CATALOG_URL).await;
+    }
+    if family == "martllm" {
+        return list_public_openai_models(MARTLLM_CATALOG_URL).await;
     }
 
     if family == "lowrefusal" {
@@ -516,6 +523,13 @@ mod tests {
     #[test]
     fn obscurify_family_uses_provider_catalog_source() {
         let (md, or) = catalog_source_for("obscurify").expect("obscurify is canonical");
+        assert_eq!(md, None);
+        assert_eq!(or, None);
+    }
+
+    #[test]
+    fn martllm_family_uses_provider_catalog_source() {
+        let (md, or) = catalog_source_for("martllm").expect("martllm is canonical");
         assert_eq!(md, None);
         assert_eq!(or, None);
     }
