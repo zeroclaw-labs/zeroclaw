@@ -1631,57 +1631,8 @@ async fn deliver_if_configured(
     .map(|()| DeliveryDisposition::Delivered)
 }
 
-/// Delivery function type — takes owned values so the returned future is 'static.
-/// The fourth `Option<String>` is the optional thread/conversation id propagated
-/// to channels whose outbound `thread_id` is distinct from the recipient (webhook).
-pub type DeliveryFn = Box<
-    dyn Fn(
-            Config,
-            String,
-            String,
-            Option<String>,
-            String,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
-        + Send
-        + Sync,
->;
-
-/// Global delivery function, injected by the binary crate at startup.
-static DELIVERY_FN: std::sync::OnceLock<DeliveryFn> = std::sync::OnceLock::new();
-
-/// Register the channel delivery function. Called once at startup by the binary.
-pub fn register_delivery_fn(f: DeliveryFn) {
-    let _ = DELIVERY_FN.set(f);
-}
-
-pub async fn deliver_announcement(
-    config: &Config,
-    channel: &str,
-    target: &str,
-    thread_id: Option<&str>,
-    output: &str,
-) -> Result<()> {
-    if let Some(f) = DELIVERY_FN.get() {
-        f(
-            config.clone(),
-            channel.to_string(),
-            target.to_string(),
-            thread_id.map(str::to_string),
-            output.to_string(),
-        )
-        .await
-    } else {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(::serde_json::json!({"channel": channel, "target": target})),
-            "Cron delivery skipped: no delivery handler registered \
-             (register_delivery_fn was not called by the binary)"
-        );
-        Ok(())
-    }
-}
+// Keep the public scheduler paths for existing embedders.
+pub use crate::announcement::{DeliveryFn, deliver_announcement, register_delivery_fn};
 
 /// The sandbox a scheduled shell job runs in: the one the owning agent's
 /// shell tool runs in, chosen by the same risk profile `security` was built
@@ -1761,12 +1712,7 @@ async fn run_job_command_with_runtime_and_timeout(
     // the agent's workspace, where its path arguments are checked, inside the
     // agent's sandbox, with the shell tool's environment instead of the
     // daemon's. It has no client session, so nothing is forwarded.
-    let guarded = GuardedShell {
-        security,
-        runtime,
-        sandbox,
-        forwarded_env: None,
-    };
+    let guarded = GuardedShell::new(security, runtime, sandbox);
     let checked = match guarded.check_paths(&job.command, shell) {
         Ok(checked) => checked,
         Err(path) => {

@@ -21,23 +21,18 @@ fn nudge_around_image_marker(s: &str, boundary: usize, side: TruncationSide) -> 
     // before `boundary`. Searching forward (rather than `rfind` on a prefix)
     // correctly handles the case where `boundary` itself splits the literal
     // `[IMAGE:` token.
-    let mut search_from = 0usize;
-    let mut last_open: Option<usize> = None;
-    while let Some(rel) = s[search_from..].find(OPEN) {
-        let open_idx = search_from + rel;
-        if open_idx >= boundary {
-            break;
-        }
-        last_open = Some(open_idx);
-        search_from = open_idx + OPEN.len();
-    }
-    let Some(open_idx) = last_open else {
+    let Some((open_idx, _)) = s
+        .match_indices(OPEN)
+        .take_while(|&(open_idx, _)| open_idx < boundary)
+        .last()
+    else {
         return boundary;
     };
 
     // First `]` after the opener closes the marker (canonicalize regex
     // forbids `]` inside paths, so this is unambiguous in practice).
-    let close_idx = match s[open_idx..].find(']') {
+    // `open_idx` is a match position, so `get` never misses.
+    let close_idx = match s.get(open_idx..).and_then(|rest| rest.find(']')) {
         Some(rel) => open_idx + rel,
         None => return boundary, // malformed input — leave the boundary alone
     };
@@ -100,11 +95,18 @@ pub fn truncate_tool_result_with_metadata(output: &str, max_chars: usize) -> Too
     let head_end = nudge_around_image_marker(output, head_end, TruncationSide::Head);
     let tail_start = nudge_around_image_marker(output, tail_start, TruncationSide::Tail);
 
+    // Every cut below is a char boundary (`floor_char_boundary`, the walk to
+    // `tail_start`, or an ASCII marker edge), so the splits always succeed.
+    // Were one to fail, that side would be dropped rather than over-kept.
+
     // Guard against overlap when max_chars is very small
     if head_end >= tail_start {
         let retained_bytes = output.floor_char_boundary(max_chars);
+        let head = output
+            .split_at_checked(retained_bytes)
+            .map_or("", |(head, _)| head);
         return ToolResultTruncation {
-            output: output[..retained_bytes].to_string(),
+            output: head.to_string(),
             original_bytes,
             retained_bytes,
             elided_bytes: original_bytes.saturating_sub(retained_bytes),
@@ -112,13 +114,14 @@ pub fn truncate_tool_result_with_metadata(output: &str, max_chars: usize) -> Too
     }
     let elided_bytes = tail_start - head_end;
     let retained_bytes = original_bytes - elided_bytes;
+    let head = output
+        .split_at_checked(head_end)
+        .map_or("", |(head, _)| head);
+    let tail = output
+        .split_at_checked(tail_start)
+        .map_or("", |(_, tail)| tail);
     ToolResultTruncation {
-        output: format!(
-            "{}\n\n[... {} characters truncated ...]\n\n{}",
-            &output[..head_end],
-            elided_bytes,
-            &output[tail_start..]
-        ),
+        output: format!("{head}\n\n[... {elided_bytes} characters truncated ...]\n\n{tail}"),
         original_bytes,
         retained_bytes,
         elided_bytes,
