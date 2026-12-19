@@ -1540,6 +1540,7 @@ impl Channel for SignalChannel {
                 sender: tx,
                 destination: Self::canonical_destination(recipient),
                 tool_name: request.tool_name.clone(),
+                offered_actions: None,
             },
         );
         let mut guard = crate::util::PendingApprovalGuard::new(
@@ -2579,6 +2580,7 @@ mod tests {
                 sender: tx,
                 destination: "+1111111111".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
         let resolution = crate::util::resolve_pending_approval(
@@ -2607,6 +2609,7 @@ mod tests {
                 sender: approval_tx,
                 destination: "group:other-group".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
         let msg = ch.process_envelope(&group_envelope).pop().unwrap();
@@ -2647,6 +2650,7 @@ mod tests {
                 sender: tx,
                 destination: "+1111111111".to_string(),
                 tool_name: "tool".to_string(),
+                offered_actions: None,
             },
         );
         let envelope = make_envelope(Some("+1111111111"), Some("direct yes"));

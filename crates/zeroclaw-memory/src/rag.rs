@@ -345,6 +345,26 @@ Pin 13: LED
     }
 
     #[test]
+    fn split_datasheet_top_two_results_include_body_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let text = format!(
+            "## Calibration\n{}",
+            "Calibration reference data\n".repeat(100)
+        );
+        std::fs::write(tmp.path().join("board.md"), text).unwrap();
+        let rag = HardwareRag::load(tmp.path(), ".").unwrap();
+        let hits = rag.retrieve("Calibration", &["board".into()], 2);
+        assert_eq!(hits.len(), 2);
+        for hit in hits {
+            assert!(
+                hit.content.contains("reference data"),
+                "heading-only hit: {}",
+                hit.content
+            );
+        }
+    }
+
+    #[test]
     fn hardware_rag_load_empty_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("empty_ds");
