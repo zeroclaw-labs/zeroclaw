@@ -16,6 +16,7 @@ pub mod hook;
 pub mod ingress;
 pub mod jsonrpc;
 pub mod lifecycle;
+pub mod link_provenance;
 pub mod local_file_diff;
 pub mod media;
 pub mod memory_traits;
@@ -71,6 +72,11 @@ tokio::task_local! {
     /// request. Only that delegate call scopes it; OpenAI leaves read it there
     /// instead of the turn carrier so auxiliary one-shot calls stay isolated.
     pub static ONE_SHOT_NATIVE_THINKING_LEVEL: Option<crate::model_provider::ThinkingLevel>;
+    /// The conversation's link provenance store, scoped by the turn loop.
+    /// Tools that return outside content record links into it; fetch tools
+    /// check their target against it. See [`link_provenance`].
+    pub static TOOL_LOOP_LINK_PROVENANCE:
+        Option<std::sync::Arc<crate::link_provenance::LinkProvenance>>;
 }
 
 /// Read the native level bound to this turn, or `None` outside a turn scope.

@@ -386,7 +386,8 @@ impl SopMetricsCollector {
         }
 
         if let Some(sop_key) = best_key {
-            let suffix = &rest[sop_key.len() + 1..]; // skip "sop_name."
+            // skip "sop_name."
+            let suffix = rest.strip_prefix(sop_key)?.strip_prefix('.')?;
             if let Some(counters) = state.per_sop.get(sop_key) {
                 return resolve_metric(counters, suffix);
             }
@@ -427,7 +428,7 @@ impl SopMetricsCollector {
                 }
             }
             if let Some(sop_key) = best_key {
-                let suffix = &rest[sop_key.len() + 1..];
+                let suffix = rest.strip_prefix(sop_key)?.strip_prefix('.')?;
                 (state.per_sop.get(sop_key)?, suffix)
             } else {
                 // No matching SOP name prefix — treat as global metric
