@@ -25,9 +25,32 @@ pub const KEY_PREFIX_MODEL_PROVIDERS: &[(&str, &str)] = &[
     ("zcr_", "zerorouter"),
 ];
 
+/// A credential-named key and its value. An HTTP auth scheme word (`Bearer`,
+/// `Basic`) between the separator and the value is kept and the token after it
+/// redacted. Values under 8 characters are left alone so that short ordinary
+/// values (`token: none`) stay readable.
 pub static SENSITIVE_KV_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(authorization|token|api[_-]?key|password|secret|user[_-]?key|bearer|credential|set[_-]?cookie|cookie)["']?\s*[:=]\s*(?:"([^"]{8,})"|'([^']{8,})'|([a-zA-Z0-9_\-\./+=]{8,}))"#)
+    Regex::new(r#"(?i)(authorization|token|api[_-]?key|password|secret|user[_-]?key|bearer|credential|set[_-]?cookie|cookie)["']?\s*[:=]\s*(?P<scheme>(?:bearer|basic)\s+)?(?:"([^"]{8,})"|'([^']{8,})'|([a-zA-Z0-9_\-\./+=~]{8,}))"#)
         .expect("static sensitive key-value regex must compile")
+});
+
+/// The password in a URL's userinfo, `scheme://user:password@host`. Its place
+/// alone marks it as a credential, so it is redacted whatever its length; the
+/// user and host stay. Userinfo ends before any `/`, `?` or `#`, so an `@`
+/// in a path, query or fragment is not taken for the end of a password.
+pub static URL_USERINFO_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/?#@"'<>]*:)[^\s/?#@"'<>]+@"#)
+        .expect("static URL userinfo regex must compile")
+});
+
+/// Query parameters that carry a credential under a name the key regex above
+/// does not catch: API keys passed as `key=`, and URL signatures. Matched only
+/// right after `?` or `&`, so free text such as `monkey: bananas123` is left
+/// alone, and only these names, so `?page=2` stays readable. Values under 8
+/// characters are left alone, as for the key regex.
+pub static CREDENTIAL_QUERY_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)([?&](?:key|sig|signature|x-amz-signature|x-goog-signature)=)[^&#\s"'<>()\[\]{}]{8,}"#)
+        .expect("static credential query regex must compile")
 });
 
 pub static SENSITIVE_KEY_REGEX: LazyLock<Regex> = LazyLock::new(|| {
@@ -72,16 +95,10 @@ fn is_secret_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')
 }
 
-fn token_end(input: &str, from: usize) -> usize {
-    let mut end = from;
-    for (i, c) in input[from..].char_indices() {
-        if is_secret_char(c) {
-            end = from + i + c.len_utf8();
-        } else {
-            break;
-        }
-    }
-    end
+/// Byte length of the run of secret characters that starts `text`.
+fn secret_token_len(text: &str) -> usize {
+    text.find(|c: char| !is_secret_char(c))
+        .unwrap_or(text.len())
 }
 
 /// Remove credentials from HTTP(S) URLs embedded in error text.
@@ -98,9 +115,16 @@ fn scrub_url_credentials(input: &str) -> String {
     let mut scrubbed = String::with_capacity(input.len());
     let mut cursor = 0;
 
+    // Every split below is at an offset found in `input` or in its
+    // ASCII-lowercased copy, which has the same char boundaries, so none can
+    // fail. A failed split would stop without copying the rest of the text.
     while cursor < input.len() {
-        let remaining = &input[cursor..];
-        let remaining_lowercase = &lowercase[cursor..];
+        let (Some((_, remaining)), Some((_, remaining_lowercase))) = (
+            input.split_at_checked(cursor),
+            lowercase.split_at_checked(cursor),
+        ) else {
+            break;
+        };
         let next_http = remaining_lowercase.find("http://");
         let next_https = remaining_lowercase.find("https://");
         let Some(relative_url_start) = (match (next_http, next_https) {
@@ -112,33 +136,40 @@ fn scrub_url_credentials(input: &str) -> String {
             scrubbed.push_str(remaining);
             break;
         };
-        let url_start = cursor + relative_url_start;
-        scrubbed.push_str(&input[cursor..url_start]);
+        let Some((before_url, url_tail)) = remaining.split_at_checked(relative_url_start) else {
+            break;
+        };
+        scrubbed.push_str(before_url);
 
-        let url_tail = &input[url_start..];
-        let url_end = url_start + url_tail.find(char::is_whitespace).unwrap_or(url_tail.len());
-        let url_token = &input[url_start..url_end];
-        let sensitive_suffix_start = [url_token.find('?'), url_token.find('#')]
-            .into_iter()
-            .flatten()
-            .min();
-        let without_query_or_fragment =
-            sensitive_suffix_start.map_or(url_token, |suffix_start| &url_token[..suffix_start]);
-        let scheme_end = without_query_or_fragment
-            .find("://")
-            .map_or(0, |separator| separator + 3);
-        let authority_end = without_query_or_fragment[scheme_end..]
-            .find('/')
-            .map_or(without_query_or_fragment.len(), |end| scheme_end + end);
-        let authority = &without_query_or_fragment[scheme_end..authority_end];
-        if let Some(userinfo_end) = authority.rfind('@') {
-            scrubbed.push_str(&without_query_or_fragment[..scheme_end]);
+        let url_token = url_tail
+            .split_once(char::is_whitespace)
+            .map_or(url_tail, |(token, _)| token);
+        let without_query_or_fragment = url_token
+            .split_once(['?', '#'])
+            .map_or(url_token, |(head, _)| head);
+        let (scheme, after_scheme) = match without_query_or_fragment.split_once("://") {
+            Some((scheme, after_scheme)) => (Some(scheme), after_scheme),
+            None => (None, without_query_or_fragment),
+        };
+        let (authority, path) = match after_scheme.split_once('/') {
+            Some((authority, path)) => (authority, Some(path)),
+            None => (after_scheme, None),
+        };
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            if let Some(scheme) = scheme {
+                scrubbed.push_str(scheme);
+                scrubbed.push_str("://");
+            }
             scrubbed.push_str("[REDACTED]@");
-            scrubbed.push_str(&without_query_or_fragment[scheme_end + userinfo_end + 1..]);
+            scrubbed.push_str(host);
+            if let Some(path) = path {
+                scrubbed.push('/');
+                scrubbed.push_str(path);
+            }
         } else {
             scrubbed.push_str(without_query_or_fragment);
         }
-        cursor = url_end;
+        cursor += relative_url_start + url_token.len();
     }
 
     scrubbed
@@ -168,10 +199,15 @@ pub fn scrub_secret_patterns(input: &str) -> String {
         .chain(NON_PROVIDER_SECRET_PREFIXES.iter().copied())
     {
         let mut search_from = 0;
-        while let Some(rel) = scrubbed[search_from..].find(prefix) {
-            let start = search_from + rel;
+        // `search_from` is always the end of a matched prefix or of an inserted
+        // `[REDACTED]`, so `get` never misses.
+        while let Some((before, after_prefix)) = scrubbed
+            .get(search_from..)
+            .and_then(|rest| rest.split_once(prefix))
+        {
+            let start = search_from + before.len();
             let content_start = start + prefix.len();
-            let end = token_end(&scrubbed, content_start);
+            let end = content_start + secret_token_len(after_prefix);
 
             // Bare prefixes like "sk-" should not stop future scans.
             if end == content_start {
@@ -188,26 +224,25 @@ pub fn scrub_secret_patterns(input: &str) -> String {
 }
 
 pub fn scrub_credentials(input: &str) -> String {
-    SENSITIVE_KV_REGEX
+    let scrubbed = SENSITIVE_KV_REGEX
         .replace_all(input, |caps: &regex::Captures| {
             let full_match = &caps[0];
             let key = &caps[1];
+            let scheme = caps.name("scheme").map_or("", |m| m.as_str());
             let val = caps
-                .get(2)
-                .or(caps.get(3))
+                .get(3)
                 .or(caps.get(4))
+                .or(caps.get(5))
                 .map_or("", |m| m.as_str());
 
-            // Preserve first 4 chars for context, then redact.
-            // Use char_indices to find the byte offset of the 4th character
-            // so we never slice in the middle of a multi-byte UTF-8 sequence.
-            let prefix = if val.len() > 4 {
-                val.char_indices()
-                    .nth(4)
-                    .map_or(val, |(byte_idx, _)| &val[..byte_idx])
+            // Preserve first 4 chars for context, then redact. Taking whole
+            // chars never splits a multi-byte UTF-8 sequence.
+            let prefix: String = if val.len() > 4 {
+                val.chars().take(4).collect()
             } else {
-                ""
+                String::new()
             };
+            let prefix = format!("{scheme}{prefix}");
 
             if full_match.contains(':') {
                 if full_match.contains('"') {
@@ -225,7 +260,11 @@ pub fn scrub_credentials(input: &str) -> String {
                 format!("{key}: {prefix}*[REDACTED]")
             }
         })
-        .to_string()
+        .to_string();
+    let scrubbed = URL_USERINFO_REGEX.replace_all(&scrubbed, "${1}[REDACTED]@");
+    CREDENTIAL_QUERY_REGEX
+        .replace_all(&scrubbed, "${1}[REDACTED]")
+        .into_owned()
 }
 
 /// Whether a JSON key denotes a credential value on a human-facing surface.
@@ -411,5 +450,104 @@ mod tests {
         assert!(!out.contains("AAAA"));
         assert!(!out.contains("secretvalue123"));
         assert!(!out.contains("ghp_abcdef12345"));
+    }
+
+    #[test]
+    fn scrub_credentials_redacts_token_after_auth_scheme() {
+        let bearer = "curl -H 'Authorization: Bearer abcdefghijklmnop1234' https://x";
+        assert_eq!(
+            scrub_credentials(bearer),
+            "curl -H 'Authorization: Bearer abcd*[REDACTED]' https://x"
+        );
+        let basic = "Authorization: Basic dXNlcjpzM2NyZXQ=";
+        assert_eq!(
+            scrub_credentials(basic),
+            "Authorization: Basic dXNl*[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn scrub_credentials_redacts_tokens_containing_tilde() {
+        assert_eq!(
+            scrub_credentials("Authorization: Bearer ab~cdefghijklmnop"),
+            "Authorization: Bearer ab~c*[REDACTED]"
+        );
+        assert_eq!(
+            scrub_credentials("Authorization: Bearer abcdefgh~ijklmnop"),
+            "Authorization: Bearer abcd*[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn scrub_credentials_redacts_url_password_and_keeps_user_and_host() {
+        let input = "git clone https://alice:hunter2@example.com/repo.git";
+        assert_eq!(
+            scrub_credentials(input),
+            "git clone https://alice:[REDACTED]@example.com/repo.git"
+        );
+        let dsn = "redis://:s3cret@h:6379";
+        assert_eq!(scrub_credentials(dsn), dsn.replace("s3cret", "[REDACTED]"));
+        let full = "https://alice:hunter2@example.com/p?x=y#z";
+        assert_eq!(
+            scrub_credentials(full),
+            full.replace("hunter2", "[REDACTED]")
+        );
+        for untouched in [
+            "ssh://git@example.com:22/repo",
+            "http://example.com:8080/a@b",
+            "http://example.com:8080?email=user@example.org",
+            "http://example.com:8080#user@example.org",
+            "http://user?x=1:2@example.org",
+            "http://[::1]:8080/",
+            "mail user@host or mailto:ops@example.com",
+            r#"{"url":"http://api.example.com:8443","contact":"ops@example.com"}"#,
+        ] {
+            assert_eq!(scrub_credentials(untouched), untouched);
+        }
+    }
+
+    #[test]
+    fn scrub_credentials_redacts_credential_query_keys_only() {
+        let input = "https://x.test/v1?key=AIzaSyA1b2c3d4e5&page=2&sig=0a1b2c3d4e5f6789";
+        assert_eq!(
+            scrub_credentials(input),
+            "https://x.test/v1?key=[REDACTED]&page=2&sig=[REDACTED]"
+        );
+        let signed = "https://b.test/o?X-Amz-Signature=deadbeefcafe0123&signature=f00dfeed99";
+        assert_eq!(
+            scrub_credentials(signed),
+            "https://b.test/o?X-Amz-Signature=[REDACTED]&signature=[REDACTED]"
+        );
+        let j = r#"{"url":"https://h/?key=12345678","next":2}"#;
+        assert_eq!(scrub_credentials(j), j.replace("12345678", "[REDACTED]"));
+    }
+
+    #[test]
+    fn scrub_credentials_leaves_ordinary_and_short_values_alone() {
+        for input in [
+            "https://x.test/list?page=2&per_page=50",
+            "monkey: bananas123",
+            "https://x.test/?monkey=bananas12345",
+            "https://x.test/?keyboard=qwertyuiop",
+            "https://x.test/?key=short&sig=abc",
+            "Authorization: Bearer short",
+            "token: none",
+        ] {
+            assert_eq!(scrub_credentials(input), input);
+        }
+    }
+
+    #[test]
+    fn scrub_credentials_value_redacts_new_forms_inside_unrelated_keys() {
+        let input = serde_json::json!({
+            "cmd": "curl -H 'Authorization: Bearer abcdefghijklmnop1234' https://u:p4ss@h.test/?sig=0a1b2c3d4e5f6789&page=2",
+            "url": "https://h.test/?key=AIzaSyA1b2c3d4e5"
+        });
+        let out = scrub_credentials_value(input);
+        assert_eq!(
+            out["cmd"],
+            "curl -H 'Authorization: Bearer abcd*[REDACTED]' https://u:[REDACTED]@h.test/?sig=[REDACTED]&page=2"
+        );
+        assert_eq!(out["url"], "https://h.test/?key=[REDACTED]");
     }
 }

@@ -512,6 +512,65 @@ for (const scenario of ['unknown', 'disabled'] as const) {
   });
 }
 
+test('picker labels prefer a name, then a generated title, then the id', async () => {
+  listedSessions = [
+    {
+      session_id: 'A', session_key: 'gw_A', message_count: 2,
+      last_activity: '2026-08-05T00:00:00Z', created_at: '2026-08-05T00:00:00Z',
+      agent_alias: 'ops', channel_id: null,
+    },
+    {
+      session_id: 'B', session_key: 'gw_B', title: 'Postgres migration', message_count: 4,
+      last_activity: '2026-08-04T00:00:00Z', created_at: '2026-08-04T00:00:00Z',
+      agent_alias: 'ops', channel_id: null,
+    },
+    {
+      session_id: 'C', session_key: 'gw_C', name: 'Billing DB', title: 'Database work',
+      message_count: 6, last_activity: '2026-08-03T00:00:00Z',
+      created_at: '2026-08-03T00:00:00Z', agent_alias: 'ops', channel_id: null,
+    },
+  ];
+  const runtime = new FakeSessionRuntime();
+  runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', true)));
+  const mounted = await mountChat(runtime, true);
+  await openSocket(runtime, 0);
+  await settle();
+
+  const trigger = () => mounted.renderer.root.findAllByType('button')
+    .find((button) => button.props.title === 'Conversations');
+  assert.equal(nodeText(trigger()!), 'Conversation A');
+
+  // The gateway stores a title for the active conversation and says so on its
+  // socket: the header label follows without the menu being opened.
+  const listings = () => requestedUrls.filter((url) => url === 'GET /api/sessions').length;
+  const before = listings();
+  listedSessions = listedSessions.map((s) =>
+    s.session_id === 'A' ? { ...s, title: 'Rust lifetimes' } : s);
+  await act(async () => {
+    runtime.sockets[0]!.emitMessage({ type: 'session_title', session_id: 'A' });
+  });
+  await settle();
+  assert.equal(listings(), before + 1);
+  assert.equal(nodeText(trigger()!), 'Rust lifetimes');
+
+  await act(async () => { trigger()!.props.onClick(); });
+  await settle();
+  const rows = mounted.renderer.root.findAllByType('button').map(nodeText);
+  assert.ok(rows.some((text) => text.startsWith('Postgres migration4 messages')), rows.join(' | '));
+  assert.ok(rows.some((text) => text.startsWith('Billing DB6 messages')), rows.join(' | '));
+  assert.equal(rows.some((text) => text.includes('Database work')), false, rows.join(' | '));
+
+  // Renaming a titled conversation starts from its title.
+  const rename = mounted.renderer.root.findAllByType('button')
+    .find((button) => button.props['aria-label'] === 'Rename: Postgres migration');
+  assert.ok(rename);
+  await act(async () => { rename.props.onClick(); });
+  const editor = mounted.renderer.root.findAllByType('input')
+    .find((input) => input.props['aria-label'] === 'Rename');
+  assert.equal(editor?.props.value, 'Postgres migration');
+  await unmount(mounted.renderer);
+});
+
 test('selecting the active picker row closes the menu', async () => {
   const runtime = new FakeSessionRuntime();
   runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', true)));
@@ -1304,21 +1363,15 @@ test('a paired browser falls back to its local transcript when the gateway has n
 
 test('a socket closed mid-turn stops the turn and reloads the transcript when it reopens', async () => {
   const runtime = new FakeSessionRuntime();
-  const mounted = await mountChat(runtime);
+  const mounted = await mountChat(runtime, true);
   await openSocket(runtime, 0);
   await settle();
   await act(async () => { mounted.context().sendMessage('hello'); });
   assert.equal(mounted.context().typing, true);
 
   // The session ends mid-turn (4401); the turn finishes on the server.
-  runtime.queueMessages('A', () => Promise.resolve({
-    session_id: 'A',
-    session_persistence: true,
-    messages: [
-      { role: 'user', content: 'hello', created_at: null },
-      { role: 'assistant', content: 'finished while away', created_at: null },
-    ],
-  }));
+  const answer = new Deferred<SessionMessagesResponse>();
+  runtime.queueMessages('A', () => answer.promise);
   const callsBefore = runtime.messageCalls.length;
   await act(async () => { runtime.sockets[0]!.emitClose(4401); });
   assert.equal(mounted.context().typing, false);
@@ -1326,10 +1379,17 @@ test('a socket closed mid-turn stops the turn and reloads the transcript when it
   assert.equal(mounted.context().error, null);
 
   // The client reconnects (after re-auth) and the transcript catches up.
+  const focusBefore = composerFocusCalls;
   await openSocket(runtime, 0);
   await settle();
   assert.equal(runtime.messageCalls.length, callsBefore + 1);
+  assert.equal(textarea(mounted.renderer).props.disabled, true);
+  assert.equal(composerFocusCalls, focusBefore, 'reconnect waits for the transcript before refocusing');
+
+  await act(async () => { answer.resolve(answered('hello', 'finished while away')); });
   assert.ok(mounted.context().messages.some((m) => m.content === 'finished while away'));
+  assert.equal(textarea(mounted.renderer).props.disabled, false);
+  assert.equal(composerFocusCalls - focusBefore, 1, 'focus returns once the answer arrives');
   await unmount(mounted.renderer);
 });
 
@@ -1375,7 +1435,7 @@ const stateCallsFor = (runtime: FakeSessionRuntime, id: string) =>
 
 test('a socket that reopens while its turn still runs shows the turn and loads the answer once it ends', async () => {
   const runtime = new FakeSessionRuntime();
-  const mounted = await mountChat(runtime);
+  const mounted = await mountChat(runtime, true);
   await openSocket(runtime, 0);
   await settle();
   await act(async () => { mounted.context().sendMessage('hello'); });
@@ -1385,13 +1445,15 @@ test('a socket that reopens while its turn still runs shows the turn and loads t
   // answer yet, and the state route still reports the turn running.
   runtime.queueMessages('A', () => Promise.resolve(messagesResponse('A', true)));
   runtime.queueStates('A', 'running', 'running', 'idle');
-  runtime.queueMessages('A', () => Promise.resolve(answered('hello', 'finished while away')));
+  const answer = new Deferred<SessionMessagesResponse>();
+  runtime.queueMessages('A', () => answer.promise);
   await act(async () => { runtime.sockets[0]!.emitClose(1006); });
   assert.equal(mounted.context().typing, false);
 
   mock.timers.enable({ apis: ['setTimeout'] });
   try {
     const messageCallsBefore = runtime.messageCalls.length;
+    const focusBefore = composerFocusCalls;
     await openSocket(runtime, 0);
     await flushPromises();
     assert.equal(mounted.context().hydrated, true);
@@ -1411,10 +1473,16 @@ test('a socket that reopens while its turn still runs shows the turn and loads t
     await advancePoll();
     assert.equal(mounted.context().typing, false);
     assert.equal(runtime.messageCalls.length, messageCallsBefore + 2);
+    assert.equal(textarea(mounted.renderer).props.disabled, true);
+    assert.equal(composerFocusCalls, focusBefore, 'focus waits while the finished turn loads');
+
+    await act(async () => { answer.resolve(answered('hello', 'finished while away')); });
     assert.ok(
       mounted.context().messages.some((m) => m.content === 'finished while away'),
       'the answer appears without a page reload',
     );
+    assert.equal(textarea(mounted.renderer).props.disabled, false);
+    assert.equal(composerFocusCalls - focusBefore, 1, 'focus returns once the answer arrives');
     // The prompt shows once, and the page never sent it again: the gateway
     // ran it once, so no tool action can repeat from this page.
     assert.equal(

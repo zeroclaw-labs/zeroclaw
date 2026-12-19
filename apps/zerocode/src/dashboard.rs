@@ -3,9 +3,9 @@ use std::time::Instant;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{List, ListItem, ListState, Paragraph, Wrap},
 };
 
 use std::sync::Arc;
@@ -28,6 +28,9 @@ const POLL_INTERVAL_SECS: u64 = 5;
 /// most-recent page only; the right-side detail pane shows the tail
 /// of the conversation. Long sessions never load the full history.
 const SESSION_MESSAGES_PAGE_SIZE: usize = 100;
+
+/// Width at which the overview can put its two short panels side by side.
+const OVERVIEW_TWO_COLUMN_MIN_WIDTH: u16 = 96;
 
 struct CronTriggerUpdate {
     job_id: String,
@@ -511,13 +514,9 @@ impl Dashboard {
         let mut spans = Vec::new();
         for (i, tab) in TABS.iter().enumerate() {
             if i > 0 {
-                spans.push(Span::styled(" \u{2502} ", theme::dim_style()));
+                spans.push(Span::raw(theme::TAB_GAP));
             }
-            let style = if *tab == self.tab {
-                theme::selected_style().add_modifier(Modifier::BOLD)
-            } else {
-                theme::body_style()
-            };
+            let style = theme::subtab_style(*tab == self.tab);
             spans.push(Span::styled(crate::i18n::t(tab.fluent_key()), style));
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -638,38 +637,37 @@ impl Dashboard {
         });
         let line_count =
             u16::try_from(status_lines.as_ref().map_or(1, Vec::len)).unwrap_or(u16::MAX);
-        // The status box comes first. On a short terminal it keeps all but
-        // three rows (the Agents box's borders and one agent) and scrolls
-        // instead of pushing its lower rows out of reach.
+        // Two readable columns instead of three stacked slabs: the sidebar data
+        // is short, so sharing a row keeps everything above the fold.
+        let two_column = area.width >= OVERVIEW_TWO_COLUMN_MIN_WIDTH && area.height >= 10;
+        // On compact screens both stacked lists need a heading and at
+        // least one visible row. Keep excess status lines scrollable.
+        let lower_min = if two_column { 3 } else { 6 };
         let status_height = line_count
             .saturating_add(2)
-            .min(area.height.saturating_sub(3).max(3));
-        let agents_height =
-            (4 + self.agents.len() as u16).min(area.height.saturating_sub(status_height));
-        let chunks = Layout::default()
+            .min(area.height.saturating_sub(lower_min).max(3));
+        let rows = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(status_height), // status box
-                Constraint::Length(agents_height), // agents
-                Constraint::Min(0),                // connected TUIs
-            ])
+            .constraints([Constraint::Length(status_height), Constraint::Min(0)])
             .split(area);
         let max_scroll = line_count.saturating_sub(status_height.saturating_sub(2));
         self.overview_scroll = self.overview_scroll.min(max_scroll);
-        self.overview_status_area = chunks[0];
+        self.overview_status_area = rows[0];
 
-        // Status box
-        let status_block = Block::default()
-            .title(Span::styled(" Status ", theme::title_style()))
-            .borders(Borders::ALL)
-            .border_style(theme::dim_style());
-        let inner = status_block.inner(chunks[0]);
-        frame.render_widget(status_block, chunks[0]);
+        let status_block = theme::panel_block("Status");
+        let inner = status_block.inner(rows[0]);
+        frame.render_widget(status_block, rows[0]);
 
         if let Some(lines) = status_lines {
             frame.render_widget(
                 Paragraph::new(lines).scroll((self.overview_scroll, 0)),
                 inner,
+            );
+            crate::widgets::render_scroll_track(
+                frame,
+                inner,
+                line_count.into(),
+                self.overview_scroll.into(),
             );
         } else {
             frame.render_widget(
@@ -681,33 +679,53 @@ impl Dashboard {
             );
         }
 
-        // Agents
-        let agents_block = Block::default()
-            .title(Span::styled(" Agents ", theme::title_style()))
-            .borders(Borders::ALL)
-            .border_style(theme::dim_style());
-        let agents_inner = agents_block.inner(chunks[1]);
-        self.overview_agents_area = chunks[1];
-        frame.render_widget(agents_block, chunks[1]);
+        let lower = if two_column {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(rows[1])
+        } else {
+            Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Fill(1), Constraint::Fill(1)])
+                .split(rows[1])
+        };
+        self.draw_overview_agents(frame, lower[0]);
+        self.draw_tuis_panel(frame, lower[1]);
+    }
+
+    fn draw_overview_agents(&mut self, frame: &mut ratatui::Frame, area: Rect) {
+        let block = theme::drawer_block("Agents");
+        let agents_inner = block.inner(area);
+        self.overview_agents_area = area;
+        frame.render_widget(block, area);
+
+        if self.agents.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    crate::i18n::t("zc-dashboard-no-agent"),
+                    theme::dim_style(),
+                )),
+                agents_inner,
+            );
+            return;
+        }
 
         let items: Vec<ListItem> = self
             .agents
             .iter()
             .map(|a| {
-                let status_style = if a.enabled {
-                    Style::default().fg(Color::Green)
+                let (dot, status_style) = if a.enabled {
+                    ("\u{25cf} ", theme::status_ready_style())
                 } else {
-                    theme::dim_style()
+                    ("\u{25cb} ", theme::dim_style())
                 };
                 ListItem::new(Line::from(vec![
-                    Span::styled(
-                        if a.enabled { "\u{25cf} " } else { "\u{25cb} " },
-                        status_style,
-                    ),
+                    Span::styled(dot, status_style),
                     Span::styled(&a.alias, theme::body_style()),
                     Span::styled(
                         format!(
-                            "  ({} live, {} persisted)",
+                            "  {} live · {} saved",
                             a.live_sessions, a.persisted_sessions
                         ),
                         theme::dim_style(),
@@ -717,19 +735,10 @@ impl Dashboard {
             .collect();
 
         frame.render_widget(List::new(items), agents_inner);
-
-        // Connected TUIs
-        self.draw_tuis_panel(frame, chunks[2]);
     }
 
     fn draw_tuis_panel(&self, frame: &mut ratatui::Frame, area: Rect) {
-        let block = Block::default()
-            .title(Span::styled(
-                format!(" Connected TUIs ({}) ", self.tuis.len()),
-                theme::title_style(),
-            ))
-            .borders(Borders::ALL)
-            .border_style(theme::dim_style());
+        let block = theme::panel_block(&format!("Connected TUIs ({})", self.tuis.len()));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -765,7 +774,7 @@ impl Dashboard {
                     String::new()
                 };
                 ListItem::new(Line::from(vec![
-                    Span::styled("\u{25cf} ", Style::default().fg(Color::Green)),
+                    Span::styled("\u{25cf} ", theme::success_style()),
                     Span::styled(&t.tui_id, id_style),
                     Span::styled(peer, theme::dim_style()),
                     Span::styled(you_marker, theme::accent_style()),
@@ -802,7 +811,14 @@ impl Dashboard {
 
     fn draw_session_list(&mut self, frame: &mut ratatui::Frame, area: Rect, filtered: &[usize]) {
         self.list_area = area;
-        let items: Vec<ListItem> = filtered
+        let title = if self.sessions_loaded {
+            format!("Sessions ({})", filtered.len())
+        } else {
+            "Sessions".to_string()
+        };
+        let block = theme::drawer_block(&title);
+        let avail = usize::from(block.inner(area).width);
+        let rows: Vec<(&str, &str, String, &str)> = filtered
             .iter()
             .map(|&i| {
                 let s = &self.sessions[i];
@@ -810,38 +826,84 @@ impl Dashboard {
                 let name = s
                     .name
                     .as_deref()
-                    .unwrap_or(&s.session_id[..8.min(s.session_id.len())]);
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("{agent:<12}"), theme::accent_style()),
-                    Span::styled(name, theme::body_style()),
-                    Span::styled(format!("  msgs:{} ", s.message_count), theme::dim_style()),
-                    Span::styled(&s.last_activity, theme::dim_style()),
-                ]))
+                    .unwrap_or_else(|| short_session_id(&s.session_id));
+                let msgs = format!("msgs:{}", s.message_count);
+                (agent, name, msgs, s.last_activity.as_str())
+            })
+            .collect();
+        let agent_nat = rows
+            .iter()
+            .map(|(a, _, _, _)| crate::display_width::display_width(a))
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let name_nat = rows
+            .iter()
+            .map(|(_, n, _, _)| crate::display_width::display_width(n))
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let msgs_nat = rows
+            .iter()
+            .map(|(_, _, m, _)| crate::display_width::display_width(m))
+            .max()
+            .unwrap_or(0);
+        let act_nat = rows
+            .iter()
+            .map(|(_, _, _, a)| crate::display_width::display_width(a))
+            .max()
+            .unwrap_or(0);
+
+        let gap = 2usize;
+        let show_activity = act_nat > 0 && avail >= 48;
+        let act_w = if show_activity {
+            act_nat.min(20).min(avail / 4)
+        } else {
+            0
+        };
+        let core_avail = if show_activity {
+            avail.saturating_sub(act_w + gap)
+        } else {
+            avail
+        };
+        let (name_w, agent_w, msgs_w) =
+            budget_three_columns(core_avail, gap, name_nat, agent_nat, msgs_nat.max(1));
+
+        let items: Vec<ListItem> = rows
+            .iter()
+            .map(|(agent, name, msgs, activity)| {
+                let mut spans = vec![
+                    Span::styled(fit_column(agent, agent_w), theme::accent_style()),
+                    Span::raw("  "),
+                    Span::styled(fit_column(name, name_w), theme::body_style()),
+                    Span::raw("  "),
+                ];
+                if show_activity {
+                    spans.push(Span::styled(fit_column(msgs, msgs_w), theme::dim_style()));
+                    spans.push(Span::raw("  "));
+                    spans.push(Span::styled(
+                        crate::widgets::truncate_to_width(activity, act_w),
+                        theme::dim_style(),
+                    ));
+                } else {
+                    spans.push(Span::styled(
+                        crate::widgets::truncate_to_width(msgs, msgs_w),
+                        theme::dim_style(),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect();
 
-        let title = if self.sessions_loaded {
-            format!(" Sessions ({}) ", filtered.len())
-        } else {
-            " Sessions ".to_string()
-        };
         let list = List::new(items)
-            .block(
-                Block::default()
-                    .title(Span::styled(title, theme::title_style()))
-                    .borders(Borders::ALL)
-                    .border_style(theme::dim_style()),
-            )
-            .highlight_style(theme::selected_style());
+            .block(block)
+            .highlight_style(theme::selected_bg_style());
 
-        frame.render_stateful_widget(list, area, &mut self.session_state);
+        crate::widgets::render_panel_list(frame, list, area, &mut self.session_state);
     }
 
-    fn draw_session_detail(&self, frame: &mut ratatui::Frame, area: Rect) {
-        let block = Block::default()
-            .title(Span::styled(" Session Detail ", theme::title_style()))
-            .borders(Borders::ALL)
-            .border_style(theme::dim_style());
+    fn draw_session_detail(&mut self, frame: &mut ratatui::Frame, area: Rect) {
+        let block = theme::panel_block("Session Detail");
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -931,10 +993,7 @@ impl Dashboard {
             )));
         }
 
-        let para = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((self.detail_scroll, 0));
-        frame.render_widget(para, inner);
+        crate::widgets::render_scrolled_lines(frame, inner, lines, &mut self.detail_scroll);
     }
 
     fn filtered_session_indices(&self) -> Vec<usize> {
@@ -975,32 +1034,65 @@ impl Dashboard {
 
     fn draw_agent_list(&mut self, frame: &mut ratatui::Frame, area: Rect, filtered: &[usize]) {
         self.list_area = area;
-        let items: Vec<ListItem> = filtered
+        let block = theme::drawer_block(&format!("Agents ({})", filtered.len()));
+        let avail = usize::from(block.inner(area).width).saturating_sub(2);
+        let enabled_label = crate::i18n::t("zc-dashboard-enabled");
+        let disabled_label = crate::i18n::t("zc-dashboard-disabled");
+        let rows: Vec<(&AgentStatusEntry, &str, String)> = filtered
             .iter()
             .map(|&i| {
                 let a = &self.agents[i];
-                let status_style = if a.enabled {
-                    Style::default().fg(Color::Green)
+                let state = if a.enabled {
+                    enabled_label.as_str()
                 } else {
-                    Style::default().fg(Color::Red)
+                    disabled_label.as_str()
+                };
+                let counts = format!(
+                    "live: {}, persisted: {}",
+                    a.live_sessions, a.persisted_sessions
+                );
+                (a, state, counts)
+            })
+            .collect();
+
+        let alias_nat = rows
+            .iter()
+            .map(|(a, _, _)| crate::display_width::display_width(&a.alias))
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let state_nat = rows
+            .iter()
+            .map(|(_, s, _)| crate::display_width::display_width(s))
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let counts_nat = rows
+            .iter()
+            .map(|(_, _, c)| crate::display_width::display_width(c))
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let (alias_w, state_w, counts_w) =
+            budget_three_columns(avail, 2, alias_nat, state_nat, counts_nat);
+
+        let items: Vec<ListItem> = rows
+            .iter()
+            .map(|(a, state, counts)| {
+                let status_style = if a.enabled {
+                    theme::success_style()
+                } else {
+                    theme::status_error_style()
                 };
                 let dot = if a.enabled { "\u{25cf}" } else { "\u{25cb}" };
                 ListItem::new(Line::from(vec![
                     Span::styled(format!("{dot} "), status_style),
-                    Span::styled(format!("{:<20}", a.alias), theme::body_style()),
+                    Span::styled(fit_column(&a.alias, alias_w), theme::body_style()),
+                    Span::raw("  "),
+                    Span::styled(fit_column(state, state_w), status_style),
+                    Span::raw("  "),
                     Span::styled(
-                        if a.enabled {
-                            crate::i18n::t("zc-dashboard-enabled")
-                        } else {
-                            crate::i18n::t("zc-dashboard-disabled")
-                        },
-                        status_style,
-                    ),
-                    Span::styled(
-                        format!(
-                            "  live: {}, persisted: {}",
-                            a.live_sessions, a.persisted_sessions
-                        ),
+                        crate::widgets::truncate_to_width(counts, counts_w),
                         theme::dim_style(),
                     ),
                 ]))
@@ -1008,26 +1100,15 @@ impl Dashboard {
             .collect();
 
         let list = List::new(items)
-            .block(
-                Block::default()
-                    .title(Span::styled(
-                        format!(" Agents ({}) ", filtered.len()),
-                        theme::title_style(),
-                    ))
-                    .borders(Borders::ALL)
-                    .border_style(theme::dim_style()),
-            )
-            .highlight_style(theme::selected_style());
+            .block(block)
+            .highlight_style(theme::selected_bg_style());
 
-        frame.render_stateful_widget(list, area, &mut self.agent_state);
+        crate::widgets::render_panel_list(frame, list, area, &mut self.agent_state);
     }
 
     fn draw_agent_detail(&mut self, frame: &mut ratatui::Frame, area: Rect) {
         self.agent_alias_rename_area = None;
-        let block = Block::default()
-            .title(Span::styled(" Agent Detail ", theme::title_style()))
-            .borders(Borders::ALL)
-            .border_style(theme::dim_style());
+        let block = theme::panel_block("Agent Detail");
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -1043,9 +1124,6 @@ impl Dashboard {
         };
 
         let a = &self.agents[idx];
-        if self.detail_scroll == 0 && inner.height > 0 {
-            self.agent_alias_rename_area = Some(Rect::new(inner.x, inner.y, inner.width, 1));
-        }
         let mut lines = vec![
             detail_action_line(
                 &crate::i18n::t("zc-dashboard-detail-alias"),
@@ -1094,10 +1172,10 @@ impl Dashboard {
             }
         }
 
-        let para = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((self.detail_scroll, 0));
-        frame.render_widget(para, inner);
+        crate::widgets::render_scrolled_lines(frame, inner, lines, &mut self.detail_scroll);
+        if self.detail_scroll == 0 && inner.height > 0 {
+            self.agent_alias_rename_area = Some(Rect::new(inner.x, inner.y, inner.width, 1));
+        }
     }
 
     fn filtered_agent_indices(&self) -> Vec<usize> {
@@ -1127,10 +1205,7 @@ impl Dashboard {
     fn draw_memories(&mut self, frame: &mut ratatui::Frame, area: Rect) {
         // Show error state when memory backend is unavailable.
         if let Some(ref err) = self.memory_error {
-            let block = Block::default()
-                .title(Span::styled(" Memories ", theme::title_style()))
-                .borders(Borders::ALL)
-                .border_style(theme::dim_style());
+            let block = theme::panel_block("Memories");
             let inner = block.inner(area);
             frame.render_widget(block, area);
             frame.render_widget(
@@ -1164,15 +1239,48 @@ impl Dashboard {
 
     fn draw_memory_list(&mut self, frame: &mut ratatui::Frame, area: Rect, filtered: &[usize]) {
         self.list_area = area;
+        let block = theme::drawer_block(&format!("Memories ({})", filtered.len()));
+        let avail = usize::from(block.inner(area).width);
+        let cat_nat = filtered
+            .iter()
+            .map(|&i| crate::display_width::display_width(&self.memories[i].category))
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let key_nat = filtered
+            .iter()
+            .map(|&i| crate::display_width::display_width(&self.memories[i].key))
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let content_nat = filtered
+            .iter()
+            .map(|&i| {
+                let first = self.memories[i]
+                    .content
+                    .lines()
+                    .next()
+                    .unwrap_or(&self.memories[i].content);
+                crate::display_width::display_width(first)
+            })
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let (key_w, cat_w, content_w) =
+            budget_three_columns(avail, 2, key_nat, cat_nat, content_nat);
+
         let items: Vec<ListItem> = filtered
             .iter()
             .map(|&i| {
                 let m = &self.memories[i];
+                let preview = m.content.lines().next().unwrap_or(&m.content);
                 ListItem::new(Line::from(vec![
-                    Span::styled(format!("{:<14}", m.category), theme::accent_style()),
-                    Span::styled(&m.key, theme::body_style()),
+                    Span::styled(fit_column(&m.category, cat_w), theme::accent_style()),
+                    Span::raw("  "),
+                    Span::styled(fit_column(&m.key, key_w), theme::body_style()),
+                    Span::raw("  "),
                     Span::styled(
-                        format!("  {}", truncate(&m.content, 40)),
+                        crate::widgets::truncate_to_width(preview, content_w),
                         theme::dim_style(),
                     ),
                 ]))
@@ -1180,25 +1288,14 @@ impl Dashboard {
             .collect();
 
         let list = List::new(items)
-            .block(
-                Block::default()
-                    .title(Span::styled(
-                        format!(" Memories ({}) ", filtered.len()),
-                        theme::title_style(),
-                    ))
-                    .borders(Borders::ALL)
-                    .border_style(theme::dim_style()),
-            )
-            .highlight_style(theme::selected_style());
+            .block(block)
+            .highlight_style(theme::selected_bg_style());
 
-        frame.render_stateful_widget(list, area, &mut self.memory_state);
+        crate::widgets::render_panel_list(frame, list, area, &mut self.memory_state);
     }
 
-    fn draw_memory_detail(&self, frame: &mut ratatui::Frame, area: Rect) {
-        let block = Block::default()
-            .title(Span::styled(" Memory Detail ", theme::title_style()))
-            .borders(Borders::ALL)
-            .border_style(theme::dim_style());
+    fn draw_memory_detail(&mut self, frame: &mut ratatui::Frame, area: Rect) {
+        let block = theme::panel_block("Memory Detail");
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -1253,10 +1350,7 @@ impl Dashboard {
             lines.push(Line::from(Span::styled(l.to_string(), theme::body_style())));
         }
 
-        let para = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((self.detail_scroll, 0));
-        frame.render_widget(para, inner);
+        crate::widgets::render_scrolled_lines(frame, inner, lines, &mut self.detail_scroll);
     }
 
     fn filtered_memory_indices(&self) -> Vec<usize> {
@@ -1285,15 +1379,12 @@ impl Dashboard {
     // ── Health tab ───────────────────────────────────────────────
 
     fn draw_health(
-        &self,
+        &mut self,
         frame: &mut ratatui::Frame,
         area: Rect,
         health: Option<&serde_json::Value>,
     ) {
-        let block = Block::default()
-            .title(Span::styled(" Health ", theme::title_style()))
-            .borders(Borders::ALL)
-            .border_style(theme::dim_style());
+        let block = theme::panel_block("Health");
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -1365,6 +1456,13 @@ impl Dashboard {
                     crate::i18n::t("zc-dashboard-section-components"),
                     theme::heading_style(),
                 )));
+                let comp_w = components
+                    .keys()
+                    .map(|name| crate::display_width::display_width(name))
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(2)
+                    .max(24);
                 for (name, val) in components {
                     let status = val
                         .as_object()
@@ -1372,9 +1470,9 @@ impl Dashboard {
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown");
                     let style = match status {
-                        "healthy" | "ok" => Style::default().fg(Color::Green),
+                        "healthy" | "ok" => theme::success_style(),
                         "degraded" => theme::warn_style(),
-                        _ => Style::default().fg(Color::Red),
+                        _ => theme::status_error_style(),
                     };
                     let dot = match status {
                         "healthy" | "ok" => "\u{25cf}",
@@ -1382,7 +1480,7 @@ impl Dashboard {
                     };
                     lines.push(Line::from(vec![
                         Span::styled(format!("  {dot} "), style),
-                        Span::styled(format!("{name:<24}"), theme::body_style()),
+                        Span::styled(padded_status_label(name, comp_w), theme::body_style()),
                         Span::styled(status, style),
                     ]));
                 }
@@ -1441,19 +1539,13 @@ impl Dashboard {
             }
         }
 
-        let para = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((self.health_scroll, 0));
-        frame.render_widget(para, inner);
+        crate::widgets::render_scrolled_lines(frame, inner, lines, &mut self.health_scroll);
     }
 
     // ── Cost tab ─────────────────────────────────────────────────
 
-    fn draw_cost(&self, frame: &mut ratatui::Frame, area: Rect) {
-        let block = Block::default()
-            .title(Span::styled(" Cost ", theme::title_style()))
-            .borders(Borders::ALL)
-            .border_style(theme::dim_style());
+    fn draw_cost(&mut self, frame: &mut ratatui::Frame, area: Rect) {
+        let block = theme::panel_block("Cost");
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -1576,9 +1668,19 @@ impl Dashboard {
                     .partial_cmp(&a.cost_usd)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+            let model_w = models
+                .iter()
+                .map(|m| crate::display_width::display_width(&m.model))
+                .max()
+                .unwrap_or(0)
+                .saturating_add(2)
+                .max(36);
             for m in models {
                 lines.push(Line::from(vec![
-                    Span::styled(format!("  {:<36}", m.model), theme::body_style()),
+                    Span::styled(
+                        format!("  {}", padded_status_label(&m.model, model_w)),
+                        theme::body_style(),
+                    ),
                     Span::styled(format!("${:.6}", m.cost_usd), theme::accent_style()),
                     Span::styled(
                         format!(
@@ -1604,9 +1706,19 @@ impl Dashboard {
                     .partial_cmp(&a.cost_usd)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+            let agent_w = agents
+                .iter()
+                .map(|a| crate::display_width::display_width(&a.agent_alias))
+                .max()
+                .unwrap_or(0)
+                .saturating_add(2)
+                .max(20);
             for a in agents {
                 lines.push(Line::from(vec![
-                    Span::styled(format!("  {:<20}", a.agent_alias), theme::body_style()),
+                    Span::styled(
+                        format!("  {}", padded_status_label(&a.agent_alias, agent_w)),
+                        theme::body_style(),
+                    ),
                     Span::styled(format!("${:.6}", a.cost_usd), theme::accent_style()),
                     Span::styled(
                         format!(
@@ -1620,10 +1732,7 @@ impl Dashboard {
             }
         }
 
-        let para = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((self.cost_scroll, 0));
-        frame.render_widget(para, inner);
+        crate::widgets::render_scrolled_lines(frame, inner, lines, &mut self.cost_scroll);
     }
 
     // ── Cron tab ─────────────────────────────────────────────────
@@ -1651,51 +1760,192 @@ impl Dashboard {
 
     fn draw_cron_list(&mut self, frame: &mut ratatui::Frame, area: Rect, filtered: &[usize]) {
         self.list_area = area;
-        let items: Vec<ListItem> = filtered
+        let block = theme::drawer_block(&format!("Cron Jobs ({})", filtered.len()));
+        let avail = usize::from(block.inner(area).width).saturating_sub(2);
+        let gap = 2usize;
+
+        struct CronRow<'a> {
+            enabled: bool,
+            label: &'a str,
+            agent: &'a str,
+            sched: String,
+            status: Option<&'a str>,
+            next: Option<String>,
+            preview: Option<&'a str>,
+        }
+
+        let rows: Vec<CronRow<'_>> = filtered
             .iter()
             .map(|&i| {
                 let j = &self.cron_jobs[i];
-                let status_style = if j.enabled {
-                    Style::default().fg(Color::Green)
-                } else {
-                    theme::dim_style()
-                };
-                let dot = if j.enabled { "\u{25cf}" } else { "\u{25cb}" };
                 let label = j.name.as_deref().unwrap_or(&j.id);
                 let sched = match &j.schedule {
                     CronSchedule::Cron { expr, .. } => expr.clone(),
                     CronSchedule::At { at } => format!("at {at}"),
                     CronSchedule::Every { every_ms } => format!("every {}s", every_ms / 1000),
                 };
-                ListItem::new(Line::from(vec![
+                let status = j
+                    .last_status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let next = (!j.next_run.trim().is_empty()).then(|| format!("next {}", j.next_run));
+                let preview = if !j.command.trim().is_empty() {
+                    j.command.lines().next().map(str::trim)
+                } else {
+                    j.prompt
+                        .as_deref()
+                        .and_then(|p| p.lines().next())
+                        .map(str::trim)
+                }
+                .filter(|s| !s.is_empty());
+                CronRow {
+                    enabled: j.enabled,
+                    label,
+                    agent: &j.agent_alias,
+                    sched,
+                    status,
+                    next,
+                    preview,
+                }
+            })
+            .collect();
+
+        let label_nat = rows
+            .iter()
+            .map(|r| crate::display_width::display_width(r.label))
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let agent_nat = rows
+            .iter()
+            .map(|r| crate::display_width::display_width(r.agent))
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let sched_nat = rows
+            .iter()
+            .map(|r| crate::display_width::display_width(&r.sched))
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let status_nat = rows
+            .iter()
+            .filter_map(|r| r.status)
+            .map(crate::display_width::display_width)
+            .max()
+            .unwrap_or(0);
+        let next_nat = rows
+            .iter()
+            .filter_map(|r| r.next.as_deref())
+            .map(crate::display_width::display_width)
+            .max()
+            .unwrap_or(0);
+        let has_preview = rows.iter().any(|r| r.preview.is_some());
+
+        let label_cap = if avail >= 80 && (status_nat > 0 || next_nat > 0) {
+            (avail * 45 / 100).max(28)
+        } else {
+            avail
+        };
+        let (label_w, agent_w, sched_w) =
+            budget_three_columns(avail, gap, label_nat.min(label_cap), agent_nat, sched_nat);
+        let mut used = label_w + gap + agent_w + gap + sched_w;
+
+        let status_w = if status_nat > 0 && avail.saturating_sub(used) >= gap + status_nat {
+            used += gap + status_nat;
+            status_nat
+        } else {
+            0
+        };
+        let next_w = if next_nat > 0 && avail.saturating_sub(used) >= gap + 12.min(next_nat) {
+            let w = next_nat.min(avail.saturating_sub(used + gap));
+            used += gap + w;
+            w
+        } else {
+            0
+        };
+        let preview_w = if has_preview && avail.saturating_sub(used) >= gap + 16 {
+            avail.saturating_sub(used + gap)
+        } else {
+            0
+        };
+
+        let items: Vec<ListItem> = rows
+            .iter()
+            .map(|r| {
+                let status_style = if r.enabled {
+                    theme::success_style()
+                } else {
+                    theme::dim_style()
+                };
+                let dot = if r.enabled { "\u{25cf}" } else { "\u{25cb}" };
+                let has_tail = status_w > 0 || next_w > 0 || preview_w > 0;
+                let mut spans = vec![
                     Span::styled(format!("{dot} "), status_style),
-                    Span::styled(format!("{label:<20}"), theme::body_style()),
-                    Span::styled(format!("{:<12}", j.agent_alias), theme::accent_style()),
-                    Span::styled(sched, theme::dim_style()),
-                ]))
+                    Span::styled(fit_column(r.label, label_w), theme::body_style()),
+                    Span::raw("  "),
+                    Span::styled(fit_column(r.agent, agent_w), theme::accent_style()),
+                    Span::raw("  "),
+                    Span::styled(
+                        if has_tail {
+                            fit_column(&r.sched, sched_w)
+                        } else {
+                            crate::widgets::truncate_to_width(&r.sched, sched_w)
+                        },
+                        theme::dim_style(),
+                    ),
+                ];
+                if status_w > 0 {
+                    let has_after_status = next_w > 0 || preview_w > 0;
+                    let (text, style) = match r.status {
+                        Some(st) => (st, cron_run_status_style(st)),
+                        None => ("\u{2014}", theme::dim_style()),
+                    };
+                    spans.push(Span::raw("  "));
+                    spans.push(Span::styled(
+                        if has_after_status {
+                            fit_column(text, status_w)
+                        } else {
+                            crate::widgets::truncate_to_width(text, status_w)
+                        },
+                        style,
+                    ));
+                }
+                if next_w > 0 {
+                    let text = r.next.as_deref().unwrap_or("\u{2014}");
+                    spans.push(Span::raw("  "));
+                    spans.push(Span::styled(
+                        if preview_w > 0 {
+                            fit_column(text, next_w)
+                        } else {
+                            crate::widgets::truncate_to_width(text, next_w)
+                        },
+                        theme::dim_style(),
+                    ));
+                }
+                if preview_w > 0
+                    && let Some(preview) = r.preview
+                {
+                    spans.push(Span::raw("  "));
+                    spans.push(Span::styled(
+                        crate::widgets::truncate_to_width(preview, preview_w),
+                        theme::dim_style(),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect();
 
         let list = List::new(items)
-            .block(
-                Block::default()
-                    .title(Span::styled(
-                        format!(" Cron Jobs ({}) ", filtered.len()),
-                        theme::title_style(),
-                    ))
-                    .borders(Borders::ALL)
-                    .border_style(theme::dim_style()),
-            )
-            .highlight_style(theme::selected_style());
+            .block(block)
+            .highlight_style(theme::selected_bg_style());
 
-        frame.render_stateful_widget(list, area, &mut self.cron_state);
+        crate::widgets::render_panel_list(frame, list, area, &mut self.cron_state);
     }
 
-    fn draw_cron_detail(&self, frame: &mut ratatui::Frame, area: Rect) {
-        let block = Block::default()
-            .title(Span::styled(" Cron Detail ", theme::title_style()))
-            .borders(Borders::ALL)
-            .border_style(theme::dim_style());
+    fn draw_cron_detail(&mut self, frame: &mut ratatui::Frame, area: Rect) {
+        let block = theme::panel_block("Cron Detail");
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -1720,40 +1970,46 @@ impl Dashboard {
             CronSchedule::Every { every_ms } => format!("every: {}s", every_ms / 1000),
         };
 
-        let mut lines = vec![
-            detail_line("ID", &j.id),
-            detail_line(
-                &crate::i18n::t("zc-dashboard-detail-name"),
-                j.name.as_deref().unwrap_or("\u{2014}"),
+        let mut lines = aligned_detail_lines(&[
+            ("ID".to_string(), j.id.clone()),
+            (
+                crate::i18n::t("zc-dashboard-detail-name"),
+                j.name.as_deref().unwrap_or("\u{2014}").to_string(),
             ),
-            detail_line(&crate::i18n::t("zc-dashboard-detail-agent"), &j.agent_alias),
-            detail_line(
-                &crate::i18n::t("zc-dashboard-detail-enabled"),
-                &if j.enabled {
+            (
+                crate::i18n::t("zc-dashboard-detail-agent"),
+                j.agent_alias.clone(),
+            ),
+            (
+                crate::i18n::t("zc-dashboard-detail-enabled"),
+                if j.enabled {
                     crate::i18n::t("zc-dashboard-yes")
                 } else {
                     crate::i18n::t("zc-dashboard-no")
                 },
             ),
-            detail_line(&crate::i18n::t("zc-dashboard-detail-schedule"), &sched_str),
-            detail_line(
-                &crate::i18n::t("zc-dashboard-detail-created"),
-                &j.created_at,
+            (crate::i18n::t("zc-dashboard-detail-schedule"), sched_str),
+            (
+                crate::i18n::t("zc-dashboard-detail-created"),
+                j.created_at.clone(),
             ),
-            detail_line(&crate::i18n::t("zc-dashboard-detail-next-run"), &j.next_run),
-            detail_line(
-                &crate::i18n::t("zc-dashboard-detail-last-run"),
-                j.last_run.as_deref().unwrap_or("\u{2014}"),
+            (
+                crate::i18n::t("zc-dashboard-detail-next-run"),
+                j.next_run.clone(),
             ),
-            detail_line(
-                &crate::i18n::t("zc-dashboard-detail-last-status"),
-                j.last_status.as_deref().unwrap_or("\u{2014}"),
+            (
+                crate::i18n::t("zc-dashboard-detail-last-run"),
+                j.last_run.as_deref().unwrap_or("\u{2014}").to_string(),
             ),
-            detail_line(
-                &crate::i18n::t("zc-dashboard-actions"),
-                &self.cron_action_hint(),
+            (
+                crate::i18n::t("zc-dashboard-detail-last-status"),
+                j.last_status.as_deref().unwrap_or("\u{2014}").to_string(),
             ),
-        ];
+            (
+                crate::i18n::t("zc-dashboard-actions"),
+                self.cron_action_hint(),
+            ),
+        ]);
 
         if !j.command.is_empty() {
             lines.push(Line::from(""));
@@ -1822,14 +2078,28 @@ impl Dashboard {
                 theme::dim_style(),
             )));
         } else {
+            let pending_status = crate::i18n::t("zc-dashboard-run-pending-status");
+            let status_w = self
+                .cron_runs
+                .iter()
+                .map(|r| crate::display_width::display_width(&r.status))
+                .chain(
+                    (self.cron_trigger_inflight_job_id.as_deref() == Some(j.id.as_str()))
+                        .then(|| crate::display_width::display_width(&pending_status)),
+                )
+                .max()
+                .unwrap_or(0)
+                .max(8);
+            let output_max = usize::from(inner.width).saturating_sub(2).max(96);
             if self.cron_trigger_inflight_job_id.as_deref() == Some(j.id.as_str()) {
                 lines.push(Line::from(vec![
                     Span::styled("#... ", theme::dim_style()),
-                    Span::styled(format!("{} ", truncate(&j.id, 24)), theme::dim_style()),
+                    Span::styled(format!("{}  ", truncate(&j.id, 24)), theme::dim_style()),
                     Span::styled(
-                        format!("{:<10}", crate::i18n::t("zc-dashboard-run-pending-status")),
+                        padded_status_label(&pending_status, status_w),
                         theme::warn_style(),
                     ),
+                    Span::raw("  "),
                     Span::styled(
                         format!(
                             "{}  {}",
@@ -1854,10 +2124,11 @@ impl Dashboard {
                 lines.push(Line::from(vec![
                     Span::styled(format!("#{} ", run.id), theme::dim_style()),
                     Span::styled(
-                        format!("{} ", truncate(&run.job_id, 24)),
+                        format!("{}  ", truncate(&run.job_id, 24)),
                         theme::dim_style(),
                     ),
-                    Span::styled(format!("{:<10}", run.status), status_style),
+                    Span::styled(padded_status_label(&run.status, status_w), status_style),
+                    Span::raw("  "),
                     Span::styled(
                         format!("{}  {}", run_window, format_duration_ms(run.duration_ms)),
                         theme::dim_style(),
@@ -1866,7 +2137,7 @@ impl Dashboard {
                 if let Some(output) = run.output.as_deref().filter(|s| !s.trim().is_empty()) {
                     for l in output.lines().take(3) {
                         lines.push(Line::from(Span::styled(
-                            format!("  {}", truncate(l, 96)),
+                            format!("  {}", crate::widgets::truncate_to_width(l, output_max)),
                             theme::body_style(),
                         )));
                     }
@@ -1874,10 +2145,7 @@ impl Dashboard {
             }
         }
 
-        let para = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((self.detail_scroll, 0));
-        frame.render_widget(para, inner);
+        crate::widgets::render_scrolled_lines(frame, inner, lines, &mut self.detail_scroll);
     }
 
     fn filtered_cron_indices(&self) -> Vec<usize> {
@@ -2437,8 +2705,8 @@ impl Dashboard {
                 }
 
                 if self.tab == Tab::Overview
-                    && mouse::in_rect(col, row, self.overview_agents_area)
-                    && let Some(idx) = mouse::list_click_index(
+                    && let Some(idx) = mouse::panel_list_click_index(
+                        col,
                         row,
                         self.overview_agents_area,
                         0,
@@ -2457,7 +2725,13 @@ impl Dashboard {
                     .map(|t| crate::i18n::t(t.fluent_key()))
                     .collect();
                 let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-                if let Some(idx) = mouse::tab_click_index(col, row, self.tab_area, &label_refs, 3) {
+                if let Some(idx) = mouse::tab_click_index(
+                    col,
+                    row,
+                    self.tab_area,
+                    &label_refs,
+                    theme::TAB_GAP.len(),
+                ) {
                     self.set_tab(TABS[idx]);
                     return;
                 }
@@ -2468,7 +2742,7 @@ impl Dashboard {
                     let list_area = self.list_area;
                     let state = self.active_list_state_mut();
                     if let Some(idx) =
-                        mouse::list_click_index(row, list_area, state.offset(), count)
+                        mouse::panel_list_click_index(col, row, list_area, state.offset(), count)
                     {
                         state.select(Some(idx));
                         if self.detail_open {
@@ -2745,18 +3019,73 @@ impl crate::widgets::HelpContext for Dashboard {
 // ── Helpers ──────────────────────────────────────────────────────
 
 fn detail_line(label: &str, value: &str) -> Line<'static> {
-    let pad = 12usize.saturating_sub(label.len());
+    let width = crate::display_width::display_width(label)
+        .saturating_add(1)
+        .max(12);
     Line::from(vec![
-        Span::styled(format!("{label}{}", " ".repeat(pad)), theme::dim_style()),
+        Span::styled(padded_status_label(label, width), theme::dim_style()),
         Span::styled(value.to_string(), theme::body_style()),
     ])
 }
 
+fn aligned_detail_lines(rows: &[(String, String)]) -> Vec<Line<'static>> {
+    let width = rows
+        .iter()
+        .map(|(label, _)| crate::display_width::display_width(label))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(2)
+        .max(12);
+    rows.iter()
+        .map(|(label, value)| {
+            Line::from(vec![
+                Span::styled(padded_status_label(label, width), theme::dim_style()),
+                Span::styled(value.clone(), theme::body_style()),
+            ])
+        })
+        .collect()
+}
+
+/// Truncate to `width` display cells and right-pad with spaces to the exact
+/// same column width so tabular rows stay vertically aligned without collisions.
+fn fit_column(text: &str, width: usize) -> String {
+    let truncated = crate::widgets::truncate_to_width(text, width);
+    padded_status_label(&truncated, width)
+}
+
+/// Allocate display-cell widths across three tabular columns separated by `gap`
+/// spaces. The first column is the main, identifying one (job name, session
+/// name, agent alias, memory key): it always keeps its full natural width when
+/// the budget allows, and shrinks only after the secondary columns have been
+/// squeezed. When the budget is too tight to hold all three, the secondary
+/// columns drop out first so the main column stays visible.
+fn budget_three_columns(
+    avail: usize,
+    gap: usize,
+    nat_main: usize,
+    nat_b: usize,
+    nat_c: usize,
+) -> (usize, usize, usize) {
+    let budget = avail.saturating_sub(gap.saturating_mul(2));
+    if nat_main + nat_b + nat_c <= budget {
+        return (nat_main, nat_b, nat_c);
+    }
+    // Keep the main column at its full natural width, truncated only to the
+    // budget. The secondary columns split whatever is left and are allowed to
+    // drop to zero, never starving the main column.
+    let main = nat_main.min(budget);
+    let mut remaining = budget - main;
+    let b = nat_b.min(remaining);
+    remaining = remaining.saturating_sub(b);
+    let c = nat_c.min(remaining);
+    (main, b, c)
+}
+
 fn cron_run_status_style(status: &str) -> Style {
     if status.eq_ignore_ascii_case("ok") || status.eq_ignore_ascii_case("success") {
-        Style::default().fg(Color::Green)
+        theme::success_style()
     } else if status.eq_ignore_ascii_case("error") || status.eq_ignore_ascii_case("failed") {
-        theme::error_style()
+        theme::status_error_style()
     } else if status.eq_ignore_ascii_case("degraded") || status.eq_ignore_ascii_case("warning") {
         theme::warn_style()
     } else {
@@ -2778,13 +3107,9 @@ fn format_duration_ms(duration_ms: Option<i64>) -> String {
 }
 
 fn detail_action_line(label: &str, value: &str, action: &str) -> Line<'static> {
-    let pad = 12usize.saturating_sub(label.len());
-    Line::from(vec![
-        Span::styled(format!("{label}{}", " ".repeat(pad)), theme::dim_style()),
-        Span::styled(value.to_string(), theme::body_style()),
-        Span::styled("  ", theme::dim_style()),
-        Span::styled(format!("[{action}]"), theme::dim_style()),
-    ])
+    let mut line = detail_line(label, value);
+    line.push_span(Span::styled(format!("  [{action}]"), theme::dim_style()));
+    line
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -2795,6 +3120,17 @@ fn truncate(s: &str, max: usize) -> String {
     } else {
         first_line.to_string()
     }
+}
+
+/// The first eight characters of a session id, the label of an unnamed
+/// session. Session ids can hold non-ASCII text (sender names, ids chosen by
+/// a gateway client), so the cut is on a character boundary.
+fn short_session_id(session_id: &str) -> &str {
+    session_id
+        .char_indices()
+        .nth(8)
+        .and_then(|(end, _)| session_id.get(..end))
+        .unwrap_or(session_id)
 }
 
 fn format_relative_time(epoch_secs: i64) -> String {
@@ -3659,6 +3995,56 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn dashboard_tabs_match_visible_labels_and_leave_gaps_inert() {
+        use crossterm::event::MouseButton;
+        use ratatui::{Terminal, backend::TestBackend};
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let rpc = Arc::new(RpcClient::with_rpc(Arc::new(
+            crate::jsonrpc::RpcOutbound::new(tx),
+        )));
+        let mut dashboard = Dashboard::new(rpc, "local", false);
+        let area = Rect::new(3, 1, 120, 18);
+        let mut terminal = Terminal::new(TestBackend::new(128, 20)).unwrap();
+        let click = |column| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        for tab in TABS {
+            terminal
+                .draw(|frame| dashboard.draw(frame, area, None, None, None, None, None, None, &[]))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let row: String = (area.x..area.right())
+                .map(|x| buffer[(x, area.y)].symbol())
+                .collect();
+            let label = crate::i18n::t(tab.fluent_key());
+            let prefix = row.split_once(&label).expect("visible tab").0;
+            let x = area.x + crate::display_width::display_width(prefix) as u16;
+            if x > area.x {
+                assert!(prefix.ends_with("   "));
+                let before = dashboard.tab;
+                dashboard.handle_mouse(click(x - 1), area);
+                assert!(dashboard.tab == before);
+            }
+            dashboard.handle_mouse(click(x), area);
+            assert!(dashboard.tab == tab, "wrong tab for {label}");
+        }
+    }
+
+    #[test]
+    fn detail_labels_use_display_cells_and_leave_a_gap() {
+        assert_eq!(
+            detail_line("Persisted Sessions", "14").to_string(),
+            "Persisted Sessions 14"
+        );
+        let row = detail_action_line("配置", "value", "edit").to_string();
+        let (label, _) = row.split_once("value").unwrap();
+        assert_eq!(crate::display_width::display_width(label), 12);
+    }
+
     #[test]
     fn cost_period_windows_start_at_utc_midnight_like_the_tracker() {
         use chrono::TimeZone;
@@ -3720,6 +4106,57 @@ mod tests {
         assert!(dashboard.agents.is_empty());
         assert!(!dashboard.sessions_loaded);
         assert!(!dashboard.detail_open);
+    }
+
+    #[tokio::test]
+    async fn session_list_shortens_non_ascii_session_ids_without_panicking() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel(1);
+        let rpc = Arc::new(RpcClient::with_rpc(Arc::new(
+            crate::jsonrpc::RpcOutbound::new(writer_tx),
+        )));
+        let mut dashboard = Dashboard::new(rpc, "local:/daemon.sock", false);
+        for (session_id, name) in [
+            ("email_jörg_example_com", None),
+            ("テスト-session", Some("my session")),
+            ("abcdefghijkl", None),
+        ] {
+            dashboard.sessions.push(SessionEntry {
+                session_id: session_id.to_string(),
+                session_key: session_id.to_string(),
+                created_at: String::new(),
+                last_activity: String::new(),
+                message_count: 1,
+                agent_alias: None,
+                channel_id: None,
+                name: name.map(str::to_string),
+            });
+        }
+        dashboard.sessions_loaded = true;
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                dashboard.draw_session_list(frame, area, &[0, 1, 2]);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let screen = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // The name column is as wide as the longest name, so the shortened
+        // ids are padded to it.
+        assert!(screen.contains("email_jö    msgs:1"), "{screen}");
+        assert!(screen.contains("my session  msgs:1"), "{screen}");
+        assert!(screen.contains("abcdefgh    msgs:1"), "{screen}");
     }
 
     #[tokio::test]
@@ -4500,10 +4937,146 @@ mod tests {
     }
 
     #[test]
+    fn short_session_id_keeps_eight_characters_on_a_char_boundary() {
+        assert_eq!(short_session_id("abcdefghijkl"), "abcdefgh");
+        assert_eq!(short_session_id("abc"), "abc");
+        assert_eq!(short_session_id(""), "");
+        assert_eq!(short_session_id("email_jörg_example_com"), "email_jö");
+        assert_eq!(short_session_id("テスト-session"), "テスト-sess");
+    }
+
+    #[test]
     fn format_duration_ms_scales_units() {
         assert_eq!(format_duration_ms(None), "-");
         assert_eq!(format_duration_ms(Some(42)), "42ms");
         assert_eq!(format_duration_ms(Some(1_500)), "1.5s");
         assert_eq!(format_duration_ms(Some(90_000)), "1.5m");
+    }
+
+    #[test]
+    fn budget_three_columns_keeps_full_width_when_everything_fits() {
+        assert_eq!(budget_three_columns(60, 2, 20, 14, 12), (20, 14, 12));
+    }
+
+    #[test]
+    fn budget_three_columns_shrinks_secondary_columns_first() {
+        // 24 avail minus two 2-cell gaps leaves a 20-cell budget. The main
+        // column keeps its full budget while the secondary columns drop out.
+        assert_eq!(budget_three_columns(24, 2, 24, 14, 12), (20, 0, 0));
+        // The main column wins even when it is the one that exceeds the budget.
+        assert_eq!(
+            budget_three_columns(18, 2, 20, 8, 4),
+            (14, 0, 0),
+            "main column stays visible; secondary columns drop first"
+        );
+    }
+
+    #[test]
+    fn budget_three_columns_keeps_main_column_space_on_micro_budgets() {
+        // The 40-column-detail case: 12 cells left after the insets, marker
+        // and gaps. The main column must not be erased even though every
+        // secondary column has a natural width.
+        assert_eq!(budget_three_columns(16, 2, 12, 8, 4), (12, 0, 0));
+        // Truly tiny budgets keep a truncated main column rather than
+        // starving it to zero.
+        assert_eq!(budget_three_columns(6, 2, 6, 4, 4).0, 2);
+        assert_eq!(budget_three_columns(0, 2, 5, 4, 3), (0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn cron_list_uses_wide_terminal_with_aligned_columns_and_no_collisions() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel(1);
+        let rpc = Arc::new(RpcClient::with_rpc(Arc::new(
+            crate::jsonrpc::RpcOutbound::new(writer_tx),
+        )));
+        let mut dashboard = Dashboard::new(rpc, "local:/daemon.sock", false);
+        dashboard.cron_jobs = vec![
+            CronJobEntry {
+                id: "job-1".into(),
+                schedule: CronSchedule::Cron {
+                    expr: "0 2 * * *".into(),
+                    tz: Some("UTC".into()),
+                },
+                command: "./scripts/nightly-backup.sh --verify".into(),
+                prompt: None,
+                name: Some("nightly-workspace-cleanup-audit".into()),
+                agent_alias: "ops-assistant".into(),
+                enabled: true,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                next_run: "2026-12-15T02:00:00Z".into(),
+                last_run: Some("2026-12-14T02:00:00Z".into()),
+                last_status: Some("ok".into()),
+                last_output: None,
+            },
+            CronJobEntry {
+                id: "job-2".into(),
+                schedule: CronSchedule::Every { every_ms: 300_000 },
+                command: String::new(),
+                prompt: Some("Summarize open alerts".into()),
+                name: Some("alerts".into()),
+                agent_alias: "default".into(),
+                enabled: false,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                next_run: "2026-12-14T12:05:00Z".into(),
+                last_run: Some("2026-12-14T12:00:00Z".into()),
+                last_status: Some("error".into()),
+                last_output: None,
+            },
+        ];
+
+        let mut wide = Terminal::new(TestBackend::new(160, 8)).unwrap();
+        wide.draw(|frame| dashboard.draw_cron(frame, frame.area()))
+            .unwrap();
+        let buf = wide.backend().buffer();
+        let row_str =
+            |y: u16| -> String { (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect() };
+        let row0 = row_str(1);
+        let row1 = row_str(2);
+
+        // Wide terminal keeps the long name (>20) and long agent (>12) intact with
+        // explicit gaps, aligned columns, and extra status/next/preview columns.
+        assert!(row0.contains("nightly-workspace-cleanup-audit  ops-assistant  0 2 * * *"));
+        assert!(row0.contains("ok"));
+        assert!(row0.contains("next 2026-12-15T02:00:00Z"));
+        assert!(row0.contains("./scripts/nightly-backup.sh --verify"));
+        assert!(row1.contains("Summarize open alerts"));
+
+        let col_of = |row: &str, needle: &str| -> Option<usize> {
+            row.find(needle)
+                .map(|idx| crate::display_width::display_width(&row[..idx]))
+        };
+
+        // Columns align vertically across rows by display column.
+        assert_eq!(col_of(&row0, "ops-assistant"), col_of(&row1, "default"));
+        assert_eq!(col_of(&row0, "0 2 * * *"), col_of(&row1, "every 300s"));
+        assert_eq!(col_of(&row0, "ok"), col_of(&row1, "error"));
+        assert_eq!(
+            col_of(&row0, "next 2026-12-15T02:00:00Z"),
+            col_of(&row1, "next 2026-12-14T12:05:00Z")
+        );
+
+        // Narrow terminal still keeps columns aligned and never collides.
+        let mut narrow = Terminal::new(TestBackend::new(50, 8)).unwrap();
+        narrow
+            .draw(|frame| dashboard.draw_cron(frame, frame.area()))
+            .unwrap();
+        let nbuf = narrow.backend().buffer();
+        let nrow_str = |y: u16| -> String {
+            (0..nbuf.area.width)
+                .map(|x| nbuf[(x, y)].symbol())
+                .collect()
+        };
+        let nrow0 = nrow_str(1);
+        let nrow1 = nrow_str(2);
+        // Narrow terminal keeps the main (name) column visible and drops the
+        // optional tail columns first: both rows still name their job and keep
+        // the agent column vertically aligned.
+        assert!(nrow0.contains("nightly-workspace-cleanup-audit"));
+        assert!(nrow1.contains("alerts"));
+        let leading_col = col_of(&nrow0, "ops-").expect("narrow agent column rendered");
+        assert_eq!(Some(leading_col), col_of(&nrow1, "default"));
+        assert!(!nrow0.contains("next "));
     }
 }

@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import select
+import signal
 import subprocess
 import sys
 import time
@@ -32,6 +33,28 @@ def find_project_root() -> Path:
     return current
 
 
+def first_tool_matches(tool, arguments, skill):
+    if not isinstance(tool, str) or not tool:
+        raise ValueError("Claude CLI emitted a tool call without a name")
+    if tool not in ("Skill", "Read"):
+        return False
+    field = "skill" if tool == "Skill" else "file_path"
+    target = arguments.get(field) if isinstance(arguments, dict) else None
+    if not isinstance(target, str) or not target:
+        raise ValueError(f"Claude CLI emitted a {tool} call without {field}")
+    return skill in target
+
+
+def finish_observed_choice(process, matches):
+    # A complete first tool choice is the observation. Stop before executing
+    # further work. If the CLI already exited on its own, honor its failure.
+    process.kill()
+    status = process.wait()
+    if status not in (0, -signal.SIGKILL):
+        raise RuntimeError(f"Claude CLI exited with status {status}")
+    return matches
+
+
 def run_single_query(
     query: str,
     skill_name: str,
@@ -44,9 +67,8 @@ def run_single_query(
 
     Creates a command file in .claude/commands/ so it appears in Claude's
     available_skills list, then runs `claude -p` with the raw query.
-    Uses --include-partial-messages to detect triggering early from
-    stream events (content_block_start) rather than waiting for the
-    full assistant message, which only arrives after tool execution.
+    A complete first tool choice ends the trial early. Without a tool choice,
+    a negative observation requires a successful final result and process exit.
     """
     unique_id = uuid.uuid4().hex[:8]
     clean_name = f"{skill_name}-skill-{unique_id}"
@@ -90,32 +112,26 @@ def run_single_query(
             env=env,
         )
 
-        triggered = False
-        start_time = time.time()
-        buffer = ""
+        deadline = time.monotonic() + timeout
+        completed = False
+        buffer = b""
         # Track state for stream event detection
         pending_tool_name = None
+        initial_input = None
         accumulated_json = ""
 
         try:
-            while time.time() - start_time < timeout:
-                if process.poll() is not None:
-                    remaining = process.stdout.read()
-                    if remaining:
-                        buffer += remaining.decode("utf-8", errors="replace")
-                    break
-
-                ready, _, _ = select.select([process.stdout], [], [], 1.0)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Claude CLI trial timed out")
+                ready, _, _ = select.select([process.stdout], [], [], remaining)
                 if not ready:
-                    continue
-
+                    raise TimeoutError("Claude CLI trial timed out")
                 chunk = os.read(process.stdout.fileno(), 8192)
-                if not chunk:
-                    break
-                buffer += chunk.decode("utf-8", errors="replace")
-
-                while "\n" in buffer:
-                    line, buffer = buffer.split("\n", 1)
+                buffer += chunk if chunk else b"\n"
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
                     line = line.strip()
                     if not line:
                         continue
@@ -123,7 +139,7 @@ def run_single_query(
                     try:
                         event = json.loads(line)
                     except json.JSONDecodeError:
-                        continue
+                        raise ValueError("invalid Claude CLI stream JSON")
 
                     # Early detection via stream events
                     if event.get("type") == "stream_event":
@@ -136,22 +152,21 @@ def run_single_query(
                                 tool_name = cb.get("name", "")
                                 if tool_name in ("Skill", "Read"):
                                     pending_tool_name = tool_name
+                                    initial_input = cb.get("input")
                                     accumulated_json = ""
                                 else:
-                                    return False
+                                    matches = first_tool_matches(tool_name, None, clean_name)
+                                    return finish_observed_choice(process, matches)
 
                         elif se_type == "content_block_delta" and pending_tool_name:
                             delta = se.get("delta", {})
                             if delta.get("type") == "input_json_delta":
                                 accumulated_json += delta.get("partial_json", "")
-                                if clean_name in accumulated_json:
-                                    return True
 
-                        elif se_type in ("content_block_stop", "message_stop"):
-                            if pending_tool_name:
-                                return clean_name in accumulated_json
-                            if se_type == "message_stop":
-                                return False
+                        elif se_type == "content_block_stop" and pending_tool_name:
+                            arguments = json.loads(accumulated_json) if accumulated_json else initial_input
+                            matches = first_tool_matches(pending_tool_name, arguments, clean_name)
+                            return finish_observed_choice(process, matches)
 
                     # Fallback: full assistant message
                     elif event.get("type") == "assistant":
@@ -161,21 +176,30 @@ def run_single_query(
                                 continue
                             tool_name = content_item.get("name", "")
                             tool_input = content_item.get("input", {})
-                            if tool_name == "Skill" and clean_name in tool_input.get("skill", ""):
-                                triggered = True
-                            elif tool_name == "Read" and clean_name in tool_input.get("file_path", ""):
-                                triggered = True
-                            return triggered
+                            matches = first_tool_matches(tool_name, tool_input, clean_name)
+                            return finish_observed_choice(process, matches)
 
                     elif event.get("type") == "result":
-                        return triggered
+                        if event.get("is_error") or event.get("subtype") != "success":
+                            raise RuntimeError("Claude CLI reported an unsuccessful result")
+                        completed = True
+
+                if not chunk:
+                    break
+
+            status = process.wait(timeout=max(0, deadline - time.monotonic()))
+            if status != 0:
+                raise RuntimeError(f"Claude CLI exited with status {status}")
+            if not completed:
+                raise RuntimeError("Claude CLI exited without a successful result event")
         finally:
             # Clean up process on any exit path (return, exception, timeout)
             if process.poll() is None:
                 process.kill()
                 process.wait()
+            process.stdout.close()
 
-        return triggered
+        return False
     finally:
         if command_file.exists():
             command_file.unlink()
@@ -193,7 +217,10 @@ def run_eval(
     model: str | None = None,
 ) -> dict:
     """Run the full eval set and return results."""
+    if not eval_set or runs_per_query < 1:
+        raise ValueError("at least one query and one trial per query are required")
     results = []
+    errors = {}
 
     with ProcessPoolExecutor(max_workers=num_workers) as executor:
         future_to_info = {}
@@ -222,13 +249,16 @@ def run_eval(
                 query_triggers[query].append(future.result())
             except Exception as e:
                 print(f"Warning: query failed: {e}", file=sys.stderr)
-                query_triggers[query].append(False)
+                errors.setdefault(query, []).append(str(e))
 
     for query, triggers in query_triggers.items():
         item = query_items[query]
-        trigger_rate = sum(triggers) / len(triggers)
+        execution_errors = errors.get(query, [])
+        trigger_rate = sum(triggers) / len(triggers) if triggers else None
         should_trigger = item["should_trigger"]
-        if should_trigger:
+        if execution_errors:
+            did_pass = None
+        elif should_trigger:
             did_pass = trigger_rate >= trigger_threshold
         else:
             did_pass = trigger_rate < trigger_threshold
@@ -237,7 +267,9 @@ def run_eval(
             "should_trigger": should_trigger,
             "trigger_rate": trigger_rate,
             "triggers": sum(triggers),
-            "runs": len(triggers),
+            "runs": len(triggers) + len(execution_errors),
+            "valid_runs": len(triggers),
+            "execution_errors": execution_errors,
             "pass": did_pass,
         })
 
@@ -251,7 +283,8 @@ def run_eval(
         "summary": {
             "total": total,
             "passed": passed,
-            "failed": total - passed,
+            "failed": sum(r["pass"] is False for r in results),
+            "errored": len(errors),
         },
     }
 
@@ -299,11 +332,16 @@ def main():
         summary = output["summary"]
         print(f"Results: {summary['passed']}/{summary['total']} passed", file=sys.stderr)
         for r in output["results"]:
+            if r["execution_errors"]:
+                print(f"  [ERROR] {r['valid_runs']}/{r['runs']} valid trials: {r['query'][:70]}", file=sys.stderr)
+                continue
             status = "PASS" if r["pass"] else "FAIL"
-            rate_str = f"{r['triggers']}/{r['runs']}"
+            rate_str = f"{r['triggers']}/{r['valid_runs']}"
             print(f"  [{status}] rate={rate_str} expected={r['should_trigger']}: {r['query'][:70]}", file=sys.stderr)
 
     print(json.dumps(output, indent=2))
+    if output["summary"]["errored"]:
+        sys.exit(2)
 
 
 if __name__ == "__main__":
