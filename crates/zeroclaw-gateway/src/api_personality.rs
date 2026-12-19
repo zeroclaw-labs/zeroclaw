@@ -126,12 +126,7 @@ fn truncate_to_chars(content: &str, max: usize) -> (String, bool) {
     if content.chars().count() <= max {
         return (content.to_string(), false);
     }
-    let cut = content
-        .char_indices()
-        .nth(max)
-        .map(|(idx, _)| &content[..idx])
-        .unwrap_or(content);
-    (cut.to_string(), true)
+    (content.chars().take(max).collect(), true)
 }
 
 // ── Handlers ────────────────────────────────────────────────────────

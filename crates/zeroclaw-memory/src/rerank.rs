@@ -201,7 +201,15 @@ fn recency_factor(entry: &MemoryEntry) -> f64 {
     (-age_days / crate::decay::DEFAULT_HALF_LIFE_DAYS * std::f64::consts::LN_2).exp()
 }
 
-fn mmr_rerank(mut candidates: Vec<MemoryEntry>, lambda: f64) -> Vec<MemoryEntry> {
+fn mmr_rerank(candidates: Vec<MemoryEntry>, lambda: f64) -> Vec<MemoryEntry> {
+    mmr_rerank_by(candidates, lambda, lexical_similarity)
+}
+
+fn mmr_rerank_by(
+    candidates: Vec<MemoryEntry>,
+    lambda: f64,
+    mut similarity: impl FnMut(&str, &str) -> f64,
+) -> Vec<MemoryEntry> {
     if candidates.len() <= 1 {
         return candidates;
     }
@@ -213,19 +221,23 @@ fn mmr_rerank(mut candidates: Vec<MemoryEntry>, lambda: f64) -> Vec<MemoryEntry>
     // head is the most relevant candidate). Without this, a diversity-only
     // endpoint (`lambda = 0`) has every candidate tie at redundancy 0 on the
     // first pass, and `max_by` would return the last, least-relevant item.
-    selected.push(candidates.remove(0));
+    // Keep each maximum with its candidate as earlier picks leave the pool.
+    let mut remaining: Vec<_> = candidates
+        .into_iter()
+        .map(|candidate| (candidate, 0.0_f64))
+        .collect();
+    let mut best_index = 0;
 
-    while !candidates.is_empty() {
-        let best_index = candidates
-            .iter()
+    while !remaining.is_empty() {
+        let (picked, _) = remaining.remove(best_index);
+        best_index = remaining
+            .iter_mut()
             .enumerate()
-            .map(|(index, candidate)| {
+            .map(|(index, (candidate, redundancy))| {
                 let relevance = candidate.score.unwrap_or(0.0);
-                let redundancy = selected
-                    .iter()
-                    .map(|selected| lexical_similarity(&candidate.content, &selected.content))
-                    .fold(0.0_f64, f64::max);
-                let mmr_score = lambda * relevance - (1.0 - lambda) * redundancy;
+                // Only the new pick can increase redundancy. Compare each pair once.
+                *redundancy = redundancy.max(similarity(&candidate.content, &picked.content));
+                let mmr_score = lambda * relevance - (1.0 - lambda) * *redundancy;
                 (index, mmr_score)
             })
             .max_by(|(_, left), (_, right)| {
@@ -234,7 +246,7 @@ fn mmr_rerank(mut candidates: Vec<MemoryEntry>, lambda: f64) -> Vec<MemoryEntry>
             .map(|(index, _)| index)
             .unwrap_or(0);
 
-        selected.push(candidates.remove(best_index));
+        selected.push(picked);
     }
 
     selected
@@ -574,6 +586,42 @@ mod tests {
         );
 
         assert_eq!(results[0].key, "leader");
+    }
+
+    #[test]
+    fn mmr_redundancy_compares_each_pair_at_most_once() {
+        for n in [32, 64] {
+            let candidates = (0..n)
+                .map(|i| entry(&i.to_string(), &format!("topic{i}"), 0.5, 0.0))
+                .collect();
+            let mut comparisons = 0;
+            let ranked = mmr_rerank_by(candidates, 0.7, |a, b| {
+                comparisons += 1;
+                lexical_similarity(a, b)
+            });
+            assert_eq!(ranked.len(), n);
+            let pairs = n * (n - 1) / 2;
+            assert!(
+                comparisons <= pairs,
+                "{n} items: {comparisons} comparisons for {pairs} pairs"
+            );
+        }
+    }
+
+    #[test]
+    fn mmr_redundancy_keeps_the_maximum_from_earlier_selections() {
+        let ranked = mmr_rerank(
+            vec![
+                entry("leader", "red apple", 1.0, 0.0),
+                entry("related", "red orange", 0.9, 0.0),
+                entry("sky", "blue sky", 0.8, 0.0),
+                entry("grass", "green grass", 0.7, 0.0),
+            ],
+            0.5,
+        );
+        // After choosing sky, related must still pay its overlap with leader.
+        let keys: Vec<_> = ranked.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["leader", "sky", "grass", "related"]);
     }
 
     /// Relevance-only endpoint: `lambda = 1` collapses MMR to pure relevance
