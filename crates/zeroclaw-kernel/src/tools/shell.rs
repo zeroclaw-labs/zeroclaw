@@ -385,8 +385,13 @@ impl Tool for ShellTool {
             cmd.env("PATH", android_child_path(tui_path, &ambient));
         }
 
-        let mut result =
-            run_shell_command(cmd, self.timeout_secs, self.security.shell_max_memory_mb).await;
+        let mut result = capture_shell_command(
+            cmd,
+            self.timeout_secs,
+            self.security.shell_max_memory_mb,
+            Some(command),
+        )
+        .await;
 
         // The command ran inside an ephemeral workspace: any files it wrote are
         // invisible on the host and discarded at session end
@@ -407,9 +412,85 @@ impl Tool for ShellTool {
 /// bounded independently of the child's resident-memory threshold.
 #[doc(hidden)]
 pub async fn run_shell_command(
+    cmd: tokio::process::Command,
+    timeout_secs: u64,
+    memory_mb: u64,
+) -> ToolResult {
+    capture_shell_command(cmd, timeout_secs, memory_mb, None).await
+}
+
+/// Runner counts for SOP bindings. Never infer command success from output.
+fn test_summary(command: &str, stdout: &str, stderr: &str) -> Option<serde_json::Value> {
+    use throng_engine::detect::{parse_jest_counts, parse_pytest_counts, strip_ansi};
+    if command.contains([';', '|', '&', '\n', '`', '$']) {
+        return None;
+    }
+    let mut words = command.split_whitespace();
+    let runner = match words.next()? {
+        "cargo" if words.next()? == "test" => "cargo test",
+        "python" | "python3" if words.next()? == "-m" => words.next()?,
+        "npx" | "pnpm" | "yarn" | "bunx" => words.next()?,
+        name => name,
+    };
+    if !matches!(runner, "pytest" | "jest" | "vitest" | "cargo test") {
+        return None;
+    }
+    let parse = |stream: &str| {
+        let plain = strip_ansi(stream);
+        // Each Cargo target emits its own libtest summary. Sum those with
+        // checked arithmetic. JS and pytest emit one final suite summary.
+        if runner == "cargo test" {
+            let mut total = throng_engine::rust::TestCounts::default();
+            let mut found = false;
+            for line in plain
+                .lines()
+                .filter(|line| line.trim_start().starts_with("test result: "))
+            {
+                if !line.contains(" passed;") || !line.contains(" failed;") {
+                    return None;
+                }
+                let c = throng_engine::rust::parse_test_counts(line)?;
+                total.passed = total.passed.checked_add(c.passed)?;
+                total.failed = total.failed.checked_add(c.failed)?;
+                total.ignored = total.ignored.checked_add(c.ignored)?;
+                total.filtered = total.filtered.checked_add(c.filtered)?;
+                found = true;
+            }
+            return found.then_some(total);
+        }
+        plain.lines().rev().find_map(|line| {
+            // Bound the number and size of fields before summing untrusted
+            // output in the parser's u32 counters.
+            if line.len() > 512
+                || line
+                    .as_bytes()
+                    .windows(8)
+                    .any(|w| w.iter().all(u8::is_ascii_digit))
+            {
+                return None;
+            }
+            if runner == "pytest" {
+                parse_pytest_counts(line)
+            } else {
+                parse_jest_counts(line)
+            }
+        })
+    };
+    let counts = match (parse(stdout), parse(stderr)) {
+        (Some(c), None) | (None, Some(c)) => c,
+        _ => return None,
+    };
+    Some(json!({"test_summary": {
+        "runner": runner, "passed": counts.passed, "failed": counts.failed,
+        "ignored": counts.ignored, "filtered": counts.filtered,
+    }}))
+}
+
+async fn capture_shell_command(
     mut cmd: tokio::process::Command,
     timeout_secs: u64,
     memory_mb: u64,
+    command: Option<&str>,
 ) -> ToolResult {
     // A process group alone still inherits the daemon's controlling terminal.
     // A new session detaches it and gives ChildGroupGuard the same child-owned PGID.
@@ -473,13 +554,24 @@ pub async fn run_shell_command(
             // copy into the model-visible text.
             let used_stdout_as_error =
                 !success && stderr.trim_end().is_empty() && !stdout.trim_end().is_empty();
+            let mut output = if used_stdout_as_error {
+                ToolOutput::default()
+            } else {
+                ToolOutput::text(stdout.clone())
+            };
+            if stdout_capture.complete
+                && stderr_capture.complete
+                && !stdout_capture.truncated
+                && !stderr_capture.truncated
+                && stdout.len() <= MAX_OUTPUT_BYTES
+                && stderr.len() <= MAX_OUTPUT_BYTES
+                && let Some(data) = command.and_then(|cmd| test_summary(cmd, &stdout, &stderr))
+            {
+                output = ToolOutput::json_with_text(data, output.into_string());
+            }
             return ToolResult {
                 success,
-                output: if used_stdout_as_error {
-                    ToolOutput::default()
-                } else {
-                    stdout.clone().into()
-                },
+                output,
                 error: if success {
                     if stderr.is_empty() {
                         None
@@ -808,6 +900,92 @@ mod tests {
                 Poll::Ready(Err(std::io::Error::other("injected read failure")))
             }
         }
+    }
+
+    #[test]
+    fn test_summary_aggregates_cargo_targets_without_wrapping() {
+        let one = "test result: ok. 2 passed; 0 failed; 1 ignored; 0 filtered out";
+        let two = "test result: FAILED. 1 passed; 1 failed; 0 ignored; 1 filtered out";
+        let log = format!("{one}\n{two}");
+        let data = test_summary("cargo test --workspace", &log, "").unwrap();
+        assert_eq!(
+            data["test_summary"],
+            json!({
+                "runner": "cargo test", "passed": 3, "failed": 1, "ignored": 1, "filtered": 1
+            })
+        );
+        assert!(
+            test_summary(
+                "cargo test",
+                &log.replace("2 passed", "4294967295 passed"),
+                ""
+            )
+            .is_none()
+        );
+        assert!(test_summary("cargo build", &log, "").is_none());
+    }
+
+    #[test]
+    fn test_summary_accepts_colored_js_runners_on_either_stream() {
+        let jest = test_summary("npx jest", "", "Tests: 1 failed, 4 passed, 5 total").unwrap();
+        assert_eq!(jest["test_summary"]["failed"], 1);
+        let vitest = test_summary(
+            "pnpm vitest run",
+            "Tests  \x1b[32m4 passed\x1b[0m | 2 skipped (6)",
+            "",
+        )
+        .unwrap();
+        assert_eq!(vitest["test_summary"]["passed"], 4);
+        assert_eq!(vitest["test_summary"]["ignored"], 2);
+    }
+
+    #[test]
+    fn test_summary_rejects_ambiguous_output_and_unrelated_commands() {
+        let summary = "1 failed in 1s";
+        assert!(test_summary("echo pytest", summary, "").is_none());
+        assert!(test_summary("pytest && pytest", summary, "").is_none());
+        assert!(test_summary("pytest", summary, summary).is_none());
+        assert!(test_summary("pytest", "no tests collected", "").is_none());
+        assert!(test_summary("pytest", "4294967295 passed, 1 passed in 1s", "").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_summary_preserves_display_and_ordinary_command_wire_shape() {
+        for command in ["pytest", "echo test"] {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", "echo '2 passed in 0.12s'"]);
+            let result = capture_shell_command(cmd, 10, 0, Some(command)).await;
+            assert!(result.success);
+            assert_eq!(result.output.as_str(), "2 passed in 0.12s\n");
+            let wire = serde_json::to_value(&result.output).unwrap();
+            if command == "pytest" {
+                assert_eq!(wire["data"]["test_summary"]["passed"], 2);
+                assert_eq!(wire["text"], result.output.as_str());
+            } else {
+                assert!(wire.is_string());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_summary_survives_stdout_becoming_failure_detail() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            "echo '1 failed, 2 passed, 3 deselected in 0.12s'; exit 1",
+        ]);
+        let result = capture_shell_command(cmd, 10, 0, Some("python -m pytest")).await;
+        assert!(!result.success);
+        assert!(result.output.is_empty());
+        assert!(result.error.unwrap().contains("1 failed, 2 passed"));
+        assert_eq!(
+            result.output.data().unwrap()["test_summary"],
+            json!({
+                "runner": "pytest", "failed": 1, "passed": 2, "ignored": 0, "filtered": 3
+            })
+        );
     }
 
     #[tokio::test]
