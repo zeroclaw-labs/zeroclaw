@@ -1,5 +1,6 @@
 mod autom;
 mod parallel;
+mod searchapi;
 mod sofya;
 
 use super::web_search_provider_routing::{
@@ -205,20 +206,22 @@ impl SerplyConfigParseFailure {
 /// Serply (Google web results, requires API key), Parallel (keyless), Keenable
 /// (keyless public endpoint; an optional API key lifts rate limits), Firecrawl
 /// (requires API key), Autom (Google, Google News, Bing, Brave, DuckDuckGo
-/// or Yahoo results, requires API key), and Sofya (requires API key).
+/// or Yahoo results, requires API key), Sofya (requires API key), and SearchApi
+/// (Google web results, requires API key).
 ///
 /// API keys are resolved lazily at execution time: if the boot-time key
 /// is missing or still encrypted, the tool re-reads `config.toml`, decrypts the
 /// corresponding `[web_search]` field, and uses the result. This ensures that
 /// keys set or rotated after boot, and encrypted keys, are correctly picked up.
-/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, Autom and Sofya keys have no boot-time snapshot at all: they
+/// The Bocha, AnySearch, Serply, Keenable, Firecrawl, Autom, Sofya and SearchApi keys have no boot-time snapshot at all: they
 /// are always resolved from `config.toml` at use time, so their canonical
 /// `[web_search]` fields stay the single source of truth and rotation/removal
 /// takes effect without a restart. The exception is a schema-mirror env
 /// override (`ZEROCLAW_web_search__anysearch_api_key`,
 /// `ZEROCLAW_web_search__serply_api_key`, `ZEROCLAW_web_search__keenable_api_key`,
 /// `ZEROCLAW_web_search__firecrawl_api_key`,
-/// `ZEROCLAW_web_search__autom_api_key`, `ZEROCLAW_web_search__sofya_api_key`):
+/// `ZEROCLAW_web_search__autom_api_key`, `ZEROCLAW_web_search__sofya_api_key`,
+/// `ZEROCLAW_web_search__searchapi_api_key`):
 /// the loader applies it to the
 /// in-memory `Config` only, so the runtime hands the effective value to the
 /// tool and the resolver uses it instead of the on-disk field for the lifetime
@@ -277,6 +280,10 @@ pub struct WebSearchTool {
     /// is applied by the config loader, with the same three states as
     /// `firecrawl_api_key_override`.
     sofya_api_key_override: Option<Option<String>>,
+    /// Effective SearchApi credential when `ZEROCLAW_web_search__searchapi_api_key`
+    /// is applied by the config loader, with the same states as
+    /// `firecrawl_api_key_override`.
+    searchapi_api_key_override: Option<Option<String>>,
 }
 
 impl WebSearchTool {
@@ -305,6 +312,7 @@ impl WebSearchTool {
             autom_api_key_override: None,
             autom_engine_override: None,
             sofya_api_key_override: None,
+            searchapi_api_key_override: None,
         }
     }
 
@@ -386,6 +394,7 @@ impl WebSearchTool {
             autom_api_key_override: None,
             autom_engine_override: None,
             sofya_api_key_override: None,
+            searchapi_api_key_override: None,
         }
     }
 
@@ -2382,7 +2391,7 @@ fn cap_provider_error(message: &str) -> String {
 }
 
 /// Header line for a rendered result list. Shared so the echoed query is
-/// bounded — and the wording stays identical — across all ten providers.
+/// bounded — and the wording stays identical — across all fourteen providers.
 fn results_header(query: &str, provider: &str) -> String {
     format!(
         "Search results for: {} (via {provider})",
@@ -2392,7 +2401,7 @@ fn results_header(query: &str, provider: &str) -> String {
 
 /// The reply every provider returns when a search matched nothing.
 ///
-/// One shared function rather than ten copies: this path returns before
+/// One shared function rather than fourteen copies: this path returns before
 /// [`render_results`], so it is the only place the echoed query is bounded at
 /// all, and a per-provider copy would be a per-provider chance to forget.
 fn no_results_message(query: &str) -> String {
@@ -2403,7 +2412,7 @@ fn no_results_message(query: &str) -> String {
 /// [`MAX_TOTAL_OUTPUT_CHARS`].
 ///
 /// Trimming happens at whole-result granularity so the model never receives a
-/// result cut off mid-field. Shared by all ten provider parsers — the cap must
+/// result cut off mid-field. Shared by all fourteen provider parsers — the cap must
 /// not depend on which provider answered.
 ///
 /// Every block line is flattened with [`single_line`] here, for the same
@@ -2902,6 +2911,7 @@ impl Tool for WebSearchTool {
             WebSearchProviderRoute::Firecrawl => self.search_firecrawl(query).await?,
             WebSearchProviderRoute::Autom => self.search_autom(query).await?,
             WebSearchProviderRoute::Sofya => self.search_sofya(query).await?,
+            WebSearchProviderRoute::SearchApi => self.search_searchapi(query).await?,
         };
 
         Ok(ToolResult {
@@ -3983,6 +3993,7 @@ mod tests {
             autom_api_key_override: None,
             autom_engine_override: None,
             sofya_api_key_override: None,
+            searchapi_api_key_override: None,
         };
         let url = tool.resolve_searxng_instance_url().unwrap();
         assert_eq!(url, "https://searx.example.com");
@@ -8258,6 +8269,7 @@ searxng_instance_url = "https://searx.example"
 autom_api_key = "autom-from-disk"
 autom_engine = "bing"
 sofya_api_key = "sofya-from-disk"
+searchapi_api_key = "searchapi-from-disk"
 "#;
 
     /// Run every resolver that re-reads `config_path`, with no boot-time
@@ -8292,6 +8304,7 @@ sofya_api_key = "sofya-from-disk"
             ("searxng", required(tool.resolve_searxng_instance_url())),
             ("autom", required(tool.resolve_autom_engine_and_key())),
             ("sofya", required(tool.resolve_sofya_api_key())),
+            ("searchapi", required(tool.resolve_searchapi_api_key())),
         ]
     }
 
