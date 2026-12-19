@@ -18209,6 +18209,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                     .filter(|(_, ns)| ns.enabled)
                     .map(|(alias, ns)| (alias.clone(), ns.private_key.clone(), ns.relays.clone()))
                     .collect();
+                let nostr_data_dir = config.data_dir.clone();
                 for (alias, private_key, relays) in nostr_jobs {
                     let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
                         let cfg_arc = config_arc.clone();
@@ -18219,7 +18220,9 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
                         display_name: "Nostr",
                         alias: Some(alias.clone()),
                         channel: Arc::new(
-                            NostrChannel::new(&private_key, relays, alias, peer_resolver).await?,
+                            NostrChannel::new(&private_key, relays, alias, peer_resolver)
+                                .await?
+                                .with_data_dir(nostr_data_dir.clone()),
                         ),
                     });
                 }
