@@ -21952,6 +21952,7 @@ mod tests {
                 sender: tx,
                 destination: "777".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
@@ -21989,6 +21990,7 @@ mod tests {
                 sender: tx,
                 destination: "777".to_string(),
                 tool_name: "shell".to_string(),
+                offered_actions: None,
             },
         );
 
