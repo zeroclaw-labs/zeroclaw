@@ -723,6 +723,8 @@ pub async fn run_with_authority(
     DaemonExit,
     Option<crate::live_config_authority::ConfigOwnershipGuard>,
 )> {
+    crate::install_default_ports();
+
     let config = live_config_authority.snapshot_config();
     let initial_backoff = config.reliability.channel_initial_backoff_secs.max(1);
     let max_backoff = config
@@ -2825,7 +2827,7 @@ async fn run_heartbeat_worker(
                             while end > 0 && !output.is_char_boundary(end) {
                                 end -= 1;
                             }
-                            &output[..end]
+                            output.get(..end).unwrap_or_default()
                         } else {
                             &output
                         };
@@ -3138,7 +3140,7 @@ fn load_heartbeat_session_context(config: &Config) -> Option<String> {
                 .take_while(|&i| i <= 500)
                 .last()
                 .unwrap_or(0);
-            format!("{}…", &msg.content[..truncate_at])
+            format!("{}…", msg.content.get(..truncate_at).unwrap_or_default())
         } else {
             msg.content.clone()
         };
@@ -8075,10 +8077,12 @@ mod tests {
                 "operator".to_string(),
             )]),
             interactive_clients: vec![client_id.to_string()],
+            device_refresh: true,
             ..zeroclaw_config::schema::OidcConfig::default()
         }
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn device_refresh_reconciles_before_transports_start_and_only_claims_refresher_when_wss_enabled()
      {
@@ -8090,6 +8094,7 @@ mod tests {
         };
         use std::sync::Arc;
 
+        let _broadcast_guard = hold_broadcast_hooks().await;
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp);
         config.secrets.encrypt = true;
@@ -8315,9 +8320,11 @@ mod tests {
         assert_eq!(exit2, DaemonExit::Reload);
     }
 
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn device_refresh_reconciliation_failure_stops_daemon_before_starting_transports() {
         use std::sync::Arc;
+        let _broadcast_guard = hold_broadcast_hooks().await;
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp);
         std::fs::create_dir_all(config.data_dir.join("tls")).unwrap();
