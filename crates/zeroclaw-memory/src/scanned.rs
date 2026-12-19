@@ -236,8 +236,9 @@ impl<M: Memory> ScannedMemory<M> {
         let enforcer = PolicyEnforcer::new(&self.policy);
         // SQLite, Postgres and Lucid's local SQLite store upsert by owner and key.
         // An unscoped lookup could credit another agent's row. Only SQLite
-        // reports scope counts at preflight. Its transaction also checks the
-        // final counts for writes through Lucid. Postgres has neither check.
+        // reports scope counts at preflight. SQLite rechecks the active row
+        // under the write lock, including local writes through Lucid. Only
+        // scopes that grow need a free slot. Postgres has neither count check.
         let existing = if (enforcer.limits_namespaces() || enforcer.limits_categories())
             && !enforcer.is_read_only(namespace)
             && self.inner.upserts_by_owner_and_key()
@@ -831,9 +832,73 @@ mod tests {
         Ok(())
     }
 
+    async fn check_lowered_quota(
+        scope: Option<PrincipalScope>,
+        namespace_limit: usize,
+        category_limit: usize,
+    ) -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let write = async |mem: &ScannedMemory<SqliteMemory>, key: &str, value: &str| match &scope {
+            Some(owner) => {
+                mem.store_for_principal(owner, key, value, MemoryCategory::Core, None)
+                    .await
+            }
+            None => mem.store(key, value, MemoryCategory::Core, None).await,
+        };
+        {
+            let mem = scanned(&tmp, &MemoryPolicyConfig::default());
+            write(&mem, "k0", "original").await?;
+            write(&mem, "k1", "other").await?;
+        }
+        let mem = scanned(
+            &tmp,
+            &MemoryPolicyConfig {
+                max_entries_per_namespace: namespace_limit,
+                max_entries_per_category: category_limit,
+                ..Default::default()
+            },
+        );
+        write(&mem, "k0", "updated").await?;
+        let err = write(&mem, "new", "extra").await.unwrap_err();
+        assert!(err.to_string().contains("quota exceeded"), "{err}");
+        let stored = match &scope {
+            Some(owner) => mem.get_for_principal(owner, "k0").await?,
+            None => mem.get("k0").await?,
+        };
+        assert_eq!(stored.unwrap().content, "updated");
+        assert_eq!(mem.count_in_scope(Some("default"), None).await?, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quota_update_shared_above_namespace_limit() -> anyhow::Result<()> {
+        check_lowered_quota(None, 1, 0).await
+    }
+
+    #[tokio::test]
+    async fn quota_update_shared_above_category_limit() -> anyhow::Result<()> {
+        check_lowered_quota(None, 0, 1).await
+    }
+
+    #[tokio::test]
+    async fn quota_update_private_above_namespace_limit() -> anyhow::Result<()> {
+        check_lowered_quota(Some(PrincipalScope::new("private")), 1, 0).await
+    }
+
+    #[tokio::test]
+    async fn quota_update_private_above_category_limit() -> anyhow::Result<()> {
+        check_lowered_quota(Some(PrincipalScope::new("private")), 0, 1).await
+    }
+
     #[tokio::test]
     async fn quota_update_checks_only_the_dimension_that_grows() -> anyhow::Result<()> {
         let tmp = TempDir::new()?;
+        let seed = scanned(&tmp, &MemoryPolicyConfig::default());
+        for key in ["plan", "extra"] {
+            seed.store_with_metadata(key, "note", MemoryCategory::Core, None, Some("left"), None)
+                .await?;
+        }
+        drop(seed);
         let mut mem = scanned(
             &tmp,
             &MemoryPolicyConfig {
@@ -854,7 +919,6 @@ mod tests {
                 },
             )
         };
-        write("plan", "left", MemoryCategory::Core).await?;
         write("other", "right", MemoryCategory::Daily).await?;
 
         let error = write("plan", "left", MemoryCategory::Daily)
@@ -868,7 +932,7 @@ mod tests {
 
         write("plan", "free", MemoryCategory::Core).await?;
         write("plan", "free", MemoryCategory::Conversation).await?;
-        assert_eq!(mem.count().await?, 2);
+        assert_eq!(mem.count().await?, 3);
 
         mem.policy.read_only_namespaces.push("free".into());
         let error = mem

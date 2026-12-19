@@ -62,7 +62,7 @@ An agent can recall a sibling’s shared notes. When automatic consolidation mer
 
 Cross-backend cross-agent memory is not supported: the schema validator at config load rejects `read_memory_from` entries that point at a sibling on a different backend. Category grants are exact-match and non-transitive; an unknown category matches no rows.
 
-SQLite, Postgres, and Lucid's local SQLite store update an existing key for the same owner in place. Lucid's remote service has no agent IDs. An active entry keeps its slot in each unchanged scope. SQLite enforces `memory.policy.max_entries_per_namespace` and `memory.policy.max_entries_per_category` when adding an entry or moving it into a new namespace or category. Postgres and Lucid report zero entries per scope during preflight. SQLite checks the final counts in the write transaction, including writes through Lucid's local store. Postgres does not enforce these limits. Read-only namespaces still reject updates.
+SQLite, Postgres, and Lucid's local SQLite store update an existing key for the same owner in place. Lucid's remote service has no agent IDs. SQLite checks `memory.policy.max_entries_per_namespace` and `memory.policy.max_entries_per_category` independently in the write transaction, including local writes through Lucid. If you lower a limit below the current count, you can still edit active entries in that scope. Adding an entry or moving one into a full or over-limit scope requires a free slot. Read-only namespaces still reject updates. Postgres and Lucid report zero entries per scope during preflight. Postgres does not enforce these limits.
 
 ## Rename and delete lifecycle
 

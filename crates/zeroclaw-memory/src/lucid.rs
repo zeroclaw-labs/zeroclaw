@@ -875,6 +875,45 @@ exit 1
     }
 
     #[tokio::test]
+    async fn quota_update_lucid_only_credits_active_owned_rows_above_limit() -> anyhow::Result<()> {
+        let tmp = TempDir::new()?;
+        let lucid = test_memory(tmp.path(), "nonexistent-lucid-binary".into());
+        for key in ["plan", "other", "old"] {
+            lucid
+                .local
+                .store(key, "initial", MemoryCategory::Core, None)
+                .await?;
+        }
+        let old = lucid.local.get("old").await?.unwrap();
+        let plan = lucid.local.get("plan").await?.unwrap();
+        lucid.local.supersede(&[old.id], &plan.id).await?;
+        let peer = lucid.local.ensure_agent_uuid("peer").await?;
+        let memory = crate::ScannedMemory::new(
+            lucid,
+            &zeroclaw_config::schema::MemoryPolicyConfig {
+                max_entries_per_namespace: 1,
+                ..Default::default()
+            },
+        );
+        // Lucid reports zero at preflight, so these decisions depend on SQLite.
+        memory
+            .store("plan", "updated", MemoryCategory::Core, None)
+            .await?;
+        for (key, agent) in [("old", None), ("new", None), ("plan", Some(peer.as_str()))] {
+            let err = memory
+                .store_with_agent(key, "extra", MemoryCategory::Core, None, None, None, agent)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("namespace quota exceeded"),
+                "{err}"
+            );
+        }
+        assert_eq!(memory.get("plan").await?.unwrap().content, "updated");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn store_succeeds_when_lucid_missing() {
         let tmp = TempDir::new().unwrap();
         let memory = test_memory(tmp.path(), "nonexistent-lucid-binary".to_string());

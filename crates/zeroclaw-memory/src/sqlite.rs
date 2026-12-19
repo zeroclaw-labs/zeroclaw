@@ -8,7 +8,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use chrono::Local;
 use parking_lot::{Mutex, RwLock};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -446,32 +446,46 @@ impl SqliteMemory {
         Ok(count)
     }
 
-    // Count the final scope inside the same transaction as the upsert.
-    // The limit checks expect the number of *other* active entries, so an
-    // in-place update does not consume a second slot.
-    fn commit_store(
-        tx: rusqlite::Transaction<'_>,
-        policy: &PolicyEnforcer,
+    // Take the write lock before reading the old row. Another writer may have
+    // moved it or filled the target scope while we computed the embedding.
+    // An active row keeps its slot in each unchanged scope even if the limit
+    // has since been lowered below the current count.
+    fn begin_checked_store<'a>(
+        conn: &'a Connection,
+        policy: Option<&PolicyEnforcer>,
+        agent_id: Option<&str>,
+        physical_key: &str,
         key: &str,
         namespace: &str,
         category: &str,
-    ) -> anyhow::Result<()> {
-        let others = |ns, cat| -> anyhow::Result<usize> {
-            let count = Self::scope_count(&tx, ns, cat)?;
-            Ok(usize::try_from(count.saturating_sub(1))?)
+    ) -> anyhow::Result<Option<Transaction<'a>>> {
+        let Some(policy) = policy else {
+            return Ok(None);
         };
-        if policy.limits_namespaces() {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let (same_namespace, same_category) = tx
+            .query_row(
+                "SELECT namespace IS ?3, category IS ?4 FROM memories
+                 WHERE agent_id = COALESCE(?1, (SELECT id FROM agents WHERE alias = 'default' LIMIT 1))
+                   AND key = ?2 AND superseded_by IS NULL",
+                params![agent_id, physical_key, namespace, category],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        if policy.limits_namespaces() && !same_namespace {
+            let count = Self::scope_count(&tx, Some(namespace), None)?;
             policy
-                .check_namespace_limit(others(Some(namespace), None)?)
+                .check_namespace_limit(usize::try_from(count)?)
                 .map_err(|e| e.store_error(key, namespace))?;
         }
-        if policy.limits_categories() {
+        if policy.limits_categories() && !same_category {
+            let count = Self::scope_count(&tx, None, Some(category))?;
             policy
-                .check_category_limit(others(None, Some(category))?)
+                .check_category_limit(usize::try_from(count)?)
                 .map_err(|e| e.store_error(key, namespace))?;
         }
-        tx.commit()?;
-        Ok(())
+        Ok(Some(tx))
     }
 
     async fn store_row_with_metadata(
@@ -534,10 +548,15 @@ impl SqliteMemory {
                     Self::PRIVATE_KEY_PREFIX
                 );
             }
-            let tx = policy
-                .as_ref()
-                .map(|_| conn.unchecked_transaction())
-                .transpose()?;
+            let tx = Self::begin_checked_store(
+                &conn,
+                policy.as_deref(),
+                aid.as_deref(),
+                &key,
+                &key,
+                &ns,
+                &cat,
+            )?;
             let changed = conn.execute(
                 "INSERT INTO memories (
                     id, key, content, category, embedding, created_at, updated_at,
@@ -583,8 +602,8 @@ impl SqliteMemory {
                      cannot overwrite it"
                 );
             }
-            if let (Some(tx), Some(policy)) = (tx, policy) {
-                Self::commit_store(tx, &policy, &key, &ns, &cat)?;
+            if let Some(tx) = tx {
+                tx.commit()?;
             }
             Ok(())
         })
@@ -1993,7 +2012,8 @@ impl Memory for SqliteMemory {
             // The scope's agent must exist as a row: a principal permitted
             // only a non-default agent stores under that agent from the
             // first write, the same way the shared plane ensures aliases.
-            zeroclaw_config::schema::v2::sqlite_ensure_agent_uuid(&conn, &agent_alias)?;
+            let agent_id =
+                zeroclaw_config::schema::v2::sqlite_ensure_agent_uuid(&conn, &agent_alias)?;
             // Every scope dimension travels in the statement that stores the
             // row (atomic predicate). The physical key is an injective encoding
             // of (owner, namespace, tenant, key), so a conflict on the
@@ -2005,19 +2025,22 @@ impl Memory for SqliteMemory {
             // scope dimension: the guard fails the update to zero rows and the
             // write is refused rather than reported as stored. `IS` is used
             // throughout so a NULL tenant compares equal to a NULL tenant.
-            let tx = policy
-                .as_ref()
-                .map(|_| conn.unchecked_transaction())
-                .transpose()?;
+            let tx = Self::begin_checked_store(
+                &conn,
+                policy.as_deref(),
+                Some(&agent_id),
+                &physical_key,
+                &visible_key,
+                &namespace,
+                &cat,
+            )?;
             let changed = conn.execute(
                 "INSERT INTO memories (
                     id, key, content, category, created_at, updated_at,
                     session_id, namespace, importance, agent_id, tenant_id, principal_id
                  )
                  VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0.5,
-                    (SELECT id FROM agents WHERE alias = ?9 LIMIT 1),
-                    ?10, ?11
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0.5, ?9, ?10, ?11
                  )
                  ON CONFLICT(agent_id, key) DO UPDATE SET
                     content = excluded.content,
@@ -2038,7 +2061,7 @@ impl Memory for SqliteMemory {
                     now,
                     sid,
                     namespace,
-                    agent_alias,
+                    agent_id,
                     tenant_id,
                     principal
                 ],
@@ -2049,8 +2072,8 @@ impl Memory for SqliteMemory {
                      {agent_alias:?}; the private plane cannot overwrite it"
                 );
             }
-            if let (Some(tx), Some(policy)) = (tx, policy) {
-                Self::commit_store(tx, &policy, &visible_key, &namespace, &cat)?;
+            if let Some(tx) = tx {
+                tx.commit()?;
             }
             Ok(())
         })
