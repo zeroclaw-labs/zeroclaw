@@ -1,6 +1,8 @@
 //! Shell-based tool derived from a skill's `[[tools]]` section.
 
-use crate::platform::{NativeRuntime, RuntimeAdapter};
+#[cfg(test)]
+use crate::platform::NativeRuntime;
+use crate::platform::RuntimeAdapter;
 use crate::security::SecurityPolicy;
 use crate::security::traits::Sandbox;
 use crate::tools::shell::{GuardedShell, GuardedShellError};
@@ -33,11 +35,11 @@ pub struct SkillShellTool {
 }
 
 impl SkillShellTool {
-    /// Create a new skill shell tool whose commands run under `sandbox`, the
-    /// sandbox the owning agent's shell tool runs under.
-    /// The tool name is prefixed with the skill name (`skill_name__tool_name`)
-    /// to prevent collisions with built-in tools.
-    pub fn new(
+    /// A test shortcut for [`Self::new_with_runtime`] on the native runtime.
+    /// Production code names the runtime, because `sandbox` is only the right
+    /// one for the runtime it was chosen for.
+    #[cfg(test)]
+    pub(crate) fn new(
         skill_name: &str,
         tool: &crate::skills::SkillTool,
         security: Arc<SecurityPolicy>,
@@ -52,6 +54,13 @@ impl SkillShellTool {
         )
     }
 
+    /// Create a skill shell tool whose commands `runtime` starts under
+    /// `sandbox`. `sandbox` must be the one chosen for `runtime`, as the
+    /// owning agent's shell tool has it: a sandbox chosen for the Docker
+    /// runtime leaves isolation to the container and confines nothing on
+    /// another runtime.
+    /// The tool name is prefixed with the skill name (`skill_name__tool_name`)
+    /// to prevent collisions with built-in tools.
     pub fn new_with_runtime(
         skill_name: &str,
         tool: &crate::skills::SkillTool,
@@ -781,6 +790,8 @@ mod tests {
         use crate::tools::shell::guarded_spawn_test_support::{
             RecordingLauncherSandbox, SANDBOX_LAUNCHER_RAN,
         };
+        // The registration function reaches the skill tools through the port.
+        crate::install_default_ports();
         let launcher_dir = tempfile::tempdir().unwrap();
         let sandbox: Arc<dyn Sandbox> =
             Arc::new(RecordingLauncherSandbox::new(launcher_dir.path()));
@@ -958,7 +969,7 @@ mod tests {
             let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
             child.args([
                 "--exact",
-                "tools::skill_tool::tests::skill_shell_preserves_inherited_powershell_cache_path",
+                "skills::tools::skill_tool::tests::skill_shell_preserves_inherited_powershell_cache_path",
             ]).env(CHILD, case).kill_on_drop(true);
             if case == "present" {
                 child.env(KEY, VALUE);

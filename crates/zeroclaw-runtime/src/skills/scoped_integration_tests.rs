@@ -454,6 +454,23 @@ async fn run_assembled_shell_skill(
     workspace: &std::path::Path,
     command: &str,
 ) -> ToolResult {
+    run_assembled_shell_skill_on(
+        built,
+        workspace,
+        command,
+        Arc::new(crate::platform::NativeRuntime::new()),
+    )
+    .await
+}
+
+/// [`run_assembled_shell_skill`] with the adapter the assembly is given.
+#[cfg(unix)]
+async fn run_assembled_shell_skill_on(
+    built: AllToolsResult,
+    workspace: &std::path::Path,
+    command: &str,
+    runtime: Arc<dyn crate::platform::RuntimeAdapter>,
+) -> ToolResult {
     crate::install_default_ports();
     let skill = Skill {
         name: "ops".to_string(),
@@ -490,7 +507,7 @@ async fn run_assembled_shell_skill(
         security: &security,
         built,
         skills: std::slice::from_ref(&skill),
-        runtime: Arc::new(crate::platform::NativeRuntime::new()),
+        runtime,
         caller_allowed: None,
         connect_mcp: false,
         connect_peripherals: false,
@@ -558,6 +575,98 @@ async fn assembled_skill_shell_tool_refuses_commands_when_the_shell_sandbox_is_u
     );
     assert!(
         !workspace.path().join("unknown-sandbox-probe").exists(),
+        "the command must not run"
+    );
+}
+
+/// Stands in for a container runtime without needing one on the host: it says
+/// it isolates its commands and otherwise builds them as the native runtime
+/// does.
+#[cfg(unix)]
+struct IsolatingRuntime(crate::platform::NativeRuntime);
+
+#[cfg(unix)]
+impl crate::platform::RuntimeAdapter for IsolatingRuntime {
+    fn name(&self) -> &str {
+        "isolating-test"
+    }
+
+    fn isolates_commands(&self) -> bool {
+        true
+    }
+
+    fn has_filesystem_access(&self) -> bool {
+        self.0.has_filesystem_access()
+    }
+
+    fn storage_path(&self) -> std::path::PathBuf {
+        self.0.storage_path()
+    }
+
+    fn supports_long_running(&self) -> bool {
+        self.0.supports_long_running()
+    }
+
+    fn shell_dialect(&self) -> zeroclaw_api::runtime_traits::ShellDialect {
+        self.0.shell_dialect()
+    }
+
+    fn shell_profile(&self) -> Option<zeroclaw_api::runtime_traits::ShellProfile> {
+        self.0.shell_profile()
+    }
+
+    fn shell_program(&self) -> Option<&std::ffi::OsStr> {
+        self.0.shell_program()
+    }
+
+    fn build_shell_command(
+        &self,
+        command: &str,
+        workspace_dir: &std::path::Path,
+    ) -> anyhow::Result<tokio::process::Command> {
+        self.0.build_shell_command(command, workspace_dir)
+    }
+
+    fn build_shell_command_with_effective_path(
+        &self,
+        command: &str,
+        workspace_dir: &std::path::Path,
+        effective_path: Option<&std::ffi::OsStr>,
+    ) -> anyhow::Result<tokio::process::Command> {
+        self.0
+            .build_shell_command_with_effective_path(command, workspace_dir, effective_path)
+    }
+}
+
+/// The registry's shell sandbox was chosen for one kind of runtime. Handed an
+/// adapter of the other kind, the assembly does not put skill commands under
+/// it: a sandbox chosen for the native runtime does not confine a command a
+/// container runtime starts, and one chosen for a container confines nothing
+/// natively.
+#[cfg(unix)]
+#[tokio::test]
+async fn assembled_skill_shell_tool_refuses_a_runtime_the_sandbox_was_not_chosen_for() {
+    let workspace = tempfile::tempdir().unwrap();
+    let isolating: Arc<dyn crate::platform::RuntimeAdapter> =
+        Arc::new(IsolatingRuntime(crate::platform::NativeRuntime::new()));
+    // Chosen for the native runtime: `with_shell_sandbox_for_test` says so.
+    let built = AllToolsResult::with_tools_for_test(Vec::new())
+        .with_shell_sandbox_for_test(Arc::new(crate::security::NoopSandbox));
+
+    let result =
+        run_assembled_shell_skill_on(built, workspace.path(), "touch mismatch-probe", isolating)
+            .await;
+
+    assert!(!result.success, "{result:?}");
+    assert!(
+        result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("runtime adapter was built for")),
+        "{result:?}"
+    );
+    assert!(
+        !workspace.path().join("mismatch-probe").exists(),
         "the command must not run"
     );
 }

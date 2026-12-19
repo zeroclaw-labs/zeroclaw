@@ -1683,9 +1683,10 @@ pub(crate) fn skills_to_prompt_with_mode_and_availability(
     prompt
 }
 
-/// Build the tools `skills` declare for an agent. Shell and script tools run
-/// under `sandbox`, the sandbox the agent's shell tool runs under.
-pub fn skills_to_tools(
+/// A test shortcut for [`skills_to_tools_with_context_and_runtime`] on the
+/// native runtime, with no registry to resolve elevated tools in.
+#[cfg(test)]
+pub(crate) fn skills_to_tools(
     skills: &[Skill],
     security: std::sync::Arc<crate::security::SecurityPolicy>,
     sandbox: std::sync::Arc<dyn crate::security::Sandbox>,
@@ -1753,7 +1754,10 @@ pub(crate) fn resolve_skill_elevation<T>(
     }
 }
 
-pub fn skills_to_tools_with_context(
+/// A test shortcut for [`skills_to_tools_with_context_and_runtime`] on the
+/// native runtime.
+#[cfg(test)]
+pub(crate) fn skills_to_tools_with_context(
     skills: &[Skill],
     security: std::sync::Arc<crate::security::SecurityPolicy>,
     unfiltered_registry: &[std::sync::Arc<dyn zeroclaw_api::tool::Tool>],
@@ -1770,6 +1774,9 @@ pub fn skills_to_tools_with_context(
     )
 }
 
+/// Build the tools `skills` declare for an agent. `runtime` starts their shell
+/// and script commands under `sandbox`, which must be the sandbox chosen for
+/// that runtime, as the agent's shell tool has it.
 pub fn skills_to_tools_with_context_and_runtime(
     skills: &[Skill],
     security: std::sync::Arc<crate::security::SecurityPolicy>,

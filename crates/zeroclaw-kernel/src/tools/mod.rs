@@ -784,9 +784,15 @@ pub struct AllToolsResult {
     /// resolver.
     #[doc(hidden)]
     pub delegate_tool: Option<Arc<DelegateTool>>,
-    /// Skill shell tools share the factory's shell sandbox. Prebuilt tools
-    /// carry no sandbox provenance, so assembly refuses their skill commands.
-    pub(crate) shell_sandbox: Option<Arc<dyn Sandbox>>,
+    /// The sandbox this factory's shell tool runs under, as
+    /// [`shell::agent_shell_sandbox`] decided it from the agent's risk
+    /// profile, with the runtime kind it was chosen for. The assembly runs
+    /// the agent's skill shell tools under this same instance when the
+    /// adapter it is given is of that kind. `None` when the tool set was not
+    /// built by this factory, so the agent's shell sandbox is unknown; the
+    /// assembly then refuses skill shell commands rather than run them
+    /// unsandboxed.
+    pub(crate) shell_sandbox: Option<shell::ShellSandboxChoice>,
 }
 
 impl AllToolsResult {
@@ -1481,7 +1487,10 @@ impl AllToolsResult {
     #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub fn with_shell_sandbox_for_test(mut self, sandbox: Arc<dyn Sandbox>) -> Self {
-        self.shell_sandbox = Some(sandbox);
+        self.shell_sandbox = Some(shell::ShellSandboxChoice {
+            sandbox,
+            chosen_for: zeroclaw_config::schema::RuntimeKind::Native,
+        });
         self
     }
 
@@ -1721,14 +1730,24 @@ impl GitCommandBoundary for RuntimeGitCommandBoundary {
 }
 
 /// Pair the canonical runtime kind with one shared sandbox instance for every
-/// runtime-backed executor assembled by the production tool registry.
+/// runtime-backed executor assembled by the production tool registry. The
+/// sandbox is the one [`shell::agent_shell_sandbox`] decides for the agent,
+/// or one that refuses every command when `runtime` is not the kind of
+/// adapter the configuration names: see
+/// [`shell::agent_shell_sandbox_for_runtime`]. The factory checks the
+/// sandbox's initialization, so it builds no registry for such a pairing.
 fn runtime_shell_assembly(
     security: Arc<SecurityPolicy>,
     runtime: Arc<dyn RuntimeAdapter>,
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
     root_config: &Config,
 ) -> RuntimeShellAssembly {
-    let sandbox = shell::agent_shell_sandbox(&security, risk_profile, root_config.runtime.kind);
+    let sandbox = shell::agent_shell_sandbox_for_runtime(
+        &security,
+        risk_profile,
+        root_config.runtime.kind,
+        runtime.as_ref(),
+    );
     let shell_tool = ShellTool::new_with_sandbox(security, runtime, sandbox.clone());
     RuntimeShellAssembly {
         shell_tool,
@@ -3441,7 +3460,10 @@ fn all_tools_with_runtime_on_thread(
                     poll_handle: root_config.tools.is_enabled("poll").then_some(poll_handle),
                     session_memory: Some(session_memory),
                     escalate_handle,
-                    shell_sandbox: Some(sandbox),
+                    shell_sandbox: Some(shell::ShellSandboxChoice {
+                        sandbox,
+                        chosen_for: root_config.runtime.kind,
+                    }),
                 });
             }
 
@@ -3681,7 +3703,10 @@ fn all_tools_with_runtime_on_thread(
         session_memory: Some(session_memory),
         escalate_handle,
         delegate_tool: built_delegate_tool,
-        shell_sandbox: Some(sandbox),
+        shell_sandbox: Some(shell::ShellSandboxChoice {
+            sandbox,
+            chosen_for: root_config.runtime.kind,
+        }),
     })
 }
 
@@ -4498,9 +4523,15 @@ mod tests {
                                 sandbox_image: sandbox_image.map(str::to_string),
                                 ..RiskProfileConfig::default()
                             };
+                            // The adapter the configured kind builds, as
+                            // in production.
+                            let runtime: Arc<dyn RuntimeAdapter> = Arc::from(
+                                zeroclaw_config::platform::create_runtime(&root_config.runtime)
+                                    .unwrap(),
+                            );
                             let assembled = runtime_shell_assembly(
                                 Arc::clone(&security),
-                                Arc::new(NativeRuntime::new()),
+                                runtime,
                                 &risk_profile,
                                 &root_config,
                             );
@@ -4536,6 +4567,125 @@ mod tests {
             }
         }
         assert_eq!(cases, 216);
+    }
+
+    /// A published change to `[runtime] kind` reaches the configuration a
+    /// registry is built from before a reload rebuilds the adapter it is built
+    /// with. A sandbox chosen for one kind does not confine a command the
+    /// other kind starts, so the pairing is refused in both directions: the
+    /// shell sandbox blocks every command, and the factory, which checks that
+    /// sandbox before it builds anything, returns no registry.
+    #[cfg(unix)]
+    #[test]
+    fn a_runtime_adapter_of_another_kind_than_the_configuration_is_refused() {
+        use zeroclaw_config::schema::{RiskProfileConfig, RuntimeKind};
+
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().canonicalize().unwrap().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            ..SecurityPolicy::default()
+        });
+        let adapter_for = |kind: RuntimeKind| -> Arc<dyn RuntimeAdapter> {
+            let mut config = test_config(&tmp);
+            config.runtime.kind = kind;
+            Arc::from(zeroclaw_config::platform::create_runtime(&config.runtime).unwrap())
+        };
+        assert_eq!(
+            shell::adapter_runtime_kind(adapter_for(RuntimeKind::Docker).as_ref()),
+            RuntimeKind::Docker
+        );
+        assert_eq!(
+            shell::adapter_runtime_kind(adapter_for(RuntimeKind::Native).as_ref()),
+            RuntimeKind::Native
+        );
+        let memory: Arc<dyn Memory> = Arc::from(
+            zeroclaw_memory::create_memory(
+                &MemoryConfig {
+                    backend: "none".into(),
+                    ..MemoryConfig::default()
+                },
+                tmp.path(),
+                None,
+            )
+            .unwrap(),
+        );
+
+        for (configured, adapter) in [
+            (RuntimeKind::Docker, RuntimeKind::Native),
+            (RuntimeKind::Native, RuntimeKind::Docker),
+        ] {
+            let mut root_config = test_config(&tmp);
+            root_config.runtime.kind = configured;
+            // Whatever the profile asks for, the sandbox is off included.
+            for sandbox_enabled in [None, Some(false)] {
+                let risk_profile = RiskProfileConfig {
+                    sandbox_enabled,
+                    ..RiskProfileConfig::default()
+                };
+                let case = format!(
+                    "configured={configured:?} adapter={adapter:?} enabled={sandbox_enabled:?}"
+                );
+                let assembled = runtime_shell_assembly(
+                    Arc::clone(&security),
+                    adapter_for(adapter),
+                    &risk_profile,
+                    &root_config,
+                );
+                let refusal = assembled
+                    .sandbox
+                    .check_initialization()
+                    .expect_err(&case)
+                    .to_string();
+                assert!(
+                    refusal.contains(&format!("{:?}", configured.as_wire()))
+                        && refusal.contains(&format!("{:?}", adapter.as_wire()))
+                        && refusal.contains("reload the daemon"),
+                    "{case}: {refusal}"
+                );
+                let mut command = std::process::Command::new("/bin/sh");
+                command.args(["-c", "echo probe"]);
+                assert!(
+                    assembled
+                        .sandbox
+                        .wrap_shell_command(&mut command, Some(OsStr::new("sh")))
+                        .is_err(),
+                    "{case}: the command must be refused"
+                );
+
+                let error = all_tools_with_runtime(
+                    Arc::new(root_config.clone()),
+                    &security,
+                    &risk_profile,
+                    "test-agent",
+                    adapter_for(adapter),
+                    memory.clone(),
+                    None,
+                    None,
+                    &BrowserConfig::default(),
+                    &zeroclaw_config::schema::HttpRequestConfig::default(),
+                    &zeroclaw_config::schema::WebFetchConfig::default(),
+                    &workspace,
+                    &HashMap::new(),
+                    None,
+                    &root_config,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .err()
+                .unwrap_or_else(|| panic!("{case}: the factory must build no registry"))
+                .to_string();
+                assert!(
+                    error.starts_with("agents.test-agent: the runtime adapter was built for"),
+                    "{case}: {error}"
+                );
+            }
+        }
     }
 
     fn test_config(tmp: &TempDir) -> Config {
@@ -5876,6 +6026,10 @@ permissions = ["http_client"]
     impl RuntimeAdapter for CapturingRuntime {
         fn name(&self) -> &str {
             "capturing-test"
+        }
+        // Stands in for the Docker runtime the test configures.
+        fn isolates_commands(&self) -> bool {
+            true
         }
         fn has_filesystem_access(&self) -> bool {
             self.filesystem_access

@@ -83,8 +83,6 @@ impl CronRunTool {
         Self::new_with_runtime_and_capability(config, security, agent_alias, runtime, None)
     }
 
-    /// `runtime` must be the adapter built from `config.runtime`, as the tool
-    /// factory builds it.
     pub fn new_with_runtime_and_capability(
         config: Arc<Config>,
         security: Arc<SecurityPolicy>,
@@ -265,7 +263,10 @@ impl Tool for CronRunTool {
         );
         let runtime = cron::scheduler::HeldRuntime {
             adapter: self.runtime.as_ref(),
-            built_for: self.config.runtime.kind,
+            // The adapter's own kind, not the kind of the configuration this
+            // tool's registry was built from: a registry can be built from a
+            // newer configuration with an adapter its builder kept.
+            built_for: crate::tools::shell::adapter_runtime_kind(self.runtime.as_ref()),
         };
         let result = match self.capabilities.get() {
             Some(bound) => {
@@ -911,6 +912,56 @@ mod tests {
         assert!(
             result.output.contains(RECORDING_RUNTIME_REFUSAL),
             "{result:?}"
+        );
+    }
+
+    /// A registry can itself be built after the change is published, from the
+    /// new configuration and the adapter its builder kept: a delegation
+    /// target's registry is. The tool then holds a native adapter next to a
+    /// configuration that says Docker, and the admitted configuration agrees
+    /// with the one it was built from. The kind it compares is the adapter's
+    /// own, so that run is refused too.
+    #[tokio::test]
+    async fn manual_run_refuses_a_kept_adapter_in_a_registry_built_from_the_new_kind() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        seed_test_agent(&mut config);
+        config.reliability.scheduler_retries = 0;
+        tokio::fs::create_dir_all(&config.data_dir).await.unwrap();
+        let job = cron::add_job(&config, TEST_AGENT, "*/5 * * * *", "echo kept-adapter").unwrap();
+        config
+            .agents
+            .get_mut(TEST_AGENT)
+            .unwrap()
+            .cron_jobs
+            .push(job.id.clone());
+        config.runtime.kind = RuntimeKind::Docker;
+        let authority = crate::LiveConfigAuthority::for_tests(config.clone());
+        let cfg = Arc::new(config.clone());
+        // Not the Docker runtime: it does not say it isolates its commands.
+        let runtime = Arc::new(RecordingRuntime::default());
+        let tool = CronRunTool::new_with_runtime_and_capability(
+            cfg.clone(),
+            test_security(&cfg),
+            TEST_AGENT,
+            runtime.clone(),
+            Some(authority.execution_capability()),
+        );
+
+        let result = tool.execute(json!({ "job_id": job.id })).await.unwrap();
+        assert!(!result.success, "{result:?}");
+        assert_eq!(
+            runtime.builds(),
+            0,
+            "a kept native adapter must not build a job sandboxed for Docker: {result:?}"
+        );
+        assert!(
+            result.output.contains("\\\"native\\\"") && result.output.contains("\\\"docker\\\""),
+            "the refusal names both runtime kinds: {result:?}"
         );
     }
 

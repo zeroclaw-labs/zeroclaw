@@ -1440,8 +1440,15 @@ impl ScopedToolRegistry {
             }
         };
         if !skills.is_empty() {
-            let skill_shell_sandbox: Arc<dyn Sandbox> =
-                shell_sandbox.unwrap_or_else(|| Arc::new(UnknownShellSandbox));
+            // Skill shell commands run under the sandbox the agent's shell tool
+            // runs under. A registry the factory did not build carries none, so
+            // its skill shell commands are refused rather than run bare. So are
+            // they when `runtime` is not of the kind the sandbox was chosen
+            // for: the sandbox would not confine what that runtime starts.
+            let skill_shell_sandbox: Arc<dyn Sandbox> = match shell_sandbox {
+                Some(choice) => choice.for_runtime(runtime.as_ref()),
+                None => Arc::new(UnknownShellSandbox),
+            };
             let port = skill_port();
             let skill_tools = port.prepare_skill_tools(
                 skills,

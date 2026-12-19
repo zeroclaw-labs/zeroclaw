@@ -206,6 +206,112 @@ fn get_session_id() -> Option<String> {
         .filter(|key| !key.is_empty())
 }
 
+/// The runtime kind `runtime` is. Only the Docker runtime starts its commands
+/// in a container of their own.
+#[doc(hidden)]
+pub fn adapter_runtime_kind(runtime: &dyn RuntimeAdapter) -> zeroclaw_config::schema::RuntimeKind {
+    if runtime.isolates_commands() {
+        zeroclaw_config::schema::RuntimeKind::Docker
+    } else {
+        zeroclaw_config::schema::RuntimeKind::Native
+    }
+}
+
+/// The shell sandbox of a registry whose configuration names another
+/// `[runtime] kind` than the adapter that would start its commands. A
+/// published change to that setting reaches configurations before a reload
+/// rebuilds the adapters that callers hold, and a sandbox chosen for one kind
+/// does not confine a command the other kind starts: a configuration that says
+/// Docker leaves isolation to a container a native adapter never starts, and
+/// the reverse wraps one container launcher in another. Every command is
+/// refused, in both directions, until a reload rebuilds the adapter.
+struct MismatchedRuntimeSandbox {
+    built: zeroclaw_config::schema::RuntimeKind,
+    configured: zeroclaw_config::schema::RuntimeKind,
+}
+
+impl MismatchedRuntimeSandbox {
+    fn refusal(&self) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "the runtime adapter was built for runtime.kind = {built:?}, but the \
+                 configuration these tools are built from sets {configured:?}, so their \
+                 sandbox would not match the runtime that starts their commands; reload \
+                 the daemon to rebuild the adapter",
+                built = self.built.as_wire(),
+                configured = self.configured.as_wire(),
+            ),
+        )
+    }
+}
+
+impl Sandbox for MismatchedRuntimeSandbox {
+    fn wrap_command(&self, _cmd: &mut std::process::Command) -> std::io::Result<()> {
+        Err(self.refusal())
+    }
+
+    fn check_initialization(&self) -> std::io::Result<()> {
+        Err(self.refusal())
+    }
+
+    fn is_available(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &str {
+        "runtime-mismatch"
+    }
+
+    fn description(&self) -> &str {
+        "The runtime adapter and the configured runtime kind disagree; commands are blocked"
+    }
+}
+
+/// The sandbox for an agent's shell commands when `runtime` starts them and
+/// `configured` is the `[runtime] kind` of the configuration at hand:
+/// [`agent_shell_sandbox`] when the two agree, and a sandbox that refuses
+/// every command when they do not.
+#[doc(hidden)]
+pub fn agent_shell_sandbox_for_runtime(
+    security: &SecurityPolicy,
+    risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
+    configured: zeroclaw_config::schema::RuntimeKind,
+    runtime: &dyn RuntimeAdapter,
+) -> Arc<dyn Sandbox> {
+    let built = adapter_runtime_kind(runtime);
+    if built == configured {
+        agent_shell_sandbox(security, risk_profile, configured)
+    } else {
+        Arc::new(MismatchedRuntimeSandbox { built, configured })
+    }
+}
+
+/// A shell sandbox together with the runtime kind it was chosen for, as the
+/// tool factory hands it to the assembly for the agent's skill tools.
+#[derive(Clone)]
+pub(crate) struct ShellSandboxChoice {
+    pub(crate) sandbox: Arc<dyn Sandbox>,
+    pub(crate) chosen_for: zeroclaw_config::schema::RuntimeKind,
+}
+
+impl ShellSandboxChoice {
+    /// The sandbox, for a command `runtime` starts: the chosen one when
+    /// `runtime` is of the kind it was chosen for, and otherwise one that
+    /// refuses every command.
+    pub(crate) fn for_runtime(self, runtime: &dyn RuntimeAdapter) -> Arc<dyn Sandbox> {
+        let built = adapter_runtime_kind(runtime);
+        if built == self.chosen_for {
+            self.sandbox
+        } else {
+            Arc::new(MismatchedRuntimeSandbox {
+                built,
+                configured: self.chosen_for,
+            })
+        }
+    }
+}
+
 /// The sandbox an agent's shell commands run under: the backend its risk
 /// profile selects, rooted at its policy's workspace and extra roots. These
 /// are the inputs the production tool registry builds the shell tool's
