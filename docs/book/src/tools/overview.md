@@ -385,3 +385,10 @@ URL-encoded or HTML-escaped can expose that value; authorize only trusted origin
 Grant changes require the revision returned by the list API; refresh after a
 conflict. Changing the origin or credential kind clears the grant. Delete remains
 available when the encryption key is missing, including for unreadable aliases.
+
+Aliases controlled by `ZEROCLAW_http_request__scoped_credentials__<alias>` cannot
+be changed through the editor, including revocation, replacement and deletion.
+The API rejects these requests with 423 and the editor explains that no change
+was saved. Change or remove the override in the daemon environment and restart
+the daemon before editing the alias. A rejected revocation leaves the effective
+grant unchanged; it does not revoke access.

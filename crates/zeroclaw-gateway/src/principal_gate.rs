@@ -1949,6 +1949,117 @@ type = "string"
     }
 
     #[tokio::test]
+    async fn scoped_http_environment_override_rejects_false_revocation() {
+        use zeroclaw_config::{migration::migrate_to_current, secrets::SecretStore};
+        const CHILD: &str = "ZEROCLAW_CREDENTIAL_OVERRIDE_TEST_DIR";
+        const OVERRIDE: &str = "ZEROCLAW_http_request__scoped_credentials__controlled";
+        if std::env::var_os(CHILD).is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = paired_config();
+            config.config_path = tmp.path().join("config.toml");
+            config.data_dir = tmp.path().join("data");
+            config.secrets.encrypt = true;
+            let store = SecretStore::new(tmp.path(), true);
+            let record = serde_json::json!({
+                "origin": "https://example.com", "http_use_allowed": true,
+                "auth": {"kind": "api_key", "value": "synthetic-override-value"}
+            });
+            let encrypted = store.encrypt(&record.to_string()).unwrap();
+            for alias in ["controlled", "editable"] {
+                config
+                    .http_request
+                    .scoped_credentials
+                    .insert(alias.into(), encrypted.clone());
+            }
+            config.save().await.unwrap();
+            let name = format!(
+                "{}::scoped_http_environment_override_rejects_false_revocation",
+                module_path!().split_once("::").unwrap().1
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(CHILD, tmp.path())
+                .env(OVERRIDE, encrypted)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let dir = std::path::PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let path = dir.join("config.toml");
+        let original = std::fs::read_to_string(&path).unwrap();
+        let mut config = migrate_to_current(&original).unwrap();
+        config.config_path = path.clone();
+        config.data_dir = dir.join("data");
+        let overrides = zeroclaw_config::env_overrides::apply_env_overrides(&mut config).unwrap();
+        assert!(
+            overrides
+                .paths
+                .contains("http_request.scoped_credentials.controlled")
+        );
+        config.env_overridden_paths = overrides.paths;
+        config.pre_override_snapshots = overrides.snapshots;
+        let router = router_for(config);
+        let endpoint = "/api/config/http-credentials";
+        let (_, catalog) = send(&router, "GET", endpoint, OPERATOR.0, OPERATOR.1, None).await;
+        let revision = catalog["credentials"][0]["revision"].clone();
+        for mutation in [
+            serde_json::json!({"name":"controlled", "operation":"replace", "permissions":{"expected_revision":revision, "http_use_allowed":false}}),
+            serde_json::json!({"name":"controlled", "operation":"delete"}),
+            serde_json::json!({"name":"controlled", "operation":"replace", "credential":{"origin":"https://example.com", "auth":{"kind":"api_key", "value":"synthetic-rotation"}}}),
+        ] {
+            let (status, body) = send(
+                &router,
+                "POST",
+                endpoint,
+                OPERATOR.0,
+                OPERATOR.1,
+                Some(mutation),
+            )
+            .await;
+            assert_eq!(status, StatusCode::LOCKED, "{body}");
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("environment override")
+            );
+            assert!(!body.to_string().contains("synthetic-override-value"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+        let revoke = serde_json::json!({"name":"editable", "operation":"replace", "permissions":{"expected_revision":revision, "http_use_allowed":false}});
+        assert_eq!(
+            send(
+                &router,
+                "POST",
+                endpoint,
+                OPERATOR.0,
+                OPERATOR.1,
+                Some(revoke)
+            )
+            .await
+            .0,
+            StatusCode::NO_CONTENT
+        );
+        let mut effective = migrate_to_current(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        zeroclaw_config::env_overrides::apply_env_overrides(&mut effective).unwrap();
+        let store = SecretStore::new(&dir, true);
+        for (alias, granted) in [("controlled", true), ("editable", false)] {
+            let raw = store
+                .decrypt(&effective.http_request.scoped_credentials[alias])
+                .unwrap();
+            let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(record["http_use_allowed"], granted);
+        }
+    }
+
+    #[tokio::test]
     async fn scoped_http_rotation_preserves_only_same_origin_grants() {
         use zeroclaw_config::secrets::SecretStore;
         let tmp = tempfile::tempdir().unwrap();
