@@ -206,9 +206,8 @@ tokio::task_local! {
 /// Expected format: `zc-receipt-{timestamp}-{base64url_hash}`
 fn parse_receipt(receipt: &str) -> Option<(u64, &str)> {
     let rest = receipt.strip_prefix("zc-receipt-")?;
-    let dash_pos = rest.find('-')?;
-    let timestamp: u64 = rest[..dash_pos].parse().ok()?;
-    let hash = &rest[dash_pos + 1..];
+    let (timestamp, hash) = rest.split_once('-')?;
+    let timestamp: u64 = timestamp.parse().ok()?;
     if hash.is_empty() {
         return None;
     }
