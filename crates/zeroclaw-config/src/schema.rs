@@ -4583,11 +4583,13 @@ pub struct AliasedAgentConfig {
     /// listed bundle.
     #[tab(Bundles)]
     #[serde(default)]
+    #[alias_source(SkillBundles)]
     pub skill_bundles: Vec<String>,
     /// Knowledge bundle aliases. Additive: the agent loads every listed
     /// bundle.
     #[tab(Bundles)]
     #[serde(default)]
+    #[alias_source(KnowledgeBundles)]
     pub knowledge_bundles: Vec<String>,
     /// MCP bundle aliases. Each entry references `mcp_bundles[key]`, a named
     /// group of MCP servers. Secure by default: an agent is granted only the
@@ -4596,6 +4598,7 @@ pub struct AliasedAgentConfig {
     /// `Config::mcp_servers_for_agent`.
     #[tab(Bundles)]
     #[serde(default)]
+    #[alias_source(McpBundles)]
     pub mcp_bundles: Vec<String>,
     /// Initialize this agent's `mcp_bundles` tools when it serves an ACP
     /// (`session/new`) session.
@@ -4815,7 +4818,8 @@ impl Config {
     /// Resolve the configured alias values valid for an [`crate::traits::AliasSource`].
     /// Two-tier sources return dotted `<type>.<alias>` keys; flat sources
     /// return bare alias keys. The single resolver every surface uses for
-    /// `PropKind::AliasRef` pickers and validation.
+    /// reference scalar/array pickers and validation. MCP server IDs come
+    /// from the natural `name` keys of `mcp.servers`.
     #[must_use]
     pub fn resolve_alias_source(&self, source: crate::traits::AliasSource) -> Vec<String> {
         let section = source.section_path();
@@ -5384,7 +5388,7 @@ impl Config {
     /// model_provider runtime options via explicit `<type>.<alias>`
     /// resolution — there is no concept of a "first" or "default"
     /// provider. The matching split logic lives in
-    /// `crates/zeroclaw-runtime/src/tools/delegate.rs::resolve_brain` for
+    /// `crates/zeroclaw-kernel/src/tools/delegate.rs::resolve_brain` for
     /// the delegation path; this helper exposes the same contract for the
     /// channel-server startup path.
     #[must_use]
@@ -14763,6 +14767,7 @@ pub fn default_auto_approve() -> Vec<String> {
         "glob_search".into(),
         "content_search".into(),
         "image_info".into(),
+        "read_image".into(),
         "weather".into(),
         "tool_search".into(),
         // `browser_open` only hands a URL to the system browser — no
@@ -16263,9 +16268,11 @@ pub struct KnowledgeBundleConfig {
 #[serde(default)]
 pub struct McpBundleConfig {
     /// MCP server IDs (`[mcp.servers].name`) granted by this bundle.
+    #[alias_source(McpServers)]
     pub servers: Vec<String>,
     /// MCP server IDs removed from the grant. Deny wins: a name listed here is
     /// excluded even if another referenced bundle includes it.
+    #[alias_source(McpServers)]
     pub exclude: Vec<String>,
 }
 
@@ -17470,6 +17477,13 @@ pub struct ChannelsConfig {
     /// as a single concatenated message. `0` disables debouncing. Default: `0`.
     #[serde(default)]
     pub debounce_ms: u64,
+    /// When false (the default), a channel instance that sets `excluded_tools`
+    /// also refuses the tools that start work its restriction cannot follow:
+    /// scheduled and cron jobs, SOP steps, changes to what later work runs
+    /// (`sop_workshop`, `skill_manage`, `model_routing_config`), peer and A2A
+    /// messages, external agent CLIs and `execute_pipeline`. Set true to allow them on restricted channels.
+    #[serde(default)]
+    pub restricted_channels_allow_detached_work: bool,
     /// Inbound windows in milliseconds keyed by the quoted channel and alias
     /// (e.g. `"signal.inbox" = 3500`). Positive values take precedence over
     /// the Telegram alias setting and the global window. Zero means unset.
@@ -17729,6 +17743,86 @@ impl ChannelsConfig {
         ]
     }
 
+    /// Tools the operator excluded on a channel instance (`excluded_tools`
+    /// under `[channels.<type>.<alias>]`), for a turn arriving through it.
+    ///
+    /// `channel` is the runtime kind (`voice-call`) or the config key
+    /// (`voice_call`). Without an alias, every instance of that type
+    /// contributes, so a message that does not say which instance it came
+    /// through is never less restricted than the strictest one. Returns
+    /// `None` for an unknown channel type.
+    pub fn excluded_tools_for(&self, channel: &str, alias: Option<&str>) -> Option<Vec<String>> {
+        fn collect<C>(
+            instances: &HashMap<String, C>,
+            alias: Option<&str>,
+            excluded: impl Fn(&C) -> &[String],
+        ) -> Vec<String> {
+            let mut tools: Vec<String> = match alias {
+                Some(alias) => instances
+                    .get(alias)
+                    .map(|config| excluded(config).to_vec())
+                    .unwrap_or_default(),
+                None => instances
+                    .values()
+                    .flat_map(|config| excluded(config).iter().cloned())
+                    .collect(),
+            };
+            tools.sort();
+            tools.dedup();
+            tools
+        }
+        macro_rules! excluded {
+            ($field:ident) => {
+                collect(&self.$field, alias, |config| {
+                    config.excluded_tools.as_slice()
+                })
+            };
+        }
+
+        let config_key = self
+            .channels()
+            .into_iter()
+            .find(|info| info.kind == channel || info.config_key == channel)
+            .map_or(channel, |info| info.config_key);
+        Some(match config_key {
+            "telegram" => excluded!(telegram),
+            "discord" => excluded!(discord),
+            "slack" => excluded!(slack),
+            "mattermost" => excluded!(mattermost),
+            "webhook" => excluded!(webhook),
+            "imessage" => excluded!(imessage),
+            "matrix" => excluded!(matrix),
+            "signal" => excluded!(signal),
+            "whatsapp" => excluded!(whatsapp),
+            "linq" => excluded!(linq),
+            "nextcloud_talk" => excluded!(nextcloud_talk),
+            "email" => excluded!(email),
+            "gmail_push" => excluded!(gmail_push),
+            "lark" => excluded!(lark),
+            "line" => excluded!(line),
+            "dingtalk" => excluded!(dingtalk),
+            "wecom" => excluded!(wecom),
+            "wecom_ws" => excluded!(wecom_ws),
+            "wechat" => excluded!(wechat),
+            "qq" => excluded!(qq),
+            "twitter" => excluded!(twitter),
+            "mochat" => excluded!(mochat),
+            "nostr" => excluded!(nostr),
+            "clawdtalk" => excluded!(clawdtalk),
+            "reddit" => excluded!(reddit),
+            "bluesky" => excluded!(bluesky),
+            "git" => excluded!(git),
+            "voice_call" => excluded!(voice_call),
+            "voice_wake" => excluded!(voice_wake),
+            "mqtt" => excluded!(mqtt),
+            "amqp" => excluded!(amqp),
+            "filesystem" => excluded!(filesystem),
+            // Plugin channels have no `excluded_tools` setting.
+            "plugin" => Vec::new(),
+            _ => return None,
+        })
+    }
+
     /// Returns `true` when at least one channel entry across all channel types
     /// has `enabled = true`. Used by the daemon to decide whether the channels
     /// supervisor should be started — a config with only `enabled = false`
@@ -17920,6 +18014,7 @@ impl Default for ChannelsConfig {
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
             debounce_ms: 0,
+            restricted_channels_allow_detached_work: false,
             debounce_ms_by_alias: HashMap::new(),
         }
     }
@@ -37878,6 +37973,7 @@ auto_save = true
                 session_backend: default_session_backend(),
                 session_ttl_hours: 0,
                 debounce_ms: 0,
+                restricted_channels_allow_detached_work: false,
                 debounce_ms_by_alias: HashMap::new(),
             },
             memory: MemoryConfig::default(),
@@ -40507,6 +40603,7 @@ access_token = "tok"
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
             debounce_ms: 0,
+            restricted_channels_allow_detached_work: false,
             debounce_ms_by_alias: HashMap::new(),
         };
         let toml_str = toml::to_string_pretty(&c).unwrap();
@@ -41176,6 +41273,7 @@ allowed_numbers = ["+1", "+2"]
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
             debounce_ms: 0,
+            restricted_channels_allow_detached_work: false,
             debounce_ms_by_alias: HashMap::new(),
         };
         let toml_str = toml::to_string_pretty(&c).unwrap();
@@ -52041,7 +52139,7 @@ allow_public_bind = true
 
 [risk_profiles.default]
 level = "supervised"
-auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "image_info", "weather", "git_operations"]
+auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "image_info", "read_image", "weather", "git_operations"]
 "#;
 
     #[test]
@@ -52066,6 +52164,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             "glob_search",
             "content_search",
             "image_info",
+            "read_image",
             "weather",
             "git_operations",
         ] {
@@ -60808,5 +60907,54 @@ model_provider = \"ollama.default\"
         duplicate_route
             .validate()
             .expect("legacy duplicate route hints remain valid");
+    }
+
+    #[::core::prelude::v1::test]
+    fn every_listed_channel_type_answers_excluded_tools() {
+        let channels = ChannelsConfig::default();
+        for info in channels.channels() {
+            assert!(
+                channels.excluded_tools_for(info.kind, None).is_some(),
+                "{} has no excluded_tools arm",
+                info.kind
+            );
+            assert!(channels.excluded_tools_for(info.config_key, None).is_some());
+        }
+        assert!(
+            channels
+                .excluded_tools_for("no-such-channel", None)
+                .is_none()
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn channel_excluded_tools_are_read_per_instance() {
+        let mut channels = ChannelsConfig::default();
+        channels.voice_call.insert(
+            "desk".into(),
+            crate::scattered_types::VoiceCallConfig {
+                excluded_tools: vec!["shell".into(), "http_request".into()],
+                ..Default::default()
+            },
+        );
+        channels
+            .voice_call
+            .insert("lobby".into(), Default::default());
+        assert_eq!(
+            channels.excluded_tools_for("voice-call", Some("desk")),
+            Some(vec!["http_request".to_string(), "shell".to_string()])
+        );
+        assert_eq!(
+            channels.excluded_tools_for("voice_call", Some("lobby")),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            channels.excluded_tools_for("voice-call", Some("unknown")),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            channels.excluded_tools_for("voice-call", None),
+            Some(vec!["http_request".to_string(), "shell".to_string()])
+        );
     }
 }
