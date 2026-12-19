@@ -398,7 +398,13 @@ context.
 Procedural memory is opt-in. When enabled, `sop_workshop` can create and inspect
 stored SOP proposals, capture completed run context into a candidate procedure,
 and apply an approved proposal to `SOP.toml`/`SOP.md`. Write-back only happens
-through the explicit `apply` action.
+through the explicit `apply` action. To update an existing SOP, use the name
+from its manifest, including names written entirely in non-Latin scripts.
+The update goes to the directory from which the SOP was loaded.
+
+For `propose`, supply `sop_name` and `procedure_markdown`. A complete
+`manifest_toml` provides its own description. If the manifest is missing or
+blank, supply `description` to generate a manifest with a manual trigger.
 
 ### Run Durability
 
