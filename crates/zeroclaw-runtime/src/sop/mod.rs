@@ -5675,3 +5675,6 @@ Not part of any step.
         sops
     }
 }
+
+#[cfg(test)]
+mod loop_closeout_tests;
