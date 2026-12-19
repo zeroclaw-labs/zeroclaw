@@ -195,6 +195,12 @@ cli-sop-validate-about = Valida las definiciones de SOP
 cli-sop-show-about = Muestra los detalles de un SOP
 cli-migrate-openclaw-about = Importa memoria de un espacio de trabajo OpenClaw a este espacio de trabajo ZeroClaw
 cli-migrate-openclaw-qdrant-unsupported = Qdrant no es compatible actualmente como destino de migración de OpenClaw. Establece memory.backend en sqlite, lucid o markdown y vuelve a intentarlo.
+cli-migrate-openclaw-target-agent = Agente: {$alias}
+cli-migrate-openclaw-agent-markdown-unsupported = --agent no es compatible con el backend de memoria markdown
+cli-migrate-openclaw-agent-not-configured = El agente '{$alias}' no está configurado. Agentes configurados: {$agents}
+cli-migrate-openclaw-no-agents = (ninguno)
+cli-migrate-openclaw-agent-choice-required = Hay varios agentes configurados ({$agents}); usa --agent <alias> para elegir cuál recibe la memoria importada
+cli-migrate-openclaw-agent-backend-incompatible = El agente '{$alias}' usa el backend de memoria {$backend} y no puede leer la memoria importada en el almacén {$store} de toda la instalación. Elige un agente que use el almacén de toda la instalación o cambia agents.{$alias}.memory.backend antes de migrar.
 cli-agent-long-about =
     Inicia el bucle del agente de IA.
 
@@ -1153,6 +1159,9 @@ cli-channels-start-hint = Para iniciar canales: zeroclaw channel start
 cli-channels-doctor-hint = Para comprobar el estado:    zeroclaw channel doctor
 cli-channels-configure-hint = Para configurar:      zeroclaw config set channels.<name>.<field>=<value>
 cli-models-set-ok = Modelo predeterminado establecido en "{ $model }" en { $provider }.
+cli-models-set-context-window = Ventana de contexto establecida en { $tokens } tokens, según { $provider }.
+cli-models-set-context-window-removed = No se pudo obtener la ventana de contexto de "{ $model }" desde { $provider } (este proveedor no la publica o la consulta falló). Se eliminó el context_window del modelo anterior ({ $tokens } tokens), así que se aplica el valor de reserva de ZeroClaw para ventanas sin configurar (al menos { $fallback } tokens). Para establecerlo: zeroclaw config set { $path } <tokens>
+cli-models-set-context-window-kept = No se pudo obtener la ventana de contexto de "{ $model }" desde { $provider } (este proveedor no la publica o la consulta falló). Se mantiene context_window = { $tokens } tokens, porque ya es igual o menor que el valor predeterminado. Si este modelo admite más: zeroclaw config set { $path } <tokens>
 cli-models-status-current = Modelo predeterminado: { $model } (proveedor: { $provider })
 cli-models-status-none = No hay ningún modelo predeterminado configurado.
 turn-interrupted-by-user = [interrumpido por el usuario]

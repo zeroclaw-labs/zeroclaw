@@ -27,7 +27,7 @@ use tokio::fs::File;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use zeroclaw_api::runtime_status::RuntimeConfigKind;
-use zeroclaw_macros::Configurable;
+use zeroclaw_macros::{ConfigEnum, Configurable};
 
 /// One config snapshot's property application metadata, built once by
 /// [`Config::application_capabilities`] and queried per changed path.
@@ -3277,6 +3277,23 @@ impl ModelEndpoint for GeminiEndpoint {
         }
     }
 }
+/// OAuth mode for `[providers.models.gemini.<alias>]` when `auth_mode = "o_auth"`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum GeminiOAuthMode {
+    /// Google Cloud Code Assist Enterprise (`cloud-platform` scope,
+    /// `cloudcode-pa.googleapis.com/v1internal`).
+    #[default]
+    CodeAssist,
+    /// Official personal OAuth / Google AI Ultra 30-day pilot
+    /// (`generative-language.peruserquota` scope, PKCE + RFC 9449 DPoP
+    /// device-bound tokens, routed to `/v1beta/interactions:createPerUserQuota`).
+    PerUserQuota,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "providers.models.gemini"]
@@ -3285,27 +3302,35 @@ pub struct GeminiModelProviderConfig {
     #[serde(flatten)]
     pub base: ModelProviderConfig,
     /// Auth flow. Defaults to `api_key`; `o_auth` uses GeminiModelProvider's
-    /// OAuth-cache integration instead of the `api_key` field.
+    /// OAuth integration instead of the `api_key` field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_mode: Option<AuthMode>,
+    /// OAuth flow mode when `auth_mode = "o_auth"`:
+    /// - `code_assist` (default when `oauth_client_secret` is set): Cloud Code
+    ///   Assist Enterprise (`cloud-platform`).
+    /// - `per_user_quota` (default for public Desktop PKCE+DPoP clients):
+    ///   Personal Google AI Ultra 30-day pilot
+    ///   (`generative-language.peruserquota` with PKCE + DPoP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_mode: Option<GeminiOAuthMode>,
     /// Google OAuth app `client_id`, used when this alias drives ZeroClaw's
     /// own browser/device-code login flow (`zeroclaw auth login
-    /// --model-provider gemini --profile <alias>`). Operators relying on
-    /// the upstream `gemini login` tool don't need this; that tool writes
-    /// its own client_id / client_secret into `~/.gemini/oauth_creds.json`.
+    /// --model-provider gemini --profile <alias>`). For `per_user_quota`, set
+    /// this to a Google-allowlisted Desktop OAuth client ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[secret(category = "model_provider")]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_client_id: Option<String>,
-    /// Google OAuth app `client_secret`. Set alongside `oauth_client_id`.
+    /// Google OAuth app `client_secret`. Optional for PKCE-bound public
+    /// Desktop OAuth clients (`per_user_quota`); set alongside
+    /// `oauth_client_id` for confidential clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[secret(category = "model_provider")]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub oauth_client_secret: Option<String>,
-    /// Pin a specific GCP project ID for the OAuth `loadCodeAssist`
-    /// discovery call. When unset, the discovery probes for an
-    /// already-onboarded project on the credential's account. Replaces
-    /// `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_PROJECT_ID` env vars.
+    /// Pin a specific GCP project ID for the `code_assist` OAuth
+    /// `loadCodeAssist` discovery call. When unset, the discovery probes for
+    /// an already-onboarded project on the credential's account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_project: Option<String>,
 }
@@ -9929,7 +9954,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), or "sofya" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), "autom" (Google, Google News, Bing, Brave, DuckDuckGo or Yahoo results, requires API key), "sofya" (requires API key), or "perplexity" (requires API key). Unknown names are refused while web search is enabled in a build that includes it.
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Brave Search API key (required if search_provider is "brave")
@@ -9995,6 +10020,12 @@ pub struct WebSearchConfig {
     #[credential_class = "encrypted_secret"]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub sofya_api_key: Option<String>,
+    /// Perplexity Search API key (required if search_provider is `"perplexity"`). Obtain at <https://console.perplexity.ai>.
+    #[serde(default)]
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub perplexity_api_key: Option<String>,
     /// SearXNG instance URL (required if search_provider is `"searxng"`), e.g. `"https://searx.example.com"`.
     #[serde(default)]
     pub searxng_instance_url: Option<String>,
@@ -10041,6 +10072,7 @@ impl Default for WebSearchConfig {
             autom_api_key: None,
             autom_engine: None,
             sofya_api_key: None,
+            perplexity_api_key: None,
             searxng_instance_url: None,
             searxng_tls_ca_cert_path: None,
             max_results: default_web_search_max_results(),
@@ -13670,6 +13702,9 @@ pub struct MemoryConfig {
     /// How memories are retrieved: `bm25` = keyword-only (no embeddings, cheapest); `embedding` = vector similarity only (needs an embedding model_provider); `hybrid` = blended keyword + vector score using the weights above (most robust).
     #[serde(default)]
     pub search_mode: SearchMode,
+    /// When there are no embeddings (`embedding_provider = "none"` or `search_mode = bm25`), let a conversation's recall also find saved memories that belong to no conversation: `core` and `daily` rows such as `memory_store` saves and consolidated notes. With embeddings these rows are always found; without them, and with this off, a conversation only finds its own rows. Keyword overlap alone also finds loosely related rows, so pair this with a relevance gate on what is injected. SQLite backend only; other backends ignore it. Default: off.
+    #[serde(default)]
+    pub keyword_recall_includes_global_rows: bool,
     /// Minimum hybrid score (0.0–1.0) for a memory to be included in context.
     /// Memories scoring below this threshold are dropped to prevent irrelevant
     /// context from bleeding into conversations. Default: 0.4
@@ -14255,6 +14290,7 @@ impl Default for MemoryConfig {
             auto_reindex_on_identity_change: false,
             embedding_api_key: None,
             embedding_query_prefix: None,
+            keyword_recall_includes_global_rows: false,
             vector_weight: default_vector_weight(),
             keyword_weight: default_keyword_weight(),
             search_mode: SearchMode::default(),
@@ -15085,6 +15121,23 @@ pub struct OidcConfig {
     /// operation must re-introspect or fail closed. `0` = revalidate at
     /// every privileged operation.
     pub revalidation_secs: u64,
+    /// Opt in to daemon-held OIDC refresh grants for device-bound clients
+    /// (such as `zerocode` authenticating over mutual-TLS WSS with a ledger
+    /// certificate). Default `false`.
+    ///
+    /// When `true` and `[secrets] encrypt = true`, the gateway retains an IdP
+    /// refresh token returned by device authorization or browser Authorization
+    /// Code enrollment as a short-lived pending grant, binds it to the newly
+    /// issued device certificate, seals it at rest, and lets that device renew
+    /// access tokens through `auth/refresh` without holding a refresh token on
+    /// the client. Turning this off retires and deletes existing refresh grants
+    /// for this alias.
+    ///
+    /// Does not enable refresh for dashboard sign-in or CLI commands
+    /// (`zeroclaw oidc login`, `zeroclaw oidc token`), and never adds
+    /// `offline_access` or any other scope implicitly: configure `scopes`
+    /// explicitly if your IdP requires a scope to issue refresh tokens.
+    pub device_refresh: bool,
 }
 
 impl std::fmt::Debug for OidcConfig {
@@ -15119,6 +15172,7 @@ impl std::fmt::Debug for OidcConfig {
             .field("token_id_claim", &self.token_id_claim)
             .field("max_auth_lifetime_secs", &self.max_auth_lifetime_secs)
             .field("revalidation_secs", &self.revalidation_secs)
+            .field("device_refresh", &self.device_refresh)
             .finish()
     }
 }
@@ -15162,6 +15216,7 @@ impl Default for OidcConfig {
             token_id_claim: DEFAULT_OIDC_TOKEN_ID_CLAIM.to_string(),
             max_auth_lifetime_secs: default_oidc_max_auth_lifetime_secs(),
             revalidation_secs: default_oidc_revalidation_secs(),
+            device_refresh: false,
         }
     }
 }
@@ -21924,6 +21979,18 @@ impl ChannelConfig for WeComWsConfig {
     }
 }
 
+/// Outgoing text format for the WeChat personal iLink channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, ConfigEnum)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum WeChatTextFormat {
+    /// Strip Markdown syntax before sending (historical behavior).
+    #[default]
+    Plain,
+    /// Send the original Markdown text unchanged.
+    Native,
+}
+
 /// WeChat personal iLink Bot channel configuration.
 ///
 /// Uses the iLink Bot API (`ilinkai.weixin.qq.com`) with QR-code login.
@@ -21940,6 +22007,13 @@ pub struct WeChatConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub enabled: bool,
+    /// How outgoing text is encoded for iLink.
+    ///
+    /// `plain` preserves the historical behavior and is the safe default.
+    /// `native` sends Markdown syntax unchanged for clients that render it.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub text_format: WeChatTextFormat,
     /// Override the iLink API base URL. Default: `https://ilinkai.weixin.qq.com`.
     #[tab(Advanced)]
     #[serde(default)]
@@ -25540,6 +25614,7 @@ impl Config {
         self.collect_dns_pinned_proxy_warnings(&mut warnings);
         self.collect_peer_groups_warnings(&mut warnings);
         self.collect_context_compression_ignored_warnings(&mut warnings);
+        self.collect_knowledge_bundles_ignored_warnings(&mut warnings);
         self.collect_verifiable_intent_warnings(&mut warnings);
         self.collect_cron_claim_warnings(&mut warnings);
         self.collect_compiled_out_tool_warnings(&mut warnings);
@@ -25937,6 +26012,41 @@ impl Config {
                     format!("runtime_profiles.{alias}.context_compression.{field}"),
                 ));
             }
+        }
+    }
+
+    fn collect_knowledge_bundles_ignored_warnings(
+        &self,
+        warnings: &mut Vec<crate::validation_warnings::ValidationWarning>,
+    ) {
+        use crate::validation_warnings::{KNOWLEDGE_BUNDLES_UNSUPPORTED, ValidationWarning};
+
+        let message = "ZeroClaw currently ignores knowledge_bundles at runtime, so the configured \
+                       sources have no effect.";
+
+        let mut bundle_aliases: Vec<_> = self.knowledge_bundles.keys().collect();
+        bundle_aliases.sort_unstable();
+        for alias in bundle_aliases {
+            warnings.push(ValidationWarning::new(
+                KNOWLEDGE_BUNDLES_UNSUPPORTED,
+                message,
+                format!("knowledge_bundles.{alias}"),
+            ));
+        }
+
+        let mut agent_aliases: Vec<_> = self
+            .agents
+            .iter()
+            .filter(|(_, agent)| !agent.knowledge_bundles.is_empty())
+            .map(|(alias, _)| alias)
+            .collect();
+        agent_aliases.sort_unstable();
+        for alias in agent_aliases {
+            warnings.push(ValidationWarning::new(
+                KNOWLEDGE_BUNDLES_UNSUPPORTED,
+                message,
+                format!("agents.{alias}.knowledge_bundles"),
+            ));
         }
     }
 
@@ -33447,6 +33557,44 @@ zeroclaw-operators = "operator"
             "no claim-based classification unless the operator declares the claim"
         );
         assert_eq!(defaults.actor_claim_marks, OidcActorKind::Service);
+        assert!(
+            !defaults.device_refresh,
+            "daemon-held device refresh grants must default off and require explicit opt-in"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn oidc_device_refresh_defaults_false_and_round_trips_opt_in() {
+        let omitted: OidcConfig = toml::from_str(
+            r#"
+issuer = "https://idp.example"
+audience = "zeroclaw"
+claim_path = "groups"
+[profile_map]
+ops = "operator"
+"#,
+        )
+        .unwrap();
+        assert!(!omitted.device_refresh);
+        omitted.validate("corp").unwrap();
+
+        let opted_in: OidcConfig = toml::from_str(
+            r#"
+issuer = "https://idp.example"
+audience = "zeroclaw"
+claim_path = "groups"
+device_refresh = true
+[profile_map]
+ops = "operator"
+"#,
+        )
+        .unwrap();
+        assert!(opted_in.device_refresh);
+        opted_in.validate("corp").unwrap();
+
+        let encoded = toml::to_string(&opted_in).unwrap();
+        let decoded: OidcConfig = toml::from_str(&encoded).unwrap();
+        assert!(decoded.device_refresh);
     }
 
     #[::core::prelude::v1::test]
@@ -35496,7 +35644,15 @@ enabled = true
     #[test]
     async fn validate_rejects_unknown_web_search_provider_while_enabled() {
         let mut config = Config::default();
-        for name in ["keenable", "Keenable", " ddg ", "default", "", "sofya"] {
+        for name in [
+            "keenable",
+            "Keenable",
+            "perplexity",
+            " ddg ",
+            "default",
+            "",
+            "sofya",
+        ] {
             config.web_search.search_provider = name.into();
             config
                 .validate()
@@ -37700,6 +37856,25 @@ auto_save = true
             .expect("auth method parses");
             assert_eq!(parsed.auth_method, expected);
         }
+    }
+
+    #[test]
+    async fn gemini_alias_parses_oauth_mode() {
+        let minimal: GeminiModelProviderConfig =
+            toml::from_str(r#"model = "gemini-2.5-flash""#).expect("minimal Gemini alias");
+        assert_eq!(minimal.oauth_mode, None);
+
+        let full: GeminiModelProviderConfig = toml::from_str(
+            r#"
+                model = "gemini-4-hydrogen"
+                auth_mode = "o_auth"
+                oauth_mode = "per_user_quota"
+                oauth_client_id = "desktop-client.apps.googleusercontent.com"
+            "#,
+        )
+        .expect("Gemini alias with oauth_mode");
+        assert_eq!(full.auth_mode, Some(AuthMode::OAuth));
+        assert_eq!(full.oauth_mode, Some(GeminiOAuthMode::PerUserQuota));
     }
 
     #[test]
@@ -58719,6 +58894,68 @@ allowed_users = []
                 .iter()
                 .any(|w| w.code == "context_compression_unsupported"),
             "explicit default values must not flag context_compression_unsupported: {warnings:?}"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn collect_warnings_silent_for_default_and_empty_knowledge_bundles() {
+        use crate::validation_warnings::KNOWLEDGE_BUNDLES_UNSUPPORTED;
+
+        assert!(warnings_with_code(&Config::default(), KNOWLEDGE_BUNDLES_UNSUPPORTED).is_empty());
+        let config: Config = toml::from_str(
+            r#"
+            [knowledge_bundles]
+
+            [agents.idle]
+            knowledge_bundles = []
+            "#,
+        )
+        .unwrap();
+        assert!(warnings_with_code(&config, KNOWLEDGE_BUNDLES_UNSUPPORTED).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn collect_warnings_flags_knowledge_bundles_in_alias_order() {
+        let config: Config = toml::from_str(
+            r#"
+            [knowledge_bundles.notes]
+            sources = ["notes.md"]
+
+            [knowledge_bundles.archive]
+
+            [knowledge_bundles.guide]
+            sources = ["guide.md"]
+
+            [agents.writer]
+            knowledge_bundles = ["notes", "guide"]
+
+            [agents.researcher]
+            knowledge_bundles = ["guide"]
+
+            [agents.idle]
+            knowledge_bundles = []
+            "#,
+        )
+        .unwrap();
+        let warnings = warnings_with_code(&config, "knowledge_bundles_unsupported");
+        let paths: Vec<_> = warnings
+            .iter()
+            .map(|warning| warning.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "knowledge_bundles.archive",
+                "knowledge_bundles.guide",
+                "knowledge_bundles.notes",
+                "agents.researcher.knowledge_bundles",
+                "agents.writer.knowledge_bundles",
+            ]
+        );
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| warning.message.contains("sources have no effect"))
         );
     }
 
