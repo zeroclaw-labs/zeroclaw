@@ -23,7 +23,6 @@ zc-sidebar-title = Agents
 zc-dock-header = Dock { $side }
 zc-dock-side-left = left
 zc-dock-side-right = right
-zc-dock-switch-side = [↔]
 zc-dock-setting-sessions = Sessions visibility
 zc-dock-setting-side = Dock side
 zc-dock-setting-width = Dock width
@@ -147,6 +146,10 @@ zc-zerocode-agent-theme-cleared = Override cleared for { $agent }
 zc-input-no-pending-attachments = No pending attachments.
 zc-input-no-clipboard-image = Clipboard is empty.
 zc-input-placeholder-chat = Type to chat
+
+# ── Empty conversation ────────────────────────────────────────────
+zc-chat-transcript-empty = Nothing here yet
+zc-chat-transcript-empty-hint = Your first message starts the transcript.
 
 zc-input-help-completions-navigate = Navigate completions
 zc-input-help-completions-accept = Accept
@@ -525,6 +528,9 @@ zc-chat-elicitation-expired = The agent stopped waiting for an answer to its que
 zc-chat-elicitation-outcome-note = { $outcome } (Question: { $question })
 zc-chat-session-restarted = New session started.
 zc-chat-session-cap = Session limit for this pane reached ({ $max }). Close a session from the sidebar first.
+zc-config-sessions-limit-range = max_tracked_per_pane must be between { $min } and { $max }
+zc-config-sessions-malformed = [sessions] in { $path } is malformed
+zc-config-sessions-invalid = [sessions] is invalid
 zc-chat-load-session-not-found = No saved session matches "{ $query }".
 zc-chat-load-session-list-error = Failed to list saved sessions: { $error }
 zc-chat-load-session-already-active = That session is already open in this pane.

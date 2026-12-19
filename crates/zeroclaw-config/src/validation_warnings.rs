@@ -51,6 +51,9 @@ pub const DEAD_DELEGATE_GRANTS: &str = "dead_delegate_grants";
 /// stays inbound-only even though the operator configured sending.
 pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configured";
 
+/// Stable code for configured knowledge bundles with no runtime consumer.
+pub const KNOWLEDGE_BUNDLES_UNSUPPORTED: &str = "knowledge_bundles_unsupported";
+
 /// One non-fatal validation issue surfaced after a successful save.
 ///
 /// Stable codes (extend as new warnings are added):
@@ -107,6 +110,9 @@ pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configur
 /// - `context_compression_invalid_threshold`: `context_compression.enabled`
 ///   is set but `threshold_ratio` is outside `(0, 1]`, so summary compaction
 ///   never runs.
+/// - `knowledge_bundles_unsupported`: one warning per named knowledge bundle
+///   and per agent with a non-empty `knowledge_bundles` list. The runtime
+///   ignores knowledge bundles, so their configured sources have no effect.
 /// - `proxy_conflicts_with_dns_pinned_tools`: the configured proxy scope
 ///   selects `http_request` and/or `web_fetch`, whose validated DNS answers
 ///   require direct transport and therefore make the selected tool fail.

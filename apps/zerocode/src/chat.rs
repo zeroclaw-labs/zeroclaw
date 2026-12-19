@@ -13,10 +13,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{
-        Block, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
-        ScrollbarOrientation, ScrollbarState, Wrap,
-    },
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, ScrollbarState, Wrap},
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -553,10 +550,6 @@ fn classify_turn_failure(content: &str) -> SessionError {
     }
 }
 
-/// Upper bound on sessions one chat-like pane tracks (focused + background).
-/// Two panes keep the TUI comfortably under the daemon's 64-session cap.
-pub(crate) const MAX_TRACKED_SESSIONS_PER_PANE: usize = 8;
-
 pub(crate) struct Chat {
     rpc: Arc<RpcClient>,
     rpc_out: Arc<RpcOutbound>,
@@ -601,6 +594,9 @@ pub(crate) struct Chat {
     prompt_completion_rx: mpsc::Receiver<PromptCompletion>,
     phase: ChatPhase,
     pane_kind: PaneKind,
+    /// Immutable effective client-side cap for this pane. The daemon enforces
+    /// its own independent aggregate session capacity.
+    max_tracked_sessions_per_pane: usize,
     /// Where a fresh session reads the directory zerocode was launched from.
     launch_dir: LaunchDirSource,
     /// Live but unfocused sessions of this pane. Each keeps its full
@@ -1006,16 +1002,33 @@ impl SteerOutcome {
 }
 
 impl Chat {
+    #[cfg(test)]
     pub(crate) fn new(rpc: Arc<RpcClient>, pane_kind: PaneKind) -> Self {
+        Self::new_with_max_tracked_sessions(
+            rpc,
+            pane_kind,
+            crate::config::DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE,
+        )
+    }
+
+    pub(crate) fn new_with_max_tracked_sessions(
+        rpc: Arc<RpcClient>,
+        pane_kind: PaneKind,
+        max_tracked_sessions_per_pane: usize,
+    ) -> Self {
+        assert!(
+            (1..=crate::config::MAX_CONFIGURED_TRACKED_SESSIONS_PER_PANE)
+                .contains(&max_tracked_sessions_per_pane)
+        );
         let (git_branch_tx, git_branch_rx) = mpsc::channel(4);
         let (model_fetch_tx, model_fetch_rx) = mpsc::channel(4);
         let (path_open_tx, path_open_rx) = mpsc::channel(4);
         let (session_reattach_tx, session_reattach_rx) =
-            mpsc::channel(MAX_TRACKED_SESSIONS_PER_PANE);
-        let (session_resync_tx, session_resync_rx) = mpsc::channel(MAX_TRACKED_SESSIONS_PER_PANE);
+            mpsc::channel(max_tracked_sessions_per_pane);
+        let (session_resync_tx, session_resync_rx) = mpsc::channel(max_tracked_sessions_per_pane);
         let (session_refresh_tx, session_refresh_rx) = mpsc::channel(1);
         let (prompt_completion_tx, prompt_completion_rx) =
-            mpsc::channel(MAX_TRACKED_SESSIONS_PER_PANE);
+            mpsc::channel(max_tracked_sessions_per_pane);
         Self {
             rpc: rpc.clone(),
             rpc_out: rpc.rpc.clone(),
@@ -1045,6 +1058,7 @@ impl Chat {
                 loading: true,
             },
             pane_kind,
+            max_tracked_sessions_per_pane,
             launch_dir: std::env::current_dir,
             background: Vec::new(),
             session_order: Vec::new(),
@@ -1360,7 +1374,11 @@ impl Chat {
         };
         let old_sid = entry.session_id.clone();
         let agent_alias = entry.agent_alias.clone();
-        let mut fresh = Self::new(self.rpc.clone(), self.pane_kind);
+        let mut fresh = Self::new_with_max_tracked_sessions(
+            self.rpc.clone(),
+            self.pane_kind,
+            self.max_tracked_sessions_per_pane,
+        );
         fresh.launch_dir = self.launch_dir;
         match fresh.start_session(&agent_alias, None).await {
             SessionStartOutcome::Started => {
@@ -2212,13 +2230,13 @@ impl Chat {
         // A confirmed directory starts an *additional* session, so the pane cap
         // applies here exactly as it does to the sidebar "+". Refusing before
         // the stash keeps the live session focused instead of parking it
-        // behind a picker that cannot add the ninth tracked session it would
+        // behind a picker that cannot add the extra tracked session it would
         // need to honor the selection.
-        if self.tracked_session_count() >= MAX_TRACKED_SESSIONS_PER_PANE {
+        if self.tracked_session_count() >= self.max_tracked_sessions_per_pane {
             if let ChatPhase::Active(ref mut state) = self.phase {
                 state.set_info_notice(crate::i18n::t_args(
                     "zc-chat-session-cap",
-                    &[("max", &MAX_TRACKED_SESSIONS_PER_PANE.to_string())],
+                    &[("max", &self.max_tracked_sessions_per_pane.to_string())],
                 ));
             }
             return;
@@ -2359,11 +2377,11 @@ impl Chat {
 
     /// Sidebar "+" always creates a new session, preserving existing siblings.
     pub(crate) async fn add_agent_session(&mut self, agent_alias: &str) {
-        if self.tracked_session_count() >= MAX_TRACKED_SESSIONS_PER_PANE {
+        if self.tracked_session_count() >= self.max_tracked_sessions_per_pane {
             if let ChatPhase::Active(ref mut state) = self.phase {
                 state.set_info_notice(crate::i18n::t_args(
                     "zc-chat-session-cap",
-                    &[("max", &MAX_TRACKED_SESSIONS_PER_PANE.to_string())],
+                    &[("max", &self.max_tracked_sessions_per_pane.to_string())],
                 ));
             }
             return;
@@ -2417,11 +2435,16 @@ impl Chat {
         let worker_cancelled = Arc::clone(&cancelled);
         let phase = Arc::new(AtomicU8::new(ENTRY_RETRY_PRE_SESSION));
         let worker_phase = Arc::clone(&phase);
+        let max_tracked_sessions_per_pane = self.max_tracked_sessions_per_pane;
         let (result_tx, result_rx) = oneshot::channel();
         self.entry_retry_attempt = Some(EntryRetryAttempt {
             result_rx,
             worker: tokio::spawn(async move {
-                let mut retry = Chat::new(rpc, PaneKind::Chat);
+                let mut retry = Chat::new_with_max_tracked_sessions(
+                    rpc,
+                    PaneKind::Chat,
+                    max_tracked_sessions_per_pane,
+                );
                 retry.entry_retry_preparing = true;
                 if !resume_entries.is_empty() {
                     retry.set_resume_sessions(resume_entries);
@@ -2807,7 +2830,7 @@ impl Chat {
                     retained.push(entry);
                     continue;
                 }
-                if self.tracked_session_count() >= MAX_TRACKED_SESSIONS_PER_PANE {
+                if self.tracked_session_count() >= self.max_tracked_sessions_per_pane {
                     retained.push(entry);
                     continue;
                 }
@@ -4584,9 +4607,10 @@ impl Chat {
                         crate::keymap::action_key_labels(crate::keymap::ChatTabAction::NewSession)
                             .join(" / ");
                     let hint = crate::i18n::t_args("zc-chat-restore-start-new", &[("key", &keys)]);
-                    let block = Block::default()
-                        .title(self.pane_kind.name())
-                        .borders(Borders::ALL);
+                    let block = theme::workspace_block(Span::styled(
+                        format!(" {}", self.pane_kind.name()),
+                        theme::title_style(),
+                    ));
                     frame.render_widget(
                         Paragraph::new(format!("{msg}\n\n{hint}"))
                             .block(block)
@@ -5544,7 +5568,9 @@ impl Chat {
                 }
 
                 let item_count = state.model_picker.item_count();
-                if let Some(idx) = mouse::list_click_index(row, modal_rect, 0, item_count) {
+                if let Some(idx) =
+                    mouse::panel_list_click_index(col, row, modal_rect, 0, item_count)
+                {
                     if let Some(picker) = state.model_picker.picker_mut() {
                         picker.cursor = idx;
                     }
@@ -5666,11 +5692,11 @@ impl Chat {
             return;
         }
 
-        if self.tracked_session_count() >= MAX_TRACKED_SESSIONS_PER_PANE {
+        if self.tracked_session_count() >= self.max_tracked_sessions_per_pane {
             if let ChatPhase::Active(ref mut state) = self.phase {
                 state.set_info_notice(crate::i18n::t_args(
                     "zc-chat-session-cap",
-                    &[("max", &MAX_TRACKED_SESSIONS_PER_PANE.to_string())],
+                    &[("max", &self.max_tracked_sessions_per_pane.to_string())],
                 ));
             }
             return;
@@ -6118,7 +6144,8 @@ impl Chat {
                     MouseEventKind::Down(MouseButton::Left)
                         if mouse::in_rect(mouse.column, mouse.row, overlay_area) =>
                     {
-                        if let Some(idx) = mouse::list_click_index(
+                        if let Some(idx) = mouse::panel_list_click_index(
+                            mouse.column,
                             mouse.row,
                             click_area,
                             list_state.offset(),
@@ -6250,7 +6277,8 @@ impl Chat {
                             state.session_overlay = SessionOverlay::None;
                         } else {
                             let count = sessions.len();
-                            if let Some(idx) = mouse::list_click_index(
+                            if let Some(idx) = mouse::panel_list_click_index(
+                                col,
                                 row,
                                 overlay_area,
                                 list_state.offset(),
@@ -7104,6 +7132,21 @@ fn picker_nav_keys() -> String {
     parts.join("/")
 }
 
+/// Width at which the picker's question and its key hint share one line.
+fn picker_header_inline_min_width() -> u16 {
+    crate::display_width::display_width(&format!(
+        "{}  {}",
+        crate::i18n::t("zc-chat-picker-header"),
+        crate::i18n::t_args(
+            "zc-chat-picker-header-hint",
+            &[("keys", &picker_nav_keys())]
+        )
+    )) as u16
+}
+
+/// Marker column shared by every agent-picker row.
+const PICKER_SELECTED_MARK: &str = "\u{258c} ";
+
 fn draw_agent_picker(
     frame: &mut Frame,
     area: Rect,
@@ -7113,12 +7156,9 @@ fn draw_agent_picker(
     tab_title: &str,
     acp_memory_note: Option<String>,
 ) -> Rect {
-    let block = Block::default()
-        .title(Span::styled(format!(" {tab_title} "), theme::title_style()))
-        .borders(Borders::ALL)
-        .border_style(theme::dim_style());
-
+    let block = theme::workspace_block(Span::styled(format!(" {tab_title}"), theme::title_style()));
     let inner = block.inner(area);
+    frame.render_widget(Clear, area);
     frame.render_widget(block, area);
 
     if loading {
@@ -7150,27 +7190,51 @@ fn draw_agent_picker(
         ])
         .split(inner);
 
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            format!("{} ", crate::i18n::t("zc-chat-picker-header")),
-            theme::body_style(),
+    let hint = Span::styled(
+        crate::i18n::t_args(
+            "zc-chat-picker-header-hint",
+            &[("keys", &picker_nav_keys())],
         ),
-        Span::styled(
-            crate::i18n::t_args(
-                "zc-chat-picker-header-hint",
-                &[("keys", &picker_nav_keys())],
+        theme::dim_style(),
+    );
+    // Two `Line` values in the compact branch: a `Span::raw("\n")` would stay
+    // inside one `Line` and the hint would never move to its own row.
+    let header_lines: Vec<Line> = if chunks[0].width >= picker_header_inline_min_width() {
+        // One line when it fits: the hint rides beside the question instead of
+        // borrowing a row from the answer list.
+        vec![Line::from(vec![
+            Span::styled(
+                format!("{}  ", crate::i18n::t("zc-chat-picker-header")),
+                theme::heading_style(),
             ),
-            theme::dim_style(),
-        ),
-    ]));
-    frame.render_widget(header, chunks[0]);
+            hint,
+        ])]
+    } else {
+        vec![
+            Line::from(vec![Span::styled(
+                crate::i18n::t("zc-chat-picker-header"),
+                theme::heading_style(),
+            )]),
+            Line::from(vec![hint]),
+        ]
+    };
+    frame.render_widget(Paragraph::new(header_lines), chunks[0]);
 
+    // A selection mark in the marker column keeps every row aligned; the text
+    // of the focused row is painted over the theme's surface fill.
     let items: Vec<ListItem> = agents
         .iter()
-        .map(|a| ListItem::new(Span::styled(a.as_str(), theme::body_style())))
+        .map(|a| ListItem::new(Line::from(Span::styled(a.as_str(), theme::body_style()))))
         .collect();
-    let list = List::new(items).highlight_style(theme::list_highlight_style());
-    frame.render_stateful_widget(list, chunks[1], list_state);
+    let list = List::new(items)
+        .highlight_symbol(PICKER_SELECTED_MARK)
+        .highlight_style(theme::selected_style());
+    let mut state = ListState::default().with_offset(list_state.offset());
+    state.select(list_state.selected());
+    frame.render_stateful_widget(list, chunks[1], &mut state);
+    // Keep the offset this frame computed so clicks after a scroll resolve to
+    // the row the user sees.
+    *list_state = state;
 
     // On the ACP no-saved-session path (a fresh Code start with nothing to
     // resume) the resume picker never appears, so surface the same
@@ -7197,11 +7261,7 @@ fn draw_agent_picker(
 // ── Error rendering ──────────────────────────────────────────────
 
 fn draw_error(frame: &mut Frame, area: Rect, msg: &str, tab_title: &str) {
-    let block = Block::default()
-        .title(Span::styled(format!(" {tab_title} "), theme::title_style()))
-        .borders(Borders::ALL)
-        .border_style(theme::dim_style());
-
+    let block = theme::workspace_block(Span::styled(format!(" {tab_title}"), theme::title_style()));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -7588,11 +7648,7 @@ fn chord_label_pair(
 
 fn render_queue_shell(f: &mut Frame, area: Rect, count: usize) -> Rect {
     let title = crate::i18n::t_args("zc-queue-title", &[("count", &count.to_string())]);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(theme::dim_style())
-        .title(Span::styled(format!(" {title} "), theme::title_style()))
-        .style(theme::fill_style());
+    let block = theme::drawer_block(&title);
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
@@ -7690,7 +7746,7 @@ fn render_queue_sidebar(f: &mut Frame, state: &mut ChatState, area: Rect) {
     // and pushed the queue out of alignment; the preview is already clipped to
     // the inner width above, and ratatui truncates anything still too wide.
     let para = Paragraph::new(rows)
-        .style(theme::fill_style())
+        .style(theme::panel_surface_style())
         .scroll((scroll, 0));
     f.render_widget(para, inner);
 }
@@ -8607,6 +8663,7 @@ fn render_entry_into(
     waiting: bool,
     local_diff: Option<&zeroclaw_api::local_file_diff::LocalFileDiff>,
     lines: &mut Vec<Line<'static>>,
+    fences: &mut Vec<CachedCodeBlock>,
 ) -> Option<usize> {
     let sel_mod = if is_selected {
         Modifier::REVERSED
@@ -8650,10 +8707,10 @@ fn render_entry_into(
             }
         }
         ChatEntry::AgentMessage(text) => {
-            render_agent_message_into(text, is_selected, width, lines);
+            render_agent_message_into(text, is_selected, width, lines, fences);
         }
         ChatEntry::AgentMessageContinuation(text) => {
-            render_agent_message_into(text, is_selected, width, lines);
+            render_agent_message_into(text, is_selected, width, lines, fences);
         }
         ChatEntry::AgentThought(text) => {
             if show_thoughts {
@@ -8708,6 +8765,7 @@ fn render_agent_message_into(
     is_selected: bool,
     width: u16,
     lines: &mut Vec<Line<'static>>,
+    fences: &mut Vec<CachedCodeBlock>,
 ) {
     let sel_mod = if is_selected {
         Modifier::REVERSED
@@ -8718,36 +8776,29 @@ fn render_agent_message_into(
         format!("{} ", crate::i18n::t("zc-chat-label-agent")),
         theme::agent_label_style().add_modifier(sel_mod),
     )]));
-    let md_lines = markdown_to_lines(text, width);
+    let offset = lines.len();
+    let md_lines = markdown_with_fences(text, width, |header, footer, body| {
+        fences.push(CachedCodeBlock {
+            header: offset + header,
+            footer: offset + footer,
+            text: Arc::from(body),
+        });
+    });
     for mut line in md_lines {
         if is_selected {
-            line = Line::from(
-                line.spans
-                    .into_iter()
-                    .map(|s| s.patch_style(Style::default().add_modifier(Modifier::REVERSED)))
-                    .collect::<Vec<_>>(),
-            );
+            for span in &mut line.spans {
+                span.style = span.style.add_modifier(Modifier::REVERSED);
+            }
         }
         lines.push(line);
     }
 }
 
-/// Locate the `[Copy]` label within a code-fence bar line. Returns the label's
-/// starting column (display cells from line start) and its trimmed width in
-/// cells, or `None` if the line has no copy label.
-fn label_cells(line: &Line<'static>, copy_lbl: &str) -> Option<(u16, u16)> {
-    use unicode_width::UnicodeWidthStr;
-    let mut col = 0u16;
-    for span in &line.spans {
-        let content = span.content.as_ref();
-        if content == copy_lbl {
-            let lead = copy_lbl.len() - copy_lbl.trim_start().len();
-            let trimmed = copy_lbl.trim();
-            return Some((col + lead as u16, UnicodeWidthStr::width(trimmed) as u16));
-        }
-        col += UnicodeWidthStr::width(content) as u16;
-    }
-    None
+/// Both actions use the same display-cell measurements, including when
+/// localized. A clipped label must not create a hit target in the dock.
+fn fence_action(width: u16, copy: &str) -> Option<(u16, u16)> {
+    let cells = u16::try_from(crate::display_width::display_width(copy)).ok()?;
+    (cells > 0 && cells <= width).then(|| ((width - cells) / 2, cells))
 }
 
 fn message_copy_label() -> String {
@@ -8850,28 +8901,6 @@ fn context_menu_rect(
         width,
         height,
     ))
-}
-
-/// Recover the fence language token from a code-fence header bar line. The
-/// header's first span is `┌─ lang ─────`; the ` code ` fallback label and an
-/// empty info string both yield `None` so the rebuilt fence stays unlabelled.
-fn header_fence_lang(line: &Line<'static>) -> Option<String> {
-    let first = line.spans.first().map(|s| s.content.as_ref()).unwrap_or("");
-    let token = first
-        .trim_start_matches('\u{250c}')
-        .trim_matches('\u{2500}')
-        .trim();
-    if token.is_empty() || token == "code" {
-        None
-    } else {
-        Some(token.to_string())
-    }
-}
-
-/// Return the code body for clipboard copy without markdown fences.
-/// Users pasting into a terminal expect raw commands, not fenced blocks.
-fn fenced_text(_lang: Option<&str>, body: &str) -> String {
-    body.to_string()
 }
 
 #[cfg(test)]
@@ -9060,7 +9089,10 @@ fn copy_region(
     text: &Arc<str>,
     group: usize,
 ) -> Option<CopyHitRegion> {
-    if global_row < scroll || global_row >= scroll + body.height {
+    if global_row < scroll
+        || global_row >= scroll.saturating_add(body.height)
+        || col.saturating_add(cells) > body.width
+    {
         return None;
     }
     Some(CopyHitRegion {
@@ -9243,6 +9275,27 @@ type ConversationRenderResult = ConversationRenderWork;
 #[cfg(not(test))]
 type ConversationRenderResult = ();
 
+/// Centred placeholder for a session that has not exchanged a message yet.
+fn empty_transcript_lines(height: u16) -> Vec<Line<'static>> {
+    let blank = usize::from(height.saturating_sub(3) / 2);
+    let mut lines = vec![Line::from(""); blank];
+    lines.push(
+        Line::from(Span::styled(
+            crate::i18n::t("zc-chat-transcript-empty"),
+            theme::heading_style(),
+        ))
+        .centered(),
+    );
+    lines.push(
+        Line::from(Span::styled(
+            crate::i18n::t("zc-chat-transcript-empty-hint"),
+            theme::dim_style(),
+        ))
+        .centered(),
+    );
+    lines
+}
+
 #[cfg(test)]
 fn render_conversation(
     f: &mut Frame,
@@ -9258,16 +9311,17 @@ fn render_conversation_with_path_links(
     area: Rect,
     path_links: bool,
 ) -> ConversationRenderResult {
-    state.refresh_title_hit_rects(area);
     state.expire_copy_feedback();
-
-    // Width must be computed before cache rebuild — table column budgets
-    // depend on it, and a width change invalidates cached layouts.
-    let inner_width = area.width.saturating_sub(2);
+    // One geometry for wrapping, streaming, selection and hit testing. The
+    // left inset aligns with the prompt; the right is reserved for the track.
+    let block = theme::workspace_block(state.layout_title(area));
+    let inner = block.inner(area);
+    let inner_width = inner.width;
 
     state.refresh_labels_day(chrono::Local::now().date_naive());
 
     // ── Rebuild cached lines only when entries changed ────────
+    state.transcript_layout.check_palette();
     let width_changed = state.transcript_layout.view().cached_render_width != inner_width;
     let path_links_changed = state.transcript_layout.view().cached_path_links != path_links;
     if state.transcript_layout.view().dirty != LinesDirty::Clean
@@ -9275,9 +9329,8 @@ fn render_conversation_with_path_links(
         || path_links_changed
     {
         // Selection endpoints belong to one stable rendered-content geometry.
-        // Viewport movement preserves them, but a cache rebuild does not. A
-        // link restyle keeps text and geometry, so it keeps them too; the
-        // snapshot comparison below still clears them if the text moved.
+        // Link and palette restyles keep text and geometry. The snapshot
+        // comparison below still clears a selection if the text moved.
         let restyle_only = state.transcript_layout.view().dirty == LinesDirty::Restyle
             && !width_changed
             && !path_links_changed;
@@ -9299,38 +9352,6 @@ fn render_conversation_with_path_links(
         state.clear_transcript_selection();
     }
 
-    // Reserve a pinned top row inside the panel for the session's first user
-    // message — a recovery reminder that stays put across scroll and reload.
-    let show_first = state
-        .first_message
-        .as_deref()
-        .is_some_and(|m| !m.is_empty());
-    let first_row_h: u16 = if show_first && area.height > 2 { 1 } else { 0 };
-
-    let inner_height = area.height.saturating_sub(2).saturating_sub(first_row_h);
-
-    let block = theme::panel_block(&format!(" {} ", state.title()));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    if first_row_h == 1 {
-        let first_row = Rect::new(inner.x, inner.y, inner.width, 1);
-        let msg = state.first_message.as_deref().unwrap_or_default();
-        let line = Line::from(Span::styled(
-            pinned_preview_source(msg, first_row.width),
-            theme::dim_style(),
-        ));
-        f.render_widget(Paragraph::new(line).wrap(Wrap { trim: true }), first_row);
-    }
-
-    // Conversation paragraph fills the inner area below the pinned row.
-    let body_area = Rect::new(
-        inner.x,
-        inner.y + first_row_h,
-        inner.width,
-        inner.height.saturating_sub(first_row_h),
-    );
-
     // Build the overlay-only line buffer (streaming text / thinking /
     // approval padding) on transient frames. History is never cloned here —
     // `visible_transient_slice` slices the cached history the same bounded
@@ -9341,12 +9362,18 @@ fn render_conversation_with_path_links(
     } else {
         Vec::new()
     };
-    let transient_row_breaks = if transient {
+    // A fresh session has nothing to read yet; say so where the reply will
+    // appear instead of leaving a dark expanse under the title.
+    if !transient && state.entries.is_empty() && state.first_message.is_none() {
+        overlay_lines.extend(empty_transcript_lines(inner.height));
+    }
+    let overlay_present = transient || !overlay_lines.is_empty();
+    let transient_row_breaks = if overlay_present {
         row_breaks_for_lines(&overlay_lines, inner_width)
     } else {
         Vec::new()
     };
-    let transient_url_regions = if transient {
+    let transient_url_regions = if overlay_present {
         let mut regions = finalize_url_line_regions(&mut overlay_lines, inner_width, path_links);
         offset_url_line_regions(
             &mut regions,
@@ -9357,7 +9384,7 @@ fn render_conversation_with_path_links(
         Vec::new()
     };
 
-    let total_rows = if transient {
+    let total_rows = if overlay_present {
         let overlay_rows = Paragraph::new(overlay_lines.iter().map(borrow_line).collect::<Vec<_>>())
             .wrap(Wrap { trim: false })
             .line_count(inner_width) as u16;
@@ -9369,6 +9396,47 @@ fn render_conversation_with_path_links(
     } else {
         state.transcript_layout.view().cached_total_rows
     };
+
+    // Reserve a pinned top row inside the panel for the session's first user
+    // message — a recovery reminder that stays put across scroll and reload.
+    // It only earns that row when the transcript actually overflows: on a
+    // short conversation the pin would repeat the message sitting right
+    // beneath it.
+    let first_row_h: u16 = if state
+        .first_message
+        .as_deref()
+        .is_some_and(|m| !m.is_empty())
+        && total_rows > inner.height
+        && inner.height > 1
+    {
+        1
+    } else {
+        0
+    };
+    let inner_height = inner.height.saturating_sub(first_row_h);
+
+    // Clear resets the terminal background. Paint the whole canvas, even
+    // past the ends of short lines and below the last message.
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+
+    if first_row_h == 1 {
+        let first_row = Rect::new(inner.x, inner.y, inner_width, 1);
+        let msg = state.first_message.as_deref().unwrap_or_default();
+        let line = Line::from(Span::styled(
+            pinned_preview_source(msg, first_row.width),
+            theme::title_style().add_modifier(Modifier::DIM),
+        ));
+        f.render_widget(Paragraph::new(line).wrap(Wrap { trim: true }), first_row);
+    }
+
+    // Conversation paragraph fills the inner area below the pinned row.
+    let body_area = Rect {
+        y: inner.y + first_row_h,
+        height: inner_height,
+        ..inner
+    };
+
     let max_scroll = total_rows.saturating_sub(inner_height);
     let scroll = if state.pinned_to_bottom {
         max_scroll
@@ -9386,7 +9454,7 @@ fn render_conversation_with_path_links(
     // work stays O(log history + visible) instead of O(history), including
     // on transient frames (live streaming, approval overlay) where only the
     // small overlay buffer above is materialized in full.
-    let (render_lines, render_scroll) = if transient {
+    let (render_lines, render_scroll) = if overlay_present {
         state.visible_transient_slice(scroll, inner_height, &visible_cached_window, overlay_lines)
     } else {
         state.visible_line_slice(scroll, &visible_cached_window)
@@ -9415,25 +9483,20 @@ fn render_conversation_with_path_links(
         scroll,
         body_area,
     );
-    if transient {
+    if overlay_present {
         state.url_hit_regions.extend(project_url_hit_regions(
             &transient_url_regions,
             scroll,
             body_area,
         ));
     }
-    render_transcript_selection(f, state);
-
     state.last_total_rows = total_rows;
     state.last_inner_height = inner_height;
     state.scroll_offset = scroll;
 
     // Project each entry's line range into screen coords. Off-viewport
     // ranges get no rect.
-    let body_x = body_area.x;
-    let body_y = body_area.y;
-    let body_w = inner_width;
-    let body_h = inner_height;
+    let user_background = theme::surface_style().bg.map(|bg| Style::default().bg(bg));
     state.entry_rects.clear();
     state.tool_header_rects.clear();
     state.tool_footer_rects.clear();
@@ -9441,19 +9504,35 @@ fn render_conversation_with_path_links(
         let (entry_idx, screen_lo, screen_hi, content_width) =
             state.transcript_layout.view().cached_screen_ranges[range_idx];
         let visible_lo = screen_lo.max(scroll);
-        let visible_hi = screen_hi.min(scroll.saturating_add(body_h));
+        let visible_hi = screen_hi.min(scroll.saturating_add(body_area.height));
         debug_assert!(visible_hi > visible_lo);
         // Width follows the entry's rendered text, not the full panel, so a
         // click in the blank margin beside a short message misses every rect
         // and clears the highlight.
         let rect = Rect::new(
-            body_x,
-            body_y + (visible_lo - scroll),
-            content_width.min(body_w),
+            body_area.x,
+            body_area.y + (visible_lo - scroll),
+            content_width.min(body_area.width),
             visible_hi - visible_lo,
         );
         state.entry_rects.push((entry_idx, rect));
 
+        // Paint only the visible rows. The band is not a prefix or padding:
+        // it must never shift text or enter the selection and copy mappings.
+        if let Some(style) = user_background
+            && matches!(
+                state.entries.get(entry_idx),
+                Some(ChatEntry::UserMessage { .. })
+            )
+        {
+            f.buffer_mut().set_style(
+                Rect {
+                    width: body_area.width,
+                    ..rect
+                },
+                style,
+            );
+        }
         if matches!(state.entries.get(entry_idx), Some(ChatEntry::Tool { .. })) {
             let (_, line_lo, line_hi) =
                 state.transcript_layout.view().cached_line_ranges[range_idx];
@@ -9488,33 +9567,27 @@ fn render_conversation_with_path_links(
         }
     }
 
-    let body_rect = Rect::new(body_x, body_y, body_w, body_h);
-    let copy_cached_blocks = state.rebuild_copy_regions(scroll, body_rect);
+    render_transcript_selection(f, state);
+    let copy_cached_blocks = state.rebuild_copy_regions(scroll, body_area);
     if state.in_browse_mode() {
-        state.rebuild_message_copy_region(body_rect);
+        state.rebuild_message_copy_region(body_area);
     } else {
         render_transcript_copy_overlay(f, state);
     }
     render_copy_feedback(f, state);
-    render_message_copy_overlay(f, state, body_rect);
-    if area.height > 2 {
-        let track = Rect::new(
-            area.x + area.width.saturating_sub(1),
-            area.y + 1,
-            1,
-            area.height - 2,
-        );
-        let mut scrollbar_state = state.scrollbar_state();
+    render_message_copy_overlay(f, state, body_area);
+    // The cached window can fit while older entries remain seekable.
+    // Keep the mouse geometry even when a short history needs no thumb.
+    state.scrollbar_track_rect = (area.width > 0 && inner.height > 0)
+        .then(|| Rect::new(area.right() - 1, inner.y, 1, inner.height));
+    if let Some(track) = state.scrollbar_track_rect
+        && (total_rows > inner_height || state.entries.len() > MAX_RENDERED_ENTRIES)
+    {
         f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None),
+            crate::widgets::vertical_scrollbar(),
             track,
-            &mut scrollbar_state,
+            &mut state.scrollbar_state(),
         );
-        state.scrollbar_track_rect = Some(track);
-    } else {
-        state.scrollbar_track_rect = None;
     }
 
     #[cfg(test)]
@@ -9609,8 +9682,8 @@ fn render_transcript_copy_overlay(f: &mut Frame, state: &mut ChatState) {
             .alignment(Alignment::Center)
             .block(
                 Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(theme::accent_style()),
+                    .padding(ratatui::widgets::Padding::uniform(1))
+                    .style(theme::surface_style()),
             ),
             rect,
         );
@@ -9627,7 +9700,8 @@ fn render_message_copy_overlay(f: &mut Frame, state: &ChatState, body: Rect) {
             message_copy_label(),
             theme::accent_style().add_modifier(Modifier::BOLD),
         )))
-        .alignment(Alignment::Center),
+        .alignment(Alignment::Center)
+        .style(theme::surface_style()),
         region.rect,
     );
 }
@@ -9681,8 +9755,8 @@ fn render_context_menu(f: &mut Frame, state: &ChatState) {
     f.render_widget(
         Paragraph::new(lines).alignment(Alignment::Center).block(
             Block::default()
-                .borders(Borders::ALL)
-                .border_style(theme::accent_style()),
+                .padding(ratatui::widgets::Padding::uniform(1))
+                .style(theme::surface_style()),
         ),
         menu.rect,
     );
@@ -9695,7 +9769,8 @@ fn render_copied_label(f: &mut Frame, label: &str, rect: Rect) {
             label.to_string(),
             theme::success_style().add_modifier(Modifier::BOLD),
         )))
-        .alignment(Alignment::Center),
+        .alignment(Alignment::Center)
+        .style(theme::surface_style()),
         rect,
     );
 }
@@ -9971,12 +10046,7 @@ fn render_session_list_overlay(
 
     f.render_widget(Clear, overlay_area);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(Span::styled(title, theme::overlay_border_style()))
-        .border_style(theme::overlay_border_style())
-        .style(theme::fill_style());
-
+    let block = theme::outlined_popup_block(&title);
     let inner = block.inner(overlay_area);
     f.render_widget(block, overlay_area);
 
@@ -10018,6 +10088,7 @@ fn render_session_list_overlay(
     // reserved note rows, so the offset stays consistent with the rows the
     // user can actually see.
     f.render_stateful_widget(list, list_area, list_state);
+    crate::widgets::render_scroll_track(f, list_area, sessions.len(), list_state.offset());
 
     if let (Some(text), Some(note_area)) = (note, note_area) {
         let note_line =
@@ -10026,8 +10097,7 @@ fn render_session_list_overlay(
     }
 }
 
-fn emit_code_block_body(lines: &mut Vec<Line<'static>>, text: &str, lang: Option<&str>) {
-    let body = text.strip_suffix('\n').unwrap_or(text);
+fn emit_code_block_body(lines: &mut Vec<Line<'static>>, body: &str, lang: Option<&str>) {
     if body.is_empty() {
         return;
     }
@@ -10052,40 +10122,42 @@ fn emit_code_block_body(lines: &mut Vec<Line<'static>>, text: &str, lang: Option
     }
 }
 
-/// Builds one full-width code-block border bar: `corner_l`, an optional left
-/// label (the language), then dashes wrapping a centered `[Copy]`, then
-/// `corner_r`. Header and footer share this so their geometry can never drift.
-fn code_block_bar(
-    width: u16,
-    corner_l: char,
-    corner_r: char,
-    label: Option<&str>,
-) -> Line<'static> {
-    let label = label.unwrap_or("");
-    let copy_lbl = " [Copy] ";
-    let label_len = label.chars().count();
-    let copy_len = copy_lbl.chars().count();
-    let inner = (width as usize).saturating_sub(2);
-    let left_total = inner.saturating_sub(copy_len) / 2;
-    let right = inner.saturating_sub(copy_len).saturating_sub(left_total);
-    let left_dashes = left_total.saturating_sub(label_len);
+/// Keep both copy actions centered. Reserve the label's space before
+/// truncating long language identifiers so they never push the button out.
+fn code_block_bar(width: u16, language: Option<&str>) -> Line<'static> {
+    let copy = message_copy_label();
+    let Some((col, cells)) = fence_action(width, &copy) else {
+        return Line::from(crate::widgets::truncate_to_width(
+            language.unwrap_or_default(),
+            width.into(),
+        ))
+        .style(theme::panel_surface_style());
+    };
+    let left = usize::from(col);
+    let label = language
+        .map(|lang| crate::widgets::truncate_to_width(&format!("  {lang}"), left.saturating_sub(1)))
+        .unwrap_or_default();
+    let padding = left.saturating_sub(crate::display_width::display_width(&label));
     Line::from(vec![
         Span::styled(
-            format!("{corner_l}{label}{}", "\u{2500}".repeat(left_dashes)),
-            theme::dim_style(),
+            format!("{label}{}", " ".repeat(padding)),
+            theme::heading_style(),
         ),
-        Span::styled(
-            copy_lbl.to_string(),
-            theme::accent_style().add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("{}{corner_r}", "\u{2500}".repeat(right)),
-            theme::dim_style(),
-        ),
+        Span::styled(copy, theme::accent_style()),
+        Span::raw(" ".repeat(usize::from(width - cells - col))),
     ])
+    .style(theme::panel_surface_style())
 }
 
 fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
+    markdown_with_fences(text, width, |_, _, _| {})
+}
+
+fn markdown_with_fences(
+    text: &str,
+    width: u16,
+    mut on_fence: impl FnMut(usize, usize, &str),
+) -> Vec<Line<'static>> {
     use pulldown_cmark::{Alignment as MdAlign, HeadingLevel};
 
     let mut opts = MdOptions::empty();
@@ -10099,7 +10171,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
     let mut in_bold = false;
     let mut in_italic = false;
     let mut in_strike = false;
-    let mut in_code_block = false;
+    let mut code_header = None;
     let mut code_block_text: String = String::new();
     let mut code_block_lang: Option<String> = None;
     let mut heading_level: Option<HeadingLevel> = None;
@@ -10130,7 +10202,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
 
     let blockquote_gutter = |depth: u32| -> Vec<Span<'static>> {
         (0..depth)
-            .map(|_| Span::styled("\u{2502} ", theme::dim_style()))
+            .map(|_| Span::styled("▌ ", theme::dim_style()))
             .collect()
     };
 
@@ -10194,7 +10266,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
             }
             MdEvent::Start(Tag::CodeBlock(kind)) => {
                 push_line(&mut lines, &mut current_spans);
-                in_code_block = true;
+                code_header = Some(lines.len());
                 code_block_text.clear();
                 code_block_lang = match kind {
                     pulldown_cmark::CodeBlockKind::Fenced(info) => info
@@ -10205,31 +10277,21 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
                     pulldown_cmark::CodeBlockKind::Indented => None,
                 };
 
-                // Header bar: ┌─ lang ──── [Copy] ────┐
-                let lang_display = code_block_lang.clone().unwrap_or_default();
-                let label = if lang_display.is_empty() {
-                    " code ".to_string()
-                } else {
-                    format!(" {} ", lang_display.as_str())
-                };
                 lines.push(code_block_bar(
                     width,
-                    '\u{250c}',
-                    '\u{2510}',
-                    Some(&format!("\u{2500}{label}")),
+                    Some(code_block_lang.as_deref().unwrap_or("code")),
                 ));
             }
             MdEvent::End(TagEnd::CodeBlock) => {
                 push_line(&mut lines, &mut current_spans);
-                in_code_block = false;
-
-                emit_code_block_body(&mut lines, &code_block_text, code_block_lang.as_deref());
-
-                // Footer bar: └──── [Copy] ────┘
-                lines.push(code_block_bar(width, '\u{2514}', '\u{2518}', None));
-
-                // Accumulated code text is ready for clipboard copy;
-                // the Copy action is handled by the chat pane.
+                let body = code_block_text
+                    .strip_suffix('\n')
+                    .unwrap_or(&code_block_text);
+                emit_code_block_body(&mut lines, body, code_block_lang.as_deref());
+                if let Some(header) = code_header.take() {
+                    on_fence(header, lines.len(), body);
+                }
+                lines.push(code_block_bar(width, None));
                 code_block_text.clear();
                 code_block_lang = None;
             }
@@ -10324,7 +10386,7 @@ fn markdown_to_lines(text: &str, width: u16) -> Vec<Line<'static>> {
             }
             MdEvent::Text(t) => {
                 let owned = t.to_string();
-                if in_code_block {
+                if code_header.is_some() {
                     code_block_text.push_str(&owned);
                 } else {
                     let mut style = theme::body_style();
@@ -10790,20 +10852,20 @@ fn render_table(
 
     // Keep the normal one-cell padding on both sides when possible. Under
     // pressure, shed that optional padding before reducing a column below its
-    // widest grapheme. Only a grid whose borders plus graphemes cannot fit may
+    // widest grapheme. Only a grid whose gaps plus graphemes cannot fit may
     // still exceed the viewport.
-    let border_width = cols + 1;
+    let gap_width = cols + 1;
     let minimum_total: usize = minimum.iter().sum();
-    let padding_per_cell: usize = if border_width + cols * 2 + minimum_total <= width as usize {
+    let padding_per_cell: usize = if gap_width + cols * 2 + minimum_total <= width as usize {
         2
-    } else if border_width + cols + minimum_total <= width as usize {
+    } else if gap_width + cols + minimum_total <= width as usize {
         1
     } else {
         0
     };
     let outer_left_padding = usize::from(padding_per_cell > 0);
     let outer_right_padding = padding_per_cell.saturating_sub(outer_left_padding);
-    let frame = border_width + cols * padding_per_cell;
+    let frame = gap_width + cols * padding_per_cell;
     let avail = (width as usize).saturating_sub(frame);
     let total_natural: usize = natural.iter().sum();
 
@@ -10860,18 +10922,6 @@ fn render_table(
         }
     }
 
-    let border = |left: &str, mid: &str, right: &str| -> Line<'static> {
-        let mut s = String::from(left);
-        for (i, w) in widths.iter().enumerate() {
-            s.push_str(&"\u{2500}".repeat(w + padding_per_cell));
-            if i + 1 < widths.len() {
-                s.push_str(mid);
-            }
-        }
-        s.push_str(right);
-        Line::from(Span::styled(s, theme::dim_style()))
-    };
-
     let render_row = |cells: &[String]| -> Vec<Line<'static>> {
         let wrapped_cells = cells
             .iter()
@@ -10883,7 +10933,7 @@ fn render_table(
         (0..row_height)
             .map(|line_index| {
                 let mut spans: Vec<Span<'static>> = Vec::new();
-                spans.push(Span::styled("\u{2502}".to_string(), theme::dim_style()));
+                spans.push(Span::raw(" "));
                 for (index, cell_lines) in wrapped_cells.iter().enumerate() {
                     let align = alignments.get(index).copied().unwrap_or(MdAlign::None);
                     if let Some(fragment) = cell_lines.get(line_index) {
@@ -10917,24 +10967,24 @@ fn render_table(
                             " ".repeat(outer_left_padding + widths[index] + outer_right_padding),
                         ));
                     }
-                    spans.push(Span::styled("\u{2502}".to_string(), theme::dim_style()));
+                    spans.push(Span::raw(" "));
                 }
                 Line::from(spans)
             })
             .collect()
     };
 
-    let mut out: Vec<Line<'static>> = Vec::new();
-    out.push(border("\u{250C}", "\u{252C}", "\u{2510}"));
-    let mut iter = grid.into_iter();
-    if let Some(header) = iter.next() {
-        out.extend(render_row(&header));
-        out.push(border("\u{251C}", "\u{253C}", "\u{2524}"));
+    let mut out = Vec::new();
+    for (index, row) in grid.iter().enumerate() {
+        let mut lines = render_row(row);
+        if index == 0 {
+            let heading = theme::panel_surface_style().patch(theme::heading_style());
+            for line in &mut lines {
+                line.style = heading;
+            }
+        }
+        out.extend(lines);
     }
-    for row in iter {
-        out.extend(render_row(&row));
-    }
-    out.push(border("\u{2514}", "\u{2534}", "\u{2518}"));
     out
 }
 
@@ -11400,13 +11450,11 @@ enum UrlPointerAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CachedCodeBlock {
-    header_row: u16,
-    block_end: u16,
-    header_label: (u16, u16),
-    footer_row: u16,
-    footer_label: Option<(u16, u16)>,
+    // Logical line indices. The transcript's wrapped-row index owns the
+    // projection to screen coordinates for both the header and footer.
+    header: usize,
+    footer: usize,
     text: Arc<str>,
-    group: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12979,50 +13027,36 @@ impl ChatState {
         let mut regions: Vec<CopyHitRegion> = Vec::new();
         let mut context_regions: Vec<CopyHitRegion> = Vec::new();
         let view_end = scroll.saturating_add(body.height);
-        let first = self
-            .transcript_layout
-            .view()
+        let view = self.transcript_layout.view();
+        let rows = &view.cached_line_screen_ranges;
+        let first = view
             .cached_code_blocks
-            .partition_point(|block| block.block_end <= scroll);
-        let visible_blocks = self.transcript_layout.view().cached_code_blocks[first..]
-            .iter()
-            .take_while(|block| block.header_row < view_end);
+            .partition_point(|block| rows[block.footer].1 <= scroll);
+        let action = view
+            .cached_code_blocks
+            .get(first)
+            .and_then(|_| fence_action(view.cached_render_width, &message_copy_label()));
         let mut visited_blocks = 0;
-        for block in visible_blocks {
+        for block in &view.cached_code_blocks[first..] {
+            let header = rows[block.header].0;
+            if header >= view_end {
+                break;
+            }
             visited_blocks += 1;
-            if let Some(region) = code_context_region(
-                block.header_row,
-                block.block_end,
-                scroll,
-                body,
-                &block.text,
-                block.group,
-            ) {
+            let (footer, end) = rows[block.footer];
+            let group = usize::from(header);
+            if let Some(region) = code_context_region(header, end, scroll, body, &block.text, group)
+            {
                 context_regions.push(region);
             }
-            if let Some(region) = copy_region(
-                block.header_row,
-                block.header_label.0,
-                block.header_label.1,
-                scroll,
-                body,
-                &block.text,
-                block.group,
-            ) {
-                regions.push(region);
-            }
-            if let Some((footer_col, footer_cells)) = block.footer_label
-                && let Some(region) = copy_region(
-                    block.footer_row,
-                    footer_col,
-                    footer_cells,
-                    scroll,
-                    body,
-                    &block.text,
-                    block.group,
-                )
-            {
-                regions.push(region);
+            if let Some((col, cells)) = action {
+                for row in [header, footer] {
+                    if let Some(region) =
+                        copy_region(row, col, cells, scroll, body, &block.text, group)
+                    {
+                        regions.push(region);
+                    }
+                }
             }
         }
         self.copy_hit_regions = regions;
@@ -13272,14 +13306,6 @@ impl ChatState {
         self.sync_transcript_selection_viewport();
     }
 
-    pub fn title(&self) -> String {
-        self.title_parts()
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect::<Vec<_>>()
-            .join("  ")
-    }
-
     fn title_parts(&self) -> Vec<(Option<TitleHitTarget>, String)> {
         let short = self.session_id.get(..7).unwrap_or(self.session_id.as_str());
         let mut parts: Vec<(Option<TitleHitTarget>, String)> = Vec::with_capacity(5);
@@ -13297,26 +13323,40 @@ impl ChatState {
         parts
     }
 
-    fn refresh_title_hit_rects(&mut self, area: Rect) {
+    /// Derive the clickable spans from the exact line we paint, including
+    /// the leading identification mark and the gaps between fields.
+    fn layout_title(&mut self, area: Rect) -> Line<'static> {
         self.title_hit_rects.clear();
-        let mut x = area.x.saturating_add(2);
-        let right = area.x.saturating_add(area.width);
+        let mut line = Line::from(Span::styled("◆ ", theme::title_style()));
+        let mut x = area.x.saturating_add(line.width() as u16);
         for (idx, (target, text)) in self.title_parts().into_iter().enumerate() {
             if idx > 0 {
+                line.push_span("  ");
                 x = x.saturating_add(2);
             }
-            let width = crate::display_width::display_width(text.as_str()) as u16;
+            let style = match target {
+                Some(TitleHitTarget::Agent) => theme::title_style(),
+                Some(TitleHitTarget::Model) => theme::heading_style(),
+                Some(TitleHitTarget::ModelProvider) => theme::body_style(),
+                None => theme::dim_style(),
+            };
+            let span = Span::styled(text, style);
+            let width = span
+                .width()
+                .min(usize::from(area.right().saturating_sub(x))) as u16;
             if let Some(target) = target
                 && width > 0
-                && x < right
+                && area.height > 0
             {
                 self.title_hit_rects.push(TitleHitRect {
                     target,
-                    rect: Rect::new(x, area.y, width.min(right.saturating_sub(x)), 1),
+                    rect: Rect::new(x, area.y, width, 1),
                 });
             }
+            line.push_span(span);
             x = x.saturating_add(width);
         }
+        line
     }
 
     fn title_hit_target_at(&self, col: u16, row: u16) -> Option<TitleHitTarget> {
@@ -15888,6 +15928,7 @@ mod tests {
             false,
             None,
             &mut lines,
+            &mut Vec::new(),
         );
         let url_span = lines[0]
             .spans
@@ -18770,7 +18811,7 @@ mod tests {
         assert!(regions.iter().all(|region| region.rect.height == 3));
         assert_eq!(
             terminal.backend().buffer()[(regions[0].rect.x, regions[0].rect.y)].symbol(),
-            "┌"
+            " "
         );
         assert_eq!(
             terminal.backend().buffer()[(regions[0].rect.x + 1, regions[0].rect.y + 1)].symbol(),
@@ -20543,6 +20584,84 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn configured_session_cap_blocks_creation_and_reports_effective_limit() {
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(rpc));
+        let mut chat = Chat::new_with_max_tracked_sessions(client, PaneKind::Chat, 2);
+        chat.phase = ChatPhase::Active(Box::new(state_for("sess-a", "alpha")));
+        chat.background.push(state_for("sess-b", "beta"));
+        chat.session_order = vec!["sess-a".to_string(), "sess-b".to_string()];
+
+        chat.add_agent_session("gamma").await;
+
+        assert!(
+            rx.try_recv().is_err(),
+            "capacity refusal must not create a session"
+        );
+        let ChatPhase::Active(state) = &chat.phase else {
+            panic!("capacity refusal must preserve the focused session");
+        };
+        assert!(
+            state
+                .info_message
+                .as_ref()
+                .is_some_and(|message| message.text.contains('2')),
+            "capacity notice must contain the effective configured limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_session_cap_blocks_existing_session_attachment() {
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(rpc));
+        let mut chat = Chat::new_with_max_tracked_sessions(client, PaneKind::Chat, 1);
+        chat.phase = ChatPhase::Active(Box::new(state_for("sess-a", "alpha")));
+        chat.session_order.push("sess-a".to_string());
+
+        chat.switch_to_session_entry(crate::client::SessionEntry {
+            session_id: "sess-b".to_string(),
+            session_key: "sess-b".to_string(),
+            created_at: "2026-09-06T00:00:00Z".to_string(),
+            last_activity: "2026-09-06T00:00:00Z".to_string(),
+            message_count: 0,
+            agent_alias: Some("beta".to_string()),
+            channel_id: None,
+            name: None,
+        })
+        .await;
+
+        assert!(
+            rx.try_recv().is_err(),
+            "capacity refusal must not attach a session"
+        );
+        assert_eq!(chat.current_session_id(), Some("sess-a"));
+        let ChatPhase::Active(state) = &chat.phase else {
+            panic!("capacity refusal must preserve the focused session");
+        };
+        assert!(
+            state
+                .info_message
+                .as_ref()
+                .is_some_and(|message| message.text.contains('1')),
+            "capacity notice must contain the effective configured limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_session_cap_sizes_per_session_result_channels() {
+        let (tx, _rx) = mpsc::channel::<String>(16);
+        let rpc = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(rpc));
+        let chat = Chat::new_with_max_tracked_sessions(client, PaneKind::Chat, 3);
+
+        assert_eq!(chat.session_reattach_tx.capacity(), 3);
+        assert_eq!(chat.session_resync_tx.capacity(), 3);
+        assert_eq!(chat.prompt_completion_tx.capacity(), 3);
+    }
+
     #[test]
     fn visible_transient_slice_empty_history_overlay_only() {
         let mut s = state();
@@ -20852,19 +20971,22 @@ mod tests {
         );
         s.set_model_identity(Some("anthropic.personal_code"), Some("claude-opus-4-8"));
         assert_eq!(
-            s.title(),
-            "personal_code  9caf2a1  anthropic.personal_code  claude-opus-4-8"
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ personal_code  9caf2a1  anthropic.personal_code  claude-opus-4-8"
         );
     }
 
     #[test]
     fn title_falls_back_before_identity_resolved() {
-        let s = ChatState::new(
+        let mut s = ChatState::new(
             "abcdef1234".to_string(),
             "myagent".to_string(),
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
-        assert_eq!(s.title(), "myagent  abcdef1");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ myagent  abcdef1"
+        );
     }
 
     #[test]
@@ -20875,13 +20997,19 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
         s.set_model_identity(Some("openai.work"), Some("gpt-5"));
-        assert_eq!(s.title(), "ag  abcdef1  openai.work  gpt-5");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ ag  abcdef1  openai.work  gpt-5"
+        );
         s.set_model_identity(None, Some("gpt-5-mini"));
-        assert_eq!(s.title(), "ag  abcdef1  openai.work  gpt-5-mini");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ ag  abcdef1  openai.work  gpt-5-mini"
+        );
         s.set_model_identity(Some("anthropic.personal_code"), Some("claude-opus-4-8"));
         assert_eq!(
-            s.title(),
-            "ag  abcdef1  anthropic.personal_code  claude-opus-4-8"
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ ag  abcdef1  anthropic.personal_code  claude-opus-4-8"
         );
     }
 
@@ -20895,7 +21023,7 @@ mod tests {
         s.set_model_identity(Some("openai.work"), Some("gpt-5"));
         let area = Rect::new(10, 4, 80, 20);
 
-        s.refresh_title_hit_rects(area);
+        s.layout_title(area);
 
         assert_eq!(
             s.title_hit_target_at(25, 4),
@@ -20914,7 +21042,7 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
 
-        s.refresh_title_hit_rects(Rect::new(10, 4, 80, 20));
+        s.layout_title(Rect::new(10, 4, 80, 20));
 
         assert_eq!(s.title_hit_rects.len(), 1);
         assert_eq!(s.title_hit_target_at(12, 4), Some(TitleHitTarget::Agent));
@@ -20930,7 +21058,7 @@ mod tests {
         );
         s.set_model_identity(Some("openai.work"), Some("gpt-5"));
 
-        s.refresh_title_hit_rects(Rect::new(10, 4, 25, 20));
+        s.layout_title(Rect::new(10, 4, 25, 20));
 
         assert_eq!(
             s.title_hit_target_at(33, 4),
@@ -25558,11 +25686,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconnect_reattaches_background_sessions_after_focused() {
+    async fn reconnect_reattaches_background_sessions_at_configured_cap() {
         let (tx, mut rx) = mpsc::channel::<String>(16);
         let rpc = Arc::new(RpcOutbound::new(tx));
         let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
-        let mut chat = Chat::new(client, PaneKind::Chat);
+        let mut chat = Chat::new_with_max_tracked_sessions(client, PaneKind::Chat, 2);
         chat.set_resume_sessions(vec![
             resume_entry("sess-f", "beta", true),
             resume_entry("sess-bg", "alpha", false),
@@ -25634,6 +25762,77 @@ mod tests {
             rows,
             vec![("sess-f".to_string(), true), ("sess-bg".to_string(), false)]
         );
+    }
+
+    #[tokio::test]
+    async fn reconnect_holds_excess_resume_entries_at_configured_cap() {
+        for pane_kind in [PaneKind::Chat, PaneKind::Acp] {
+            for cap in [1, 3] {
+                let (tx, mut rx) = mpsc::channel::<String>(16);
+                let rpc = Arc::new(RpcOutbound::new(tx));
+                let client = Arc::new(RpcClient::with_rpc(Arc::clone(&rpc)));
+                let mut chat = Chat::new_with_max_tracked_sessions(client, pane_kind, cap);
+                chat.phase = ChatPhase::Active(Box::new(state_for("sess-f", "beta")));
+                chat.session_order.push("sess-f".to_string());
+                for idx in 1..=cap + 1 {
+                    let session_id = format!("sess-bg-{idx}");
+                    chat.session_order.push(session_id.clone());
+                    chat.resume_backgrounds
+                        .push(resume_entry(&session_id, "alpha", false));
+                }
+
+                let resume = tokio::spawn(async move {
+                    chat.after_session_start().await;
+                    chat
+                });
+
+                for idx in 1..cap {
+                    let session_id = format!("sess-bg-{idx}");
+                    let request = next_rpc_request(&mut rx, "background resume below cap").await;
+                    assert_eq!(request["method"], method::SESSION_NEW);
+                    assert_eq!(request["params"]["session_id"], session_id);
+                    respond_ok(
+                        &rpc,
+                        &request,
+                        serde_json::json!({ "session_id": session_id, "workspace_dir": "/w" }),
+                    );
+                    let request = next_rpc_request(&mut rx, "background model identity").await;
+                    assert_eq!(request["method"], method::CONFIG_LIST);
+                    respond_ok(&rpc, &request, serde_json::json!([]));
+                    let request = next_rpc_request(&mut rx, "background history replay").await;
+                    assert_eq!(request["method"], method::SESSION_MESSAGES);
+                    respond_ok(&rpc, &request, serde_json::json!({ "messages": [] }));
+                }
+
+                let chat = tokio::time::timeout(Duration::from_secs(2), resume)
+                    .await
+                    .expect("resume must finish without attaching beyond the cap")
+                    .unwrap();
+                assert!(rx.try_recv().is_err(), "excess entries must not send RPCs");
+                assert_eq!(chat.current_session_id(), Some("sess-f"));
+                assert_eq!(chat.background.len() + 1, cap);
+                assert_eq!(
+                    chat.resume_backgrounds
+                        .iter()
+                        .map(|entry| entry.session_id.as_str())
+                        .collect::<Vec<_>>(),
+                    vec![format!("sess-bg-{cap}"), format!("sess-bg-{}", cap + 1)]
+                );
+                let rows = chat.session_summaries();
+                assert_eq!(rows.len(), cap + 2, "retained entries stay visible");
+                assert_eq!(
+                    rows.iter().filter(|row| row.focused).count(),
+                    1,
+                    "background resume must preserve focus"
+                );
+                assert!(rows[0].focused);
+                assert!(
+                    rows[cap..]
+                        .iter()
+                        .all(|row| row.status == SidebarStatus::Errored)
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -25724,14 +25923,17 @@ mod tests {
     async fn retained_resume_entries_count_toward_the_session_cap() {
         let mut chat = active_chat();
         chat.session_order = vec!["sess-1".to_string()];
-        for idx in 2..=MAX_TRACKED_SESSIONS_PER_PANE {
+        for idx in 2..=chat.max_tracked_sessions_per_pane {
             let session_id = format!("sess-{idx}");
             chat.session_order.push(session_id.clone());
             chat.resume_backgrounds
                 .push(resume_entry(&session_id, "agent", false));
         }
 
-        assert_eq!(chat.tracked_session_count(), MAX_TRACKED_SESSIONS_PER_PANE);
+        assert_eq!(
+            chat.tracked_session_count(),
+            chat.max_tracked_sessions_per_pane
+        );
     }
 
     #[tokio::test]
@@ -26575,7 +26777,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<String>(16);
         let rpc = Arc::new(RpcOutbound::new(tx));
         let mut chat = local_code_chat_with_session(&rpc, "sess-old", "/old/project");
-        for idx in 2..=MAX_TRACKED_SESSIONS_PER_PANE {
+        for idx in 2..=crate::config::DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE {
             let session_id = format!("sess-{idx}");
             chat.session_order.push(session_id.clone());
             chat.background.push(state_for(&session_id, "alpha"));
@@ -26602,7 +26804,10 @@ mod tests {
             active_info_notice(&chat),
             crate::i18n::t_args(
                 "zc-chat-session-cap",
-                &[("max", &MAX_TRACKED_SESSIONS_PER_PANE.to_string())]
+                &[(
+                    "max",
+                    &crate::config::DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE.to_string()
+                )]
             )
         );
     }
@@ -26843,16 +27048,19 @@ mod tests {
         // A confirmed directory starts an *additional* session, so the picker
         // must refuse at the cap exactly like the sidebar "+": opening it
         // would stash the live session behind a picker that cannot add the
-        // ninth tracked session it would need to honor the selection.
+        // extra tracked session it would need to honor the selection.
         let (tx, _rx) = mpsc::channel::<String>(16);
         let rpc = Arc::new(RpcOutbound::new(tx));
         let mut chat = local_code_chat_with_session(&rpc, "sess-old", "/old/project");
-        for idx in 2..=MAX_TRACKED_SESSIONS_PER_PANE {
+        for idx in 2..=chat.max_tracked_sessions_per_pane {
             let session_id = format!("sess-{idx}");
             chat.session_order.push(session_id.clone());
             chat.background.push(state_for(&session_id, "alpha"));
         }
-        assert_eq!(chat.tracked_session_count(), MAX_TRACKED_SESSIONS_PER_PANE);
+        assert_eq!(
+            chat.tracked_session_count(),
+            chat.max_tracked_sessions_per_pane
+        );
 
         chat.begin_change_directory();
 
@@ -26861,12 +27069,12 @@ mod tests {
             active_info_notice(&chat),
             crate::i18n::t_args(
                 "zc-chat-session-cap",
-                &[("max", &MAX_TRACKED_SESSIONS_PER_PANE.to_string())]
+                &[("max", &chat.max_tracked_sessions_per_pane.to_string())]
             )
         );
         assert_eq!(
             chat.background.len(),
-            MAX_TRACKED_SESSIONS_PER_PANE - 1,
+            chat.max_tracked_sessions_per_pane - 1,
             "a refused picker must not stash the focused session"
         );
     }
@@ -28272,7 +28480,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _guard = ConfigDirGuard::set(dir.path());
         for pane in [PaneKind::Chat, PaneKind::Acp] {
-            for cap in [1, 4, MAX_TRACKED_SESSIONS_PER_PANE] {
+            for cap in [
+                1,
+                3,
+                crate::config::DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE,
+                12,
+            ] {
                 let rows: Vec<_> = (0..=cap)
                     .map(|i| SidebarSessionSummary {
                         session_id: format!("saved-{i}"),
@@ -28291,7 +28504,7 @@ mod tests {
                     Arc::clone(&rpc),
                     crate::client::Transport::Local,
                 ));
-                let mut chat = Chat::new(client, pane);
+                let mut chat = Chat::new_with_max_tracked_sessions(client, pane, cap);
                 chat.launch_dir =
                     || panic!("a restored session must not read the launch directory");
                 chat.set_resume_sessions(match pane {
@@ -28331,7 +28544,14 @@ mod tests {
                     .expect("restore must finish without attaching the extra saved entry")
                     .unwrap();
                 assert_eq!(chat.tracked_session_count(), cap);
-                assert_eq!(chat.session_summaries().len(), cap);
+                let summaries = chat.session_summaries();
+                let ids: Vec<_> = summaries
+                    .iter()
+                    .map(|row| row.session_id.as_str())
+                    .collect();
+                let expected: Vec<_> = (0..cap).map(|i| format!("saved-{i}")).collect();
+                assert_eq!(ids, expected);
+                assert!(summaries[0].focused);
                 assert!(rx.try_recv().is_err(), "restore must not attach cap + 1");
             }
         }
@@ -28403,7 +28623,8 @@ mod tests {
             },
         ];
         let snapshot = crate::open_sessions::Snapshot::from_rows(&rows, Some(pane));
-        let (chat_entries, code_entries) = snapshot.resume_entries(MAX_TRACKED_SESSIONS_PER_PANE);
+        let (chat_entries, code_entries) =
+            snapshot.resume_entries(crate::config::DEFAULT_MAX_TRACKED_SESSIONS_PER_PANE);
         let (tx, mut rx) = mpsc::channel::<String>(16);
         let rpc = Arc::new(RpcOutbound::new(tx));
         let client = Arc::new(RpcClient::with_rpc_transport(
@@ -29854,7 +30075,7 @@ mod tests {
             "beta".to_string(),
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
-        state.refresh_title_hit_rects(area);
+        state.layout_title(area);
         chat.phase = ChatPhase::Active(Box::new(state));
 
         let click = MouseEvent {
@@ -29916,7 +30137,7 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
         state.turn_in_flight = true;
-        state.refresh_title_hit_rects(area);
+        state.layout_title(area);
         chat.phase = ChatPhase::Active(Box::new(state));
 
         let click = MouseEvent {
@@ -30815,6 +31036,9 @@ mod tests {
             code_regions[0].group, code_regions[1].group,
             "top and bottom copy targets for one fence should share feedback"
         );
+        for region in &code_regions {
+            assert_eq!(overlay_text(&terminal, region.rect), message_copy_label());
+        }
         let copy_rect = code_regions[0].rect;
         let copy_group = code_regions[0].group;
         assert_eq!(state.transcript_layout.view().dirty, LinesDirty::Clean);
@@ -32335,7 +32559,7 @@ mod tests {
             "emergency threshold cannot move the canonical marker"
         );
         assert!(
-            after.contains('│'),
+            after.contains('◆'),
             "canonical trim marker remains visible: {after}"
         );
 
@@ -32694,6 +32918,7 @@ mod tests {
                 true,
                 None,
                 &mut lines,
+                &mut Vec::new(),
             );
             rendered_text(&lines)
         };
@@ -32837,6 +33062,7 @@ mod tests {
                     false,
                     None,
                     &mut lines,
+                    &mut Vec::new(),
                 );
                 rendered_text(&lines)
             })
@@ -32881,6 +33107,7 @@ mod tests {
             false,
             None,
             &mut lines,
+            &mut Vec::new(),
         );
         let text = rendered_text(&lines);
         assert!(text.contains("[Delegation → reviewer]"));
@@ -33994,11 +34221,13 @@ mod tests {
         use ratatui::{Terminal, backend::TestBackend};
 
         let _theme_guard = theme::set_active_for_test(theme::default_theme());
-        let expected_bg = theme::background();
+        let expected_bg = theme::panel_surface_style()
+            .bg
+            .expect("the selected theme has a concrete panel surface");
         assert_ne!(
             expected_bg,
             ratatui::style::Color::Reset,
-            "default ZeroCode theme should provide a concrete sidebar background"
+            "default ZeroCode theme should provide a concrete sidebar surface"
         );
 
         let mut s = state();
@@ -34021,7 +34250,7 @@ mod tests {
         assert_eq!(
             cell.style().bg,
             Some(expected_bg),
-            "queue sidebar interior must use the active ZeroCode theme background"
+            "queue sidebar interior must use the active ZeroCode panel surface"
         );
 
         let unselected_text_cell = &terminal.backend().buffer()[(6, 2)];
@@ -34033,7 +34262,7 @@ mod tests {
         assert_eq!(
             unselected_text_cell.style().bg,
             Some(expected_bg),
-            "unselected queue text must keep the themed fill background"
+            "unselected queue text must keep the panel surface"
         );
     }
 
@@ -34535,6 +34764,14 @@ mod tests {
             })
             .expect("draw session list overlay");
 
+        let border_cell = &terminal.backend().buffer()[(overlay_area.x, overlay_area.y)];
+        assert_eq!(border_cell.symbol(), "┌");
+        assert_eq!(
+            border_cell.style().fg,
+            theme::input_border_style().fg,
+            "session list overlay outline must match the composer border"
+        );
+
         let cell = &terminal.backend().buffer()[(overlay_area.x + 4, overlay_area.y + 6)];
         assert_eq!(
             cell.style().bg,
@@ -34964,6 +35201,194 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn workspace_uses_prompt_width_and_reflows_link_hits_after_resize() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut chat = chat_with_active_input(PaneKind::Acp);
+        let state = active_state(&mut chat);
+        let url = "https://example.org/docs";
+        let message = format!("{} {url}", "x".repeat(130));
+        state
+            .entries
+            .push(ChatEntry::AgentMessage(Arc::from(message.as_str())));
+        state.streaming_text = message;
+        state.set_model_identity(Some("provider.test"), Some("model"));
+        let mut terminal = Terminal::new(TestBackend::new(208, 22)).unwrap();
+        for width in [180, 54, 180] {
+            let pane = Rect::new(24, 1, width, 20);
+            terminal
+                .draw(|frame| chat.draw_with_dock(frame, pane, None, None))
+                .unwrap();
+            let state = active_state(&mut chat);
+            let body = state.transcript_snapshot.as_ref().unwrap().area;
+            assert_eq!((body.x, body.width), (pane.x + 1, width - 2));
+            assert_eq!(
+                state.transcript_layout.view().cached_render_width,
+                body.width
+            );
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[(body.x, pane.bottom() - 2)].symbol(), "a");
+            assert_eq!(buffer[(pane.x, pane.bottom() - 3)].symbol(), "┌");
+            assert_eq!(buffer[(body.x, body.y + 1)].symbol(), "x");
+            assert_eq!(state.url_hit_regions.len(), 2, "history and stream");
+            for hit in &state.url_hit_regions {
+                assert_eq!(hit.url, url);
+                assert_eq!(buffer[(hit.rect.x, hit.rect.y)].symbol(), "h");
+                assert!(hit.rect.right() <= body.right());
+                if width == 180 {
+                    assert_eq!(hit.rect.x, body.x + 131);
+                }
+            }
+            for hit in &state.title_hit_rects {
+                let glyph = match hit.target {
+                    TitleHitTarget::Agent | TitleHitTarget::Model => "m",
+                    TitleHitTarget::ModelProvider => "p",
+                };
+                assert_eq!(buffer[(hit.rect.x, hit.rect.y)].symbol(), glyph);
+            }
+            assert_eq!(state.title_hit_rects.len(), 3);
+        }
+    }
+
+    #[test]
+    fn workspace_repaints_text_and_blank_cells_when_switching_themes() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let _guard = theme::set_active_for_test(theme::default_theme());
+        let mut state = state();
+        state
+            .entries
+            .push(ChatEntry::AgentMessage(Arc::from("Visible text")));
+        let mut terminal = Terminal::new(TestBackend::new(192, 14)).unwrap();
+        for name in ["operator_dark", "operator_light", "terminal"] {
+            theme::set_active(theme::theme_by_name(name).unwrap());
+            terminal
+                .draw(|frame| {
+                    render_conversation(frame, &mut state, frame.area());
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let palette = theme::active();
+            assert_eq!(buf[(1, 2)].symbol(), "V");
+            assert_eq!(buf[(1, 2)].fg, palette.body, "stale foreground: {name}");
+            assert!(
+                buf.content()
+                    .iter()
+                    .all(|cell| cell.bg == palette.background),
+                "{name} should cover the header, text, unused rows and both margins"
+            );
+            assert!(!overlay_text(&terminal, buf.area).contains(['─', '│', '╭', '╯', '█']));
+        }
+    }
+
+    #[test]
+    fn workspace_scrollbar_hatches_the_track_and_keeps_the_thumb_draggable() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut state = state();
+        state.entries.push(ChatEntry::AgentMessage(Arc::from(
+            "scroll me  \n".repeat(60),
+        )));
+        let pane = Rect::new(24, 2, 64, 14);
+        let mut terminal = Terminal::new(TestBackend::new(88, 16)).unwrap();
+        for at_bottom in [true, false] {
+            terminal
+                .draw(|frame| {
+                    render_conversation(frame, &mut state, pane);
+                })
+                .unwrap();
+            let track = state.scrollbar_track_rect.unwrap();
+            assert_eq!(track.x, pane.right() - 1);
+            let rail = overlay_text(&terminal, track);
+            assert!(rail.contains('░') && rail.contains('█'), "{rail}");
+            assert!(rail.lines().all(|cell| matches!(cell, "█" | "░")));
+            assert_eq!(rail.ends_with('█'), at_bottom);
+            state.seek_scrollbar(track.y);
+        }
+    }
+
+    #[test]
+    fn empty_session_renders_a_centred_placeholder() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        // A fresh session used to paint an empty panel; the placeholder marks
+        // where the conversation will appear without showing a scrollbar.
+        let _theme_guard = theme::set_active_for_test(theme::default_theme());
+        let mut state = state();
+        let area = Rect::new(0, 0, 80, 20);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                render_conversation(frame, &mut state, area);
+            })
+            .expect("draw empty session");
+
+        let text = overlay_text(&terminal, area);
+        assert!(
+            text.contains(&crate::i18n::t("zc-chat-transcript-empty")),
+            "an empty transcript must explain itself: {text:?}"
+        );
+        assert!(
+            text.contains(&crate::i18n::t("zc-chat-transcript-empty-hint")),
+            "the placeholder keeps its hint under the headline: {text:?}"
+        );
+        // The track rect stays available for seek/drag; nothing scrolls yet,
+        // so its state reports no overflow to paint.
+        let track = state.scrollbar_track_rect.expect("track rect for seek");
+        assert!(overlay_text(&terminal, track).trim().is_empty());
+    }
+
+    #[test]
+    fn agent_picker_compact_header_moves_hint_to_its_own_row() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        // Narrow pane: the one-line question+hint header cannot fit its
+        // minimum width, so the hint must move down onto its own row instead
+        // of being clipped onto the question's line.
+        let _theme_guard = theme::set_active_for_test(theme::default_theme());
+        let agents = vec!["agent-a".to_string()];
+        let mut list_state = ListState::default();
+        list_state.select(Some(0));
+        let area = Rect::new(0, 0, 20, 10);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                draw_agent_picker(
+                    frame,
+                    area,
+                    &agents,
+                    &mut list_state,
+                    false,
+                    &PaneKind::Chat.name(),
+                    None,
+                );
+            })
+            .expect("draw compact agent picker");
+
+        let text = overlay_text(&terminal, area);
+        let question = crate::i18n::t("zc-chat-picker-header");
+        let hint = crate::i18n::t_args(
+            "zc-chat-picker-header-hint",
+            &[("keys", &picker_nav_keys())],
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        let question_row = lines
+            .iter()
+            .position(|l| l.contains(&question))
+            .expect("compact header renders the question");
+        let hint_row = lines
+            .iter()
+            .position(|l| l.contains(&hint))
+            .expect("compact header renders the hint");
+        assert!(
+            hint_row > question_row,
+            "hint must move onto its own second header row: {text:?}"
+        );
+    }
+
     #[test]
     fn agent_picker_renders_memory_isolation_note_on_acp_pane() {
         use ratatui::{Terminal, backend::TestBackend};
@@ -35039,6 +35464,58 @@ mod tests {
         assert!(
             crate::mouse::list_click_index(footer_row, list_area, 0, agents.len()).is_none(),
             "the disclosure footer must remain outside agent-list hit testing"
+        );
+    }
+
+    #[test]
+    fn agent_picker_marks_the_selection_in_its_own_column() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        // Every row is painted on the theme fill, and the focus mark lives in a
+        // dedicated marker column so a selected row never reflows.
+        let _theme_guard = theme::set_active_for_test(theme::default_theme());
+        let agents = vec!["alpha".to_string(), "beta".to_string()];
+        let mut list_state = ListState::default();
+        list_state.select(Some(1));
+        let area = Rect::new(0, 0, 60, 20);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        let mut list_area = Rect::default();
+        terminal
+            .draw(|frame| {
+                list_area = draw_agent_picker(
+                    frame,
+                    area,
+                    &agents,
+                    &mut list_state,
+                    false,
+                    &PaneKind::Chat.name(),
+                    None,
+                );
+            })
+            .expect("draw agent picker");
+
+        let text = overlay_text(&terminal, area);
+        let marker_row = text
+            .lines()
+            .find(|line| line.contains("beta"))
+            .expect("selected agent rendered");
+        assert!(
+            marker_row.contains(PICKER_SELECTED_MARK.trim_end()),
+            "the focused row carries the selection mark: {marker_row:?}"
+        );
+        let first_row = text
+            .lines()
+            .find(|line| line.contains("alpha"))
+            .expect("first agent rendered");
+        assert!(
+            !first_row.contains(PICKER_SELECTED_MARK.trim_end()),
+            "unfocused rows keep the marker column blank: {first_row:?}"
+        );
+        assert_eq!(list_state.selected(), Some(1));
+        assert!(
+            !list_area.is_empty(),
+            "the returned list rect keeps click mapping: {list_area:?}"
         );
     }
 
@@ -35718,8 +36195,10 @@ mod tests {
     fn md_code_block_bars_span_full_width() {
         let width: u16 = 50;
         let out = rendered("```rust\nlet x = 1;\n```\n", width);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
-        let footer = out.lines().find(|l| l.starts_with('\u{2514}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
+        let footer = out.lines().rfind(|l| l.contains("[Copy]")).unwrap();
+        assert_eq!(out.matches("[Copy]").count(), 2);
+        assert!(!out.contains(['┌', '─', '└']));
         assert_eq!(header.chars().count(), width as usize, "header: {header:?}");
         assert_eq!(
             header.chars().count(),
@@ -35737,7 +36216,7 @@ mod tests {
     #[test]
     fn md_code_block_header_shows_language() {
         let out = rendered("```python\nx = 1\n```\n", 50);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
         assert!(
             header.contains(" python "),
             "header must show the fence language: {header:?}"
@@ -35751,7 +36230,7 @@ mod tests {
     #[test]
     fn md_code_block_header_strips_info_extras() {
         let out = rendered("```python title=\"x\"\nx = 1\n```\n", 50);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
         assert!(
             header.contains(" python "),
             "only the language token is used as the label: {header:?}"
@@ -35765,7 +36244,7 @@ mod tests {
     #[test]
     fn md_code_block_unlabeled_fence_falls_back() {
         let out = rendered("```\nx = 1\n```\n", 50);
-        let header = out.lines().find(|l| l.starts_with('\u{250c}')).unwrap();
+        let header = out.lines().find(|l| l.contains("[Copy]")).unwrap();
         assert!(
             header.contains(" code "),
             "unlabeled fence keeps the ` code ` fallback: {header:?}"
@@ -35842,16 +36321,8 @@ mod tests {
     #[test]
     fn copy_label_cells_locate_copy_on_header_bar() {
         let lines = markdown_to_lines("```rust\nlet x = 1;\n```\n", 50);
-        let header = lines
-            .iter()
-            .find(|l| {
-                l.spans
-                    .first()
-                    .map(|s| s.content.starts_with('\u{250c}'))
-                    .unwrap_or(false)
-            })
-            .expect("header bar");
-        let (col, cells) = label_cells(header, " [Copy] ").expect("copy label present");
+        let header = &lines[0];
+        let (col, cells) = fence_action(50, &message_copy_label()).expect("copy label present");
         assert_eq!(cells, "[Copy]".chars().count() as u16);
         // The cell at `col` on the rendered header must be the '[' of [Copy].
         let rendered: String = header
@@ -35862,7 +36333,7 @@ mod tests {
         assert_eq!(
             rendered.chars().nth(col as usize),
             Some('['),
-            "label_cells column must point at '[' of [Copy]: {rendered:?}"
+            "copy column must point at '[' of [Copy]: {rendered:?}"
         );
     }
 
@@ -35959,22 +36430,33 @@ mod tests {
     }
 
     #[test]
-    fn fenced_text_returns_body_without_markdown_fences() {
-        assert_eq!(fenced_text(Some("python"), "x = 1"), "x = 1");
-        assert_eq!(fenced_text(None, "x = 1"), "x = 1");
+    fn fence_copy_ignores_literal_ui_text_and_preserves_raw_code() {
+        let mut chat = state();
+        chat.entries.push(ChatEntry::AgentMessage(Arc::from(
+            "```text\n┌ literal\n[Copy]\n└ literal\n```",
+        )));
+        chat.rebuild_lines(48);
+        let blocks = &chat.transcript_layout.view().cached_code_blocks;
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text.as_ref(), "┌ literal\n[Copy]\n└ literal");
+        chat.rebuild_lines(4);
+        chat.rebuild_copy_regions(0, Rect::new(0, 0, 4, 40));
+        assert!(chat.copy_hit_regions.is_empty(), "no off-pane action");
+        assert_eq!(
+            chat.context_copy_regions.len(),
+            1,
+            "right-click still works"
+        );
     }
 
     #[test]
-    fn md_table_renders_box_drawing_borders() {
-        let out = rendered("| A | B |\n|---|---|\n| 1 | 2 |\n", 40);
-        assert!(out.contains('\u{250C}'), "missing top-left corner: {out}");
-        assert!(
-            out.contains('\u{2514}'),
-            "missing bottom-left corner: {out}"
-        );
-        assert!(out.contains('\u{2502}'), "missing vertical: {out}");
-        assert!(out.contains('A'));
-        assert!(out.contains('1'));
+    fn md_table_aligns_columns_without_rules() {
+        let table = "| A | B |\n|---|---|\n| 1 | 2 |\n";
+        let out = rendered(table, 40);
+        assert_eq!(out.lines().collect::<Vec<_>>(), ["  A   B  ", "  1   2  "]);
+        let lines = markdown_to_lines(table, 40);
+        assert!(lines[0].style.add_modifier.contains(Modifier::BOLD));
+        assert!(!lines[1].style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -36021,8 +36503,10 @@ mod tests {
         assert!(
             data_lines
                 .iter()
-                .all(|line| line.starts_with('\u{2502}') && line.ends_with('\u{2502}')),
-            "every wrapped line must retain table borders: {out}"
+                .all(|line| line.len() == data_lines[0].len()
+                    && line.starts_with(' ')
+                    && line.ends_with(' ')),
+            "every wrapped line must retain the column grid: {out}"
         );
         assert!(
             lines.iter().all(|line| {
@@ -36155,13 +36639,7 @@ mod tests {
             .flat_map(|line| &line.spans)
             .map(|span| span.content.as_ref())
             .collect::<String>()
-            .replace(
-                [
-                    ' ', '\u{2502}', '\u{250C}', '\u{2500}', '\u{2510}', '\u{251C}', '\u{253C}',
-                    '\u{2524}', '\u{2514}', '\u{2534}', '\u{2518}',
-                ],
-                "",
-            );
+            .replace(' ', "");
         assert!(reconstructed.contains(split_url));
         assert!(reconstructed.contains(fitting_url));
     }
@@ -36209,11 +36687,10 @@ mod tests {
                         .map(|span| span.content.as_ref())
                         .collect::<String>()
                 })
-                .filter(|line| line.starts_with('\u{2502}'))
                 .collect::<Vec<_>>();
             assert_eq!(rows.len(), expected.len());
             for (row, text) in rows.iter().zip(expected) {
-                assert_eq!(row, &format!("\u{2502} {text:<budget$} \u{2502}"));
+                assert_eq!(row, &format!("  {text:<budget$}  "));
                 assert!(crate::display_width::display_width(row) <= budget + 4);
             }
         }
@@ -36396,16 +36873,11 @@ mod tests {
                 "wide graphemes must remain visible at width {width}: {rendered:?}"
             );
             assert!(
-                rendered.iter().all(|line| {
-                    matches!(
-                        line.chars().next(),
-                        Some('\u{250C}' | '\u{251C}' | '\u{2514}' | '\u{2502}')
-                    ) && matches!(
-                        line.chars().last(),
-                        Some('\u{2510}' | '\u{2524}' | '\u{2518}' | '\u{2502}')
-                    )
-                }),
-                "compacted table must retain its border at width {width}: {rendered:?}"
+                rendered.iter().all(|line| line.starts_with(' ')
+                    && line.ends_with(' ')
+                    && crate::display_width::display_width(line)
+                        == crate::display_width::display_width(&rendered[0])),
+                "compacted table must retain its column widths at {width}: {rendered:?}"
             );
         }
     }
@@ -36426,7 +36898,7 @@ mod tests {
         // the emoji there is no content pad — only the trailing cell space
         // before the border.
         assert!(
-            after.starts_with(" \u{2502}"),
+            after.starts_with("   xx"),
             "emoji column natural width is 2 cells: {data:?}"
         );
         // And the header cell for A is padded to that same 2-cell budget.
@@ -36456,10 +36928,7 @@ mod tests {
     #[test]
     fn md_blockquote_prefixes_each_line() {
         let out = rendered("> quoted text\n", 80);
-        assert!(
-            out.contains('\u{2502}'),
-            "expected blockquote gutter: {out}"
-        );
+        assert!(out.contains('▌'), "expected blockquote gutter: {out}");
         assert!(out.contains("quoted text"));
     }
 
@@ -38096,12 +38565,15 @@ mod tests {
 
     #[test]
     fn title_includes_short_session_hash() {
-        let s = ChatState::new(
+        let mut s = ChatState::new(
             "40be7731122334455".to_string(),
             "personal_code".to_string(),
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
-        assert_eq!(s.title(), "personal_code  40be773");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ personal_code  40be773"
+        );
     }
 
     #[test]
@@ -38112,7 +38584,10 @@ mod tests {
             crate::todo_tracker::TodoTrackerSettings::default(),
         );
         s.session_name = Some("my work".to_string());
-        assert_eq!(s.title(), "personal_code  — my work  40be773");
+        assert_eq!(
+            s.layout_title(Rect::new(0, 0, 120, 1)).to_string(),
+            "◆ personal_code  — my work  40be773"
+        );
     }
 
     fn pinned_preview_buffer(message: &str, width: u16) -> ratatui::buffer::Buffer {
