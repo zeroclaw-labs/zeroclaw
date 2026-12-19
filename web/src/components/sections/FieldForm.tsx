@@ -1023,7 +1023,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
 
     // Discard-all clears the shared store but leaves this form's local draft
     // and comment maps untouched. Without a reset, the inputs stay dirty and a
-    // later section Save would persist the discarded values (#12288). Reset
+    // later section Save would persist the discarded values. Reset
     // local state from the last loaded `entries` immediately so a failed
     // refresh cannot leave discarded edits saveable, then refresh from the
     // server in the background (entries can predate a Save all; a load may
