@@ -586,36 +586,38 @@ impl QdrantMemory {
         serde_json::json!({"must": must})
     }
 
-    /// Scroll for the first point matching every `(field, value)` filter
+    /// Scroll for the newest point matching every `(field, value)` filter
     /// pair, decoded into a `MemoryEntry`. Returns `None` when nothing
-    /// matches.
+    /// matches. Overlapping stores to one key can leave more than one
+    /// point until the next store cleans up; the latest write wins.
     async fn scroll_first_matching(&self, fields: &[(&str, &str)]) -> Result<Option<MemoryEntry>> {
         self.ensure_initialized().await?;
 
         let scroll_body = serde_json::json!({
             "filter": Self::must_filter(fields),
-            "limit": 1,
+            "limit": 256,
             "with_payload": true,
         });
+        let points = self
+            .scroll_all(scroll_body, "failed to scroll Qdrant")
+            .await?;
 
-        let resp = self
-            .request(
-                reqwest::Method::POST,
-                &format!("/collections/{}/points/scroll", self.collection),
-            )
-            .json(&scroll_body)
-            .send()
-            .await
-            .context("failed to scroll Qdrant")?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            anyhow::bail!("Qdrant scroll failed ({status}): {text}");
+        let written_at = |point: &QdrantPoint| {
+            point
+                .payload
+                .as_ref()
+                .and_then(|p| chrono::DateTime::parse_from_rfc3339(&p.timestamp).ok())
+        };
+        let mut newest: Option<QdrantPoint> = None;
+        for point in points {
+            if newest
+                .as_ref()
+                .is_none_or(|best| written_at(&point) > written_at(best))
+            {
+                newest = Some(point);
+            }
         }
-
-        let result: QdrantScrollResult = resp.json().await?;
-        let entry = result.result.points.into_iter().next().and_then(|point| {
+        let entry = newest.and_then(|point| {
             let payload = point.payload?;
             let id = match &point.id {
                 serde_json::Value::String(s) => s.clone(),
@@ -670,6 +672,77 @@ impl QdrantMemory {
         }
 
         Ok(true)
+    }
+
+    /// IDs of every point matching every `(field, value)` filter pair.
+    async fn point_ids_matching(&self, fields: &[(&str, &str)]) -> Result<Vec<serde_json::Value>> {
+        self.ensure_initialized().await?;
+
+        let mut ids = Vec::new();
+        let mut next_offset: Option<serde_json::Value> = None;
+        loop {
+            let mut scroll_body = serde_json::json!({
+                "filter": Self::must_filter(fields),
+                "limit": 256,
+                "with_payload": false,
+                "with_vector": false,
+            });
+            if let Some(ref offset) = next_offset {
+                scroll_body["offset"] = offset.clone();
+            }
+
+            let resp = self
+                .request(
+                    reqwest::Method::POST,
+                    &format!("/collections/{}/points/scroll", self.collection),
+                )
+                .json(&scroll_body)
+                .send()
+                .await
+                .context("failed to scroll Qdrant")?;
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                anyhow::bail!("Qdrant scroll failed ({status}): {text}");
+            }
+
+            let page: QdrantScrollResult = resp.json().await?;
+            ids.extend(page.result.points.into_iter().map(|point| point.id));
+
+            match page.result.next_page_offset {
+                Some(offset) if !offset.is_null() => next_offset = Some(offset),
+                _ => break,
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Delete the points with the given IDs. A no-op for an empty list.
+    async fn delete_point_ids(&self, ids: &[serde_json::Value]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.ensure_initialized().await?;
+
+        let resp = self
+            .request(
+                reqwest::Method::POST,
+                &format!("/collections/{}/points/delete", self.collection),
+            )
+            .query(&[("wait", "true")])
+            .json(&serde_json::json!({"points": ids}))
+            .send()
+            .await
+            .context("failed to delete from Qdrant")?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            anyhow::bail!("Qdrant delete failed ({status}): {text}");
+        }
+
+        Ok(())
     }
 }
 
@@ -1107,9 +1180,9 @@ impl Memory for QdrantMemory {
             agent_id: Some(resolved_agent_id.clone()),
         };
 
-        self.delete_points_matching(&[("key", key), ("agent_id", resolved_agent_id.as_str())])
-            .await
-            .context("qdrant pre-upsert cleanup failed")?;
+        let replaced = self
+            .point_ids_matching(&[("key", key), ("agent_id", resolved_agent_id.as_str())])
+            .await?;
 
         let upsert_body = serde_json::json!({
             "points": [{
@@ -1135,6 +1208,14 @@ impl Memory for QdrantMemory {
             let text = resp.text().await.unwrap_or_default();
             anyhow::bail!("Qdrant upsert failed ({status}): {text}");
         }
+
+        // Drop the points this write replaces only once it has landed, so a
+        // rejected upsert leaves the previous note readable under its key.
+        // Only the points seen before the upsert are removed: a concurrent
+        // write to the same key cannot have its new point deleted here.
+        self.delete_point_ids(&replaced)
+            .await
+            .context("qdrant cleanup of replaced points failed")?;
 
         Ok(())
     }
@@ -1506,6 +1587,134 @@ mod tests {
             let ids: Vec<_> = entries.iter().map(|entry| entry.id.as_str()).collect();
             assert_eq!(ids, ["0", "1", "2"], "recall path {path}");
         }
+    }
+
+    #[tokio::test]
+    async fn store_deletes_replaced_points_only_after_the_upsert_succeeds() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            // Two stores: scroll + failed upsert, then scroll + upsert + delete.
+            for index in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let request = read_http_request(&mut stream);
+                let first_line = request.lines().next().unwrap_or_default().to_string();
+                let body: serde_json::Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                let (status, response) = match index {
+                    0 | 2 => {
+                        assert!(
+                            first_line.starts_with("POST /collections/mem/points/scroll "),
+                            "request {index} must list the replaced points, got: {first_line}"
+                        );
+                        let must = body["filter"]["must"].as_array().unwrap();
+                        assert!(must.contains(
+                            &serde_json::json!({"key": "key", "match": {"value": "alpha-key"}})
+                        ));
+                        assert!(must.contains(
+                            &serde_json::json!({"key": "agent_id", "match": {"value": "default"}})
+                        ));
+                        (
+                            "200 OK",
+                            r#"{"result":{"points":[{"id":"old-point"}],"next_page_offset":null}}"#,
+                        )
+                    }
+                    1 | 3 => {
+                        assert!(
+                            first_line.starts_with("PUT /collections/mem/points?wait=true "),
+                            "request {index} must be the upsert, got: {first_line}"
+                        );
+                        if index == 1 {
+                            ("503 Service Unavailable", r#"{"status":"unavailable"}"#)
+                        } else {
+                            ("200 OK", r#"{"result":{"status":"completed"}}"#)
+                        }
+                    }
+                    _ => {
+                        assert!(
+                            first_line
+                                .starts_with("POST /collections/mem/points/delete?wait=true "),
+                            "request {index} must be the cleanup, got: {first_line}"
+                        );
+                        // Only the points seen before the upsert, never a
+                        // filter that could catch a concurrent write's point.
+                        assert_eq!(body, serde_json::json!({"points": ["old-point"]}));
+                        ("200 OK", r#"{"result":{"status":"completed"}}"#)
+                    }
+                };
+                write!(stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response.len(), response).unwrap();
+            }
+        });
+
+        let mem = QdrantMemory::new_lazy("test", &endpoint, "mem", None, Arc::new(VectorEmbedding));
+        mem.initialized.set(()).unwrap();
+
+        let err = Memory::store(&mem, "alpha-key", "new", MemoryCategory::Core, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("503"), "{err}");
+        Memory::store(&mem, "alpha-key", "new", MemoryCategory::Core, None)
+            .await
+            .unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_for_agent_returns_the_newest_of_overlapping_writes() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_http_request(&mut stream);
+            assert!(request.starts_with("POST /collections/mem/points/scroll "));
+            // Two stores to one key overlapped and both points survived.
+            let point = |id: &str, content: &str, timestamp: &str| {
+                serde_json::json!({
+                    "id": id,
+                    "payload": {
+                        "key": "alpha-key",
+                        "content": content,
+                        "category": "core",
+                        "timestamp": timestamp,
+                        "agent_id": "alpha"
+                    }
+                })
+            };
+            let response = serde_json::json!({"result": {
+                "points": [
+                    point("p1", "older", "2026-08-25T00:00:01+00:00"),
+                    point("p2", "newest", "2026-08-25T00:00:03+00:00"),
+                    point("p3", "middle", "2026-08-25T00:00:02+00:00"),
+                ],
+                "next_page_offset": null
+            }})
+            .to_string();
+            write!(stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response.len(), response).unwrap();
+        });
+
+        let mem = QdrantMemory::new_lazy("test", &endpoint, "mem", None, Arc::new(VectorEmbedding));
+        mem.initialized.set(()).unwrap();
+        let entry = Memory::get_for_agent(&mem, "alpha-key", "alpha")
+            .await
+            .unwrap()
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(entry.content, "newest");
     }
 
     #[tokio::test]
