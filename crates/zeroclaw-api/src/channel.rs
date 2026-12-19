@@ -449,6 +449,12 @@ pub struct ChannelMessage {
     /// Inbound email References chain (parent thread); used to build the
     /// reply's References header. Empty for non-email channels.
     pub references: Vec<String>,
+    /// IDs of additional inbound messages the orchestrator debounce-merged
+    /// into this turn (excluding the primary id itself, which stays the first
+    /// message). Empty for an unmerged message. Set by the orchestrator
+    /// when a debounce bucket resolves; channels with per-message ack
+    /// reactions use it to clear every merged message, not just the first.
+    pub merged_message_ids: Vec<String>,
     /// Set by the receiving channel when the platform marked the inbound event
     /// itself as a voice message (Matrix: an `m.audio` event carrying
     /// `org.matrix.msc3245.voice`). This field creates that fact for the
@@ -473,6 +479,11 @@ pub struct SendMessage {
     pub attachments: Vec<MediaAttachment>,
     /// Message-ID to set as In-Reply-To header (email threading).
     pub in_reply_to: Option<String>,
+    /// IDs of additional inbound messages debounce-merged into the turn
+    /// this reply answers (see ChannelMessage merged_message_ids).
+    /// Channels with per-message ack reactions clear these together with
+    /// in_reply_to when the final reply lands.
+    pub merged_in_reply_to: Vec<String>,
     /// RFC 5322 References chain for email replies; ignored by non-email channels.
     pub references: Vec<String>,
     /// When `true`, channels that support TTS must not synthesise this
@@ -665,6 +676,7 @@ impl SendMessage {
             cancellation_token: None,
             attachments: vec![],
             in_reply_to: None,
+            merged_in_reply_to: Vec::new(),
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
@@ -697,6 +709,7 @@ impl SendMessage {
             cancellation_token: None,
             attachments: vec![],
             in_reply_to: None,
+            merged_in_reply_to: Vec::new(),
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
@@ -706,6 +719,12 @@ impl SendMessage {
     /// Set the In-Reply-To header for email threading.
     pub fn in_reply_to(mut self, msg_id: Option<String>) -> Self {
         self.in_reply_to = msg_id;
+        self
+    }
+
+    /// Set the debounce-merged inbound IDs this reply also answers.
+    pub fn merged_in_reply_to(mut self, msg_ids: Vec<String>) -> Self {
+        self.merged_in_reply_to = msg_ids;
         self
     }
 
@@ -767,6 +786,7 @@ impl SendMessage {
             .in_thread(msg.thread_ts.clone())
             .in_reply_to(Some(msg.id.clone()));
         sm.references = references;
+        sm.merged_in_reply_to = msg.merged_message_ids.clone();
         if let Some(ref subj) = msg.subject {
             let reply_subject = if subj.to_ascii_lowercase().starts_with("re:") {
                 subj.clone()
@@ -1718,6 +1738,20 @@ mod tests {
         assert_eq!(
             reply.references,
             vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+    }
+
+    #[test]
+    fn send_message_reply_to_carries_debounce_merged_ids() {
+        let inbound = ChannelMessage {
+            merged_message_ids: vec!["msg-002".to_string(), "msg-003".to_string()],
+            ..ChannelMessage::new("msg-001", "alice", "room-1", "hi", "dingtalk", 0)
+        };
+        let reply = SendMessage::reply_to(&inbound, "Got it");
+        assert_eq!(reply.in_reply_to.as_deref(), Some("msg-001"));
+        assert_eq!(
+            reply.merged_in_reply_to,
+            vec!["msg-002".to_string(), "msg-003".to_string()]
         );
     }
 

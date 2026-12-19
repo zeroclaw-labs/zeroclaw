@@ -2026,6 +2026,7 @@ impl WhatsAppWebChannel {
                 explicitly_addressed: false,
                 conversation_scope,
                 references: Vec::new(),
+                merged_message_ids: Vec::new(),
                 voice_origin: false,
             })
             .await

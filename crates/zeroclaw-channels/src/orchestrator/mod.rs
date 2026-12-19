@@ -911,7 +911,9 @@ enum InboundSlot {
     Ready(InboundTurn),
     Debounced {
         turn: InboundTurn,
-        content: tokio::sync::oneshot::Receiver<String>,
+        /// Combined content plus the IDs of the follow-up messages merged
+        /// into this turn, so per-message ack reactions clear them all.
+        content: tokio::sync::oneshot::Receiver<(String, Vec<String>)>,
     },
 }
 
@@ -1535,9 +1537,10 @@ async fn route_inbound_slot(
     let InboundTurn { mut turn, order } = match slot {
         InboundSlot::Ready(turn) => turn,
         InboundSlot::Debounced { mut turn, content } => match content.await {
-            Ok(combined) => {
+            Ok((combined, merged_message_ids)) => {
                 turn.turn.inbound_content.clone_from(&combined);
                 turn.turn.msg.content = combined;
+                turn.turn.msg.merged_message_ids = merged_message_ids;
                 turn
             }
             Err(_) => return,
@@ -1624,6 +1627,9 @@ fn spawn_inbound_routing(
 type DebounceBucketExtension = (
     tokio::sync::oneshot::Receiver<String>,
     tokio::sync::OwnedSemaphorePermit,
+    // Inbound ID of the follow-up that extended the bucket, carried to
+    // completion so its ack reaction is cleared with the merged turn.
+    String,
 );
 
 /// Retire the open debounce bucket a cancelled turn owns.
@@ -1658,7 +1664,7 @@ fn spawn_debounce_forwarder(
     first: tokio::sync::oneshot::Receiver<String>,
     tasks: &Arc<IngressTaskTracker>,
 ) -> (
-    tokio::sync::oneshot::Receiver<String>,
+    tokio::sync::oneshot::Receiver<(String, Vec<String>)>,
     tokio::sync::mpsc::UnboundedSender<DebounceBucketExtension>,
 ) {
     let (slot_tx, slot_rx) = tokio::sync::oneshot::channel();
@@ -1673,16 +1679,18 @@ fn spawn_debounce_forwarder(
         // aggregate budget just like queued and active turns, and a sustained
         // flood is refused at receive time instead of growing the bucket.
         let mut extension_permits = Vec::new();
+        let mut merged_message_ids = Vec::new();
         loop {
             match pending.await {
                 Ok(combined) => {
-                    let _ = slot_tx.send(combined);
+                    let _ = slot_tx.send((combined, merged_message_ids));
                     drop(extension_permits);
                     return;
                 }
                 Err(_) => match updates_rx.recv().await {
-                    Some((next, permit)) => {
+                    Some((next, permit, merged_id)) => {
                         extension_permits.push(permit);
+                        merged_message_ids.push(merged_id);
                         pending = next;
                     }
                     // No replacement is coming: the dispatch loop dropped the
@@ -13187,28 +13195,33 @@ async fn run_message_dispatch_loop_until_cancelled(
                     // sent to a forwarder whose bucket just fired would be
                     // dropped unread — silently losing the new message.
                     let (rx, pending_work) = match debounce_buckets.get(&debounce_key) {
-                        Some(bucket) if extended => match bucket.send((rx, pending_work)) {
-                            Ok(()) => continue,
-                            // An extended bucket always has a live forwarder
-                            // (it can only retire after consuming the bucket's
-                            // final receiver). If the invariant ever breaks,
-                            // reserving a fresh slot loses ordering but never
-                            // the message.
-                            Err(returned) => {
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(
-                                        module_path!(),
-                                        ::zeroclaw_log::Action::Note
-                                    )
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                    .with_attrs(::serde_json::json!({"debounce": debounce_key})),
-                                    "debounce forwarder retired before its bucket was delivered"
-                                );
-                                debounce_buckets.remove(&debounce_key);
-                                returned.0
+                        Some(bucket) if extended => {
+                            match bucket.send((rx, pending_work, msg.id.clone())) {
+                                Ok(()) => continue,
+                                // An extended bucket always has a live forwarder
+                                // (it can only retire after consuming the bucket's
+                                // final receiver). If the invariant ever breaks,
+                                // reserving a fresh slot loses ordering but never
+                                // the message.
+                                Err(returned) => {
+                                    ::zeroclaw_log::record!(
+                                        WARN,
+                                        ::zeroclaw_log::Event::new(
+                                            module_path!(),
+                                            ::zeroclaw_log::Action::Note
+                                        )
+                                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                        .with_attrs(
+                                            ::serde_json::json!({"debounce": debounce_key})
+                                        ),
+                                        "debounce forwarder retired before its bucket was delivered"
+                                    );
+                                    debounce_buckets.remove(&debounce_key);
+                                    let (rx, pending_work, _merged_id) = returned.0;
+                                    (rx, pending_work)
+                                }
                             }
-                        },
+                        }
                         _ => (rx, pending_work),
                     };
 
@@ -14185,7 +14198,10 @@ fn build_channel_by_id(
                     peer_resolver,
                 )
                 .with_proxy_url(dt.proxy_url.clone())
-                .with_ack_reactions(config.channels.ack_reactions),
+                .with_ack_reactions_resolver({
+                    let cfg_arc = config_arc.clone();
+                    Arc::new(move || cfg_arc.read().channels.ack_reactions)
+                }),
             ))
         }
         #[cfg(not(feature = "channel-dingtalk"))]
@@ -16274,7 +16290,10 @@ fn collect_configured_channels_with_authority(
                     peer_resolver,
                 )
                 .with_proxy_url(dt.proxy_url.clone())
-                .with_ack_reactions(config.channels.ack_reactions),
+                .with_ack_reactions_resolver({
+                    let cfg_arc = config_arc.clone();
+                    Arc::new(move || cfg_arc.read().channels.ack_reactions)
+                }),
             ),
         });
     }
@@ -50471,6 +50490,7 @@ api_key = "other-key"
                 subject: None,
                 internal_sop_event: None,
                 references: Vec::new(),
+                merged_message_ids: Vec::new(),
                 voice_origin: false,
             },
             CancellationToken::new(),
@@ -54211,6 +54231,7 @@ This is an example JSON object for profile settings."#;
                 subject: None,
                 internal_sop_event: None,
                 references: Vec::new(),
+                merged_message_ids: Vec::new(),
                 voice_origin: false,
             },
             CancellationToken::new(),
