@@ -2043,6 +2043,7 @@ type = "string"
             "BAD_RECORD".into(),
             store.encrypt("synthetic-invalid-record").unwrap(),
         );
+        config.save().await.unwrap();
         let router = router_for(config);
         let path = "/api/config/http-credentials";
         let (status, body) = send(&router, "GET", path, OPERATOR.0, OPERATOR.1, None).await;
@@ -2222,6 +2223,73 @@ type = "string"
             let record: serde_json::Value = serde_json::from_str(&raw).unwrap();
             assert_eq!(record["http_use_allowed"], granted);
         }
+    }
+
+    #[tokio::test]
+    async fn scoped_http_grant_edits_refuse_external_rotation() {
+        use zeroclaw_config::secrets::SecretStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = paired_config();
+        config.config_path = tmp.path().join("config.toml");
+        config.data_dir = tmp.path().join("data");
+        config.secrets.encrypt = true;
+        let store = SecretStore::new(tmp.path(), true);
+        let credential = |value: &str| {
+            serde_json::json!({
+                "origin":"https://example.com", "http_use_allowed":true,
+                "auth":{"kind":"api_key", "value":value}
+            })
+        };
+        config.http_request.scoped_credentials.insert(
+            "rotated".into(),
+            store
+                .encrypt(&credential("old-synthetic-value").to_string())
+                .unwrap(),
+        );
+        config.save().await.unwrap();
+        let config_path = config.config_path.clone();
+        let router = router_for(config);
+        let endpoint = "/api/config/http-credentials";
+        let (_, catalog) = send(&router, "GET", endpoint, OPERATOR.0, OPERATOR.1, None).await;
+        let revision = catalog["credentials"][0]["revision"].clone();
+        let rotated = store
+            .encrypt(&credential("new-synthetic-value").to_string())
+            .unwrap();
+        let mut disk: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        disk["http_request"]["scoped_credentials"]["rotated"] =
+            toml::Value::String(rotated.clone());
+        let external = toml::to_string(&disk).unwrap();
+        std::fs::write(&config_path, &external).unwrap();
+        for mutation in [
+            serde_json::json!({"name":"rotated", "operation":"replace", "permissions":{"expected_revision":revision, "http_use_allowed":false}}),
+            serde_json::json!({"name":"rotated", "operation":"replace", "permissions":{"expected_revision":revision, "http_use_allowed":true}}),
+            serde_json::json!({"name":"rotated", "operation":"delete"}),
+            serde_json::json!({"name":"rotated", "operation":"replace", "credential":credential("another-synthetic-value")}),
+        ] {
+            let (status, body) = send(
+                &router,
+                "POST",
+                endpoint,
+                OPERATOR.0,
+                OPERATOR.1,
+                Some(mutation),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["code"], "config_changed_externally");
+            assert!(!body.to_string().contains("synthetic-value"));
+            assert_eq!(std::fs::read_to_string(&config_path).unwrap(), external);
+        }
+        let actual: zeroclaw_config::schema::Config =
+            zeroclaw_config::migration::migrate_to_current(&external).unwrap();
+        assert_eq!(actual.http_request.scoped_credentials["rotated"], rotated);
+        assert_eq!(
+            store
+                .decrypt(&actual.http_request.scoped_credentials["rotated"])
+                .unwrap(),
+            credential("new-synthetic-value").to_string()
+        );
     }
 
     #[tokio::test]

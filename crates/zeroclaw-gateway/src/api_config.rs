@@ -701,6 +701,14 @@ async fn persist_and_swap_prepared(
     let snapshot = read_config_snapshot(&config_path)
         .await
         .map_err(error_response)?;
+    if scoped_credential_mutation {
+        ensure_scoped_credential_disk_unchanged(
+            &commit.current_config(),
+            snapshot.as_deref(),
+            &new_config.dirty_paths,
+        )
+        .map_err(error_response)?;
+    }
 
     let refresh_fence = authorization
         .prepare_device_refresh_fence(&new_config)
@@ -1548,6 +1556,56 @@ impl ScopedCredentialAudit {
             "Scoped credential mutation"
         );
     }
+}
+
+fn ensure_scoped_credential_disk_unchanged(
+    current: &zeroclaw_config::schema::Config,
+    snapshot: Option<&[u8]>,
+    dirty_paths: &std::collections::HashSet<String>,
+) -> Result<(), ConfigApiError> {
+    let conflict = || {
+        ConfigApiError::new(
+            ConfigApiCode::ConfigChangedExternally,
+            "Credential configuration changed on disk. Reload the daemon configuration before editing; no credential change was saved.",
+        )
+    };
+    let disk = snapshot
+        .map(std::str::from_utf8)
+        .transpose()
+        .map_err(|_| conflict())?
+        .map(toml::from_str::<toml::Value>)
+        .transpose()
+        .map_err(|_| conflict())?;
+    if let Some(http) = disk.as_ref().and_then(|value| value.get("http_request")) {
+        if !http.is_table()
+            || http
+                .get("scoped_credentials")
+                .is_some_and(|credentials| !credentials.is_table())
+        {
+            return Err(conflict());
+        }
+    }
+    for name in dirty_paths
+        .iter()
+        .filter_map(|path| path.strip_prefix("http_request.scoped_credentials."))
+    {
+        let stored = disk
+            .as_ref()
+            .and_then(|value| value.get("http_request"))
+            .and_then(|value| value.get("scoped_credentials"))
+            .and_then(|value| value.get(name));
+        if stored.is_some_and(|value| value.as_str().is_none())
+            || stored.and_then(toml::Value::as_str)
+                != current
+                    .http_request
+                    .scoped_credentials
+                    .get(name)
+                    .map(String::as_str)
+        {
+            return Err(conflict());
+        }
+    }
+    Ok(())
 }
 
 fn credential_revision_token(revision: zeroclaw_config::live::ConfigRevision) -> String {
