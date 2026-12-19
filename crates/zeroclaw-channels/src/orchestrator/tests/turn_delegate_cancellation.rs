@@ -443,7 +443,7 @@ fn run_fan_out_turn(ending: Ending) {
             Ending::Complete => assert!(reply.contains("parent done"), "{reply}"),
             Ending::Timeout => assert!(
                 reply.contains(&zeroclaw_runtime::i18n::get_required_cli_string(
-                    "channel-runtime-request-timeout"
+                    "channel-runtime-task-deadline"
                 )),
                 "{reply}"
             ),
