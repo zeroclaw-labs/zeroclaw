@@ -851,6 +851,22 @@ async fn import_gemini_auth_profile_inner(
         })
         .transpose()?;
 
+    let explicit_token_type = non_empty(parsed.token_type.as_deref());
+    if explicit_token_type.is_some_and(|tt| tt.eq_ignore_ascii_case("dpop"))
+        && dpop_private_key_pkcs8.is_none()
+    {
+        anyhow::bail!(
+            "{}",
+            cli_msg(
+                "cli-auth-gemini-import-missing-dpop-key",
+                &[("path", &path_display)],
+                format!(
+                    "Gemini auth file {path_display} declares `token_type: DPoP` but is missing a non-empty `dpop_private_key_pkcs8` private key."
+                ),
+            )
+        );
+    }
+
     let explicit_expires_at = if let Some(ms) = parsed.expiry_date {
         let ts_str = ms.to_string();
         Some(
@@ -911,7 +927,7 @@ async fn import_gemini_auth_profile_inner(
         refresh_token,
         id_token,
         expires_at,
-        token_type: non_empty(parsed.token_type.as_deref())
+        token_type: explicit_token_type
             .map(ToString::to_string)
             .or_else(|| Some(default_token_type.to_string())),
         scope: non_empty(parsed.scope.as_deref()).map(ToString::to_string),
@@ -1268,5 +1284,111 @@ mod tests {
             tokens.is_expiring_within(Duration::from_secs(60)),
             "imported token with unknown expiry and refresh_token must trigger refresh"
         );
+    }
+
+    #[tokio::test]
+    async fn import_gemini_auth_profile_rejects_dpop_without_private_key_and_preserves_active_profile()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_service = super::super::AuthService::new(dir.path(), true);
+
+        // Seed an existing working active profile so we can verify rejected imports
+        // never overwrite or deactivate it.
+        let future_expiry = Utc::now() + chrono::Duration::hours(1);
+        auth_service
+            .store_gemini_tokens(
+                "default",
+                TokenSet {
+                    access_token: "test-existing-working-token".into(),
+                    refresh_token: Some("test-existing-refresh".into()),
+                    id_token: None,
+                    expires_at: Some(future_expiry),
+                    token_type: Some("Bearer".into()),
+                    scope: Some(GEMINI_OAUTH_SCOPES.into()),
+                    dpop_private_key_pkcs8: None,
+                    oauth_client_id: Some("existing-client".into()),
+                    oauth_client_secret: None,
+                },
+                Some("working@example.com".into()),
+                true,
+            )
+            .await
+            .expect("seed existing profile");
+
+        // 1. Explicit `token_type: "DPoP"` with missing `dpop_private_key_pkcs8` fails.
+        let missing_key_file = dir.path().join("dpop_missing_key.json");
+        std::fs::write(
+            &missing_key_file,
+            serde_json::json!({
+                "access_token": "test-bad-dpop-token",
+                "token_type": "DPoP",
+                "expiry_date": future_expiry.timestamp_millis(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = import_gemini_auth_profile_with_options(
+            &auth_service,
+            "default",
+            &missing_key_file,
+            None,
+            Some(&|key, _args, _fallback| format!("KEY:{key}")),
+        )
+        .await
+        .expect_err("DPoP import without private key must fail");
+        assert_eq!(
+            err.to_string(),
+            "KEY:cli-auth-gemini-import-missing-dpop-key"
+        );
+
+        // 2. Case-insensitive `token_type: "dpop"` with blank key also fails.
+        let blank_key_file = dir.path().join("dpop_blank_key.json");
+        std::fs::write(
+            &blank_key_file,
+            serde_json::json!({
+                "access_token": "test-bad-dpop-token-2",
+                "token_type": "dpop",
+                "dpop_private_key_pkcs8": "   ",
+                "expiry_date": future_expiry.timestamp_millis(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = import_gemini_auth_profile(&auth_service, "default", &blank_key_file)
+            .await
+            .expect_err("DPoP import with blank private key must fail");
+        assert!(err.to_string().contains("dpop_private_key_pkcs8"));
+
+        // Previously active profile must remain intact and active.
+        let active = auth_service
+            .get_valid_gemini_credentials(None, "", "")
+            .await
+            .unwrap()
+            .expect("existing active profile must remain");
+        assert_eq!(active.access_token, "test-existing-working-token");
+
+        // 3. Ordinary Bearer import without a DPoP key still succeeds.
+        let bearer_file = dir.path().join("bearer_ok.json");
+        std::fs::write(
+            &bearer_file,
+            serde_json::json!({
+                "access_token": "test-bearer-imported",
+                "token_type": "Bearer",
+                "expiry_date": future_expiry.timestamp_millis(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        import_gemini_auth_profile(&auth_service, "bearer-alt", &bearer_file)
+            .await
+            .expect("ordinary Bearer import should succeed");
+        let imported = auth_service
+            .get_valid_gemini_credentials(Some("bearer-alt"), "", "")
+            .await
+            .unwrap()
+            .expect("bearer profile stored");
+        assert_eq!(imported.access_token, "test-bearer-imported");
+        assert_eq!(imported.token_type.as_deref(), Some("Bearer"));
+        assert!(imported.dpop_private_key_pkcs8.is_none());
     }
 }

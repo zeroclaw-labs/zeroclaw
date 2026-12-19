@@ -1319,6 +1319,7 @@ cli-auth-gemini-import-parse-failed = Failed to parse Gemini auth import file {$
 cli-auth-gemini-import-missing-access-token = Gemini auth file {$path} is missing a non-empty `access_token`
 cli-auth-gemini-import-missing-client-id = Gemini auth file {$path} includes a `refresh_token` but has no `client_id` (nor ID token `aud`/`azp`), and `[providers.models.gemini.{$profile}]` has no `oauth_client_id` configured. Include `client_id` in the imported file or set `providers.models.gemini.{$profile}.oauth_client_id` first.
 cli-auth-gemini-import-invalid-dpop-key = Invalid `dpop_private_key_pkcs8` in Gemini auth import file
+cli-auth-gemini-import-missing-dpop-key = Gemini auth file {$path} declares `token_type: DPoP` but is missing a non-empty `dpop_private_key_pkcs8` private key.
 cli-auth-gemini-import-invalid-expiry-date = Invalid `expiry_date` timestamp ({$timestamp}) in Gemini auth import file {$path}
 cli-auth-gemini-import-invalid-expiry-rfc3339 = Invalid RFC 3339 expiry ({$value}) in Gemini auth import file {$path}
 cli-auth-gemini-personal-account-warning =
