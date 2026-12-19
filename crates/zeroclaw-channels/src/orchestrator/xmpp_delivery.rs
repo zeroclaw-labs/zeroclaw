@@ -46,30 +46,35 @@ impl Channel for LiveXmppSender {
     }
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
-        // Clone only the current handle, releasing the registry lock before I/O.
-        // Never fall back to a different account or a new, unstarted client.
-        let channel = CRON_CHANNEL_REGISTRY
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .and_then(|channels| channels.get(&self.key).cloned());
-        let channel = channel.ok_or_else(|| {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(serde_json::json!({
-                        "channel": self.key,
-                        "reason": "xmpp_account_not_active",
-                    })),
-                "XMPP account is not active in the daemon"
-            );
-            anyhow::Error::msg(super::channel_runtime_cli_string_with_args(
-                "cli-channels-xmpp-account-live-required",
-                &[("account", self.key.as_str())],
-            ))
-        })?;
-        channel.send(message).await
+        use zeroclaw_log::Instrument;
+        let span = zeroclaw_log::attribution_span!(self);
+        async {
+            // Clone only the current handle, releasing the registry lock before I/O.
+            // Never fall back to a different account or a new, unstarted client.
+            let channel = CRON_CHANNEL_REGISTRY
+                .read()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .and_then(|channels| channels.get(&self.key).cloned());
+            let channel = channel.ok_or_else(|| {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(serde_json::json!({
+                            "reason": "xmpp_account_not_active",
+                        })),
+                    "XMPP account is not active in the daemon"
+                );
+                anyhow::Error::msg(super::channel_runtime_cli_string_with_args(
+                    "cli-channels-xmpp-account-live-required",
+                    &[("account", self.key.as_str())],
+                ))
+            })?;
+            channel.send(message).await
+        }
+        .instrument(span)
+        .await
     }
 
     async fn listen(&self, _tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
@@ -151,6 +156,38 @@ mod tests {
             },
             rx,
         )
+    }
+
+    #[tokio::test]
+    async fn xmpp_offline_notice_is_account_attributed_in_captured_logs() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut logs = zeroclaw_log::subscribe_or_install();
+        let sender = LiveXmppSender {
+            key: "xmpp.attribution_probe".into(),
+            alias: "attribution_probe".into(),
+        };
+        let error = sender
+            .send(&SendMessage::new("notice", "alice@example.test"))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("xmpp.attribution_probe"));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let event = logs.recv().await.unwrap();
+                if event["zeroclaw"]["channel"] == "xmpp.attribution_probe"
+                    && event["attributes"]["reason"] == "xmpp_account_not_active"
+                {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("offline warning must reach account-filtered log consumers");
+        assert_eq!(event["zeroclaw"]["channel_type"], "xmpp");
+        assert_eq!(event["zeroclaw"]["channel_alias"], "attribution_probe");
+        assert!(event["attributes"].get("channel").is_none());
     }
 
     #[tokio::test]
