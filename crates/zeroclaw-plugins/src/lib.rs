@@ -170,6 +170,8 @@ pub enum PluginPermission {
     StateWrite,
     /// Can enqueue asynchronous wakeups for operator-granted agent aliases.
     AgentDispatch,
+    /// Can read the executing agent's host-supplied alias in tool arguments.
+    CallerIdentity,
 }
 
 /// Information about a loaded plugin.
