@@ -29,9 +29,7 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 
     // Clamp to [0, 1] — embeddings are typically positive
-    #[allow(clippy::cast_possible_truncation)]
-    let sim = raw.clamp(0.0, 1.0) as f32;
-    sim
+    raw.clamp(0.0, 1.0) as f32
 }
 
 /// Serialize f32 vector to bytes (little-endian)
@@ -146,12 +144,6 @@ pub fn hybrid_merge(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::float_cmp,
-    clippy::approx_constant,
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation
-)]
 mod tests {
     use super::*;
 
@@ -197,7 +189,7 @@ mod tests {
 
     #[test]
     fn vec_bytes_roundtrip() {
-        let original = vec![1.0_f32, -2.5, 3.14, 0.0, f32::MAX];
+        let original = vec![1.0_f32, -2.5, 3.17, 0.0, f32::MAX];
         let bytes = vec_to_bytes(&original);
         let restored = bytes_to_vec(&bytes);
         assert_eq!(original, restored);

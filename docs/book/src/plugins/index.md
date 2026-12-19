@@ -133,6 +133,13 @@ because verifying compiles and instantiates every component. A skill bundle
 ships no component, so it is reported as not applicable rather than as a
 failure.
 
+A package that signature policy refuses at discovery is still installed, and
+both commands say so instead of reporting it as missing. `plugin list --verify`
+annotates its row with `not loaded:` and admission's refusal reason, and
+`plugin info` prints the refusal, names `signature_mode = strict` as the
+setting behind it, and exits non-zero, because the package is present but the
+agent cannot call it.
+
 For a tool plugin whose component instantiates, both commands also apply the
 check the runtime makes on the tool's configuration before it registers the
 tool. `plugin remove` keeps the package's `[[plugins.entries]]` row and its

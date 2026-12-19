@@ -66,11 +66,16 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use zeroclaw_runtime::i18n::get_required_cli_string;
-use zeroclaw_runtime::security::auth_provider::{DevicePollOutcome, Enrollment, PkceFlow};
+use zeroclaw_runtime::rpc::auth::OidcBinding;
+use zeroclaw_security::security::auth_provider::{
+    DevicePollOutcome, Enrollment, MAX_PENDING_GRANT_LIFETIME, PkceFlow,
+    enrollment::ClientAuthentication,
+};
 
 use crate::dashboard_session::{
     self, CookieScope, DashboardAuth, DashboardCaller, ProviderPin, SessionRejection, SignInRefusal,
 };
+use crate::oidc_refresh_handoff::{RefreshHandoff, token_deadline};
 use crate::relay_ingress::ViaRelay;
 use crate::{AppState, SlidingWindowRateLimiter};
 
@@ -136,6 +141,7 @@ struct PendingPkce {
     /// keep it behind a dashboard session. Stored here, never read from the
     /// callback's query, so a callback cannot choose its own mode.
     mode: FlowMode,
+    provider_incarnation: Option<String>,
 }
 
 enum FlowMode {
@@ -304,6 +310,7 @@ impl OidcFlowStore {
 /// caller can make this gateway do.
 pub(crate) struct OidcEnrollmentState {
     flows: OidcFlowStore,
+    refresh_handoff: Option<Arc<RefreshHandoff>>,
     /// This surface's own attempt counter, deliberately separate from
     /// `AppState::auth_limiter`: a lockout earned here must not reach
     /// pairing or webhook auth, nor theirs reach enrollment.
@@ -316,6 +323,7 @@ impl Default for OidcEnrollmentState {
     fn default() -> Self {
         Self {
             flows: OidcFlowStore::default(),
+            refresh_handoff: None,
             attempts: crate::auth_rate_limit::AuthRateLimiter::new(),
             poll_budget: SlidingWindowRateLimiter::new(
                 POLL_BUDGET_PER_MINUTE,
@@ -328,7 +336,14 @@ impl Default for OidcEnrollmentState {
 }
 
 pub fn routes() -> Router<AppState> {
-    routes_with(Arc::new(OidcEnrollmentState::default()))
+    routes_for_handoff(None)
+}
+
+pub(crate) fn routes_for_handoff(handoff: Option<Arc<RefreshHandoff>>) -> Router<AppState> {
+    routes_with(Arc::new(OidcEnrollmentState {
+        refresh_handoff: handoff,
+        ..OidcEnrollmentState::default()
+    }))
 }
 
 /// Same routes over a caller-supplied state, so a test can hold the budget
@@ -505,7 +520,10 @@ async fn before_exchange_client(flow_state: &str) {
 }
 
 /// Build the enrollment client for a configured alias.
-fn enrollment_for(state: &AppState, alias: &str) -> Result<Enrollment, Box<Response>> {
+fn enrollment_for(
+    state: &AppState,
+    alias: &str,
+) -> Result<(Enrollment, OidcBinding), Box<Response>> {
     let entry = {
         let config = state.config.read();
         config.oidc.get(alias).cloned()
@@ -516,7 +534,8 @@ fn enrollment_for(state: &AppState, alias: &str) -> Result<Enrollment, Box<Respo
             "unknown oidc provider alias",
         )));
     };
-    enrollment_from(alias, entry)
+    let binding = OidcBinding::of(&entry);
+    Ok((enrollment_from(alias, entry)?, binding))
 }
 
 /// Build the enrollment client for `alias` from an entry already read.
@@ -577,19 +596,41 @@ async fn handle_device_start(
     if let Err(denied) = auth_gate(&relay, &key, true) {
         return *denied;
     }
-    let enrollment = match enrollment_for(&state, &alias) {
-        Ok(enrollment) => enrollment,
+    let (enrollment, binding) = match enrollment_for(&state, &alias) {
+        Ok((enrollment, binding)) => (enrollment, binding),
         Err(response) => return *response,
     };
     let Some(_permit) = outbound_permit(&relay) else {
         return relay_busy();
     };
     let body = body.map(|Json(body)| body).unwrap_or_default();
+    let started = Instant::now();
+    let incarnation = relay.refresh_handoff.as_ref().and_then(|handoff| {
+        handoff
+            .eligible(&state.config.read(), &alias, &binding)
+            .then(|| handoff.current_incarnation(&state, &alias, &binding))
+            .flatten()
+    });
     match enrollment
         .device_grant_start_s256(body.code_challenge.as_deref())
         .await
     {
-        Ok(start) => Json(start).into_response(),
+        Ok(start) => {
+            if let Some(handoff) = &relay.refresh_handoff
+                && let Some(incarnation) = incarnation
+            {
+                let lifetime =
+                    Duration::from_secs(start.expires_in).min(MAX_PENDING_GRANT_LIFETIME);
+                handoff.devices.remember(
+                    &alias,
+                    &binding,
+                    &start.device_code,
+                    started + lifetime,
+                    &incarnation,
+                );
+            }
+            Json(start).into_response()
+        }
         Err(e) => {
             ::zeroclaw_log::record!(
                 WARN,
@@ -628,13 +669,20 @@ async fn handle_device_poll(
     if let Err(denied) = budget_gate(&relay, &key) {
         return *denied;
     }
-    let enrollment = match enrollment_for(&state, &alias) {
-        Ok(enrollment) => enrollment,
+    let (enrollment, binding) = match enrollment_for(&state, &alias) {
+        Ok((enrollment, binding)) => (enrollment, binding),
         Err(response) => return *response,
     };
     let Some(_permit) = outbound_permit(&relay) else {
         return relay_busy();
     };
+    let handoff = relay.refresh_handoff.as_deref();
+    let witnessed = handoff.and_then(|handoff| {
+        handoff
+            .devices
+            .deadline(&alias, &binding, &body.device_code)
+    });
+    let started = Instant::now();
     match enrollment
         .device_grant_poll_s256(&body.device_code, body.code_verifier.as_deref())
         .await
@@ -649,20 +697,39 @@ async fn handle_device_poll(
             relay.attempts.record_attempt(&key);
             Json(serde_json::json!({ "status": "slow_down" })).into_response()
         }
-        // Only what the enrolling client needs to authenticate: the access
-        // token and its lifetime. A refresh token the IdP may have issued
-        // is not relayed; renewal is out of scope here, and a long-lived
-        // credential nobody consumes has no business in a browser tab or a
-        // terminal.
-        Ok(DevicePollOutcome::Token(token)) => Json(serde_json::json!({
-            "status": "granted",
-            "provider": format!("oidc.{alias}"),
-            "token": {
-                "access_token": token.access_token,
-                "expires_in": token.expires_in,
-            },
-        }))
-        .into_response(),
+        Ok(DevicePollOutcome::Token(mut token)) => {
+            if let Some(handoff) = handoff
+                && let Some((deadline, incarnation)) = witnessed
+                && handoff
+                    .devices
+                    .consume(&alias, &binding, &body.device_code, deadline)
+                    .is_some()
+            {
+                let deadline = token_deadline(started, deadline, token.expires_in);
+                handoff
+                    .stage(
+                        &state,
+                        &alias,
+                        &binding,
+                        &mut token,
+                        ClientAuthentication::DEVICE_GRANT,
+                        deadline,
+                        &incarnation,
+                    )
+                    .await;
+            } else {
+                drop(token.refresh_token.take().map(zeroize::Zeroizing::new));
+            }
+            Json(serde_json::json!({
+                "status": "granted",
+                "provider": format!("oidc.{alias}"),
+                "token": {
+                    "access_token": token.access_token,
+                    "expires_in": token.expires_in,
+                },
+            }))
+            .into_response()
+        }
         Ok(DevicePollOutcome::Denied(reason)) => {
             // The IdP rejected the device code outright: what a caller
             // relaying guesses produces, so it counts as an attempt too.
@@ -852,8 +919,8 @@ async fn handle_pkce_login(
     if let Err(denied) = budget_gate(&relay, &key) {
         return *denied;
     }
-    let enrollment = match enrollment_for(&state, &alias) {
-        Ok(enrollment) => enrollment,
+    let (enrollment, binding) = match enrollment_for(&state, &alias) {
+        Ok(found) => found,
         Err(response) => return *response,
     };
     let redirect_uri = match callback_uri(&state, &headers, via_relay) {
@@ -870,6 +937,10 @@ async fn handle_pkce_login(
         return too_many_requests(FLOW_STORE_FULL, CAPACITY_RETRY_AFTER_SECS);
     }
     relay.attempts.record_attempt(&key);
+    let incarnation = relay
+        .refresh_handoff
+        .as_ref()
+        .and_then(|handoff| handoff.current_incarnation(&state, &alias, &binding));
     let flow = {
         let Some(_permit) = outbound_permit(&relay) else {
             return relay_busy();
@@ -909,6 +980,7 @@ async fn handle_pkce_login(
             binding_hash: binding_hash(&secret),
             secure_cookie,
         },
+        provider_incarnation: incarnation,
     }) {
         return too_many_requests(full, CAPACITY_RETRY_AFTER_SECS);
     }
@@ -926,6 +998,23 @@ struct SignInQuery {
     return_to: Option<String>,
     #[serde(default)]
     popup: Option<String>,
+    #[serde(default)]
+    notice: Option<String>,
+}
+
+impl SignInQuery {
+    fn landing(&self) -> String {
+        let path = safe_return_path(self.return_to.as_deref());
+        if let Some(notice) = self
+            .notice
+            .as_deref()
+            .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+        {
+            format!("{path}#zeroclaw-signed-in={notice}")
+        } else {
+            path
+        }
+    }
 }
 
 /// Where a sign-in may land: a path on this dashboard, never another site.
@@ -1054,7 +1143,7 @@ async fn handle_dashboard_sign_in(
         return sessions_full_page();
     }
     let enrollment = match enrollment_for(&state, &alias) {
-        Ok(enrollment) => enrollment,
+        Ok((enrollment, _)) => enrollment,
         Err(response) => return *response,
     };
     let redirect_uri = match callback_uri(&state, &headers, via_relay) {
@@ -1088,12 +1177,13 @@ async fn handle_dashboard_sign_in(
         client: key,
         mode: FlowMode::Dashboard {
             binding_hash: dashboard_session::session_key(&binding),
-            return_to: safe_return_path(query.return_to.as_deref()),
+            return_to: query.landing(),
             popup: query.popup.as_deref() == Some("1"),
             replaces: scope
                 .session_value(&headers)
                 .map(|value| dashboard_session::session_key(&value)),
         },
+        provider_incarnation: None,
     }) {
         return too_many_requests(full, CAPACITY_RETRY_AFTER_SECS);
     }
@@ -1558,11 +1648,12 @@ async fn finish_pkce_callback(
     // reading above. The exchange checks that configuration against the
     // flow, so a successful exchange vouches for the pin as well.
     let built = match &dashboard {
-        Some((_, entry, _)) => enrollment_from(&pending.alias, entry.clone()),
+        Some((_, entry, _)) => enrollment_from(&pending.alias, entry.clone())
+            .map(|client| (client, OidcBinding::of(entry))),
         None => enrollment_for(state, &pending.alias),
     };
-    let enrollment = match built {
-        Ok(enrollment) => enrollment,
+    let (enrollment, binding) = match built {
+        Ok(built) => built,
         // The alias was removed while the flow was in flight: fail closed.
         Err(_) => return unproductive_callback(relay, key, StatusCode::BAD_REQUEST),
     };
@@ -1580,8 +1671,13 @@ async fn finish_pkce_callback(
         return relay_busy_page();
     };
     let PendingPkce {
-        alias, flow, mode, ..
+        alias,
+        flow,
+        mode,
+        created,
+        ..
     } = pending;
+    let started = Instant::now();
     let exchanged = match mode {
         FlowMode::Enrollment { .. } => enrollment.pkce_exchange(&flow, &code).await,
         FlowMode::Dashboard { .. } => {
@@ -1590,7 +1686,7 @@ async fn finish_pkce_callback(
                 .await
         }
     };
-    let token = match exchanged {
+    let mut token = match exchanged {
         Ok(token) => token,
         Err(e) => {
             ::zeroclaw_log::record!(
@@ -1607,11 +1703,31 @@ async fn finish_pkce_callback(
         }
     };
     match (mode, dashboard) {
-        (FlowMode::Enrollment { .. }, _) => success_page(
-            &format!("oidc.{alias}"),
-            &token.access_token,
-            token.expires_in,
-        ),
+        (FlowMode::Enrollment { .. }, _) => {
+            if let Some(handoff) = &relay.refresh_handoff
+                && let Some(incarnation) = pending.provider_incarnation.clone()
+            {
+                let deadline = token_deadline(started, created + relay.flows.ttl, token.expires_in);
+                handoff
+                    .stage(
+                        state,
+                        &alias,
+                        &binding,
+                        &mut token,
+                        ClientAuthentication::AUTHORIZATION_CODE,
+                        deadline,
+                        &incarnation,
+                    )
+                    .await;
+            } else {
+                drop(token.refresh_token.take().map(zeroize::Zeroizing::new));
+            }
+            success_page(
+                &format!("oidc.{alias}"),
+                &token.access_token,
+                token.expires_in,
+            )
+        }
         (
             FlowMode::Dashboard {
                 return_to,
@@ -1646,7 +1762,10 @@ async fn finish_pkce_callback(
         }
         // A dashboard flow always has its session state by now (it returned
         // above otherwise); never fall through to the token page.
-        (FlowMode::Dashboard { .. }, None) => failure_page(StatusCode::INTERNAL_SERVER_ERROR),
+        (FlowMode::Dashboard { .. }, None) => {
+            drop(token.refresh_token.map(zeroize::Zeroizing::new));
+            failure_page(StatusCode::INTERNAL_SERVER_ERROR)
+        }
     }
 }
 
@@ -3875,6 +3994,27 @@ mod tests {
                 assert_eq!(requests_to(&server, "/token").await, 0);
             }
         }
+    }
+
+    #[test]
+    fn dashboard_sign_in_appends_only_the_requested_uuid_to_the_safe_landing() {
+        let notice = "4494e230-198b-4eb8-b8e3-b9037249ffc8";
+        let query = |path: &str, notice: Option<&str>| SignInQuery {
+            return_to: Some(path.to_string()),
+            popup: None,
+            notice: notice.map(str::to_string),
+        };
+        let path = "/chat?sort=new#turn";
+        assert_eq!(query(path, None).landing(), path);
+        assert_eq!(query(path, Some("lookalike")).landing(), path);
+        assert_eq!(
+            query(path, Some(notice)).landing(),
+            format!("{path}#zeroclaw-signed-in={notice}")
+        );
+        assert_eq!(
+            query("//example.com", Some(notice)).landing(),
+            format!("/#zeroclaw-signed-in={notice}")
+        );
     }
 
     #[test]

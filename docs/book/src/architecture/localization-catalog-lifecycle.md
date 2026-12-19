@@ -8,7 +8,7 @@ The branches share a locale registry and provider-backed fill philosophy, but th
 
 | Branch | English source | Translated catalogs | Materializer | Consumer |
 | --- | --- | --- | --- | --- |
-| Runtime and tool Fluent | `crates/zeroclaw-runtime/locales/en/cli.ftl` and `tools.ftl` | `crates/zeroclaw-runtime/locales/<locale>/*.ftl` in the main repository | `cargo fluent fill`, with `check`, `scan`, and `stats` for validation and coverage | Runtime CLI and prompt strings through `zeroclaw-runtime/src/i18n.rs`; tool-owned schema and result strings through `zeroclaw-tools/src/i18n.rs` |
+| Runtime and tool Fluent | `crates/zeroclaw-i18n/locales/en/cli.ftl` and `tools.ftl` | `crates/zeroclaw-i18n/locales/<locale>/*.ftl` in the main repository | `cargo fluent fill`, with `check`, `scan`, and `stats` for validation and coverage | Runtime CLI and prompt strings through `zeroclaw-i18n/src/lib.rs`; tool-owned schema and result strings through `zeroclaw-tools/src/i18n.rs` |
 | zerocode Fluent | `apps/zerocode/locales/en/zerocode.ftl` | `apps/zerocode/locales/<locale>/zerocode.ftl` in the main repository | The same `cargo fluent` command surface, optionally scoped to the zerocode catalog | zerocode strings loaded over the embedded English catalog from the shared disk locale directory |
 | Documentation gettext | English `docs/book/src/` after generated references and preprocessors supply source text | `docs/book/po/<locale>.po` in the translation-catalog submodule | `cargo mdbook sync` plus `tools/fill-translations` | `mdbook-gettext` during each locale build |
 
@@ -60,7 +60,7 @@ Fluent catalogs live in the main repository. A normal Fluent translation change 
 
 Documentation PO catalogs live in `zeroclaw-labs/zeroclaw-docs-translations`, mounted at `docs/book/po` as a git submodule. The main repository records one gitlink commit, not each PO file. `messages.pot` and translation failure logs are generated artifacts and are not part of the pinned catalog set.
 
-The release helper `scripts/release/refresh-translations.sh` owns the translation tag and main-repository gitlink update. By default it runs sync and the catalog check, commits and pushes catalog changes in the submodule, creates and checks out the matching `v<version>` tag, and stages the gitlink. Its `--no-translate` mode skips both sync and the catalog check, so it is only appropriate after the current catalogs have been validated separately. The translation-pin workflow initializes the exact pinned commit, checks PO syntax, and verifies that locale catalogs expose the same `msgid` set.
+The release helper `scripts/release/refresh-translations.sh` owns the translation tag and main-repository gitlink update. By default it runs sync and the catalog check, commits and pushes catalog changes in the submodule, creates and checks out the matching `v<version>` tag, and stages the gitlink. Both paths require `cargo mdbook check --release-examples` before committing, tagging or pushing. The `--no-translate` option skips only sync. The translation-pin workflow checks PO syntax and source-string parity on the pinned commit, and applies the release checks when the gitlink changes.
 
 Docs deployment initializes the pinned submodule and builds every locale already present. It does not call a model provider, fill missing translations, advance the submodule, or create a release tag.
 
@@ -78,9 +78,9 @@ For detailed commands, provider configuration, batching, adding a locale, and re
 ## Source pointers
 
 - Locale registry: `locales.toml`
-- Runtime Fluent loader: `crates/zeroclaw-runtime/src/i18n.rs`
+- Runtime Fluent loader: `crates/zeroclaw-i18n/src/lib.rs`
 - Tool-owned Fluent loader: `crates/zeroclaw-tools/src/i18n.rs`
-- Runtime Fluent catalogs: `crates/zeroclaw-runtime/locales/`
+- Runtime Fluent catalogs: `crates/zeroclaw-i18n/locales/`
 - zerocode Fluent loader: `apps/zerocode/src/i18n.rs`
 - zerocode Fluent catalogs: `apps/zerocode/locales/`
 - Fluent tooling: `xtask/src/cmd/fluent/`
