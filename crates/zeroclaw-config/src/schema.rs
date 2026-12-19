@@ -15121,6 +15121,23 @@ pub struct OidcConfig {
     /// operation must re-introspect or fail closed. `0` = revalidate at
     /// every privileged operation.
     pub revalidation_secs: u64,
+    /// Opt in to daemon-held OIDC refresh grants for device-bound clients
+    /// (such as `zerocode` authenticating over mutual-TLS WSS with a ledger
+    /// certificate). Default `false`.
+    ///
+    /// When `true` and `[secrets] encrypt = true`, the gateway retains an IdP
+    /// refresh token returned by device authorization or browser Authorization
+    /// Code enrollment as a short-lived pending grant, binds it to the newly
+    /// issued device certificate, seals it at rest, and lets that device renew
+    /// access tokens through `auth/refresh` without holding a refresh token on
+    /// the client. Turning this off retires and deletes existing refresh grants
+    /// for this alias.
+    ///
+    /// Does not enable refresh for dashboard sign-in or CLI commands
+    /// (`zeroclaw oidc login`, `zeroclaw oidc token`), and never adds
+    /// `offline_access` or any other scope implicitly: configure `scopes`
+    /// explicitly if your IdP requires a scope to issue refresh tokens.
+    pub device_refresh: bool,
 }
 
 impl std::fmt::Debug for OidcConfig {
@@ -15155,6 +15172,7 @@ impl std::fmt::Debug for OidcConfig {
             .field("token_id_claim", &self.token_id_claim)
             .field("max_auth_lifetime_secs", &self.max_auth_lifetime_secs)
             .field("revalidation_secs", &self.revalidation_secs)
+            .field("device_refresh", &self.device_refresh)
             .finish()
     }
 }
@@ -15198,6 +15216,7 @@ impl Default for OidcConfig {
             token_id_claim: DEFAULT_OIDC_TOKEN_ID_CLAIM.to_string(),
             max_auth_lifetime_secs: default_oidc_max_auth_lifetime_secs(),
             revalidation_secs: default_oidc_revalidation_secs(),
+            device_refresh: false,
         }
     }
 }
@@ -33413,6 +33432,44 @@ zeroclaw-operators = "operator"
             "no claim-based classification unless the operator declares the claim"
         );
         assert_eq!(defaults.actor_claim_marks, OidcActorKind::Service);
+        assert!(
+            !defaults.device_refresh,
+            "daemon-held device refresh grants must default off and require explicit opt-in"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn oidc_device_refresh_defaults_false_and_round_trips_opt_in() {
+        let omitted: OidcConfig = toml::from_str(
+            r#"
+issuer = "https://idp.example"
+audience = "zeroclaw"
+claim_path = "groups"
+[profile_map]
+ops = "operator"
+"#,
+        )
+        .unwrap();
+        assert!(!omitted.device_refresh);
+        omitted.validate("corp").unwrap();
+
+        let opted_in: OidcConfig = toml::from_str(
+            r#"
+issuer = "https://idp.example"
+audience = "zeroclaw"
+claim_path = "groups"
+device_refresh = true
+[profile_map]
+ops = "operator"
+"#,
+        )
+        .unwrap();
+        assert!(opted_in.device_refresh);
+        opted_in.validate("corp").unwrap();
+
+        let encoded = toml::to_string(&opted_in).unwrap();
+        let decoded: OidcConfig = toml::from_str(&encoded).unwrap();
+        assert!(decoded.device_refresh);
     }
 
     #[::core::prelude::v1::test]
