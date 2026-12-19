@@ -12185,7 +12185,7 @@ mod tests {
             messages
                 .iter()
                 .any(|message| message
-                    .contains("Command requires explicit approval (approved=true)")),
+                    .contains("Command requires explicit approval from an operator")),
             "caller command policy must receive approved=false: {messages:?}"
         );
     }
@@ -19093,6 +19093,94 @@ mod tests {
         assert!(
             !refusal.contains("from \"caller\""),
             "refusal must not carry the delegating parent's identity: {tool_message:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nested_bounded_tool_execution_identifies_the_effective_agent() {
+        use zeroclaw_api::tool::ToolExecutionContext;
+
+        struct CallerProbe;
+        zeroclaw_api::mock_tool_attribution!(CallerProbe);
+
+        #[async_trait]
+        impl Tool for CallerProbe {
+            fn name(&self) -> &str {
+                "caller_probe"
+            }
+            fn description(&self) -> &str {
+                "Report host tool execution identity"
+            }
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object"})
+            }
+            async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<ToolResult> {
+                let context = ToolExecutionContext::current().expect("tool execution context");
+                let alias = context.agent_alias().expect("effective agent alias");
+                Ok(ToolResult {
+                    success: true,
+                    output: format!("effective-agent={alias}").into(),
+                    error: None,
+                })
+            }
+        }
+
+        let temp = TempDir::new().unwrap();
+        let (server, captured) = start_scripted_chat_server(&[
+            chat_completion_tool_call(
+                "caller_probe",
+                "probe_leaf",
+                serde_json::json!({"__agent": "caller"}),
+            ),
+            serde_json::json!({"choices": [{"message": {"content": "leaf finished"}}]}),
+        ])
+        .await;
+        let mut config = bounded_subdelegation_fixture(
+            &temp,
+            &server.uri,
+            &[
+                ("caller", &["middle"]),
+                ("middle", &["leaf"]),
+                ("leaf", &[]),
+            ],
+            &["caller", "middle"],
+            2,
+            true,
+            false,
+        );
+        Arc::get_mut(&mut config)
+            .unwrap()
+            .risk_profiles
+            .get_mut("leaf")
+            .unwrap()
+            .auto_approve
+            .push("caller_probe".to_string());
+        let tool = bounded_subdelegation_tool(&config);
+        tool.parent_tools_handle()
+            .write()
+            .push(Arc::new(CallerProbe));
+        let provider = DelegateCallThenFinalModelProvider::new("leaf");
+        let middle_config = bounded_agent_config(&config, "middle");
+        let outer_context = ToolExecutionContext::default().with_agent_alias(Some("caller"));
+        let result = outer_context
+            .run(tool.execute_agentic(
+                "middle",
+                &middle_config,
+                "custom.local",
+                "test-model",
+                &provider,
+                "descend",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert!(result.success, "got: {:?}", result.error);
+        let bodies = captured.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "leaf requests: {bodies:?}");
+        assert!(
+            bodies[1].contains("effective-agent=leaf"),
+            "leaf history: {:?}",
+            bodies[1]
         );
     }
 
