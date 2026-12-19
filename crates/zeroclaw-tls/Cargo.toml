@@ -18,7 +18,7 @@ hex = "0.4"
 serde_json = "1.0"
 # Certificate generation for the secure-by-default auto-gen + issuance paths.
 # Pinned to the `ring` backend to match the project's rustls provider.
-rcgen = { version = "0.13", default-features = false, features = ["ring", "pem", "x509-parser"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
 # Read the subject CN from an outer client certificate for the optional
 # outer-mTLS relay variant (node-id-from-cert routing). Keep aligned with
 # rcgen 0.13's parser stack so cargo-deny does not carry duplicate x509/asn1
