@@ -1881,3 +1881,48 @@ cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
 cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
+
+channel-simplex-not-configured-error = The SimpleX channel is not configured.
+
+channel-simplex-cmd-new-label = New session
+channel-simplex-cmd-clear-label = Clear session
+channel-simplex-cmd-stop-label = Stop task
+channel-simplex-cmd-thinking-label = Thinking
+channel-simplex-cmd-model-label = Model
+channel-simplex-cmd-models-label = Providers
+channel-simplex-cmd-config-label = Config
+
+channel-simplex-voice-transcript-context = [Transcribed SimpleX voice note. Speech recognition may mishear words. Ask for clarification if an unclear detail affects your answer.]
+channel-simplex-call-transcript-context = [Transcribed SimpleX call audio. Speech recognition may mishear words. Ask for clarification if an unclear detail affects your answer.]
+channel-simplex-voice-note-failed = I couldn’t process that voice note. Please try again, or send your message as text.
+
+channel-simplex-voice-reply-failed = I couldn’t send the voice reply. The text response is available above.
+
+channel-simplex-playback-interrupted = [Live audio delivery report] The user interrupted spoken output. Completed segments at the sender: { $completed }. Interrupted segment (full text, only partly played): { $partial }. Playback stopped approximately { $played } ms into its { $duration } ms audio. Queued audio was discarded. Do not assume the user heard the remaining response. This is sender playback timing; phone/network buffering can shift the audible cutoff. The original generated response remains in history.
+
+channel-simplex-live-recognition-failed = Live speech recognition stopped. Please call again or send your message as text.
+
+channel-simplex-progress-processing = Processing…
+
+channel-simplex-progress-thinking = Thinking…
+
+channel-simplex-progress-working = Working…
+
+channel-simplex-progress-interrupted = [Interrupted]
+
+channel-simplex-file-failed = The file transfer could not be confirmed. Check the file and permissions before retrying.
+channel-simplex-file-caption = Attachment
+
+cli-simplex-in-use = Choose an unused SimpleX alias and dedicated port. Existing bindings cannot be overwritten.
+cli-simplex-tty = SimpleX pairing requires an interactive terminal.
+cli-simplex-mode = How should ZeroClaw connect to SimpleX?
+cli-simplex-managed = Set up a dedicated SimpleX identity automatically
+cli-simplex-external = Use a dedicated SimpleX CLI already running on this computer
+cli-simplex-install = Install or reuse the verified SimpleX CLI v7.1.6 from GitHub (91 MB) and run it locally for this channel?
+cli-simplex-port = Local SimpleX CLI port (use a private bot with no other listeners)
+cli-simplex-preparing = Preparing the private SimpleX identity…
+cli-simplex-scan = In SimpleX on your phone, scan this private invitation within three minutes. Keep this screen private.
+cli-simplex-allow = Allow { $name } (contact { $id }) to use the agent and its tools? Confirm only if you just connected this device.
+cli-simplex-agent-needed = Create an agent with quickstart before pairing.
+cli-simplex-agent = Which agent should answer this contact?
+cli-simplex-saved = SimpleX contact authorized. Restart the daemon to activate the channel.

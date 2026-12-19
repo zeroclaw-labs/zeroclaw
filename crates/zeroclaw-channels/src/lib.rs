@@ -18,6 +18,11 @@ pub mod login_relink;
 pub(crate) mod model_picker_delivery;
 pub mod orchestrator;
 pub mod paced_channel;
+/// Sentence and paragraph boundaries for streaming voice replies.
+#[cfg(any(feature = "channel-telegram", feature = "channel-simplex"))]
+pub(crate) mod speech_segment;
+#[cfg(any(feature = "channel-telegram", feature = "channel-simplex"))]
+pub(crate) mod tts;
 pub mod util;
 
 // Always-compiled channels and utilities (no feature gate)
@@ -30,6 +35,8 @@ pub mod voice;
 // Feature-gated channels
 #[cfg(feature = "channel-amqp")]
 pub mod amqp;
+#[cfg(feature = "channel-simplex")]
+mod attachment_markers;
 #[cfg(feature = "channel-bluesky")]
 pub mod bluesky;
 #[cfg(feature = "channel-clawdtalk")]
@@ -74,6 +81,8 @@ pub mod qq;
 pub mod reddit;
 #[cfg(feature = "channel-signal")]
 pub mod signal;
+#[cfg(feature = "channel-simplex")]
+pub mod simplex;
 #[cfg(feature = "channel-slack")]
 pub mod slack;
 #[cfg(feature = "channel-telegram")]

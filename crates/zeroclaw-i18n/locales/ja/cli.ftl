@@ -428,6 +428,13 @@ channel-telegram-cmd-stop-desc = 実行中のタスクをキャンセル
 channel-telegram-cmd-model-desc = 現在のモデルを表示または切り替え
 channel-telegram-cmd-models-desc = 利用可能なモデルプロバイダーを一覧表示、またはプロバイダーを切り替え
 channel-telegram-cmd-config-desc = 現在の設定を表示
+channel-simplex-cmd-new-label = 新しいセッション
+channel-simplex-cmd-clear-label = セッションを消去
+channel-simplex-cmd-stop-label = タスクを停止
+channel-simplex-cmd-thinking-label = 思考
+channel-simplex-cmd-model-label = モデル
+channel-simplex-cmd-models-label = プロバイダー
+channel-simplex-cmd-config-label = 設定
 onboard-openai-auth-note =
     OpenAI認証:
     • APIキー — platform.openai.com 経由の標準APIアクセス (sk-...)
@@ -1409,3 +1416,17 @@ channel-approval-opt-allow-always = 常に許可
 channel-approval-opt-reject = 拒否
 channel-approval-opt-reject-with-edit = 編集して拒否
 tool-git-operations-error-docker-runtime-write-unsupported = Git の書き込みコマンドは Docker ランタイムでは利用できません。コンテナ内に閉じ込めることができないためです。
+
+cli-simplex-in-use = 未使用の SimpleX エイリアスと専用ポートを選択してください。既存の権限は上書きできません。
+cli-simplex-tty = SimpleX のペアリングには対話型端末が必要です。
+cli-simplex-mode = ZeroClaw を SimpleX に接続する方法を選択してください。
+cli-simplex-managed = 専用の SimpleX アカウントを自動設定する
+cli-simplex-external = このコンピューターで実行中の専用 SimpleX CLI を使う
+cli-simplex-install = GitHub の検証済み SimpleX CLI v7.1.6（91 MB）をインストールまたは再利用し、このチャンネル用にローカルで実行しますか？
+cli-simplex-port = SimpleX CLI のローカルポート（他のクライアントが接続していない専用ボットを使用）
+cli-simplex-preparing = 専用の SimpleX アカウントを準備中…
+cli-simplex-scan = 3 分以内にスマートフォンの SimpleX で招待をスキャンしてください。この画面は共有しないでください。
+cli-simplex-allow = { $name }（連絡先 { $id }）にエージェントとツールの使用を許可しますか？今この端末を接続した場合のみ承認してください。
+cli-simplex-agent-needed = ペアリングの前に quickstart でエージェントを作成してください。
+cli-simplex-agent = この連絡先に応答するエージェントを選択してください。
+cli-simplex-saved = SimpleX の連絡先を承認しました。デーモンを再起動してチャンネルを有効にしてください。
