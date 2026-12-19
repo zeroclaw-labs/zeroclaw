@@ -21,6 +21,7 @@ pub mod dedup;
 use zeroclaw_providers::embedding as embeddings;
 pub mod hygiene;
 pub mod importance;
+pub mod inject_age;
 pub mod knowledge_graph;
 #[cfg(feature = "memory-postgres")]
 pub mod knowledge_graph_pg;
@@ -38,6 +39,7 @@ pub mod qdrant;
 pub mod rag;
 pub mod redact;
 pub mod rerank;
+pub mod rerank_external;
 pub mod response_cache;
 pub mod retrieval;
 pub mod scanned;
@@ -65,6 +67,9 @@ pub use postgres::PostgresMemory;
 pub use principal_plane::PrincipalPlaneMemory;
 pub use qdrant::QdrantMemory;
 pub use rerank::{RerankConfig, RerankStrategy};
+pub use rerank_external::{
+    ExternalRerankOutcome, ExternalRerankSettings, InvalidNat64Prefixes, RerankFailure,
+};
 pub use response_cache::ResponseCache;
 pub use retrieval::{RetrievalConfig, RetrievalPipeline};
 pub use scanned::ScannedMemory;
