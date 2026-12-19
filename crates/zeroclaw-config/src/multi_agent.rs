@@ -123,7 +123,7 @@ pub struct AgentWorkspaceConfig {
 }
 
 /// Per-agent memory backend selection and its persistence contract.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "agent_memory"]
 #[serde(default)]
@@ -131,6 +131,21 @@ pub struct AgentMemoryConfig {
     /// The backend kind this agent uses. Defaults to `Sqlite` for new
     /// agents; once an agent has on-disk data the value is locked.
     pub backend: MemoryBackendKind,
+    /// Whether recalled memories are injected into this agent's turns as a
+    /// `[Memory context]` block. `false` turns the block off for this agent
+    /// on every turn origin. The memory tools (`memory_recall`,
+    /// `memory_store`, ...), autosave and the workspace `MEMORY.md` are not
+    /// affected. Default `true`.
+    pub auto_recall: bool,
+}
+
+impl Default for AgentMemoryConfig {
+    fn default() -> Self {
+        Self {
+            backend: MemoryBackendKind::default(),
+            auto_recall: true,
+        }
+    }
 }
 
 /// Preferred output modality for a peer group.
@@ -229,7 +244,7 @@ pub struct A2aServerSection {
 /// a non-goal (peers are explicitly configured, not auto-discovered).
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-#[prefix = "a2a_client"]
+#[prefix = "a2a.client"]
 #[serde(default)]
 pub struct A2aClientConfig {
     /// Master switch for the outbound A2A client. Default `false`: no
@@ -371,6 +386,23 @@ pub struct AgentA2aConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_memory_auto_recall_defaults_on() {
+        assert!(AgentMemoryConfig::default().auto_recall);
+        // A table that names only the backend keeps recall on.
+        let cfg: AgentMemoryConfig = toml::from_str("backend = \"sqlite\"").unwrap();
+        assert!(cfg.auto_recall);
+        let cfg: AgentMemoryConfig = toml::from_str("").unwrap();
+        assert!(cfg.auto_recall);
+    }
+
+    #[test]
+    fn agent_memory_auto_recall_can_be_turned_off() {
+        let cfg: AgentMemoryConfig = toml::from_str("auto_recall = false").unwrap();
+        assert!(!cfg.auto_recall);
+        assert_eq!(cfg.backend, MemoryBackendKind::default());
+    }
 
     #[test]
     fn agent_alias_round_trips_through_serde() {
