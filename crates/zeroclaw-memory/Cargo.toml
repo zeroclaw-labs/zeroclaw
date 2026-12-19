@@ -27,12 +27,14 @@ sha2 = "0.10"
 tokio = { version = "1.50", default-features = false, features = ["fs", "io-util", "macros", "process", "sync", "time"] }
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
 postgres = { version = "0.19", features = ["with-chrono-0_4"], optional = true }
+mysql = { version = "28", default-features = false, features = ["chrono", "default-rust", "rustls-tls-ring"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [features]
 memory-postgres = ["dep:postgres", "zeroclaw-config/memory-postgres", "tokio/rt"]
+memory-mariadb = ["dep:mysql", "tokio/rt"]
 
 [dev-dependencies]
 filetime = "0.2"
