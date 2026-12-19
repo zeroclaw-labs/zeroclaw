@@ -644,6 +644,7 @@ pub fn reserved_builtin_tool_names(config: &Config) -> std::collections::BTreeSe
             "browser" => config.browser.automation_enabled,
             "browser_delegate" => config.browser_delegate.enabled,
             "http_request" => config.http_request.enabled,
+            "remote_files" => !config.remote_files.is_empty(),
             "web_fetch" => config.web_fetch.enabled,
             "text_browser" => config.text_browser.enabled,
             "security_ops" => config.security_ops.enabled,
