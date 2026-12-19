@@ -316,6 +316,15 @@ pub fn apply_compat_options(
     if let Some(mt) = opts.provider_max_tokens {
         b = b.max_tokens(Some(mt));
     }
+    if opts.top_p.is_some() {
+        b = b.top_p(opts.top_p);
+    }
+    if opts.top_k.is_some() {
+        b = b.top_k(opts.top_k);
+    }
+    if opts.min_p.is_some() {
+        b = b.min_p(opts.min_p);
+    }
     if let Some(ref cert_path) = opts.tls_ca_cert_path {
         b = b.tls_ca_cert_path(cert_path);
     }
@@ -411,6 +420,15 @@ fn build_responses_provider_if_requested(
     }
     if let Some(mt) = opts.provider_max_tokens {
         builder = builder.max_tokens(Some(mt));
+    }
+    if opts.top_p.is_some() {
+        builder = builder.top_p(opts.top_p);
+    }
+    if opts.top_k.is_some() {
+        builder = builder.top_k(opts.top_k);
+    }
+    if opts.min_p.is_some() {
+        builder = builder.min_p(opts.min_p);
     }
     if let Some(ref effort) = opts.reasoning_effort {
         builder = builder.reasoning_effort(Some(effort.clone()));
@@ -1239,6 +1257,9 @@ impl FamilyProviderFactory for OpenRouterModelProviderConfig {
         let mut b = crate::openrouter::OpenRouterModelProvider::builder(alias)
             .credential(key)
             .max_tokens(opts.provider_max_tokens)
+            .top_p(opts.top_p)
+            .top_k(opts.top_k)
+            .min_p(opts.min_p)
             .tool_result_image_policy(opts.tool_result_image_policy);
         if let Some(t) = opts.provider_timeout_secs {
             b = b.timeout_secs(t);
@@ -1351,6 +1372,15 @@ impl FamilyProviderFactory for OpenAIModelProviderConfig {
         }
         if let Some(mt) = opts.provider_max_tokens {
             b = b.max_tokens(Some(mt));
+        }
+        if opts.top_p.is_some() {
+            b = b.top_p(opts.top_p);
+        }
+        if opts.top_k.is_some() {
+            b = b.top_k(opts.top_k);
+        }
+        if opts.min_p.is_some() {
+            b = b.min_p(opts.min_p);
         }
         Ok(Box::new(b.build()))
     }
@@ -2082,7 +2112,10 @@ impl FamilyProviderFactory for OvhModelProviderConfig {
             .max_tokens(
                 opts.provider_max_tokens
                     .filter(|&max_tokens| max_tokens > 0),
-            );
+            )
+            .top_p(opts.top_p)
+            .top_k(opts.top_k)
+            .min_p(opts.min_p);
         if let Some(timeout_secs) = opts.provider_timeout_secs {
             builder = builder.timeout_secs(timeout_secs);
         }
@@ -2432,6 +2465,168 @@ mod tests {
                 "default options keep the pre-TTL native wire form: {native_default}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sampling_params_reach_wire_for_custom_chat_responses_and_compat_families() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use zeroclaw_config::schema::{
+            Config, CustomModelProviderConfig, LlamacppModelProviderConfig, ModelProviderConfig,
+            WireApi,
+        };
+
+        let captured: Arc<Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let captured_chat = Arc::clone(&captured);
+        let captured_resp = Arc::clone(&captured);
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let captured = Arc::clone(&captured_chat);
+                    async move {
+                        captured
+                            .lock()
+                            .unwrap()
+                            .push(("/chat/completions".to_string(), body));
+                        Json(serde_json::json!({
+                            "choices": [{"message": {"content": "ok"}}]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/responses",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let captured = Arc::clone(&captured_resp);
+                    async move {
+                        captured
+                            .lock()
+                            .unwrap()
+                            .push(("/responses".to_string(), body));
+                        Json(serde_json::json!({
+                            "output": [{
+                                "type": "message",
+                                "content": [{"type": "output_text", "text": "ok"}]
+                            }]
+                        }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base_url = format!("http://{addr}");
+
+        let mut cfg = Config::default();
+        cfg.providers.models.custom.insert(
+            "chat".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some(base_url.clone()),
+                    api_key: Some("k".into()),
+                    top_p: Some(0.9),
+                    top_k: Some(40),
+                    min_p: Some(0.05),
+                    ..Default::default()
+                },
+            },
+        );
+        cfg.providers.models.custom.insert(
+            "resp".to_string(),
+            CustomModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some(base_url.clone()),
+                    api_key: Some("k".into()),
+                    wire_api: Some(WireApi::Responses),
+                    top_p: Some(0.85),
+                    top_k: Some(20),
+                    min_p: Some(0.08),
+                    ..Default::default()
+                },
+            },
+        );
+        cfg.providers.models.llamacpp.insert(
+            "local".to_string(),
+            LlamacppModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some(base_url.clone()),
+                    top_p: Some(0.95),
+                    top_k: Some(0),
+                    min_p: Some(0.02),
+                    ..Default::default()
+                },
+            },
+        );
+
+        let custom_chat_opts = crate::provider_runtime_options_for_alias(&cfg, "custom", "chat");
+        let custom_chat = dispatch_family_factory(
+            Some(&cfg),
+            "custom",
+            "chat",
+            Some("k"),
+            Some(&base_url),
+            &custom_chat_opts,
+        )
+        .unwrap();
+        custom_chat
+            .chat_with_system(None, "hi", "qwen3", Some(0.7))
+            .await
+            .unwrap();
+
+        let custom_resp_opts = crate::provider_runtime_options_for_alias(&cfg, "custom", "resp");
+        let custom_resp = dispatch_family_factory(
+            Some(&cfg),
+            "custom",
+            "resp",
+            Some("k"),
+            Some(&base_url),
+            &custom_resp_opts,
+        )
+        .unwrap();
+        custom_resp
+            .chat_with_system(None, "hi", "qwen3", Some(0.7))
+            .await
+            .unwrap();
+
+        let llama_opts = crate::provider_runtime_options_for_alias(&cfg, "llamacpp", "local");
+        let llama = dispatch_family_factory(
+            Some(&cfg),
+            "llamacpp",
+            "local",
+            None,
+            Some(&base_url),
+            &llama_opts,
+        )
+        .unwrap();
+        llama
+            .chat_with_system(None, "hi", "qwen3", Some(0.7))
+            .await
+            .unwrap();
+
+        server.abort();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+
+        assert_eq!(requests[0].0, "/chat/completions");
+        assert_eq!(requests[0].1["top_p"], serde_json::json!(0.9));
+        assert_eq!(requests[0].1["top_k"], serde_json::json!(40));
+        assert_eq!(requests[0].1["min_p"], serde_json::json!(0.05));
+
+        assert_eq!(requests[1].0, "/responses");
+        assert_eq!(requests[1].1["top_p"], serde_json::json!(0.85));
+        assert_eq!(requests[1].1["top_k"], serde_json::json!(20));
+        assert_eq!(requests[1].1["min_p"], serde_json::json!(0.08));
+
+        assert_eq!(requests[2].0, "/chat/completions");
+        assert_eq!(requests[2].1["top_p"], serde_json::json!(0.95));
+        assert_eq!(requests[2].1["top_k"], serde_json::json!(0));
+        assert_eq!(requests[2].1["min_p"], serde_json::json!(0.02));
     }
 
     #[test]
