@@ -80,6 +80,14 @@ pub(crate) fn parse_for_section(contents: &str, section: &str) -> anyhow::Result
     Ok(load.config)
 }
 
+/// Read the credential section with the daemon's migration/recovery rules and
+/// environment precedence. This temporary value is never persisted.
+pub(crate) fn parse_for_credentials(contents: &str) -> anyhow::Result<Config> {
+    let mut config = parse_for_section(contents, "http_request")?;
+    zeroclaw_config::env_overrides::apply_env_overrides(&mut config)?;
+    Ok(config)
+}
+
 /// The TOML parser error behind a [`parse_for_section`] or
 /// `migrate_to_current` failure, for callers that report only where it is.
 /// Its span is set only when the file is not valid TOML.
@@ -93,6 +101,54 @@ pub(crate) fn toml_error(error: &anyhow::Error) -> Option<&toml::de::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_reads_use_effective_encryption_and_section_recovery() {
+        const CHILD: &str = "CBT_CREDENTIAL_LOADER_TEST_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let enabled = mode == "true";
+            let contents = format!(
+                "schema_version = {CURRENT}\n[secrets]\nencrypt = {}\n[web_search]\nmax_results = \"ten\"\n[http_request.scoped_credentials]\nTEST = \"enc2:fixture\"\n",
+                !enabled
+            );
+            let config = parse_for_credentials(&contents).unwrap();
+            assert_eq!(config.secrets.encrypt, enabled);
+            assert_eq!(
+                config.http_request.scoped_credentials["TEST"],
+                "enc2:fixture"
+            );
+            assert!(
+                contents.contains(&format!("encrypt = {}", !enabled)),
+                "reads never change persistence"
+            );
+            for broken in [
+                "[http_request]\ntimeout_secs = \"bad\"\n",
+                "[secrets]\nencrypt = \"bad\"\n",
+                "[proxy]\nenabled = \"bad\"\n",
+            ] {
+                assert!(
+                    parse_for_credentials(&format!("schema_version = {CURRENT}\n{broken}"))
+                        .is_err(),
+                    "required sections must fail closed"
+                );
+            }
+            return;
+        }
+        for mode in ["true", "false"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "config_file::tests::credential_reads_use_effective_encryption_and_section_recovery", "--nocapture"])
+                .env(CHILD, mode)
+                .env("ZEROCLAW_secrets__encrypt", mode)
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+    }
 
     const CURRENT: u32 = zeroclaw_config::migration::CURRENT_SCHEMA_VERSION;
 
