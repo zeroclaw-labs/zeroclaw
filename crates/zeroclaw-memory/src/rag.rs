@@ -23,7 +23,9 @@ pub type PinAliases = HashMap<String, u32>;
 /// - Markdown table `| alias | pin |`
 pub fn parse_pin_aliases(content: &str) -> PinAliases {
     let mut aliases = PinAliases::new();
-    let content_lower = content.to_lowercase();
+    // ASCII lowercasing keeps byte offsets, so a marker position found here
+    // is a valid slice position in `content`. The markers are ASCII.
+    let content_lower = content.to_ascii_lowercase();
 
     // Find ## Pin Aliases section
     let section_markers = ["## pin aliases", "## pin alias", "## pins"];
@@ -42,12 +44,12 @@ pub fn parse_pin_aliases(content: &str) -> PinAliases {
         return aliases;
     }
 
-    let rest = &content[section_start..];
-    let section_end = rest
-        .find("\n## ")
-        .map(|i| section_start + i)
-        .unwrap_or(content.len());
-    let section = &content[section_start..section_end];
+    let Some((_, rest)) = content.split_at_checked(section_start) else {
+        return aliases;
+    };
+    let section = rest
+        .split_once("\n## ")
+        .map_or(rest, |(section, _)| section);
 
     // Parse "alias: pin" or "alias = pin" lines
     for line in section.lines() {
@@ -340,6 +342,26 @@ Pin 13: LED
         assert!(!chunks.is_empty());
         let ctx = rag.pin_alias_context("red led", &boards);
         assert!(ctx.contains("13"));
+    }
+
+    #[test]
+    fn split_datasheet_top_two_results_include_body_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let text = format!(
+            "## Calibration\n{}",
+            "Calibration reference data\n".repeat(100)
+        );
+        std::fs::write(tmp.path().join("board.md"), text).unwrap();
+        let rag = HardwareRag::load(tmp.path(), ".").unwrap();
+        let hits = rag.retrieve("Calibration", &["board".into()], 2);
+        assert_eq!(hits.len(), 2);
+        for hit in hits {
+            assert!(
+                hit.content.contains("reference data"),
+                "heading-only hit: {}",
+                hit.content
+            );
+        }
     }
 
     #[test]

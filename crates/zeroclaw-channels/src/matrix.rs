@@ -82,22 +82,21 @@ mod markers {
                 continue;
             }
 
-            let rest = &text[start + 1..];
-            let Some(close_rel) = rest.find(']') else {
+            // `start` is the `char_indices` position of a one-byte `[`.
+            let Some((inner, _)) = text.get(start + 1..).and_then(|rest| rest.split_once(']'))
+            else {
                 out.push(ch);
                 continue;
             };
-            if rest[..close_rel].contains('\n') {
+            if inner.contains('\n') {
                 out.push(ch);
                 continue;
             }
-            let inner = &rest[..close_rel];
-            let Some(colon) = inner.find(':') else {
+            let Some((kw, target)) = inner.split_once(':') else {
                 out.push(ch);
                 continue;
             };
-            let kw = &inner[..colon];
-            let target = inner[colon + 1..].trim();
+            let target = target.trim();
 
             let Some(kind) = MarkerKind::from_keyword(kw) else {
                 out.push(ch);
@@ -112,7 +111,7 @@ mod markers {
                 kind,
                 target: target.to_string(),
             });
-            let consume_until = start + 1 + close_rel + 1;
+            let consume_until = start + 1 + inner.len() + 1;
             while let Some(&(idx, _)) = chars.peek() {
                 if idx >= consume_until {
                     break;
@@ -3756,11 +3755,8 @@ mod outbound {
         if text.len() <= max_bytes {
             return text;
         }
-        let mut end = max_bytes.min(text.len());
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &text[..end]
+        let end = text.floor_char_boundary(max_bytes);
+        text.get(..end).unwrap_or_default()
     }
 
     fn next_prefix_after_oversize(text: &str, actual: usize, max: usize) -> &str {
@@ -5538,20 +5534,28 @@ impl MatrixChannel {
                     // slicing anything with it; a restart remaps to 0.
                     let remapped =
                         crate::orchestrator::remap_confirmed_offset(&multi.confirmed_prefix, text);
-                    multi.confirmed_prefix = text[..remapped].to_string();
+                    // A remap lands on a `\n\n` boundary or 0; a miss is
+                    // treated as a restart.
+                    multi.confirmed_prefix = text.get(..remapped).unwrap_or_default().to_string();
                 }
                 let sent_so_far = multi.confirmed_prefix.len();
                 if text.len() == sent_so_far {
                     return Ok(());
                 }
                 // `sent_so_far` is a byte-verified prefix of `text` (or a
-                // remap result on a `\n\n` boundary), so this slice cannot
-                // split a UTF-8 character.
-                let unsent = &text[sent_so_far..];
+                // remap result on a `\n\n` boundary) and `break_at` indexes
+                // an ASCII newline, so neither split can miss; a miss would
+                // leave the rest to finalization.
+                let Some(unsent) = text.get(sent_so_far..) else {
+                    return Ok(());
+                };
                 let Some(break_at) = streaming::next_paragraph_break(unsent) else {
                     return Ok(());
                 };
-                let paragraph = unsent[..break_at].trim().to_string();
+                let Some(paragraph) = unsent.get(..break_at) else {
+                    return Ok(());
+                };
+                let paragraph = paragraph.trim().to_string();
                 (
                     paragraph,
                     sent_so_far + break_at + 2,
@@ -5572,7 +5576,11 @@ impl MatrixChannel {
             // non-empty send returns above and remains eligible for finalization.
             let mut state = self.streaming_state.write().await;
             if let Some(multi) = streaming::multi_for_update(&mut state, &key) {
-                multi.confirmed_prefix = text[..new_confirmed].to_string();
+                // Just past the `\n\n` found above.
+                let Some(confirmed) = text.get(..new_confirmed) else {
+                    return Ok(());
+                };
+                multi.confirmed_prefix = confirmed.to_string();
             }
         }
     }
@@ -6119,11 +6127,11 @@ impl Channel for MatrixChannel {
                 } else {
                     crate::orchestrator::remap_confirmed_offset(&state.confirmed_prefix, text)
                 };
-                let remainder = if text.len() > sent_so_far {
-                    text[sent_so_far..].trim().to_string()
-                } else {
-                    String::new()
-                };
+                let remainder = text
+                    .get(sent_so_far..)
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
                 if !remainder.is_empty() {
                     let mut msg = SendMessage::new(remainder, recipient);
                     msg.thread_ts = state.thread_anchor.as_ref().map(|e| e.to_string());
