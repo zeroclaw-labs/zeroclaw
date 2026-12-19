@@ -614,7 +614,7 @@ fn immutable_stable_release_recipe_has_real_command_and_failure_baselines() {
     let outside = format!("{}{}", &release[..start], &release[end..]);
     assert_eq!(
         format!("{:x}", Sha256::digest(outside.as_bytes())),
-        "d127de1fece82648c816c1caf06662c048b0c31782fdfaa26dc56f1b4c542544"
+        "09e01538fbecff54d09dfbffe53bb8e3854cb3cfc1001c7faf66b4924afbb77d"
     );
     let matrix = yaml_block(build, "      matrix:\n");
     for context in RELEASE_RECIPE_CONTEXTS {
@@ -2355,6 +2355,7 @@ fn release_build_jobs_hold_no_write_token() {
     for name in [
         "web",
         "build",
+        "sign-macos-cli",
         "build-desktop",
         "build-desktop-linux",
         "build-desktop-windows",
@@ -2362,7 +2363,7 @@ fn release_build_jobs_hold_no_write_token() {
         let job = yaml_block(&release, &format!("  {name}:\n"));
         assert!(
             !job.lines().any(|line| line.starts_with("    permissions:")),
-            "release job `{name}` runs third-party build code and must keep the read-only default token"
+            "release job `{name}` must keep the read-only default token"
         );
         let checkouts = job.matches("uses: actions/checkout@").count();
         assert!(checkouts > 0, "release job `{name}` has no checkout");
@@ -2479,7 +2480,7 @@ fn plugin_execution_smoke_gates_the_release() {
 --archive \"$archive\" \\\n            \
 --evidence \"plugin-smoke-${{ matrix.target }}.md\"\n";
     for required in [
-        "needs: [build, plugin-smoke-packages]",
+        "needs: [build, sign-macos-cli, plugin-smoke-packages]",
         "fail-fast: false",
         "name: zeroclaw-${{ matrix.target }}",
         "name: plugin-smoke-packages",
@@ -2792,9 +2793,9 @@ fn crates_io_publisher_is_preflighted_gated_and_resumable() {
     let github_release = yaml_block(&release, "  publish:\n");
     assert!(
         github_release.contains(
-            "needs: [validate, release-notes, build, build-desktop, build-desktop-linux, build-desktop-windows, sbom, crates-preflight, plugin-smoke]"
+            "needs: [validate, release-notes, build, sign-macos-cli, build-desktop, build-desktop-linux, build-desktop-windows, sbom, crates-preflight, plugin-smoke]"
         ),
-        "the GitHub Release must wait for the crates.io preflight and the plugin smoke"
+        "the GitHub Release must wait for CLI signing, the crates.io preflight and the plugin smoke"
     );
     assert!(
         !github_release
